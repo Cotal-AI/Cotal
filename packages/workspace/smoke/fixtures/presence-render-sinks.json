@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1294,
+    "total": 1292,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 26,
-    "non-render/control": 1048
+    "non-render/control": 1046
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -147,7 +147,7 @@
     {
       "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
-      "anchor": "`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`",
+      "anchor": "`extension set verification failed for ${[first, ...more].map(({ pkg }) => pkg).join(\", \")}: ${child.stderr || child.error?.message || child.status}`",
       "class": "non-render/control",
       "rationale": "Staged package verification failure reports the verifier child's stderr, launch error or numeric process exit status, not a peer's presence or work progress."
     },
@@ -5305,20 +5305,6 @@
       "rationale": "Preserve report line: prints the preserved source store path; a registration record, not presence."
     },
     {
-      "path": "implementations/cli/src/commands/down-preserve.ts",
-      "kind": "derived-output",
-      "anchor": "`preservation attempt ${attemptId} no longer matches its manager's inventory (${(cause as Error).message}); the stale cut intent was aborted - rerun \\`cotal down --preserve-state\\``",
-      "class": "non-render/control",
-      "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/down-preserve.ts",
-      "kind": "derived-output",
-      "anchor": "`${cause instanceof Error ? cause.message : String(cause)}; the delivery daemon stopped for the cut could not be started again (${notRestarted})`",
-      "class": "non-render/control",
-      "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
-    },
-    {
       "path": "implementations/cli/src/commands/endpoint-deregister.ts",
       "kind": "status-token",
       "anchor": "t: \"not checked\", tone: \"waiting\" }], [\"Governance and re",
@@ -6733,11 +6719,11 @@
       "rationale": "Manager choice: keeps only present manager presences as pin candidates; the status is a filter predicate, not rendered."
     },
     {
-      "path": "implementations/cli/src/seed/reconcile.ts",
+      "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
-      "anchor": "`the seed child exited with status ${r.status}`",
+      "anchor": "`the connector verifier exited with status ${r.status}`",
       "class": "non-render/control",
-      "rationale": "Connector seed failure: the seed child's exit status; process state, not agent presence."
+      "rationale": "Connector verification failure: the verifier child's exit status; process state, not agent presence."
     },
     {
       "path": "implementations/cli/src/seed/store.ts",
@@ -8131,9 +8117,9 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
-      "anchor": "he manager */ }\n        clearPreservationPrepareIntent(lock);\n        // The deliver",
+      "anchor": "undoCut(target, holder, attemptId, restartDelivery, () => clearPreservationPrepareIntent(lock), cause)",
       "class": "non-render/control",
-      "rationale": "Preserve control flow: clears the prepare intent through the maintenance lock handle; a local lock, not presence, and no rendering."
+      "rationale": "Preserve control flow: undoes a cut the manager has not committed and returns the failure to report; local operational state, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",

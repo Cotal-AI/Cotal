@@ -230,6 +230,10 @@ export interface LaunchOpts {
   /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
    *  no application PATH was read; a run then keeps its own PATH. */
   resolvedPath?: string;
+  /** The host's rule for a local folder this launch trusts, set by the manager. A connector that must know
+   *  that only this account can write a folder asks it about one its group can write. Without it, such a
+   *  folder is refused. */
+  folderWriterGap?: FolderWriterCheck;
   /** The manager's workspace root. Connectors that keep per-agent local state (e.g. the OpenCode
    *  connector's SQLite DB + serve pidfile) pin it here so a per-agent working directory ({@link cwd})
    *  — which can point at any repo — doesn't scatter that state into the target tree. */
@@ -471,6 +475,12 @@ export interface SavedSessionSource {
   readonly snapshot?: Uint8Array;
 }
 
+/** The host's rule for who may write a local folder: why another account could write the folder open as
+ *  `fd`, as text that follows its path in a sentence, or nothing when none can. It reads its evidence at
+ *  each call and from the descriptor, so the answer is about that folder whatever its path names later.
+ *  Throws, with text of the same form, when it could not read that evidence. */
+export type FolderWriterCheck = (fd: number) => string | undefined;
+
 /** Largest raw snapshot carried through the local fork-source operation. */
 export const LOCAL_FORK_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -485,6 +495,8 @@ export interface SavedSessionListOpts {
   resolvedPath?: string;
   /** As {@link LaunchOpts.envAllow}, so the harness reads the store a seat would. */
   envAllow?: readonly string[];
+  /** As {@link LaunchOpts.folderWriterGap}. */
+  folderWriterGap?: FolderWriterCheck;
 }
 
 /** How a manager lists a harness's saved sessions before launch. */

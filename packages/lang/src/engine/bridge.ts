@@ -13,9 +13,10 @@
  * key joins `order` and before any effect fires — an async contract, which a port hop preserves
  * with the awaits lining up exactly as they line up over a PubAck today. Every `EffectHandler`
  * member except `now()` is async for the same reason. What is genuinely synchronous is `now()`
- * (a journal stamp) and the stop flag, and both go over shared memory: the stop buffer as it
- * always has, the clock over a dedicated SharedArrayBuffer this module owns — post the request,
- * `Atomics.wait`, read the answer. The handler's clock is injectable, so the bridge may not
+ * (a journal stamp), the host's `beforeEffect` policy and the stop flag, and they go over shared
+ * memory: the stop buffer as it always has, the clock and the policy's answer over a dedicated
+ * SharedArrayBuffer this module owns — post the request, `Atomics.wait`, read the answer. The
+ * handler's clock is injectable, so the bridge may not
  * shortcut it with the thread's own `Date.now()`: a simulated clock bridged that way would run a
  * program under two disagreeing times.
  *
@@ -42,9 +43,15 @@ import type { EntryState, JournalEntry, JournalStore } from "../journal.js";
 import { EffectResultTooLarge, JournalAppendRejected } from "../journal.js";
 import type { StepKey } from "../keys.js";
 import { messageOf, nameOf } from "../errors.js";
+import { EFFECT_KINDS, type EffectKind } from "../primitives.js";
+import type { RunOptions } from "../interpret.js";
+import { policyReason } from "../perform.js";
 
-/** One 16-byte SharedArrayBuffer: an Int32 answer flag at 0, the Float64 clock value at 8. */
-export const CLOCK_BYTES = 16;
+/** Room for a policy's reason, as for a stop's: a longer one is cut between characters. */
+const REASON_CAPACITY = 512;
+/** The answers the thread waits for: an Int32 answer flag at 0, the Float64 clock value at 8, and a
+ *  policy's reason from 16 with its byte length at 4, which is -1 for no reason. */
+export const CLOCK_BYTES = 16 + REASON_CAPACITY;
 
 /** The async members of {@link EffectHandler}, the only methods the bridge will forward. */
 const METHODS = [
@@ -101,6 +108,7 @@ interface WireCtx {
 }
 
 type ToHost =
+  | { readonly kind: "before-effect"; readonly effectKind: EffectKind }
   | { readonly kind: "effect"; readonly seq: number; readonly method: Method; readonly req: unknown; readonly ctx: WireCtx }
   | { readonly kind: "append"; readonly seq: number; readonly entry: JournalEntry }
   | { readonly kind: "cancel"; readonly seq: number; readonly reason: string }
@@ -197,7 +205,11 @@ function rehydrate(w: WireError): Error {
  * so a host-initiated `bind` reaches the real context (and through it, the real journal), and so
  * a cancellation fires at the host the moment the thread's signal fires.
  */
-export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): { handler: EffectHandler; store: JournalStore } {
+export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): {
+  handler: EffectHandler;
+  store: JournalStore;
+  beforeEffect: NonNullable<RunOptions["beforeEffect"]>;
+} {
   const flag = new Int32Array(clock, 0, 1);
   const value = new Float64Array(clock, 8, 1);
   let seq = 0;
@@ -305,11 +317,22 @@ export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): { hand
     },
   };
 
-  return { handler, store };
+  return {
+    handler,
+    store,
+    // Asked as the clock is above.
+    beforeEffect: (effectKind) => {
+      Atomics.store(flag, 0, 0);
+      port.postMessage({ kind: "before-effect", effectKind } satisfies ToHost);
+      Atomics.wait(flag, 0, 0);
+      const length = new Int32Array(clock, 4, 1)[0] as number;
+      return length < 0 ? undefined : new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(clock, 16).slice(0, length));
+    },
+  };
 }
 
 export interface BridgeHost {
-  /** The buffer the thread's `now()` blocks on; hand it to the worker beside the port. */
+  /** The buffer the thread's `now()` and its policy question block on; hand it to the worker beside the port. */
   readonly clock: SharedArrayBuffer;
   /** Stop servicing. Called once the run has answered; a message after that has no run behind it. */
   close(): void;
@@ -329,7 +352,7 @@ export interface BridgeHost {
  */
 export function serviceBridge(
   port: MessagePort,
-  seam: { readonly handler: EffectHandler; readonly store: JournalStore },
+  seam: { readonly handler: EffectHandler; readonly store: JournalStore; readonly beforeEffect?: RunOptions["beforeEffect"] },
   disagree: (e: Error) => void,
 ): BridgeHost {
   const clock = new SharedArrayBuffer(CLOCK_BYTES);
@@ -365,6 +388,17 @@ export function serviceBridge(
     }
     if (m.kind === "now") {
       value[0] = seam.handler.now();
+      Atomics.store(flag, 0, 1);
+      Atomics.notify(flag, 0);
+      return;
+    }
+    if (m.kind === "before-effect") {
+      if (seam.beforeEffect === undefined || !EFFECT_KINDS.includes(m.effectKind)) {
+        disagree(new Error("cotal-lang effect bridge: the thread asked the before-effect policy about an unknown kind, or this host has no policy; the thread and the host disagree about the boundary"));
+        return;
+      }
+      const reason = policyReason(seam.beforeEffect, m.effectKind);
+      new Int32Array(clock, 4, 1)[0] = reason === undefined ? -1 : new TextEncoder().encodeInto(reason, new Uint8Array(clock, 16)).written;
       Atomics.store(flag, 0, 1);
       Atomics.notify(flag, 0);
       return;

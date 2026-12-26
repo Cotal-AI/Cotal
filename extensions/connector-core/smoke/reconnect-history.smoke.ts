@@ -6,6 +6,8 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import {
   CotalEndpoint, chatSubject, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid,
   newIdentity, provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams,
@@ -52,6 +54,15 @@ async function wideReader(manager: CotalEndpoint, name: string, subscribe: strin
   return agent;
 }
 
+setFlagsFromString("--expose-gc");
+const collect = runInNewContext("gc") as () => void;
+/** What a collection leaves. Resident memory also counts garbage, and when V8 collects that varies from run to run. */
+function retainedBytes(): number {
+  collect();
+  const { heapUsed, external } = process.memoryUsage();
+  return heapUsed + external;
+}
+
 const wideReplayCount = 12_000;
 const wideReplayChannels = Array.from({ length: 16 }, (_, i) => `replay.wide.c${i}`);
 
@@ -68,9 +79,9 @@ async function seedWideReplay(publisher: CotalEndpoint) {
 
 async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint, livePublisher: CotalEndpoint) {
   const agent = await wideReader(manager, "wide-reader", [">", "replay.wide.>", channel]);
+  const retainedBefore = retainedBytes();
   const began = performance.now();
-  const rssBefore = Math.max(process.memoryUsage.rss(), process.resourceUsage().maxRSS * 1024);
-  let peakBytes = 0, replayed = 0, turnCount = 0, maxTurnCount = 0, maxTurnMs = 0;
+  let peakBytes = 0, retained = 0, nextSample = 3_000, replayed = 0, turnCount = 0, maxTurnCount = 0, maxTurnMs = 0;
   agent.ep.on("message", (message, _delivery, meta) => {
     if (!meta.historical || !message.channel?.startsWith("replay.wide.")) return;
     if (replayed++ === 0) peakBytes = process.memoryUsage().arrayBuffers;
@@ -81,16 +92,19 @@ async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint,
       maxTurnCount = Math.max(maxTurnCount, turnCount);
       peakBytes = Math.max(peakBytes, process.memoryUsage().arrayBuffers);
       turnCount = 0;
+      if (replayed < nextSample) return;
+      nextSample += 3_000;
+      retained = Math.max(retained, retainedBytes());
     });
   });
   await agent.start();
   const joinMs = performance.now() - began;
   await new Promise<void>(resolve => setImmediate(resolve));
-  const rssGrowthMiB = Math.max(0, process.resourceUsage().maxRSS * 1024 - rssBefore) / 2 ** 20;
+  const retainedGrowthMiB = (Math.max(retained, retainedBytes()) - retainedBefore) / 2 ** 20;
   const peakBufferMiB = peakBytes / 2 ** 20;
-  const measured = { count: wideReplayCount, channels: wideReplayChannels.length, replayed, joinMs, rssGrowthMiB, peakBufferMiB, maxTurnMs, maxTurnCount };
+  const measured = { count: wideReplayCount, channels: wideReplayChannels.length, replayed, joinMs, retainedGrowthMiB, peakBufferMiB, maxTurnMs, maxTurnCount };
   console.log(`wide channel replay: ${JSON.stringify(measured)}`);
-  assert(peakBufferMiB < 128 && rssGrowthMiB < 192, "joining must not retain the 187.5 MiB replay payload");
+  assert(peakBufferMiB < 128 && retainedGrowthMiB < 96, "joining must not retain the 187.5 MiB replay payload");
   assert.equal(replayed, wideReplayCount, "the root and covered family must deliver each historical post once");
   assert(maxTurnCount > 0 && maxTurnCount <= 256 && maxTurnMs < 250,
     "each replay turn must handle at most 256 posts and take less than 250 ms");

@@ -237,6 +237,30 @@ flowchart LR
 
 ## Host authority [#driver-and-mediator-authority]
 
+A program that drives runs through the library can pass `DriveRequest.beforeEffect(kind)` to release a
+run before a particular kind of live effect, such as `spawn`, while other kinds go on. The language's
+`RunOptions` takes the same hook.
+
+- Return a reason to release the run, or `undefined` to go on. After a reason no further effect is
+  admitted in this attempt, and the driver answers `status: "released"` with it. Engine version 2
+  carries a reason as UTF-8 and cuts it after 512 bytes.
+- A reason does not cancel an effect that was admitted before it. When an effect inside the callback of
+  a `conclave` or a `waitUntil` is refused, that step stays unfinished and the next attempt continues
+  it. A workflow that needs no other effect, for example because a branch that was already running wins
+  a race, still ends as usual.
+- The hook answers at once and can't return a promise. A hook that throws or returns anything else also
+  releases the run, and the reason names the fault.
+- It is asked after replay and before the effect is counted, recorded or sent to its handler, on both
+  engine versions. The workflow's `catch` and `finally` blocks can't intercept the release.
+- Finished effects are replayed without asking. A step that an earlier attempt left unfinished asks
+  again with its own kind, also when it goes on as a hold. What the driver does to take the run over,
+  such as arming the timers of those steps again, comes before the hook.
+- It isn't pinned, so a later resume under the same pins can allow the effect. Per-kind ceilings are
+  pinned limits that stay with the run.
+- A `PauseToken`, the work horizon and a cancellation come before the hook once they have reached the
+  run. A pause or the horizon can reach a run on engine version 2 up to 100 ms late, as without the
+  hook.
+
 A run's **driver** connects on a `run-driver` credential minted for one run and takeover
 attempt. It can append to its journal, use its replay durable, and write its own `run`, `program`,
 `notice` and `migration` records. It has no store point reads, checkpoint writes, chat consumers,
