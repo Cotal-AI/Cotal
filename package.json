@@ -658,6 +658,7 @@
     "smoke:windows": "tsx implementations/manager/smoke/windows-launch.smoke.ts",
     "smoke:secret-fs": "tsx packages/core/smoke/secret-fs.smoke.ts",
     "smoke:secret-fs-flush": "tsx packages/core/smoke/secret-fs-flush.smoke.ts",
+    "smoke:new-folder-at-once": "tsx packages/core/smoke/new-folder-at-once.smoke.ts",
     "smoke:env-isolate": "tsx implementations/manager/smoke/env-isolate.smoke.ts",
     "smoke:tmux": "tsx extensions/tmux/smoke.ts",
     "smoke:tmux-attach-hint": "pnpm --filter @cotal-ai/tmux build && tsx extensions/tmux/attach-hint.smoke.ts",
