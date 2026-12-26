@@ -620,8 +620,7 @@ async function drive(
       at: req.handler.now(),
       expect,
     }, {
-      // The broker refused the activation, so nothing was written and the journal is read again.
-      beforeRetry: () => { replayed = false; },
+      beforeRetry: () => { replayed = false; }, // The broker refused the activation: nothing was written.
       // BETWEEN the replay and the activation, which is the only place this check is worth
       // anything: an activation appended over a rolled-back head is another record written into a
       // journal already known to be wrong, at an ordinal the deleted records already used.
