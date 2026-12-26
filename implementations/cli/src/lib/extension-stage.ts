@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
-import { CommandFailure, connectorConfigDir, copyConnectorTree, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, localWriterGapWin32, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource, refuseWindowsWriterGap } from "@cotal-ai/workspace";
+import { CommandFailure, connectorConfigDir, copyConnectorTree, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, localWriterGapWin32, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { repairInstallModes } from "./install-umask.js";
 
@@ -143,7 +143,8 @@ export interface ExtensionStage {
 }
 
 function assertPrivateStage(path: string): void {
-  refuseWindowsWriterGap("extension stage", localWriterGapWin32(path));
+  const gap = localWriterGapWin32(path);
+  if (gap) throw new Error(`extension stage is not private: ${gap.path} ${gap.reason}${gap.wayOut ?? ""}`);
 }
 
 /** Use a short same-volume path for Windows npm copies and preserve POSIX placement. */

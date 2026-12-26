@@ -339,24 +339,25 @@ try {
         assert.equal(contents(selected), "original");
       }
     });
-    await cell("W19 a config folder open to Users is refused with the way out, and staging passes once it is closed", () => {
+    await cell("W19 a config folder open to Users is refused by name, before and after it keeps connectors, and staging passes once the right is gone", () => {
       const previous = process.env.XDG_CONFIG_HOME!;
-      const shared = join(root, "shared"), config = join(shared, "config", "cotal"), users = "*S-1-5-32-545";
+      process.env.XDG_CONFIG_HOME = join(root, "shared");
+      const config = join(process.env.XDG_CONFIG_HOME, "cotal"), users = "*S-1-5-32-545";
+      const entries = () => readdirSync(config, { recursive: true }).map(String).sort();
       mkdirSync(config, { recursive: true });
-      process.env.XDG_CONFIG_HOME = dirname(config);
-      if (native) execFileSync("icacls", [shared, "/grant", `${users}:(OI)(CI)(M)`]);
-      else writable = config;
       try {
-        assert.throws(() => stageExtensions().discard(), (error: unknown) => {
-          assert.ok(workspace.isCommandFailure(error));
-          assert.match(error.message, /is not private: .*cotal lets another account write.*: Users \(S-1-5-32-545\)$/);
-          assert.equal(error.remedy, "take that right away from Users (S-1-5-32-545), there and on the folders above it, or set XDG_CONFIG_HOME to a folder that only you can change");
-          return true;
-        });
-        assert.deepEqual(readdirSync(config).filter(name => name === "extensions" || name.startsWith(".s-")), [], "nothing is staged or installed");
-        if (native) execFileSync("icacls", [shared, "/remove:g", users]);
-        else writable = undefined;
-        stageExtensions().discard();
+        for (const [refusing, kept] of [["extension stage", false], ["connector retention path", true]] as const) {
+          assert.equal(existsSync(join(config, "installs")), kept);
+          const before = entries();
+          if (native) execFileSync("icacls", [config, "/grant", `${users}:(M)`]);
+          else writable = config;
+          assert.throws(stageExtensions, { message: `${refusing} is not private: ${config} lets another account ${native ? "write, delete" : "write"}. Take that right away from Users (S-1-5-32-545) there and on the folders above it, then try again` });
+          if (kept) assert.deepEqual(entries(), before);
+          else assert.deepEqual(readdirSync(config), ["installs"], "no scratch folder is left");
+          if (native) execFileSync("icacls", [config, "/remove:g", users]);
+          else writable = undefined;
+          stageExtensions().discard();
+        }
       } finally { writable = undefined; process.env.XDG_CONFIG_HOME = previous; }
     });
     await cell("W11 an explicitly writable descendant refuses the copy", async () => {

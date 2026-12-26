@@ -4,4 +4,4 @@
 "@cotal-ai/workspace": patch
 ---
 
-On Windows, setup and updates refuse a Cotal config folder that another account can write or replace. The refusal now names that account and says how to go on: take the right away from it, or set `XDG_CONFIG_HOME` to a folder that only you can change.
+On Windows, Cotal refuses to stage or keep connector files in a folder that another account can write or replace. When the reason is a right in the folder's access list, the refusal now names the account that has it and says to take that right away. For a folder with no access list, it says to give the folder one.

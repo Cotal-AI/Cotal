@@ -16,7 +16,7 @@ import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected
 import { CommandFailure } from "./output.js";
 import { restoreManifestAccess } from "./manifest-access.js";
 // extensions.js imports this module too; both only call each other's functions at run time, never while loading.
-import { localWriterGapBatchWin32, localWriterGapWin32, refuseWindowsWriterGap } from "./windows-writer-check.js";
+import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
 import { createConnectorHolderFile } from "./connector-holder-file.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
@@ -417,7 +417,8 @@ function ownedDirectory(path: string): void {
 }
 
 function assertWindowsRetentionPath(path: string, requireEntryOwner = true): void {
-  refuseWindowsWriterGap("connector retention path", localWriterGapWin32(path, requireEntryOwner));
+  const gap = localWriterGapWin32(path, requireEntryOwner);
+  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}${gap.wayOut ?? ""}`);
 }
 
 function readRetentionRecord(path: string, limit: number): Buffer | undefined {
@@ -1005,7 +1006,8 @@ export function copyConnectorTree(source: string, destination: string, mode = 0,
     cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, ...(include ? { filter: include } : {}) });
     return;
   }
-  refuseWindowsWriterGap("connector retention path", windowsTreeWriterGap(source, include));
+  const gap = windowsTreeWriterGap(source, include);
+  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}${gap.wayOut ?? ""}`);
   const junctions: { target: string; path: string }[] = [];
   cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, filter: (path, copy) => {
     if (include && !include(path)) return false;

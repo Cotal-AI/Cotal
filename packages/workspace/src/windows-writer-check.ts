@@ -1,25 +1,8 @@
 /** Read a path and every folder above it through the shipped Windows binding, and say whether
  *  another local account could write or replace it. Windows only; elsewhere use localWriterGap. */
 import { dirname, resolve, toNamespacedPath } from "node:path";
-import { CommandFailure } from "./output.js";
 import { readWindowsBinding, type Win32ProcessBinding } from "./win32-process.js";
 import { windowsWriterGap, type WindowsSecurity, type WindowsWriterGap } from "./windows-writer-gap.js";
-
-/** Groups that a folder is most often open to. Windows shows them in its own language, so the SID goes with the name. */
-const GROUPS: Readonly<Record<string, string>> = { "S-1-1-0": "Everyone", "S-1-5-11": "Authenticated Users", "S-1-5-32-545": "Users" };
-
-/** Refuse a path in Cotal's config folder that another account could write or replace. The message names
- *  the account, and the remedy says how to go on. `what` names the path's use. */
-export function refuseWindowsWriterGap(what: string, gap: WindowsWriterGap | undefined): void {
-  if (!gap) return;
-  const group = gap.account === undefined ? undefined : GROUPS[gap.account];
-  const account = group === undefined ? gap.account : `${group} (${gap.account})`;
-  const elsewhere = "set XDG_CONFIG_HOME to a folder that only you can change";
-  throw new CommandFailure("refused", "PERMISSION_DENIED", `${what} is not private: ${gap.path} ${gap.reason}${account === undefined ? "" : `: ${account}`}`, {
-    target: { path: gap.path },
-    remedy: gap.reason.startsWith("lets ") ? `take that right away from ${account}, there and on the folders above it, or ${elsewhere}` : elsewhere,
-  });
-}
 
 /** Why another local account could write or replace `path` on Windows, or undefined when none can.
  *  The entry is read without following a link, then each folder above it up to the drive or share
