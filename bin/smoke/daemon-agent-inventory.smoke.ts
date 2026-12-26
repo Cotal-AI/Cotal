@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { HOSTED_AGENT_INVENTORY_BYTES } from "../daemon/agents.js";
 import { createHostedManagers, hostedAgentActions, type Live } from "../daemon/manager.js";
 import { hostedAgentInventory } from "../daemon/manager-hosted-ops.js";
-import type { HostedAgent } from "../daemon/protocol.js";
+import type { HostedAgent, HostedAgents } from "../daemon/protocol.js";
 import { createSuite } from "./sentinel.mjs";
 
 const { check, finish } = createSuite();
@@ -59,6 +59,27 @@ async function agentWithoutTerminal() {
   } finally { child.kill(); await exit; }
 }
 
+async function listAfterFailedMove() {
+  const start = (rows: HostedAgent[]) => fork(fixture, [JSON.stringify(rows)], { execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  const children = [start([agent]), start([])], exits = children.map(child => once(child, "exit"));
+  try {
+    const l: Live = { view: { space: "moving", state: "answering", restarts: 0 }, child: children[0], stopping: false, failures: 0 };
+    const read = async (cached: boolean) => (await hostedAgentInventory(home, cached, undefined, new Map([["moving", l]]), new Map()))[0];
+    await read(false);
+    // A move marks the Manager as stopping, and clears the mark when it gives up.
+    l.stopping = true;
+    const during = await read(true);
+    l.stopping = false;
+    const after = await read(true);
+    check("a move that gives up leaves the agent list readable", during?.state === "unreadable" && after?.state === "read" && after.agents[0]?.lifecycleUid === agent.lifecycleUid, { during, after });
+    const late = read(false);
+    l.child = children[1];
+    const fresh: HostedAgents = { space: "moving", observedAt: startedAt, state: "read", agents: [] };
+    l.agents = fresh;
+    check("a late answer of the replaced Manager does not touch the new one's list", (await late)?.state === "unreadable" && await read(true) === fresh, l.agents);
+  } finally { for (const child of children) child.kill(); await Promise.all(exits); }
+}
+
 async function refusedBeforeLaunch() {
   const managers = createHostedManagers(home, "0.0.0-test", home);
   try {
@@ -81,6 +102,6 @@ async function uncertainHost() {
   check("an unverified retained host or a previous instance is still unreadable", blocked?.state === "unreadable" && previous?.state === "unreadable");
 }
 
-try { await responseLimit(); await agentWithoutTerminal(); await refusedBeforeLaunch(); await uncertainHost(); }
+try { await responseLimit(); await agentWithoutTerminal(); await listAfterFailedMove(); await refusedBeforeLaunch(); await uncertainHost(); }
 finally { rmSync(home, { recursive: true, force: true }); }
 finish();
