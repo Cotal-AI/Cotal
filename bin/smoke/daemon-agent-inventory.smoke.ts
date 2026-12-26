@@ -77,6 +77,11 @@ async function listAfterFailedMove() {
     const fresh: HostedAgents = { space: "moving", observedAt: startedAt, state: "read", agents: [] };
     l.agents = fresh;
     check("a late answer of the replaced Manager does not touch the new one's list", (await late)?.state === "unreadable" && await read(true) === fresh, l.agents);
+    // A Manager that crashed leaves its list behind, and the one started after it has not answered yet.
+    l.view = { ...l.view, state: "starting" };
+    l.starting = new Promise(() => {});
+    const booting = await read(true);
+    check("while a Manager starts again, its predecessor's list is not shown as the current one", booting?.state === "unreadable" && booting.starting === true, booting);
   } finally { for (const child of children) child.kill(); await Promise.all(exits); }
 }
 
