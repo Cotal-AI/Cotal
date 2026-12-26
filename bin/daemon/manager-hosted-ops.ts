@@ -101,7 +101,9 @@ function limitAgentInventory(observations: HostedAgents[]): HostedAgents[] {
 export async function hostedAgentInventory(home: string, cachedOnly: boolean, attachingUnits: Promise<void> | undefined, live: ReadonlyMap<string, Live>, blockedUnits: ReadonlyMap<string, string>): Promise<HostedAgents[]> {
   if (attachingUnits) await attachingUnits;
   const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
-    if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
+    // Until a started Manager answers, the kept list is the one of the Manager before it.
+    const unanswered = l.starting !== undefined && l.view.state !== "answering";
+    if (cachedOnly && l.agents && l.child && !l.stopping && !unanswered) return l.agents;
     const child = l.child;
     const space = l.view.space;
     if (!blockedUnits.has(space) && refusedWithoutHost(home, l)) return { space, observedAt: new Date().toISOString(), state: "read" as const, agents: [] };
@@ -110,7 +112,7 @@ export async function hostedAgentInventory(home: string, cachedOnly: boolean, at
     try {
       // The launch already reads inventory after readiness. A booting child does not
       // answer this IPC, so status must not wait for its inventory timeout.
-      if (!child || (l.starting && l.view.state !== "answering")) throw new Error("Manager unavailable");
+      if (!child || unanswered) throw new Error("Manager unavailable");
       const agents = await readHostedAgents(child);
       if (l.child !== child || l.stopping) throw new Error("Manager changed");
       const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "read" as const, agents };
