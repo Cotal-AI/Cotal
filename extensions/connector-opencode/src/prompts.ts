@@ -12,13 +12,12 @@
  * the content both lines share.
  */
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type PromptContent, type PromptEffect, type PromptOption, type PromptSubject } from "@cotal-ai/core";
-import type { PromptDesk, PromptHold, PromptVerdict } from "@cotal-ai/connector-core";
+import { promptTitle, type PromptDesk, type PromptHold, type PromptVerdict } from "@cotal-ai/connector-core";
 
 /** How long a prompt is offered: OpenCode waits for its reply without a limit. */
 const OPEN_MS = 7 * 24 * 60 * 60 * 1000;
 /** How long an answer whose reply did not come back waits before it closes with nothing seen. */
 const SETTLE_MS = 15 * 60 * 1000;
-const TITLE_MAX = 200;
 
 /** One ask OpenCode waits on. */
 export interface OpenCodeAsk {
@@ -31,7 +30,9 @@ export interface OpenCodeAsk {
 }
 
 export interface OpenCodePrompts {
-  /** OpenCode raised an ask. One the desk refuses stays with OpenCode's own dialog. */
+  /** Whether this ask has a prompt here now. */
+  serves(id: string): boolean;
+  /** OpenCode raised an ask that has no prompt here. One the desk refuses stays with OpenCode's own dialog. */
   asked(ask: OpenCodeAsk): void;
   /** OpenCode announced the reply to an ask, with what the reply did. */
   replied(id: string, effect: PromptEffect): void;
@@ -42,9 +43,10 @@ export interface OpenCodePrompts {
 export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; warn(msg: string): void }): OpenCodePrompts {
   const live = new Map<string, { hold: PromptHold; answered: boolean }>();
   return {
+    serves: (id) => live.has(id),
     asked(ask) {
       const desk = opts.desk();
-      if (!desk || live.has(ask.id)) return;
+      if (!desk) return;
       const entry = { answered: false } as { hold: PromptHold; answered: boolean };
       try {
         entry.hold = desk.open({ content: ask.content, openMs: OPEN_MS, settleMs: SETTLE_MS }, {
@@ -73,10 +75,7 @@ export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; wa
   };
 }
 
-const title = (text: string): string => {
-  const line = text.replace(/[\r\n]+/g, " ").trim() || "OpenCode asks";
-  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1)}…` : line;
-};
+const title = (text: string): string => promptTitle(text, "OpenCode asks");
 
 /** What a permission ask carries, in either line's words. */
 export interface PermissionAsk {

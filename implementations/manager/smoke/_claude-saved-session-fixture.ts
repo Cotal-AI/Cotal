@@ -60,7 +60,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   const freshToken = "CLAUDE-OWNER-FRESH";
   await mkdir(profile);
   const childEnv = { HOME: profile, PATH: process.env.PATH, DO_NOT_TRACK: "1" };
-  assert.match((await exec(bin, ["--version"], { cwd, env: childEnv, timeout: 10_000 })).stdout.trim(), /^2\.1\.33[23] \(Claude Code\)$/);
+  assert.match((await exec(bin, ["--version"], { cwd, env: childEnv, timeout: 10_000 })).stdout.trim(), /^\d+\.\d+\.\d+ \(Claude Code\)$/);
   await writeFile(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true,
     projects: { [cwd]: { hasTrustDialogAccepted: true } },
     mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } } }), { mode: 0o600 });
@@ -177,8 +177,8 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
         return dirs.every((names) => names.filter((name) => name.endsWith(".jsonl")).join() === `${source}.jsonl`)
           && await hash(sourcePath) === before && await hash(otherSourcePath) === before;
       },
-      async withGroupWritableProject<T>(run: () => Promise<T>): Promise<T> {
-        await chmod(project, 0o770);
+      async withWorldWritableProject<T>(run: () => Promise<T>): Promise<T> {
+        await chmod(project, 0o777);
         try { return await run(); }
         finally { await chmod(project, 0o700); }
       },

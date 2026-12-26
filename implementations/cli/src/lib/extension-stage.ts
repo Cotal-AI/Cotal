@@ -144,7 +144,7 @@ export interface ExtensionStage {
 
 function assertPrivateStage(path: string): void {
   const gap = localWriterGapWin32(path);
-  if (gap) throw new Error(`extension stage is not private: ${gap.path} ${gap.reason}`);
+  if (gap) throw new Error(`extension stage is not private: ${gap.path} ${gap.reason}${gap.wayOut ?? ""}`);
 }
 
 /** Use a short same-volume path for Windows npm copies and preserve POSIX placement. */
