@@ -179,8 +179,8 @@ export function spawnResult(s: {
   if (s.waitingFor !== undefined)
     return `${lead}${about}, but it is waiting for the operator at ${s.waitingFor} and joins the mesh after that. ` +
       (on ? `It starts on ${on}.` : `Without join, ${persona}.`);
-  if (!on) return `${lead}${about} without join, so ${persona}. Pass join to put it on the task's channel.`;
-  return `${lead} on ${on}${about}. Post the brief there, and mention it only when it must act.${s.once ? "" : " Despawn it when its job is done."}`;
+  if (!on) return `${lead}${about} without join, so ${persona}. Pass join to put it on a channel.`;
+  return `${lead} on ${on}${about}. A mention there wakes it.${s.once ? "" : " Despawn it when its job is done."}`;
 }
 
 function goalResultCall(goalId: string): string {
@@ -244,7 +244,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       description:
         "Start another agent on the mesh to do a job. It runs as its own process: it shows up on the roster, the user can watch it work, and any agent can message it. " +
         "A subagent that your own harness starts, such as Claude Code's Task tool, runs inside your session, where nobody else can see or reach it. " + DELEGATION_GUIDANCE + " " +
-        "Usually you write the new agent's persona here: pass persona, whose prompt says who it is, and a name. The top-level prompt is the first message it works on, so say there what to do. If others could use its work, put it on the task's channel with join and say in the prompt where the brief is. " +
+        "Usually you write the new agent's persona here: pass persona, whose prompt says who it is, and a name. The top-level prompt is the first message it works on, so say there what to do. join puts it on channels from the start. If the brief is somewhere else, say in the prompt where. " +
         "To start a saved persona instead, pass its name and no persona; cotal_personas lists them. Pass persona.save: true, or use cotal_persona, only for a persona worth reusing. " +
         'Example: `{name: "reviewer", join: ["review.login-page"], persona: {description: "Reviews login changes for the app lead. Send sign-in bugs here.", prompt: "You review the login page change and report each finding with its file and line.", allowSubscribe: ["review.login-page"], allowPublish: ["review.login-page"]}, prompt: "Read the brief on #review.login-page, post your findings there, then despawn yourself."}` ' +
         "The new agent can read and post wherever its persona allows. A persona you pass here, or an operator's persona, that names no channels gets your read and post grants and no more; one you save with cotal_persona gets only the channels it lists. Give a helper only the channels its job needs. " +
@@ -563,7 +563,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       name: "cotal_persona",
       title: "Cotal: define a persona",
       description:
-        "Save a persona that cotal_spawn can start by name. Most jobs need a persona written for them. For one job, pass persona to cotal_spawn instead, and save one here only when it is worth reusing. Reuse one from cotal_personas only when it really fits, such as a general reviewer. Every persona you save stays in the user's workspace after the helper stops. " +
+        "Save a persona that cotal_spawn can start by name. For one job, pass persona to cotal_spawn instead, and save one here only when it is worth reusing. Reuse one from cotal_personas only when it really fits, such as a general reviewer. Every persona you save stays in the user's workspace after the helper stops. " +
         (canInvoke
           ? "No cotal_* tool removes one: remove one you own with cotal_invoke, endpoint `manager`, command `remove-persona`, args `{ name }`; the operator removes any with `cotal persona remove <name>`. "
           : "The operator can remove a saved persona with `cotal persona remove <name>`. ") +

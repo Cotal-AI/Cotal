@@ -394,11 +394,11 @@ const proto = MeshAgent.prototype as unknown as {
     const dmText = await Promise.resolve(dmTool.run(agent, cfgDm, { to: "otto", text: "x" }));
     check(`cotal_dm warns of unconfirmed delivery to a sleeper only (${status})`,
       dmText.text.includes("The recipient is asleep. Delivery is not confirmed.") === (status === "asleep"), dmText.text);
-    // #5490: where the DM went, who can't read it, and when the channel is the better place.
+    // #5490: where the DM went and who can't read it.
     check(
-      `1229:i cotal_dm text for a ${status} recipient says where it went and points shared facts at the channel`,
+      `1229:i cotal_dm text for a ${status} recipient says where it went and that others can't read it`,
       dmText.text.startsWith("Sent to otto.") &&
-        dmText.text.endsWith(`Other agents can't read it. If others could use it, post it on the task's channel.\nmessage_id: ${dmResult.msg.id}`),
+        dmText.text.endsWith(`Other agents can't read it.\nmessage_id: ${dmResult.msg.id}`),
       dmText.text,
     );
     // Only an offline recipient gets the notice of what happens to the stored DM.
@@ -664,11 +664,13 @@ const proto = MeshAgent.prototype as unknown as {
     send.description.startsWith("Post to a channel.") && send.description.includes("You can't post to a pattern such as review.>. To reach several channels, post to each one by name"),
     send.description,
   );
-  // The rehearsal's "Tell bob the build is green" went to a DM on both harnesses until this sentence.
+  // Which of the two a team uses is its own choice, so the text states who can read each.
   const dm = cotalToolSpecs(cfg, "smoke").find((s) => s.name === "cotal_dm")!;
   check(
-    "the cotal_dm description sends a status for a peer to the task's channel with a mention",
-    dm.description.includes("To tell an agent about shared work, such as a status or a result, or anything others could use now or later, post it on the task's channel with cotal_send and mention the agent there."),
+    "the cotal_dm description says who can read a DM and how to reach one agent where others can read it",
+    dm.description.includes("Other agents can't read it.") &&
+      dm.description.includes("To reach one agent and let others read it too, post on a channel with cotal_send and mention the agent there.") &&
+      !dm.description.includes("the task's channel"),
     dm.description,
   );
   // SPEC §4: a live post is at-most-once, so only a durable channel reaches every member, except that a

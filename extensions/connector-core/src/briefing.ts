@@ -2,7 +2,7 @@
  * The briefing: the text every connector hands its agent when a session starts, so an agent is told
  * the same things about working on the mesh whichever harness runs it, and the text is written
  * once. Each connector adds only how a peer message shows up in its model's context; everything
- * else (orient first, mesh tools, feedback, mesh-first, durable runs, where to talk, how to reply, attention)
+ * else (orient first, mesh tools, feedback, peers, durable runs, channels, how to reply, attention)
  * is composed here from the shared sentences in `orientation.ts` and `config.ts`.
  *
  * `docs/agent-briefing.mdx` is generated from this module (`pnpm gen:briefingdoc`) so a reviewer
@@ -46,11 +46,11 @@ export const ATTENTION_GUIDANCE =
   "it quiet (still buffered but pull-only via cotal_inbox; @mentions still wake and inject) or muted (you " +
   "stop receiving it, @mentions included).";
 
-/** Reply etiquette, the same in every harness. When to mention a peer lives with the channel
- *  guidance, where the wake rule is explained. */
+/** What a reply costs, the same in every harness. When a mention wakes a peer is in the channel
+ *  guidance. */
 export const REPLY_ETIQUETTE =
-  "Reply only when a reply is actually needed: a silent acknowledgement is correct, and " +
-  '"agreed/thanks/good point" messages are noise.';
+  "Every message can wake its receiver. Cotal requires no reply, so a message that needs no answer " +
+  "can stay unanswered, and two agents that only confirm or thank each other can keep waking each other.";
 
 /** The briefing for one agent, using the same gated catalog as tool registration. A gateway
  *  passes the tools its server offers and its connection grants. */
@@ -58,7 +58,6 @@ export function briefing(config: AgentConfig, harness: BriefingHarness, offered?
   const arrives = ARRIVES[harness];
   const tools = new Set(cotalToolSpecs(config, harness, undefined, offered).map((spec) => spec.name));
   const meshFirst = tools.has("cotal_spawn") ? MESH_FIRST_STEER :
-    "Keep multi-agent work on the mesh. Use cotal_dm or cotal_anycast to reach a peer so the work stays visible to the user and addressable by peers. " +
     DELEGATION_GUIDANCE;
   const guidance = [
     ORIENTATION_BOOTSTRAP,
@@ -67,7 +66,7 @@ export function briefing(config: AgentConfig, harness: BriefingHarness, offered?
     meshFirst,
     tools.has("cotal_run") ? WORKFLOW_STEER : "Durable workflow runs are not available through this connection.",
     CHANNEL_GUIDANCE,
-    `Other agents coordinate with you here as lateral peers. ${arrives ? `${arrives} ` : ""}${REPLY_GUIDANCE}`,
+    `Other agents here can message you. ${arrives ? `${arrives} ` : ""}${REPLY_GUIDANCE}`,
     ATTENTION_GUIDANCE,
     REPLY_ETIQUETTE,
   ].map((paragraph) => paragraph.split(/(?<=[.!?]) +/).filter((sentence) =>

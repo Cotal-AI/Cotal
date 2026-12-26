@@ -98,20 +98,18 @@ cell("the workflow steer points agents at cotal_run and not cotal run start", ()
   }
 });
 
-// Claude Code loads a tool's description only after picking the tool by name, so this sentence is
-// what an agent reads before it chooses between a post and a DM.
-cell("the channel guidance sends a status for a peer to the shared channel with a mention", () => {
-  assert.ok(
-    CHANNEL_GUIDANCE.includes("When you are asked to tell a peer about shared work, such as a status or a result, post it on the channel you share and mention that peer there."),
-    CHANNEL_GUIDANCE,
-  );
-  assert.ok(CHANNEL_GUIDANCE.includes("Use cotal_dm only for something one peer alone needs"), CHANNEL_GUIDANCE);
+// Claude Code loads a tool's description only after picking the tool by name, so these facts are what
+// an agent reads before it chooses between a post and a DM.
+cell("the channel guidance says who can read a post and a DM, and prescribes neither", () => {
+  assert.ok(CHANNEL_GUIDANCE.includes("A channel post, sent with cotal_send, goes to the agents on that channel."), CHANNEL_GUIDANCE);
+  assert.ok(CHANNEL_GUIDANCE.includes("A cotal_dm goes to one agent, and other agents can't read it."), CHANNEL_GUIDANCE);
+  assert.ok(CHANNEL_GUIDANCE.includes("who reports what, and where, comes from your task, your persona or the person you work for."), CHANNEL_GUIDANCE);
 });
 
 // The manager refuses once for a connector that cannot take it, so the briefing keeps no harness list.
 cell("the briefing says a live post misses an agent that is away, and offers once without a harness list", () => {
   assert.ok(CHANNEL_GUIDANCE.includes("on a live channel, one that is disconnected or busy then misses it, unless the post mentions it by a name only it has and it may read the channel."), CHANNEL_GUIDANCE);
-  assert.ok(MESH_FIRST_STEER.includes("For a single task, cotal_spawn with once: true starts a helper that is stopped when the task ends."), MESH_FIRST_STEER);
+  assert.ok(MESH_FIRST_STEER.includes("A helper started by cotal_spawn with once: true is stopped when its one task ends."), MESH_FIRST_STEER);
   for (const [h, text] of all) assert.ok(!text.includes("Claude Code, jcode, OpenCode or pi"), `${h}: still names the once harnesses`);
 });
 
@@ -123,17 +121,15 @@ cell("every harness states channel retention defaults and operator control", () 
   }
 });
 
-// #6246: David's sentence, as written, right after the sentence on what wakes an agent. The
-// second sentence 0.157.6 shipped is gone: a covering family still delivers the channel's posts, and a
-// mention on a live channel still reaches the agent.
-cell("every harness tells the agent to leave a channel when its task is finished", () => {
-  const sentence =
-    "A post wakes an idle agent unless it set dnd or focus or made the channel quiet. " +
-    "Leave a channel with cotal_leave when its task is finished or your part is done. @mention a peer only when";
-  for (const [h, text] of all) assert.ok(text.includes(sentence) && !text.includes("Its posts then stop waking you"), h);
+// How a team works differs, so the briefing states what a tool does and leaves the choice open.
+cell("no harness is told how its team works", () => {
+  const advice = [/post plans, status/i, /Keep multi-agent work/i, /Leave a channel with/i, /task's channel/i, /channel you work on/i, /silent acknowledgement/i, /lateral peers/i];
+  for (const [h, text] of all) for (const re of advice) assert.doesNotMatch(text, re, h);
+  for (const [h, text] of all)
+    assert.ok(text.includes("A post wakes an idle agent unless it set dnd or focus or made the channel quiet. A mention wakes the agent even in dnd"), h);
 });
 
-cell("every harness carries the reply etiquette", () => {
+cell("every harness says what a reply costs", () => {
   for (const [h, text] of all) assert.ok(text.includes(REPLY_ETIQUETTE), h);
 });
 
@@ -159,7 +155,7 @@ cell("each launched harness says how a peer message arrives, in its own shape", 
 cell("the gateway briefing leaves the arrival sentence out", () => {
   const text = briefing(cfg, "gateway", GATEWAY_TOOLS);
   assert.ok(!text.includes("📨") && !text.includes("<channel"), text);
-  assert.ok(text.includes(`Other agents coordinate with you here as lateral peers. ${REPLY_GUIDANCE}`), text);
+  assert.ok(text.includes(`Other agents here can message you. ${REPLY_GUIDANCE}`), text);
 });
 
 cell("the paragraphs split cleanly on blank lines, so a harness that takes a list gets whole paragraphs", () => {
@@ -171,27 +167,25 @@ cell("the paragraphs split cleanly on blank lines, so a harness that takes a lis
 });
 
 const DELEGATION = [
-  "When you delegate work that someone needs to see, steer, or pick up later, use a Cotal peer.",
-  "Contact an existing peer or start one with cotal_spawn, setting persona.description to one or two lines about what the agent owns, what to send it and who supervises it if applicable.",
-  "For a workflow with handoffs, waits, or approval steps, use cotal_run so it can resume where it stopped.",
-  "Keep private subagents for scratch work inside your own turn.",
-  "If you lack spawn or run, say what's missing instead of silently switching to a private helper.",
+  "Others can see, steer and pick up the work of a Cotal peer, but not the work of a private subagent that your harness runs inside your own turn.",
+  "When you start a peer with cotal_spawn, persona.description is what others read about it: one or two lines about what the agent owns, what to send it and who supervises it if applicable.",
+  "A workflow started with cotal_run keeps its handoffs, waits and approval steps, and resumes where it stopped.",
 ] as const;
 const delegationAuth = { ...cfg, creds: "CREDS" };
 
 cell("the briefing carries the delegation paragraph, and a session lacking spawn or run reads only the sentences that name tools it holds", () => {
   const cases: [string, AgentConfig, readonly number[]][] = [
-    ["spawn and run held", { ...delegationAuth, capabilities: ["spawn", "run"] }, [0, 1, 2, 3, 4]],
-    ["open mesh", cfg, [0, 1, 2, 3, 4]],
-    ["spawn only", { ...delegationAuth, capabilities: ["spawn"] }, [0, 1, 3, 4]],
-    ["run only", { ...delegationAuth, capabilities: ["run"] }, [0, 2, 3, 4]],
-    ["neither held", { ...delegationAuth, capabilities: [] }, [0, 3, 4]],
+    ["spawn and run held", { ...delegationAuth, capabilities: ["spawn", "run"] }, [0, 1, 2]],
+    ["open mesh", cfg, [0, 1, 2]],
+    ["spawn only", { ...delegationAuth, capabilities: ["spawn"] }, [0, 1]],
+    ["run only", { ...delegationAuth, capabilities: ["run"] }, [0, 2]],
+    ["neither held", { ...delegationAuth, capabilities: [] }, [0]],
   ];
   for (const [label, config, kept] of cases) {
     for (const harness of native) {
       const text = briefing(config, harness);
       assert.ok(text.includes(kept.map((i) => DELEGATION[i]).join(" ")), `${label} / ${harness}: the surviving sentences are not in the briefing in order`);
-      for (const i of [0, 1, 2, 3, 4].filter((n) => !kept.includes(n)))
+      for (const i of [0, 1, 2].filter((n) => !kept.includes(n)))
         assert.ok(!text.includes(DELEGATION[i]), `${label} / ${harness}: sentence ${i + 1} should be dropped`);
     }
   }

@@ -8598,7 +8598,7 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
-      "anchor": "`Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "anchor": "`Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it.${dup}`",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
     },
