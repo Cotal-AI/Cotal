@@ -546,16 +546,15 @@ export function personaDir(root: string): string {
  *  convention `<root>/.cotal/agents/<name>.md`. */
 export function agentFilePath(root: string, nameOrPath: string): string {
   if (isAbsolute(nameOrPath)) return nameOrPath;
-  return namesAgentFile(nameOrPath) ? resolve(root, nameOrPath) : join(personaDir(root), `${nameOrPath}.md`);
+  if (nameOrPath.includes("/") || nameOrPath.includes("\\") || nameOrPath.endsWith(".md"))
+    return resolve(root, nameOrPath);
+  return join(personaDir(root), `${nameOrPath}.md`);
 }
 
-const namesAgentFile = (nameOrPath: string): boolean =>
-  isAbsolute(nameOrPath) || nameOrPath.includes("/") || nameOrPath.includes("\\") || nameOrPath.endsWith(".md");
-
-/** The label an agent is enrolled with and listed by: the persona's catalog name, or the agent's own name when
- *  it starts from a file. */
-export function agentEnrollmentLabel(nameOrPath: string, agentName: string): string {
-  return namesAgentFile(nameOrPath) ? agentName : nameOrPath;
+/** The label an agent is enrolled with and listed by: the catalog name `persona` when `path`, the file it was
+ *  read from, is that catalog entry, and otherwise the agent's own name. */
+export function agentEnrollmentLabel(root: string, persona: string, path: string, agentName: string): string {
+  return path === join(personaDir(root), `${persona}.md`) ? persona : agentName;
 }
 
 /** One local persona catalog entry. A malformed file is an error row, not a throw. */

@@ -53,6 +53,14 @@ assert.notEqual(otherInstance.record.actorToken, first.record.actorToken);
 assert.notEqual(otherSpace.record.actorToken, first.record.actorToken);
 
 // A damaged or unreadable record fails closed without overwriting it.
+const intact = JSON.parse((await store.get(first.key))!) as { authority: string };
+for (const damaged of [undefined, null, 123, "", "{broken", "null", JSON.stringify({ ...authority, target: { ...target, label: 123 } })]) {
+  const record = JSON.stringify({ ...intact, authority: damaged });
+  await store.put(first.key, record);
+  await assert.rejects(pendingEnrollment(args), /earlier enrollment with different launch authority/);
+  await assert.rejects(pendingEnrollment({ ...args, authority: null as never }));
+  assert.equal(await store.get(first.key), record);
+}
 await store.put(first.key, "null");
 await assert.rejects(pendingEnrollment(args), /invalid/);
 assert.equal(await store.get(first.key), "null");

@@ -929,7 +929,7 @@ export class SeatStart {
           allowPublish,
           role,
           capabilities,
-          label: agentEnrollmentLabel(ref, name),
+          label: configPath === undefined ? ref : agentEnrollmentLabel(this.config.workspaceRoot, opts.config ?? ref, configPath, name),
           lifecycleUid,
           enrollmentCaller: authenticatedCaller ? { owner: authenticatedCaller.owner, actor: authenticatedCaller.actor } : undefined,
           delegatedIntent: opts.delegatedIntent,

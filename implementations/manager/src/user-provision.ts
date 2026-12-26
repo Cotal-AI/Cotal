@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import {
-  DEFAULT_SERVER, MANAGED_HANDOFF_KIND, assertLifecycleToken, parsePrincipalKey, principalKey,
+  DEFAULT_SERVER, MANAGED_HANDOFF_KIND, assertLifecycleToken, canonicalJson, parsePrincipalKey, principalKey,
   provisionAgentDurables, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures,
   type CleanupFailure, type CotalEndpoint, type EpCaller, type EpErrorCode, type EpErrorDetail,
   type ManagedLifecycleHandoff, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult,
@@ -12,7 +12,7 @@ import {
   type MeshEntry, type UserAuthInfo,
 } from "@cotal-ai/workspace";
 import { caughtEnvelope } from "./turn-relay.js";
-import { pendingEnrollment, sameLaunchAuthority } from "./pending-enrollment.js";
+import { pendingEnrollment, unlabelled } from "./pending-enrollment.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { Manager } from "./manager.js";
@@ -310,7 +310,7 @@ export class UserProvision {
       await secrets.put(agentSecretKeyForFile(staged.actorToken, this.config.space), actorToken);
       await materializeSecretToFile(secrets, agentSecretKeyForFile(staged.actorToken, this.config.space), staged.actorToken);
       const saved = pending?.record.input ?? input;
-      if (!sameLaunchAuthority(saved.target, input.target))
+      if (canonicalJson(unlabelled(saved.target)) !== canonicalJson(unlabelled(input.target)))
         throw new Error(`pending enrollment for "${name}" names different target authority`);
       sent = true;
       // The original observation may have expired, or vanished on a host restart before commit.

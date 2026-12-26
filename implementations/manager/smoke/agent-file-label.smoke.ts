@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EpEnvelopeError, mintLifecycleUid, principalKey, registry, type Connector } from "@cotal-ai/core";
+import { agentEnrollmentLabel, EpEnvelopeError, mintLifecycleUid, principalKey, registry, type Connector } from "@cotal-ai/core";
 import { Manager } from "../src/manager.js";
 
 const root = mkdtempSync(join(tmpdir(), "agent-file-label-")), agents = join(root, ".cotal", "agents"), outside = join(root, "elsewhere");
@@ -14,6 +14,7 @@ for (const dir of [agents, outside]) mkdirSync(dir, { recursive: true });
 const persona = (path: string, name: string) => writeFileSync(path, `---\nname: ${name}\nsubscribe: [general]\nallowSubscribe: [general]\n---\nbody\n`);
 persona(join(outside, "notes.md"), "ada");
 persona(join(agents, "critic.md"), "socrates");
+persona(join(agents, "review.md.md"), "grace");
 
 const connector: Connector = { kind: "connector", name: "label-smoke", requires: ["node"], buildLaunch: () => ({ command: "true", args: [], env: {} }) };
 registry.register(connector);
@@ -37,8 +38,14 @@ try {
   assert.equal(sent.length, 1, JSON.stringify(byPath));
   check("an agent started from a file is enrolled under its name", sent[0]!.target.actor === "ada" && sent[0]!.target.label === "ada", sent[0]);
   check("and the enrollment names the agent only", !/elsewhere|notes/.test(JSON.stringify(sent[0])), sent[0]);
-  await start("critic");
-  check("an agent started from the catalog keeps the persona's name as its label", sent[1]?.target.actor === "socrates" && sent[1].target.label === "critic", sent[1]);
+  const labelled = async (name: string, config?: string) => { sent.length = 0; await start(name, config); return `${sent[0]?.target.actor} ${sent[0]?.target.label}`; };
+  // The file that was read decides, however the start is named.
+  const cases = { "a file under another name": [await labelled("helper", file), "ada ada"], "a catalog persona": [await labelled("critic"), "socrates critic"],
+    "a catalog persona whose own name ends in .md": [await labelled("review.md"), "grace review.md"], "a catalog persona under a name like a file's": [await labelled("notes.md", "critic"), "socrates critic"] };
+  for (const [name, [got, wanted]] of Object.entries(cases)) check(`${name} is enrolled as ${wanted}`, got === wanted, got);
+  // The foreground start reads the same two sources: a file, and a catalog entry.
+  check("a file and a catalog entry of one name are told apart", agentEnrollmentLabel(root, "review.md", join(root, "review.md"), "grace") === "grace"
+    && agentEnrollmentLabel(root, "review.md", join(agents, "review.md.md"), "grace") === "review.md", root);
 } finally { rmSync(root, { recursive: true, force: true }); }
 console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells - failed} failed=${failed}`);
 process.exit(failed ? 1 : 0);
