@@ -1512,7 +1512,7 @@ into the mesh. It **forks**: Claude mints a *new* session id from that transcrip
 (`--resume <id> --fork-session`), so the meshed agent gets its own session and the
 original is untouched.
 
-The local saved-session picker on Linux with Claude Code 2.1.332 or 2.1.333 lists sessions with transcripts
+The local saved-session picker on Linux with Claude Code 2.1.332 or later lists sessions with transcripts
 up to 4 MiB from a project store writable only by the host user. On a system that gives every user a
 private group, such as Ubuntu, Claude Code makes that folder writable by the group. The Manager accepts
 it when the group is the user's own private group and the folder has no extended access list. The same
@@ -1522,6 +1522,8 @@ approved directory, store and revision, then creates the
 new native fork before any model turn. If the source changed before copying, list it again.
 Manager recovery reopens that fork, including one that never took a turn. A missing or replaced
 copy is refused without forking the original again.
+The picker reads a later Claude Code release's store the way it reads 2.1.332's. If a release keeps its
+conversations somewhere else, the list shows only what is left in the old place.
 
 On Linux, the picker can also fork a running managed Claude Code seat's current session into a new
 agent. The seat reads its transcript, 2 MiB at most, only between two answers from its command mod
