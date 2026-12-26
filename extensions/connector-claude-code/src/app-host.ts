@@ -336,7 +336,9 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (selection === undefined && watched.selection !== undefined) { selection = watched.selection; suggest = watched.suggest === true; }
     }
     const prior = context ? [...held].find(([, h]) => h.session === context) : undefined;
-    if (prior && !prior[1].stopped) throw alreadyConnected("this native conversation", prior[1].conn);
+    // With several conversations bound, only the caller's own argument says which one asks, so none is named.
+    if (prior && !prior[1].stopped) throw bindings.size === 1 ? alreadyConnected("this native conversation", prior[1].conn)
+      : new Error("this native conversation already has a connection; disconnect it before connecting again");
     // Retry the stopped connection's original cleanup without turning release into retirement.
     if (prior) await close(prior[0], !prior[1].retireRequested);
     const previous = context ? pending.get(context) : undefined;

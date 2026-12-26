@@ -103,6 +103,19 @@ process.exitCode = 1;
     assert.ok(again.isError && again.text.includes('already has a connection as "interrupted_probe" in space "demo"'), again.text);
     const id = /connection_id ([0-9a-f-]{36})/.exec(again.text)?.[1];
     assert.equal(interrupted.sessionFor(id ?? ""), session, "the refusal names this conversation's own connection");
+    // A person renames the agent: the refusal says the name others see now.
+    const { agent: connected } = (await interrupted.find("local", id!))!;
+    await (connected as unknown as { ep: { setCardName(name: string): Promise<void> } }).ep.setCardName("reviewer");
+    const renamed = await tools.get("cotal_connect")!.call({ name: "interrupted_probe" }, {});
+    assert.ok(renamed.isError && renamed.text.includes('already has a connection as "reviewer" in space "demo"'), renamed.text);
+    console.log("  ✓ after a rename the refusal says the agent's current name");
+    // With a second conversation bound, `context` is only what the caller says.
+    const other = "native-second-session", otherTranscript = join(root, `${other}.jsonl`);
+    writeFileSync(otherTranscript, "");
+    await interrupted.nativeEvent({ session_id: other, hook_event_name: "SessionStart", transcript_path: otherTranscript });
+    await assert.rejects(interrupted.open("local", "second_probe", session),
+      { message: "this native conversation already has a connection; disconnect it before connecting again" });
+    console.log("  ✓ with two conversations bound the refusal names no connection");
     const left = await tools.get("cotal_disconnect")!.call({ connection_id: id }, {});
     assert.ok(!left.isError && left.text.includes(`Disconnected ${id}`), left.text);
     console.log("  ✓ after an interrupted cotal_connect the next call names the connection, and the conversation can disconnect it");

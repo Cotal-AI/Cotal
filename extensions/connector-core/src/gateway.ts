@@ -53,8 +53,8 @@ export class NameTaken extends Error {
 
 /** Refuses a second connection and names the one this conversation has. It may never have seen that id: an
  *  interrupted `cotal_connect` finishes without a reader. Only for a host that knows which conversation asks. */
-export function alreadyConnected(who: string, { id, config }: GatewayConnection): Error {
-  return new Error(`${who} already has a connection as ${JSON.stringify(config.name)} in space ${JSON.stringify(config.space)}, with connection_id ${id}. ` +
+export function alreadyConnected(who: string, { id, agent, config }: GatewayConnection): Error {
+  return new Error(`${who} already has a connection as ${JSON.stringify(agent.displayName)} in space ${JSON.stringify(config.space)}, with connection_id ${id}. ` +
     "Use that connection_id, or pass it to cotal_disconnect before connecting again");
 }
 
