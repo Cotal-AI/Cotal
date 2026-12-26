@@ -1,0 +1,24 @@
+name: Published setups with Defender on (trial)
+on:
+  push:
+    branches: ['lane/probe-setup-with-defender']
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  setups:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: foreach ($v in '0.232.1','0.233.0','0.234.0') { gh release download "v$v" -R "$env:GITHUB_REPOSITORY" -p "Cotal_${v}_x64-setup.exe" -D "$env:RUNNER_TEMP/setups"; if ($LASTEXITCODE -ne 0) { throw $v } }
+      - shell: pwsh
+        run: ./defender.ps1 -Folder "$env:RUNNER_TEMP/setups" -Versions '0.232.1','0.233.0','0.234.0'
