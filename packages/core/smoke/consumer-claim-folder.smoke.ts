@@ -18,9 +18,12 @@ if (process.platform !== "linux") {
   const folder = `/tmp/cotal-consumers-${uid}`;
   let found = { uid, mode: 0o700 };
   const realLstat = fs.lstatSync, realMkdir = fs.mkdirSync;
-  const lstat = mock.method(fs, "lstatSync", (path: fs.PathLike, ...rest: unknown[]) => String(path) === folder
-    ? { uid: found.uid, mode: 0o040000 | found.mode, isDirectory: () => true, isSymbolicLink: () => false }
-    : Reflect.apply(realLstat, fs, [path, ...rest]));
+  const lstat = mock.method(fs, "lstatSync", (path: fs.PathLike, ...rest: unknown[]) => {
+    if (String(path) === folder) return { uid: found.uid, mode: 0o040000 | found.mode, isDirectory: () => true, isSymbolicLink: () => false };
+    // The stand-in folder is empty, whatever this computer's real one holds.
+    if (String(path).startsWith(`${folder}/`)) throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+    return Reflect.apply(realLstat, fs, [path, ...rest]);
+  });
   const mkdir = mock.method(fs, "mkdirSync", (path: fs.PathLike, ...rest: unknown[]) => String(path) === folder
     ? undefined : Reflect.apply(realMkdir, fs, [path, ...rest]));
   syncBuiltinESMExports();
