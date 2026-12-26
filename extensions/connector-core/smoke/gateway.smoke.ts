@@ -527,10 +527,10 @@ async function checkSpawnTextOnGateway(client: Client, name: string, withEndpoin
   const model = { name: "helper", id: "local.helper", pinAudit: { requested: "test-model", error: "timeout" } };
   const cases: { label: string; reply: Awaited<ReturnType<MeshAgent["spawn"]>>; withInvoke: string; withoutInvoke: string; once?: boolean }[] = [
     { label: "unknown submission", reply: { ok: false, outcome: "unknown", data: { goalId: "goal", submissionUnknown: true } },
-      withInvoke: `Next: ${invoke} as this same caller, or inspect 'ps'/'inspect'.`,
+      withInvoke: `Next: ${invoke} as this same caller.`,
       withoutInvoke: "Check the roster for the seat or ask the operator to check the manager." },
     { label: "accepted with unknown outcome", reply: { ok: false, outcome: "unknown", data: { goalId: "goal" } },
-      withInvoke: "Inspect 'ps'/'inspect' or read manager goal-result for this goal as the same caller.",
+      withInvoke: `Read the outcome with ${invoke} as this same caller.`,
       withoutInvoke: "Check the roster for the seat or ask the operator to check the manager." },
     { label: "pin audit while starting", reply: { ok: false, code: "uncertain", data: model },
       withInvoke: "To check on it, inspect it with cotal_invoke on the manager endpoint rather than spawning with different options.",
