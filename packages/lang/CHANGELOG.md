@@ -1,5 +1,9 @@
 # @cotal-ai/lang
 
+## 0.234.0
+
+No changes in this release.
+
 ## 0.233.0
 
 ### Patch Changes

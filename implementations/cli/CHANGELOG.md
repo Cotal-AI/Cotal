@@ -1,5 +1,20 @@
 # @cotal-ai/cli
 
+## 0.234.0
+
+### Patch Changes
+
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+- a5da701: `cotal auth mint --replace` now also gives its warnings about the replaced credential when the new file is in place and confirmed but a later step failed. Before, that partial result did not say that the key of an old credential with no expiry was not revoked, or which key it is.
+- Updated dependencies [fd4f16e]
+- Updated dependencies [026ce86]
+- Updated dependencies [0dfd0fd]
+- Updated dependencies [d5f1bfd]
+  - @cotal-ai/workspace@0.234.0
+  - @cotal-ai/core@0.234.0
+  - @cotal-ai/owner-session@0.234.0
+  - @cotal-ai/seat@0.234.0
+
 ## 0.233.0
 
 ### Minor Changes

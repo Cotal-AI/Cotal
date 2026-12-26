@@ -1,5 +1,13 @@
 # @cotal-ai/core
 
+## 0.234.0
+
+### Patch Changes
+
+- 026ce86: Agents now read waiting messages in smaller batches. This helps them start reliably on slower connections when many messages are waiting. A message too large for a batch is read on its own.
+- 0dfd0fd: A workflow run whose journal has lost a record gets that as the reason in more cases. When a journal read has waited 20 seconds without a new record, it asks the broker what it has delivered. If at least one record arrived and none is outstanding, the read ends with an error about missing records, which names the first one where it can tell, and not with a client timeout. If reading the journal times out before a resume is activated, the attempt is reported as released and not as failed: nothing was written, and the program did not run in it. A read that failed keeps its own reason when its consumer cannot be removed afterwards.
+- d5f1bfd: One damaged workflow journal no longer keeps a restarted manager from taking back the other runs. The manager reads each run's journal before it takes any run back. A run with a record missing before the last one, or with a record that is not a journal record in a format the manager knows, now stays parked and is named in the manager's log. Before, the first such journal ended the whole scan on every start, and none of the running workflows continued.
+
 ## 0.233.0
 
 ### Minor Changes
