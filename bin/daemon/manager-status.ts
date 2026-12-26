@@ -39,9 +39,11 @@ export function installableApplications({ connectors = [] }: Pick<HostedManager,
 /** What setup says last on a computer where no agent app runs yet. */
 export const noAgentAppYet = (apps: readonly string[]): string => `no agent app runs here yet; install ${apps.join(" or ") || "one"} and make sure it runs in this terminal, then run the same setup command again`;
 
-/** Start a Manager that waits for its next try now, as its timer would. Undefined where none waits. */
+/** Start a Manager that waits for its next try now, as its timer would. Where its timer or another request was first, this is the start
+ *  they began. Undefined where there is neither, as in a space that was turned off meanwhile. */
 export function startWaitingHost(l: Live | undefined, launch: (l: Live) => Promise<HostedManager>): Promise<HostedManager> | undefined {
-  if (!l?.timer || l.retryAt === undefined || l.stopping || l.view.state !== "restarting") return undefined;
+  if (!l || l.stopping) return undefined;
+  if (l.starting || !l.timer || l.retryAt === undefined || l.view.state !== "restarting") return l.starting;
   clearTimeout(l.timer);
   l.timer = undefined;
   return l.starting = launch(l);

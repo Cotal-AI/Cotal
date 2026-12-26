@@ -39,6 +39,7 @@ async function fixture(home: string, version: number, waiting: boolean) {
   };
   const noop = () => {};
   const launchedSpaces: string[] = [];
+  let turnedOff = false;
   const worker = await createDaemonWorker(DAEMON_OWNER_PROTOCOLS, {
     opts: { paths: { socket: join(home, "daemon.sock"), lock: join(home, "daemon.lock"), state: home }, sessionDir: home, version: "1.0.0" }, machineHome: home,
     services, counters, diskFull: createDiskFullState(noop), notifyStatusWatchers: noop,
@@ -47,8 +48,8 @@ async function fixture(home: string, version: number, waiting: boolean) {
       async resume() { bootEntered.resolve(); await boot.promise; },
       async start(space) { launchedSpaces.push(space); return { ...await running.promise, space }; },
       ...(waiting ? {
-        status: (space: string): HostedManager => ({ space, state: "restarting", restarts: 1, nextTryAt: new Date(Date.now() + 30_000).toISOString() }),
-        async startWaiting(space: string) { launchedSpaces.push(space); return { ...await running.promise, space }; },
+        status: (space: string): HostedManager => turnedOff ? { space, state: "stopped", restarts: 0 } : { space, state: "restarting", restarts: 1, nextTryAt: new Date(Date.now() + 30_000).toISOString() },
+        startWaiting(space: string) { if (turnedOff) return undefined; launchedSpaces.push(space); return running.promise.then(answer => ({ ...answer, space })); },
       } : {}),
     }),
   });
@@ -90,6 +91,7 @@ async function fixture(home: string, version: number, waiting: boolean) {
   const answer: HostedManager = { space: "alpha", state: "answering", restarts: 0 };
   return { start, replies, counters, decisions, launches: () => launchedSpaces.length, launchedSpaces, boot, running, answer, worker, route,
     advanceClock(ms: number) { now += ms; },
+    turnOff() { turnedOff = true; },
     atAdmission(deliver: typeof deliverAtHead) { deliverAtHead = deliver; }, async close() {
     boot.resolve(); running.resolve(answer);
     await worker.settled();
@@ -276,6 +278,15 @@ await cell(async run => {
   run.running.resolve(run.answer);
   await flush();
   assert.deepEqual(run.replies, [{ v: DAEMON_PROTOCOL_VERSION, id: "start", ok: true, result: run.answer }]);
+}, MANAGER_START_ADMISSION_PROTOCOL, true, true);
+
+// Somebody turned the space off while the owner was asked about this start.
+await cell(async run => {
+  run.atAdmission(deliver => { run.turnOff(); deliver(); });
+  run.start();
+  await flush();
+  assert.deepEqual([run.decisions, run.launches()], [[true], 0], "a start that was asked for before that starts nothing any more");
+  assert.deepEqual(run.replies, [{ v: DAEMON_PROTOCOL_VERSION, id: "start", ok: true, result: { space: "alpha", state: "stopped", restarts: 0 } }]);
 }, MANAGER_START_ADMISSION_PROTOCOL, true, true);
 
 async function socketDisconnectCell(run: Awaited<ReturnType<typeof fixture>>, inProcess: boolean): Promise<void> {

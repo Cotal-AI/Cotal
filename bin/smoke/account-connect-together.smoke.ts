@@ -3,7 +3,7 @@
  *  a stub Manager is asked for. The others start a real hosted Manager whose child never gets ready, or ends by itself. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -52,6 +52,7 @@ let checks = 0;
 const ok = (name: string) => { checks++; console.log(`ok   ${name}`); };
 const { createAccountReconciler } = await import("../daemon/account-reconcile.js");
 const { createHostedManagers } = await import("../daemon/manager.js");
+const { daemonManagerIntentFile } = await import("../daemon/manager-withdrawal.js");
 const { serviceRequest } = await import("../daemon/service-request.js");
 let real: ReturnType<typeof createHostedManagers> | undefined;
 try {
@@ -95,6 +96,7 @@ try {
   assert.equal(result.state, "disconnected", JSON.stringify(result));
   assert.ok(took < 30_000, `it took ${Math.round(took)} ms, and the start itself would have gone on for 90 s`);
   assert.deepEqual([managers.hasLiveChild("stuck"), managers.status("stuck").state], [false, "stopped"]);
+  assert.deepEqual([managers.startWaiting("stuck"), managers.hasLiveChild("stuck"), existsSync(daemonManagerIntentFile("stuck", home))], [undefined, false, false], "a press on Try now that comes after that starts nothing and doesn't turn it on again");
   ok("a space that is still connecting is taken off without waiting for its start");
   const removed = reconciler.view().find(item => item.space === "stuck");
   assert.deepEqual([removed?.observed, removed?.lastRefusal], ["removed on this computer", undefined], JSON.stringify(removed));
@@ -105,8 +107,9 @@ try {
   assert.ok(await until(() => wait() > 5_000, 60_000), `the wait before the next try grows: ${JSON.stringify(managers.status("ends"))}`);
   const waited = managers.status("ends"), left = wait(), pressed = performance.now(), now = managers.startWaiting("ends");
   assert.ok(now, "it waits, so it can start");
-  assert.equal(managers.startWaiting("ends"), undefined, "a second press starts nothing more");
-  const next = await now;
+  const second = managers.startWaiting("ends");
+  assert.ok(second, "a second press waits for the same start");
+  const [next] = await Promise.all([now, second]);
   assert.ok(performance.now() - pressed < left, "it did not wait for its time");
   assert.equal(next.exitsInARow, waited.exitsInARow! + 1, "one start more has ended");
   ok("a space that waits for its next try starts at once when somebody asks");
