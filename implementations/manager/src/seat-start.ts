@@ -1296,7 +1296,7 @@ export class SeatStart {
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
         if (startup !== "confirmed") {
           const watch = { ready: "opened its input screen without the prompt", failed: "failed", exited: "saw the seat exit", pending: "had not ended" }[startup];
-          const error = `${name} joined, but ${connector.onceNeedsConfirmed}: its startup watch ${watch}, so it cannot take a once task and does not keep running. To run the task anyway, start the agent without \`once\`, with the task in its first prompt.`;
+          const error = `${name} joined, but ${connector.onceNeedsConfirmed}: its startup watch ${watch}, so it cannot take a once task and does not keep running`;
           this.watchExit(managed);
           this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
           await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });

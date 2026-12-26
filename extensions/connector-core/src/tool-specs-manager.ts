@@ -290,7 +290,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           .string()
           .optional()
           .describe(
-            "Optional role for the new peer (e.g. worker, reviewer); overrides the persona's role. A role of `manager` requires the helper to hold `spawn`, from `persona.capabilities` or its catalog file: a seat that presents as a manager but cannot spawn is refused at spawn time. You can hand on `spawn` only if you hold it. On a mesh that checks grants, you can hand on only your own role or one you hold as the `role:<name>` capability, so leave this out unless role requests must reach the peer.",
+            "Optional role for the new peer (e.g. worker, reviewer); overrides the persona's role. A role of `manager` requires the helper to hold `spawn`, from `persona.capabilities` or its catalog file: a seat that presents as a manager but cannot spawn is refused at spawn time. You can hand on `spawn` only if you hold it. On a mesh that checks grants, you can hand on a role only if you hold it as the `role:<name>` capability; on a static mesh your own role works too. Leave this out unless role requests must reach the peer.",
           ),
         agent: z
           .string()
