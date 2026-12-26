@@ -360,7 +360,7 @@ export class SessionRecovery {
     restart.crashes = restart.crashes.filter((at) => now - at < windowMs);
     restart.crashes.push(now);
     if (restart.crashes.length > limit) {
-      console.error(`! ${a.name}: ${supervised ? "supervised" : "Pi"} crash loop (${restart.crashes.length} crashes in ${windowMs / 1000}s) - retiring the managed seat`);
+      console.error(`! ${a.name}: ${supervised ? "supervised " : ""}crash loop (${restart.crashes.length} crashes in ${windowMs / 1000}s) - retiring the managed seat`);
       restart.armed = false;
       this.deps.freeSlot(a, true, supervised ? "supervise-crash-loop" : "pi-crash-loop");
       this.deps.reapChildrenOf(this.deps.managedPrincipal(a));

@@ -292,8 +292,12 @@ writeFileSync(statePath, JSON.stringify({ version: 1, sessionId, status: "runnin
 }
 
 // Fourth crash in the rolling window is a loop: no fourth spawn and normal terminal cleanup runs.
+const errors: string[] = [], print = console.error;
+console.error = (...args: unknown[]) => { errors.push(args.join(" ")); print(...args); };
 handles.at(-1)!.crash();
 await waitFor(() => !agents.has(managed.name), "crash-loop retirement");
+console.error = print;
+check(errors.some((line) => line.startsWith("! pi-seat: crash loop (4 crashes in ")), "the log names the crash loop and no agent program");
 check(spawnedOpts.length === 3, "the fourth crash starts no replacement process");
 check(!agents.has(managed.name), "crash-loop exhaustion retires the seat");
 check(!existsSync(statePath), "terminal cleanup removes the managed session-state carrier");
