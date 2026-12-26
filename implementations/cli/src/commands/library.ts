@@ -52,6 +52,6 @@ async function library(args: ParsedArgs): Promise<void> {
 export const libraryCommand: Command = {
   kind: "command", name: "library", group: "Agents", summary: "Find and manage local skill packages",
   prepareMeshTarget: false, reads: true, outputs: ["json", "plain"], flags: [jsonFlag, plainFlag], positionals: "[<command> …]",
-  subcommands: modes.map(({ name, summary, ...mode }) => ({ name, summary, usage: `cotal library ${name}${"positionals" in mode ? ` ${mode.positionals}` : ""}`, outputs: ["json", "plain"], reads: true })),
+  subcommands: modes.map(({ name, summary, ...mode }) => ({ name, summary, flagNames: [jsonFlag.name, plainFlag.name], usage: `cotal library ${name}${"positionals" in mode ? ` ${mode.positionals}` : ""}`, outputs: ["json", "plain"], reads: true })),
   run: library,
 };
