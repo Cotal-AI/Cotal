@@ -1,0 +1,3 @@
+# A history read whose connection breaks after the broker has sent the posts: a join, a recall and a stored copy say that
+# they are not complete, and each is whole when it is asked again. Live-broker only: the posts are lost on its connection.
+smoke:history-cut-link:live

@@ -1320,6 +1320,7 @@
     "smoke:history-limit": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/history-limit.smoke.ts",
     "smoke:inbox-backlog:live": "tsx packages/core/smoke/inbox-backlog.smoke.ts",
     "smoke:pull-window:live": "tsx packages/core/smoke/pull-window.smoke.ts",
+    "smoke:history-cut-link:live": "tsx packages/core/smoke/history-cut-link.smoke.ts",
     "smoke:history-slow-reader:live": "tsx packages/core/smoke/history-slow-reader.smoke.ts",
     "smoke:history-slow-link": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/history-slow-link.smoke.ts",
     "smoke:docs-ext-read": "pnpm --filter cotal-ai... build && tsx bin/smoke/docs-ext-read.smoke.ts",

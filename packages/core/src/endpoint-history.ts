@@ -14,7 +14,7 @@ import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
-import { pullWindow } from "./pull-window.js";
+import { Arrivals, pullWindow } from "./pull-window.js";
 
 type ChatHistoryRead = { untilSeq?: number; limit?: number; visitPage?: (page: readonly JsMsg[]) => Promise<void>; active?: () => boolean };
 type ReplayFilter = { channel: string; subject: string; frontier: number; since: number };
@@ -1098,13 +1098,14 @@ export class EndpointHistory {
           : { deliver_policy: DeliverPolicy.Last }),
     });
     try {
-      const consumer = await js.consumers.get(stream, name);
+      const consumer = await js.consumers.get(stream, name), arrivals = new Arrivals();
       let pending = (await consumer.info()).num_pending;
       while (pending > 0 && (opts.active?.() ?? true)) {
         let got = 0, held = 0;
         const page: JsMsg[] = opts.visitPage ? [] : out;
         try {
           for await (const m of pullWindow(nc, consumer, pending, 5_000)) {
+            arrivals.take(m);
             got++;
             held = m.info.pending;
             if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) return out;
@@ -1120,22 +1121,17 @@ export class EndpointHistory {
           if (page.length && opts.visitPage) await opts.visitPage(page);
         }
         if (got === 0) {
-          if (stream !== chatStream(this.identity.space)) {
-            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-            const current = (await consumer.info()).num_pending;
-            if (current === 0) break;
-            if (current >= pending)
-              throw new Error("plugin channel history read ended before the requested window was complete");
-            pending = current;
-            continue;
-          }
-          if (opts.visitPage) {
-            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-            // Retention can remove rows from the pending snapshot. An empty page alone does not
-            // establish this, since a pull can also time out while the connection recovers.
-            if ((await consumer.info()).num_pending > 0) throw new Error("channel history pull ended with pending messages");
-          }
-          break; // retention may have removed pending rows
+          if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
+          // Retention can remove rows from the pending snapshot. An empty page alone does not
+          // establish this, since a pull can also time out while the connection recovers.
+          const info = await consumer.info(), current = info.num_pending;
+          arrivals.complete(info);
+          if (current === 0) break;
+          if (stream === chatStream(this.identity.space)) throw new Error("channel history pull ended with pending messages");
+          if (current >= pending)
+            throw new Error("plugin channel history read ended before the requested window was complete");
+          pending = current;
+          continue;
         }
         // The broker's own count with the last message leaves out rows retention removed meanwhile.
         pending = Math.min(pending - got, held);
@@ -1311,7 +1307,7 @@ export class EndpointHistory {
     try {
       raw = await this.collectHistory(subject, { seq: sinceSeq + 1 }, {}, route.stream);
     } catch (e) {
-      this.deps.emit("error", e as Error);
+      this.deps.emitReplayError(e as Error);
       if (isPermissionDenied(e)) throw e;
       return { messages: [], seqs: [], dropped: true, unanswered: true };
     }
@@ -1379,7 +1375,7 @@ export class EndpointHistory {
         : raw.some((sm, i) => !Number.isSafeInteger(sm.seq) || sm.seq !== sinceSeq + 1 + i);
     } catch (e) {
       // Completeness could not be read, so the read is reported as unanswered: nothing settles on it.
-      this.deps.emit("error", e as Error);
+      this.deps.emitReplayError(e as Error);
       if (isPermissionDenied(e)) throw e;
       return { messages: [], seqs: [], dropped: true, unanswered: true };
     }
