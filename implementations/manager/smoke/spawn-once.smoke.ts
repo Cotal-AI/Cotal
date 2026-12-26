@@ -503,7 +503,7 @@ try {
   const c2 = await spawnOnce({ agent: "once-confirm-stub", prompt: "no prompt", once: {} }, c2Id);
   const r2 = await resultOf(taskOf(c2.id), 20_000);
   check("a startup that opened its input screen without the prompt fails, saying why",
-    c2.terminal?.state === "failed" && errorOf(c2.terminal) === `${c2.name} joined, but its startup did not show the channel: its startup watch opened its input screen without the prompt, so it cannot take a once task`, c2.terminal);
+    c2.terminal?.state === "failed" && errorOf(c2.terminal) === `${c2.name} joined, but its startup did not show the channel: its startup watch opened its input screen without the prompt, so it cannot take a once task and does not keep running`, c2.terminal);
   check("...and names one cause, that the startup was not confirmed", causesOf(c2.terminal) === "startup-not-confirmed", c2.terminal?.data);
   check("...its task, never served, is cancelled `launch-failed`, and its seat is gone with its debt cleared",
     r2?.state === "cancelled" && reasonOf(r2) === "launch-failed" && !opened.includes(taskOf(c2.id))
@@ -533,7 +533,7 @@ try {
   const silentTerm = await resultOf(silentId, 45_000);
   const rSilent = await resultOf(taskOf(silentId), 10_000);
   check("a prompt answered with no notice after it fails the spawn at the notice's bound, saying why",
-    silentTerm?.state === "failed" && errorOf(silentTerm) === `${silentName} joined, but its startup did not show the channel: its startup watch failed, so it cannot take a once task`, silentTerm);
+    silentTerm?.state === "failed" && errorOf(silentTerm) === `${silentName} joined, but its startup did not show the channel: its startup watch failed, so it cannot take a once task and does not keep running`, silentTerm);
   check("...and names one cause, that the startup was not confirmed", causesOf(silentTerm) === "startup-not-confirmed", silentTerm?.data);
   check("...its task, never served, is cancelled `launch-failed` though its seat's exit landed first, and its seat is gone",
     rSilent?.state === "cancelled" && reasonOf(rSilent) === "launch-failed" && !opened.includes(taskOf(silentId))

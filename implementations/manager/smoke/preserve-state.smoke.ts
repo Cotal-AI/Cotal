@@ -1807,6 +1807,17 @@ let openInventory: ManagerResumeAgent;
     check(`a cut right after the recovery ended (${end}) closes the fence at once`, state === "preserving", state);
     await preparing;
   }
+  {
+    const held = gate(), { manager, handles, retired, sweep } = recovering({ reap: held.wait });
+    const sweeping = sweep();
+    await held.reached;
+    const stopping = manager.stop().then(() => undefined, (error: Error) => error.message);
+    held.open();
+    await sweeping;
+    const failure = await stopping;
+    check("a manager that is stopped during the startup recovery leaves the seats it did not start to the next one", failure === undefined && handles.size === 0 && retired.length === 0 && seats.every(({ name }) => recordKept(name)),
+      { failure, started: [...handles.keys()], retired, kept: seats.map(({ name }) => recordKept(name)) });
+  }
   for (const { name } of seats) rmSync(seatRecordPath(root, "preserve-smoke", name), { force: true });
 }
 

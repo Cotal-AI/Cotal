@@ -34,6 +34,7 @@ import { readLatestRelease } from "./desktop-latest.js";
 import { adoptInstallerCommands, adoptNativeInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
 import { cancelServiceChange, desktopAppRequest } from "./desktop-app-routing.js";
+import { fullAccessFrame, parseFullAccessRequest, type FullAccessRequest } from "./desktop-full-access.js";
 import { withServiceChange } from "./agent-app-admission.js";
 import { cancelled, isCancelled, pause, stopIfCancelled } from "./cancelled.js";
 
@@ -67,6 +68,7 @@ export type DesktopRequest =
   | { readonly op: "repair-plan"; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "agent-app-sign-in-cancel"; readonly attempt: string }
+  | FullAccessRequest
   | AgentAppRequest;
 
 /** The app's report of an update handing the service over: the version and the deadline (epoch ms) its native code set. */
@@ -93,6 +95,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (Object.keys(o).length !== 3 || typeof o.idp !== "string" || o.idp.length > 2048 || !isFileAccessTargets(o.targets)) throw new Error("invalid file access repair");
     return { op: o.op, idp: normalizeIdpUrl(o.idp), targets: o.targets };
   }
+  if (o.op === "full-access") return parseFullAccessRequest(o);
   if (o.op === "about") {
     if (Object.keys(o).some(key => !["op", "ownership"].includes(key)) || (o.ownership !== undefined && typeof o.ownership !== "boolean")) throw new Error("invalid about request");
     return { op: "about", ...(o.ownership === true ? { ownership: true } : {}) };
@@ -265,6 +268,8 @@ interface DesktopBridgeOptions extends Pick<QueryOptions, "peerUid" | "peerPid">
   readonly version: string;
   /** Resolve only for a valid request that needs the daemon, inside the framed error boundary. */
   readonly resolveTarget: () => { readonly paths: QueryOptions["paths"]; readonly home?: string };
+  /** The daemon that was named in the call, as it was written. */
+  readonly daemonHome?: string;
   readonly input?: Readable;
   readonly output?: Writable;
   /** Test hook: how often a watch asks whether the service still answers, and how long it waits for that answer. */
@@ -1028,6 +1033,11 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     stopIfCancelled(signal);
     if (req.op === "update-policy") {
       emit(updatePolicyFrame(req));
+      return;
+    }
+    if (req.op === "full-access") {
+      emit(opts.daemonHome === undefined ? fullAccessFrame(req)
+        : { v: 1, event: "result", ok: false, error: { code: "USAGE_INVALID", message: "This choice is kept in the Cotal folder and not by one background service, so it takes no --daemon-home." } });
       return;
     }
     if (req.op === "about") {

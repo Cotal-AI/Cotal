@@ -2,7 +2,7 @@ import { rejectionText } from "@cotal-ai/core";
 import type { AttachSession } from "@cotal-ai/core";
 import Headless from "@xterm/headless";
 import type { Manager } from "./manager.js";
-import { goneAppCopy } from "./harness-resolution.js";
+import { goneAppCopy, type AppCopy } from "./harness-resolution.js";
 import { exitProof, pollProvedExit, watchProvedExit } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -69,9 +69,9 @@ export class ReadinessWait {
    *  exit either races presence-vs-backstop only.
    *  A launch that waits for the operator at `opts.operator`, a screen its connector names, is ready once a
    *  process this runtime owns has run for {@link OPERATOR_READINESS_MS} without exiting. An uncertain verdict
-   *  says whether a process this runtime owns is still running. `opts.appCopy` is the program inside the Claude
+   *  says whether a process this runtime owns is still running. `opts.appCopy` is the program inside a desktop
    *  app that this launch runs, and an exit says when it is gone ({@link goneAppCopy}). */
-  async awaitReadiness(a: ManagedAgent, readinessTimeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number; operator?: string; appCopy?: string } = {}): Promise<{ ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string }> {
+  async awaitReadiness(a: ManagedAgent, readinessTimeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number; operator?: string; appCopy?: AppCopy } = {}): Promise<{ ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string }> {
     let session: AttachSession | undefined;
     try {
       session = a.handle.attach();

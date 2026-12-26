@@ -90,6 +90,14 @@ test("a sign-in nobody saw the end of is looked at and not started again", async
   operations.again(KEY);
   await settle();
   assert.deepEqual([it.state(KEY), it.sent("login").length], [undefined, 1]);
+  it.replies.login = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await accounts.signIn(CLOUD);
+  it.replies.spaces = undefined;
+  operations.again(KEY);
+  await settle();
+  operations.end(KEY);
+  await settle();
+  assert.deepEqual([it.last("spaces").body, it.last("spaces").stopped, it.state(KEY), it.sent("login").length], [{ op: "spaces", refresh: false }, true, undefined, 2], "Cancel ends its look at the spaces too");
 });
 
 test("a browser that does not open is said, and its page stays to open again", async context => {
@@ -158,6 +166,12 @@ test("keeping the account asks for nothing, and Cancel ends the check", async co
   await settle();
   assert.equal(it.last("logout-review").stopped, true);
   assert.deepEqual([accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [{}, {}, undefined]);
+  void accounts.askSignOut(CLOUD);
+  await settle();
+  it.last("logout-review").answer(review());
+  operations.end(KEY);
+  await settle();
+  assert.deepEqual([accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [{}, {}, undefined], "also when the answer is there already");
 });
 
 test("when other agents run by then, signing out asks again and stops nothing", async context => {
@@ -231,6 +245,17 @@ test("every space of an account goes after one question, and the sign-in stays",
   ], "one after the other, each only while it is this account's");
   assert.deepEqual([it.sent("logout"), accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [[], {}, {}, undefined]);
   assert.equal(it.app.window.get().notices.at(-1)?.text, "Acme Research and Launch week are off on this computer. You're still signed in to Cotal Cloud.");
+});
+
+test("a cancelled look at an account's spaces asks nothing, also when its last answer is there already", async context => {
+  const it = await withTwo(context), { accounts, operations } = it.app;
+  it.replies["service-disconnect-review"] = request => request.space === "acme" ? agentsOf("acme", "writer") : undefined;
+  void accounts.askSpaces(CLOUD);
+  await settle();
+  it.last("service-disconnect-review").answer(agentsOf("launch"));
+  operations.end(KEY);
+  await settle();
+  assert.deepEqual([asked(it), it.state(KEY), it.sent("service-disconnect-review").length], [undefined, undefined, 2]);
 });
 
 test("agents that started meanwhile are asked about before anything else goes", async context => {

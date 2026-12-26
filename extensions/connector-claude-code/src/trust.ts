@@ -19,8 +19,8 @@ export const CLAUDE_WORKSPACE_TRUST_REPLIES: readonly StartupReply[] = Object.fr
 export const CLAUDE_READY_TEXTS: readonly string[] = Object.freeze(["(shift+tab to cycle)", "? for shortcuts", "manual mode on"]);
 
 /** Screens Claude shows before its input screen that only its user may answer: the first-run text
- * style picker, the login method choice, the Bypass Permissions warning, the Auto preference dialog, and the questions about a folder's MCP
- * servers and an extra folder. Cotal never answers them; a seat that stops on one fails at the startup bound with the step that clears it. */
+ * style picker, the login method choice, the Bypass Permissions warning, the Auto preference dialog, the questions about a folder's MCP
+ * servers and an extra folder, and the one about compaction. Cotal never answers them; a seat that stops on one fails at the startup bound with the step that clears it. */
 export const CLAUDE_STARTUP_BLOCKERS: readonly StartupBlocker[] = Object.freeze([
   Object.freeze({
     prompt: "Choose the text style that looks best with your terminal",
@@ -50,5 +50,11 @@ export const CLAUDE_STARTUP_BLOCKERS: readonly StartupBlocker[] = Object.freeze(
   Object.freeze({
     prompt: "Yes, add it\nenter to confirm · esc to exit",
     reason: "Claude Code asks whether this agent may also work in the extra folder it was launched with (`--add-dir`). Cotal never answers that for you. Run `claude` once in that folder and trust it there, then launch again, or launch without the extra folder.",
+  }),
+  // The one row of this question that names neither a size nor a model. Enter on it changes the user's own setting.
+  // Claude Code asks once: it counts the question as asked when it has shown it.
+  Object.freeze({
+    prompt: "❯ Apply (all models)",
+    reason: "Claude Code asked its one-time question about how early to compact long sessions. Cotal did not answer it, so your own setting is unchanged. Launch again. If the question comes back, run `claude` once in a terminal as this user and choose.",
   }),
 ]);

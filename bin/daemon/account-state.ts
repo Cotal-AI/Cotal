@@ -18,7 +18,8 @@ export interface AccountComputerStatus {
   reason?: string;
   /** Present while a Cloud read is being retried. `notice` is the one sentence every view shows. */
   cloud?: { state: "retrying"; since?: string; reason?: string; notice?: string };
-  /** `observed` is launch readiness. `machineService` is set while that separate registration is not connected. */
+  /** `observed` is how the agent host stands. `machineService` is there only where this computer also has a service registration of its
+   *  own in the space, from an older version or made by hand, and says how that one stands. */
   spaces: { space: string; provider?: string | null; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" } | { state: "failed"; reason: string }; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }[];
 }
 

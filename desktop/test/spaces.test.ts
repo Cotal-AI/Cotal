@@ -343,6 +343,18 @@ for (const [way, ...agents] of [["Cancel"], ["the switch"], ["Cancel", "writer"]
   assert.deepEqual([it.sent("service-disconnect-review").length, it.sent("service-disconnect"), spaces.get().questions, it.state("space:acme"), row(it, "acme").word], [1, [], {}, undefined, "Working"]);
 });
 
+test("where the look for running agents failed, Try again goes on to turn the space off", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  it.replies["service-disconnect-review"] = refused("UNREACHABLE");
+  await spaces.askRemove(row(it, "acme"));
+  assert.deepEqual([it.state("space:acme"), it.sent("service-disconnect")], ["failed", []]);
+  it.replies["service-disconnect-review"] = review();
+  it.replies["service-disconnect"] = () => { it.status = working({ account: account([connected("acme", OFF)]), managers: [] }); return { state: "disconnected" }; };
+  operations.again("space:acme");
+  await settle();
+  assert.deepEqual([it.sent("service-disconnect").length, it.state("space:acme"), row(it, "acme").group], [1, undefined, "other"]);
+});
+
 test("where nobody can say which agents run, the person is asked", async context => {
   const it = await open(context), { spaces } = it.app;
   it.replies["service-disconnect-review"] = { ...review(), agents: null };
@@ -533,6 +545,25 @@ test("a removal nobody saw the end of can be asked about again, also while the s
   assert.deepEqual([it.sent("service-disconnect").length, spaces.get().attempts, spaces.get().questions], [2, {}, {}], "the yes sends it again");
 });
 
+test("a look that was cancelled asks nothing, also when its answer is there already", async context => {
+  const it = await started(context, perSpace(host("lab")), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; }), { spaces, operations } = it.app;
+  it.replies["service-disconnect-review"] = { ...review("writer"), space: "lab" };
+  it.replies["service-disconnect"] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await spaces.askRemove(row(it, "lab"));
+  await spaces.remove(row(it, "lab"));
+  await it.say(perSpace(host("lab", { state: "stopping", hostingIntent: false })));
+  it.replies["service-disconnect-review"] = undefined;
+  void spaces.fix(row(it, "lab"));
+  await settle();
+  it.last("service-disconnect-review").answer({ ...review("writer"), space: "lab" });
+  operations.end("space:lab");
+  await settle();
+  assert.deepEqual([spaces.get().questions, it.state("space:lab"), it.sent("service-disconnect").length], [{}, undefined, 1]);
+  it.replies["service-disconnect-review"] = { ...review("writer"), space: "lab" };
+  await spaces.fix(row(it, "lab"));
+  assert.equal(spaces.get().questions.lab?.kind, "remove", "without Cancel the same look asks");
+});
+
 // Moving ----------------------------------------------------------------------------------------------------------------------------
 const held = (holder = "https://old.example/api/auth", candidate = "b".repeat(64)) => working({ account: account([connected("acme", { observed: "not-requested", custodyRecovery: { holder, candidate } })]), managers: [host("acme")] });
 
@@ -569,6 +600,20 @@ test("a yes counts only for the sign-in that was named, and a move nobody saw th
   await it.say(working());
   await spaces.move(row(it, "acme"));
   assert.equal(it.sent("space-recover").length, 1, "nobody holds it any more");
+});
+
+test("a look at who holds a space that was cancelled asks nothing, also when its answer is there already", async context => {
+  const it = await open(context, held()), { spaces, operations } = it.app;
+  it.replies["space-recover"] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await spaces.fix(row(it, "acme"));
+  await spaces.move(row(it, "acme"));
+  it.replies.status = undefined;
+  operations.again("space:acme");
+  await settle();
+  it.last("status").answer(held());
+  operations.end("space:acme");
+  await settle();
+  assert.deepEqual([spaces.get().questions, it.state("space:acme"), it.sent("space-recover").length], [{}, undefined, 1]);
 });
 
 test("another account took the place of the one that was asked about, so the question names the new one", async context => {
@@ -685,6 +730,21 @@ test("starting a space again is over once the service says it starts, without wa
   assert.equal(it.state("space:acme"), undefined);
 });
 
+test("the button of a space that answers as another one than before turns it off and starts nothing", async context => {
+  const it = await open(context), { spaces } = it.app;
+  it.replies["service-disconnect-review"] = review("writer");
+  const stands = [{ state: "stopped" }, { state: "stopped", hostingIntent: true }, { state: "refused", hostingIntent: true }, { state: "restarting", hostingIntent: true, nextTryAt: new Date(NOW + 20_000).toISOString() }];
+  for (const [index, more] of stands.entries()) {
+    await it.say(working({ account: account([connected("acme", { observed: "unavailable", lastRefusal: "account-mismatch" })]), managers: [host("acme", more)] }));
+    const { word, fix } = row(it, "acme");
+    assert.deepEqual([word, fix?.label], ["Needs you", "Turn off"], JSON.stringify(more));
+    await spaces.fix(row(it, "acme"));
+    assert.deepEqual([spaces.get().questions.acme?.kind, it.sent("service-disconnect-review").length], ["remove", index + 1], JSON.stringify(more));
+    spaces.keep("acme");
+  }
+  assert.deepEqual([it.sent("manager-start"), it.sent("setup"), it.sent("service-disconnect")], [[], [], []]);
+});
+
 test("only a start from after the button counts as one", async context => {
   const at = (pid: number) => working({ account: account([connected("acme", { observed: "unreachable" })]), managers: [host("acme", { state: "restarting", pid })] });
   const it = await open(context, at(7)), { spaces } = it.app;
@@ -722,7 +782,8 @@ test("each fix button on a row asks for its own change", async context => {
   assert.deepEqual(await press("recover", { custody: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }), [], "it asks first");
   assert.deepEqual(await press("check"), []);
   assert.deepEqual(await press("remove"), ["service-disconnect-review"]);
-  assert.deepEqual(await press("restart-service"), ["service", "update-policy", "repair-plan"], "Settings opens and only reads");
+  assert.deepEqual(await press("restart-service"), ["service", "update-policy", "full-access", "repair-plan"], "Settings opens and only reads");
+  assert.deepEqual([it.sent("update-policy").at(-1), it.sent("full-access").at(-1)], [{ op: "update-policy" }, { op: "full-access" }], "these two could also change something");
   assert.equal(it.app.window.get().ask, "restart");
   assert.deepEqual(await press("fix"), ["repair-plan"]);
   assert.deepEqual(it.sent("repair-plan").at(-1)?.space, "acme");

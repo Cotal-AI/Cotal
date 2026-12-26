@@ -134,6 +134,10 @@ async function runCell(opts: CellOptions): Promise<void> {
   const ops: string[] = [];
   let restarted = false;
   let catalogRefresh: "ok" | "failed" = "ok";
+  /** What the space answers, and whether its agent host runs before setup asks for a start. */
+  let spaceAnswer: Record<string, unknown> = { outcome: "ready-to-host" }, hostRuns = true;
+  /** The service started before an update, so it doesn't know the question about an agent host, though its worker is of this version. */
+  let olderOwner = false;
 
   const lifetime = holdLifetime(paths.lock);
   const daemon = createSocketServer(peer => {
@@ -142,9 +146,14 @@ async function runCell(opts: CellOptions): Promise<void> {
     peer.on("data", chunk => {
       buffer += chunk;
       for (let nl; (nl = buffer.indexOf("\n")) !== -1;) {
-        const req = JSON.parse(buffer.slice(0, nl)) as { id: string; v: number; op: string };
+        const req = JSON.parse(buffer.slice(0, nl)) as { id: string; v: number; op: string; hosting?: true };
         buffer = buffer.slice(nl + 1);
         ops.push(req.op);
+        if (olderOwner && req.hosting !== undefined) {
+          ops.push("hosting refused");
+          peer.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "UNKNOWN_FIELD", message: 'unknown request field "hosting"' } })}\n`);
+          continue;
+        }
         if (opts.workflowProtocolSkew && req.op === "managers-prepare-restart") {
           peer.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false,
             error: { code: "GENERATION_PENDING", message: workflowWait, remedy: workflowWait } })}\n`);
@@ -163,9 +172,9 @@ async function runCell(opts: CellOptions): Promise<void> {
           ? [{ agent: "claude", state: "unavailable", reason: "claude harness needs claude on PATH" }]
           : [{ agent: "claude", state: "available" }];
         const managers = [{ space: "alpha", state: "answering", instanceId: "mgr_1", connectors }];
-        const spaceResult = req.op === "connect-check" ? { space: "alpha", outcome: "ready-to-register" }
-          : req.op === "manager-status" || req.op === "manager-start" ? managers[0]
-          : req.op === "register" ? { space: "alpha", outcome: "pending", message: "Waiting for approval" }
+        if (req.op === "manager-start") hostRuns = true;
+        const spaceResult = req.op === "connect-check" ? { space: "alpha", ...spaceAnswer }
+          : req.op === "manager-status" || req.op === "manager-start" ? hostRuns ? managers[0] : { space: "alpha", state: "stopped" }
           : undefined;
         const account = {
           idpUrl: idp,
@@ -276,6 +285,35 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
         [{ step: "install", outcome: "already-installed", detail: `${unit} is already installed` }],
       );
       await checkDisabledSetup(dir, env, unit);
+      assert.ok(ops.includes("space-intent") && ops.includes("manager-start"), "setup turned the space on and started its agent host");
+      assert.ok(!ops.includes("register") && !ops.includes("service-connect"), "setup asks for no service registration of this computer");
+      // The agent host is stopped, and the space isn't the one that this computer knew, or Cotal can't tell.
+      for (const older of [false, true]) {
+        olderOwner = older;
+        const service = older ? "a service that started before the update" : "a service of this version";
+        const asked = older ? ["connect-check", "hosting refused", "connect-check"] : ["connect-check"];
+        const questions = (from: number) => ops.slice(from).filter(op => op === "connect-check" || op === "hosting refused");
+        hostRuns = false;
+        for (const [answer, native] of [
+          [{ outcome: "account-mismatch", pinnedAccountPublicKey: "A", observedAccountPublicKey: "B", message: "another account" }, "ACCOUNT_MISMATCH"],
+          [{ outcome: "local-state-error", reason: "saved-service-request", message: "the record can't be read" }, "SAVED_SERVICE_REQUEST"],
+        ] as const) {
+          spaceAnswer = answer;
+          const from = ops.length, refused = await setupCli(dir, env, "--space", "alpha", "--json"), doc = JSON.parse(refused.stdout);
+          assert.deepEqual([refused.code, doc.outcome, doc.error?.code, doc.error?.cause?.code], [2, "refused", "CONFLICT", native], `${service}: ${refused.stdout}`);
+          assert.deepEqual(ops.slice(from).filter(op => !["status", "spaces", "connect-check", "hosting refused"].includes(op)), [], `${service}, ${native}: the space was not turned on and no start was asked for`);
+          assert.deepEqual(questions(from), asked, `${service}, ${native}: the space was asked`);
+          assert.doesNotMatch(refused.stderr, /^(connect|manager|connectors):/m, `${service}, ${native}: no line says that anything was started`);
+        }
+        spaceAnswer = { outcome: older ? "ready-to-register" : "ready-to-host" };
+        const startsFrom = ops.length, started = await setupCli(dir, env, "--space", "alpha", "--json");
+        assert.deepEqual([started.code, JSON.parse(started.stdout).result?.state], [0, "connected"], `${service}: ${started.stdout}`);
+        assert.deepEqual(questions(startsFrom), asked, `${service}: the space was asked`);
+        assert.ok(ops.slice(startsFrom).includes("space-intent") && ops.slice(startsFrom).includes("manager-start"), `${service}, the control: with the space it knew, setup starts the stopped agent host`);
+        assert.ok(!ops.slice(startsFrom).includes("register"), `${service}: setup asks for no service registration of this computer`);
+        console.log(`  ✓ ${service}: a space that isn't the one this computer knew, or that can't be told, is neither turned on nor started`);
+      }
+      olderOwner = false;
       const discoveryAt = ops.length;
       const missingSetup = await setupCli(dir, env, "--space", "absent", "--json");
       const missing = JSON.parse(missingSetup.stdout).error;

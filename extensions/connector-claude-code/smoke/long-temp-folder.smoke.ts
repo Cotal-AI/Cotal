@@ -1,7 +1,7 @@
 /** The session sockets work when the temp folder's path is too long for one, with the built readers.
  *  Run: pnpm smoke:claude-long-temp-folder */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -79,6 +79,19 @@ if (process.platform === "win32") {
         feed?.close();
       }
     }
+
+    useTempFolder(40);
+    const uid = process.getuid!(), folder = (owner: number) => join(process.env.TMPDIR!, `cotal-claude-wake-${owner}`);
+    mkdirSync(folder(uid));
+    chmodSync(folder(uid), 0o755);
+    const open = (await opened(openWakeFeed(process.pid))).refusal;
+    check("a socket folder that others can open is refused with the mode it needs", open.startsWith(`${folder(uid)} must be a folder that only you can open (mode 700)`), open);
+    // The folder of the next user id belongs to this one, which is what that user would find.
+    mkdirSync(folder(uid + 1), { mode: 0o700 });
+    const getuid = process.getuid!;
+    process.getuid = () => uid + 1;
+    const taken = (await opened(openWakeFeed(process.pid)).finally(() => { process.getuid = getuid; })).refusal;
+    check("a socket folder of another user is refused with its owner and the way out", taken.startsWith(`${folder(uid + 1)} belongs to another user of this computer (uid ${uid})`) && taken.includes("TMPDIR"), taken);
   } finally {
     for (const child of children) child.kill("SIGKILL");
     // Only the folders this suite's own temp folders are the name of.

@@ -1,9 +1,9 @@
 import { delimiter, isAbsolute } from "node:path";
 import { globalConfigPath, oneLine, readCotalConfigFile, registry, rejectionText } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
-import { extensionConnectors, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS, unmanagedLimit } from "@cotal-ai/workspace";
+import { DESKTOP_APPS, extensionConnectors, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS, unmanagedLimit } from "@cotal-ai/workspace";
 import { prepareExecutionConnector } from "./execution-connector.js";
-import { resolveHarness } from "./harness-resolution.js";
+import { resolveHarness, type AppCopy } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { bearerEntryArgv } from "./preserved-resume.js";
@@ -177,10 +177,12 @@ export class ConnectorInventory {
    *  after a read that failed, since the value an earlier read left is not current. */
   get launchPath(): string | undefined { return this.applicationPathFailure === undefined ? this.applicationPath : undefined; }
 
-  /** The program of an available row that is inside the Claude desktop app: the one `claude` that has no pin. */
-  appCopy({ agent, binaries }: ManagerConnectorStatus): string | undefined {
-    const pinned = this.pinnedBinaries.get(agent);
-    return pinned && pinned.claude === undefined ? binaries.claude : undefined;
+  /** The program of an available row that is inside a desktop app: the one that has no pin. On Windows a Codex without one is the one
+   *  that Cotal recorded. */
+  appCopy({ agent, binaries }: ManagerConnectorStatus): AppCopy | undefined {
+    if (agent !== "claude" && (agent !== "codex" || process.platform === "win32")) return undefined;
+    const pinned = this.pinnedBinaries.get(agent), executable = binaries[agent];
+    return pinned && pinned[agent] === undefined && executable ? { desktop: DESKTOP_APPS[agent], executable } : undefined;
   }
 
   /** Whether `name`'s row is unavailable because of this computer's own system. A runtime that starts the agent on another one asks there. */

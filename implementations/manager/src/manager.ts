@@ -708,7 +708,7 @@ export class Manager {
   private readonly idleExit: IdleExit | undefined;
   private lifecycleDrainWaiters: Array<() => void> = [];
   protected preservationGeneration = 0;
-  protected preservationAttemptId?: string;
+  preservationAttemptId?: string;
   protected unverifiedStops: Array<{ name: string; id: string; handle: AgentHandle; authoritative?: boolean; error?: string }> = [];
   protected preservationInventory?: ManagerResumeInventory;
   protected resumeRequired = false;

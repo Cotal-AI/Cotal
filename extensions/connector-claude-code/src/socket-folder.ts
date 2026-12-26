@@ -22,7 +22,11 @@ function isPrivate(dir: string): boolean {
 
 function privateFolder(dir: string): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (!isPrivate(dir)) throw new Error(`${dir} is not a private directory of this user's`);
+  const { uid } = lstatSync(dir);
+  if (uid !== process.getuid!())
+    throw new Error(`${dir} belongs to another user of this computer (uid ${uid}), so Cotal can't keep this session's sockets there; ` +
+      "ask that user or an administrator to remove it, or set TMPDIR to a folder of your own, then start Claude Code again");
+  if (!isPrivate(dir)) throw new Error(`${dir} must be a folder that only you can open (mode 700), because Cotal keeps this session's sockets there; correct it, then start Claude Code again`);
   return dir;
 }
 

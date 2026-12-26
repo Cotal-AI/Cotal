@@ -65,7 +65,7 @@ export class Accounts extends Store<AccountsState> {
 
   /** Look whether the computer is signed in by now. The row says it. */
   private check(provider: string): Promise<void> {
-    return this.app.operations.run(accountKey(provider), { label: "Checking your sign-in…", failure: "Cotal couldn't check your sign-in" }, async ({ signal }) => { await this.service.read({ signal }); await this.spaces.load(false); });
+    return this.app.operations.run(accountKey(provider), { label: "Checking your sign-in…", failure: "Cotal couldn't check your sign-in" }, async ({ signal }) => { await this.service.read({ signal }); await this.spaces.load(false, signal); });
   }
 
   /** Read what signing out stops, then ask. Nothing has changed yet. With `opened` Cotal was just given access to its files again, and this

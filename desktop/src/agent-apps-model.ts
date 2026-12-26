@@ -10,7 +10,7 @@ export interface AgentApp {
   pendingCodexUpdate?: string;
   /** No agent of this kind can start in a space on this system: never, or only in a terminal that the person starts it in. */
   unmanaged?: "never" | "terminal";
-  /** The desktop app whose own copy Cotal uses, where this one isn't installed by itself. */
+  /** The desktop app whose own copy Cotal uses, where this one isn't installed by itself. With `unread`, the one that may have it. */
   desktopApp?: string;
   /** Why Cotal can't tell whether that copy is there: what of the desktop app's folder can't be read. */
   unread?: string;
@@ -66,7 +66,7 @@ const OWN_CHATS = {
   "set-up": "Cotal is set up in the chats you open yourself.",
   "not-set-up": "Cotal isn't set up in the chats you open yourself.",
   "needs-attention": "Cotal's setup in the chats you open yourself needs attention.",
-  unknown: "Cotal can't check its setup in the chats you open yourself.",
+  unknown: "Cotal can't tell whether it's set up in the chats you open yourself.",
 } as const;
 
 export interface AppStatus {
@@ -92,8 +92,9 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
   const copy = app.selectedByUpdate === true ? { copy: "Cotal uses the standalone copy in the location chosen by Update Codex." }
     : app.desktopApp ? { copy: `Cotal uses the copy inside the ${app.desktopApp} desktop app.` } : {};
   // How the person's own chats stand is said for every app that has such a setup. The button is there only where the setup can run.
-  const chats = chatsState(app), own = chats ? { note: OWN_CHATS[chats] } : {};
-  const more: Pick<AppStatus, "note" | "action"> = { ...own, ...(app.chats?.setup === true && chats !== "set-up" && chats ? { action: { kind: "chats", label: "Set up chats" } } : {}) };
+  // That Cotal can't tell is worth a line only beside that button.
+  const chats = chatsState(app), own = chats && chats !== "unknown" ? { note: OWN_CHATS[chats] } : {};
+  const more: Pick<AppStatus, "note" | "action"> = app.chats?.setup === true && chats && chats !== "set-up" ? { note: OWN_CHATS[chats], action: { kind: "chats", label: "Set up chats" } } : own;
   switch (app.state) {
     case "signed-in": return { tone: "ready", text: `Signed in${version}`, ...copy, ...more };
     case "installed": return { tone: "installed", text: `${usesUv(app) ? "uv is installed" : "Installed"}${version}`, ...copy, ...more };
@@ -101,7 +102,7 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
     case "signed-out": return { tone: "warn", text: `Installed${version}, not signed in`, ...copy, ...own, action: { kind: "sign-in", label: "Sign in" } };
   }
   // It may be there, so the row doesn't say that it isn't. Installing it helps all the same: an installed one is used first.
-  const unread = app.unread ? { tone: "warn" as const, text: "Cotal can't tell whether it's installed.", copy: `The Claude desktop app may bring it, but ${app.unread}.` } : {};
+  const unread = app.unread ? { tone: "warn" as const, text: "Cotal can't tell whether it's installed.", copy: `The ${app.desktopApp ?? "Claude"} desktop app may bring it, but ${app.unread}.` } : {};
   if (!app.install) {
     const system = SYSTEM_NAMES[platform], page = !app.package && DOWNLOADS[app.name];
     return { tone: "off", text: "Not installed", ...unread, ...(system ? { note: `Cotal can’t install it on ${system}. Install it yourself, then check again.` } : {}), ...(page ? { action: { kind: "download", label: "Open download page" } } : {}) };

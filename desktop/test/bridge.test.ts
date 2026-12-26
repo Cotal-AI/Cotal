@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { DaemonRefusal } from "../src/model.ts";
-import { CLOUD, refused, settle, stage } from "./stage.ts";
+import { CLOUD, refused, settle, stage, TAKEN } from "./stage.ts";
 
 test("every request has its own number and hears only its own progress", async context => {
   const it = stage(context), { bridge } = it.app, heard: string[] = [];
@@ -28,6 +30,22 @@ test("stopping one request stops only that one", async context => {
   assert.deepEqual(it.asked.map(item => item.stopped), [true, false]);
 });
 
+test("after Cancel a read is over, also when its answer came first, and a change still tells how it ended", async context => {
+  const { reads } = JSON.parse(readFileSync(new URL("./window-stops.json", import.meta.url), "utf8")) as { reads: unknown[] };
+  const it = stage(context), { bridge } = it.app;
+  let over = 0;
+  for (const body of TAKEN) for (const [answer, told] of [[{}, "done"], [refused("UNREACHABLE"), "UNREACHABLE"]] as const) {
+    const stop = new AbortController(), read = reads.some(form => isDeepStrictEqual(form, body));
+    it.replies[body.op] = undefined;
+    const ended = bridge.request(body, { signal: stop.signal }).then(() => "done", (error: unknown) => error === stop.signal.reason ? "over" : error instanceof DaemonRefusal ? error.code : error);
+    it.last(body.op).answer(answer);
+    stop.abort();
+    assert.equal(await ended, read ? "over" : told, JSON.stringify(body));
+    if (read) over++;
+  }
+  assert.equal(over, reads.length * 2, "every read of the app's own list was asked");
+});
+
 test("a stop that comes before the app has the request is asked again until it is taken", async context => {
   const it = stage(context), { bridge } = it.app, stop = new AbortController(), invoke = it.invoke.bind(it);
   let early = 2, tries = 0;
@@ -47,6 +65,17 @@ test("a stop that comes before the app has the request is asked again until it i
   await assert.rejects(asked);
   await it.pass(1_000);
   assert.equal(tries, 3, "nothing is asked once the request has ended");
+});
+
+test("a command of the app itself has a number too, and stopping it leaves the requests alone", async context => {
+  const it = stage(context), { bridge } = it.app, stop = new AbortController();
+  it.commands.open_full_access_review = () => new Promise(() => {});
+  it.replies["agent-app-install"] = undefined;
+  void bridge.request({ op: "agent-app-install", name: "claude" });
+  const asked = bridge.command("open_full_access_review", { choice: "allowed", record: "a" }, stop.signal);
+  stop.abort();
+  await assert.rejects(asked, error => error instanceof DaemonRefusal && error.native === "CANCELLED");
+  assert.deepEqual([it.called("open_full_access_review"), it.asked.map(item => item.stopped)], [[{ choice: "allowed", record: "a" }], [false]]);
 });
 
 test("a request that was stopped before it was sent is never sent", async context => {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failureOf } from "../src/failures.ts";
 import { serviceRuns } from "../src/service-manage.ts";
-import { unsureOf } from "../src/state/service.ts";
+import { serviceTitle, unsureOf } from "../src/state/service.ts";
 import { agent, CLOUD, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
 
 test("what the window knows about the service follows from how it answers", async context => {
@@ -29,6 +29,21 @@ test("what the window knows about the service follows from how it answers", asyn
     assert.equal(unsureOf(service.get()), status.error.code === "NOT_RUNNING" && status.error.detail === undefined, `${name}: whether that is known for sure`);
   }
   assert.equal(cases.length, 10);
+});
+
+test("the title of the service's row takes a silence for part of a restart", async context => {
+  const cases: [string, Stage["status"], string, string][] = [
+    ["it answers", working(), `Running · version ${VERSION}`, `Running · version ${VERSION}`], ["the person stopped it", stoppedByYou(), "Stopped", "Stopped"],
+    ["nothing was ever set up", nothingSetUp(), "No background service is set up.", "No background service is set up."], ["nobody could tell", refused("NOT_RUNNING"), "It isn't running.", "It isn't running."],
+    ["it does not answer", silent(), "It isn't answering.", "Background service"],
+  ];
+  const it = stage(context), { service } = it.app;
+  assert.equal(serviceTitle(service.get(), false), "Reading the background service…");
+  for (const [name, status, still, busy] of cases) {
+    it.status = status;
+    await service.read();
+    assert.deepEqual([serviceTitle(service.get(), false), serviceTitle(service.get(), true)], [still, busy], name);
+  }
 });
 
 test("what set the service up settles what the refusal left open", async context => {
@@ -440,6 +455,45 @@ test("what Settings says about the service is read again when another run took i
   assert.equal(it.sent("service").length, looks, "the same run says nothing new");
   await it.say(working({ pid: 4243, startedAt: "2026-12-25T09:00:00.000Z" }));
   assert.deepEqual([it.sent("service").length, service.get().looking], [looks + 1, false]);
+});
+
+test("a look that was cancelled leaves the row that says nobody saw the end, and asks nothing", async context => {
+  for (const op of ["restart", "stop"] as const) await context.test(op, async each => {
+    const it = await started(each), { app } = it;
+    it.replies[op] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+    app.ask(op);
+    app.answer();
+    await settle();
+    it.replies.status = undefined;
+    app.operations.again("service");
+    await settle();
+    assert.equal(it.state("service"), "running");
+    it.last("status").answer(working());
+    app.operations.end("service");
+    await settle();
+    assert.deepEqual([it.state("service"), code(it), app.window.get().ask, it.sent(op).length], ["failed", "OPERATION_UNKNOWN", undefined, 1]);
+    delete it.replies.status;
+    app.operations.again("service");
+    await settle();
+    assert.deepEqual([it.state("service"), app.window.get().ask, it.sent(op).length], [undefined, op === "stop" ? "stop" : undefined, 1], "its button still looks");
+  });
+});
+
+test("a check is over once the service has answered, and Settings reads by itself who runs it", async context => {
+  const it = await started(context), { app } = it, { service } = app;
+  await service.look();
+  it.replies.restart = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  app.ask("restart");
+  app.answer();
+  await settle();
+  assert.deepEqual([it.state("service"), code(it)], ["failed", "OPERATION_UNKNOWN"]);
+  it.replies.service = undefined;
+  app.operations.again("service");
+  await settle();
+  assert.deepEqual([it.state("service"), service.get().looking], [undefined, true]);
+  it.last("service").answer({ availability: "running", version: VERSION, kind: "app", own: true, identityKnown: true, agents: [], lines: [] });
+  await settle();
+  assert.deepEqual([service.get().portrait?.availability, service.get().looking], ["running", false]);
 });
 
 test("the button on a start that didn't finish looks first", async context => {

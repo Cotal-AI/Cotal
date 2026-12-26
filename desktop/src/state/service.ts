@@ -3,7 +3,7 @@ import { codeOf, uncertain, unknownToService, type Answer, type Options } from "
 import { pause, within } from "../lib/pause";
 import { Store } from "../lib/store";
 import { DaemonRefusal, type AskedRun } from "../model";
-import { readPortrait, stoppedNotice, type ServicePortrait } from "../service-manage";
+import { readPortrait, servicePortraitLine, stoppedNotice, type ServicePortrait } from "../service-manage";
 import type { Status } from "../space-rows";
 import { observeSilence, silenceDueAt, type Silence } from "../surface-hold";
 import { newerVersion } from "../updates";
@@ -66,6 +66,20 @@ export function listing(status: Status | undefined): string {
 
 /** Nothing runs, and nobody could tell whether something is set up, so nothing may be said about that. */
 export const unsureOf = ({ phase, unsure, portrait }: Pick<ServiceState, "phase" | "unsure" | "portrait">): boolean => phase === "not-set-up" && unsure === true && portrait?.availability !== "absent";
+
+/** The title of the service's own row. While it is being started, stopped or restarted, a silence is part of that, and the row says what
+ *  runs. So the title only names the service then. */
+export function serviceTitle(service: Pick<ServiceState, "phase" | "unsure" | "portrait" | "status">, busy: boolean): string {
+  const { phase, portrait, status } = service;
+  if (portrait) return servicePortraitLine(portrait);
+  switch (phase) {
+    case "ready": return `Running · version ${String(status?.version ?? "unknown")}`;
+    case "not-set-up": return unsureOf(service) ? "It isn't running." : "No background service is set up.";
+    case "stopped": return "Stopped";
+    case "checking": return "Reading the background service…";
+    default: return busy ? "Background service" : "It isn't answering.";
+  }
+}
 
 function phaseOf(error: unknown): Phase {
   if (!(error instanceof DaemonRefusal)) return "silent";
@@ -266,11 +280,11 @@ export class Service extends Store<ServiceState> {
     }
   }
 
-  /** Look how it is, and who runs it. The page says it. While the service says neither, nobody knows more than before. */
+  /** Look how it is. The page says it, and reads by itself who runs it. While the service doesn't say, nobody knows more than before. */
   private check(): Promise<void> {
-    return this.app.operations.run("service", { label: "Checking the background service…", failure: "Cotal couldn't check the background service" }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Checking the background service…", failure: "Cotal couldn't check the background service", look: true }, async ({ signal }) => {
       const ready = await this.read({ signal });
-      if (this.looks) await this.look();
+      if (this.looks) void this.look();
       if (!ready && !notRunning(this.get().error)) throw unheard("how this ended");
     });
   }
@@ -310,9 +324,10 @@ export class Service extends Store<ServiceState> {
   /** The button on a stop that didn't finish. It looks whether the service stopped after all, and asks about the agents that run now
    *  where it did not. Only what the service says now counts: while nobody can say, the button looks again. */
   private stopAgain(): Promise<void> {
-    return this.app.operations.run("service", { label: "Checking whether it stopped…", failure: "The background service is still running", again: error => void (uncertain(error) ? this.stopAgain() : this.app.ask("stop")) }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Checking whether it stopped…", failure: "The background service is still running", again: error => void (uncertain(error) ? this.stopAgain() : this.app.ask("stop")), look: true }, async ({ signal }) => {
       const before = this.applied;
       await within(CHECK_MS, this.read({ signal }));
+      signal.throwIfAborted();
       const { phase, error } = this.get();
       if (this.applied === before || phase !== "ready" && !notRunning(error)) throw unheard("whether it stopped");
       if (phase === "ready") this.app.ask("stop");

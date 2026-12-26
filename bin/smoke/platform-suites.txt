@@ -11,3 +11,4 @@ smoke:list-dir-native
 smoke:codex-parent-binary
 smoke:jcode-private-state
 smoke:codex-sign-in-link
+smoke:daemon-full-access

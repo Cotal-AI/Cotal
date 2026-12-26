@@ -31,7 +31,10 @@ cotal host full-access [allow | never | reset] [--json | --plain]
 
 Reads or changes whether Claude Code may run on this computer without a terminal and with Full access
 (`permission-mode=bypassPermissions`), where it asks for nothing. Claude Code shows its own warning
-about that only in a terminal, so Cotal shows the warning here and keeps your answer.
+about that only in a terminal, so Cotal shows the warning here and keeps your answer. The Cotal app
+has the same choice in its Settings, under **Full access**. The app uses the usual Cotal folder,
+`~/.cotal` or, on Windows, `%LOCALAPPDATA%\Cotal`. A command or a Manager that uses another folder
+has a choice of its own there.
 
 | Choice | Who can start such an agent |
 | --- | --- |
@@ -40,7 +43,8 @@ about that only in a terminal, so Cotal shows the warning here and keeps your an
 | **Never** | Nobody. |
 
 `allow` shows the whole text and needs a yes that you type in a terminal on this computer. There is no
-flag for that yes, and an agent can't give it. `never` needs no question. `reset` goes back to Not
+flag for that yes, and an agent can't give it. In the app, **Review and allow** shows the same text, and
+**Allow Full access** is the yes. `never` needs no question. `reset` goes back to Not
 decided. When the choice was Never, agents and workflow runs can then start such agents again, so
 `reset` asks you first.
 

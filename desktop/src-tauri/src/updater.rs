@@ -332,7 +332,7 @@ mod configured {
     struct Watch { target: String, until: Option<u64> }
     pub struct Updates {
         gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>>, watch: Mutex<Option<Watch>>, service: Mutex<Option<ServiceRecord>>,
-        /// The result as windows receive it; `receipt` above stays the start-up take that `reopen` reads.
+        /// The result as windows receive it; `receipt` above stays what `reopen` reads: the start-up take, or what `read_ahead` found.
         delivery: Mutex<Delivery<Receipt>>,
         /// The update this process runs for every caller, while it holds the record in `desktop-update-run.json`.
         run: Mutex<Option<Run>>,
@@ -421,6 +421,14 @@ mod configured {
         *state.delivery.lock().expect("new update delivery mutex") = Delivery::open(nonce(), (!setup_running).then(|| found(&saved)));
         *state.receipt.lock().expect("new update receipt mutex") = saved;
         state
+    }
+    /// The app itself finishes the setup of an update, so the result is still owed and `load` left the record alone. Whether the window
+    /// opens is in it already, so `reopen` gets it now, without taking it.
+    #[cfg(windows)]
+    pub fn read_ahead(app: &AppHandle) {
+        let state = app.state::<Updates>();
+        let mut receipt = state.receipt.lock().expect("new update receipt mutex");
+        if receipt.is_none() { *receipt = receipt_path(app).and_then(|path| crate::update_receipt::read(&path)).ok().flatten().map(Ok); }
     }
     /// Takes the record from disk once and reconciles it with the setup result, as the start-up take always has.
     fn take_record(app: &AppHandle, state: &Updates) -> Option<Result<Receipt, String>> {
@@ -726,8 +734,10 @@ mod configured {
     fn begin_run(app: &AppHandle, state: &Updates) -> Result<bool, String> {
         let pid = std::process::id();
         let start = update_run::process_start(pid).ok_or("This process's start time cannot be read, so the update cannot be recorded.")?;
+        let mut own = state.run.lock().map_err(|_| "The update record is unavailable.")?;
+        if own.is_some() { return Ok(true); }
         match update_run::begin(&run_path(app)?, pid, start)? {
-            update_run::Begin::Started(run) => { *state.run.lock().map_err(|_| "The update record is unavailable.")? = Some(run); Ok(false) }
+            update_run::Begin::Started(run) => { *own = Some(run); Ok(false) }
             update_run::Begin::Joined => Ok(true),
         }
     }
@@ -741,7 +751,9 @@ mod configured {
     async fn join_run(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let path = run_path(app)?;
         while let Some(run) = update_run::read(&path)? {
-            if update_run::is_terminal(&run.phase) || !update_run::alive(&run) { break; }
+            // An update of this process has ended when it is let go of here, also when its end could not be written.
+            let ended = run.pid == std::process::id() && state.run.lock().map_or(true, |own| own.is_none());
+            if ended || update_run::is_terminal(&run.phase) || !update_run::alive(&run) { break; }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         publish(app, state)
@@ -1034,7 +1046,7 @@ mod configured {
             let (update, bytes) = with_pending(state, |pending| {
                 Ok::<_, String>((pending.update.clone().ok_or("The verified update is unavailable.")?, pending.bytes.take().ok_or("The verified download is unavailable.")?))
             })??;
-            crate::app::stop_watch(&app);
+            crate::app::end_own_programs(&app);
             let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: (explicit && !quiet) || activity.take_show_request()?, relaunch_pending: true, reason: recovery_reason, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
             #[cfg(target_os = "windows")]
             let update = {
@@ -1124,6 +1136,8 @@ pub async fn app_update_apply(app: tauri::AppHandle, state: tauri::State<'_, con
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 pub use configured::watch_service;
+#[cfg(all(cotal_updater, windows))]
+pub use configured::read_ahead;
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]

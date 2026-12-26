@@ -1009,6 +1009,7 @@ export class ManagedStaticLifecycle {
             this.reconcilingAliases.delete(row.alias);
             continue;
           }
+          if (this.staticReconcileStopping) break; // Refused for the stop: its slot and record stay for the next manager.
           console.error(record.supervise
             ? `! ${row.alias}: the supervised seat its previous manager left was not restarted (${refusal}); retiring the lifecycle`
             : `! ${row.alias}: the seat its previous manager left was not adopted (${refusal}); retiring the lifecycle`);

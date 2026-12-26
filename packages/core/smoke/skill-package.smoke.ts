@@ -35,6 +35,10 @@ const unsafe = "skills/Bad/SKILL.md";
 refuses(fixture({ [unsafe]: "---\nname: wrong\nallowed-tools: []\nhooks: {}\nmcpServers: {}\nmcp-servers: {}\n---\n!`command`\n", ".claude-plugin/plugin.json": '{"version":"2.0.0","hooks":{}}' }),
   ...["folder's name", "folder name", "description", "allowed-tools", "hooks", "mcpServers", "mcp-servers", "runs as a command"].map((text): [string, string] => [unsafe, text]),
   [".claude-plugin/plugin.json", "\"hooks\" is not accepted"], [".claude-plugin/plugin.json", "its version"]);
+// Another spelling of such a name is refused too, by the name the file gives it.
+const spelled = ["Allowed-Tools", "allowed_tools", "allowedTools", "HOOKS", "MCPServers", "mcp_servers"];
+for (const key of spelled)
+  refuses(fixture({ "skills/write-copy/SKILL.md": `---\nname: write-copy\ndescription: Write copy.\n${key}: {}\n---\nBody.\n` }), ["skills/write-copy/SKILL.md", `"${key}" is not accepted`]);
 
 // Nothing a harness could run or connect is let through, wherever in the package it lies.
 for (const key of ["hooks", "mcpServers", "mcp-servers", "scripts", "commands"]) {
@@ -47,6 +51,8 @@ for (const path of ["skills/write-copy/hooks/hooks.json", "skills/write-copy/scr
   assert(!reading.ok && reading.problems.some((problem) => problem.path === path), path);
 }
 refuses(fixture({ "plugin.json": JSON.stringify({ ...manifest, extensions: { "ai.cotal": { operatingModel: "other/model.json" } } }) }), ["plugin.json", "operatingModel"]);
+for (const extensions of [1, [], { "ai.cotal": "ai.cotal/operating-model.json" }, { "ai.cotal": null }])
+  refuses(fixture({ "plugin.json": JSON.stringify({ ...manifest, extensions }) }), ["plugin.json", "\"extensions\""]);
 
 const modelPath = "ai.cotal/operating-model.json";
 assert(readSkillPackage(fixture(modelFiles())).ok);

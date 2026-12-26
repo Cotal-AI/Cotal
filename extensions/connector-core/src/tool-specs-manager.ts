@@ -260,7 +260,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         persona: z
           .object({
             prompt: z.string().min(1).describe("Who the helper is: its persona body, as a persona file's body would be. Its first message is the top-level `prompt`."),
-            role: z.string().min(1).optional().describe("The helper's role (e.g. reviewer). The top-level `role` wins."),
+            role: z.string().min(1).optional().describe("The helper's role (e.g. reviewer). The top-level `role` wins, and the same grant rule applies."),
             model: z.string().min(1).optional().describe("The helper's model. The top-level `model` wins. The spawn fails if the manager does not record this pin."),
             variant: z.string().min(1).optional().describe("The helper's model variant. The top-level `variant` wins."),
             description: z.string().min(1).optional().describe("A short summary for roster readers: what the agent owns, what to send it and its lead if applicable. Keep private details out."),
@@ -290,7 +290,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           .string()
           .optional()
           .describe(
-            "Optional role for the new peer (e.g. worker, reviewer); overrides the persona's role. A role of `manager` requires the helper to hold `spawn`, from `persona.capabilities` or its catalog file: a seat that presents as a manager but cannot spawn is refused at spawn time. You can hand on `spawn` only if you hold it.",
+            "Optional role for the new peer (e.g. worker, reviewer); overrides the persona's role. A role of `manager` requires the helper to hold `spawn`, from `persona.capabilities` or its catalog file: a seat that presents as a manager but cannot spawn is refused at spawn time. You can hand on `spawn` only if you hold it. On a mesh that checks grants, you can hand on a role only if you hold it as the `role:<name>` capability; on a static mesh your own role works too. Leave this out unless role requests must reach the peer.",
           ),
         agent: z
           .string()

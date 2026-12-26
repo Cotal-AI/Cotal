@@ -183,7 +183,9 @@ export function addPackage(root: string): SkillPackage {
   const { package: found, files } = readLocalPackage(resolve(root));
   return changeAdded((pins) => {
     const same = libraryPackages().find((other) => other.package.name === found.name && other.package.version === found.version);
-    if (same && same.package.checksum !== found.checksum)
+    // A damaged stored copy is not in the list above, and its entry still holds the version.
+    const held = same?.package ?? pins.find((other) => other.package === found.name && other.version === found.version);
+    if (held && held.checksum !== found.checksum)
       throw new Error(`the library already has ${found.name}@${found.version} with another text; give the changed package a new version`);
     const pin = storePackage(files, found);
     return { pins: same ? pins : [...pins.filter((other) => other.checksum !== pin.checksum), pin], result: found };
@@ -231,7 +233,7 @@ export function pinPackage({ package: name, version }: PackageReference): { pin:
 /** Resolve a reference without copying a package into the store. */
 export function resolvePackage({ package: name, version }: PackageReference): LocalPackage {
   const named = libraryPackages().filter((item) => item.package.name === name);
-  if (!named.length) throw new Error(`no package called ${name} is in the library; cotal library lists the ones that are`);
+  if (!named.length) throw new Error(`no package called ${name} is in the library; \`cotal library\` lists the ones that are`);
   const best = semver.maxSatisfying(named.map((item) => item.package.version), version ?? "*", { includePrerelease: version === undefined });
   if (best === null) throw new Error(`the library has ${name} in ${named.map((item) => item.package.version).join(", ")}, not ${version}`);
   const candidates = named.filter((item) => item.package.version === best);

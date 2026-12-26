@@ -88,12 +88,17 @@ const FOLDER_QUESTIONS: [string, string, string, string][] = [
   ["the question about several MCP servers of the folder", "mcp-several", "Enable selected\nspace to select · esc to reject all", "3 new MCP servers found in this project"],
   ["the question about an extra folder", "add-dir", "Yes, add it\nenter to confirm · esc to exit", "Adding a new directory:"],
 ];
+// The rows of Claude 2.1.356's one-time question about compaction, as the startup error of a managed seat quoted them.
+const CLAUDE_COMPACTION = CLEAR + ["Auto will now compact near 400k tokens instead of 1M. Quality should stay the same for most tasks at lower usage and",
+  "cost, especially on long sessions. You can change your model's compaction threshold at any time with /autocompact.", "", "❯ Apply (all models)", "  Apply (Opus 5 only)", "  Keep 500k", "",
+  "enter to confirm · esc to close"].join("\r\n");
 const BLOCKER_SCREENS: [string, string, string][] = [
   ["the first-run text style picker", CLAUDE_THEME, "Choose the text style that looks best with your terminal"],
   ["the login method choice", CLAUDE_LOGIN, "Select login method:"],
   ["the Bypass Permissions warning", CLAUDE_BYPASS, "WARNING: Claude Code running in Bypass Permissions mode"],
   ["the Auto preference", CLEAR + "Make auto mode your default permission mode", "Make auto mode your default permission mode"],
   ...FOLDER_QUESTIONS.map(([what, name, prompt]): [string, string, string] => [`real Claude 2.1.358, ${what}`, fixture(`claude-2.1.358-${name}-120.bin`), prompt]),
+  ["the question about compaction", CLAUDE_COMPACTION, "❯ Apply (all models)"],
 ];
 
 /** The pty runtime's screen mirror: @xterm/headless at that runtime's default size or a narrower pane, read as it reads. */

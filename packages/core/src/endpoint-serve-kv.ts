@@ -11,15 +11,18 @@
  * bucket). The KEY GRAMMAR + row parsers stay in `lifecycle-state.ts`; this module is the CAS
  * operations over them.
  */
-import { liveKvEntries, walkKvLatest } from "./kv-scan.js";
+import { scanKvEntries, walkKvLatest } from "./kv-scan.js";
 import { contractDigest } from "./canonical.js";
+import { Bucket } from "@nats-io/kv/internal";
+import { familyCopyServerId, familyWitness, readEndpointFamilyCopy, type EndpointFamilyCopy, type EndpointFamilyCopyStore, type EndpointFamilyRead, type FamilyEntry } from "./endpoint-family-copy.js";
+export type { EndpointFamilyCopy, EndpointFamilyCopyStore, EndpointFamilyRead } from "./endpoint-family-copy.js";
 import { parseServiceRegistrationIdentity, serviceGateApprovalLive } from "./service-gate.js";
 import type { KV, KvEntry } from "@nats-io/kv";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
 import { isCasLoss as isRawCasLoss, writeRefusal } from "./endpoint-records.js";
 import { assertLifecycleToken } from "./endpoint-subjects.js";
 import { epgateKey, epcredFamilyPrefix, epcredRowKey, eprepairKey, parseEndpointGate, parseLedgerRow, parseEndpointRepairCursor, type CredentialLedgerRow, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
-import type { EpGateState, EpIssuanceGate, EpServeLedgerRow } from "./endpoint-service.js";
+import type { EpGateState, EpGateSuccessor, EpIssuanceGate, EpServeLedgerRow } from "./endpoint-service.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -48,7 +51,7 @@ export async function createRowByteIdempotent(kv: KV, key: string, value: unknow
  *  just read the row passes that entry as `observed` and saves the first read. The write stays pinned
  *  to the entry's revision, so a row that has changed since loses the CAS and is read again. A failure
  *  says what happened to the row; only a `barrier` caller has a barrier to name as what retries. */
-export async function markLedgerRowRevoked(kv: KV, key: string, observed?: KvEntry, caller?: "barrier"): Promise<"revoked" | "already-revoked"> {
+export async function markLedgerRowRevoked(kv: KV, key: string, observed?: Pick<KvEntry, "operation" | "revision" | "value">, caller?: "barrier"): Promise<"revoked" | "already-revoked"> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const entry = attempt === 0 && observed ? observed : await kv.get(key);
     if (!entry)
@@ -415,6 +418,76 @@ export async function provisionEndpointGateOpen(
   await createRowByteIdempotent(kv, key, row);
 }
 
+function reopenedEndpointGate(cur: EndpointGateRow, successor: EpGateSuccessor, identity: {
+  space: string; endpoint: string; instanceId: string; opId: string;
+}): EndpointGateRow {
+  const { op: _op, ...rest } = cur;
+  void _op;
+  const { generation, processEpoch, registrationRevision, nameAuthorityRevision } = successor;
+  const reopened: EndpointGateRow = { ...rest, state: "open", generation, processEpoch, registrationRevision, nameAuthorityRevision };
+  if (reopened.serviceAuthority) {
+    const { pendingRegistration, ...authority } = reopened.serviceAuthority;
+    if (!pendingRegistration || pendingRegistration.operationId !== identity.opId)
+      throw new EpEnvelopeError("conflict", "pending registration identity is absent at completion");
+    const completed = successor.processEpoch !== cur.processEpoch || successor.registrationRevision !== cur.registrationRevision
+      || successor.nameAuthorityRevision !== cur.nameAuthorityRevision;
+    if (completed) {
+      const { space, endpoint, instanceId } = identity;
+      const registration = { ...pendingRegistration, processEpoch: successor.processEpoch,
+        registrationRevision: successor.registrationRevision, nameAuthorityRevision: successor.nameAuthorityRevision };
+      authority.registration = { ...registration, registrationProof: contractDigest({ v: 1, kind: "service-registration",
+        space, endpoint, instanceId, assignmentDigest: authority.assignmentDigest, principal: cur.principal,
+        lifecycleUid: authority.lifecycleUid, rootCredentialId: authority.rootCredentialId, approvalDigest: authority.approvalDigest,
+        ...registration }) };
+    }
+    reopened.serviceAuthority = authority;
+  }
+  return reopened;
+}
+
+function barrierLedgerRow(led: CredentialLedgerRow, endpoint: string, instanceId: string): EpServeLedgerRow {
+  // The gate coordinates and the ordinary holder nkey are not persisted. The barrier uses the
+  // credential ID for revocation and the holder principal or the recorded key for eviction.
+  return {
+    credentialId: led.credentialId, credentialKey: led.credentialKey ?? led.serviceConnection?.userNkey ?? "", holderPrincipal: led.holderPrincipal,
+    ...(led.iat !== undefined ? { iat: led.iat } : {}),
+    ...(led.serviceConnection ? { serviceConnection: led.serviceConnection } : {}),
+    endpoint, lifecycleUid: instanceId, sourceChain: led.sourceChain, state: led.state, exp: led.exp,
+    generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
+  };
+}
+
+async function enumerateEndpointFamily(kv: KV, coords: { endpoint: string; instanceId: string }, active: Map<string, FamilyEntry>,
+  onProgress: Parameters<import("./endpoint-service.js").EpIssuanceBarrier["enumerate"]>[0],
+  cache?: { store: EndpointFamilyCopyStore; freezeToken: number },
+  onRead?: (read: EndpointFamilyRead) => void,
+): Promise<{ rows: EpServeLedgerRow[]; copy?: Omit<EndpointFamilyCopy, "witness"> }> {
+  const { endpoint, instanceId } = coords;
+  const prefix = `${epcredFamilyPrefix(endpoint, instanceId)}.`;
+  const serverId = cache && kv instanceof Bucket ? familyCopyServerId(kv) : undefined;
+  const warm = cache && serverId && kv instanceof Bucket
+    ? await readEndpointFamilyCopy(kv, prefix, { ...cache, serverId }, cache.store, { onProgress }) : undefined;
+  let delivered = 0;
+  const { entries } = warm ?? await scanKvEntries(kv, `${prefix}>`, { onProgress: (progress) => {
+    delivered = progress.received;
+    onProgress?.(progress);
+  } });
+  const rows: EpServeLedgerRow[] = [];
+  let fromCopy = 0;
+  for (const entry of entries) {
+    if (!entry.key.startsWith(prefix) || entry.operation === "DEL" || entry.operation === "PURGE") continue;
+    const led = parseLedgerRow(entry.value, entry.key);
+    if (warm && entry.revision <= warm.through) fromCopy++;
+    if (led.state === "active") active.set(entry.key, entry);
+    rows.push(barrierLedgerRow(led, endpoint, instanceId));
+  }
+  onRead?.({ mode: warm ? "copy" : "full", fromCopy, fromBroker: rows.length - fromCopy });
+  // Do not seed a copy from a pass that saw several stored versions of any one subject.
+  if (!cache || !serverId || !(kv instanceof Bucket) || familyCopyServerId(kv) !== serverId || (!warm && delivered !== entries.length)) return { rows };
+  const through = entries.at(-1)?.revision;
+  return through === undefined ? { rows } : { rows, copy: { serverId, through, entries } };
+}
+
 /** The §13.1 endpoint-registration ISSUANCE BARRIER over a bound KV — the production barrier a
  *  `registerServiceInstance` drives (observe -> freeze -> enumerate -> revoke -> [evict] -> reopen),
  *  freezing this instance's `epgate.<endpoint>.<instanceId>` so no serve mint can win against the
@@ -436,6 +509,9 @@ export function endpointRegistrationBarrier(
   space: string,
   args: { endpoint: string; instanceId: string; opId: string;
     serviceRegistration?: { requestId: string; requestDigest: string };
+    familyCopy?: EndpointFamilyCopyStore;
+    /** Reports the source of the successfully parsed family, excluding deleted entries. */
+    onFamilyReadComplete?: (read: EndpointFamilyRead) => void;
     evict?: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> | boolean[];
     revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
     recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined> | import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined },
@@ -447,7 +523,9 @@ export function endpointRegistrationBarrier(
   const evict = args.evict ?? ((holderPrincipals: readonly string[], _userKeys?: readonly string[]) => holderPrincipals.map(() => false)); // FAIL-CLOSED: no evictor ⇒ eviction not verified (a takeover fails closed)
   const observed = () => readEndpointGate(kv, key);
   // The active rows the last enumerate() read, so that revoking each costs one write and no second read.
-  const enumerated = new Map<string, KvEntry>();
+  const enumerated = new Map<string, FamilyEntry>();
+  // The last enumerate()'s family, and a row this barrier revoked after it.
+  let pendingCopy: { freezeToken: number; copy: Omit<EndpointFamilyCopy, "witness">; revoked?: string } | undefined;
   const assertEmptyServiceFamily = async () => {
     const current = await observed();
     if (!current?.row.serviceAuthority || current.row.state !== "frozen" || current.row.op.kind !== "registration" || current.row.op.opId !== opId)
@@ -496,38 +574,24 @@ export function endpointRegistrationBarrier(
     },
     enumerate: async (onProgress) => {
       enumerated.clear();
-      if ((await observed())?.row.serviceAuthority) {
+      pendingCopy = undefined;
+      const current = await observed();
+      if (current?.row.serviceAuthority) {
         await assertEmptyServiceFamily();
         return [];
       }
-      const rows: import("./endpoint-service.js").EpServeLedgerRow[] = [];
-      const prefix = `${epcredFamilyPrefix(endpoint, instanceId)}.`;
-      // Read the retained family in one complete value pass, not one round trip per historical
-      // credential. The shared scanner collapses revisions/tombstones and refuses partial reads.
-      for (const entry of await liveKvEntries(kv, `${prefix}>`, { onProgress })) {
-        if (!entry.key.startsWith(prefix)) continue;
-        const led = parseLedgerRow(entry.value, entry.key);
-        if (led.state === "active") enumerated.set(entry.key, entry);
-        // Reconstruct the EpServeLedgerRow the barrier consumers need: revoke keys by credentialId,
-        // evict by holderPrincipal, the revoke loop reads state. The gate-coordinate fields and the
-        // ordinary holder nkey are not persisted. Service rows retain their authenticated user
-        // nkey in serviceConnection. Gate coordinates below are placeholders, not fresh authority;
-        // the barrier revokes by credentialId and evicts by holderPrincipal.
-        rows.push({
-          credentialId: led.credentialId, credentialKey: led.credentialKey ?? led.serviceConnection?.userNkey ?? "", holderPrincipal: led.holderPrincipal,
-          ...(led.iat !== undefined ? { iat: led.iat } : {}),
-          ...(led.serviceConnection ? { serviceConnection: led.serviceConnection } : {}),
-          endpoint, lifecycleUid: instanceId, sourceChain: led.sourceChain, state: led.state, exp: led.exp,
-          generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
-        });
-      }
+      const cache = current?.row.state === "frozen" && current.row.op.kind === "registration" && current.row.op.opId === opId && args.familyCopy
+        ? { store: args.familyCopy, freezeToken: current.revision } : undefined;
+      const { rows, copy } = await enumerateEndpointFamily(kv, { endpoint, instanceId }, enumerated, onProgress, cache, args.onFamilyReadComplete);
+      if (cache && copy) pendingCopy = { freezeToken: cache.freezeToken, copy };
       return rows;
     },
     revoke: async (row) => {
       const rowKey = epcredRowKey(endpoint, instanceId, row.credentialId);
       const entry = enumerated.get(rowKey);
       enumerated.delete(rowKey);
-      await markLedgerRowRevoked(kv, rowKey, entry, "barrier");
+      const pending = pendingCopy;
+      if (await markLedgerRowRevoked(kv, rowKey, entry, "barrier") === "revoked" && pending) pending.revoked = rowKey;
     },
     recordRecoveredKey: async (credentialId: string, credentialKey: string, iat: number) => {
       await recordLedgerRowKey(kv, epcredRowKey(endpoint, instanceId, credentialId), credentialKey, iat);
@@ -541,37 +605,25 @@ export function endpointRegistrationBarrier(
       // or newer barrier that advanced the revision wins and this stale reopen loses.
       if (cur === null || cur.revision !== token || cur.row.state !== "frozen" || cur.row.op.opId !== opId) return false;
       if (cur.row.serviceAuthority) await assertEmptyServiceFamily();
-      const { op: _op, ...rest } = cur.row;
-      void _op;
-      const reopened: import("./lifecycle-state.js").EndpointGateRow = {
-        ...rest, state: "open",
-        generation: successor.generation, processEpoch: successor.processEpoch,
-        registrationRevision: successor.registrationRevision, nameAuthorityRevision: successor.nameAuthorityRevision,
-      };
-      if (reopened.serviceAuthority) {
-        const { pendingRegistration, ...authority } = reopened.serviceAuthority;
-        if (!pendingRegistration || pendingRegistration.operationId !== opId)
-          throw new EpEnvelopeError("conflict", "pending registration identity is absent at completion");
-        const completed = successor.processEpoch !== cur.row.processEpoch || successor.registrationRevision !== cur.row.registrationRevision
-          || successor.nameAuthorityRevision !== cur.row.nameAuthorityRevision;
-        if (completed) {
-          const registration = { ...pendingRegistration, processEpoch: successor.processEpoch,
-            registrationRevision: successor.registrationRevision, nameAuthorityRevision: successor.nameAuthorityRevision };
-          authority.registration = { ...registration, registrationProof: contractDigest({ v: 1, kind: "service-registration",
-            space, endpoint, instanceId, assignmentDigest: authority.assignmentDigest, principal: cur.row.principal,
-            lifecycleUid: authority.lifecycleUid, rootCredentialId: authority.rootCredentialId, approvalDigest: authority.approvalDigest,
-            ...registration }) };
-        }
-        reopened.serviceAuthority = authority;
-      }
+      const reopened = reopenedEndpointGate(cur.row, successor, { space, endpoint, instanceId, opId });
       parseEndpointGate(enc.encode(JSON.stringify(reopened)), key);
       try {
         await kv.update(key, enc.encode(JSON.stringify(reopened)), token);
-        return true;
       } catch (e) {
         if (isRawCasLoss(e)) return false;
         throw writeRefusal(e, key, `the endpoint gate reopen CAS for ${key} is ambiguous; leave frozen for reconciliation (SPEC 13.1)`);
       }
+      const pending = pendingCopy;
+      pendingCopy = undefined;
+      // Without a row revoked here, an earlier copy stays as it is: its own witness still vouches for it.
+      if (pending?.freezeToken === token && pending.revoked && args.familyCopy && kv instanceof Bucket) {
+        try {
+          const witness = await familyWitness(kv, pending.revoked);
+          if (witness && witness.revision > pending.copy.through && familyCopyServerId(kv) === pending.copy.serverId)
+            await args.familyCopy.save({ ...pending.copy, witness });
+        } catch { /* Local storage is optional after the gate is open. */ }
+      }
+      return true;
     },
     progress: {
       load: () => loadEndpointRepairCursor(kv, endpoint, instanceId),

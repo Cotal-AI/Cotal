@@ -11,7 +11,6 @@ import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccount
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { isManagerStatusScopeRefused, managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
-import { closedProposalReason } from "./register.js";
 import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } from "./manager-withdrawal.js";
 import { loadIdpSession } from "@cotal-ai/auth";
 import { readManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
@@ -285,7 +284,6 @@ function clearOwnerState(
   saved: Saved,
   refusals: Map<string, string>,
   holds: Holds,
-  managerOnly: Set<string>,
   desiredByOwner: Map<string, Set<string>>,
   persist: () => void,
 ): void {
@@ -293,7 +291,7 @@ function clearOwnerState(
   releaseHolds(holds, desiredByOwner.get(owner) ?? [], owner, desiredByOwner, saved);
   for (const [space, state] of Object.entries(saved.spaces)) {
     if (state.owner !== owner) continue;
-    delete saved.spaces[space]; refusals.delete(space); holds.clear(space); managerOnly.delete(space); changed = true;
+    delete saved.spaces[space]; refusals.delete(space); holds.clear(space); changed = true;
   }
   desiredByOwner.delete(owner);
   if (changed) persist();
@@ -370,13 +368,12 @@ function withdrawn(home: string, space: string, owner: string, id: string, bindi
     bindingRevision === row.binding.revision && (session === null || row.binding.session === session));
 }
 
-/** What a space reads while its connection is not reported lost: connected once its agent host answers, starting while the
- *  service brings that host up whatever the machine service's registration says (that state is reported beside it), and
- *  otherwise the registration's state, or the host's own for a space that only hosts a Manager. */
-function hostedObserved(host: string | undefined, service: string, managerOnly: boolean): string {
+/** What a space reads while its connection is not reported lost. Its agent host decides. This computer's own service registration there,
+ *  if it has one, is reported beside it, except where the space was left and that registration couldn't be removed. */
+function hostedObserved(host: HostedManager["state"], service: string, desired: boolean): string {
   if (host === "answering") return "connected";
-  if (managerOnly) return host ?? service;
-  return host === "starting" || host === "restarting" ? "starting" : service;
+  if (host === "starting" || host === "restarting") return "starting";
+  return !desired && service === "local-state-error" ? service : host;
 }
 
 function locallyRemovedSpace(home: string, space: string, prior: ManagedSpace | undefined): boolean {
@@ -435,7 +432,6 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   const attemptedSessions = new WeakMap<RemovalAttempt, AbortSignal | undefined>();
   const report = createHostingReport(saved, managers);
   const holds = createHolds();
-  const managerOnly = new Set<string>();
   const conflicts = new Map<string, { owner: string; candidate: string; holder: string }>();
   const health = new Map<string, number>();
   let signedIn = new Set<string>();
@@ -466,7 +462,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     delete saved.spaces[space];
     try { persist(); }
     catch (error) { saved.spaces[space] = state; throw error; }
-    refusals.delete(space); holds.clear(space); managerOnly.delete(space);
+    refusals.delete(space); holds.clear(space);
   };
   const mayAttempt = (attempt: RemovalAttempt, signal?: AbortSignal) => !attemptedSessions.has(attempt) || attemptedSessions.get(attempt) !== signal;
   const autoRemove = async (space: string, state: ManagedSpace, signal?: AbortSignal) => {
@@ -520,7 +516,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       await removeUndesired(space, state, signal);
     }
     await reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
-      refusals, holds, managerOnly, managers, services, home, observe, connectedHere, disconnect, log });
+      refusals, holds, managers, home, observe, connectedHere, disconnect, log });
   });
   const repairRemoval = (space: string, withdrawnOnly: boolean) => serial(async () => {
     const state = saved.spaces[space];
@@ -547,16 +543,15 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   };
   const spaceView = (space: string, desired: boolean) => {
     const prior = saved.spaces[space];
-    const removed = listedAsRemoved(home, space, prior), managerOnlyHere = managerOnly.has(space);
+    const removed = listedAsRemoved(home, space, prior);
     const hosted = removed ? undefined : managers.status(space), service = services.status(space).state;
     // An answering Manager lets the account launch here; one that lost its connection names why.
-    const statusScopeRefused = isManagerStatusScopeRefused(hosted);
-    const observed = removed ? "removed on this computer" : statusScopeRefused ? "refused" : hosted?.connection?.state ?? hostedObserved(hosted?.state, service, managerOnlyHere);
+    const observed = !hosted ? "removed on this computer" : isManagerStatusScopeRefused(hosted) ? "refused" : hosted.connection?.state ?? hostedObserved(hosted.state, service, desired);
     const deferred = desired && !conflicts.has(space) && hosted?.windowsActivationDeferred === true;
     const removal = !desired && !removed && hosted?.hostingIntent === false && prior?.removalAttempt;
     const progress = removal ? removing.has(space) ? { state: "running" as const } : { state: "failed" as const, reason: removal.failure ?? INTERRUPTED_REMOVAL } : undefined;
     const lastRefusal = progress?.state === "running" ? undefined : progress?.state === "failed" ? DISCONNECT_REFUSED : currentManagerRefusal(refusals.get(space), hosted, deferred);
-    return { space, desired, observed, ...(!managerOnlyHere && service !== "connected" && service !== "not-requested" ? { machineService: service } : {}),
+    return { space, desired, observed, ...(service !== "not-requested" ? { machineService: service } : {}),
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
   return { apply, localRemoval, localAddition, serial, repairRemoval,
@@ -569,7 +564,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: (account: AuthSpaceCatalogAccount, rows: readonly ReportSpace[], computer: string) => report.managerStartFailures(account.ownerKey, rows, computer, row => movedToCurrentCloud(saved.spaces[row.slug], account, row)),
     custody: (owner: string) => accountCustody(saved, owner),
     retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const [key, spaces] of desiredByOwner) if (!signedIn.has(key)) { releaseHolds(holds, spaces, key, desiredByOwner, saved); desiredByOwner.delete(key); report.forget(key); } },
-    logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, holds, managerOnly, desiredByOwner, persist); report.forget(owner); },
+    logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, holds, desiredByOwner, persist); report.forget(owner); },
     spacesForOwner: (owner: string): string[] => Object.entries(saved.spaces).filter(([, state]) => state.owner === owner && state.removedAt === undefined).map(([space]) => space),
     ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner,
     disconnectCustody: (space: string) => disconnectCustody(home, saved, space),
@@ -592,11 +587,11 @@ function staysRemoved(prior: ManagedSpace, removedAt: number, revision: number, 
 }
 
 async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
-  refusals, holds, managerOnly, managers, services, home, observe, connectedHere, disconnect, log }: {
+  refusals, holds, managers, home, observe, connectedHere, disconnect, log }: {
   account: AuthSpaceCatalogAccount; snapshot: SpaceCatalogSnapshot; bindingRevisions: Record<string, number>; fresh: boolean; signal?: AbortSignal;
   session?: string; failures: Map<string, ManagerStartFailureCode>; saved: Saved; persist: () => void;
   conflicts: Map<string, { owner: string; candidate: string; holder: string }>; refusals: Map<string, string>; holds: Holds;
-  managerOnly: Set<string>; managers: Managers; services: ServiceConnections; home: string; observe?: ObserveWrite;
+  managers: Managers; home: string; observe?: ObserveWrite;
   connectedHere: (space: string) => boolean; disconnect: (space: string) => Promise<void>; log: (line: string) => void;
 }) {
     const connect = async (row: SpaceCatalogSnapshot["spaces"][number]) => {
@@ -622,7 +617,6 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
       // Taken before the import below, which replaces row.registration with its checked copy: a hold must compare the row as the list sent it.
       const signature = rowSignature(row, bindingRevisions);
       if (holds.active(row.slug) && !holds.endedBy(row, signature)) return;
-      let awaitingManager = true;
       try {
         if ("unavailable" in row) throw new ManagerStartupError("space-unavailable", "account space is currently unavailable");
         const legacy = !prior && connectedHere(row.slug);
@@ -631,7 +625,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
         if (managers.startupFailure(row.slug) === "connector-generation-mismatch") return;
-        const check = await checkHostingPrerequisite(row.slug, home, observe);
+        await checkHostingPrerequisite(row.slug, home);
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
         if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); return; }
@@ -639,36 +633,16 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
           refusals.set(row.slug, SPACE_ACCESS_UNCONFIRMED); holds.set(row.slug, signature); return;
         }
         if (manager.state !== "answering") throw new Error("Manager is not answering");
-        awaitingManager = false;
-        if (check.outcome === "unsupported-by-space") {
-          managerOnly.add(row.slug);
-          refusals.delete(row.slug); holds.clear(row.slug);
-          return;
-        }
-        managerOnly.delete(row.slug);
-        if (check.outcome !== "ready-to-register") throw new Error(check.outcome);
-        const observed = services.status(row.slug);
-        if (observed.state === "refused" && closedProposalReason(observed.reason)) throw new Error(observed.reason);
-        if (observed.state !== "connected") {
-          const registered = await services.register(row.slug);
-          if (registered.outcome === "approval-required" || registered.outcome === "pending") {
-            // The owner's approval is not this computer's to give. Ask again later, refuse nothing.
-            refusals.delete(row.slug); holds.set(row.slug);
-            return;
-          }
-          if (registered.outcome !== "registered") throw new Error("reason" in registered && closedProposalReason(registered.reason) ? registered.reason : registered.outcome);
-          const connected = await services.connect(row.slug);
-          if (connected.state !== "connected") throw new Error(connected.state);
-        }
-        signal?.throwIfAborted();
+        // An agent host is all that the account's spaces need here. A service registration that this computer already has in the space
+        // stays as it is: the service that holds it goes on by itself, and turning the space off closes it.
         refusals.delete(row.slug); conflicts.delete(row.slug); holds.clear(row.slug);
       } catch (error) {
         const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
         const previous = refusals.get(row.slug);
         refusals.set(row.slug, safe); holds.set(row.slug, signature);
-        if (awaitingManager && !managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));
-        else if (awaitingManager && previous !== safe) log(`daemon: the Manager for ${isDaemonSpaceName(row.slug) ? row.slug : "a space"} is running, but its status could not be confirmed; trying again`);
-        if (awaitingManager && !managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
+        if (!managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));
+        else if (previous !== safe) log(`daemon: the Manager for ${isDaemonSpaceName(row.slug) ? row.slug : "a space"} is running, but its status could not be confirmed; trying again`);
+        if (!managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
           failures.set(row.id, managerStartupCode(error));
       }
     };
