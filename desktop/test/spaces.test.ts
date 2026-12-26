@@ -343,6 +343,18 @@ for (const [way, ...agents] of [["Cancel"], ["the switch"], ["Cancel", "writer"]
   assert.deepEqual([it.sent("service-disconnect-review").length, it.sent("service-disconnect"), spaces.get().questions, it.state("space:acme"), row(it, "acme").word], [1, [], {}, undefined, "Working"]);
 });
 
+test("where the look for running agents failed, Try again goes on to turn the space off", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  it.replies["service-disconnect-review"] = refused("UNREACHABLE");
+  await spaces.askRemove(row(it, "acme"));
+  assert.deepEqual([it.state("space:acme"), it.sent("service-disconnect")], ["failed", []]);
+  it.replies["service-disconnect-review"] = review();
+  it.replies["service-disconnect"] = () => { it.status = working({ account: account([connected("acme", OFF)]), managers: [] }); return { state: "disconnected" }; };
+  operations.again("space:acme");
+  await settle();
+  assert.deepEqual([it.sent("service-disconnect").length, it.state("space:acme"), row(it, "acme").group], [1, undefined, "other"]);
+});
+
 test("where nobody can say which agents run, the person is asked", async context => {
   const it = await open(context), { spaces } = it.app;
   it.replies["service-disconnect-review"] = { ...review(), agents: null };
@@ -533,6 +545,25 @@ test("a removal nobody saw the end of can be asked about again, also while the s
   assert.deepEqual([it.sent("service-disconnect").length, spaces.get().attempts, spaces.get().questions], [2, {}, {}], "the yes sends it again");
 });
 
+test("a look that was cancelled asks nothing, also when its answer is there already", async context => {
+  const it = await started(context, perSpace(host("lab")), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; }), { spaces, operations } = it.app;
+  it.replies["service-disconnect-review"] = { ...review("writer"), space: "lab" };
+  it.replies["service-disconnect"] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await spaces.askRemove(row(it, "lab"));
+  await spaces.remove(row(it, "lab"));
+  await it.say(perSpace(host("lab", { state: "stopping", hostingIntent: false })));
+  it.replies["service-disconnect-review"] = undefined;
+  void spaces.fix(row(it, "lab"));
+  await settle();
+  it.last("service-disconnect-review").answer({ ...review("writer"), space: "lab" });
+  operations.end("space:lab");
+  await settle();
+  assert.deepEqual([spaces.get().questions, it.state("space:lab"), it.sent("service-disconnect").length], [{}, undefined, 1]);
+  it.replies["service-disconnect-review"] = { ...review("writer"), space: "lab" };
+  await spaces.fix(row(it, "lab"));
+  assert.equal(spaces.get().questions.lab?.kind, "remove", "without Cancel the same look asks");
+});
+
 // Moving ----------------------------------------------------------------------------------------------------------------------------
 const held = (holder = "https://old.example/api/auth", candidate = "b".repeat(64)) => working({ account: account([connected("acme", { observed: "not-requested", custodyRecovery: { holder, candidate } })]), managers: [host("acme")] });
 
@@ -569,6 +600,20 @@ test("a yes counts only for the sign-in that was named, and a move nobody saw th
   await it.say(working());
   await spaces.move(row(it, "acme"));
   assert.equal(it.sent("space-recover").length, 1, "nobody holds it any more");
+});
+
+test("a look at who holds a space that was cancelled asks nothing, also when its answer is there already", async context => {
+  const it = await open(context, held()), { spaces, operations } = it.app;
+  it.replies["space-recover"] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await spaces.fix(row(it, "acme"));
+  await spaces.move(row(it, "acme"));
+  it.replies.status = undefined;
+  operations.again("space:acme");
+  await settle();
+  it.last("status").answer(held());
+  operations.end("space:acme");
+  await settle();
+  assert.deepEqual([spaces.get().questions, it.state("space:acme"), it.sent("space-recover").length], [{}, undefined, 1]);
 });
 
 test("another account took the place of the one that was asked about, so the question names the new one", async context => {

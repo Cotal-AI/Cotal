@@ -442,6 +442,28 @@ test("what Settings says about the service is read again when another run took i
   assert.deepEqual([it.sent("service").length, service.get().looking], [looks + 1, false]);
 });
 
+test("a look that was cancelled leaves the row that says nobody saw the end, and asks nothing", async context => {
+  for (const op of ["restart", "stop"] as const) await context.test(op, async each => {
+    const it = await started(each), { app } = it;
+    it.replies[op] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+    app.ask(op);
+    app.answer();
+    await settle();
+    it.replies.status = undefined;
+    app.operations.again("service");
+    await settle();
+    assert.equal(it.state("service"), "running");
+    if (op === "stop") it.last("status").answer(working());
+    app.operations.end("service");
+    await settle();
+    assert.deepEqual([it.state("service"), code(it), app.window.get().ask, it.sent(op).length], ["failed", "OPERATION_UNKNOWN", undefined, 1]);
+    delete it.replies.status;
+    app.operations.again("service");
+    await settle();
+    assert.deepEqual([it.state("service"), app.window.get().ask, it.sent(op).length], [undefined, op === "stop" ? "stop" : undefined, 1], "its button still looks");
+  });
+});
+
 test("the button on a start that didn't finish looks first", async context => {
   const it = stage(context, stoppedByYou()), { service, operations } = it.app;
   await service.read();

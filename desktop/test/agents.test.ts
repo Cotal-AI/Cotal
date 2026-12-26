@@ -35,6 +35,7 @@ test("elapsed time does not invent negative runtime", () => {
 test("running agent names ignore exited agents and refuse partial inventory", () => {
   assert.equal(applicationName("claude"), "Claude Code");
   assert.equal(applicationName("codex"), "Codex");
+  assert.equal(applicationName("constructor"), "constructor");
   assert.equal(runningAgentNamesInSpaces({}), undefined);
   assert.equal(runningAgentNamesInSpaces({ agents: [read("team"), { space: "other", state: "unreadable" }] }), undefined);
   const status = {
