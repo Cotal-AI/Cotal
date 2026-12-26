@@ -374,17 +374,20 @@ function workerRequests(deps: WorkerRequestDependencies) {
       }));
     };
     if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-      managerResult(() => req.op === "manager-start" ? reconciler.serial(async () => {
+      const admitted = async (start: () => HostedManager | Promise<HostedManager>) => {
         // The owner decides remote admission. An in-process request has no permit
         // exchange, so check its socket as it reaches the same queue boundary.
-        const admitted = connection.admitManagerStart ? await connection.admitManagerStart() : !connection.disconnect?.closed();
-        if (!admitted) {
-          counters.requestsRefused++;
-          return;
-        }
-        clearCompletedLocalWithdrawal(machineHome, req.space);
-        return managers.start(req.space);
-      }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
+        if (connection.admitManagerStart ? await connection.admitManagerStart() : !connection.disconnect?.closed()) return start();
+        counters.requestsRefused++;
+        return undefined;
+      };
+      // One that only waits for its next try has its place already. The queue can be held for as long as another space takes to connect.
+      managerResult(() => req.op === "manager-start" ? managers.status(req.space).nextTryAt !== undefined
+        ? admitted(() => managers.startWaiting(req.space) ?? reconciler.serial(() => managers.start(req.space)))
+        : reconciler.serial(() => admitted(() => {
+          clearCompletedLocalWithdrawal(machineHome, req.space);
+          return managers.start(req.space);
+        })) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
         : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }

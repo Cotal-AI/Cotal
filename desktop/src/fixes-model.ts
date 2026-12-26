@@ -90,7 +90,7 @@ function called(step: PlanStep): { label: string; doing: string } {
   switch (step.consent) {
     case "takeover": return step.resumesMove ? say("Finish the move", "Finishing the move…") : say("Use this app", "Moving the background service to this app…");
     case "start-stopped": return say("Start background service", "Starting the background service…");
-    case "remove-old-registration": return step.finishDisconnect ? say("Finish removing", "Removing this space…") : say("Remove old registration", "Removing the old registration…");
+    case "remove-old-registration": return step.finishDisconnect ? say("Finish turning it off", "Turning it off…") : say("Remove old registration", "Removing the old registration…");
     case "replace-service-registration": return say("Register again", "Registering this computer again…");
     case "fix-file-access": return say("Fix access", "Changing access to Cotal's files…");
   }

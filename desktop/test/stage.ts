@@ -71,7 +71,6 @@ export class Stage implements Native {
     about: { version: VERSION, machine: "studio", platform: "darwin", arch: "arm64", memoryBytes: 36 * 1024 ** 3 },
     "command-line": { launchers: [] },
     spaces: { spaces: [] },
-    "service-status": request => ({ space: request.space, state: "connected" }),
     "agent-apps": { management: "service", apps: [] },
     "update-policy": { auto: true, notify: true },
     "update-latest": { version: VERSION, checkedAt: NOW },
