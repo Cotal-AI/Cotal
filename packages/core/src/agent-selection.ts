@@ -258,8 +258,9 @@ export function standingGuidance(selection: AgentSelection, lookup: PackageLooku
     // Only an answer to a question of this role counts. One given for another role or model stays out.
     const asked = Object.entries(selection.values).filter(([name]) => Object.hasOwn(values, name) && values[name]!.neededBy.includes(role));
     const answers: Record<string, ChoiceValue> = { ...Object.fromEntries(Object.entries(choices).map(([name, { default: value }]) => [name, value])), ...selection.choices, ...Object.fromEntries(asked) };
-    parts.push(readText(selection.operatingModel, roleOf(pkg, role).guidance)
-      .replace(/\{\{\s*([^{}]*?)\s*\}\}/g, (whole, name: string) => Object.hasOwn(answers, name) ? String(answers[name]) : whole).trim());
+    const own = readText(selection.operatingModel, roleOf(pkg, role).guidance)
+      .replace(/\{\{\s*([^{}]*?)\s*\}\}/g, (whole, name: string) => Object.hasOwn(answers, name) ? String(answers[name]) : whole).trim();
+    if (own) parts.push(own);
   }
   if (selection.limits.length)
     parts.push(["Limits set for you:", ...selection.limits.map(({ text, responsible }) => `- ${text}${responsible ? ` (${responsible} decides)` : ""}`)].join("\n"));
