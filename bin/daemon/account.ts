@@ -298,8 +298,9 @@ export function createAccountComputer(home: string, version: string, reconciler:
         if (context.abort.signal.aborted || abort.signal.aborted || saved.threw(error)) return;
         // An unreadable list of spaces is not the host's refusal: its answer stands. So does a sign-in the host asked for meanwhile.
         if (isMeshRegistryError(error)) { if (context.reading?.status !== undefined && context.state.mode !== "sign-in-required") { finishRetry(context); delete context.state.message; reconciler.accountHealth(account.ownerKey, true); } context.retryAt = 0; noteCloud(context, `can't apply its spaces: ${oneLine(error.message)}`); return; }
-        if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
         reconciler.accountHealth(account.ownerKey, false);
+        if (context.state.mode === "sign-in-required") return;
+        if (error instanceof IdpSessionRejectedError) { requireSignIn(context); return; }
         if (error instanceof Error && error.message.startsWith("invalid computer")) {
           finishRetry(context);
           context.retryAt = Date.now() + ACCOUNT_POLL_MS;
