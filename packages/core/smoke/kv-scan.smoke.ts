@@ -24,7 +24,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, headers, PermissionViolationError } from "@nats-io/transport-node";
+import { connect, headers, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager, type ConsumerAPI, type ConsumerMessages, type PushConsumer } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import type { Bucket } from "@nats-io/kv/internal";
@@ -780,6 +780,40 @@ try {
     check("the filtered batch creates no consumer", after === before, { before, after });
     check("a filter matching nothing is one request in a bucket past one page",
       (await lastKvEntries(batch, "zzz.>")).length === 0);
+  }
+
+  // A connection that ends as the pass starts. nats.js ends its subscriptions first and closes only when its status
+  // listeners have ended, and every endpoint has one. A subscription made in between is accepted and never ended.
+  // Once the connection is closed or draining, starting to listen throws and leaves a heartbeat timer behind.
+  for (const [when, end] of [
+    ["is closing", (conn: NatsConnection) => { void conn.close(); }],
+    ["is closed", (conn: NatsConnection) => conn.close()],
+    ["is draining", (conn: NatsConnection) => { void conn.drain(); }],
+  ] as const) {
+    const conn = await connect({ servers: SERVER });
+    void (async () => { for await (const _ of conn.status()); })();
+    const listening: ConsumerMessages[] = [];
+    const cut = withPushConsumer(await new Kvm(conn).open("shape_big"), (oc) => {
+      const info = oc.info.bind(oc), consume = oc.consume.bind(oc);
+      if (when !== "is closing") oc.info = async (cached) => { const known = await info(cached); await end(conn); return known; };
+      oc.consume = async (options) => {
+        if (when === "is closing") void end(conn);
+        const iter = await consume(options);
+        listening.push(iter);
+        return iter;
+      };
+      return oc;
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      liveKvEntries(cut).then((rows) => `returned ${rows.length} rows`, (e: unknown) => e),
+      new Promise((r) => { timer = setTimeout(() => r("still reading"), 10_000); }),
+    ]);
+    clearTimeout(timer);
+    check(`a pass that starts while its connection ${when} ends as an incomplete one`, outcome instanceof IncompleteKvScan, String(outcome));
+    check(`while its connection ${when}, ${when === "is closing" ? "it stops what it started" : "it starts nothing"}`,
+      listening.length === (when === "is closing" ? 1 : 0) && (await Promise.race([Promise.all(listening.map((iter) => iter.closed())), wait(1_000).then(() => "still listening")])) !== "still listening",
+      { started: listening.length });
   }
 
   await nc.close();

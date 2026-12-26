@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Bucket, KvWatchInclude } from "@nats-io/kv/internal";
 import type { KV, KvEntry, KvWatchEntry } from "@nats-io/kv";
 import { AckPolicy, DeliverPolicy, JetStreamApiError, type ConsumerAPI, type ConsumerInfo, type MsgRequest, type NextMsgRequest } from "@nats-io/jetstream";
-import type { NatsConnection } from "@nats-io/nats-core";
+import { ClosedConnectionError, type NatsConnection } from "@nats-io/nats-core";
 import { isPublishPermissionDenied, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { isConsumerNotFound } from "./jetstream-missing.js";
 
@@ -253,7 +253,10 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
 
     // Keep the empty path inside this try/finally too. Returning here would commit [] before
     // cleanup finishes, even if a caller aborts while the consumer delete is pending.
-    if (expected !== 0) {
+    // On a closed or draining connection consume() throws and leaves its heartbeat timer running. Without it this pass
+    // is an incomplete one.
+    const nc = (bucket.jsm as unknown as { getConnection(): NatsConnection }).getConnection();
+    if (expected !== 0 && !nc.isClosed() && !nc.isDraining()) {
       // Greatest revision per key, markers INCLUDED — see the header. Collapsing after the fact is
       // what makes concurrent rewrites and drifted `history` settings both correct.
       const iter = await oc.consume();
@@ -278,7 +281,12 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
           if (info.num_pending !== 0 || info.delivered.consumer_seq !== (heard.consumer === info.name ? heard.sequence : 0)) return;
           sawTerminal = true;
           iter.stop();
-        }, (e: unknown) => { asking = false; refused = isPublishPermissionDenied(e); }); // Any other failure: asked again.
+        }, (e: unknown) => {
+          asking = false;
+          refused = isPublishPermissionDenied(e);
+          // nats.js never ends a subscription made while its connection closes, so nothing else ends this pass.
+          if (e instanceof ClosedConnectionError) iter.stop();
+        }); // Any other failure: asked again.
       }, QUIET_SCAN_MS);
 
       try {
