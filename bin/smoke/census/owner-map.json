@@ -632,6 +632,7 @@
   ],
   "cli:history--yes": "current:history clear --yes",
   "cli:host": "current:host",
+  "cli:host full-access": "current:host full-access",
   "cli:host mcp": "current:host mcp",
   "cli:host--json": "current:host --json",
   "cli:host--plain": "current:host --plain",

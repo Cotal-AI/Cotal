@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { credRenewIntervalMs } from "./credential-renewal.js";
+import { resumeRefusedFullAccess } from "./full-access.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -129,6 +130,8 @@ export interface PreservationDeps {
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
   resumeEntry: (...args: Parameters<Manager["resumeEntry"]>) => ReturnType<Manager["resumeEntry"]>;
   resumeEntryOf: (...args: Parameters<Manager["resumeEntryOf"]>) => ReturnType<Manager["resumeEntryOf"]>;
+  /** {@link resumeRefusedFullAccess}. */
+  resumeRefusedFullAccess: (entry: ManagerResumeAgent) => Promise<string | undefined>;
   runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
   stopHandle: (...args: Parameters<Manager["stopHandle"]>) => ReturnType<Manager["stopHandle"]>;
   validateRetainedAuthority: (...args: Parameters<Manager["validateRetainedAuthority"]>) => ReturnType<Manager["validateRetainedAuthority"]>;
@@ -171,6 +174,7 @@ export function preservationDeps(m: Manager): PreservationDeps {
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
     resumeEntry: (...args) => m["resumeEntry"](...args),
     resumeEntryOf: (...args) => m["resumeEntryOf"](...args),
+    resumeRefusedFullAccess: (entry) => resumeRefusedFullAccess(m, entry),
     runtimeFor: (...args) => m["runtimeFor"](...args),
     stopHandle: (...args) => m["stopHandle"](...args),
     validateRetainedAuthority: (...args) => m["validateRetainedAuthority"](...args),
@@ -365,10 +369,13 @@ export class Preservation {
     // A later manager does not resume a delegated seat, and its close runs only inside its
     // retirement, so a cut that holds one is refused before any child stops. A carried resume seat's
     // private home is removed when its slot is freed, so a later manager would find nothing to fork.
-    for (const a of this.agents.values()) {
+    for (const a of [...this.agents.values()]) {
       if (a.handedOff) failures.push({ name: a.name, id: a.id, error: "a delegated seat is not resumed by a later manager; stop it before preserving" });
       if (a.seatHome) failures.push({ name: a.name, id: a.id, error: "a carried resume seat's private home is not kept for a later manager; stop it before preserving" });
       if (a.once) failures.push({ name: a.name, id: a.id, error: "a once seat runs its one task in this process, and a later manager would start it again; let its task end or stop it before preserving" });
+      if (a.handedOff || a.seatHome || a.once) continue;
+      const entry = inventory.agents.find(({ name }) => name === a.name), refused = entry && await this.deps.resumeRefusedFullAccess(entry);
+      if (refused) failures.push({ name: a.name, id: a.id, error: refused });
     }
     const unverifiedStops = this.unverifiedStops.filter((stopped) => {
       try {

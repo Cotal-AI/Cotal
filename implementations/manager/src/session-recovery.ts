@@ -12,6 +12,7 @@ import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { writeContinuityAssignment } from "./launch.js";
 import { formatRecoveryOutcome, recoverPreContinuationSession, type LegacyRecoveryContext, type RetainedSessionResult } from "./legacy-session-recovery.js";
 import { controlSession, controlSessionBy } from "./control-session.js";
+import { decideFullAccess } from "./full-access.js";
 import { launchPinOf, pinsSession } from "./launch-pin.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -36,6 +37,8 @@ export interface SessionRecoveryDeps {
   freeSlot: (agent: ManagedAgent, floor: boolean, cause: FreeSlotCause) => void;
   reapChildrenOf: (principal: string) => void;
   managedPrincipal: (agent: ManagedAgent) => string;
+  /** {@link decideFullAccess}, for a recovery, which nobody asks for. */
+  fullAccess: (connector: ExecutionConnector, launch: LaunchOpts) => Promise<true | undefined>;
   inlineSnapshotChange: (agent: ManagedAgent) => string | undefined;
   agentFor: (name: string) => ManagedAgent | undefined;
   maintenanceState: () => "active" | "preserving" | "preserved";
@@ -62,6 +65,7 @@ export function sessionRecoveryDeps(m: Manager): SessionRecoveryDeps {
     freeSlot: (agent, floor, cause) => m["freeSlot"](agent, floor, cause),
     reapChildrenOf: (principal) => m["reapChildrenOf"](principal),
     managedPrincipal: (agent) => m["managedPrincipal"](agent),
+    fullAccess: (connector, launch) => decideFullAccess(m, connector, launch),
     inlineSnapshotChange: (agent) => m["inlineSnapshotChange"](agent),
     agentFor: (name) => m["agents"].get(name),
     maintenanceState: () => m["maintenanceState"],
@@ -417,6 +421,7 @@ export class SessionRecovery {
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);
         // One consent decision, read now, feeds both the launch copy and the seat's env pin.
         const consent = decideLaunchConsent(opts);
+        consent.opts.fullAccess = await this.deps.fullAccess(connector, consent.opts);
         const spec = await connector.buildLaunch(consent.opts);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {
           discardLaunchArtifacts(spec.artifacts);

@@ -544,13 +544,13 @@ export class ManagerSleep {
 
     this.parts.namesCapacity.reserve(name, owner);
     try {
-      return await this.wakeReserved(entry, now);
+      return await this.wakeReserved(entry, now, callerOpts?.epCaller);
     } finally {
       this.parts.namesCapacity.release(name);
     }
   }
 
-  private async wakeReserved(entry: AsleepSeatEntry, now: number): Promise<ControlReply> {
+  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined): Promise<ControlReply> {
     const { name } = entry;
     const sleepInfo = entry.record.sleep;
     const preAuth = await preValidateWakeAuthority(this.m, this.config, this.state, name, entry.record);
@@ -567,7 +567,7 @@ export class ManagerSleep {
     }
 
     const relaunched = await relaunchSleepingSeat(
-      { m: this.m, config: this.config, state: this.state, parts: this.parts, recordPlacement: (wakeProcess) => {
+      { m: this.m, caller, config: this.config, state: this.state, parts: this.parts, recordPlacement: (wakeProcess) => {
         const record = { ...entry.record, state: "waking" as const, wakeProcess };
         writeAsleepSeatRecord(this.config.workspaceRoot, record);
         entry.record = record;
