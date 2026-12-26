@@ -65,7 +65,10 @@ try {
   symlinkSync(join(outside, "notes.md"), join(agents, "pointer.md"));
   check("a link in the catalog is an entry of it, wherever it points", await labelled("pointer") === "ada pointer", sent[0]);
   check("a catalog persona given by a path with a dot is enrolled as socrates critic", await labelled("helper", `${agents}/./critic.md`) === "socrates critic", sent[0]);
-  const others = [join(agents, "sub", "critic.md"), `${agents}/no-such-folder/../critic.md`, join(root, ".cotal", "critic.md"), join(agents, "critic"), join(agents, ".md"), join(agents, "   .md")].map((path) => agentEnrollmentLabel(root, path, "ada"));
+  // Windows drops `no-such-folder/..` before it opens a path, so there that path is the catalog file.
+  const missing = join(root, "no-such-root");
+  check("a folder that isn't there is not the catalog", agentEnrollmentLabel(missing, join(missing, ".cotal", "agents", "critic.md"), "ada") === "ada", missing);
+  const others = [join(agents, "sub", "critic.md"), ...(process.platform === "win32" ? [] : [`${agents}/no-such-folder/../critic.md`]), join(root, ".cotal", "critic.md"), join(agents, "critic"), join(agents, ".md"), join(agents, "   .md")].map((path) => agentEnrollmentLabel(root, path, "ada"));
   check("a file that is no catalog entry never names the agent", others.every((label) => label === "ada"), others);
 } finally { rmSync(root, { recursive: true, force: true }); }
 console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells - failed} failed=${failed}`);
