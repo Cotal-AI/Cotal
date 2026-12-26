@@ -471,7 +471,7 @@ export class SessionRecovery {
         restart.recovering = false;
         this.deps.refreshSeatRecord(a);
         if (continueSession !== undefined)
-          console.error(`! ${a.name}: recovered ${a.agent === "claude" ? "Claude Code" : "Pi"} session ${continueSession} after crash (${restart.crashes.length}/${limit})`);
+          console.error(`! ${a.name}: recovered session ${continueSession} after crash (${restart.crashes.length}/${limit})`);
         else
           console.error(`! ${a.name}: restarted under the same lifecycle after crash (${restart.crashes.length}/${limit})`);
         this.deps.watchExit(a);
@@ -481,7 +481,7 @@ export class SessionRecovery {
         let tail = "";
         try { tail = await this.deps.tail((replacement ?? a.handle).attach()); }
         catch (error) { console.error(`! ${a.name}: last output unavailable: ${rejectionText(error)}`); }
-        const recovery = supervised ? "supervised restart" : a.agent === "claude" ? "Claude Code session recovery" : "Pi session recovery";
+        const recovery = supervised ? "supervised restart" : "session recovery";
         console.error(`! ${a.name}: ${recovery} failed: ${rejectionText(error)}${tail ? ` - last output: ${tail}` : ""} - retiring the managed seat`);
         // The replacement may be alive but unable to prove readiness. Stop it BEFORE
         // retiring credentials/durables; otherwise an untracked process survives under torn auth.

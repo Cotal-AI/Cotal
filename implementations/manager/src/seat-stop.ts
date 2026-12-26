@@ -33,8 +33,8 @@ export const DEPROVISION_TIMEOUT_MS = 15_000;
  *  discipline: a new stop kind without a renderer is a type error too. */
 const FREE_SLOT_CAUSE_TEXT: Record<Exclude<FreeSlotCause, FreeSlotStopCause>, string> = {
   "process-exit": "its own process exited and this manager did not stop it",
-  "pi-crash-loop": "this manager retired it after a Pi crash loop",
-  "pi-recovery-failed": "this manager retired it after Pi session recovery failed",
+  "pi-crash-loop": "this manager retired it after a crash loop",
+  "pi-recovery-failed": "this manager retired it after its session recovery failed",
   "supervise-crash-loop": "this manager retired it after its supervise restart budget was spent",
   "supervise-recovery-failed": "this manager retired it after a supervised restart failed",
   "session-bind-failed": "this manager stopped it: its host session could not be bound at launch",
