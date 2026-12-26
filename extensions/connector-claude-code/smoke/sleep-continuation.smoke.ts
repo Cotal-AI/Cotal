@@ -208,16 +208,23 @@ async function child(): Promise<void> {
     renameSync(`${project}.kept`, project);
     check("2f-0 a link or a file in the folder's place ends the list with a reason", [linked, filed].every((reason) => reason.endsWith("and the store is not a folder")), { linked, filed });
     chmodSync(project, 0o700);
-    const qualified = (name: string, first = "") => {
+    const qualified = (name: string, first = "", version = "2.1.332 (Claude Code)") => {
       const claude = join(root, name);
-      writeFileSync(claude, `#!/bin/sh\n${first}echo "2.1.333 (Claude Code)"\n`, { mode: 0o700 });
-      return claudeConnector.sessions!.list({ cwd, resolvedBinaries: { claude }, folderWriterGap: openFolderWriterGap }).then((listed) => listed.supported, (e: Error) => e.message);
+      writeFileSync(claude, `#!/bin/sh\n${first}echo "${version}"\n`, { mode: 0o700 });
+      return claudeConnector.sessions!.list({ cwd, resolvedBinaries: { claude }, folderWriterGap: openFolderWriterGap }).then((listed) => listed.supported ? listed.sessions.map((s) => s.id) : { unsupported: listed.reason }, (e: Error) => e.message);
     };
     const undisturbed = await qualified("claude-qualified");
     const replacedFolder = await qualified("claude-replacing", `mv "${project}" "${project}.kept" && mkdir -m 700 "${project}"\n`);
     rmSync(project, { recursive: true });
     renameSync(`${project}.kept`, project);
-    check("2f-0b a project folder replaced after its check ends the list, and the same list without that is answered", undisturbed === true && replacedFolder === "Claude Code did not provide a usable saved-session listing", { undisturbed, replacedFolder });
+    check("2f-0b a project folder replaced after its check ends the list, and the same list without that is answered", JSON.stringify(undisturbed) === JSON.stringify([SESSION]) && replacedFolder === "Claude Code did not provide a usable saved-session listing", { undisturbed, replacedFolder });
+    const later = await Promise.all(["2.1.358", "2.2.0", "3.0.0"].map((v) => qualified(`claude-${v}`, "", `${v} (Claude Code)`)));
+    check("2f-0c with a later Claude Code release the same store lists the same conversation", later.every((answer) => JSON.stringify(answer) === JSON.stringify([SESSION])), later);
+    const older = await Promise.all(["2.1.331 (Claude Code)", "2.1.358-rc.1 (Claude Code)", "2.1.358", "another program 9.9.9"].map((v, i) => qualified(`claude-old-${i}`, "", v)));
+    const notClaude = "the program did not report a Claude Code release";
+    check("2f-0d an older release, a prerelease and a program that does not say it is Claude Code are answered as unsupported, with that reason",
+      JSON.stringify(older) === JSON.stringify(["Claude Code 2.1.331 is older than 2.1.332", "Claude Code reported version 2.1.358-rc.1, which is not an exact release", notClaude, notClaude]
+        .map((why) => ({ unsupported: `Saved sessions need Claude Code 2.1.332 or later: ${why}` }))), older);
     // Why each path refuses the folder as it is now; an empty reason is a path that took it. For the list
     // that is its folder check alone: it reads the folder first and ends at the version this stand-in reports.
     const judge = async (): Promise<{ reopen: string; fork: string; list: string }> => {
@@ -225,7 +232,7 @@ async function child(): Promise<void> {
       let fork = "";
       try { if (reopenClaudePickerFork({ ...base, resume: picked }, process.env) !== transcript) fork = "another path"; } catch (e) { fork = (e as Error).message; }
       const list = await listing();
-      return { reopen: outcome({ reopenSession: SESSION, folderWriterGap: openFolderWriterGap }).error ?? "", fork, list: /version is not qualified/.test(list) ? "" : list };
+      return { reopen: outcome({ reopenSession: SESSION, folderWriterGap: openFolderWriterGap }).error ?? "", fork, list: /^Saved sessions need Claude Code/.test(list) ? "" : list };
     };
     const refusedFor = (r: { reopen: string; fork: string; list: string }, why: string) => [r.reopen, r.fork, r.list].every((reason) => reason.includes(why));
     chmodSync(project, 0o775);

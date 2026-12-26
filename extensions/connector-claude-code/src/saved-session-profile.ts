@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import type { SavedSessionList, SavedSessionListOpts } from "@cotal-ai/core";
 import { launchEnv } from "@cotal-ai/connector-core";
+import { claudeReleaseRefusal } from "./claude-release.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { checkClaudeProject, claudeLocalStore, claudeProjectIdentity, hasClaudeProjectOverride } from "./saved-session-record.js";
 import { listClaudeSavedSessions } from "./saved-sessions.js";
@@ -10,8 +11,11 @@ import { listClaudeSavedSessions } from "./saved-sessions.js";
 const exec = promisify(execFile);
 const READ_TIMEOUT_MS = 10_000;
 const MAX_READER_BYTES = 512 * 1024;
-/** The Claude Code versions whose local store and session rows this reader was run against. */
-const QUALIFIED_VERSION = /^2\.1\.33[23] \(Claude Code\)$/;
+/** The oldest Claude Code whose local store and session rows this reader was run against. A later release is
+ *  taken to keep its store where this one does and in the same form; nothing here notices when one does not.
+ *  A row it cannot match to a transcript is left out, and a fork reads the whole transcript before it starts. */
+const SAVED_SESSIONS_FLOOR = [2, 1, 332] as const;
+const REPORTED = /^(\S+) \(Claude Code\)$/;
 
 /** Only these values select the local Linux store. Do not give the independent SDK reader shell
  * preload variables, provider credentials, MCP keys or seat credentials. */
@@ -43,8 +47,10 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
     const { stdout: version } = await exec(bin, ["--version"], {
       cwd: opts.cwd, env: { ...storeEnv, PATH: env.PATH }, timeout: READ_TIMEOUT_MS, maxBuffer: 4096, windowsHide: true,
     });
-    if (!QUALIFIED_VERSION.test(version.trim()))
-      return { supported: false as const, reason: "This Claude Code version is not qualified for saved sessions" };
+    const reported = REPORTED.exec(version.trim())?.[1];
+    const refusal = reported === undefined ? "the program did not report a Claude Code release" : claudeReleaseRefusal(reported, SAVED_SESSIONS_FLOOR);
+    if (refusal !== undefined)
+      return { supported: false as const, reason: `Saved sessions need Claude Code ${SAVED_SESSIONS_FLOOR.join(".")} or later: ${refusal}` };
     const sessions = await listClaudeSavedSessions(opts.cwd, store, async ({ dir, limit }) => {
       const { stdout } = await exec(process.execPath, [reader, dir, String(limit)], {
         cwd: dir, env: storeEnv, timeout: READ_TIMEOUT_MS, maxBuffer: MAX_READER_BYTES, windowsHide: true,
