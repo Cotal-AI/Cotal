@@ -1,9 +1,8 @@
 import type { HostedManager } from "./protocol.js";
-import { connectCheck } from "./connect.js";
+import { hostingCheck } from "./connect.js";
 import { ManagerStartupError, startupPrerequisiteCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
-import type { ObserveWrite } from "./write-observation.js";
 
-/** Inspect or start the agent host before optional machine-service work. */
+/** Inspect or start the agent host of a space. */
 export async function ensureHostedManager(space: string, managers: {
   refresh(space: string): Promise<HostedManager>;
   start(space: string): Promise<HostedManager>;
@@ -12,15 +11,14 @@ export async function ensureHostedManager(space: string, managers: {
   return current.state === "answering" ? current : managers.start(space);
 }
 
-/** A host may run agents without exposing machine-service endpoints. */
+/** Whether this machine's sign-in was accepted for the space, whatever else stands in the way of a registration there. */
 export function hostingPrerequisite(outcome: string): boolean {
-  return ["ready-to-register", "unsupported-by-space", "account-mismatch"].includes(outcome);
+  return ["ready-to-host", "ready-to-register", "unsupported-by-space", "account-mismatch"].includes(outcome);
 }
 
-export async function checkHostingPrerequisite(space: string, home: string, observe?: ObserveWrite) {
+/** Refuse to start an agent host that the space can't have here. A space may run agents without taking service registrations. */
+export async function checkHostingPrerequisite(space: string, home: string): Promise<void> {
   let refusal: ManagerStartFailureCode | undefined;
-  const check = await connectCheck(space, home, undefined, code => { refusal = code; }, observe);
-  if (!hostingPrerequisite(check.outcome) || check.outcome === "account-mismatch")
-    throw new ManagerStartupError(refusal ?? startupPrerequisiteCode(check.outcome), check.outcome);
-  return check;
+  const { outcome } = await hostingCheck(space, home, undefined, code => { refusal = code; });
+  if (outcome !== "ready-to-host" && outcome !== "unsupported-by-space") throw new ManagerStartupError(refusal ?? startupPrerequisiteCode(outcome), outcome);
 }
