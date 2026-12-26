@@ -164,11 +164,9 @@ export class Service extends Store<ServiceState> {
     return this.get().phase === "ready";
   }
 
-  /** Read how things stand now, or refuse while the service doesn't say, so that nothing is done for what was true before. After Cancel it
-   *  ends there, also when the answer came first. */
+  /** Read how things stand now, or refuse while the service doesn't say, so that nothing is done for what was true before. */
   async fresh(signal?: AbortSignal): Promise<void> {
     if (!await this.read({ signal })) throw this.get().error ?? new DaemonRefusal("NOT_RUNNING", "The background service doesn't answer.");
-    signal?.throwIfAborted();
   }
 
   /** A service of another version refuses, and sends its status along. */
@@ -286,7 +284,7 @@ export class Service extends Store<ServiceState> {
   private check(): Promise<void> {
     return this.app.operations.run("service", { label: "Checking the background service…", failure: "Cotal couldn't check the background service", look: true }, async ({ signal }) => {
       const ready = await this.read({ signal });
-      if (this.looks) await this.look();
+      if (this.looks) await this.look(signal);
       if (!ready && !notRunning(this.get().error)) throw unheard("how this ended");
     });
   }
@@ -374,11 +372,12 @@ export class Service extends Store<ServiceState> {
     }
   }
 
-  /** Read what set the service up, for Settings. */
-  async look(): Promise<void> {
+  /** Read what set the service up, for Settings. After Cancel what was read before stays. */
+  async look(signal?: AbortSignal): Promise<void> {
     const n = ++this.looks;
     this.set({ looking: true });
-    const portrait = await this.app.bridge.request({ op: "service" }).then(readPortrait).catch(() => undefined);
+    const portrait = await this.app.bridge.request({ op: "service" }, { signal }).then(readPortrait).catch(() => signal?.aborted ? this.get().portrait : undefined);
     if (n === this.looks) this.set({ portrait, looking: false });
+    signal?.throwIfAborted();
   }
 }

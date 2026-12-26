@@ -285,11 +285,10 @@ export class Spaces extends Store<SpacesState> {
     if (idle) await this.takeOff(row, idle);
   }
 
-  /** Which agents stop when this space goes. The answer can come after the person took it back, and then nobody is asked about it. */
+  /** Which agents stop when this space goes. */
   async disconnectReview(space: string, signal?: AbortSignal): Promise<DisconnectReview> {
-    const answer = await this.app.bridge.request({ op: "service-disconnect-review", space }, { signal }).catch(error => { throw unknownToService(error) ? new DaemonRefusal("VERSION_MISMATCH", REMOVAL_QUESTION.older) : error; });
-    signal?.throwIfAborted();
-    return readDisconnectReview(answer, space);
+    try { return readDisconnectReview(await this.app.bridge.request({ op: "service-disconnect-review", space }, { signal }), space); }
+    catch (error) { throw unknownToService(error) ? new DaemonRefusal("VERSION_MISMATCH", REMOVAL_QUESTION.older) : error; }
   }
 
   private review({ space, label }: Named, review: DisconnectReview, lead = REMOVAL_QUESTION.title(label)): void {

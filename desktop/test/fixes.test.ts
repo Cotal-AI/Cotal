@@ -275,6 +275,27 @@ test("the button on a space whose change failed asks about its plan as it is now
   assert.deepEqual([it.state("space:acme"), it.app.fixes.of("acme"), it.sent("repair-apply").length], [undefined, undefined, 1]);
 });
 
+test("a look that was cancelled asks nothing, also when its answer is there already", async context => {
+  const it = await started(context), { fixes, operations } = it.app, cancelled = async () => {
+    await settle();
+    it.last("repair-plan").answer(plan(lost("acme")));
+    operations.end("space:acme");
+    await settle();
+    return [fixes.of("acme"), it.state("space:acme"), it.sent("repair-apply").length];
+  };
+  it.replies["repair-plan"] = undefined;
+  void fixes.settle("acme", "Register again", "Registering this computer again…");
+  assert.deepEqual(await cancelled(), [undefined, undefined, 0]);
+  it.replies["repair-plan"] = plan(lost("acme"));
+  it.replies["repair-apply"] = refused("OPERATION_UNKNOWN", { message: "No answer." });
+  await fixes.settle("acme", "Register again", "Registering this computer again…");
+  assert.equal(fixes.of("acme")?.asking, true, "without Cancel the same look asks");
+  await fixes.choose("acme");
+  it.replies["repair-plan"] = undefined;
+  operations.again("space:acme");
+  assert.deepEqual(await cancelled(), [undefined, undefined, 1]);
+});
+
 test("what is left for the person after a space's change is said, since its row has no card", async context => {
   const it = await started(context), owner = step({ step: "service-registration", space: "acme", outcome: "needs-you", found: "The space owner in acme must allow this computer." });
   it.replies["repair-plan"] = plan(unsaved("acme"));
