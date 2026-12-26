@@ -590,7 +590,8 @@ delivers, the other only wakes:
   connector-authored notice through the command module. Otherwise it fires a
   `notifications/claude/channel` event. One policy chooses the route, so an attached reader and an
   admitted Channel do not start two turns. The command notice carries no message body and is not an
-  owner turn. The following prompt hook injects and receipts the attributed messages. A nudge never
+  owner turn. The following prompt hook injects and receipts the attributed messages. When the turn before it already
+  read them, that hook says that nothing is waiting. A nudge never
   acks anything. A nudge that the host rejects is retried with a bounded backoff while anything is
   still pending. When the channel becomes active, the connector
   first re-fires a focus mention remembered during startup, otherwise one buffered wake. A rejected

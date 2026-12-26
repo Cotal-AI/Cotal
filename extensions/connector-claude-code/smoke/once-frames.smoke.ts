@@ -254,7 +254,30 @@ console.log("\n6. the wake: a task pulled into a live channel is announced as a 
   check("...and once the frame carried it, a wake with nothing waiting sends no notice", TASK.test(text) && s.state() === "confirmed" && notices.length === 1, notices);
 }
 
-const EXPECTED_CELLS = 29;
+console.log("\n7. a notice that waited behind a turn which already read its message says so");
+{
+  const notices: string[] = [];
+  const s = await seat(undefined, "the build is green");
+  s.agent.claimTurns(["o1"]);
+  createWakePolicy(s.agent, async () => {}, () => {}, () => async (text) => { notices.push(text); });
+  s.agent.requestWake();
+  await tick();
+  const claude = createClaudeHandle({ orientation: async () => undefined });
+  const prompt = async (text?: string): Promise<string> => {
+    const ev = { ...frame("UserPromptSubmit"), ...(text === undefined ? {} : { prompt: text }) };
+    const context = contextOf(await claude.handle(s.agent, ev));
+    claude.onReply(ev, true, true);
+    await tick();
+    return context;
+  };
+  const first = await prompt(notices[0]);
+  check("a notice whose message is still waiting brings the message", notices.length === 1 && first.includes("the build is green") && !first.includes("already"), { notices, first });
+  const late = await prompt(notices[0]);
+  check("...and the same notice, once the message was read, says that nothing is waiting", late.includes("Nothing from Cotal is waiting"), late);
+  check("a person's own prompt gets no such line", await prompt("run the tests") === "" && await prompt() === "");
+}
+
+const EXPECTED_CELLS = 32;
 const ran = pass + fail;
 console.log(`\nonce-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

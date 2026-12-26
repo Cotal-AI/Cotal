@@ -795,7 +795,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // the frame's delivery verdict is what commits them as surfaced (arming the automatic
           // `done` at the coming Stop).
           const card = cardOwed ? await orientation() : undefined;
-          return await injectFrame(agent, ev, event, [card], begun);
+          return await injectFrame(agent, ev, event, [card, overtakenNotice(agent, ev)], begun);
         }
         case "PreToolUse": {
           const begun = terminals;
@@ -943,6 +943,18 @@ export interface WakePolicy {
 const NUDGE_RETRY_INITIAL_MS = 1_000;
 const NUDGE_RETRY_MAX_MS = 30_000;
 
+const WORK_WAITING = "Cotal work is waiting. The connector will deliver it through the next prompt hook.";
+const MESSAGES_WAITING = "Cotal messages are waiting. The connector will deliver them through the next prompt hook.";
+
+/** The line for a wake notice that starts a turn with nothing left to deliver. Claude Code holds a
+ *  notice submitted during a turn until that turn ends, and the turn can read the messages itself. */
+function overtakenNotice(agent: MeshAgent, ev: HookEvent): string | undefined {
+  const prompt = ev.prompt;
+  if (typeof prompt !== "string" || !(prompt.includes(MESSAGES_WAITING) || prompt.includes(WORK_WAITING))) return undefined;
+  if (agent.inboxCount("automatic") > 0 || agent.peekPendingTurns()) return undefined;
+  return "Nothing from Cotal is waiting now. What this notice announced was already delivered or read, so it needs no reply.";
+}
+
 /**
  * The push side of the wake path: turn mesh events into `claude/channel` notifications.
  *
@@ -1022,8 +1034,8 @@ export function createWakePolicy(
     if (!submit || commandWakeOpen) return;
     commandWakeOpen = true;
     const notice = pullHint ? `Cotal: ${pullHint}` : tasks > 0
-      ? "Cotal work is waiting. The connector will deliver it through the next prompt hook."
-      : "Cotal messages are waiting. The connector will deliver them through the next prompt hook.";
+      ? WORK_WAITING
+      : MESSAGES_WAITING;
     void submit(notice).then(
       () => {
         if (isMentionWake) pendingMentionWake = undefined;
