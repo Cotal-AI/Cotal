@@ -113,11 +113,11 @@ function Account({ account }: { account: ComputerAccount }) {
   const signedIn = holdsSignIn(account), label = shownAccountLabel(account.label, account.sub), signIn = !unread && SIGN_IN.has(account.mode), here = signedIn && app.spaces.of(provider).length > 0;
   const actions = question ? null : <>
     {signIn && <Button size="sm" aria-label={`Sign in to ${host}`} onClick={() => app.signIn(provider)}>Sign in</Button>}
-    {here && <Button size="sm" variant="ghost" aria-label={`Remove spaces at ${host} from this computer`} onClick={() => void app.accounts.askSpaces(provider)}>Remove spaces</Button>}
+    {here && <Button size="sm" variant="ghost" aria-label={`Turn off spaces: ${host}`} onClick={() => void app.accounts.askSpaces(provider)}>Turn off spaces</Button>}
     {!NO_SIGN_OUT.has(account.mode) && <Button size="sm" variant={signIn ? "ghost" : "outline"} aria-label={`Sign out of ${host}`} onClick={() => void app.accounts.askSignOut(provider)}>Sign out</Button>}
   </>;
   const next = outcome && "label" in outcome.action ? outcome.action.label : undefined, closed = outcome?.action.kind === "check-access" ? outcome.action.localFile : undefined;
-  const confirm = !question ? "" : question.kind === "access" ? "Change access" : question.kind === "spaces" ? "Remove" : question.file ? "Sign out on this computer only" : "Sign out";
+  const confirm = !question ? "" : question.kind === "access" ? "Change access" : question.kind === "spaces" ? "Turn off" : question.file ? "Sign out on this computer only" : "Sign out";
   const below = question ? <Ask lead={question.lead} items={question.kind === "sign-out" ? undefined : question.items} confirm={confirm} harmless={question.kind === "access"} onConfirm={() => void app.accounts.confirm(provider)} onCancel={() => app.accounts.clear(provider)}>{question.text}</Ask>
     : approval ? <Approval key={approval.url} provider={key} />
     : outcome ? (

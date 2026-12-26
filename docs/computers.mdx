@@ -36,12 +36,14 @@ Desktop bundles the Cotal CLI, Node.js, and npm. You don't need to install them 
 ## Sign in to spaces
 
 1. In Desktop, choose **Sign in**. In the browser, approve the computer using the same Cloud account.
-2. In **Add computer**, open **Choose which spaces can use it**, check the spaces for this computer, and confirm with **Use in 1 space** (the button counts how many you checked). You can also choose **Add** beside a space on **Home** in Desktop, or turn the space on under **Spaces** on the computer's page in Cloud. All three change the same list.
-3. Check **Spaces** on **Home** in Desktop. A row says **Connected to this space.** when that space can launch agents. In a team space, the owner must approve the connection before you can launch.
+2. In **Add computer**, open **Choose which spaces can use it**, check the spaces for this computer, and confirm with **Use in 1 space** (the button counts how many you checked). You can also use the switch beside a space on **Home** in Desktop, or turn the space on under **Spaces** on the computer's page in Cloud. All three change the same list.
+3. Check **Spaces** on **Home** in Desktop. While a space connects, its row says what it is doing and for how long. It says **Connected. Agents can run here.** when that space can launch agents.
 
-You can add a space before an agent app is installed. The space's row then says what is missing, and **Set up agent apps** opens the page where you install one.
+If a space doesn't connect, its row says why and when Cotal tries again. **Try now** doesn't wait for that. You can turn a space off at any time, also while it connects. If agents are running from it, Desktop asks first and names them.
 
-Everything you start in Desktop runs in the background on its own row, with a way out beside it. **Cancel** stops it, and if it had already finished or failed by then, its row says that instead. You can go to another page, install several agent apps at once, add a space meanwhile, or close the window. If something fails, its row says why and offers the next step. **Stop waiting** appears for a change that can't be stopped once it has begun. It goes on by itself.
+You can turn a space on before an agent app is installed. The space's row then says what is missing, and **Set up agent apps** opens the page where you install one.
+
+Everything you start in Desktop runs in the background on its own row, with a way out beside it. **Cancel** stops it, and if it had already finished or failed by then, its row says that instead. You can go to another page, install several agent apps at once, turn on a space meanwhile, or close the window. If something fails, its row says why and offers the next step. **Stop waiting** appears for a change that can't be stopped once it has begun. It goes on by itself.
 
 If a space needs something from you, its row says what and has one button for it, such as **Sign in**, **Register again** or **Remove old registration**. If the space's owner has to allow this computer first, Cotal checks again in the background, and **Check again** looks now.
 
@@ -50,7 +52,7 @@ When the background service has a problem, Cotal looks for the cause by itself. 
 When you switch accounts, Cotal removes the previous account's space credentials it can verify and safely delete. Desktop tells you if it left files in place.
 To sign out, open **Settings** and choose **Sign out** beside the account. Desktop first says which agents stop. If it can't confirm that a saved conversation ended at sign-out, the conversation may still be able to use its space. Cotal checks again after you sign in to the same account.
 
-<ScreenshotPlaceholder title="Spaces on this computer" description="Cotal Desktop showing a connected space with Remove beside it and another space with Add." screen="Cotal Desktop" />
+<ScreenshotPlaceholder title="Spaces on this computer" description="Cotal Desktop showing a connected space with its switch on and another space with its switch off." screen="Cotal Desktop" />
 
 *Check the space's row, not just whether the computer is signed in.*
 
@@ -67,8 +69,8 @@ unknown outcome instead of success.
 
 | Status | Where you see it | What it means |
 | --- | --- | --- |
-| **Working** | Desktop and its tray icon | The spaces you added can launch agents on this computer, or no space is added yet. |
-| **Reconnecting** | Desktop and its tray icon | A space is starting, or a connection is down and Cotal is trying again by itself. |
+| **Working** | Desktop and its tray icon | The spaces you turned on can launch agents on this computer, or no space is on yet. |
+| **Reconnecting** | Desktop and its tray icon | A space is connecting, or a connection is down and Cotal is trying again by itself. While a space connects, the window says **Connecting**. |
 | **Needs you** | Desktop and its tray icon | Something waits for you. **Home** says what. |
 | **Online** | Cotal Cloud | The computer answered in the selected space. |
 | **Not answering** | Cotal Cloud | Cloud can't reach the computer's existing connection in that space. |
@@ -90,7 +92,7 @@ If the computer stops answering, wake it, check its network, and make sure the C
 
 ## Remove a computer
 
-- **From one space:** In Cloud, open the computer and turn off that space under **Spaces**, or choose **Remove** on its row in Desktop. Keep Cotal running so it can apply the change. Agents from that space stop on this computer; other spaces stay enabled.
+- **From one space:** In Cloud, open the computer and turn off that space under **Spaces**, or use the switch on its row in Desktop. Keep Cotal running so it can apply the change. Agents from that space stop on this computer; other spaces stay enabled.
 - **From your account:** In Cloud, open the computer and choose **Forget** under **Danger > Forget this computer**. Review the warning before confirming. This revokes the computer's sign-in and removes it from your account and every space.
 
 For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
