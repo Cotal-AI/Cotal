@@ -2090,9 +2090,10 @@ this computer stays listed as removed, even if it was set up here again since. A
 started like this shows the mode `unavailable`. `cotal daemon repair` then reports an `account` step
 that it `cannot` fix.
 
-It also goes on while it can't read the folder of registered spaces. It then refuses `status` with
-the folder's name, logs once that it can't apply the account's spaces, and applies them once the
-folder is back. The account's host isn't reported as refusing for it.
+It also goes on while it can't read the folder of registered spaces, and refuses `status` with the
+folder's name. For an account whose spaces are already registered here, it logs this once and
+checks those spaces again once the folder is back. The account's host isn't reported as refusing
+for it.
 
 `connect-check` asks the running daemon whether it could register with a space as its own service.
 If the selected daemon is stopped, the refusal gives a foreground startup command that keeps the

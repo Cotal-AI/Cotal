@@ -298,7 +298,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { pollEnded(context, reconciler, account.ownerKey, polled.transient); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted || saved.threw(error)) return;
         // An unreadable list of spaces is not the host's refusal: its answer stands.
-        if (isMeshRegistryError(error)) { if (context.reading?.status !== undefined) { finishRetry(context); reconciler.accountHealth(account.ownerKey, true); } context.retryAt = 0; noteCloud(context, `can't apply its spaces: ${oneLine(error.message)}`); return; }
+        if (isMeshRegistryError(error)) { if (context.reading?.status !== undefined) { finishRetry(context); delete context.state.message; reconciler.accountHealth(account.ownerKey, true); } context.retryAt = 0; noteCloud(context, `can't apply its spaces: ${oneLine(error.message)}`); return; }
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
         reconciler.accountHealth(account.ownerKey, false);
         if (error instanceof Error && error.message.startsWith("invalid computer")) {

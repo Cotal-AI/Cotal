@@ -17,7 +17,7 @@ import { daemonPathsFor } from "../daemon/endpoint.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal } from "../daemon/manager-withdrawal.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
-import { pollAccountComputer } from "../daemon/account-retry.js";
+import { ACCOUNT_CLOUD_QUIET_MS, pollAccountComputer } from "../daemon/account-retry.js";
 import { boundedAck } from "../daemon/cloud-repair.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { accountComputerId, accountRecordDir } from "../daemon/account-identity.js";
@@ -90,7 +90,7 @@ let heldReply: import("node:http").ServerResponse | undefined;
 const isolatedHosts = new Map<string, ReturnType<typeof recordIsolationHost>>();
 const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
 function recordIsolationHost() {
-  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "", refuse: undefined as (() => number) | undefined, refusal: {} };
+  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "", refuse: undefined as (() => number) | undefined, refusal: {}, tagged: false, unchanged: 0 };
 }
 function isolationReply(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse): void {
   const host = isolatedHosts.get(String(req.headers.authorization));
@@ -115,6 +115,11 @@ function isolationReply(req: import("node:http").IncomingMessage, res: import("n
     res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision: host.revision } }));
   } else if (machine && req.method === "GET") {
     host.gets++;
+    if (host.tagged) {
+      const tag = `"${host.revision}"`;
+      if (req.headers["if-none-match"] === tag) { host.unchanged++; res.writeHead(304).end(); return; }
+      res.setHeader("etag", tag);
+    }
     res.end(JSON.stringify({ v: 1, machineId: machine[1], revision: host.revision,
       account: { idpUrl: host.idpUrl, issuer: host.issuer, sub: host.sub }, bindingRevisions: host.desired ? { "fixture-space": host.revision } : {},
       spaces: host.desired ? [{ id: "fixture-space", slug: host.sub, name: host.sub, kind: "team", role: "owner", unavailable: "fixture: no broker needed" }] : [] }));
@@ -262,6 +267,7 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
   const account = () => scoped.status().account!;
   const provider = () => account().spaces.find(row => row.space === sub)?.provider;
   const current = () => account().unread === undefined && account().desiredRevision === host.revision && typeof provider() === "string";
+  const clock = Date.now;
   try {
     await waitFor(current, "the account and its space are read");
     for (const file of [sessions, catalogs]) {
@@ -347,10 +353,26 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     assert.equal(retries(), before, "its answer is no refusal");
     assert.equal(logs.filter(line => line.includes("can't apply its spaces") && line.includes(folder)).length, 1, "the log names the folder once");
     unlinkSync(folder); renameSync(aside, folder);
-    await waitFor(current, "the account's next revision arrives once the folder is back");
+    // The service sends an answer's tag back only once it has applied that answer.
+    host.tagged = true; host.revision++;
+    await waitFor(() => host.unchanged > 0, "the account's next revision is applied once the folder is back");
+    assert.ok(current());
+    // One damaged file in the folder. An answer that brings nothing new still ends the notice about the refusals before it.
+    const stray = join(folder, "stray.json");
+    writeFileSync(stray, "{");
+    host.refuse = () => 503;
+    await waitFor(() => account().cloud?.state === "retrying", "the host refuses again");
+    Date.now = () => clock() + ACCOUNT_CLOUD_QUIET_MS;
+    await waitFor(() => account().message?.startsWith("Cotal Cloud refused this computer.") === true, "the notice comes after a minute of refusals");
+    const { unchanged } = host;
+    host.refuse = undefined;
+    await waitFor(() => host.unchanged > unchanged && account().cloud === undefined, "the host answers again");
+    assert.equal(account().message, undefined, "the notice is gone with the refusals");
+    rmSync(stray);
     console.log("ok a folder of spaces that can't be read leaves the service running, and the host's answer counts");
 
     await scoped.close();
+    Date.now = clock; host.tagged = false;
     const saved = readFileSync(sessions);
     writeFileSync(sessions, "{");
     scoped = await start();
@@ -365,7 +387,7 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     await waitFor(() => account().mode === "sign-in-required" && account().unread !== undefined, "a removal the host states outright counts while the file is damaged");
     assert.equal(account().reason, "computer-removed");
     console.log("ok a saved file that can't be read leaves the service running, and its status names the file");
-  } finally { await scoped.close(); process.env.COTAL_HOME = previous; }
+  } finally { Date.now = clock; await scoped.close(); process.env.COTAL_HOME = previous; }
 }
 
 /** On Linux timers and file watches in the worker process send its status, here with a stand-in for the process that owns it. */
