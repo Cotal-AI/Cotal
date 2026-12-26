@@ -14,14 +14,14 @@ export const CLAUDE_FLOOR_TEXT = CLAUDE_FLOOR.join(".");
 /** An exact `major.minor.patch` release: no prerelease, no build suffix, no fourth part, no padding. */
 const RELEASE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
-/** Why Claude Code reporting `version` is not a release at or above {@link CLAUDE_FLOOR}, or undefined
- *  when it is one. */
-export function claudeReleaseRefusal(version: string): string | undefined {
+/** Why Claude Code reporting `version` is not a release at or above `floor`, {@link CLAUDE_FLOOR} unless the
+ *  caller names another, or undefined when it is one. */
+export function claudeReleaseRefusal(version: string, floor: readonly [number, number, number] = CLAUDE_FLOOR): string | undefined {
   const release = RELEASE.exec(version);
   if (!release) return `Claude Code reported version ${version}, which is not an exact release`;
-  for (const [i, floor] of CLAUDE_FLOOR.entries()) {
+  for (const [i, least] of floor.entries()) {
     const part = Number(release[i + 1]);
-    if (part !== floor) return part < floor ? `Claude Code ${version} is older than ${CLAUDE_FLOOR_TEXT}` : undefined;
+    if (part !== least) return part < least ? `Claude Code ${version} is older than ${floor.join(".")}` : undefined;
   }
   return undefined;
 }
