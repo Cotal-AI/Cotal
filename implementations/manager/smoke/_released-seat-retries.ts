@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
@@ -64,7 +64,7 @@ async function seed(root: string, instanceId: string, name: string, id = "c".rep
   writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id });
 }
 
-type Mode = "host 403" | "unreadable 403" | "host 403 then 429" | "429 with Retry-After" | "429 without Retry-After" | "valid 200" | "overlapping valid 200" | "a call during each scan" | "503" | "no answer" | "sign-in 403" | "sign-in 429 until a date" | "refused for good" | "refused after it ended";
+type Mode = "host 403" | "unreadable 403" | "host 403 then 429" | "429 with Retry-After" | "429 without Retry-After" | "valid 200" | "overlapping valid 200" | "a call during each scan" | "503" | "no answer" | "sign-in 403" | "sign-in 429 until a date" | "refused for good" | "refused after it ended" | "a reference that cannot be read at first" | "a folder that cannot be read at first";
 
 let port = 9000;
 /** Answers the sign-in and Manager requests in this process. An HTTP client's own timers would run on the
@@ -250,6 +250,24 @@ async function measure(mode: Mode) {
       }, "a refused agent keeps its record until its exit is proved, and its retirement is asked for once");
       return { counts: [atStart, after, requests.length], claims };
     }
+    if (mode.endsWith("cannot be read at first")) {
+      const records = join(root, ".cotal", "seat-records", space);
+      removeReleasedSeatReference(root, space, "two", readReleasedSeatReference(root, space, "two")!.lifecycleUid);
+      const path = mode.startsWith("a folder") ? records : join(records, "one.runtime-ref"), aside = join(root, "aside");
+      renameSync(path, aside);
+      // Reading a folder as a file fails, and so does listing a file.
+      if (path === records) writeFileSync(path, "");
+      else mkdirSync(path);
+      await manager.reclaimReleasedSeats().catch((e: Error) => logs.push(e.message));
+      const atStart = requests.length;
+      for (let second = 1; second <= 300; second++) { mock.timers.tick(1_000); await Promise.all(scans.splice(0).map((task) => task.catch(() => {}))); }
+      const said = logs.length;
+      rmSync(path, { recursive: true });
+      renameSync(aside, path);
+      for (let second = 1; second <= 300; second++) { mock.timers.tick(1_000); await Promise.all(scans.splice(0)); }
+      console.log(`${mode}: ${atStart} at start, ${requests.length} after it could be read; lines=${said}`);
+      return { counts: [atStart, said, requests.length], claims };
+    }
     const first = manager.reclaimReleasedSeats();
     if (mode === "overlapping valid 200") {
       const overlap = manager.reclaimReleasedSeats();
@@ -329,6 +347,8 @@ export async function releasedSeatRetries(): Promise<void> {
     ["sign-in 403", 2, 2, 4, 0],
     ["sign-in 429 until a date", 1, 1, 2, 0],
     ["refused for good", 2, 6, 6, 4],
+    ["a reference that cannot be read at first", 0, 1, 6, 6],
+    ["a folder that cannot be read at first", 0, 1, 6, 6],
     // Custody of a seat outside the Manager's process exists on Linux only.
     ...(process.platform === "linux" ? [["refused after it ended", 2, 2, 2, 0] satisfies [Mode, number, number, number, number]] : []),
   ];
