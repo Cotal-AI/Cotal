@@ -23,7 +23,7 @@ import {
 } from "@cotal-ai/core";
 import { codexConnector } from "@cotal-ai/connector-codex";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
-import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, readSeatCheckpoint, seatCheckpointDir, setFullAccess } from "@cotal-ai/workspace";
+import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, OFFICIAL_CONNECTORS, readSeatCheckpoint, seatCheckpointDir, setFullAccess } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
 // is a dev-only smoke import from source, the same way attach.smoke.ts reads the CLI's ws client.
@@ -833,6 +833,50 @@ let openInventory: ManagerResumeAgent;
   check("a batch re-checks the seat mode before each launch and refuses one the connector no longer offers",
     !result.ok && started.join(",") === "moded_first" && second?.ok === false && /offers seat modes "structured" on this host, not "interactive"/.test(second.error ?? ""),
     JSON.stringify({ started, result }));
+}
+
+// The Claude desktop app replaces its own copy of Claude Code when it updates. Where no `claude` is installed, agents run that copy, so
+// each seat of a batch runs the one that is there when it launches, not the one that was there at preflight.
+{
+  const kept = Object.fromEntries(["HOME", "LOCALAPPDATA", "XDG_CONFIG_HOME", "PATH"].map((name) => [name, process.env[name]]));
+  const home = join(root, "claude-app-home"), store = join(process.platform === "win32" ? join(home, "Claude-Data")
+    : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(home, "Claude"), "claude-code");
+  const copy = (version: string): string => {
+    const folder = join(store, version, "0123456789ab");
+    const program = join(folder, ...(process.platform === "win32" ? ["claude.exe"] : process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
+    mkdirSync(dirname(program), { recursive: true });
+    writeFileSync(program, "", { mode: 0o700 });
+    writeFileSync(join(folder, ".verified"), "");
+    return program;
+  };
+  const claude: Connector = { kind: "connector", name: "claude", requires: ["claude"], buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.claude ?? "none", args: [] }) };
+  registry.register(claude);
+  try {
+    Object.assign(process.env, { HOME: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home, PATH: join(home, "bin") });
+    const first = copy("2.1.340"), ran: string[] = [];
+    let second = "";
+    const manager = managerWith((name, spec) => {
+      ran.push(spec.command);
+      if (name === "copy_first") { rmSync(join(store, "2.1.340"), { recursive: true }); second = copy("2.1.341"); }
+      return fakeHandle(name);
+    });
+    const { connectorInventory: inventory } = manager as unknown as { connectorInventory: {
+      connectorStatuses: unknown[]; connectorRequirements: Map<string, unknown>; pinnedBinaries: Map<string, unknown>;
+    } };
+    // What boot leaves for a connector whose program only the app brings: a row with that program, and no pin.
+    inventory.connectorRequirements.set("claude", { requires: ["claude"], needsClaudeWake: false, pkg: OFFICIAL_CONNECTORS.claude });
+    inventory.pinnedBinaries.set("claude", {});
+    inventory.connectorStatuses = [{ agent: "claude", state: "available", binaries: { claude: first }, eventPlane: false, prompts: false, askPermissions: false, reasoningEvents: false }];
+    const entry = (name: string): ManagerResumeAgent => ({
+      ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) }, launch: { ...openInventory.launch, connector: "claude" },
+    });
+    const result = await manager.resumePreserved(inventoryOf(entry("copy_first"), entry("copy_second")));
+    check("a seat of a batch runs the Claude app's new copy when the app replaced it while an earlier seat started",
+      result.ok && second !== "" && ran.join() === [first, second].join(), { ran, result });
+  } finally {
+    registry.unregister("connector", "claude");
+    for (const [name, value] of Object.entries(kept)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
 }
 
 // Nobody asks for a resume, so an agent that needs Full access comes back only where this computer allows

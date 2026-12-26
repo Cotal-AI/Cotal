@@ -14,7 +14,7 @@ const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
 /** Read an env var by canonical name, case-insensitively. `env` may be a plain object (a launch
  *  `spec.env`), not Node's case-folding Windows `process.env` proxy, and on Windows `PATH`/`PATHEXT`
  *  can arrive under any casing (`Path`, `Pathext`). Exact hit wins; else first case-insensitive match. */
-function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
+export function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
   if (env[name] !== undefined) return env[name];
   const lower = name.toLowerCase();
   for (const key of Object.keys(env)) if (key.toLowerCase() === lower) return env[key];

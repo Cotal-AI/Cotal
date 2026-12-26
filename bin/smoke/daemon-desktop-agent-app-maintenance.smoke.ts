@@ -3,14 +3,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
-import { agentAppReceiptFile, runningAgentCount } from "../daemon/agent-app-maintenance.js";
+import { agentAppReceiptFile, recordAgentAppInstall, runningAgentCount } from "../daemon/agent-app-maintenance.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
@@ -151,6 +151,21 @@ async function claudeDesktopApp(): Promise<void> {
     const removed = last(await request(target, "agent-app-remove"));
     assert.deepEqual([removed.ok, removed.result?.app?.state, recorded(), existsSync(join(folder, "claude")), existsSync(touched)], [true, "missing", undefined, true, false],
       `removing the installed copy says so and leaves the desktop app's alone: ${JSON.stringify(removed)}`); checks++;
+    // A link that a person put on PATH. Agents run what it leads to, so the receipt is there to show that it gives no right to change that.
+    symlinkSync(join(folder, "claude"), command);
+    recordAgentAppInstall(target.paths, "claude", "2.1.340");
+    for (const op of ["agent-app-update", "agent-app-remove"]) {
+      const refused = last(await request(target, op));
+      assert.deepEqual([refused.error?.code, refused.error?.message, existsSync(touched), readlinkSync(command), existsSync(join(folder, "claude")), recorded()],
+        ["UNSUPPORTED", "This copy of Claude Code belongs to the Claude desktop app, which updates it itself. Cotal doesn't change it.", false, join(folder, "claude"), true, "2.1.340"],
+        `${op} doesn't reach the desktop app's copy through a link: ${JSON.stringify(refused)}`); checks++;
+    }
+    // The control: a link to a copy elsewhere is followed as before.
+    const elsewhere = join(target.dir, "elsewhere"), elsewhereTouched = join(target.dir, "elsewhere-updated");
+    writeFileSync(elsewhere, readFileSync(join(folder, "claude"), "utf8").replace(touched, elsewhereTouched), { mode: 0o700 });
+    rmSync(command); symlinkSync(elsewhere, command);
+    const followed = last(await request(target, "agent-app-update"));
+    assert.deepEqual([followed.ok, existsSync(elsewhereTouched), existsSync(touched)], [true, true, false], `an update through a link to another copy runs there: ${JSON.stringify(followed)}`); checks++;
   } finally { await target.stop(); }
 }
 

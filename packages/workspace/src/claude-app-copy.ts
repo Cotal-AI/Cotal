@@ -1,6 +1,7 @@
 import { accessSync, constants, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, sep } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
+import { envGet } from "./bin-path.js";
 import { OFFICIAL_CONNECTORS } from "./official-connectors.js";
 
 /** What Cotal finds of the Claude Code that the Claude desktop app keeps for itself. Nothing in it: there is none. */
@@ -39,11 +40,13 @@ function within(file: string, folder: string): boolean {
 const PACKAGES = ["Claude_pzs8sxrjxfjjc", "AnthropicPBC.Claude_fnn82j28hfe8t"];
 
 /** The folders the app may keep its Claude Code in. On Windows a packaged app had its own copy of %APPDATA%, and moved from there to
- *  Claude-Data. */
+ *  Claude-Data. A variable that holds a relative path names no folder of the app's. */
 function stores(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
-  const home = env.HOME || homedir(), { APPDATA: roaming, LOCALAPPDATA: local } = env;
-  const data = platform === "darwin" ? [join(home, "Library", "Application Support", "Claude")]
-    : platform === "linux" ? [join(env.XDG_CONFIG_HOME || join(home, ".config"), "Claude")]
+  const absolute = (path: string | undefined) => path && isAbsolute(path) ? path : undefined;
+  const home = absolute(env.HOME || homedir()), roaming = absolute(envGet(env, "APPDATA")), local = absolute(envGet(env, "LOCALAPPDATA"));
+  const config = absolute(env.XDG_CONFIG_HOME) ?? (home && join(home, ".config"));
+  const data = platform === "darwin" ? home ? [join(home, "Library", "Application Support", "Claude")] : []
+    : platform === "linux" ? config ? [join(config, "Claude")] : []
     : platform === "win32" ? [
       ...(local ? [...PACKAGES.map(name => join(local, "Claude-Data", name.toLowerCase())), join(local, "Claude-Data")] : []),
       ...(roaming ? [join(roaming, "Claude")] : []),
@@ -73,6 +76,16 @@ function newestCopy(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string |
     if (found) return found;
   }
   return undefined;
+}
+
+/** Whether `program`, which PATH found, is a copy of the Claude app's, as where a person linked to it. Agents run it like any installed
+ *  command. Only the app changes it. */
+export function inClaudeApp(program: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
+  return stores(env, platform).some(store => {
+    try { return within(program, store); }
+    // Nothing that PATH finds is in a folder that can't be read.
+    catch (error) { if (error instanceof Unread) return false; throw error; }
+  });
 }
 
 /** The Claude Code inside the Claude desktop app, for `command` of a connector whose PATH finds none: an installed command always comes

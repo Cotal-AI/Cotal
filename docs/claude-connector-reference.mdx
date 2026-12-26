@@ -1791,19 +1791,23 @@ not a channel to rely on today.
 
 An installed `claude` command always comes first. Without one, agents that a Manager starts, such as the
 one in Cotal's background service, run the copy that Claude Desktop downloads when you first open its
-**Code** tab. `cotal spawn` without `--detach`, `cotal up -f` and the harness row in `cotal status` look
-for the installed command only.
+**Code** tab. `cotal spawn` without `--detach` or `--on`, `cotal up -f` and the harness row in
+`cotal status` look for the installed command only.
 
 - Cotal takes the newest complete copy. A copy is complete when Desktop has marked it as verified and it
   holds a program that can run, so a download that hasn't finished is passed over.
 - If Cotal can't read Desktop's folder, it doesn't take an older copy instead. **Agent apps** then says that
   Cotal can't tell whether Claude Code is installed, and gives the reason.
 - Desktop replaces its copy when it updates, so the Manager looks it up again for each start. If the copy is
-  gone when a start fails, the error says so. Start the agent again, and it runs the new copy.
+  gone when the start of a new agent fails, the error says so. Start the agent again, and it runs the new copy.
 - The Manager takes a `claude` command that you install later, and then keeps it until it restarts. If you
   remove that command, the Manager refuses to start Claude Code agents until it restarts. It doesn't
   change to Desktop's copy by itself.
-- Desktop's folder goes into no agent's `PATH`, and Cotal never updates or removes the copy.
+- If you put a link to Desktop's copy on your `PATH`, it counts as an installed command, so agents run it. When
+  Desktop replaces the copy, the link leads nowhere, and the Manager refuses starts until you fix the link or
+  restart the Manager.
+- Desktop's folder goes into no agent's `PATH`. Desktop updates its copy itself, so Cotal refuses to update or
+  remove it, also when a link on your `PATH` leads to it.
 - The plugin setup for your own sessions has a separate search. It runs the copy to check it, and on
   Windows it looks only in `%APPDATA%\Claude`.
 

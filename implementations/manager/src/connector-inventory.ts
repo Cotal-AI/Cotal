@@ -286,7 +286,7 @@ export class ConnectorInventory {
         // Preserve the last actionable failure while retrying, rather than briefly hiding it.
         row.reason = row.reason?.startsWith(CLAUDE_WAKE_FAILED) ? `${row.reason}. Wake setup is retrying.` : progress;
         pending = this.claudeWakeRecheck = this.prepareClaudeWake(binaries).then((failure) => {
-          const rechecked = this.resolveApplication(row.agent, requirements.requires, pinned ?? pins, this.applicationEnv());
+          const rechecked = this.resolveApplication(row.agent, requirements.requires, pins, this.applicationEnv());
           row.binaries = rechecked.binaries;
           if (failure || rechecked.reason) {
             row.reason = failure ?? rechecked.reason;

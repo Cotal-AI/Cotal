@@ -2362,7 +2362,10 @@ async function standardCells() {
     const folder = join(store, "2.1.340", "0123456789ab"), copy = join(folder, ...(process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
     mkdirSync(dirname(copy), { recursive: true });
     writeFileSync(join(folder, ".verified"), "");
-    writeFileSync(copy, `#!/bin/sh\n${claudeStub.replace("9.8.7", "2.1.340").replace('touch "$HOME/.signed-in"', 'touch "$HOME/.signed-in" "$HOME/.signed-in-by-copy"')}\n`, { mode: 0o700 });
+    // The app replaces its copy while the person signs in.
+    const next = copy.replace("2.1.340", "2.1.341");
+    const replaced = `mkdir -p "${dirname(next)}"; cat "$0" > "${next}"; chmod 755 "${next}"; touch "${folder.replace("2.1.340", "2.1.341")}/.verified"; rm -r "${join(store, "2.1.340")}"`;
+    writeFileSync(copy, `#!/bin/sh\n${claudeStub.replace("9.8.7", "2.1.340").replace('touch "$HOME/.signed-in"', `touch "$HOME/.signed-in" "$HOME/.signed-in-by-copy"; ${replaced}`)}\n`, { mode: 0o700 });
     const listed = async () => appsOf(await request(only, { op: "agent-apps" })).find(app => app.name === "claude");
     const seen = (row: App | undefined) => ({ state: row?.state, version: row?.version, missing: row?.missing, desktopApp: row?.desktopApp, unread: row?.unread });
     const row = { state: "signed-out", version: "2.1.340", missing: undefined, desktopApp: "Claude", unread: undefined };
@@ -2393,7 +2396,8 @@ async function standardCells() {
     rmSync(manifest);
     assert.deepEqual(seen(elsewhere), { state: "missing", version: undefined, missing: ["claude"], desktopApp: undefined, unread: undefined }, "another package's connector of that name doesn't get the copy"); checks++;
     const signedIn = resultOf(await request(only, { op: "agent-app-sign-in", name: "claude" }));
-    assert.deepEqual([seen(signedIn.result?.app as App | undefined), existsSync(join(only.home, ".signed-in-by-copy"))], [{ ...row, state: "signed-in" }, true], `the sign-in runs the desktop app's copy: ${JSON.stringify(signedIn)}`); checks++;
+    assert.deepEqual([seen(signedIn.result?.app as App | undefined), existsSync(join(only.home, ".signed-in-by-copy"))], [{ ...row, state: "signed-in" }, true], `the sign-in runs the desktop app's copy, and the row is about the one that the app put in its place meanwhile: ${JSON.stringify(signedIn)}`); checks++;
+    assert.deepEqual([existsSync(copy), existsSync(next)], [false, true], "control: the app replaced it"); checks++;
     installer(only, "claude.ai", "claude", claudeStub);
     const own = resultOf(await request(only, { op: "agent-app-install", name: "claude" }));
     assert.deepEqual(seen(own.result?.app as App | undefined), { state: "signed-in", version: "9.8.7", missing: undefined, desktopApp: undefined, unread: undefined }, `an installed Claude Code is used instead: ${JSON.stringify(own)}`); checks++;

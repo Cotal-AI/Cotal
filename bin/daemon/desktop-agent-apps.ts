@@ -12,7 +12,7 @@ import { stripVTControlCharacters } from "node:util";
 import { registry, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
-import { alternateCodexIdentity, checkedHarnessInstall, claudeAppCopy, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, unmanagedLimit, verifiedCodexReplacementVersion, windowsCodexSelection, type ClaudeAppCopy } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, claudeAppCopy, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, inClaudeApp, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, unmanagedLimit, verifiedCodexReplacementVersion, windowsCodexSelection, type ClaudeAppCopy } from "@cotal-ai/workspace";
 import { installedVersion, statusReading } from "./agent-app-status.js";
 import { maintainAgentApp, recordAgentAppInstall } from "./agent-app-maintenance.js";
 import { withPathChange } from "./agent-app-admission.js";
@@ -289,7 +289,7 @@ async function chatsOf(app: Declared, resolvedPath: string): Promise<AgentApp["c
   } catch { return { title: "Set up chats" }; }
 }
 
-/** `copy` is looked for once, so the version and the sign-in are those of one program. A caller that ran it passes it on. */
+/** `copy` is looked for once, so the version and the sign-in are those of one program. A caller that must not count it passes none. */
 async function row(app: Declared, path: string, { verifiedCodexVersion, copy = appCopy(app, path) }: { verifiedCodexVersion?: string; copy?: ClaudeAppCopy } = {}): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
   const selected = codexSelection(app, app.requires[0]!);
@@ -731,7 +731,8 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean, attemp
   }
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", SIGN_IN_TIMED_OUT, { native: { code: "TIMED_OUT", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
-  return await row(app, path, { copy });
+  // The app may have got a new copy, or a command was installed, while the person signed in.
+  return await row(app, path);
 }
 
 /** Run the connector's own personal setup once, then read the app again. A failure keeps the provider's message and remedy. */
@@ -842,6 +843,9 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     // As with an install: nothing here can use the newer copy.
     if (req.op === "agent-app-update" && unmanagedLimit(app)) throw new CommandFailure("refused", "UNSUPPORTED", `Cotal doesn't update ${app.install?.title ?? app.name} on this operating system`);
     const path = await accountPath();
+    const programs = app.requires.map(command => resolveOnPath(command, { ...process.env, PATH: path }));
+    if (programs.some(program => program && inClaudeApp(program))) throw new CommandFailure("refused", "UNSUPPORTED",
+      `This copy of ${app.install?.title ?? app.name} belongs to the Claude desktop app, which updates it itself. Cotal doesn't change it.`);
     let started = false;
     const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
       paths: mutation.paths, path, signal: mutation.signal,

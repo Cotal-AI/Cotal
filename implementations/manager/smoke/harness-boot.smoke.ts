@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import fs, { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { delimiter, isAbsolute, join, relative } from "node:path";
 import { DEV_OWNER, epCall, isReachable, mintLifecycleUid, newIdentity, registry, type Connector, type ConnectorSetupProvider, type LaunchOpts } from "@cotal-ai/core";
 import { connect } from "@nats-io/transport-node";
 import { MANAGER_CONTRACTS, type ManagerStatus } from "../src/manager-service-contract.js";
@@ -423,6 +423,19 @@ registry.register({
         const after = await run(waking, W);
         check("a copy that the app replaced during the wake setup is not run, and the new one needs no second setup", asked.setUp.join() === third && after.command === fourth && after.ended === 0
           && claudeRow(W)?.state === "available", { setUp: asked.setUp, after, row: claudeRow(W) });
+        // Without the app's copy the row is off. Then a command is installed, and another one takes its place during the wake setup.
+        rmSync(join(data, "claude-code", "2.1.344"), { recursive: true });
+        const none = await run(waking, W), name = process.platform === "win32" ? "claude.exe" : "claude";
+        const chosen = program(join(ownBin, name)), otherBin = join(root, "claude-other-bin");
+        process.env.PATH = [ownBin, otherBin].join(delimiter);
+        let other = "";
+        asked.meanwhile = () => { rmSync(chosen); other = program(join(otherBin, name)); delete asked.meanwhile; };
+        const swapped = await run(waking, W);
+        rmSync(other);
+        process.env.PATH = ownBin;
+        copy("2.1.344");
+        check("an installed command that another one replaces during the wake setup is refused, as at any other time", none.ok === false && swapped.ok === false && swapped.command === ""
+          && swapped.error === `claude harness needs pinned claude (${chosen}) on PATH - found ${other} instead (restart this Manager to use it)`, { none, swapped });
       } finally { await waking.stop({ withAgents: true }); }
       if (process.platform !== "win32") {
         // A folder that links to itself can't be read by anyone, root included.
@@ -446,6 +459,11 @@ registry.register({
         symlinkSync(fourth, own);
         const linked = await run();
         check("a link to the desktop app's copy that a person put on PATH is an installed command", linked.command === own && linked.ended === 0, linked);
+        rmSync(join(data, "claude-code", "2.1.344"), { recursive: true });
+        copy("2.1.345");
+        const dangling = await run();
+        check("when the desktop app replaces the copy that such a link leads to, the start is refused and the new copy is not taken for it", dangling.ok === false && dangling.command === ""
+          && dangling.error === `claude harness needs pinned claude (${own}) on PATH - not found (no fallback to another copy on PATH)`, dangling);
       }
     } finally {
       await desktop.stop({ withAgents: true });
@@ -1561,6 +1579,6 @@ registry.register({
   rmSync(root, { recursive: true, force: true });
 }
 
-const expected = process.platform === "win32" ? 73 : 75;
+const expected = process.platform === "win32" ? 74 : 77;
 if (pass !== expected) throw new Error(`expected ${expected} checks, ran ${pass}`);
 console.log(`\n${pass} checks passed`);

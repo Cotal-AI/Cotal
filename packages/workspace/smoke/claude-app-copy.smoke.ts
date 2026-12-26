@@ -5,11 +5,11 @@ import fs, { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSyn
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { claudeAppCopy } from "../src/claude-app-copy.js";
+import { claudeAppCopy, inClaudeApp } from "../src/claude-app-copy.js";
 import { OFFICIAL_CONNECTORS } from "../src/official-connectors.js";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "claude-app-copy-")));
-const expected = process.platform === "win32" ? 14 : 16;
+const expected = process.platform === "win32" ? 16 : 18;
 let cells = 0;
 const cell = (name: string, run: () => void) => { run(); cells++; console.log(`✓ ${name}`); };
 const put = (path: string, mode = 0o755) => {
@@ -100,6 +100,22 @@ try {
       assert.deepEqual(found(), { executable }, under.join("/"));
     }
   });
+  cell("a relative path in the environment names no folder of the app's, and Windows finds its variables in any case", () => {
+    const linux = computer("linux"), mac = computer("darwin"), windows = computer("win32"), before = process.cwd();
+    const [onLinux, onMac, onWindows] = [linux, mac, windows].map(({ copy }) => copy(["2.1.340", A]));
+    // Each relative path would lead to the copy from here.
+    process.chdir(linux.home);
+    try {
+      assert.deepEqual([linux.found({ XDG_CONFIG_HOME: ".config" }), linux.found({ HOME: "." })], [{ executable: onLinux }, {}]);
+      process.chdir(mac.home);
+      assert.deepEqual([mac.found(), mac.found({ HOME: "." })], [{ executable: onMac }, {}]);
+      process.chdir(windows.home);
+      assert.deepEqual([windows.found(), windows.found({ LOCALAPPDATA: "Local", APPDATA: "Roaming" })], [{ executable: onWindows }, {}]);
+    } finally { process.chdir(before); }
+    assert.deepEqual(claudeAppCopy(claude, "claude", { LocalAppData: join(windows.home, "Local") }, "win32"), { executable: onWindows });
+    const roaming = windows.copy(["2.1.341", A], { under: join(windows.home, "Roaming", "Claude") });
+    assert.deepEqual(claudeAppCopy(claude, "claude", { AppData: join(windows.home, "Roaming") }, "win32"), { executable: roaming });
+  });
   const host = process.platform === "win32" || process.platform === "darwin" ? process.platform : "linux";
   cell("only Cotal's own Claude connector gets it, and only for its own command", () => {
     const { env, copy } = computer(host), executable = copy(["2.1.340", A]);
@@ -107,6 +123,16 @@ try {
       [{ name: "pi", pkg: OFFICIAL_CONNECTORS.pi }, "claude"], [claude, "codex"], [claude, "claude-code"], [claude, ""]] as const)
       assert.deepEqual(claudeAppCopy(connector, command, env), {}, JSON.stringify([connector, command]));
     assert.deepEqual(claudeAppCopy(claude, "claude", env), { executable }, "control");
+  });
+  cell("a command is the app's where it is in the app's folder, whatever link leads to it", () => {
+    const { home, env, copy, store } = computer(host), program = copy(["2.1.340", A]), standalone = put(join(home, "bin", host === "win32" ? "claude.exe" : "claude"));
+    assert.deepEqual([inClaudeApp(program, env), inClaudeApp(standalone, env)], [true, false]);
+    assert.equal(failing("realpathSync", store, "EIO", () => inClaudeApp(standalone, env)), false, "a folder that can't be read doesn't make an installed command the app's");
+    if (host === "win32") return;
+    const linked = join(home, "linked"), other = join(home, "other");
+    symlinkSync(program, linked);
+    symlinkSync(standalone, other);
+    assert.deepEqual([inClaudeApp(linked, env), inClaudeApp(other, env)], [true, false], "links");
   });
   cell("a look that fails for another reason than that nothing is there ends the search, and no older copy stands in", () => {
     const { copy, store, found } = computer(host), older = copy(["2.1.339", A]), newest = copy(["2.1.340", A]), folder = join(store, "2.1.340");
