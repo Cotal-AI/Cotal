@@ -18,6 +18,7 @@ import { connect } from "@nats-io/transport-node";
 import { MANAGER_CONTRACTS, type ManagerStatus } from "../src/manager-service-contract.js";
 import { connectorMetadataStale, extensionsDir, loadExtensionsManifest, OFFICIAL_CONNECTORS, saveExtensionsManifest, trustProject } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
+import { CHATGPT, placed } from "../../../packages/workspace/smoke/placed-app.js";
 import { armManagerServiceObserver } from "../src/service-child.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -473,6 +474,84 @@ registry.register({
       rmSync(pkgDir, { recursive: true, force: true });
       saveExtensionsManifest(manifest);
       for (const [key, value] of Object.entries(kept)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+
+  if (process.platform !== "win32") {
+    // Codex that only the ChatGPT desktop app brings. The app is installed for everyone, so a stand-in answers for its folder, and what a
+    // launch ran is read here and not its end. An update of the app puts the next Codex at the same path.
+    const manifest = loadExtensionsManifest();
+    const pkg = OFFICIAL_CONNECTORS.codex!, pkgDir = join(extensionsDir(), "node_modules", ...pkg.split("/"));
+    const app = join(fs.realpathSync.native(root), "chatgpt-app"), inside = join(app, CHATGPT.codex.slice(CHATGPT.folder.length + 1)), ownBin = join(root, "codex-own-bin");
+    const asked = { models: ["first"], listed: [] as string[] };
+    (globalThis as unknown as { codexFixture?: typeof asked }).codexFixture = asked;
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: pkg, version: "0.179.0", type: "module", main: "index.mjs", peerDependencies: { "@cotal-ai/core": "*" } }));
+    writeFileSync(join(pkgDir, "index.mjs"), `import { registry } from "@cotal-ai/core";
+registry.register({
+  kind: "connector", name: "codex", requires: ["codex"], readinessTimeoutMs: 200,
+  listModels: (opts) => { globalThis.codexFixture.listed.push(opts?.resolvedBinaries?.codex); return { source: "fixture", models: globalThis.codexFixture.models.map(id => ({ id, provider: "openai" })) }; },
+  buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.codex ?? "codex", args: [] }),
+});
+`);
+    mkdirSync(ownBin);
+    writeFileSync(join(workspaceRoot, ".cotal", "agents", "codex-probe.md"), "---\nname: codex-probe\nagent: codex\n---\n");
+    saveExtensionsManifest({ extensions: [{ pkg, version: "0.179.0", spec: "./codex", provides: [{ kind: "connector", name: "codex" }], commands: [], connectors: [{ name: "codex", requires: ["codex"], eventPlane: false }] }] });
+    process.env.PATH = ownBin;
+    /** The app as an update leaves it, with the models that its Codex lists. */
+    const install = (release: string, models: string[]) => {
+      mkdirSync(join(inside, ".."), { recursive: true });
+      writeFileSync(inside, `${script}# ${release}\n`, { mode: 0o700 });
+      asked.models = models;
+    };
+    const chatgpt = new Manager({ space: "chatgpt-app-program", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    const C = instrumentManager(chatgpt, "none: each agent stays up");
+    const run = async (model?: string) => {
+      C.stats.lastCommand = "";
+      const { ok, error } = await chatgpt.startAgent({ name: "codex-probe", agent: "codex", events: false, ...(model ? { model } : {}) });
+      return { ok, error, command: C.stats.lastCommand };
+    };
+    const codexRow = (view: TrackedManager) => view.managerStatusData().connectors.find((r) => r.agent === "codex");
+    try {
+      await placed(CHATGPT.folder, app, async () => {
+        install("one", ["first"]);
+        await chatgpt.start();
+        const started = await run();
+        check("Codex that only the ChatGPT app brings is available at boot, and a launch runs it", codexRow(C.view)?.state === "available" && codexRow(C.view)?.binaries.codex === CHATGPT.codex
+          && started.command === CHATGPT.codex, { row: codexRow(C.view), started });
+        const unlisted = await run("second"), listed = await run("first"), reads = asked.listed.length;
+        install("two, with another model", ["first", "second"]);
+        const updated = await run("second");
+        check("after the app was updated in its place, a launch is checked against the models of the new Codex", unlisted.command === "" && unlisted.error?.includes("second") === true
+          && listed.command === CHATGPT.codex && reads === 1 && updated.command === CHATGPT.codex && asked.listed.join() === [CHATGPT.codex, CHATGPT.codex].join(), { unlisted, listed, reads, updated, asked });
+        const runtime = C.view.runtime as { spawn: unknown }, spawnAgain = runtime.spawn;
+        runtime.spawn = () => { rmSync(app, { recursive: true }); throw new Error("spawn codex ENOENT"); };
+        const gone = await run();
+        runtime.spawn = spawnAgain;
+        check("a start whose Codex the app took away says so", gone.ok === false
+          && gone.error === "The copy of Codex that this start used is no longer there. ChatGPT's app replaces its copy when it updates. Start the agent again. spawn codex ENOENT", gone);
+        install("three", ["first"]);
+        // Every Codex start runs what COTAL_CODEX_BIN names, so the app's doesn't stand in for it.
+        process.env.COTAL_CODEX_BIN = join(root, "no-such-codex");
+        const named = new Manager({ space: "chatgpt-app-named", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+        try {
+          await named.start();
+          const row = codexRow(named as unknown as TrackedManager);
+          check("with COTAL_CODEX_BIN the app's Codex doesn't count", row?.state === "unavailable" && row.reason === "codex harness needs codex on PATH - not found", row);
+        } finally { delete process.env.COTAL_CODEX_BIN; await named.stop({ withAgents: true }); }
+        const own = join(ownBin, "codex");
+        writeFileSync(own, script, { mode: 0o700 });
+        const installedLater = await run();
+        rmSync(own);
+        const removed = await run();
+        check("a Codex that is installed later is what the next start runs, and once it is gone the app's isn't taken for it", installedLater.command === own && removed.command === ""
+          && removed.error === `codex harness needs pinned codex (${own}) on PATH - not found (no fallback to another copy on PATH)`, { installedLater, removed });
+      });
+    } finally {
+      await chatgpt.stop({ withAgents: true });
+      registry.unregister("connector", "codex");
+      rmSync(pkgDir, { recursive: true, force: true });
+      saveExtensionsManifest(manifest);
     }
   }
   {
@@ -1579,6 +1658,6 @@ registry.register({
   rmSync(root, { recursive: true, force: true });
 }
 
-const expected = process.platform === "win32" ? 74 : 77;
+const expected = process.platform === "win32" ? 74 : 82;
 if (pass !== expected) throw new Error(`expected ${expected} checks, ran ${pass}`);
 console.log(`\n${pass} checks passed`);

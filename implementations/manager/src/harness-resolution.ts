@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { claudeAppCopy, openFolderWriterGap, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { desktopAppCopy, openFolderWriterGap, preferredWindowsCodex, resolveOnPath, type DesktopApp } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -26,10 +26,16 @@ export function launchFixedOptions(launch: { fixedOptions?: FixedOptions }): { f
   return launch.fixedOptions && Object.keys(launch.fixedOptions).length ? { fixedOptions: launch.fixedOptions } : {};
 }
 
+/** What tells a program from the one that takes its place at the same path, as after an update of the app it is in. */
+const fileKey = (path: string): readonly unknown[] => {
+  try { const file = statSync(path, { throwIfNoEntry: false }); return [path, file?.ino, file?.size, file?.mtimeMs]; }
+  catch { return [path]; }
+};
+
 /** The harness files and spawn.env names a catalog was read with, so a kept catalog serves only a
  *  launch that would read the same one. */
 const catalogKey = (binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, path: string | undefined): string =>
-  JSON.stringify([binaries ?? {}, envAllow ?? [], path ?? null]);
+  JSON.stringify([Object.entries(binaries ?? {}).map(([bin, file]) => [bin, ...fileKey(file)]), envAllow ?? [], path ?? null]);
 
 function recordedOnPath(bin: string, recorded: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   if (!recorded || (!recorded.includes("/") && !recorded.includes("\\")) || resolveOnPath(recorded, env) !== recorded)
@@ -47,10 +53,10 @@ function recordedOnPath(bin: string, recorded: string | undefined, env: NodeJS.P
  *  and launch checks never word it apart. `notInstalled` is set when every reason is a program no
  *  copy of which is on PATH, so a reader can tell that case apart without matching the sentence.
  *
- *  `pins` are the paths to record for the next look. Two programs are looked up each time instead: the
- *  Codex that Cotal recorded on Windows, and the Claude Code inside the Claude desktop app, which moves
- *  with each update of the app. That one serves only where no `claude` is on PATH and none was recorded,
- *  and only the connector that comes from `pkg`, Cotal's own package ({@link claudeAppCopy}). */
+ *  `pins` are the paths to record for the next look. Two kinds of program are looked up each time instead:
+ *  the Codex that Cotal recorded on Windows, and the one inside a maker's desktop app, which replaces it
+ *  with each update. That one serves only where the command is not on PATH and none was recorded, and only
+ *  the connector that comes from `pkg`, Cotal's own package ({@link desktopAppCopy}). */
 export function resolveHarness(
   name: string,
   requires: readonly string[],
@@ -89,10 +95,10 @@ export function resolveHarness(
       binaries[bin] = pins[bin] = path;
       continue;
     }
-    const copy = claudeAppCopy({ name, pkg }, bin, env);
-    if (copy.executable) binaries[bin] = copy.executable;
+    const { desktop, executable, unread: why } = desktopAppCopy({ name, pkg }, bin, env);
+    if (executable) binaries[bin] = executable;
     else missing.push(bin);
-    if (copy.unread) unread.push(`Cotal can't tell whether the Claude app brings Claude Code: ${copy.unread}`);
+    if (desktop && why) unread.push(`Cotal can't tell whether the ${desktop.app} app brings ${desktop.brings}: ${why}`);
   }
   const reasons = [
     ...moved,
@@ -104,13 +110,17 @@ export function resolveHarness(
   return { binaries: {}, pins: {}, reason: reasons.join("; "), ...(moved.length || unread.length ? {} : { notInstalled: true as const }) };
 }
 
-/** What a failed start says first when `copy`, the program inside the Claude app that it ran, is gone by then. Only that much is
- *  known, so it doesn't say that this is why the start failed. Nothing starts the agent a second time by itself. */
-export function goneAppCopy(copy: string | undefined): string {
+/** The program inside a desktop app that a launch runs. */
+export interface AppCopy { readonly desktop: DesktopApp; readonly executable: string }
+
+/** What a failed start says first when `copy`, which it ran, is gone by then. Only that much is known, so it doesn't say that this is
+ *  why the start failed. Nothing starts the agent a second time by itself. */
+export function goneAppCopy(copy: AppCopy | undefined): string {
   if (copy === undefined) return "";
-  try { if (statSync(copy, { throwIfNoEntry: false })) return ""; }
+  try { if (statSync(copy.executable, { throwIfNoEntry: false })) return ""; }
   catch { return ""; }
-  return "The copy of Claude Code that this start used is no longer there. Claude's app replaces its copy when it updates. Start the agent again. ";
+  const { app, brings } = copy.desktop;
+  return `The copy of ${brings} that this start used is no longer there. ${app}'s app replaces its copy when it updates. Start the agent again. `;
 }
 
 /** What {@link HarnessResolution} reads from the Manager. Every entry is read at use, so a field the Manager
@@ -150,8 +160,8 @@ export class HarnessResolution {
    *  here, so each path checks once. A connector registered after boot has no inventory row and is
    *  checked on PATH now. One that can't run on this system is looked for as its row would be, for a
    *  runtime that starts the agent on another computer (`elsewhere`): that one's system is not known here.
-   *  `appCopy` is set when the program is the one inside the Claude app, for {@link goneAppCopy}. */
-  launchHarness(connector: ExecutionConnector, elsewhere = false): { binaries?: Readonly<Record<string, string>>; path?: string; appCopy?: string } | { refusal: string; notInstalled?: true } {
+   *  `appCopy` is set when the program is the one inside a desktop app, for {@link goneAppCopy}. */
+  launchHarness(connector: ExecutionConnector, elsewhere = false): { binaries?: Readonly<Record<string, string>>; path?: string; appCopy?: AppCopy } | { refusal: string; notInstalled?: true } {
     const inventory = this.parts.connectorInventory;
     const delegated = elsewhere && inventory.isUnmanaged(connector.name);
     const row = delegated ? undefined : inventory.connectorStatuses.find((status) => status.agent === connector.name);
