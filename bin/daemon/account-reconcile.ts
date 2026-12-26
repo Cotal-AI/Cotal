@@ -449,7 +449,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   };
   const localRemoval = (space: string) => {
     const state = saved.spaces[space];
-    if (state) { state.removedAt = state.revision; persist(); }
+    if (state) { state.removedAt = state.revision; turnedOnAgain.delete(state); persist(); }
   };
   const localAddition = (space: string, owner?: string) => {
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? []), space]));
@@ -576,6 +576,18 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   };
 }
 
+/** The binding revision with which a list turned a space on again that was removed here. Registering the space replaces its record,
+ *  so an entry lasts only while that fails. */
+const turnedOnAgain = new WeakMap<ManagedSpace, number>();
+
+/** Whether a list leaves a space removed here as it is. One from before the removal does. The list that turned the space on again
+ *  counts for later attempts too. */
+function staysRemoved(prior: ManagedSpace, removedAt: number, revision: number, fresh: boolean): boolean {
+  if (revision <= removedAt || (!fresh && turnedOnAgain.get(prior) !== revision)) return true;
+  turnedOnAgain.set(prior, revision);
+  return false;
+}
+
 async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
   refusals, holds, managerOnly, managers, services, home, observe, connectedHere, disconnect, log }: {
   account: AuthSpaceCatalogAccount; snapshot: SpaceCatalogSnapshot; bindingRevisions: Record<string, number>; fresh: boolean; signal?: AbortSignal;
@@ -597,7 +609,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         refusals.set(row.slug, `The local space connection is held by ${holder?.idpUrl ?? "an unknown account"}.`);
         continue;
       }
-      if (prior?.removedAt !== undefined && (!fresh || bindingRevisions[row.id]! <= prior.removedAt)) continue;
+      if (prior?.removedAt !== undefined && staysRemoved(prior, prior.removedAt, bindingRevisions[row.id]!, fresh)) continue;
       if (prior && prior.removedAt === undefined && !findMesh(row.slug)) {
         prior.removedAt = prior.revision; persist();
         try { await disconnect(row.slug); }
