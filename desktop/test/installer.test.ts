@@ -165,6 +165,11 @@ test('setup owns task suppression without task termination and persists caller-r
   for (const phase of ['recover', 'prepare', 'finish', 'abort']) assert.ok(hooks.includes(`StrCpy $CotalPhase "${phase}"`));
   for (const field of ['helperExit', 'phase']) assert.ok(hooks.includes(field));
   assert.match(hooks, /TIMEOUT=360000[^\n]*finish/);
+  // Each of the two long steps says what it does right before it begins.
+  assert.match(hooks, /DetailPrint "Waiting for Cotal to close before replacing its files\."\n(?: *;.*\n)* *nsExec::ExecToLog [^\n]* drain /);
+  assert.match(hooks, /DetailPrint "Checking the new files and the background service\."\n *nsExec::ExecToLog [^\n]* finish /);
+  // An exit code of 0 counts only with the result that the helper leaves. Without one the last step runs once more, and then setup refuses.
+  assert.match(hooks, /finish "\$INSTDIR" "\$\{VERSION\}"'\n *Pop \$CotalCode\n(?: *;.*\n)* *\$\{IfNot\} \$\{FileExists\} "\$LOCALAPPDATA\\CotalSetup\\result\.json"\n *\$\{If\} \$CotalFinishRun < 2\n[^\n]*"timeout"\n *Goto cotal_finish\n *\$\{EndIf\}\n *\$\{If\} \$CotalCode == "0"\n *StrCpy \$CotalCode "0 without a result"\n *\$\{EndIf\}\n *\$\{EndIf\}\n *Call CotalHelperExit\n/);
   assert.match(task, /'preparing','copying','ready'/);
   assert.match(task, /An unreadable or invalid setup handover was repaired/);
   assert.match(task, /installation folder that no longer exists/);
