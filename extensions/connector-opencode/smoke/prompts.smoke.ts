@@ -149,13 +149,17 @@ console.log("\nOpenCode 2.x: a permission ask");
 }
 for (const line of [1, 2] as const) {
   // A subagent in the background goes on after the agent's own turn, and its ask waits for an answer.
-  const w = world(line), ends = (session: string) => w.asks.event(line === 1 ? "session.idle" : "session.execution.succeeded", { sessionID: session });
+  const w = world(line);
+  let seq = 0;
+  const execution = (what: string, session: string, at: { aggregateID: string; seq: number } | undefined = { aggregateID: session, seq: ++seq }) => w.asks.event(`session.execution.${what}`, { sessionID: session }, at);
+  const ends = (session: string) => line === 1 ? w.asks.event("session.idle", { sessionID: session }) : execution("succeeded", session);
   const ask = (id: string, session: string) => w.asks.event("permission.asked", line === 1
     ? { id, sessionID: session, permission: "bash", patterns: ["git push"], always: [], tool: { messageID: "msg_1", callID: `call_${id}` } }
     : { ...permission2(id, session), source: { type: "tool", messageID: "msg_1", id: `call_${id}` } });
   const id = (toolCallId: string) => list(w).open.find((s) => read(w, s.id).content.source?.toolCallId === toolCallId)?.id ?? "none";
   w.asks.event("session.created", line === 1 ? { info: { id: "ses_child", parentID: SESSION } } : { sessionID: "ses_child", parentID: SESSION });
-  w.asks.toolStarted("call_per_later", { name: "bash", input: () => ({ command: "git push" }) }, "ses_child");
+  if (line === 2) for (const what of ["started", "succeeded", "started"]) execution(what, "ses_child");
+  for (const later of ["call_per_later", "call_per_again"]) w.asks.toolStarted(later, { name: "bash", input: () => ({ command: "git push" }) }, "ses_child");
   ask("per_own", SESSION);
   ask("per_child", "ses_child");
   const own = id("call_per_own"), child = id("call_per_child");
@@ -172,6 +176,17 @@ for (const line of [1, 2] as const) {
   check(`${line}.x: a call the subagent started before that is still shown with its input`,
     isDeepStrictEqual(read(w, later).content.subject, { type: "tool", name: "bash", input: { kind: "shown", value: { command: "git push" } } }), read(w, later).content.subject);
   ends("ses_other");
+  if (line === 2) {
+    // OpenCode may send the end of the subagent's earlier turn again.
+    execution("succeeded", "ses_child", { aggregateID: "ses_child", seq: 2 });
+    w.asks.event("session.execution.failed", { sessionID: "ses_child" });
+    execution("interrupted", "ses_child", { aggregateID: "ses_other", seq: ++seq });
+    await flush();
+    ask("per_again", "ses_child");
+    const again = id("call_per_again");
+    check("2.x: an end sent again, one with no position in the log and one from another session's log leave the subagent's asks and calls as they are",
+      stateOf(w, later)?.kind === "open" && read(w, again).content.subject?.type === "tool", [stateOf(w, later), list(w)]);
+  }
   ends("ses_child");
   await flush();
   check(`${line}.x: the end of the subagent's turn withdraws its ask and leaves the agent's own open`,

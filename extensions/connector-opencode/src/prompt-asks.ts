@@ -20,6 +20,7 @@
  * OpenCode runs before the tool checks its permission, has handed that call over by then.
  */
 import type { PromptDesk, PromptVerdict } from "@cotal-ai/connector-core";
+import type { OpenCode2Event } from "./opencode2-types.js";
 import { createOpenCodePrompts, formContent, permissionContent, type FormField, type OpenCodeAsk, type OpenCodePrompts, type PermissionAsk } from "./prompts.js";
 
 /** Sends one request to OpenCode: true once OpenCode applied it, false when OpenCode answered that it
@@ -120,8 +121,8 @@ function form2Ask(form: Form2, send: Send, scope?: string): OpenCodeAsk | string
 
 /** The asks one plugin serves: its own session's and those of the subagent sessions under it. */
 export interface OpenCodeAsks {
-  /** Every event the plugin sees, by its type and payload. */
-  event(type: string, data: Record<string, unknown>): void;
+  /** Every event the plugin sees, by its type and payload, with its position in OpenCode 2.x's log. */
+  event(type: string, data: Record<string, unknown>, at?: OpenCode2Event["durable"]): void;
   /** A tool call of this session started, from the plugin's `execute.before` hook. */
   toolStarted(callID: string, call: ToolCallSeen, session: string): void;
   /** The driven session's turn ended, so OpenCode waits on no ask of it any more. A subagent's asks
@@ -223,15 +224,29 @@ export function opencode1Asks(opts: AsksOptions): OpenCodeAsks {
   };
 }
 
-const EXECUTION_ENDS = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]);
+const EXECUTIONS = new Set(["session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]);
+
+/** Says whether an execution event ends the turn a subagent session runs now. OpenCode can send an event
+ *  again, so only one that is newer in the session's own log counts, and an end only after its start. */
+function subagentTurns() {
+  const last = new Map<string, { seq: number; running: boolean }>();
+  return (type: string, session: string, at: OpenCode2Event["durable"]): boolean => {
+    const before = last.get(session);
+    if (at?.aggregateID !== session || !Number.isFinite(at.seq) || (before && at.seq <= before.seq)) return false;
+    const running = type === "session.execution.started";
+    last.set(session, { seq: at.seq, running });
+    return !running && before?.running === true;
+  };
+}
 
 export function opencode2Asks(opts: AsksOptions): OpenCodeAsks {
   const prompts = createOpenCodePrompts(opts);
   const scope = scopes(opts.session);
   const calls = toolCalls(opts.warn);
   const turnEnded = turnEnds(prompts, calls, scope);
+  const ends = subagentTurns();
   return {
-    event(type, d) {
+    event(type, d, at) {
       const form = d.form as Form2 | undefined;
       if (type === "session.created") scope.child(d.sessionID, d.parentID);
       else if (type === "permission.asked") {
@@ -244,7 +259,10 @@ export function opencode2Asks(opts: AsksOptions): OpenCodeAsks {
       } else if (type === "permission.replied") prompts.replied(String(d.requestID), d.reply === "reject" ? "refuse" : "proceed");
       else if (type === "form.replied") prompts.replied(String(d.id), "proceed");
       else if (type === "form.cancelled") prompts.replied(String(d.id), "cancel");
-      else if (EXECUTION_ENDS.has(type) && d.sessionID !== undefined) turnEnded(d.sessionID);
+      else if (EXECUTIONS.has(type)) {
+        const child = scope.of(d.sessionID)?.scope;
+        if (child !== undefined && ends(type, child, at)) turnEnded(child);
+      }
     },
     toolStarted: calls.started,
     turnEnded: () => turnEnded(),
