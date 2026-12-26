@@ -1,0 +1,45 @@
+---
+title: An agent's skill selection
+description: Choose the skills and way of working for each agent on your computer.
+kind: "Guide: describes the TypeScript reference implementation, not the wire contract."
+audience: operators
+---
+
+A package is an [Agent Plugins](https://agent-plugins.org) folder with a `plugin.json` file. It can hold skills, an Operating Model, or both. Each skill lives in its own folder with a `SKILL.md` file. An Operating Model defines roles, standing guidance and any answers a role needs. Packages contain text and grant no permissions.
+
+## The library
+
+| Command | What it does |
+| --- | --- |
+| `cotal library` | List the packages on this computer. |
+| `cotal library search <words>` | Search names, descriptions and skills. |
+| `cotal library check <folder>` | Check a package and show problems with their files. |
+| `cotal library add <folder>` | Add a checked copy to the library. Give changed text a new version. |
+| `cotal library remove <name[@version]>` | Remove an added package from the library. Agents using it keep their copy. |
+| `cotal library export <name[@version]> <folder>` | Write a copy under the destination folder. |
+
+## One agent's selection
+
+Run `cotal agent selection <agent>` on the computer that runs the agent. It shows the requested revision and the application's report, including any personal copy it still offers.
+
+- `--add <ref>` chooses a package or a skill, for example `general-skills` or `general-skills@1.0.0/example`. To change versions, add the new version.
+- `--remove <package[/skill]>` switches off a whole package or one of its library skills. Repeat either flag to make several changes together.
+- `--operating-model <ref> --role <role>` chooses the way of working. Use `--no-operating-model` to leave it. Use `--set name=value` for text answers, `--choose name=value` for choices, and `--limit "text"` to add a standing limit. If the Operating Model needs another version of a package the agent has, the change is refused. Add that version in the same command.
+- Use `--from <revision>` to change a selection you have read. A removal from an older revision can still be accepted if that skill has not been chosen again since.
+
+Use `--json` for either command. Use [persona fields](agent-files.mdx#skill-stacks) to choose the starting selection for a new agent.
+
+## Running agents
+
+Cotal saves the change for that agent. An application that supports live changes takes it between turns. Cotal waits up to ten seconds for a report and says a skill is gone only when the application confirms it. Personal copies remain available. When the application needs a restart, the old skills remain available until it restarts. A new Operating Model or role starts with the next conversation.
+
+| Application | While the agent runs |
+| --- | --- |
+| Claude Code | From 2.1.358: add, change the version, switch off. A terminal session needs the command module. |
+| Codex | From 0.179.0: add, change the version, switch off. |
+| Hermes | 0.19.0: add, change the version, switch off. Other versions need a restart of the agent. A profile you connect yourself manages its own skills. |
+| Jcode | 0.99.0: add. A new version and switching off need a restart of the agent. Other versions need a restart for every change. |
+| OpenCode | 2.x with a private server: add, change the version, switch off. OpenCode 1.x needs a restart of the agent. Agents on a shared server cannot have their own skills. |
+| pi | Add, change the version, switch off. |
+
+Claude Code in a terminal names a skill and its plugin, but not the file it read. There, Cotal takes Claude Code's answer to the reload as proof of the new version.

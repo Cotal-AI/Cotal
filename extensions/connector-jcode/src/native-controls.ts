@@ -49,7 +49,7 @@ function idleAndCurrent(host: Host, { client, sessionId }: Attached): boolean {
   return host.client === client && host.sessionId === sessionId && !host.reconnecting && !host.turnActive && !host.driving;
 }
 
-async function runtimeRead(client: Client, sessionId: string, command: RuntimeRead): Promise<Record<string, unknown> | undefined> {
+export async function runtimeRead(client: Client, sessionId: string, command: RuntimeRead): Promise<Record<string, unknown> | undefined> {
   if (!client.supports("runtime_commands")) throw new Error("this Jcode bridge runs no runtime commands");
   // SDK 1.1.0 predates the request variant. Every read other than skills sends an explicit
   // status argument. Nothing from the caller picks the command or args.

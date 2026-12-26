@@ -32,9 +32,7 @@ import {
   agentLifecycleSecretFilePaths,
   agentSecretKeyForFile,
   isTrustedProject,
-  loadTrustCheckedPersona,
-  manifestPersonaLaunchOptionsRefusal,
-  resolveSkillStacks,
+  prepareSeatSkills,
   userAuthStateDir,
   decideLaunchConsent,
 } from "@cotal-ai/workspace";
@@ -44,7 +42,7 @@ import { decideFullAccess } from "./full-access.js";
 import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
-import { launchSpecForRun } from "./launch.js";
+import { readRetainedSource } from "./retained-source.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -481,7 +479,6 @@ async function resolveWakeLaunchSpec(
   deps: WokenLaunchDeps,
   record: AsleepSeatRecord,
   wakeEntry: ManagerResumeAgent,
-  origSource: ManagerResumeAgent["launch"]["source"],
   persistedSession: boolean,
 ) {
   const connector = await deps.m["resolveConnector"](wakeEntry.launch.connector);
@@ -494,25 +491,9 @@ async function resolveWakeLaunchSpec(
   await deps.parts.connectorInventory.refreshConnectors(connector.name, true);
   const harness = deps.parts.harnessResolution.launchHarness(connector);
   if ("refusal" in harness) return { ok: false as const, error: harness.refusal };
-  let launchOptions: Record<string, unknown> | undefined;
-  // Re-read from the persona, as launchOptions is, so a woken seat keeps the stacks it launched with.
-  let stackNames: string[] | undefined;
-  let exact = false;
-  if (origSource.kind === "manifest") {
-    if (!origSource.runId) return { ok: false as const, error: `retained manifest launch for ${wakeEntry.name} has no runId` };
-    const specSource = launchSpecForRun(deps.config.workspaceRoot, origSource.runId);
-    const spec = specSource.agents.find((a) => a.name === origSource.requested);
-    if (!spec || spec.hash !== origSource.hash) return { ok: false as const, error: `retained manifest agent ${origSource.requested} changed` };
-    const refusal = manifestPersonaLaunchOptionsRefusal(spec.personaPath, spec.launchOptions);
-    if (refusal) return { ok: false as const, error: refusal };
-    launchOptions = spec.launchOptions;
-    exact = spec.continuity === "exact";
-  } else {
-    const checked = loadTrustCheckedPersona(origSource.configPath, "agent");
-    if (checked.refusal) return { ok: false as const, error: checked.refusal };
-    launchOptions = checked.def.launchOptions;
-    stackNames = checked.def.stacks;
-  }
+  const source = readRetainedSource(deps.config.workspaceRoot, deps.config.space, record.agent);
+  if ("refusal" in source) return { ok: false as const, error: source.refusal };
+  const { launchOptions, skillChoice, exact } = source;
   const runtime = deps.m["runtimeFor"](wakeEntry.launch.runtime);
   if (runtime.sleepPolicy !== "stop") return { ok: false as const, error: `runtime ${runtime.kind} does not support waking stopped seats` };
   const modeRefusal = deps.m["capabilityRefusal"](connector, { ...wakeEntry.launch, exact })
@@ -538,7 +519,7 @@ async function resolveWakeLaunchSpec(
     model: wakeEntry.launch.model,
     variant: wakeEntry.launch.variant,
     modes: wakeEntry.launch.modes,
-    stacks: resolveSkillStacks(connector.name, stackNames),
+    skills: prepareSeatSkills({ workspaceRoot: deps.config.workspaceRoot, lifecycleUid: wakeEntry.identity.lifecycleUid, agent: wakeEntry.name, space: wakeEntry.space, choice: skillChoice }),
     launchOptions,
     continueSession: retainedSession !== undefined && !useReopen ? retainedSession : undefined,
     reopenSession: useReopen ? retainedSession : undefined,
@@ -566,14 +547,13 @@ async function prepareWakeStart(
   deps: WokenLaunchDeps,
   record: AsleepSeatRecord,
   wakeEntry: ManagerResumeAgent,
-  origSource: ManagerResumeAgent["launch"]["source"],
   persistedSession: boolean,
 ) {
   let spec: LaunchSpec | undefined;
   let custody: RuntimeReference | undefined;
   const seat = { name: wakeEntry.name, id: seatIdOf(record), lifecycleUid: wakeEntry.identity.lifecycleUid };
   try {
-    const built = await resolveWakeLaunchSpec(deps, record, wakeEntry, origSource, persistedSession);
+    const built = await resolveWakeLaunchSpec(deps, record, wakeEntry, persistedSession);
     if (!built.ok) return wakeDidNotStart(wakeEntry.name, built.error);
     spec = built.spec;
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname(), ...built.consentEnv };
@@ -628,7 +608,7 @@ async function spawnWokenProcess(
   persistedSession: boolean,
   ownedFailureText = false,
 ): Promise<{ ok: true } | WakeRelaunchFailure> {
-  const prepared = await prepareWakeStart(deps, record, wakeEntry, origSource, persistedSession);
+  const prepared = await prepareWakeStart(deps, record, wakeEntry, persistedSession);
   if (!prepared.ok) return prepared;
   const { connector, runtime, launchOpts, spec, retainedSession, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody } = prepared;
   let handle;

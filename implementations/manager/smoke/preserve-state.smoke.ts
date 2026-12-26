@@ -23,7 +23,8 @@ import {
 } from "@cotal-ai/core";
 import { codexConnector } from "@cotal-ai/connector-codex";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
-import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, readSeatCheckpoint, seatCheckpointDir, setFullAccess } from "@cotal-ai/workspace";
+import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, OFFICIAL_CONNECTORS, readSeatCheckpoint, seatCheckpointDir, setFullAccess } from "@cotal-ai/workspace";
+import { changeSeatSkills, prepareSeatSkills, seatSkillsDir } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
 // is a dev-only smoke import from source, the same way attach.smoke.ts reads the CLI's ws client.
@@ -255,7 +256,7 @@ const control = async (manager: Manager, _tier: string, op: string, args: Record
 // A deterministic valid incarnation uid ([a-z0-9]{26,32}) per agent, so preserved inventory carries
 // the exact value a real ManagedAgent would (spawn mints it, resume recovers it) and the smoke can
 // assert it threads inventory -> LaunchOpts unchanged.
-const uidFor = (name: string): string => (name.replace(/[^a-z0-9]/g, "") + "0".repeat(26)).slice(0, 26);
+const uidFor = (name: string): string => (name.replace(/[^a-z0-9]/g, "") + "z" + "0".repeat(26)).slice(0, 26);
 
 function managed(name: string, id: string, handle: AgentHandle, source: "manifest" | "persona" = "manifest") {
   return {
@@ -623,6 +624,34 @@ let openInventory: ManagerResumeAgent;
 }
 
 {
+  const entry: ManagerResumeAgent = {
+    ...openInventory, name: "retained_skills", identity: { mode: "open", id: "retained_skills", lifecycleUid: uidFor("retained_skills") },
+  };
+  const seat = { workspaceRoot: root, lifecycleUid: entry.identity.lifecycleUid, agent: entry.name, space: entry.space, choice: { skills: ["general-skills", "coding-skills"] } };
+  const before = prepareSeatSkills(seat);
+  const dir = before.dir!;
+  const file = join(dir, "selection.json");
+  const manager = managerWith((name) => fakeHandle(name));
+  const checkBefore = readFileSync(file, "utf8");
+  const preflight = await manager["resumePreservedAgent"](entry, true);
+  check("checking a retained launch writes nothing to its selection", preflight.ok && readFileSync(file, "utf8") === checkBefore, preflight);
+  const changed = changeSeatSkills(dir, before.view.revision, { remove: [{ package: "general-skills" }] });
+  check("skills can be removed while a preserved agent is stopped", changed.ok, changed);
+  resetCapturedLaunch();
+  const resumed = await manager.resumePreserved(inventoryOf(entry));
+  check("the batch relaunch uses the stored selection, including removals made while stopped",
+    resumed.ok && capturedLaunch?.skills?.dir === dir && capturedLaunch.skills.view.skills.length > 0 && capturedLaunch.skills.view.skills.every((skill) => skill.package === "coding-skills"), resumed);
+
+  const damaged: ManagerResumeAgent = { ...entry, name: "damaged_skills", identity: { mode: "open", id: "damaged_skills", lifecycleUid: uidFor("damaged_skills") } };
+  prepareSeatSkills({ ...seat, agent: damaged.name, lifecycleUid: damaged.identity.lifecycleUid });
+  const damagedFile = join(seatSkillsDir(root, damaged.identity.lifecycleUid), "selection.json");
+  writeFileSync(damagedFile, '{"selection":null}');
+  resetCapturedLaunch();
+  const refused = await managerWith((name) => fakeHandle(name)).resumePreserved(inventoryOf(damaged));
+  check("a damaged selection refuses the retained agent by name before it starts", !refused.ok && capturedLaunch === undefined && JSON.stringify(refused).includes("damaged_skills") && JSON.stringify(refused).includes("selection.json"), refused);
+}
+
+{
   const attemptId = "resume-held-seat";
   const started: string[] = [];
   const manager = managerWith((name) => { started.push(name); return fakeHandle(name); }, { resumeAttemptId: attemptId });
@@ -833,6 +862,50 @@ let openInventory: ManagerResumeAgent;
   check("a batch re-checks the seat mode before each launch and refuses one the connector no longer offers",
     !result.ok && started.join(",") === "moded_first" && second?.ok === false && /offers seat modes "structured" on this host, not "interactive"/.test(second.error ?? ""),
     JSON.stringify({ started, result }));
+}
+
+// The Claude desktop app replaces its own copy of Claude Code when it updates. Where no `claude` is installed, agents run that copy, so
+// each seat of a batch runs the one that is there when it launches, not the one that was there at preflight.
+{
+  const kept = Object.fromEntries(["HOME", "LOCALAPPDATA", "XDG_CONFIG_HOME", "PATH"].map((name) => [name, process.env[name]]));
+  const home = join(root, "claude-app-home"), store = join(process.platform === "win32" ? join(home, "Claude-Data")
+    : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(home, "Claude"), "claude-code");
+  const copy = (version: string): string => {
+    const folder = join(store, version, "0123456789ab");
+    const program = join(folder, ...(process.platform === "win32" ? ["claude.exe"] : process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
+    mkdirSync(dirname(program), { recursive: true });
+    writeFileSync(program, "", { mode: 0o700 });
+    writeFileSync(join(folder, ".verified"), "");
+    return program;
+  };
+  const claude: Connector = { kind: "connector", name: "claude", requires: ["claude"], buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.claude ?? "none", args: [] }) };
+  registry.register(claude);
+  try {
+    Object.assign(process.env, { HOME: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home, PATH: join(home, "bin") });
+    const first = copy("2.1.340"), ran: string[] = [];
+    let second = "";
+    const manager = managerWith((name, spec) => {
+      ran.push(spec.command);
+      if (name === "copy_first") { rmSync(join(store, "2.1.340"), { recursive: true }); second = copy("2.1.341"); }
+      return fakeHandle(name);
+    });
+    const { connectorInventory: inventory } = manager as unknown as { connectorInventory: {
+      connectorStatuses: unknown[]; connectorRequirements: Map<string, unknown>; pinnedBinaries: Map<string, unknown>;
+    } };
+    // What boot leaves for a connector whose program only the app brings: a row with that program, and no pin.
+    inventory.connectorRequirements.set("claude", { requires: ["claude"], needsClaudeWake: false, pkg: OFFICIAL_CONNECTORS.claude });
+    inventory.pinnedBinaries.set("claude", {});
+    inventory.connectorStatuses = [{ agent: "claude", state: "available", binaries: { claude: first }, eventPlane: false, prompts: false, askPermissions: false, reasoningEvents: false }];
+    const entry = (name: string): ManagerResumeAgent => ({
+      ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) }, launch: { ...openInventory.launch, connector: "claude" },
+    });
+    const result = await manager.resumePreserved(inventoryOf(entry("copy_first"), entry("copy_second")));
+    check("a seat of a batch runs the Claude app's new copy when the app replaced it while an earlier seat started",
+      result.ok && second !== "" && ran.join() === [first, second].join(), { ran, result });
+  } finally {
+    registry.unregister("connector", "claude");
+    for (const [name, value] of Object.entries(kept)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
 }
 
 // Nobody asks for a resume, so an agent that needs Full access comes back only where this computer allows

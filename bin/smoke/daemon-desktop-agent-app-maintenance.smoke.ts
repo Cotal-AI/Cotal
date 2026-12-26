@@ -3,14 +3,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
-import { agentAppReceiptFile, runningAgentCount } from "../daemon/agent-app-maintenance.js";
+import { agentAppReceiptFile, recordAgentAppInstall, runningAgentCount } from "../daemon/agent-app-maintenance.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
@@ -123,6 +123,63 @@ async function removalRefusals(): Promise<void> {
     assert.equal(last(injected).error?.message, "The app request was incomplete, oversized or unsupported.", "the caller-supplied command gets the fixed parse-refusal message"); checks++;
     assert.equal(readFileSync(target.env.CURL_CALLS!, "utf8"), callsBefore, "the rejected caller command starts no additional declared installer"); checks++;
     assert.equal(existsSync(marker), false, "the rejected caller command creates no marker"); checks++;
+  } finally { await target.stop(); }
+}
+
+/** Claude Code that comes with the Claude desktop app belongs to that app, so Cotal neither updates nor removes it. What Cotal
+ *  installed is updated and removed as if that copy weren't there. */
+async function claudeDesktopApp(): Promise<void> {
+  const target = fixture("claude-desktop-app"); await ready(target);
+  try {
+    const folder = join(target.env.XDG_CONFIG_HOME!, "Claude", "claude-code", "2.1.340", "0123456789ab"), touched = join(target.dir, "copy-updated");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    writeFileSync(join(folder, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) echo "2.1.340 (Claude Code)";;\n  update) touch "${touched}";;\n  auth) echo '{"loggedIn":false,"authMethod":"none"}'; exit 1;;\nesac\n`, { mode: 0o700 });
+    const receipt = agentAppReceiptFile(target.paths, "claude"), command = join(target.env.HOME!, ".local", "bin", "claude");
+    const recorded = () => existsSync(receipt) ? (JSON.parse(readFileSync(receipt, "utf8")) as { version: string }).version : undefined;
+    const update = last(await request(target, "agent-app-update"));
+    assert.deepEqual([update.error?.code, existsSync(touched)], ["DEPENDENCY_UNAVAILABLE", false], `an update of the desktop app's copy is refused, and runs nothing: ${JSON.stringify(update)}`); checks++;
+    const installed = last(await request(target, "agent-app-install"));
+    assert.deepEqual([installed.result?.app?.version, recorded()], ["1.0.0", "1.0.0"], "an installed copy comes first"); checks++;
+    // An update that ends well and leaves no command behind. The version of the desktop app's copy must not pass for the result.
+    const kept = readFileSync(command, "utf8"), leavesNone = kept.replace(/^(\s*)update\) .*$/m, '$1update) rm "$0";;');
+    assert.notEqual(leavesNone, kept);
+    writeFileSync(command, leavesNone, { mode: 0o700 });
+    const lost = last(await request(target, "agent-app-update"));
+    assert.deepEqual([lost.error?.code, existsSync(command), recorded()], ["OPERATION_UNKNOWN", false, "1.0.0"], `an update that left no command is not confirmed by the copy, and the receipt stays: ${JSON.stringify(lost)}`); checks++;
+    writeFileSync(command, kept, { mode: 0o700 });
+    const removed = last(await request(target, "agent-app-remove"));
+    assert.deepEqual([removed.ok, removed.result?.app?.state, recorded(), existsSync(join(folder, "claude")), existsSync(touched)], [true, "missing", undefined, true, false],
+      `removing the installed copy says so and leaves the desktop app's alone: ${JSON.stringify(removed)}`); checks++;
+    // A link that a person put on PATH. Agents run what it leads to, so the receipt is there to show that it gives no right to change that.
+    symlinkSync(join(folder, "claude"), command);
+    recordAgentAppInstall(target.paths, "claude", "2.1.340");
+    for (const op of ["agent-app-update", "agent-app-remove"]) {
+      const refused = last(await request(target, op));
+      assert.deepEqual([refused.error?.code, refused.error?.message, existsSync(touched), readlinkSync(command), existsSync(join(folder, "claude")), recorded()],
+        ["UNSUPPORTED", "This copy of Claude Code belongs to the Claude desktop app, which updates it itself. Cotal doesn't change it.", false, join(folder, "claude"), true, "2.1.340"],
+        `${op} doesn't reach the desktop app's copy through a link: ${JSON.stringify(refused)}`); checks++;
+    }
+    // The control: a link to a copy elsewhere is followed as before.
+    const elsewhere = join(target.dir, "elsewhere"), elsewhereTouched = join(target.dir, "elsewhere-updated");
+    writeFileSync(elsewhere, readFileSync(join(folder, "claude"), "utf8").replace(touched, elsewhereTouched), { mode: 0o700 });
+    rmSync(command); symlinkSync(elsewhere, command);
+    const followed = last(await request(target, "agent-app-update"));
+    assert.deepEqual([followed.ok, existsSync(elsewhereTouched), existsSync(touched)], [true, true, false], `an update through a link to another copy runs there: ${JSON.stringify(followed)}`); checks++;
+    // The app's own folder can't be read: it is a link to itself, which stops everybody, root included. What the command leads to may be the app's.
+    const store = join(target.env.XDG_CONFIG_HOME!, "Claude", "claude-code"), moved = join(target.dir, "moved"), linked = join(moved, "2.1.340", "0123456789ab", "claude"), before = recorded();
+    renameSync(store, moved); symlinkSync(store, store);
+    rmSync(command); symlinkSync(linked, command);
+    for (const op of ["agent-app-update", "agent-app-remove"]) {
+      const refused = last(await request(target, op));
+      assert.deepEqual([refused.error?.code, refused.error?.message, existsSync(touched), readlinkSync(command), existsSync(linked), recorded()],
+        ["DEPENDENCY_UNAVAILABLE", "Cotal can't tell whether this copy of Claude Code belongs to the Claude desktop app, because a folder can't be read. Nothing was changed.", false, linked, true, before],
+        `${op} changes nothing while Cotal can't tell whose copy it is: ${JSON.stringify(refused)}`); checks++;
+    }
+    // The control: the same link, once the folder is gone.
+    rmSync(store);
+    const known = last(await request(target, "agent-app-update"));
+    assert.deepEqual([known.ok, existsSync(touched)], [true, true], `with nothing of the app there, the link is followed: ${JSON.stringify(known)}`); checks++;
   } finally { await target.stop(); }
 }
 
@@ -275,6 +332,7 @@ esac
 try {
   await installedLifecycle();
   await removalRefusals();
+  await claudeDesktopApp();
   runningAgentGuard();
   await unreadableAfterStart();
   await stoppedUpdate();

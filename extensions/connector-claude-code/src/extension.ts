@@ -1,8 +1,9 @@
 import { resolve } from "node:path";
+import { skillPluginArgs } from "./skill-plugins.js";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, stackPluginDirs } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, skillsEnv } from "@cotal-ai/connector-core";
 import { carriedForkRecord, claudeResumeTranscript, placeCarried, refuseCarriedLaunch } from "./carried.js";
 import { CLAUDE_READY_TEXTS, CLAUDE_STARTUP_BLOCKERS, CLAUDE_WORKSPACE_TRUST_REPLIES } from "./trust.js";
 import { assertChannelServerDeclared, claudeUserMcpEnvKeys } from "./user-mcp.js";
@@ -250,7 +251,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       ...launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, mcpKeys: [...mcpServerEnvKeys(shared), ...nativeEnvKeys, ...CLAUDE_MCP_KEYS], envAllow: opts.envAllow }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
-      ...nameEnv(opts),
+      ...nameEnv(opts), ...skillsEnv(opts.skills),
       // Force the connector to emit channel wake-nudges: Claude doesn't advertise the
       // `claude/channel` capability back over MCP, so auto-detection would see it "off".
       COTAL_CHANNEL: "1",
@@ -328,11 +329,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       ? [` ${prompt}`, "--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT]
       : ["--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT];
 
-    // One more plugin directory per skill stack the persona asked for, after the connector's own.
-    // Claude Code lists each stack skill's name and description and reads a body only when it uses
-    // one, so nothing of the bundle enters the prompt and nothing is copied into the person's own
-    // skills. A persona that named no stack adds no directory here, on this harness like any other.
-    for (const dir of stackPluginDirs(opts.stacks ?? [])) args.push("--plugin-dir", dir);
+    // Keep the parent on the command line so a reload can discover packages added after launch.
+    args.push(...skillPluginArgs(opts.skills));
 
     // Pre-allow fetching the public Cotal docs so a doc-grounded persona (e.g. david)
     // can look something up under `npx` (no repo on disk) without prompting the operator

@@ -30,6 +30,7 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
     native,
     mcp,
     list: () => read().list(),
+    prepare: () => read()?.prepare(),
     dispatch: (command: AgentCommand) => read().dispatch(command),
     turn: (turn: AgentTurn) => read().turn(turn),
     interrupt: (handle) => read().interrupt(handle),

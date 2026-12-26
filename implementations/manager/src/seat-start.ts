@@ -2,13 +2,14 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkillStack, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, resolveSkillStacks, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
+import { agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import type { LaunchCaller } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
+import { removeSeatStore } from "@cotal-ai/core/seat-store";
 import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
@@ -20,7 +21,7 @@ import { checkSeatRecordLaunch, HeldSeatRecordError, reportHeldSeatRecord, super
 import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { watchConnectorHolder } from "./seat-custody.js";
-import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
+import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readChannelMode } from "./plugin-channel-mode.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
@@ -56,6 +57,24 @@ function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOp
     delete hostFields.resumeSource;
     delete opts.resume;
   }
+}
+
+type PersonaGrant = Pick<AgentDef, "subscribe" | "allowSubscribe" | "allowPublish" | "capabilities" | "endpoints">;
+
+function makeCatalogCopy(def: AgentDef | undefined, fields: AgentDef, grant: PersonaGrant): AgentDef {
+  return {
+    ...fields,
+    description: def?.description,
+    persona: def?.persona,
+    stacks: def?.stacks,
+    skills: def?.skills,
+    operatingModel: def?.operatingModel,
+    subscribe: [...(grant.subscribe ?? [])],
+    allowSubscribe: [...(grant.allowSubscribe ?? [])],
+    allowPublish: [...(grant.allowPublish ?? [])],
+    capabilities: grant.capabilities?.length ? [...grant.capabilities] : undefined,
+    endpoints: copyPersonaEndpoints(grant.endpoints?.length ? grant.endpoints : undefined),
+  };
 }
 
 // Reject an unsupported resume before the reserve/mint, so it cannot provision creds + durables
@@ -476,8 +495,7 @@ export class SeatStart {
     let endpoints: EpCapability[] = [];
     let model = opts.model;
     let variant = opts.variant;
-    // The persona's skill stacks. A manifest launch has no slot for them, so its seats carry none.
-    let stackNames: string[] | undefined;
+    let skillChoice: SkillChoice = {};
     let launchOptions = opts.launchOptions;
     let prompt = opts.prompt;
     // The read set the persona and the overrides name, before `join` adds to it: what a saved copy keeps.
@@ -488,6 +506,7 @@ export class SeatStart {
       if (opts.subscribe || opts.allowSubscribe || opts.allowPublish || opts.join || opts.callerAcl || opts.prompt || opts.shareTools || opts.identity)
         return { ok: false, error: "a manifest launch (resolved) rejects imperative overrides (identity/subscribe/allow*/join/callerAcl/prompt/shareTools)" };
       const r = opts.resolved;
+      skillChoice = personaSkillChoice(r);
       identityName = r.name;
       role = opts.role ?? r.role;
       subscribe = r.subscribe;
@@ -551,11 +570,13 @@ export class SeatStart {
       // reports the model ABSENT - a false "no model pinned" for a seat that has one.
       model = opts.model ?? def.model;
       variant = opts.variant ?? def.variant;
-      stackNames = def.stacks;
+      skillChoice = personaSkillChoice(def);
       launchOptions = mergeLaunchOptions(def.launchOptions, opts.launchOptions);
     }
-    let stacks: LaunchSkillStack[] | undefined;
-    try { stacks = resolveSkillStacks(connector.name, stackNames); }
+    // Checked here, where a refusal still leaves nothing behind. The seat's own list is written below,
+    // once its lifecycle is known.
+    let skills: LaunchSkills;
+    try { skills = previewSeatSkills(identityName, skillChoice); }
     catch (error) { return { ok: false, error: rejectionText(error) }; }
     // Resolved once for both branches, because this one list is granted, minted, recorded on the
     // launch and forwarded to the session, and each of those must read the list the provisioner does.
@@ -592,20 +613,11 @@ export class SeatStart {
     // later spawn derives for its own helper. The file names every channel field, so no later caller's
     // default fills one, and each later spawn of it is still bounded against that caller.
     const catalogCopy: AgentDef | undefined = inline?.save
-      ? {
+      ? makeCatalogCopy(def, {
           name: ref,
           owner: savedBy !== undefined ? this.parts.personaCatalog.personaOwner(principalKey(savedBy.owner, savedBy.actor).key) : spawner === undefined ? undefined : this.parts.personaCatalog.personaOwner(spawner),
-          role,
-          model,
-          variant,
-          description: def?.description,
-          persona: def?.persona,
-          subscribe: [...(ownSubscribe ?? [])],
-          allowSubscribe: [...allowSubscribe],
-          allowPublish: [...(allowPublish ?? [])],
-          capabilities: capabilities?.length ? [...capabilities] : undefined,
-          endpoints: copyPersonaEndpoints(personaEndpoints?.length ? personaEndpoints : undefined),
-        }
+          role, model, variant,
+        }, { subscribe: ownSubscribe, allowSubscribe, allowPublish, capabilities, endpoints: personaEndpoints })
       : undefined;
     // Checked after every path has resolved its selectors: a direct `startAgent` call skips the
     // `start` op's checks, and no connector may receive a blank one (#2862).
@@ -689,7 +701,7 @@ export class SeatStart {
     if (onceRefused) return { ok: false, error: onceRefused };
     let reopenSession: string | undefined;
     try {
-      reopenSession = await this.prepareResume(connector, agent, { name: identityName, role, configPath, model, variant, stacks,
+      reopenSession = await this.prepareResume(connector, agent, { name: identityName, role, configPath, model, variant, skills,
         modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
         ...hostFields,
@@ -813,6 +825,7 @@ export class SeatStart {
     // The lifecycle whose inline snapshot this spawn wrote: removed by the finally unless a live seat
     // took it. A write that failed sets nothing, so the finally never removes a file it did not make.
     let snapshotUid: string | undefined;
+    let skillStoreUid: string | undefined;
     // Taken right before the try so its finally is the only release; a refusal belongs above the
     // allocation, where there is no name to give back.
     hooks?.onEffect?.();
@@ -1049,6 +1062,8 @@ export class SeatStart {
         ? join(this.config.workspaceRoot, ".cotal", "run", `${opts.launchRef.runId}.json`)
         : undefined;
       const manifestSha256 = manifestPath ? this.fileDigest(manifestPath) : undefined;
+      // A delegated seat runs where this computer's files do not reach, so it gets no list here.
+      if (!runtime.spawnDelegated) skillStoreUid = lifecycleUid;
       const launchOpts: LaunchOpts = {
         name,
         role,
@@ -1066,10 +1081,9 @@ export class SeatStart {
         configPath,
         model,
         variant, modes: opts.modes,
-        // Read from the persona the launch resolved, never from the file again, so one launch has
-        // one answer. A resume and a wake read the names from the file again, an in-place restart
-        // takes them from this launch's record, and each resolves them to bundle roots again.
-        stacks,
+        // From here on the seat's own list decides. A restart, a resume and a wake read that list and
+        // never the persona again, so a skill that was switched off stays off.
+        ...(skillStoreUid ? { skills: prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid, agent: name, space: this.config.space, choice: skillChoice }) } : {}),
         launchOptions,
         // Fork an existing session into the mesh. Taken straight from `opts.resume` (the imperative
         // control arg), never from `opts.resolved` — so the manifest launch path carries no resume by
@@ -1235,6 +1249,7 @@ export class SeatStart {
       // The live slot now owns teardown — freeSlot deprovisions this identity on exit — so the
       // orphan-rollback in `finally` no longer applies to it.
       provisioned = undefined;
+      skillStoreUid = undefined;
       seatHome = undefined;
       snapshotUid = undefined;
       // #159 B1: reply on a REAL outcome, not a timer. Wait for the agent to actually join the mesh
@@ -1243,7 +1258,7 @@ export class SeatStart {
       // launched", except for a launch whose options make the harness wait for the operator first: that
       // one is ready once its process runs, and its reply names the screen it waits at.
       const operator = await connector.waitsForOperator?.(launchOptions);
-      const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, operator === undefined ? {} : { operator });
+      const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, { operator, appCopy: harness.appCopy });
       // Deliberately stopped mid-launch: reaped by onExit, and the despawn/stop path owns the
       // goal terminal. Return BEFORE the failed/uncertain arms so this emits no competing
       // outcome and does not re-arm an exit watcher on an agent already gone.
@@ -1359,7 +1374,7 @@ export class SeatStart {
       // any value, and an envelope's `message` is only typed as a string, so the refusal text always
       // comes from rejectionText; telling an envelope apart is guarded because a thrown Proxy can
       // throw from `instanceof` or from its own fields.
-      const error = rejectionText(e);
+      const error = goneAppCopy(harness.appCopy) + rejectionText(e);
       try {
         if (e instanceof EpEnvelopeError)
           return controlReplyFromThrown(e, error);
@@ -1370,6 +1385,7 @@ export class SeatStart {
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
       const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid);
+      if (skillStoreUid) removeSeatStore(this.config.workspaceRoot, skillStoreUid);
       // Minted but never handed to a live slot (buildLaunch / runtime.spawn threw after mint) → tear the
       // orphan down (detached, fail-loud) so a failed spawn leaves no creds/durables behind (#159 B).
       if (provisioned) {

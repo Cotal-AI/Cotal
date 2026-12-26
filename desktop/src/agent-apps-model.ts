@@ -10,6 +10,10 @@ export interface AgentApp {
   pendingCodexUpdate?: string;
   /** No agent of this kind can start in a space on this system: never, or only in a terminal that the person starts it in. */
   unmanaged?: "never" | "terminal";
+  /** The desktop app whose own copy Cotal uses, where this one isn't installed by itself. */
+  desktopApp?: string;
+  /** Why Cotal can't tell whether that copy is there: what of the desktop app's folder can't be read. */
+  unread?: string;
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
@@ -44,7 +48,7 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
 export const usesUv = (app: AgentApp) => app.name === "hermes" && !app.package;
 
 /** The rows in which the provider says how this person's own chats stand. */
-export const ownChatRows = (app: AgentApp): readonly ChatRow[] => (Array.isArray(app.chats?.rows) ? app.chats.rows : []).filter(row => row?.action === "connector");
+const ownChatRows = (app: AgentApp): readonly ChatRow[] => (Array.isArray(app.chats?.rows) ? app.chats.rows : []).filter(row => row?.action === "connector");
 
 /** What the provider's marked rows say about this person's chats: all ok is set up, all off is not set up, any warning or error or a
  *  mix of ok and off needs attention, and no marked row is unknown. Unmarked rows are diagnostics and never decide. Undefined when the
@@ -59,17 +63,17 @@ export function chatsState(app: AgentApp): "set-up" | "not-set-up" | "needs-atte
 }
 
 const OWN_CHATS = {
-  "set-up": "Set up for the chats you open yourself.",
-  "not-set-up": "Not set up for the chats you open yourself.",
-  "needs-attention": "Its setup for your own chats needs attention.",
-  unknown: "Cotal can't check its setup for your own chats.",
+  "set-up": "Cotal is set up in the chats you open yourself.",
+  "not-set-up": "Cotal isn't set up in the chats you open yourself.",
+  "needs-attention": "Cotal's setup in the chats you open yourself needs attention.",
+  unknown: "Cotal can't check its setup in the chats you open yourself.",
 } as const;
 
 export interface AppStatus {
   /** `installed`: only that is known, since the connector declares no sign-in check. */
   tone: "ready" | "installed" | "warn" | "missing" | "off";
   text: string;
-  /** Which of several copies Cotal uses. */
+  /** Which copy Cotal uses, where that isn't plain, or why it can't tell whether there is one. */
   copy?: string;
   /** What else to know before choosing the button. */
   note?: string;
@@ -85,7 +89,8 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
   // The person already agreed to this one. Trying again only checks the new copy where the installer had put it in place.
   if (app.pendingCodexUpdate) return { tone: "warn", text: "The Codex update isn't finished.", note: app.pendingCodexUpdate, action: { kind: "replace", label: "Try again" } };
   if (replace !== undefined && (app.state === "missing" || agreed)) return { tone: "warn", text: "OpenAI’s installer replaces your older Codex installation.", note: replace, action: { kind: "replace", label: "Update Codex" } };
-  const copy = app.selectedByUpdate === true ? { copy: "Cotal uses the standalone copy in the location chosen by Update Codex." } : {};
+  const copy = app.selectedByUpdate === true ? { copy: "Cotal uses the standalone copy in the location chosen by Update Codex." }
+    : app.desktopApp ? { copy: `Cotal uses the copy inside the ${app.desktopApp} desktop app.` } : {};
   // How the person's own chats stand is said for every app that has such a setup. The button is there only where the setup can run.
   const chats = chatsState(app), own = chats ? { note: OWN_CHATS[chats] } : {};
   const more: Pick<AppStatus, "note" | "action"> = { ...own, ...(app.chats?.setup === true && chats !== "set-up" && chats ? { action: { kind: "chats", label: "Set up chats" } } : {}) };
@@ -95,12 +100,14 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
     case "auth-unknown": return { tone: "warn", text: `Installed${version}. Cotal couldn't check whether you're signed in.`, ...copy, ...own, action: { kind: "check", label: "Check again" } };
     case "signed-out": return { tone: "warn", text: `Installed${version}, not signed in`, ...copy, ...own, action: { kind: "sign-in", label: "Sign in" } };
   }
+  // It may be there, so the row doesn't say that it isn't. Installing it helps all the same: an installed one is used first.
+  const unread = app.unread ? { tone: "warn" as const, text: "Cotal can't tell whether it's installed.", copy: `The Claude desktop app may bring it, but ${app.unread}.` } : {};
   if (!app.install) {
     const system = SYSTEM_NAMES[platform], page = !app.package && DOWNLOADS[app.name];
-    return { tone: "off", text: "Not installed", ...(system ? { note: `Cotal can’t install it on ${system}. Install it yourself, then check again.` } : {}), ...(page ? { action: { kind: "download", label: "Open download page" } } : {}) };
+    return { tone: "off", text: "Not installed", ...unread, ...(system ? { note: `Cotal can’t install it on ${system}. Install it yourself, then check again.` } : {}), ...(page ? { action: { kind: "download", label: "Open download page" } } : {}) };
   }
-  if (app.install.needs?.length) return { tone: "off", text: "Not installed", note: `Install ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} first.` };
-  return { tone: "missing", text: "Not installed", note: `Cotal ${installsFrom(app)}.`, action: { kind: "install", label: "Install" } };
+  if (app.install.needs?.length) return { tone: "off", text: "Not installed", ...unread, note: `Install ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} first.` };
+  return { tone: "missing", text: "Not installed", ...unread, note: `Cotal ${installsFrom(app)}.`, action: { kind: "install", label: "Install" } };
 }
 
 /** Who runs the background service, where that is not this copy of Cotal, and what it means for the apps. */

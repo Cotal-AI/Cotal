@@ -63,6 +63,7 @@ import { clearOpencode2Launch, opencode2Launch, pinnedModelRef, provisionOpencod
 import { createTakeover, type LoopGate, type Takeover } from "./seat-takeover.js";
 import { createPersonal, personalModeOn } from "./personal2.js";
 import type { ConnectedOpenCode } from "./native-connected2.js";
+import { openCode2SkillSync } from "./skills.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -471,7 +472,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   const events = plane?.holder;
 
   const personaFile = process.env.COTAL_AGENT_FILE?.trim();
-  const persona = personaFile ? loadAgentFile(personaFile).persona || undefined : undefined;
+  // The owner's standing guidance reaches the agent with the persona's instructions, or on its own.
+  const persona = (personaFile ? loadAgentFile(personaFile).persona : undefined) || (config.guidance ? "" : undefined);
 
   // The operator's --prompt (`buildLaunch` in extension.ts), held until the boot task below opens
   // the gate. `bootPending` mirrors plugin.ts's own predicate: the text outlives a failed attempt,
@@ -507,9 +509,14 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   let lastTurnWasCommand = false;
   const replyCheck = new ReplyCheck();
   let turnEnd: Promise<void> | undefined; // the last out-of-band close, whose position read must answer before a next turn
+  let skillContext = ctx;
+  const skills = openCode2SkillSync({ api: opencodeApi, directory: () => createdDirectory, context: () => skillContext,
+    idle: () => !!createdSession && !execution && !idleGate.sessionClosed && !reloadNeedsIdle && !controller.signal.aborted,
+    shared: bind !== undefined,
+  });
 
   async function ensureSession(): Promise<string | undefined> {
-    return (persona || reattaching ? createdSession : sessionID) ?? (await sessionReady);
+    return (persona !== undefined || reattaching ? createdSession : sessionID) ?? (await sessionReady);
   }
 
   const safeStatus = async (status: PresenceStatus, activity?: string): Promise<void> => {
@@ -542,6 +549,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     }
     await turnEnd;
     await idleGate.released(); // the boundary an abandoned prompt let out is written before a next one is posted
+    if (skills) await skills.settle();
     if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return; // rechecked after the await, same reason as plugin.ts's `drive`
     // Asked before any take or command: a take recorded here would close its sender's cancellation
     // window while the prompt waits for the deferred end. A held drive takes nothing and runs again once
@@ -775,12 +783,13 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   // One function, so a context that takes the seat over registers exactly what the first one did.
   const register = async (target: OpenCode2Context): Promise<void> => {
     await target.session.hook("prompt", async (e) => {
-      if (persona && !createdSession) throw new Error("OpenCode is still preparing the agent's instructions");
+      if (persona !== undefined && !createdSession) throw new Error("OpenCode is still preparing the agent's instructions");
       if ((reattaching && !createdSession) || (sessionID && e.sessionID !== sessionID)) return;
-      // A session steer goes in as the owner sent it, so `changed` reports only what other hooks did.
-      if (promptHookPassThrough(sessionSteerPassThrough, e.messageID, controller.signal.aborted || quiescing || agent.quiesced)) return;
       activeNativeHooks++;
       try {
+        if (skills && !controller.signal.aborted) await skills.settle();
+        // A session steer goes in as the owner sent it, so `changed` reports only what other hooks did.
+        if (promptHookPassThrough(sessionSteerPassThrough, e.messageID, controller.signal.aborted || quiescing || agent.quiesced)) return;
         await carryIntoNativePrompt({ turnEnd: () => turnEnd, batch, agent, idleGate, drive }, e.prompt);
       } finally {
         activeNativeHooks--;
@@ -811,6 +820,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     await target.tool.transform((ed) => {
       for (const t of buildCotalTools2(agent, config, (tool) => replyCheck.toolSucceeded(tool))) ed.add(t);
     });
+    skillContext = target;
   };
   await register(ctx);
 
@@ -857,7 +867,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       // A deletion of this root seen before adoption still counts; an overflowed record fails closed.
       applyRootStatus(unboundDeletions.adopted(sessionID), sessionID, sessionSteer, () => void safeStatus("offline"), log);
     },
-    sessionReady: () => persona ? createdSession : sessionID,
+    sessionReady: () => persona !== undefined ? createdSession : sessionID,
     statePath: sessionStatePath,
     log,
     fail: () => shutdown(1),
@@ -898,6 +908,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     log,
   });
   takeover.start(ctx);
+  skills?.start();
 
   // Opens the boot floor once the session exists and the mesh link is up, then lets `drive`
   // carry and clear the text. Orders the connector's own submissions against each other, not
@@ -946,6 +957,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
 
   async function stopSession(): Promise<void> {
     controller.abort();
+    skills?.stop();
     clearTimeout(turnStartBound);
     // A session steer already posted may still be admitted. A stop is killed after the runtime's
     // grace, so it waits only briefly, then goes on with the ordered teardown.

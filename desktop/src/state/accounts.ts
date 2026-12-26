@@ -96,7 +96,7 @@ export class Accounts extends Store<AccountsState> {
   /** Read which agents stop, then ask about every space that this account has here. The sign-in and the computer's record stay. */
   askSpaces(provider: string): Promise<void> {
     this.clear(provider);
-    return this.app.operations.run(accountKey(provider), { label: REMOVAL_QUESTION.checking, failure: "Your spaces weren't removed" }, async ({ signal }) => {
+    return this.app.operations.run(accountKey(provider), { label: REMOVAL_QUESTION.checking, failure: "Your spaces weren't turned off" }, async ({ signal }) => {
       await this.service.fresh(signal);
       const reviews: SpaceReview[] = [];
       for (const row of this.spaces.of(provider)) reviews.push({ row, review: await this.spaces.disconnectReview(row.space, signal) });
@@ -111,26 +111,26 @@ export class Accounts extends Store<AccountsState> {
 
   /** One after the other, each only while it is still this account's. It stops at the first that doesn't go, and says how far it came. */
   private removeSpaces(provider: string, reviews: readonly SpaceReview[]): Promise<void> {
-    return this.app.operations.run(accountKey(provider), { label: `Removing your spaces at ${hostOf(provider)}…`, failure: "Your spaces weren't removed", way: "leave" }, async ({ update }) => {
+    return this.app.operations.run(accountKey(provider), { label: `Turning off your spaces at ${hostOf(provider)}…`, failure: "Your spaces weren't turned off", way: "leave" }, async ({ update }) => {
       const names = (rows: readonly SpaceReview[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(rows.map(({ row }) => row.label));
       for (const [at, { row, review }] of reviews.entries()) {
-        update({ line: `Removing ${row.label}…` });
+        update({ line: `Turning off ${row.label}…` });
         try { await this.spaces.disconnect(row, review, provider); }
         catch (error) {
           const done = reviews.slice(0, at), left = reviews.slice(at), code = codeOf(error);
-          const said = done.length ? `${names(done)} ${done.length === 1 ? "is" : "are"} off this computer. ` : "";
+          const said = done.length ? `${names(done)} ${done.length === 1 ? "is" : "are"} off on this computer. ` : "";
           // The list came with the refusal or is read again. Where neither can be read, the outcome below says how far it came.
           const now = code !== "REVIEW_REQUIRED" ? undefined : await (async () => error instanceof DaemonRefusal && error.review !== undefined ? readDisconnectReview(error.review, row.space) : this.spaces.disconnectReview(row.space))().catch(() => undefined);
           if (now) this.askAbout(provider, [{ row, review: now }, ...left.slice(1)], `${said}${REMOVAL_QUESTION.changed}`);
           else {
-            const why = uncertain(error) ? `Cotal couldn't confirm that ${row.label} is off this computer.` : code === "DISCONNECT_ACCOUNT_CHANGED" ? ACCOUNT_SPACES_QUESTION.moved : `${row.label} wasn't removed. ${error instanceof Error ? error.message : String(error)}`;
+            const why = uncertain(error) ? `Cotal couldn't confirm that ${row.label} is off on this computer.` : code === "DISCONNECT_ACCOUNT_CHANGED" ? ACCOUNT_SPACES_QUESTION.moved : `${row.label} wasn't turned off. ${error instanceof Error ? error.message : String(error)}`;
             const rest = left.slice(1);
-            this.put("outcomes", provider, { text: `${said}${why}${rest.length ? ` ${names(rest)} ${rest.length === 1 ? "is" : "are"} still here.` : ""}`, action: { kind: "spaces", label: "Check again" }, problem: true });
+            this.put("outcomes", provider, { text: `${said}${why}${rest.length ? ` ${names(rest)} ${rest.length === 1 ? "is" : "are"} still on.` : ""}`, action: { kind: "spaces", label: "Check again" }, problem: true });
           }
           return this.settle();
         }
       }
-      this.app.tell(`${names(reviews)} ${reviews.length === 1 ? "is" : "are"} off this computer. You're still signed in to ${hostOf(provider)}.`);
+      this.app.tell(`${names(reviews)} ${reviews.length === 1 ? "is" : "are"} off on this computer. You're still signed in to ${hostOf(provider)}.`);
       await this.settle();
     });
   }

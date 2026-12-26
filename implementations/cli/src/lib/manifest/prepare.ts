@@ -9,7 +9,7 @@
  * (one authority per channel), concrete-only (wildcards rejected), and surfaced loudly.
  */
 import { isConcreteChannel, resolveReadAcl, type AgentDef } from "@cotal-ai/core";
-import { mergeLaunchOptions } from "@cotal-ai/workspace";
+import { mergeLaunchOptions, personaSkillChoice } from "@cotal-ai/workspace";
 import type { AgentPolicy, ResolvedAgent } from "./model.js";
 import type { ManifestIssue } from "./errors.js";
 
@@ -45,6 +45,8 @@ export interface PreparedAgent {
   variant?: string;
   /** Effective opaque connector launch options (manifest merged per key over persona). */
   launchOptions?: Record<string, unknown>;
+  skills?: string[];
+  operatingModel?: AgentDef["operatingModel"];
   role?: string;
   description?: string;
   /** Effective persona body (manifest `instructions` REPLACES the file body; sole body for inline). */
@@ -82,6 +84,7 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
   const role = agent.role ?? persona?.role;
   const description = agent.description ?? persona?.description;
   const body = agent.instructions ?? persona?.persona;
+  const { skills, operatingModel } = personaSkillChoice(persona);
 
   // Capabilities: manifest wins; else inherited from the persona only under `include`.
   let capabilities: string[] = [];
@@ -155,6 +158,8 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
       model,
       variant,
       launchOptions,
+      ...(skills?.length ? { skills: [...skills] } : {}),
+      ...(operatingModel ? { operatingModel } : {}),
       role,
       description,
       body,

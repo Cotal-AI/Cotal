@@ -6,7 +6,7 @@ import opencode from "../../../assets/agents/opencode.svg";
 import pi from "../../../assets/agents/pi.svg";
 import { CommandLineIcon } from "@hugeicons/core-free-icons";
 import { cn } from "cn";
-import { ownChatRows, suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
+import { suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
 import { Ask } from "../components/Ask";
 import { FixCard } from "../components/FixCard";
 import { Icon } from "../components/Icon";
@@ -38,7 +38,7 @@ export function AgentApps() {
         <h1 id="apps-title" tabIndex={-1} className="font-display text-title font-bold">Agent apps</h1>
         {check?.state === "failed" || !check ? <Button id="check-apps" size="sm" variant="outline" onClick={() => void app.apps.check()}>Check again</Button> : null}
       </header>
-      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these command-line apps. Cotal doesn't use the Claude and ChatGPT desktop apps yet.</p>
+      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. It doesn't use the ChatGPT desktop app yet.</p>
       {check && <Group label="Checking"><Row name="Agent apps" title="Looking at this computer" operation={check} /></Group>}
       {notice && (
         <div className="mt-5 rounded-xl border bg-card px-4 py-3">
@@ -62,19 +62,6 @@ function Logo({ item }: { item: AgentApp }) {
     <span className="grid size-9 shrink-0 place-items-center rounded-lg border bg-background">
       {source ? <img src={source} alt="" className={cn("object-contain", FULL.has(item.name) ? "size-5" : "size-6")} /> : <Icon icon={CommandLineIcon} size={20} />}
     </span>
-  );
-}
-
-/** What the app's own setup says about the chats the person opens in it, in the provider's words. */
-function OwnChats({ item }: { item: AgentApp }) {
-  const rows = ownChatRows(item), explain = item.chats?.explain;
-  if (item.state === "missing" || !explain && !rows.length) return null;
-  return (
-    <details className="mt-1">
-      <summary aria-label={`Your own chats: ${item.title}`} className="w-fit rounded-md text-xs font-medium hover:text-foreground">Your own chats</summary>
-      {explain && <p className="mt-1 max-w-[64ch]">{explain}</p>}
-      {rows.length > 0 && <pre tabIndex={0} aria-label={`How ${item.title}'s chat setup stands`} className="mt-1 max-h-48 overflow-auto rounded-lg border bg-card p-2 font-mono text-xs whitespace-pre-wrap">{rows.map(({ label, text }) => `${label}: ${text}`).join("\n")}</pre>}
-    </details>
   );
 }
 
@@ -109,8 +96,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         <Mark tone={TONES[tone]!} className="mt-0.5" />
         <div className="min-w-0">
           {finished && <p className="text-foreground">{finished}</p>}
-          {[text, copy, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line}>{line}</p>)}
-          <OwnChats item={item} />
+          {[text, copy, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line} className="break-words">{line}</p>)}
         </div>
       </div>
     </Row>

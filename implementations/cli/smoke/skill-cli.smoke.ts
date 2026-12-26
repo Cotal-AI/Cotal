@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { mintLifecycleUid } from "@cotal-ai/core";
+import { SKILL_REPORT_FORMAT, type SkillReport } from "@cotal-ai/core/agent-selection";
+import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
+import { prepareSeatSkills, readSeatSelection, recordMesh } from "@cotal-ai/workspace";
+import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { fixture } from "../../../packages/core/smoke/skill-fixture.js";
+import { promisify } from "node:util";
+
+const root = mkdtempSync(join(tmpdir(), "cotal-skill-cli-"));
+const cli = resolve(import.meta.dirname, "../../../bin/dist/cotal.js");
+const home = join(root, "home");
+const project = join(root, "project");
+mkdirSync(join(project, ".cotal"), { recursive: true });
+mkdirSync(home);
+Object.assign(process.env, { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, "config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_TELEMETRY: "off" });
+const opts = { cwd: root, encoding: "utf8" as const, timeout: 20_000 };
+const command = (...words: string[]) => [cli, ...words];
+const run = (...words: string[]) => JSON.parse(execFileSync(process.execPath, command(...words, "--json"), opts)).result;
+
+try {
+  assert(run("library").packages.some((item: { package: { name: string } }) => item.package.name === "general-skills"));
+  const input = join(root, "input");
+  for (const [file, contents] of fixture()) {
+    mkdirSync(dirname(join(input, file)), { recursive: true });
+    writeFileSync(join(input, file), contents);
+  }
+  assert.equal(run("library", "check", input).packages[0].name, "example");
+  assert.equal(run("library", "add", input).packages[0].name, "example");
+  assert.equal(run("library", "search", "help", "write-copy").packages[0].package.name, "example");
+  assert.equal(run("library", "export", "example", join(root, "export")).path, join(root, "export", "example"));
+  writeFileSync(join(input, "plugin.json"), "not JSON");
+  writeFileSync(join(input, "skills/write-copy/SKILL.md"), "missing frontmatter");
+  assert.throws(() => run("library", "add", input), (error) => {
+    const text = (error as { stdout?: string; stderr?: string }).stdout ?? "";
+    return text.includes("plugin.json") && text.includes("skills/write-copy/SKILL.md");
+  });
+
+  const agent = "reader", space = "local", lifecycleUid = mintLifecycleUid();
+  recordMesh({ root: project, space, server: "nats://127.0.0.1:1", mode: "open", ts: new Date().toISOString() });
+  const launch = prepareSeatSkills({ workspaceRoot: project, lifecycleUid, agent, space, choice: { skills: ["example"] } });
+  const revision = launch.view.revision;
+  assert.equal(run("agent", "selection", agent).selection.revision, revision);
+  assert.throws(() => run("agent", "selection", "remote-reader"), (error) => (error as { stdout?: string }).stdout?.includes("remote-reader has no skill list on this computer") === true);
+
+  const pending = promisify(execFile)(process.execPath, command("agent", "selection", agent, "--remove", "example/write-copy", "--from", String(revision), "--json"), opts);
+  const deadline = Date.now() + 8_000;
+  while (readSeatSelection(launch.dir!)?.revision === revision && Date.now() < deadline) await delay(50);
+  const report: SkillReport = { format: SKILL_REPORT_FORMAT, revision: revision + 1, applied: revision + 1, state: "listed", checkedAt: Date.now(), harness: "Application 1", skills: [{ name: "write-copy", from: "other", path: "/personal/write-copy" }] };
+  writeSecretFileAtomic(join(launch.dir!, "report.json"), JSON.stringify(report));
+  const result = JSON.parse((await pending).stdout).result;
+  assert.deepEqual(result.removals, [{ name: "write-copy", state: "Personal copy still available" }]);
+  assert.deepEqual(result.report, report);
+  const addModel = promisify(execFile)(process.execPath, command("agent", "selection", agent,
+    "--operating-model", "alone-with-notes", "--role", "agent", "--set", "person=Ada", "--set", "notes=notes.md", "--set", "goal=Record progress",
+    "--choose", "secondCheckBySomeoneElse=yes", "--limit", "Ask before publishing", "--json"), opts);
+  const modelDeadline = Date.now() + 8_000;
+  while (readSeatSelection(launch.dir!)?.revision === revision + 1 && Date.now() < modelDeadline) await delay(50);
+  writeSecretFileAtomic(join(launch.dir!, "report.json"), JSON.stringify({ ...report, revision: revision + 2, applied: revision + 2 }));
+  const modeled = JSON.parse((await addModel).stdout).result;
+  assert.equal(modeled.selection.operatingModel.role, "agent");
+  assert.equal(modeled.selection.values.person, "Ada");
+  assert.equal(modeled.selection.choices.secondCheckBySomeoneElse, "yes");
+  assert.deepEqual(modeled.selection.limits, [{ text: "Ask before publishing" }]);
+  assert.equal(modeled.guidanceChanged, true);
+  // One skill can go while another of the same package comes, and a newer report still answers.
+  const swap = promisify(execFile)(process.execPath, command("agent", "selection", agent, "--add", "general-skills/hand-over-work", "--remove", "general-skills/find-out-what-happened", "--no-operating-model", "--json"), opts);
+  const swapDeadline = Date.now() + 8_000;
+  while (readSeatSelection(launch.dir!)?.revision === revision + 2 && Date.now() < swapDeadline) await delay(50);
+  writeSecretFileAtomic(join(launch.dir!, "report.json"), JSON.stringify({ ...report, revision: revision + 4, applied: revision + 4, skills: [] }));
+  const swapped = JSON.parse((await swap).stdout).result;
+  assert.deepEqual(swapped.selection.skills.map((entry: { package: string; only?: string[] }) => [entry.package, entry.only]), [["general-skills", ["hand-over-work"]]]);
+  assert.equal(swapped.removals.find((item: { name: string }) => item.name === "find-out-what-happened").state, "Skill no longer available");
+  // A newer change that failed does not make an applied removal a failed one.
+  writeSecretFileAtomic(join(launch.dir!, "report.json"), JSON.stringify({ ...report, revision: revision + 3, applied: revision + 3, skills: [] }));
+  const last = promisify(execFile)(process.execPath, command("agent", "selection", agent, "--remove", "general-skills/hand-over-work", "--json"), opts);
+  const lastDeadline = Date.now() + 8_000;
+  while (readSeatSelection(launch.dir!)?.revision === revision + 3 && Date.now() < lastDeadline) await delay(50);
+  writeSecretFileAtomic(join(launch.dir!, "report.json"), JSON.stringify({ ...report, revision: revision + 5, applied: revision + 4, state: "failed", reason: "refused by the application", skills: [] }));
+  assert.deepEqual(JSON.parse((await last).stdout).result.removals, [{ name: "hand-over-work", state: "Removal not confirmed" }]);
+  const answer = (error: unknown) => (error as { stdout?: string }).stdout ?? "";
+  assert.throws(() => run("agent", "selection", agent, "--add", "general-skills/find-out-what-happened", "--remove", "general-skills/find-out-what-happened"), (error) => answer(error).includes("cannot both choose and switch off"));
+  assert.throws(() => run("library", "remove", "example@1"), (error) => answer(error).includes("an exact version"));
+  assert.equal(run("library", "remove", "example@1.0.0").packages[0].name, "example");
+  assert.throws(() => run("library", "remove", "example"), (error) => answer(error).includes('"code":"OPERATION_FAILED","message":"no added package example'));
+  console.log("skill CLI smoke: library commands, local selection, removals and personal reports passed");
+  emitSentinel({ passed: 16, failed: 0 });
+} finally { rmSync(root, { force: true, recursive: true }); }

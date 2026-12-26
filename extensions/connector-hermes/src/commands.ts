@@ -66,6 +66,7 @@ export function hermesCommands(bridge: () => BridgeServer | undefined, opts: { m
       }
       await live().submitTurn(args ? `/${name} ${args}` : `/${name}`);
     },
+    prepare: () => live().beforeTurn(),
     images: true,
     turn: ({ text, images }) => live().submitTurn(text, images),
     async interrupt(): Promise<InterruptOutput["state"]> {

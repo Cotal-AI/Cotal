@@ -320,7 +320,7 @@ ${readFileSync(join(codexHome, "config.toml"), "utf8")}`);
       frames.every((f) => !f.includes("PRIVATE_BEFORE_CONNECT") && !f.includes("PRIVATE_DURING_APPROVAL") && !f.includes("CONNECT_PLEASE")));
 
     await startTurn("CONNECT_PLEASE");
-    check("the conversation cannot open a second connection", outputs.at(-1)?.includes("already has a connection"));
+    check("the conversation cannot open a second connection, and the refusal names the one it has", outputs.at(-1)?.includes("already has a connection") && outputs.at(-1)?.includes(connection));
 
     // Disconnect retires the identity exactly and leaves nothing queued.
     await startTurn(`DISCONNECT_PLEASE ${connection}`);

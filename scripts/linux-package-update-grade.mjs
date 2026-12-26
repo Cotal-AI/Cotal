@@ -139,7 +139,7 @@ const seatBearerWords = new Set(bearerFailures.map(([word]) => word));
 export const seatFrameFiles = {
   core: new Set([
     'account-claims.js', 'acls.js', 'advisory-lock.js', 'agent-command-list.js', 'agent-contract.js', 'agent-endpoint-schema.js',
-    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-mcp-schema.js', 'agent-native-schema.js', 'agent-queue-schema.js',
+    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-mcp-schema.js', 'agent-native-schema.js', 'agent-queue-schema.js', 'agent-selection.js',
     'agent-session-steer-schema.js', 'agui-kind.js',
     'anycast-requests.js', 'artifact-index-stores.js', 'artifact-permissions.js', 'artifact-source.js', 'artifact-store.js', 'artifact.js',
     'artifacts-client.js', 'artifacts-contract.js', 'artifacts-direct-client.js', 'auth-provider.js',
@@ -188,7 +188,7 @@ export const seatFrameFiles = {
     'run-record.js', 'run-submission-client.js', 'run-submission.js', 'runtime.js', 'safe-pattern.js', 'schema-bounds.js',
     'schema-profile.js', 'sealed-reply.js', 'seat-store.js', 'secret-fs-entry.js', 'secret-fs.js', 'secret-store.js',
     'service-authority-limits.js', 'service-gate.js', 'session-browser.js', 'session-terminal-frames.js', 'settled-adds.js',
-    'signing-key-rotation.js', 'space-auth.js', 'space-deletion-targets.js', 'space-initialization-diff.js',
+    'signing-key-rotation.js', 'skill-package.js', 'space-auth.js', 'space-deletion-targets.js', 'space-initialization-diff.js',
     'space-initialization-observation.js', 'space-quiescence-resources.js', 'space-resource-creation.js',
     'space-resource-definitions.js', 'space-schema-diff.js', 'space-schema-observation.js', 'spaces.js', 'standalone-connect.js',
     'startup-confirm.js', 'stream-read-config.js', 'stream-read.js', 'stream-schema-diff.js', 'streams.js', 'subject-grammar.js',

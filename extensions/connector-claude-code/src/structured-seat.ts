@@ -6,6 +6,7 @@ import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructure
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import { usageOutput } from "./usage-output.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
+import { structuredSkills } from "./structured-skills.js";
 
 const ACK_MS = 8_000;
 const TERMINAL_MS = 8_000;
@@ -53,6 +54,7 @@ export class StructuredSeat implements CommandDispatcher {
   private first?: string;
   private readonly terminals = new Set<string>();
   private completedInputs: ReadonlySet<string> = new Set();
+  private skills?: ReturnType<typeof structuredSkills>;
 
   constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport,
     private readonly prompts: StructuredPrompts, private readonly threadId: string,
@@ -67,6 +69,8 @@ export class StructuredSeat implements CommandDispatcher {
     this.models = structuredModelChoices(initialized.models);
     this.options.observe(initialized.current_permission_mode);
     this.ready = true;
+    this.skills = structuredSkills(initialized, this.transport.askSkills, () => !this.dead && !this.turnState && !this.changing && !this.ending, this.invalidateExtensions);
+    this.skills?.start();
     this.agent.on("command", this.kick);
     this.agent.on("wake", this.kick);
     this.agent.on("incoming", this.kick);
@@ -104,6 +108,12 @@ export class StructuredSeat implements CommandDispatcher {
 
   private async reloadPlugins(): Promise<{ output: string }> {
     if (this.turnState || this.changing || this.dead) throw new CommandRefused("failed-precondition", "Wait until the current Claude Code turn ends.");
+    this.changing = true;
+    try { return await this.reloadActivePlugins(); }
+    finally { this.changing = false; this.kick(); }
+  }
+
+  private async reloadActivePlugins(): Promise<{ output: string }> {
     const reply = await this.transport.ask({ subtype: "reload_plugins", hold_on_cache_impact: true, refuse_if_busy: true }).catch(() => {
       this.invalidateExtensions();
       throw new Error("Claude Code did not confirm plugin reload.");
@@ -145,6 +155,11 @@ export class StructuredSeat implements CommandDispatcher {
     this.changing = true;
     try { await this.options.setOption(id, value); }
     finally { this.changing = false; this.kick(); }
+  }
+
+  /** Take a changed skill list before the next queued entry. */
+  prepare(): Promise<void> | undefined {
+    return this.skills?.beforeTurn();
   }
 
   turn(turn: AgentTurn): Promise<void> {
@@ -220,6 +235,7 @@ export class StructuredSeat implements CommandDispatcher {
 
   close(): void {
     this.dead = true;
+    this.skills?.stop();
     this.agent.off("command", this.kick);
     this.agent.off("wake", this.kick);
     this.agent.off("incoming", this.kick);
@@ -309,6 +325,7 @@ export class StructuredSeat implements CommandDispatcher {
 
   private async drive(): Promise<boolean> {
     if (this.agent.queuedCommands && await this.agent.dispatchNextCommand() !== "empty") return true;
+    await this.skills?.beforeTurn();
     if (this.first !== undefined && !await this.startFirst()) return false;
     if (this.turnState || this.dead || (!this.pullHint && !this.agent.pendingWake())) return false;
     const items = await this.agent.takeChosen("automatic", (pending) => {

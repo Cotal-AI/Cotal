@@ -6,14 +6,14 @@
  */
 import type { MeshLaunchAgent } from "@cotal-ai/core";
 import { rejectionText } from "@cotal-ai/core";
-import { loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal } from "@cotal-ai/workspace";
+import { loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, personaSkillChoice, type SkillChoice } from "@cotal-ai/workspace";
 import { launchSpecForRun } from "./launch.js";
 import type { ManagerResumeAgent } from "./manager.js";
 
 export interface RetainedSource {
   launchOptions?: Record<string, unknown>;
-  /** Named by a persona. A manifest launch has no slot for them. */
-  stackNames?: string[];
+  /** What the source chooses for a seat that has no list of its own yet. */
+  skillChoice: SkillChoice;
   /** The manifest declares `continuity: exact`. */
   exact: boolean;
 }
@@ -23,7 +23,7 @@ export function readRetainedSource(workspaceRoot: string, space: string, entry: 
   if (source.kind !== "manifest") {
     try {
       const checked = loadTrustCheckedPersona(source.configPath, "agent");
-      return checked.refusal ? { refusal: checked.refusal } : { launchOptions: checked.def.launchOptions, stackNames: checked.def.stacks, exact: false };
+      return checked.refusal ? { refusal: checked.refusal } : { launchOptions: checked.def.launchOptions, skillChoice: personaSkillChoice(checked.def), exact: false };
     } catch (e) {
       return { refusal: rejectionText(e) };
     }
@@ -42,5 +42,5 @@ export function readRetainedSource(workspaceRoot: string, space: string, entry: 
   if (!spec || spec.hash !== source.hash)
     return { refusal: `retained manifest agent ${source.requested} is missing or its hash changed; refusing same-principal resume` };
   const refusal = manifestPersonaLaunchOptionsRefusal(spec.personaPath, spec.launchOptions);
-  return refusal ? { refusal } : { launchOptions: spec.launchOptions, exact: spec.continuity === "exact" };
+  return refusal ? { refusal } : { launchOptions: spec.launchOptions, skillChoice: personaSkillChoice(spec), exact: spec.continuity === "exact" };
 }
