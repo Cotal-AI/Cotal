@@ -10,7 +10,7 @@
     {
       "name": "a lost journal crosses back as a plain error rather than the class the driver grades",
       "file": "implementations/runtime/src/engine-host.ts",
-      "find": "      return new JournalAppendRejected(journalEntryKeyString(store.failure.entry), store.failure.entry.state, store.failure.reason);",
+      "find": "      return new JournalAppendRejected(journalEntryKeyString(refused.entry), refused.entry.state, refused.reason);",
       "replace": "      return new Error(failed.message);",
       "expectRed": "the superseded driver is RELEASED, not completed and not thrown",
       "cell": "the superseded driver is RELEASED, not completed and not thrown",
@@ -28,8 +28,8 @@
     {
       "name": "the stop rides only the timer, not the append boundary",
       "file": "implementations/runtime/src/engine-host.ts",
-      "find": "  const store = new WitnessedStore(req.store, () => {\n    const reason = req.shouldStop();\n    if (reason !== undefined) publish(reason);\n  });",
-      "replace": "  const store = new WitnessedStore(req.store, () => {});",
+      "find": "      const reason = req.shouldStop();\n      if (reason !== undefined) publish(reason);\n",
+      "replace": "      void publish;\n",
       "expectRed": "it stopped BETWEEN effects, not before the run and not after it: exactly one effects",
       "cell": "it stopped BETWEEN effects, not before the run and not after it: exactly one effects",
       "note": "Every effect is bracketed by durable appends, so the check riding the append is what gives the engine the walker's own between-effects granularity. Mutated, only the 100ms timer is left, a millisecond-scale run finishes before its first tick, and a driver past its horizon performs the second effect the walker would have refused."
