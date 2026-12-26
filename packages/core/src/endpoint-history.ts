@@ -14,6 +14,7 @@ import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
+import { pullWindow } from "./pull-window.js";
 
 type ChatHistoryRead = { untilSeq?: number; limit?: number; visitPage?: (page: readonly JsMsg[]) => Promise<void>; active?: () => boolean };
 type ReplayFilter = { channel: string; subject: string; frontier: number; since: number };
@@ -1100,41 +1101,44 @@ export class EndpointHistory {
       const consumer = await js.consumers.get(stream, name);
       let pending = (await consumer.info()).num_pending;
       while (pending > 0 && (opts.active?.() ?? true)) {
-        const want = Math.min(pending, 256);
-        const iter = await consumer.fetch({ max_messages: want, expires: 5_000 });
-        let got = 0;
+        let got = 0, held = 0;
         const page: JsMsg[] = opts.visitPage ? [] : out;
         try {
-          for await (const m of iter) {
+          for await (const m of pullWindow(nc, consumer, pending, 5_000)) {
             got++;
+            held = m.info.pending;
             if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) return out;
             // Recheck the subject even when the broker's filter holds the same boundary.
-            if (!subjectMatches(subject, m.subject)) continue;
-            page.push(m);
-            if (opts.limit !== undefined && ++matched >= opts.limit) return out;
+            if (subjectMatches(subject, m.subject)) {
+              page.push(m);
+              if (opts.limit !== undefined && ++matched >= opts.limit) return out;
+            }
+            // Nothing after this one belongs to the read, so another pull could only fail it.
+            if (m.seq === opts.untilSeq) return out;
           }
         } finally {
           if (page.length && opts.visitPage) await opts.visitPage(page);
         }
-        if (got < want) {
+        if (got === 0) {
           if (stream !== chatStream(this.identity.space)) {
             if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
             const current = (await consumer.info()).num_pending;
             if (current === 0) break;
-            if (got === 0 && current >= pending)
+            if (current >= pending)
               throw new Error("plugin channel history read ended before the requested window was complete");
             pending = current;
             continue;
           }
           if (opts.visitPage) {
             if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-            // Retention can remove rows from the pending snapshot. A short page alone does not
+            // Retention can remove rows from the pending snapshot. An empty page alone does not
             // establish this, since a pull can also time out while the connection recovers.
             if ((await consumer.info()).num_pending > 0) throw new Error("channel history pull ended with pending messages");
           }
           break; // retention may have removed pending rows
         }
-        pending -= got;
+        // The broker's own count with the last message leaves out rows retention removed meanwhile.
+        pending = Math.min(pending - got, held);
       }
     } finally {
       if (!nc.isClosed() && this.conn.nc === nc) await remove();

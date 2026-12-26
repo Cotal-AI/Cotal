@@ -1202,15 +1202,15 @@ log("shapes", [c, run(), replied(a), message(c, { from: a, matches: "hi" }), idl
 `;
   const CONSTRUCTOR_MODULE = `(ctx) => async () => {
   await ctx.fuel();
-  const c = ctx.free("channel", ["ops"]);
+  const c = await ctx.free("channel", ["ops"]);
   const a = await ctx.effect("spawn", ["builder", ctx.born({ name: "hire" })]);
   await ctx.free("log", ["shapes", ctx.born([
     c,
-    ctx.free("run", []),
-    ctx.free("replied", [a]),
-    ctx.free("message", [c, ctx.born({ from: a, matches: "hi" })]),
-    ctx.free("idle", [c, "5m"]),
-    ctx.free("down", [a]),
+    await ctx.free("run", []),
+    await ctx.free("replied", [a]),
+    await ctx.free("message", [c, ctx.born({ from: a, matches: "hi" })]),
+    await ctx.free("idle", [c, "5m"]),
+    await ctx.free("down", [a]),
   ])]);
 }`;
   const script = {};

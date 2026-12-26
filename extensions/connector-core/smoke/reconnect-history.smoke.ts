@@ -240,7 +240,7 @@ async function checkInterruptedReplay(manager: CotalEndpoint, publisher: CotalEn
   const gapCopies = [during.id, between.id].map(id => delivered.filter(seen => seen === id).length);
   const overlapCopies = [liveBeforeDisconnect, overlap].map(id => delivered.filter(seen => seen === id).length);
   console.log(`runtime replay: ${JSON.stringify({ partial, joinedAfterFirst, durableAfterFirst, first, retry, gapCopies, overlapCopies, errors: errors.map(e => e.message), total: delivered.length })}`);
-  assert.equal(partial, 256, "receive the full fetched page before failing");
+  assert.equal(partial, 100, "receive the full fetched page before failing");
   assert(!joinedAfterFirst, "the interrupted runtime join must leave the channel unjoined");
   assert(!durableAfterFirst, "the failed join must not write a durable membership");
   assert(first.isError && first.text.includes(`Couldn't join #${family}: channel history replay did not complete. Delivered ${partial} messages`), first.text);
@@ -260,7 +260,7 @@ async function checkInterruptedReplay(manager: CotalEndpoint, publisher: CotalEn
     limit: 257,
     visitPage: async (page: readonly unknown[]) => { pages.push(page.length); },
   });
-  assert.deepEqual(pages, [256, 1], "a visitor must stop at the requested total limit");
+  assert.deepEqual(pages, [100, 100, 57], "a visitor must stop at the requested total limit");
   assert.deepEqual(rows, [], "a visitor must not retain the history it receives");
   console.log(`history visitor limit: ${JSON.stringify(pages)}`);
   await agent.stop();
