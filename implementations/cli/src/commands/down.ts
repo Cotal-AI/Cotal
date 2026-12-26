@@ -90,7 +90,7 @@ import * as prompts from "../lib/prompts.js";
 import { yesRequired } from "../lib/confirmation-required.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { sleep, processAlive, assertSessionStores, preserveStateDown, pidfileState } from "./down-preserve.js";
-export { unmanagedEndpointLabel, processAlive, mayBeRunning, retainedPrincipalKeys, assertSeatsCheckpointable, captureSeatCheckpoints, assertControlPlaneQuiesced, readPresenceWithoutConsumer, pidfileState } from "./down-preserve.js";
+export { unmanagedEndpointLabel, processAlive, mayBeRunning, retainedPrincipalKeys, heldAsleep, assertSeatsCheckpointable, captureSeatCheckpoints, assertControlPlaneQuiesced, readPresenceWithoutConsumer, pidfileState } from "./down-preserve.js";
 export type { PidfileState } from "./down-preserve.js";
 /** Complete selective component names without importing installed packages. */
 export function downComplete(argv: string[]): CompletionResult {

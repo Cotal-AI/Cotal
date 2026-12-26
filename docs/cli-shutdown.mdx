@@ -453,7 +453,7 @@ leave can race it. A refusal after that point (the manager refuses to prepare, a
 manager does not manage is live, a seat cannot be checkpointed, or the cut's own connection or
 sign-in is refused) starts the daemon again. When the manager confirms that it does not hold the attempt, the mesh remains
 running and unfenced. A live unmanaged endpoint refuses `LIFECYCLE_BLOCKED`, exit 2,
-and names the endpoints. A name that is missing or only whitespace is shown as that endpoint's id. When the daemon cannot be started again, the refusal says so and names
+and names the endpoints. An agent the manager holds asleep runs no process and does not refuse the stop. A name that is missing or only whitespace is shown as that endpoint's id. When the daemon cannot be started again, the refusal says so and names
 `cotal up`. An open mesh runs no delivery daemon, so a refusal there starts none, also when the cut
 stopped one that an earlier `up` left running.
 A refused connection or sign-in reports its own code, such as `DEPENDENCY_UNAVAILABLE` or

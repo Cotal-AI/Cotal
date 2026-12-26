@@ -77,6 +77,7 @@ export interface PreservedResumeDeps {
   resumeRequired: () => Manager["resumeRequired"];
   setResumeRequired: (value: Manager["resumeRequired"]) => void;
   retirement: () => Manager["retirement"];
+  sleep: () => Manager["sleepComponent"];
   abortPreservation: (...args: Parameters<Manager["abortPreservation"]>) => ReturnType<Manager["abortPreservation"]>;
   armSessionRecovery: (...args: Parameters<Manager["armSessionRecovery"]>) => ReturnType<Manager["armSessionRecovery"]>;
   awaitHandleExit: (...args: Parameters<Manager["awaitHandleExit"]>) => ReturnType<Manager["awaitHandleExit"]>;
@@ -126,6 +127,7 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     resumeRequired: () => m["resumeRequired"],
     setResumeRequired: (value) => { m["resumeRequired"] = value; },
     retirement: () => m["retirement"],
+    sleep: () => m["sleepComponent"],
     abortPreservation: (...args) => m["abortPreservation"](...args),
     armSessionRecovery: (...args) => m["armSessionRecovery"](...args),
     awaitHandleExit: (...args) => m["awaitHandleExit"](...args),
@@ -442,7 +444,8 @@ export class PreservedResume {
         return { ok: true, data: { attemptId, state: "active" } };
       }
       const result = op === "preparePreservation"
-        ? await this.preparePreservation(attemptId, (rawArgs as { resumeVersion?: unknown }).resumeVersion === 3)
+        // The seats held asleep are not in the inventory: they have no process to stop or to resume.
+        ? { ...await this.preparePreservation(attemptId, (rawArgs as { resumeVersion?: unknown }).resumeVersion === 3), asleep: this.deps.sleep().heldPrincipals() }
         : await this.commitPreservation(attemptId);
       return result.ok
         ? { ok: true, data: result }
