@@ -161,7 +161,7 @@ export const seatFrameFiles = {
     'endpoint-delivery-lease.js', 'endpoint-delivery-plane.js', 'endpoint-delivery-state.js', 'endpoint-deregister.js',
     'endpoint-describe-observation.js', 'endpoint-dial.js', 'endpoint-discovery.js', 'endpoint-durable-backstop.js',
     'endpoint-durable.js', 'endpoint-effects.js', 'endpoint-envelope.js', 'endpoint-epname.js', 'endpoint-error.js',
-    'endpoint-goal-follow.js', 'endpoint-goaleff.js', 'endpoint-grants.js', 'endpoint-guard.js', 'endpoint-handle.js',
+    'endpoint-family-copy.js', 'endpoint-goal-follow.js', 'endpoint-goaleff.js', 'endpoint-grants.js', 'endpoint-guard.js', 'endpoint-handle.js',
     'endpoint-history.js', 'endpoint-identity.js', 'endpoint-inbound.js', 'endpoint-invoke.js', 'endpoint-journal.js',
     'endpoint-lifecycle-state.js', 'endpoint-liveness.js', 'endpoint-messages.js', 'endpoint-messaging.js',
     'endpoint-options.js', 'endpoint-parts.js', 'endpoint-presence.js', 'endpoint-principal-serve.js', 'endpoint-provenance.js',

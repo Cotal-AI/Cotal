@@ -28,6 +28,8 @@ import { OVER_STANDING_BUDGET, REMOTE_STANDING_BUDGET_MS, remoteStandingTimeLeft
 import { withTimeout } from "./manager-timeout.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { managerFamilyCopyFile } from "./family-copy-file.js";
+import { logCredentialHistory } from "./registration-progress.js";
 
 /** The serve connection's ping, the same as every agent connection's (CotalEndpoint's default), so a
  *  Manager and its agents judge one outage alike: every 10 s, stale after 2 unanswered. */
@@ -450,6 +452,8 @@ export class ServePlane {
       // error text - a crash-restart never silently skips eviction (no-fallbacks).
       const barrier = endpointRegistrationBarrier(authKv, this.config.space, {
         endpoint: MANAGER_ENDPOINT, instanceId: iid, opId: registrationOpId,
+        familyCopy: managerFamilyCopyFile(this.config.workspaceRoot, { space: this.config.space, endpoint: MANAGER_ENDPOINT, instanceId: iid }),
+        onFamilyReadComplete: logCredentialHistory,
         evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
       });
       const spec = { endpoint: MANAGER_ENDPOINT, owner: DEV_OWNER, clusterDigests: [artifacts.closureDigest], protocol: { v: 1 as const } };
