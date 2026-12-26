@@ -53,9 +53,9 @@
     "@xterm/addon-serialize": "^0.13.0",
     "@xterm/headless": "^5.5.0",
     "@xterm/xterm": "^5.5.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.4",
     "yaml": "^2.9.0",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@cotal-ai/auth": "workspace:*",
@@ -67,7 +67,7 @@
     "@cotal-ai/delivery": "workspace:*",
     "@cotal-ai/runtime": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*",
-    "@modelcontextprotocol/sdk": "1.29.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@types/ws": "^8.18.1",
     "esbuild": "^0.28.1"
   },

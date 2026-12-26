@@ -155,7 +155,7 @@ try {
 }
 check(
   "unknown input is refused before the status route executes",
-  refused.includes("owner") && refused.includes("unrecognized_keys"),
+  refused.includes("owner") && refused.includes("Unrecognized key"),
   refused,
 );
 
