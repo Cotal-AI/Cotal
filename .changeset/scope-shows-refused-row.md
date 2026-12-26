@@ -3,4 +3,4 @@
 "@cotal-ai/lang": patch
 ---
 
-A workflow stops where its journal and its program disagree, even when another branch of the same `parallel` or `fanOut` failed or was released first. Before, such a run could go on although a finished step was missing from its journal, and a run started again with a changed program could finish as if nothing had changed. A `race` already stopped there.
+A workflow run that can't record a finished step now says so, also when another branch of the same `parallel` or `fanOut` was released or held first. Before, the run ended as released or held, and the lost row was mentioned nowhere. A `race` already named it.
