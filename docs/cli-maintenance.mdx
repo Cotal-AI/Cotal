@@ -329,7 +329,8 @@ recorded; the next manager started on that workspace adopts it, or retires it on
 proves the seat gone. When the service answers that the agent's lifecycle is revoked, retired, superseded or unknown, the
 Manager stops the seat. When the stop fails or the exit is not proved in time, the seat's record stays and the
 Manager tries again. Once the exit is proved, it removes the record and asks the service to retire the agent.
-A revoked agent's name is held until that is done, as after a despawn, and a new start of the name asks again.
+For a revoked agent, this Manager holds the name until that is done, unless a newer agent already uses it, and a
+new start of the name asks again. A restart of the Manager forgets the hold.
 While the service answers that check with an HTTP refusal such as 403, the Manager leaves the
 process and record in place and checks again at longer intervals, eventually once an hour. A rate limit
 pauses checks for all released seats. Preservation or pending resume uses the native retained-state
