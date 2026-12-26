@@ -1109,9 +1109,12 @@ export class EndpointHistory {
             held = m.info.pending;
             if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) return out;
             // Recheck the subject even when the broker's filter holds the same boundary.
-            if (!subjectMatches(subject, m.subject)) continue;
-            page.push(m);
-            if (opts.limit !== undefined && ++matched >= opts.limit) return out;
+            if (subjectMatches(subject, m.subject)) {
+              page.push(m);
+              if (opts.limit !== undefined && ++matched >= opts.limit) return out;
+            }
+            // Nothing after this one belongs to the read, so another pull could only fail it.
+            if (m.seq === opts.untilSeq) return out;
           }
         } finally {
           if (page.length && opts.visitPage) await opts.visitPage(page);

@@ -11,8 +11,11 @@ import {
   createSpaceAuth, serverConfig, mintCreds, newIdentity,
   setupSpaceStreams, seedChannelRegistry, provisionAgent, CotalEndpoint,
   principalKey, DEV_OWNER, mintLifecycleUid,
-  type CotalMessage, type Delivery,
+  chatStream, chatSubject, type CotalMessage, type Delivery,
 } from "../src/index.js";
+import type { JsMsg } from "@nats-io/jetstream";
+import type { ConnectionState } from "../src/endpoint-connection-state.js";
+import type { EndpointDurable } from "../src/endpoint-durable.js";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
@@ -79,11 +82,18 @@ for (let i = 0; i < 250; i++) await poster.multicast(`${i} small`, { channel: "l
 // The agent's link: RATE bytes a second from the broker, everything else at once.
 const linkPort = await pickFreePort();
 let connections = 0;
+// The history pulls the agent asked for, counted on its link. A request can be cut in two on the way.
+let pulls = 0, heard = "";
+const countPulls = (chunk: Buffer) => {
+  const parts = (heard + chunk.toString("latin1")).split(`$JS.API.CONSUMER.MSG.NEXT.${chatStream(space)}.chathist_`);
+  pulls += parts.length - 1;
+  heard = parts.at(-1)!.slice(-200);
+};
 const link = net.createServer((near) => {
   connections++;
   const far = net.connect(port, "127.0.0.1");
   near.on("error", () => {}); far.on("error", () => {});
-  near.pipe(far);
+  near.on("data", (chunk: Buffer) => { countPulls(chunk); far.write(chunk); });
   let free = 0;
   far.on("data", (chunk: Buffer) => {
     near.write(chunk);
@@ -113,17 +123,21 @@ const order = (n: number) => Array.from({ length: n }, (_, i) => i);
 assert.deepEqual(seen.log, order(250), "a history of small messages longer than one pull arrives whole and in order");
 
 let joined = false;
+const before = pulls;
 const joining = agent.joinChannel("incident").finally(() => { joined = true; });
 // Requests one after the other for as long as the join reads, with the number of posts at each answer.
+// The first one goes out with the first pull, before any post has arrived.
 const answers: number[] = [];
 let slowest = 0;
-while (!joined && seen.incident.length === 0) await sleep(20);
+while (!joined && pulls === before) await sleep(5);
+const early = !joined && pulls === before + 1 && seen.incident.length === 0;
 while (!joined) {
   const asked = Date.now();
   await agent.listChannels();
   slowest = Math.max(slowest, Date.now() - asked);
   if (!joined && seen.incident.length < POSTS) answers.push(seen.incident.length);
 }
+assert.ok(early, "control: the first request went out while the first pull was read");
 assert.ok(new Set(answers).size >= 3, `control: the history went on between the answers (posts at each: ${answers.join(" ")})`);
 assert.ok(slowest < 5_000, `other requests on the connection are answered while the join reads (${slowest} ms at most)`);
 const result = await joining;
@@ -131,6 +145,23 @@ assert.deepEqual(result, { joined: true, backfilled: POSTS, durable: true }, "th
 assert.deepEqual(seen.incident, order(POSTS), "every large post arrives once and in order");
 assert.deepEqual(changed, [], "and with the text that was posted");
 assert.equal(connections, 1, "all of it over the first connection");
+
+// Reads that end at a post with more behind it: one pull holds the four, and nothing asks for the rest.
+const incident = chatSubject(space, "*", "*", "incident");
+const { history } = agent as unknown as { history: { collectHistory(subject: string, from: { seq: number }, opts: { untilSeq?: number; limit?: number }): Promise<JsMsg[]> } };
+const start = (await history.collectHistory(incident, { seq: 1 }, { limit: 1 }))[0].seq;
+const asked = pulls;
+const four = await history.collectHistory(incident, { seq: start }, { untilSeq: start + 3 });
+assert.deepEqual([four.map((m) => m.seq - start), pulls - asked], [[0, 1, 2, 3], 1], "a read up to the fourth post takes one pull");
+const { durable, conn } = dlv as unknown as { durable: EndpointDurable; conn: ConnectionState };
+const { consumers } = conn.js!, get = consumers.get.bind(consumers);
+let copies = 0;
+consumers.get = async (...args) => {
+  const consumer = await get(...args), fetch = consumer.fetch.bind(consumer);
+  consumer.fetch = (opts) => { copies++; return fetch(opts); };
+  return consumer;
+};
+assert.deepEqual([await durable.catchupCopy(owner, uid, "incident", start - 1, start + 3, 99), copies], [4, 1], "a stored copy up to the fourth post takes one pull");
 
 for (const e of [agent, dlv, sup, poster, mgr]) await e.stop().catch(() => {});
 link.close();

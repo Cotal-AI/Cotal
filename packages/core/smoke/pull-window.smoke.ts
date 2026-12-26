@@ -1,8 +1,8 @@
 /**
  * `pullWindow` against a real broker: what one window asks for, and that a read made of windows yields
  * every stored message once and in order. The oversized messages are stored while the broker's payload
- * limit is higher. A proxy cuts the link once, between the last message of a pull and its end, where
- * nothing is lost.
+ * limit is higher. A proxy that reads the protocol frame by frame cuts the link once, between the last
+ * message of a pull and its end, where nothing is lost.
  *
  * Run: pnpm smoke:pull-window:live
  */
@@ -46,6 +46,14 @@ const readAll = async (nc: NatsConnection, consumer: Consumer): Promise<{ seqs: 
   }
   return { seqs, windows };
 };
+/** The bytes of the first whole protocol frame from the broker, 0 while it is not all there. */
+const frameSize = (data: Buffer): number => {
+  const line = data.indexOf("\r\n");
+  if (line < 0) return 0;
+  const words = data.subarray(0, line).toString().split(" ");
+  const size = line + 2 + (words[0] === "MSG" || words[0] === "HMSG" ? Number(words.at(-1)) + 2 : 0);
+  return data.length < size ? 0 : size;
+};
 const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 const same = (a: number[], b: number[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 const fill = async (nc: NatsConnection, stream: string, sizes: number[]) => {
@@ -73,8 +81,8 @@ try {
   for await (const _ of pullWindow(nc, first, 100, 2_000)) got++;
   await sleep(300);
   const sent = (await first.info()).delivered.consumer_seq;
-  check("messages of 100 KB arrive in order, about 4 MB a window", same(medium.seqs, upTo(100)) && medium.windows.slice(0, -1).every((n) => n > 35 && n < 42), medium.windows);
-  check("and the broker sent no more than the window yielded", got > 35 && sent === got, { got, sent });
+  check("messages of 100 KB arrive in order, about 4 MB a window", same(medium.seqs, upTo(100)) && medium.windows.length === 3 && medium.windows.slice(0, -1).every((n) => n > 35 && n < 42), medium.windows);
+  check("and the broker sent no more than the window yielded", got > 35 && got < 42 && sent === got, { got, sent });
 
   // The pull holds 100 of these, and the caller wants fewer.
   const part = await reader(nc, "small"), few: number[] = [], none: number[] = [];
@@ -82,8 +90,8 @@ try {
   for await (const m of pullWindow(nc, part, 30, 2_000)) few.push(m.seq);
   check("a window yields no more than the count it was given, also none", same(none, []) && same(few, upTo(30)), { none, few });
 
-  // The first pull holds 20 messages, and the next one does not fit. The link breaks after them, before
-  // the broker's word that the pull is over, so the client asks again for a full pull of 100.
+  // The first pull holds 20 messages, and the next one does not fit. The link breaks after them, in place
+  // of the broker's word that the pull is over, so the client asks again for a full pull of 100.
   await fill(nc, "again", [...Array<number>(20).fill(200_000), 500_000, ...Array<number>(129).fill(10)]);
   let armed = false, cuts = 0;
   const linkPort = await pickFreePort();
@@ -91,13 +99,23 @@ try {
     const far = net.connect(port, "127.0.0.1");
     near.on("error", () => {}); far.on("error", () => {});
     near.pipe(far);
+    let held = Buffer.alloc(0);
     far.on("data", (chunk: Buffer) => {
-      const end = armed ? chunk.indexOf("NATS/1.0 409") : -1, at = end < 0 ? -1 : chunk.lastIndexOf("HMSG ", end);
-      if (at < 0) { near.write(chunk); return; }
-      armed = false; cuts++;
-      near.write(chunk.subarray(0, at)); far.destroy(); setTimeout(() => near.destroy(), 20);
+      held = Buffer.concat([held, chunk]);
+      for (let size = frameSize(held); size > 0; size = frameSize(held)) {
+        const frame = held.subarray(0, size);
+        held = held.subarray(size);
+        if (armed && frame.includes("\r\nNATS/1.0 409")) {
+          armed = false; cuts++;
+          held = Buffer.alloc(0);
+          far.destroy();
+          return;
+        }
+        near.write(frame);
+      }
     });
-    far.on("close", () => near.destroy()); near.on("close", () => far.destroy());
+    // `end` sends what was written before it closes, so everything ahead of the cut arrives.
+    far.on("close", () => near.end()); near.on("close", () => far.destroy());
   });
   await new Promise<void>((done) => link.listen(linkPort, "127.0.0.1", done));
   const far = await connect({ servers: `127.0.0.1:${linkPort}`, reconnectTimeWait: 50, maxReconnectAttempts: 20 });
@@ -106,9 +124,9 @@ try {
   const over = await reader(far, "again");
   armed = true;
   const again = await readAll(far, over), total = (await over.info()).delivered.consumer_seq;
+  check("control: the link was cut once in place of the end of a pull, the client came back, and the broker sent every message once", cuts === 1 && reconnects === 1 && total === 150, { cuts, reconnects, total });
   // More than 100 from one window: the same pull went on after the reconnect.
   check("a pull that is asked again after a reconnect goes on, and the read is whole", same(again.seqs, upTo(150)) && same(again.windows, [120, 30]), again.windows);
-  check("control: the link broke once, the client came back, and the broker sent every message once", cuts === 1 && reconnects === 1 && total === 150, { cuts, reconnects, total });
   await far.close();
   link.close();
 } finally {

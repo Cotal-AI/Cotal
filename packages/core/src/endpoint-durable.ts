@@ -14,7 +14,7 @@ import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { membershipInAllow, isChannelFamily, parsePrincipalKey, lifecycleNameKey, token, parseSubject, subjectMatches } from "./subjects.js";
 import type { CotalMessage } from "./types.js";
-import { AckPolicy, DeliverPolicy } from "@nats-io/jetstream";
+import { AckPolicy, DeliverPolicy, type JsMsg } from "@nats-io/jetstream";
 import { nanos } from "@nats-io/transport-node";
 import { pullWindow } from "./pull-window.js";
 
@@ -91,6 +91,20 @@ export class EndpointDurable {
       inactive_threshold: nanos(30_000), deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: fromSeqExcl + 1,
     });
     let copied = 0;
+    const copy = async (m: JsMsg): Promise<void> => {
+      if (hasStoredOrigin(m.headers)) return;
+      let msg: CotalMessage;
+      try { msg = m.json<CotalMessage>(); } catch { return; }
+      const parsed = parseSubject(m.subject);
+      if (!parsed || parsed.kind !== route.kind || !subjectMatches(subject, m.subject)) return;
+      if (route.kind === "chat" && isRoutedPluginChannel(this.conn.pluginChannelsEnabled, parsed.rest)) return;
+      if (!isFromSubjectSender(msg, parsed) || msg.from.id === owner) return;
+      if (!(await stored(parsed.rest))) return;
+      await this.parts.durableBackstop.publishDinbox(owner, lifecycleUid, {
+        msg, channel: parsed.rest, seq: m.seq, reason: "durable-channel", generation, ...(family ? { row: channel } : {}),
+      });
+      copied++;
+    };
     try {
       const consumer = await this.conn.js.consumers.get(route.stream, name);
       let pending = (await consumer.info()).num_pending;
@@ -100,18 +114,9 @@ export class EndpointDurable {
           got++;
           held = m.info.pending;
           if (m.seq > toSeqIncl) return copied;
-          if (hasStoredOrigin(m.headers)) continue;
-          let msg: CotalMessage;
-          try { msg = m.json<CotalMessage>(); } catch { continue; }
-          const parsed = parseSubject(m.subject);
-          if (!parsed || parsed.kind !== route.kind || !subjectMatches(subject, m.subject)) continue;
-          if (route.kind === "chat" && isRoutedPluginChannel(this.conn.pluginChannelsEnabled, parsed.rest)) continue;
-          if (!isFromSubjectSender(msg, parsed) || msg.from.id === owner) continue;
-          if (!(await stored(parsed.rest))) continue;
-          await this.parts.durableBackstop.publishDinbox(owner, lifecycleUid, {
-            msg, channel: parsed.rest, seq: m.seq, reason: "durable-channel", generation, ...(family ? { row: channel } : {}),
-          });
-          copied++;
+          await copy(m);
+          // Nothing after this one belongs to the copy, so another pull could only fail it.
+          if (m.seq === toSeqIncl) return copied;
         }
         if (got === 0) break;
         // The broker's own count with the last message leaves out posts retention removed meanwhile.

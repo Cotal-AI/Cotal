@@ -15,9 +15,14 @@ const tooLarge = (error: unknown): boolean =>
   error instanceof JetStreamError && /^message size exceeds maxbytes$/i.test(error.message);
 
 /** One pull of about 4 MB, or two messages at the broker's payload limit where that is more, read to its
- *  own end or to `pending` messages. It yields fewer when it is full or when it expired, so only a pull
- *  that yields nothing says that the broker had nothing to send. A message that does not fit, stored while
- *  the payload limit was higher, is pulled alone. */
+ *  own end or to `pending` messages. It yields fewer when it is full, when it expired or when the
+ *  connection closed. A window that yields nothing says that nothing arrived, not that nothing is left.
+ *  A message that does not fit, stored while the payload limit was higher, is pulled alone.
+ *
+ *  The client takes a byte limit or a count, not both, so the broker may send up to 100 messages where
+ *  `pending` is less. On a consumer without acknowledgements those are gone: a caller cannot go on with
+ *  the same consumer after a window that ended at `pending` or that it left early. A pull the client
+ *  repeats after a reconnect keeps its first byte limit, also when the payload limit changed. */
 export async function* pullWindow(nc: NatsConnection, consumer: Consumer, pending: number, expires: number): AsyncGenerator<JsMsg, void, void> {
   if (pending <= 0) return;
   let got = 0;
