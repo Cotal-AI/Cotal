@@ -32,6 +32,10 @@
       "types": "./dist/conversation-resume.d.ts",
       "import": "./dist/conversation-resume.js"
     },
+    "./darwin-work-closure": {
+      "types": "./dist/darwin-work-closure.d.ts",
+      "import": "./dist/darwin-work-closure.js"
+    },
     "./view": {
       "types": "./dist/view/index.d.ts",
       "import": "./dist/view/index.js"
@@ -77,7 +81,8 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cotal-ai/smoke-kit": "workspace:*"
+    "@cotal-ai/smoke-kit": "workspace:*",
+    "@lydell/node-pty": "1.2.0-beta.12"
   },
   "files": [
     "dist",

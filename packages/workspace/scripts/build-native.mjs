@@ -77,7 +77,7 @@ try {
     // linker signs it ad hoc, as macOS requires of native code there.
     execFileSync("xcrun", ["clang", "-bundle", "-undefined", "dynamic_lookup", "-arch", arch === "x64" ? "x86_64" : "arm64",
       `-mmacosx-version-min=${darwinTarget}`, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
-      `-I${include}`, "-o", output, join(root, "native/darwin-process.c")], { cwd: buildDir, stdio: "inherit" });
+      `-I${include}`, "-o", output, ...["darwin-process.c", "darwin-coalition.c", "darwin-work-io.c"].map((file) => join(root, "native", file))], { cwd: buildDir, stdio: "inherit" });
   }
   const bytes = readFileSync(output);
   const tool = (args) => execFileSync("xcrun", args, { encoding: "utf8" }).trim();

@@ -9,6 +9,8 @@
     "node": ">=22.10"
   },
   "scripts": {
+    "smoke:darwin-coalition-probe": "tsx packages/workspace/smoke/darwin-coalition-probe.smoke.ts",
+    "smoke:darwin-work-closure": "tsx packages/workspace/smoke/darwin-work-closure.smoke.ts",
     "smoke:hermes-connected-auth": "tsx implementations/auth/smoke/personal-native-auth.smoke.ts --hermes-connected",
     "smoke:hermes-connected-setup": "pnpm --filter @cotal-ai/connector-hermes... build && tsx extensions/connector-hermes/smoke/connected-setup.smoke.ts",
     "smoke:session-connection-guards": "tsx implementations/auth/smoke/session-connection-guards.smoke.ts",
