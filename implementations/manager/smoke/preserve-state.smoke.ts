@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -892,6 +893,49 @@ let openInventory: ManagerResumeAgent;
   } finally {
     server?.close();
     discardLaunchArtifacts(actualSpec?.artifacts);
+  }
+}
+
+// The batch's launches come from a cache and don't ask `launchUnavailable` again. Codex's own launch
+// asks what it asked: here Windows refuses its sign-in link only once the batch has passed.
+{
+  const codexHome = join(root, "linked-codex-home"), platform = process.platform, spawnSync = childProcess.spawnSync;
+  const saved = { CODEX_HOME: process.env.CODEX_HOME, SystemRoot: process.env.SystemRoot };
+  mkdirSync(codexHome);
+  writeFileSync(join(codexHome, "auth.json"), "{}");
+  const put = (target: object, key: string, value: unknown) => {
+    Object.defineProperty(target, key, { value, configurable: true, enumerable: true, writable: true });
+    syncBuiltinESMExports();
+  };
+  let validated = 0;
+  const codex: Connector = { ...codexConnector, name: "preserve-codex-link", requires: [], buildLaunch: (opts) => {
+    if (opts.validateOnly) { validated++; return codexConnector.buildLaunch(opts); }
+    put(process, "platform", "win32");
+    put(childProcess, "spawnSync", (program: string) => ({ status: 0, stdout: program.endsWith("whoami.exe")
+      ? '"SeChangeNotifyPrivilege","","Enabled"\r\n' : "\r\n    AllowDevelopmentWithoutDevLicense    REG_DWORD    0x0\r\n" }));
+    try { return codexConnector.buildLaunch(opts); }
+    finally { put(process, "platform", platform); put(childProcess, "spawnSync", spawnSync); }
+  } };
+  registry.register(codex);
+  const name = "linked_codex", lifecycleUid = uidFor(name);
+  const { sessionStatePath, artifacts } = codexConnector.buildLaunch({ space: openInventory.space, name, lifecycleUid, workspaceRoot: root, events: false });
+  discardLaunchArtifacts(artifacts);
+  const pointer = `${JSON.stringify({ version: 1, sessionId: "01999999-9999-7999-8999-000000000124", status: "quit" })}\n`;
+  mkdirSync(dirname(sessionStatePath!), { recursive: true });
+  writeFileSync(sessionStatePath!, pointer);
+  process.env.CODEX_HOME = codexHome;
+  process.env.SystemRoot = "C:\\Windows";
+  let spawns = 0;
+  const manager = managerWith((seat) => { spawns++; return fakeHandle(seat); });
+  try {
+    const result = await manager.resumePreserved(inventoryOf({ ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid },
+      launch: { ...openInventory.launch, connector: codex.name, sessionStatePath } }));
+    const error = result.agents[0]?.reply.error ?? result.error;
+    check("a resume that passed the batch is refused at its launch when Codex's sign-in can't be linked there",
+      !result.ok && validated === 1 && spawns === 0 && error?.startsWith("Codex agents can't run on this computer yet.") === true, JSON.stringify({ validated, spawns, result }));
+    check("and the record of its conversation stays as it was", readFileSync(sessionStatePath!, "utf8") === pointer);
+  } finally {
+    for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
 }
 

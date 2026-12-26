@@ -9,9 +9,11 @@ Start a Codex agent on your computer, connect it to a Cotal space, and choose wh
 
 ## Prepare the computer
 
-Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer that will run the agent. Use macOS or Linux for a managed launch. The connector needs `codex` on `PATH` and version `0.145.0` or later. Run `codex --version` to check.
+Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer that will run the agent. The connector needs `codex` on `PATH` and version `0.145.0` or later. Run `codex --version` to check.
 
 Run `codex login` on that computer with [file-based sign-in storage](https://developers.openai.com/codex/auth/). To use an API key, save it with `printenv OPENAI_API_KEY | codex login --with-api-key`. Codex doesn't read `OPENAI_API_KEY` from the environment, so setting the variable alone doesn't sign it in. Cotal can't use credentials stored only in the system keychain.
+
+On Windows, a managed agent also needs [Developer Mode](https://learn.microsoft.com/windows/apps/get-started/enable-your-device-for-development). The agent gets your Codex sign-in through a link, and Windows lets an ordinary account make one only with that setting on. It applies to the whole computer, allows more than this link, and takes an administrator to change. Without it, Cotal refuses to start the agent and says why. The [Codex plugin](#personal) for your own conversations works without it.
 
 A newer Codex release can still need a connector update.
 The Cotal CLI seeds `@cotal-ai/connector-codex` automatically.
