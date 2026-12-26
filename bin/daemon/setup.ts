@@ -451,10 +451,22 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
     }
     if (Date.now() >= deadline) {
       if (pending) return pending;
-      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account did not confirm this computer's registration within 60 seconds; run setup again");
+      throw registrationUnconfirmed(opts.idp, registration?.cloud?.state === "retrying" ? registration.cloud.reason : undefined, opts.daemonHome);
     }
     await pause(250, opts.signal);
   }
+}
+
+/** The background service registers the computer, so setup says what the service met. */
+function registrationUnconfirmed(idp: string, reason: string | undefined, daemonHome: string | undefined): CommandFailure {
+  const status = `${codeSpan(daemonCommandCopy("status", daemonHome))} shows when the account answers`;
+  if (reason === "unreachable") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE",
+    `this computer is signed in, but its background service could not reach ${idp} within 60 seconds, so the computer is not in the account yet`,
+    { native: { code: "ACCOUNT_UNREACHABLE" }, remedy: `check the connection. The service does not see variables set only in this shell, such as NODE_EXTRA_CA_CERTS for a private certificate. It asks again by itself, and ${status}` });
+  if (reason === "refused" || reason === "rate-limited") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE",
+    `this computer is signed in, but ${idp} ${reason === "rate-limited" ? "asked it to wait" : "did not accept its registration"} for 60 seconds, so the computer is not in the account yet`,
+    { native: { code: reason === "rate-limited" ? "ACCOUNT_RATE_LIMITED" : "ACCOUNT_REFUSED" }, remedy: `the background service asks again by itself, and ${status}` });
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account did not confirm this computer's registration within 60 seconds; run setup again");
 }
 
 /** Announce the approval. A person who stops there keeps the service this setup installed, so the line says it first. */

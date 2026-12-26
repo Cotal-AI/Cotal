@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -39,7 +39,7 @@ let releasePrompt: (() => void) | undefined;
 let codeRequests = 0;
 const token = "signal-smoke-session-marker";
 const approval = "sign-in: approve this machine on another device", stays = ". The background service is installed and stays if you stop here";
-const idp = createServer(async (req, res) => {
+const answer = async (req: IncomingMessage, res: ServerResponse) => {
   const route = new URL(req.url!, "http://127.0.0.1").pathname;
   const send = (status: number, body: unknown) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   if (route.endsWith("/device/code")) {
@@ -61,9 +61,15 @@ const idp = createServer(async (req, res) => {
     return void send(200, { token: jwt });
   }
   send(404, {});
-});
-await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
-const url = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`;
+};
+const idp = createServer(answer);
+// These two sign a person in and then fail the service: one ends every call about a computer, one answers 503.
+const silent = createServer((req, res) => void (req.url!.startsWith("/api/cli/machines/") ? req.socket.destroy() : answer(req, res)));
+const failing = createServer((req, res) => void (req.url!.startsWith("/api/cli/machines/") ? res.writeHead(503).end() : answer(req, res)));
+const [url, silentUrl, failingUrl] = await Promise.all([idp, silent, failing].map(async (server) => {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/auth`;
+}));
 writeFileSync(join(working, "loginctl"), `#!${process.execPath}\nif (process.argv[2] === "show-user") console.log("Linger=yes");\n`, { mode: 0o700 });
 writeFileSync(join(working, "systemctl"), `#!${process.execPath}
 const args = process.argv.slice(2);
@@ -72,7 +78,7 @@ else if (args.includes("--property=UnitFileState")) console.log("enabled");
 else if (args.includes("start")) fetch(${JSON.stringify(new URL("/start-service", url).href)}).then(reply => { process.exitCode = reply.ok ? 0 : 1; }, () => { process.exitCode = 1; });
 `, { mode: 0o700 });
 const children = new Set<ChildProcess>();
-function run(args: string[], home = daemonHome, services = native) {
+function run(args: string[], home = daemonHome, services = native, limitMs = 20_000) {
   const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", home], { cwd: root, env: { ...smokeTelemetryEnv(env), PATH: env.PATH!.replace(native, services) }, stdio: ["ignore", "pipe", "pipe"] });
   children.add(child);
   let out = "", err = "";
@@ -82,7 +88,7 @@ function run(args: string[], home = daemonHome, services = native) {
     child.once("error", reject);
     child.once("close", (code, signal) => { children.delete(child); resolve({ code, signal, out, err }); });
   });
-  const timer = args[0] === "serve" ? undefined : setTimeout(() => child.kill("SIGKILL"), 20_000);
+  const timer = args[0] === "serve" ? undefined : setTimeout(() => child.kill("SIGKILL"), limitMs);
   void done.finally(() => { if (timer) clearTimeout(timer); });
   return { child, done, stderr: () => err, stdout: () => out };
 }
@@ -303,6 +309,19 @@ try {
     assert.match(result.err, /already signed in; no approval was needed/);
     assert.equal(codeRequests, before);
   });
+  for (const [name, account, code, message, remedy] of [
+    ["ends the service's calls", silentUrl, "ACCOUNT_UNREACHABLE", /signed in, but its background service could not reach http.* within 60 seconds/, /NODE_EXTRA_CA_CERTS.*`cotal daemon status/],
+    ["answers the service with 503", failingUrl, "ACCOUNT_REFUSED", /signed in, but http.* did not accept its registration for 60 seconds/, /asks again by itself.*`cotal daemon status/],
+  ] as const) {
+    await cell(`setup says why the computer is not in the account when the host ${name}`, async () => {
+      assert.equal((await run(["login", "--idp", account]).done).code, 0);
+      const { error } = JSON.parse((await run(["setup", "--idp", account, "--no-input", "--json"], daemonHome, native, 90_000).done).out);
+      assert.equal(error.code, "DEPENDENCY_UNAVAILABLE");
+      assert.equal(error.cause?.code, code);
+      assert.match(error.message, message);
+      assert.match(error.remedy, remedy);
+    });
+  }
 } finally {
   releasePrompt?.();
   for (const child of children) child.kill("SIGTERM");
@@ -310,7 +329,7 @@ try {
     const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
     child.once("close", () => { clearTimeout(timer); resolve(); });
   })));
-  await new Promise<void>((resolve) => idp.close(() => resolve()));
+  await Promise.all([idp, silent, failing].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
   console.log(`signal smoke root: ${root}`);
   if (!keep) rmSync(root, { recursive: true, force: true });
 }
