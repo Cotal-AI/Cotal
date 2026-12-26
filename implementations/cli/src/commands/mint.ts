@@ -137,10 +137,17 @@ const grantText = (grants: AgentGrantSummary) => `read ${channelList(grants.read
 const sameChannels = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((channel) => b.includes(channel));
 
 /** A replacement holds only the grants its persona file, --identity or grant flags name, not the replaced
- *  credential's, so grants that differ from those are named, with the flags that name the replaced ones. */
-function replacedGrantsChanged(held: AgentGrants | undefined, grants: AgentGrantSummary | null, space: string, name: string): OutputWarning[] {
-  if (!held || !grants || sameChannels(held.read, grants.read) && sameChannels(held.post, grants.post) && held.role === grants.role) return [];
-  return [{ code: "REPLACED_GRANTS_CHANGED", target: { space, name, grants: { read: grants.read, post: grants.post, role: grants.role }, replacedGrants: { read: held.read, post: held.post, role: held.role } }, message: `the credential this replaced held ${grantText(held)}, and this one holds ${grantText(grants)}: a replacement holds only the grants its persona file, --identity or its grant flags name, and \`${grantMintFlags(held).trim()}\` names the replaced ones` }];
+ *  credential's, so grants that differ from those are named, with the flags that name the replaced ones.
+ *  No flag names a deny row, so each one the replacement does not have is named too. */
+function replacedGrantsChanged(held: AgentGrants | undefined, grants: AgentGrantSummary | null, missing: ReturnType<typeof missingDenyRows>, space: string, name: string): OutputWarning[] {
+  if (!held || !grants) return [];
+  const same = sameChannels(held.read, grants.read) && sameChannels(held.post, grants.post) && held.role === grants.role;
+  const rows = [...missing.pub.map((row) => `publish to ${row}`), ...missing.sub.map((row) => `subscribe to ${row}`)];
+  if (same && !rows.length) return [];
+  const changed = `the credential this replaced held ${grantText(held)}, and this one holds ${grantText(grants)}: a replacement holds only the grants its persona file, --identity or its grant flags name, and \`${grantMintFlags(held).trim()}\` names the replaced ones`;
+  const lacks = `the credential this replaced had deny rows this one does not have: ${rows.join(", ")}`;
+  return [{ code: "REPLACED_GRANTS_CHANGED", target: { space, name, grants: { read: grants.read, post: grants.post, role: grants.role }, replacedGrants: { read: held.read, post: held.post, role: held.role }, ...(rows.length ? { missingDenyRows: missing } : {}) },
+    message: [...(same ? [] : [changed]), ...(rows.length ? [lacks] : [])].join("; ") }];
 }
 
 /** A replaced credential with no expiry claim is not revoked by its replacement, so any copy of it
@@ -406,7 +413,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
       ...(result.identityReused && profile === "agent" ? [{ code: "NEW_OUT_OF_BAND_LIFECYCLE", target: { space, name }, message: "The native out-of-band mint reuses the nkey, not the old lifecycle UID. Old inbox/DM footprints were not claimed as reused." }] : []),
       ...replacedStillValid(replaced, identity.id, space, name),
       ...(values.replace ? replaceNotes(replaced, standing !== undefined, profile, space, name, root) : []),
-      ...replacedGrantsChanged(replacedGrants, grants, space, name),
+      ...replacedGrantsChanged(replacedGrants, grants, missingDenyRows(standing === undefined ? {} : credsClaims(standing).nats ?? {}, claims.nats ?? {}), space, name),
     ];
     if (values.provision) assertProvisionedExpiry(creds, target);
     writeResult(presentationOf(values), { command: "auth mint", target: { space, name }, result, warnings }, (data): Report => ({ sections: [
