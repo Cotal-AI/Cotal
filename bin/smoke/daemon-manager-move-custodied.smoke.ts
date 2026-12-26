@@ -3202,6 +3202,8 @@ try {
           return undefined;
         },
         logSeatReaped: () => {},
+        serveBound: () => true,
+        shredUserSecrets: async () => {},
         deprovision: async () => {},
         validateRetainedAuthority: async (entry: { name: string }) => {
           if (entry.name === "seatB") {

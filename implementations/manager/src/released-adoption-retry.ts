@@ -1,5 +1,3 @@
-import { RetainedAgentRefusalError } from "./remote-authority.js";
-
 export const RELEASED_RETRY_STEPS_MS = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000, 120_000, 300_000] as const;
 export const RELEASED_REFUSAL_STEPS_MS = [300_000, 900_000, 1_800_000, 3_600_000] as const;
 export const RELEASED_LIMIT_STEPS_MS = [60_000, 120_000, 240_000, 300_000] as const;
@@ -14,7 +12,6 @@ export function retryDelay(steps: readonly number[], failures: number): number {
 /** How to try again after validating a released agent failed. The error carries the service's answer as its cause. */
 export function retainedRetry(error: unknown, space: string): ReleasedAdoptionOutcome {
   const cause = error instanceof Error ? error.cause : undefined;
-  if (cause instanceof RetainedAgentRefusalError) return "refused";
   // The sign-in service's errors carry their status as `httpStatus`.
   const { status, httpStatus, retryAfterSeconds, body, code } = (cause ?? {}) as { status?: number; httpStatus?: number; retryAfterSeconds?: number; body?: { error?: unknown }; code?: string };
   const answered = status ?? httpStatus;

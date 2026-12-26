@@ -1,5 +1,5 @@
-import { copyPersonaEndpoints, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
-import type { CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
+import { copyPersonaEndpoints, describeCleanupFailures, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
+import type { CleanupFailure, CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, identityVerdict, readRecord, recordPath, socketPath } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
@@ -144,6 +144,8 @@ export interface PreservationDeps {
   /** {@link resumesRefusedFullAccess}. */
   resumesRefusedFullAccess: (entries: readonly ManagerResumeAgent[]) => Promise<ReadonlyMap<string, string>>;
   runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
+  serveBound: () => boolean;
+  shredUserSecrets: (...args: Parameters<Manager["shredUserSecrets"]>) => ReturnType<Manager["shredUserSecrets"]>;
   /** {@link ManagedStaticLifecycle.startupRecovery}. */
   startupRecovery: () => Promise<void> | undefined;
   stopHandle: (...args: Parameters<Manager["stopHandle"]>) => ReturnType<Manager["stopHandle"]>;
@@ -189,6 +191,8 @@ export function preservationDeps(m: Manager): PreservationDeps {
     resumeEntryOf: (...args) => m["resumeEntryOf"](...args),
     resumesRefusedFullAccess: (entries) => resumesRefusedFullAccess(m, entries),
     runtimeFor: (...args) => m["runtimeFor"](...args),
+    serveBound: () => m.serveBound(),
+    shredUserSecrets: (...args) => m["shredUserSecrets"](...args),
     startupRecovery: () => m["staticLifecycle"].startupRecovery,
     stopHandle: (...args) => m["stopHandle"](...args),
     validateRetainedAuthority: (...args) => m["validateRetainedAuthority"](...args),
@@ -968,20 +972,24 @@ export class Preservation {
       return "retry";
     }
     // Only a closed typed refusal says the lifecycle can never come back; then the seat is claimed and
-    // retired as a despawn retires it. Any other failure, a read error or timeout included, leaves it held.
+    // ended. Any other failure, a read error or timeout included, leaves it held.
     let refused: RetainedAgentRefusalError | undefined;
     try {
       // The process already exists. Keep every identity, integrity, authority and ACL check, but do
       // not require its launch form to be replayable until a path actually starts a new process.
       await this.validateRetainedAuthority(record.agent, "adopt-running");
     } catch (e) {
-      if (!(e instanceof RetainedAgentRefusalError)) return retainedRetry(e, this.config.space);
-      refused = e;
-      console.error(`! ${name}: the released seat's lifecycle was refused (${e.reason}); stopping and retiring it`);
+      // The validation names the agent in an error of its own and carries the service's refusal as the cause.
+      const answer = e instanceof Error && e.cause instanceof RetainedAgentRefusalError ? e.cause : e;
+      if (!(answer instanceof RetainedAgentRefusalError)) return retainedRetry(e, this.config.space);
+      refused = answer;
+      // Its retirement names the registration this Manager serves under, so it waits until there is one.
+      if (!this.deps.serveBound()) return "retry";
+      console.error(`! ${name}: the released seat's lifecycle was refused (${refused.reason}); stopping it`);
     }
     const held = this.agents.get(name);
-    if (held?.lifecycleUid === identity.lifecycleUid) return "done";
-    if (held) return "done";
+    // A newer agent of the same name does not keep a refused one running.
+    if (held && !(refused && held.lifecycleUid !== identity.lifecycleUid)) return "done";
     const runtime = this.runtimeFor(reference.kind);
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "done";
     let handle: AgentHandle;
@@ -1064,20 +1072,44 @@ export class Preservation {
         unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
       },
     };
+    if (refused) return this.endRefusedSeat(agent);
     this.agents.set(name, agent);
-    if (refused) await this.teardownManagedAgents([agent]);
-    else {
-      this.watchExit(agent);
-      if (agent.control) {
-        void triggerLiveConnectorMove({
-          ep: this.ep,
-          agents: this.agents,
-          managerInstanceId: this.managerInstanceId,
-          expectedGeneration: this.config.expectedConnectorGeneration,
-          agent,
-        });
-      }
+    this.watchExit(agent);
+    if (agent.control) {
+      void triggerLiveConnectorMove({
+        ep: this.ep,
+        agents: this.agents,
+        managerInstanceId: this.managerInstanceId,
+        expectedGeneration: this.config.expectedConnectorGeneration,
+        agent,
+      });
     }
+    return "done";
+  }
+
+  /** Stop a seat whose lifecycle the service refused for good. It is never listed as an agent of this Manager.
+   *  Until its exit is proved both of its records stay, so the next check finds the same seat again. */
+  private async endRefusedSeat(a: ManagedAgent): Promise<ReleasedAdoptionOutcome> {
+    const unstopped = this.stopHandle(a, true, { kind: "stopped-shutdown" });
+    try {
+      if (unstopped !== undefined) throw new Error(unstopped);
+      await this.awaitHandleExit(a.handle);
+    } catch (e) {
+      a.handle.release?.();
+      console.error(`! ${a.name}: the refused seat's exit is not proved (${rejectionText(e)}); its record stays and the Manager tries again`);
+      return "retry";
+    }
+    this.dropSeatRecord(a);
+    this.logSeatReaped(a, { kind: "stopped-shutdown" });
+    if (a.launch.source.kind === "inline") this.dropInlineSnapshot(a.name, a.lifecycleUid);
+    removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
+    // No record leads back to this lifecycle now, so its local secrets go whatever the service answers.
+    const unshredded: CleanupFailure[] = [];
+    await this.deps.shredUserSecrets(unshredded, a.secretPaths ?? {});
+    const failure = await this.deprovision(this.parts.seatStop.teardownTarget(a)).then(() => undefined, rejectionText);
+    const left = [unshredded.length ? describeCleanupFailures(unshredded) : undefined, failure].filter(Boolean).join("; ");
+    if (left)
+      console.error(`! ${a.name}: the refused seat ended, but the cleanup of its lifecycle ${a.lifecycleUid} did not finish (${left}); it is not tried again`);
     return "done";
   }
 }

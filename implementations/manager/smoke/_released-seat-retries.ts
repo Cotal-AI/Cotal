@@ -1,20 +1,22 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
-import { mintLifecycleUid, newIdentity, type AgentHandle, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
-import { privateUserHome } from "@cotal-ai/smoke-kit";
+import { mintLifecycleUid, newIdentity, type AgentHandle, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
+import { launchSeat } from "@cotal-ai/seat";
+import { makeSeatRoot, privateUserHome } from "@cotal-ai/smoke-kit";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { saveIdpSession } from "../../auth/src/login.js";
 import { pinManagerAuthorityRoute } from "../../auth/src/manager-authority-route.js";
 import { cotalAuthProvider } from "../../auth/src/provider.js";
 import { withIdpSessionDir } from "../../auth/src/session-context.js";
-import { Manager, type ManagerOptions } from "../src/manager.js";
+import { Manager, type ManagedAgent, type ManagerOptions } from "../src/manager.js";
 import { preservationOf } from "../src/preservation.js";
-import { RetainedAgentRefusalError, remoteRetainedAgentValidationRequest, retainedAgentAuthority } from "../src/remote-authority.js";
+import { remoteRetainedAgentValidationRequest, retainedAgentAuthority } from "../src/remote-authority.js";
 import { retainedRetry } from "../src/released-adoption-retry.js";
+import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 
 const space = "released-retries";
@@ -29,10 +31,17 @@ class ReleasedSeatManager extends Manager {
   useCurrentRegistration(instanceId: string): void {
     this.userMode = true;
     this.managerInstanceId = instanceId;
+    this.managerServeIdentity = newIdentity();
+  }
+  bindService(epoch: number): void {
+    this["servePlane"].serviceServe = { handle: {}, nc: { isClosed: () => false }, grant: { epoch } } as never;
+  }
+  listed(): Map<string, ManagedAgent> {
+    return this.agents;
   }
 }
 
-async function seed(root: string, instanceId: string, name: string) {
+async function seed(root: string, instanceId: string, name: string, id = "c".repeat(32)) {
   const lifecycleUid = mintLifecycleUid();
   const store = workspaceSecretStore(root);
   const paths = agentLifecycleSecretFilePaths(root, space, name, lifecycleUid);
@@ -51,11 +60,11 @@ async function seed(root: string, instanceId: string, name: string) {
       dependencies: [configPath], spawner: "operator", startedAt: new Date().toISOString(),
     },
   });
-  // There is no custodian record or exit proof for this reference.
-  writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id: "c".repeat(32) });
+  // Unless a case starts a seat of this ID, there is no custodian record or exit proof for the reference.
+  writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id });
 }
 
-type Mode = "host 403" | "unreadable 403" | "host 403 then 429" | "429 with Retry-After" | "429 without Retry-After" | "valid 200" | "overlapping valid 200" | "a call during each scan" | "503" | "no answer" | "sign-in 403" | "sign-in 429 until a date";
+type Mode = "host 403" | "unreadable 403" | "host 403 then 429" | "429 with Retry-After" | "429 without Retry-After" | "valid 200" | "overlapping valid 200" | "a call during each scan" | "503" | "no answer" | "sign-in 403" | "sign-in 429 until a date" | "refused for good" | "refused after it ended";
 
 let port = 9000;
 /** Answers the sign-in and Manager requests in this process. An HTTP client's own timers would run on the
@@ -88,6 +97,11 @@ function service(mode: Mode, during: { validation?: (actor: string) => Promise<v
         { status: 429, headers: retryAfter ? { "Retry-After": retryAfter } : {} });
     }
     if (mode === "503") return new Response("unavailable", { status: 503 });
+    if (mode.startsWith("refused")) {
+      const { space, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target } = request;
+      return Response.json({ v: 1, kind: "manager-retained-agent-refusal", space, owner, actor, instanceId, managerLifecycleUid,
+        requestId, registrationProof, serveEpoch, target, reason: target.actor === "two" ? "superseded" : mode === "refused after it ended" ? "revoked" : "retired" });
+    }
     if (mode === "no answer") throw new TypeError("fetch failed", { cause: { code: requests.length <= 2 ? "ECONNRESET" : "ECONNREFUSED" } });
     const { space, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target } = request;
     return Response.json({ v: 1, space, owner, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target,
@@ -107,6 +121,7 @@ async function measure(mode: Mode) {
   const state = { v: 1 as const, space, instanceId: mintLifecycleUid(), lifecycleUid: mintLifecycleUid(), identities: {
     supervisor: newIdentity(), executor: newIdentity(), serve: newIdentity(), goalWriter: newIdentity(), sessionLedger: newIdentity(),
   } };
+  const prepared: string[] = [], asked: string[] = [];
   const remoteAuthority = {
     ...state, owner, agentBearerExchangeUrl: `${url}/exchange`,
     validateRetainedAgent: async ({ owner, actor, lifecycleUid, actorToken, sentinelCreds }) => {
@@ -114,8 +129,17 @@ async function measure(mode: Mode) {
       const result = await withIdpSessionDir(root, () => cotalAuthProvider.validateRemoteRetainedAgent!({ store, dir, request }));
       return retainedAgentAuthority(result, request);
     },
-  } satisfies Pick<NonNullable<ManagerOptions["remoteAuthority"]>, "owner" | "agentBearerExchangeUrl" | "validateRetainedAgent"> & typeof state;
-  const manager = new ReleasedSeatManager({ space, servers: "nats://127.0.0.1:4222", runtime: "pty", workspaceRoot: root,
+    prepareAgentRetirement: async ({ target }) => {
+      prepared.push(target.actor);
+      if (prepared.length === 1 || mode === "refused after it ended") throw new Error("the service is restarting");
+    },
+    actors: { serve: "serve" } as NonNullable<ManagerOptions["remoteAuthority"]>["actors"],
+    mintRetirementRequester: async ({ target, serveEpoch }) => {
+      asked.push(`${target.actor} ${target.lifecycleUid} ${serveEpoch}`);
+      throw new Error("the fixture has no broker to ask on");
+    },
+  } satisfies Pick<NonNullable<ManagerOptions["remoteAuthority"]>, "owner" | "agentBearerExchangeUrl" | "validateRetainedAgent" | "prepareAgentRetirement" | "actors" | "mintRetirementRequester"> & typeof state;
+  const manager = new ReleasedSeatManager({ space, servers: "nats://127.0.0.1:4222", runtime: "pty", workspaceRoot: root, preserveStopTimeoutMs: 5_000,
     remoteAuthority: remoteAuthority as unknown as NonNullable<ManagerOptions["remoteAuthority"]> });
   manager.useCurrentRegistration(state.instanceId);
   const preservation = preservationOf(manager)!;
@@ -127,20 +151,39 @@ async function measure(mode: Mode) {
     return task;
   };
   let claims = 0;
-  const adopt = (): AgentHandle => {
+  const seats = { one: { stops: 0, releases: 0, running: true }, two: { stops: 0, releases: 0, running: true } };
+  /** The first stop of "one" fails, and "two" has not exited when its first stop's wait ends. */
+  const adopt = (reference: { kind: "pty"; id: string }): AgentHandle => {
     claims++;
-    throw new Error("fixture cannot prove the process is gone");
+    if (mode !== "refused for good") throw new Error("fixture cannot prove the process is gone");
+    const name = requests.at(-1)!.actor as "one" | "two", seat = seats[name];
+    return { name, kind: "pty", reference, status: () => seat.running ? "running" : "exited",
+      stop: () => {
+        if (++seat.stops > 1) seat.running = false;
+        else if (name === "one") throw new Error("the custodian refused the stop");
+      },
+      waitForExit: () => seat.running ? new Promise(() => {}) : Promise.resolve(),
+      release: () => { seat.releases++; }, interrupt: () => {}, attach: () => { throw new Error("not attachable"); } };
   };
-  mock.method(manager as unknown as { runtimeFor(): unknown }, "runtimeFor", () => ({ kind: "pty", adopt }));
+  const names = ["one", "two"], seatIds = ["1", "2"].map((digit) => digit.repeat(32));
+  const seatRoot = mode === "refused after it ended" ? makeSeatRoot("cotal-released-ended-") : undefined;
+  const priorSeatRoot = process.env.COTAL_SEAT_ROOT;
+  if (seatRoot) {
+    process.env.COTAL_SEAT_ROOT = seatRoot;
+    names.forEach((name, i) => launchSeat({ root: seatRoot, id: seatIds[i], name, cwd: root, spec: { command: process.execPath, args: ["-e", ""], env: {} } }));
+    for (let turn = 0; turn < 500 && !seatIds.every((id) => existsSync(join(seatRoot, id, "exit.json"))); turn++) await new Promise((done) => setTimeout(done, 20));
+  }
+  const runtime = seatRoot ? new CustodialPtyRuntime(seatRoot) : { kind: "pty", adopt };
+  mock.method(manager as unknown as { runtimeFor(): unknown }, "runtimeFor", () => runtime);
   const logs: string[] = [];
   mock.method(console, "error", (...args: unknown[]) => logs.push(args.join(" ")));
   // A wait until a date is a fraction of a second when the clock is not on a whole one.
-  mock.timers.enable({ apis: ["setTimeout", "Date"], now: mode === "sign-in 429 until a date" ? startTime + 432 : startTime });
+  // Proving a real seat gone waits on the real clock.
+  mock.timers.enable({ apis: seatRoot ? ["Date"] : ["setTimeout", "Date"], now: mode === "sign-in 429 until a date" ? startTime + 432 : startTime });
   try {
     pinManagerAuthorityRoute(store, dir, space, { endpoint: `${url}/manager-service-authority`, idpUrl });
     saveIdpSession(root, idpUrl, { token: "fixture", sub: "fixture", expiresAt: startTime / 1000 + 86_400 });
-    const names = ["one", "two"];
-    for (const name of names) await seed(root, state.instanceId, name);
+    for (const [i, name] of names.entries()) await seed(root, state.instanceId, name, seatRoot && seatIds[i]);
     if (mode === "a call during each scan") {
       // No retry is left to hide a call the scans missed.
       preservation.stopReleasedAdoptionRetry();
@@ -155,6 +198,57 @@ async function measure(mode: Mode) {
       await Promise.all(calls);
       assert.deepEqual(requests.map((r) => r.actor), ["one", "two", "three", "four"]);
       return { counts: [requests.length, requests.length, requests.length], claims };
+    }
+    if (mode === "refused after it ended") {
+      const uid = Object.fromEntries(names.map((name) => [name, readReleasedSeatReference(root, space, name)!.lifecycleUid]));
+      const left = () => names.filter((name) => {
+        const paths = agentLifecycleSecretFilePaths(root, space, name, uid[name]!);
+        return existsSync(paths.actorToken) || existsSync(paths.sentinelCreds);
+      });
+      manager.bindService(7);
+      await manager.reclaimReleasedSeats();
+      const atStart = requests.length;
+      await manager.reclaimReleasedSeats();
+      console.log(`${mode}: ${atStart} at start, ${requests.length} after another check`);
+      assert.deepEqual({ kept: names.filter((name) => readSeatRecord(root, space, name) || readReleasedSeatReference(root, space, name)),
+        custody: readdirSync(seatRoot!), secrets: left(), prepared, asked }, { kept: [], custody: [], secrets: [], prepared: names, asked: [] },
+      "an agent that had already ended leaves nothing behind on this computer, also when the service fails its cleanup");
+      return { counts: [atStart, atStart, requests.length], claims };
+    }
+    if (mode === "refused for good") {
+      const both = names.flatMap((name) => [`${name} record`, `${name} reference`]);
+      const uid = Object.fromEntries(names.map((name) => [name, readReleasedSeatReference(root, space, name)!.lifecycleUid]));
+      const newer = { name: "two", lifecycleUid: mintLifecycleUid() } as ManagedAgent;
+      manager.listed().set("two", newer);
+      const seen = () => ({
+        stops: [seats.one.stops, seats.two.stops], releases: [seats.one.releases, seats.two.releases],
+        kept: names.flatMap((name) => [...readSeatRecord(root, space, name) ? [`${name} record`] : [], ...readReleasedSeatReference(root, space, name) ? [`${name} reference`] : []]),
+        prepared: [...prepared], asked: asked.map((line) => names.reduce((text, name) => text.replace(uid[name]!, "its lifecycle"), line)),
+      });
+      const next = async (ms: number, exitWait = 0) => {
+        mock.timers.tick(ms);
+        if (exitWait) {
+          for (let turn = 0; turn < 10_000 && !seats.two.stops; turn++) await new Promise((done) => setImmediate(done));
+          mock.timers.tick(exitWait);
+        }
+        await Promise.all(scans.splice(0));
+        return seen();
+      };
+      await manager.reclaimReleasedSeats();
+      const unbound = seen(), atStart = requests.length;
+      manager.bindService(7);
+      const unproved = await next(1_000, 5_000), ended = await next(2_000);
+      const after = requests.length;
+      for (let minute = 1; minute <= 60; minute++) { mock.timers.tick(60_000); await Promise.all(scans.splice(0)); }
+      console.log(`${mode}: ${atStart} at start, ${after} until both ended, ${requests.length} after another hour; runtime claims=${claims}`);
+      assert.deepEqual({ unbound, unproved, ended, unfinished: logs.filter((line) => line.includes("the service is restarting")).length, listed: [...manager.listed().values()] }, {
+        unbound: { stops: [0, 0], releases: [0, 0], kept: both, prepared: [], asked: [] },
+        unproved: { stops: [1, 1], releases: [1, 1], kept: both, prepared: [], asked: [] },
+        ended: { stops: [2, 2], releases: [1, 1], kept: [], prepared: ["one", "two"], asked: ["two its lifecycle 7"] },
+        unfinished: 1,
+        listed: [newer],
+      }, "a refused agent keeps its record until its exit is proved, and its retirement is asked for once");
+      return { counts: [atStart, after, requests.length], claims };
     }
     const first = manager.reclaimReleasedSeats();
     if (mode === "overlapping valid 200") {
@@ -209,6 +303,11 @@ async function measure(mode: Mode) {
     mock.timers.reset();
     mock.restoreAll();
     rmSync(root, { recursive: true, force: true });
+    if (seatRoot) {
+      if (priorSeatRoot === undefined) delete process.env.COTAL_SEAT_ROOT;
+      else process.env.COTAL_SEAT_ROOT = priorSeatRoot;
+      rmSync(seatRoot, { recursive: true, force: true });
+    }
   }
 }
 
@@ -229,11 +328,12 @@ export async function releasedSeatRetries(): Promise<void> {
     ["no answer", 2, 12, 18, 0],
     ["sign-in 403", 2, 2, 4, 0],
     ["sign-in 429 until a date", 1, 1, 2, 0],
+    ["refused for good", 2, 6, 6, 4],
+    // Custody of a seat outside the Manager's process exists on Linux only.
+    ...(process.platform === "linux" ? [["refused after it ended", 2, 2, 2, 0] satisfies [Mode, number, number, number, number]] : []),
   ];
   for (const [retryAfterSeconds, limitedMs] of [[399.568, 399_568], [1e307, 0], [-1, 0], ["120", 0], [undefined, 0]])
     assert.deepEqual(retainedRetry(new Error("refused", { cause: { status: 429, retryAfterSeconds } }), space), { limitedMs });
-  const typed = new RetainedAgentRefusalError({ target: { owner, actor: "one", lifecycleUid: mintLifecycleUid() }, reason: "revoked" } as RemoteRetainedAgentRefusalResult);
-  assert.equal(retainedRetry(new Error("could not be reused", { cause: typed }), space), "refused");
   try {
     for (const [mode, ...expected] of counts) {
       const observed = await measure(mode);
