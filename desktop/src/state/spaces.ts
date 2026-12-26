@@ -385,11 +385,11 @@ export class Spaces extends Store<SpacesState> {
         return answer;
       };
       const { state, reason, startupFailure } = await Promise.race([answer, seen()]);
-      await this.service.read();
+      const status = await this.service.read() ? this.service.get().status : undefined;
       if (runs({ state })) return;
-      // As the service sees it, without what runs in this window: it was turned off meanwhile or is on its way out, or the row has a button of
-      // its own, as for most of what can be missing.
-      const { status } = this.service.get(), now = status && spaceRows(status, this.get().catalog).find(item => item.space === space), fix = now?.fix;
+      // As the service sees it now, without what runs in this window: it was turned off meanwhile or is on its way out, or the row has a button
+      // of its own, as for most of what can be missing. What an earlier status said doesn't hide why it didn't start.
+      const now = status && spaceRows(status, this.get().catalog).find(item => item.space === space), fix = now?.fix;
       if (status && now?.group !== "using" || fix && fix.action !== "start" && fix.action !== "check") return;
       throw startupFailure === "sign-in-required" ? new DaemonRefusal("NOT_SIGNED_IN", "This computer is not signed in.") : new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? reason : "");
     });

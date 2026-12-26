@@ -435,11 +435,20 @@ for (const [name, space, before, after, text] of [
 });
 
 test("a start that was refused keeps its reason when the service doesn't answer afterwards", async context => {
-  for (const [name, status] of [["it was stopped", stoppedByYou()], ["it is silent", silent()]] as const) await context.test(name, async each => {
-    const it = await open(each);
-    it.replies["manager-start"] = () => { it.status = status; return { space: "acme", state: "refused", reason: "The agent host needs a newer version of Cotal." }; };
-    await it.app.spaces.start(row(it, "acme"));
-    const { state, error } = it.app.operations.of("space:acme") ?? {};
+  const waits = unlisted({ state: "refused", hostingIntent: true });
+  for (const [name, space, before, last, then] of [
+    ["it was stopped", "acme", working(), working(), stoppedByYou()],
+    ["it is silent, and last said that its account takes the space off", "acme", working(), working({ account: account([connected("acme", { desired: false, removal: { state: "running" } })]) }), silent()],
+    ["it is silent, and last named nothing of a space in no list", "mine", waits, unlisted(), silent()],
+    ["it is silent, and last said that the agent host is on its way out", "mine", waits, unlisted({ hostingIntent: false }), silent()],
+  ] as const) await context.test(name, async each => {
+    const it = await open(each, before), done = it.app.spaces.start(row(it, space));
+    await settle();
+    await it.say(last);
+    it.status = then;
+    it.last("manager-start").answer({ space, state: "refused", reason: "The agent host needs a newer version of Cotal." });
+    await done;
+    const { state, error } = it.app.operations.of(`space:${space}`) ?? {};
     assert.deepEqual([state, (error as Error | undefined)?.message], ["failed", "The agent host needs a newer version of Cotal."]);
   });
 });
