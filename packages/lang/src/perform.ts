@@ -1036,8 +1036,8 @@ function throwIfStackExhausted(settled: readonly PromiseSettledResult<unknown>[]
   if (exhausted !== undefined) throw exhausted.reason as Error;
 }
 
-/** A row the journal could not record ends the run ahead of a branch that was released or held
- *  (§7.6, §9.2, §10.5). The error names one row: the end of a step that finished if there is one,
+/** A row the journal could not record ends the run ahead of a branch that was released or held, and
+ *  whichever row was refused first (§7.6, §9.2, §10.5). The error names one row: the end of a step that finished if there is one,
  *  since nothing else says what it did, then of a cancelled one, which may have started, then of one
  *  this host refused, then a `pending` row. */
 function throwIfRowRefused(settled: readonly PromiseSettledResult<unknown>[]): void {
@@ -1137,7 +1137,7 @@ export async function runScope(
         // disagreement on a run the program has no standing to speak for.
         if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
           const settled = await Promise.allSettled(running);
-          if (e instanceof RunReleased || e instanceof RunHeld) throwIfRowRefused(settled);
+          if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected) throwIfRowRefused(settled);
           throw e;
         }
         // The first rejection cancels the rest, then rethrows. The intent travels WITH the
@@ -1373,7 +1373,7 @@ export async function runScope(
       // divergence cancels nothing.
       if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
         const settled = await Promise.allSettled(launched);
-        if (e instanceof RunReleased || e instanceof RunHeld) throwIfRowRefused(settled);
+        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected) throwIfRowRefused(settled);
         throw e;
       }
       for (const f of frames) f.signal.cancel("a sibling branch failed");
