@@ -29,6 +29,9 @@ import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference,
 import type { ManagerConfig } from "../src/manager-config.js";
 import type { ManagerStartState } from "../src/manager-start-state.js";
 import type { ManagedAgent } from "../src/manager.js";
+import { releasedSeatRetries } from "./_released-seat-retries.js";
+
+await releasedSeatRetries();
 
 const graded = new Map<string, boolean>();
 const lines: string[] = [];
