@@ -144,13 +144,14 @@ async function exercise(sender: MeshAgent, reader: MeshAgent, workspace: string,
 
 async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: string, args: { channel: string; path: string }, since: number): Promise<void> {
   let puts = 0, posts = 0, confirms = 0;
-  let refuseConfirm = false;
+  let refuseConfirm = false, stopBeforeConfirm = false;
   const invoke = sender.invokeEndpoint.bind(sender);
   sender.invokeEndpoint = (endpoint, command, input, opts) => {
     if (endpoint === ARTIFACTS_ENDPOINT && command === ARTIFACTS_PUT_BEGIN_COMMAND) puts++;
     if (endpoint === ARTIFACTS_ENDPOINT && command === ARTIFACTS_CONFIRM_ATTACH_COMMAND) {
       confirms++;
       if (refuseConfirm) return Promise.reject(new Error("confirmation interrupted"));
+      if (stopBeforeConfirm) return daemon!.close().then(() => invoke(endpoint, command, input, opts));
     }
     return invoke(endpoint, command, input, opts);
   };
@@ -189,6 +190,15 @@ async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: st
     !posted.unanswered && posted.messages.length === 1 && posts === 2 && confirms === 1, { unconfirmed, posted });
   assert.deepEqual(posted.messages[0]?.parts, [{ kind: "artifact", name: "report.bin", mediaType: "application/octet-stream",
     digest: unconfirmed.structured?.digest, size: 4 }], "an omitted text produces only the artifact part and uses the defaults");
+
+  refuseConfirm = false;
+  stopBeforeConfirm = true;
+  const silent = await send(args);
+  daemon = await serveDelivery([ARTIFACTS_ENDPOINT]); // It also answers history.
+  const once = await reader.ep.recallChannel(channel, posted.seqs[0]!);
+  check("when the file service stops after the post, the answer names the post and says not to send again", silent.isError === true &&
+    silent.text.startsWith(`Posted ${silent.structured?.digest} to #${channel} at seq ${once.seqs[0]}. Do not send it again, that would create another post. Attachment confirmation failed: no file service answered`) &&
+    !/try (once more|again)/i.test(silent.text) && !once.unanswered && once.messages.length === 1 && posts === 3 && confirms === 2, { silent, once });
 }
 
 /** What an agent may send: files of the workspace root and of the folder its Manager started it in, wherever the
