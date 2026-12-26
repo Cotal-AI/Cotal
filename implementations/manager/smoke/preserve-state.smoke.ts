@@ -22,7 +22,7 @@ import {
 } from "@cotal-ai/core";
 import { codexConnector } from "@cotal-ai/connector-codex";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
-import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
+import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, readSeatCheckpoint, seatCheckpointDir, setFullAccess } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
 // is a dev-only smoke import from source, the same way attach.smoke.ts reads the CLI's ws client.
@@ -832,6 +832,81 @@ let openInventory: ManagerResumeAgent;
   check("a batch re-checks the seat mode before each launch and refuses one the connector no longer offers",
     !result.ok && started.join(",") === "moded_first" && second?.ok === false && /offers seat modes "structured" on this host, not "interactive"/.test(second.error ?? ""),
     JSON.stringify({ started, result }));
+}
+
+// Nobody asks for a resume, so an agent that needs Full access comes back only where this computer allows
+// it. A cut that could not bring it back is refused before it stops anything. What the agent needs is read
+// from its own source, because an agent taken over from an earlier manager holds no record of its launch.
+{
+  const previous = process.env.COTAL_HOME, sandbox = mkdtempSync(join(tmpdir(), "cotal-preserve-full-"));
+  process.env.COTAL_HOME = sandbox;
+  try {
+    const given: unknown[] = [];
+    const full: Connector = {
+      kind: "connector", name: "preserve-full", needsFullAccess: (opts) => opts.launchOptions?.["permission-mode"] === "bypassPermissions",
+      buildLaunch: (opts) => { given.push(opts.fullAccess); return { command: "true", args: [] }; },
+    };
+    registry.register(full);
+    const personaIn = (file: string, mode: string): string => {
+      const path = join(root, "personas", file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `---\nname: worker\nlaunchOptions:\n  permission-mode: ${mode}\n---\nworker persona\n`);
+      return path;
+    };
+    const fullPersona = personaIn("full.md", "bypassPermissions"), askPersona = personaIn("full-asks.md", "default");
+    const runFile = join(runDir, "full.json"), runPersona = join(runDir, "full", "agents", "worker.md");
+    mkdirSync(dirname(runPersona), { recursive: true });
+    writeFileSync(runPersona, "---\nname: worker\n---\nworker persona\n");
+    const manifestOf = (mode: string) => {
+      writeFileSync(runFile, JSON.stringify({
+        apiVersion: "cotal-launch/v1", space: "preserve-smoke", runId: "full",
+        agents: [{ name: "worker", agent: "preserve-full", subscribe: ["general"], allowSubscribe: ["general"], allowPublish: [], hash: "full123", launchOptions: { "permission-mode": mode } }],
+      }));
+      return { kind: "manifest", runId: "full", requested: "worker", hash: "full123", configPath: runPersona, configSha256: digest(runPersona), manifestSha256: digest(runFile) };
+    };
+    const personaOf = (configPath: string) => ({ kind: "persona", ref: "worker", configPath, configSha256: digest(configPath) });
+    const cut = async (source: object, extra: object = {}) => {
+      const manager = managerWith((name) => fakeHandle(name)), handle = fakeHandle("worker"), seat = managed("worker", "open_principal_full", handle, "persona");
+      (manager as unknown as { agents: Map<string, unknown> }).agents.set("worker", { ...seat, agent: "preserve-full", launch: { ...seat.launch, source }, ...extra });
+      const plan = await manager.preparePreservation("full-cut");
+      manager.abortPreservation("full-cut");
+      return { ok: plan.ok, stops: handle.stops, said: plan.failures.map(({ name, error }) => `${name}: ${error}`) };
+    };
+    const refusedCut = (plan: Awaited<ReturnType<typeof cut>>): boolean => !plan.ok && plan.stops === 0 && plan.said.length === 1 && /^worker: it needs Full access.*cotal host full-access allow/.test(plan.said[0]!);
+    const byPersona = await cut(personaOf(fullPersona)), byManifest = await cut(manifestOf("bypassPermissions"));
+    check("where nobody allowed Full access, a cut that holds such an agent is refused before it stops anything, and names the command", refusedCut(byPersona), byPersona);
+    check("and so is one whose manifest names Full access", refusedCut(byManifest), byManifest);
+    const asking = [await cut(personaOf(askPersona)), await cut(manifestOf("default"))];
+    check("control: the same cuts go ahead for an agent that asks", asking.every(({ ok }) => ok), asking);
+    const once = await cut(personaOf(fullPersona), { once: true });
+    check("an agent that no later manager starts again is refused for that reason alone", !once.ok && once.said.length === 1 && /a once seat runs its one task/.test(once.said[0]!), once);
+    setFullAccess("allowed");
+    const permitted = [await cut(personaOf(fullPersona)), await cut(manifestOf("bypassPermissions"))];
+    check("and they go ahead with Full access where it is allowed", permitted.every(({ ok }) => ok), permitted);
+    const entry = (name: string): ManagerResumeAgent => ({
+      ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) },
+      launch: { ...openInventory.launch, connector: "preserve-full", source: { kind: "persona", ref: "worker", configPath: fullPersona, configSha256: digest(fullPersona) } },
+      dependencies: [fullPersona],
+    });
+    const resume = async (onStart?: () => void) => {
+      const started: string[] = [];
+      given.length = 0;
+      const result = await managerWith((name) => { started.push(name); onStart?.(); return fakeHandle(name); }).resumePreserved(inventoryOf(entry("full_first"), entry("full_second")));
+      return { ok: result.ok, started: started.join(), given: given.join(), said: JSON.stringify(result.agents) };
+    };
+    const allowed = await resume();
+    check("a resume starts each such agent with the decision of that moment", allowed.ok && allowed.started === "full_first,full_second" && allowed.given === "true,true", allowed);
+    setFullAccess("undecided");
+    const undecided = await resume();
+    check("where nobody allowed it, a resume starts none of the batch", !undecided.ok && undecided.started === "" && undecided.given === "" && /Nobody has allowed Full access/.test(undecided.said), undecided);
+    setFullAccess("allowed");
+    const changed = await resume(() => setFullAccess("never"));
+    check("a Never that arrives during a resume stops the agents that did not start yet", !changed.ok && changed.started === "full_first" && changed.given === "true" && /set to Never/.test(changed.said), changed);
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previous;
+    rmSync(sandbox, { recursive: true, force: true });
+  }
 }
 
 // Use Codex's real launch builder and pointer path. The smoke runtime stands in for the host at the

@@ -217,6 +217,11 @@ export interface LaunchOpts {
    *  launch (`cotal host mcp allow`). A connector passes saved servers from Cloud only when it is true.
    *  Absent for a launch with no Manager. */
   mcpFromCloud?: boolean;
+  /** This launch may start in the mode where its harness asks for nothing, as the Manager decided it
+   *  for this one launch from this computer's setting and from who asked for it (`cotal host
+   *  full-access`). Set only where {@link Connector.needsFullAccess} says that the launch needs it.
+   *  Never kept: every launch is decided again. */
+  fullAccess?: true;
   /** Extra environment names an operator deliberately declared in `spawn.env`, resolved by the
    *  caller exactly as {@link mcpServers} is. The default supplies no extras: the child receives the
    *  fixed OS allow-list, the machine-wide `COTAL_*` operator knobs, and connector-declared inputs
@@ -253,6 +258,10 @@ export interface OnceSeat {
   /** The manager's workspace root, as {@link LaunchOpts.workspaceRoot} carried it at launch. */
   workspaceRoot: string;
 }
+
+/** What {@link Connector.needsFullAccess} is asked about. The Manager also asks before the start, when a
+ *  {@link LaunchOpts.carried} conversation has no home of its own yet. */
+export type FullAccessLaunch = Pick<LaunchOpts, "cwd" | "launchOptions"> & { carried?: Omit<NonNullable<LaunchOpts["carried"]>, "home"> };
 
 /** A recipe for starting an agent as a mesh node — command, args, and extra env. */
 export interface LaunchSpec {
@@ -619,6 +628,10 @@ export interface Connector extends Extension {
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
+  /** Whether this launch starts in a mode where the harness asks for nothing, and has no terminal to
+   *  show its own warning about that in. The Manager then decides whether it may, and `buildLaunch`
+   *  must refuse such a launch without {@link LaunchOpts.fullAccess}. Absent: no launch does. */
+  needsFullAccess?(opts: FullAccessLaunch): boolean;
   /** Optional model catalog hook. The manager calls this for selector UIs and keeps the last answer.
    *  A launch's model, variant and modes are checked against the kept catalog, and one it does not
    *  list is refused. Without this hook, or with a catalog that reports none, is incomplete or cannot

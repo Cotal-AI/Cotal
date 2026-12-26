@@ -38,7 +38,7 @@ The button showing the current permission mode opens **Permissions** when the ap
 | **Ask** | The app asks before commands and edits. Answer its requests from the card in [Chats](chats-and-channels.mdx). |
 | **Auto-approve edits** | The app can edit files without asking, but asks before commands. |
 | **Auto** | The app uses a safety check to approve routine actions. |
-| **Full access** | The app runs without asking for approval. |
+| **Full access** | The app runs without asking for approval. Where Claude Code has no terminal, as on Windows, you allow this once on that computer with [`cotal host full-access allow`](cli-agents-reference.mdx#host-full-access). |
 
 File and command permissions are separate from the agent's access in Cotal. Under **Add to this launch**, use **Channel access** → **Choose channels** to set **Read** and **Post** independently, within your own access. Use **Join channels** to choose which channels the agent listens to from startup. Include every joined channel in its read access.
 

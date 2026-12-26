@@ -6,6 +6,7 @@ import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, c
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, resolveSkillStacks, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
+import type { LaunchCaller } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
 import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
@@ -278,10 +279,16 @@ export class SeatStart {
     return undefined;
   }
 
-  private async prepareResume(connector: ExecutionConnector, agent: string, launch: LaunchOpts & { cwd: string }, exact: boolean, resumeFromHandle: boolean): Promise<string | undefined> {
+  private async prepareResume(connector: ExecutionConnector, agent: string, launch: LaunchOpts & { cwd: string }, exact: boolean, resumeFromHandle: boolean,
+    start: Pick<LaunchCaller, "caller"> & { runtime: ExecutionRuntime; carried: TranscriptClaim | undefined }): Promise<string | undefined> {
     const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
       space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
     }) : undefined;
+    // Asked here so that a launch this computer refuses provisions nothing, and once more as it starts. The connector hears of a carried
+    // conversation both times, because that can decide whether the seat has a terminal. A runtime that starts seats elsewhere launches
+    // nothing here, so this computer's choice is not asked for one: the seat's own launch, on the computer it runs on, decides.
+    if (!start.runtime.spawnDelegated) launch.fullAccess = await this.deps.fullAccess(connector,
+      { ...launch, ...(start.carried && { carried: { transcript: start.carried.path, cwd: launch.cwd } }) }, { caller: start.caller, preflight: true });
     if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
       await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
         prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
@@ -677,7 +684,7 @@ export class SeatStart {
         modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
         ...hostFields,
-      }, exact, resumeFromHandle);
+      }, exact, resumeFromHandle, { caller: authenticatedCaller, runtime, carried });
     } catch (error) { return { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
     const unportable = runtime.spawnDelegated ? Object.keys(launchOptions ?? {}).filter((k) => typeof launchOptions![k] !== "string") : [];
@@ -1111,6 +1118,7 @@ export class SeatStart {
         // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
         const consent = decideLaunchConsent(launchOpts);
         launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
+        launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         spec = await connector.buildLaunch(launchOpts);
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);

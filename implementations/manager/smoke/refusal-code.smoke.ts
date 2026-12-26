@@ -46,6 +46,19 @@ registry.register({
   buildLaunch() { throw new Error("a refused reservation must not build a launch"); },
 } as Connector);
 
+// A harness that always needs Full access, and a runtime that starts its seats on another computer.
+let fullAccessAsked = 0;
+registry.register({
+  kind: "connector", name: "refusal-full", requires: ["node"],
+  needsFullAccess: () => { fullAccessAsked++; return true; },
+  buildLaunch() { throw new Error("a refused start must not build a launch"); },
+} as Connector);
+const elsewhere = (): never => { launches++; throw new Error("a refused enrollment must not launch"); };
+registry.register({
+  kind: "runtime", name: "refusal-elsewhere", available: () => true,
+  create: () => ({ kind: "refusal-elsewhere", streamsTerminal: false, spawn: elsewhere, spawnDelegated: elsewhere }),
+} as RuntimeProvider);
+
 const port = await freePort();
 const servers = `nats://127.0.0.1:${port}`;
 const space = "refusal-code";
@@ -122,6 +135,7 @@ try {
   const hostState = manager as unknown as {
     userMode: boolean;
     config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(): Promise<never> } | undefined };
+    userProvision: { delegatedMeshRecord(): unknown };
   };
   const savedMode = hostState.userMode;
   const savedAuthority = hostState.config.remoteAuthority;
@@ -189,6 +203,20 @@ try {
         });
       }
     }
+
+    // Whether a computer allows Full access is its own user's choice, so this one's choice says nothing
+    // about a seat that runs on another computer. Nobody has decided here.
+    refusal = new EpEnvelopeError("permission-denied", "enrollment retired", enrollmentDetails, "not-executed");
+    hostState.userProvision.delegatedMeshRecord = () => ({});
+    for (const [runtime, where, asked, reaches, says] of [
+      ["refusal-elsewhere", "on another computer is not asked about this one's choice and goes on to enrollment", 0, 1, /enrollment retired/],
+      ["refusal-code", "here is refused by this computer's choice before enrollment", 1, 0, /Nobody has allowed Full access/],
+    ] as const) await cell(`a Full access seat that starts ${where}`, async () => {
+      const name = freshEnrollmentPersona(), before = [fullAccessAsked, enrollments];
+      const reply = await manager.startAgent({ name, agent: "refusal-full", runtime, events: false });
+      assert.deepEqual([reply.ok, fullAccessAsked - before[0]!, enrollments - before[1]!], [false, asked, reaches], reply.error);
+      assert.match(reply.error ?? "", says);
+    });
   } finally {
     hostState.userMode = savedMode;
     // Restores the config of the manager built without a hosting authority.
