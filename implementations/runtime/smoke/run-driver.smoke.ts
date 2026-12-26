@@ -1187,7 +1187,35 @@ console.log(`  (${seam.cells.length} cited cells checked against ${EXECUTED.leng
     changed.status !== "completed" && "code" in changed.reason && changed.reason.code === "L5009", why(changed));
 }
 
-const EXPECTED_CELLS = 102;
+// ── a journal that does not arrive whole at a takeover ───────────────────────────────────────
+//
+// The program has not run in that attempt and nothing was recorded, so the attempt is released.
+{
+  const handler = new CountingHandler();
+  const drive = (runId: string, over: typeof js, by: string, epoch: number) => attempt(driveRun(over, jsm, {
+    space: SPACE, endpoint: EP, kv, runId, source: PROGRAM, handler, lease: lease(by, epoch, epoch) }));
+  // Another reader keeps the first record of every read.
+  const holding = { publish: js.publish.bind(js), consumers: { get: async (stream: string, name: string) => {
+    const consumer = await js.consumers.get(stream, name);
+    await consumer.info(true);
+    await consumer.next();
+    return consumer;
+  } } } as unknown as typeof js;
+  for (const runId of ["d-late", "d-short"])
+    await attempt(startRun(js, jsm, { space: SPACE, endpoint: EP, kv, runId, source: PROGRAM, handler, lease: lease("m1", 1, 1) }));
+  const effects = handler.effects.length;
+  const whole = await replayRunJournal(js, jsm, SPACE, "d-late", "before");
+  const { records } = await replayRunJournal(js, jsm, SPACE, "d-short", "before");
+  await jsm.streams.deleteMessage("WFJ_" + SPACE, records[1]!.seq);
+  const [late, short] = await Promise.all([drive("d-late", holding, "m2", 2), drive("d-short", holding, "m2", 2)]);
+  c("a takeover whose journal read runs out of time is released", late.status === "released" && late.reason.name === "TimeoutError", why(late));
+  c("a takeover whose journal arrives incomplete is released", short.status === "released" && short.reason.name === "RunJournalReplayIncomplete", why(short));
+  c("neither ran the program, and neither wrote to the journal or the record", handler.effects.length === effects
+    && (await replayRunJournal(js, jsm, SPACE, "d-late", "after")).lastSeq === whole.lastSeq
+    && (await readRunRecord(kv, EP, "d-late"))?.status?.value.epoch === 1 && (await readRunRecord(kv, EP, "d-short"))?.status?.value.epoch === 1, handler.effects.length - effects);
+}
+
+const EXPECTED_CELLS = 105;
 console.log(`run-driver.smoke: ${ok} passed, ${fail} failed`);
 if (ok + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${ok + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

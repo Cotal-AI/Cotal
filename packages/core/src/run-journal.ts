@@ -489,11 +489,22 @@ export async function replayRunJournal(
       await dropReplayConsumer(jsm, stream, durable);
       created = await jsm.consumers.add(stream, cfg);
     }
+    let replay: RunJournalReplay;
     try {
-      return await readReplay(js, stream, durable, created, subject, runId);
-    } finally {
-      await dropReplayConsumer(jsm, stream, durable);
+      replay = await readReplay(js, stream, durable, created, subject, runId);
+    } catch (e) {
+      // Why the read failed is the answer, whatever becomes of the consumer.
+      await dropReplayConsumer(jsm, stream, durable).catch(() => {});
+      throw e;
     }
+    try {
+      await dropReplayConsumer(jsm, stream, durable);
+    } catch (e) {
+      // A removal that got no answer takes nothing from a journal that was read whole. The next replay of this
+      // name removes what it left, above, or the server does once it is idle. A refusal is still raised.
+      if (!(e instanceof TimeoutError)) throw e;
+    }
+    return replay;
   });
 }
 
@@ -522,6 +533,8 @@ async function readReplay(
   if (pending === 0) return { records: [], lastSeq: 0 };
   // By stream position, so a record that the broker delivers again takes its own place and no other.
   const stored = new Map<number, StoredRunJournalRecord>();
+  // How often the broker had delivered each record when it last came, by stream position.
+  const deliveries = new Map<number, number>();
   // The delivery numbers that arrived ahead of a missing one, the last number before the first missing one,
   // and the lowest number that proves a hole in the journal.
   const arrived = new Set<number>();
@@ -534,11 +547,19 @@ async function readReplay(
   // connection is down, so a pull that began on a link that then dropped would wait for as long as the
   // outage lasts. The time starts again with every new record of this read, so a slow link that delivers may
   // take longer, and a run that goes on appending does not keep a read alive.
-  // Where a hole is proven by then, the read says so. Which record is gone may not be known.
-  const deadline = setTimeout(
-    () => stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError()),
-    REPLAY_SILENCE_MS,
-  );
+  // Where the broker has nothing left and every delivery it made was of a record that came here, what is not
+  // here is gone, and the numbering check below says which. A delivery to another reader leaves that open.
+  // Where a hole is proven all the same, the read says so. Which record is gone may not be known.
+  const silent = async (): Promise<void> => {
+    const had = stored.size;
+    const info = had > 0 ? await consumer.info().catch(() => undefined) : undefined;
+    // A record that came meanwhile has started the time again.
+    if (stored.size > had) return;
+    const seen = [...deliveries.values()].reduce((sum, times) => sum + times, 0);
+    if (info?.num_pending === 0 && info.delivered.consumer_seq === seen) return stopAll();
+    stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError());
+  };
+  const deadline = setTimeout(() => void silent(), REPLAY_SILENCE_MS);
   const read = async (): Promise<void> => {
     while (!over) {
       const mine: ConsumerMessages[] = [];
@@ -548,6 +569,7 @@ async function readReplay(
         for await (const m of window) {
           m.ack();
           const delivery = m.info.deliverySequence;
+          deliveries.set(m.seq, Math.max(deliveries.get(m.seq) ?? 0, m.info.deliveryCount));
           if (delivery <= pending) arrived.add(delivery);
           while (arrived.delete(through + 1)) through++;
           if (!stored.has(m.seq)) {

@@ -43,6 +43,7 @@ import {
   RunNotResumable,
   RunAlreadyStarted,
   RunJournalPrefixTruncated,
+  RunJournalReplayIncomplete,
 } from "@cotal-ai/core";
 import { TimeoutError, RequestError, ConnectionError, type NatsConnection } from "@nats-io/transport-node";
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
@@ -629,8 +630,10 @@ async function drive(
   } catch (e) {
     // Every one of these means "this driver does not hold this run", and none of them is a fact
     // about the program. A caller that treated them as a run result would be recording a conclusion
-    // about work it never saw.
-    if (isNotOurs(e)) return { status: "released", reason: e as Error };
+    // about work it never saw. A journal that did not arrive whole or in time is the same: the
+    // program has not run in this attempt, and no result was recorded.
+    if (isNotOurs(e) || e instanceof RunJournalReplayIncomplete || e instanceof TimeoutError)
+      return { status: "released", reason: e as Error };
     throw e;
   }
 

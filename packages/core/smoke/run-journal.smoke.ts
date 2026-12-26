@@ -244,6 +244,36 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
     kept === 0 && short instanceof RunJournalReplayIncomplete && short.expected === 6 && short.delivered === 5 && short.message.includes("5 of 6 records") && heldMs > 19_000 && heldMs < 30_000,
     { kept, read: held.read, expected: short?.expected, delivered: short?.delivered, message: short?.message, heldMs });
 
+  // Reads that end in silence although the broker has nothing left for them. In the first, record 3 is gone and
+  // record 0 comes twice, so the record that shows the hole looks like one that was appended since. In the
+  // second, record 3 goes after the count. In the third, nothing is gone: another reader took record 0 for good.
+  const lost = await activateRun(js, jsm, startRun("r-lost", "d1", 1));
+  for (let i = 0; i < 6; i++) await lost.append({ i }, 1);
+  const third = (await replayRunJournal(js, jsm, SPACE, "r-lost", tid())).records[3]!.seq;
+  const quietAt = Date.now();
+  const [twice, late3, taken] = await Promise.all([
+    readWith(async (consumer) => { (await consumer.next())!.nak(); }, "r-torn"),
+    readWith(async () => { await jsm.streams.deleteMessage(STREAM, third); }, "r-lost"),
+    readWith(async (consumer) => { await (await consumer.next())!.ackAck(); }),
+  ]);
+  const quietMs = Date.now() - quietAt, names3 = (e?: Error) => e instanceof RunJournalPrefixTruncated && e.expectedN === 3 && e.foundN === 4;
+  c("a journal without record 3 is refused for that record after 20 seconds, where record 0 came twice",
+    twice.counted === 6 && names3(twice.error) && quietMs > 19_000 && quietMs < 30_000, { counted: twice.counted, read: twice.read, message: twice.error?.message, quietMs });
+  c("and where record 3 went after the count", late3.counted === 7 && names3(late3.error), { counted: late3.counted, read: late3.read, message: late3.error?.message });
+  c("but a record that another reader took is not called missing", taken.read === "TimeoutError", { counted: taken.counted, read: taken.read });
+
+  // The removal of a read's own consumer fails: it gets no answer, or the broker refuses it.
+  const removal = (error: Error) => ({ ...jsm, consumers: { add: jsm.consumers.add.bind(jsm.consumers), delete: async () => { throw error; } } }) as unknown as typeof jsm;
+  const keeps = tid(), unanswered = await replayRunJournal(js, removal(new TimeoutError()), SPACE, "r-large", keeps).catch((e: Error) => e);
+  c("a whole journal is returned although the removal of the read's consumer got no answer", !(unanswered instanceof Error) && unanswered.records.length === 121, String(unanswered));
+  for (const error of [new TimeoutError(), new Error("insufficient resources")]) {
+    const torn3 = await replayRunJournal(js, removal(error), SPACE, "r-torn", tid()).catch((e: Error) => e);
+    c(`a journal without record 3 is refused for that record although its consumer was not removed (${error.message})`, torn3 instanceof Error && names3(torn3), String(torn3));
+  }
+  const reread = await replayRunJournal(js, jsm, SPACE, "r-large", keeps);
+  const leftover = await jsm.consumers.info(STREAM, String(runJournalConsumerConfig(SPACE, "r-large", keeps).durable_name)).catch((e: unknown) => e);
+  c("the next read of the same takeover is whole too, and removes the consumer", reread.records.length === 121 && isConsumerNotFound(leftover), reread.records.length);
+
   // One record is taken back for 17 seconds. Its next delivery has a number above the count, and it comes
   // after every pull that was open at the start has expired without it.
   const began = Date.now();
