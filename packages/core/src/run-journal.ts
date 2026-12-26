@@ -534,8 +534,11 @@ async function readReplay(
   // connection is down, so a pull that began on a link that then dropped would wait for as long as the
   // outage lasts. The time starts again with every new record of this read, so a slow link that delivers may
   // take longer, and a run that goes on appending does not keep a read alive.
-  // With the proof of a hole in hand the silence is no broker fault, and the numbering check below refuses.
-  const deadline = setTimeout(() => stopAll(proof < Infinity ? undefined : new TimeoutError()), REPLAY_SILENCE_MS);
+  // Where a hole is proven by then, the read says so. Which record is gone is not known.
+  const deadline = setTimeout(
+    () => stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError()),
+    REPLAY_SILENCE_MS,
+  );
   const read = async (): Promise<void> => {
     while (!over) {
       const mine: ConsumerMessages[] = [];
@@ -553,10 +556,9 @@ async function readReplay(
             // are numbered below the count. One numbered higher that comes later was appended since. One that
             // comes among the first proves that a record before it is gone. The numbering check below says
             // which, so the read goes on until every delivery before the proof has arrived. A delivery that
-            // went to another reader comes again under a later number, and then the read has all it counted. If
-            // it never comes, the check may name an earlier record than the one that is gone. Where deliveries
-            // were repeated, the proof can come too late to be told from an append. Then the silence ends this
-            // read, and the next one decides.
+            // went to another reader comes again under a later number, and then the read has all it counted.
+            // Where deliveries were repeated, the proof can come too late to be told from an append. Then the
+            // silence ends this read, and the next one decides.
             if (record.n < pending || delivery <= pending) {
               deadline.refresh();
               stored.set(m.seq, { seq: m.seq, record });

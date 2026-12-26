@@ -35,6 +35,7 @@ import {
   RunJournalStalled,
   RunJournalReplayRaced,
   RunJournalPrefixTruncated,
+  RunJournalReplayIncomplete,
   StaleLeaseToken,
   RunNotResumable,
   RunAlreadyStarted,
@@ -236,9 +237,12 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
     { counted: hole.counted, read: hole.read, expected: gap?.expectedN, found: gap?.foundN, tornMs });
   const plainAt = Date.now(), plain = await readWith(async () => {}, "r-torn"), plainMs = Date.now() - plainAt;
   c("and at once where nothing was taken back", plain.error instanceof RunJournalPrefixTruncated && plain.error.expectedN === 3 && plain.error.foundN === 4 && plainMs < 1_500, { read: plain.read, plainMs });
-  const heldAt = Date.now(), held = await readWith(async (consumer) => { await consumer.next(); }, "r-torn"), heldMs = Date.now() - heldAt;
-  c("and after 20 seconds, still as a lost record and not as a timeout, where another reader keeps one",
-    held.error instanceof RunJournalPrefixTruncated && heldMs > 19_000 && heldMs < 30_000, { read: held.read, heldMs });
+  let kept: number | undefined;
+  const heldAt = Date.now(), held = await readWith(async (consumer) => { kept = (await consumer.next())?.json<{ n: number }>().n; }, "r-torn");
+  const short = held.error as RunJournalReplayIncomplete, heldMs = Date.now() - heldAt;
+  c("and after 20 seconds as incomplete, without naming a record, where another reader keeps record 0",
+    kept === 0 && short instanceof RunJournalReplayIncomplete && short.expected === 6 && short.delivered === 5 && heldMs > 19_000 && heldMs < 30_000,
+    { kept, read: held.read, expected: short?.expected, delivered: short?.delivered, heldMs });
 
   // One record is taken back for 17 seconds. Its next delivery has a number above the count, and it comes
   // after every pull that was open at the start has expired without it.
