@@ -65,6 +65,10 @@ check("status admits only its closed shape", parseDesktopRequest({ op: "status" 
   check("where none of the known apps can run here, nobody is told to install one by name",
     JSON.stringify([next(none), noAgentAppYet(installableApplications({ connectors: none } as unknown as Parameters<typeof installableApplications>[0])).split(" and make sure")[0]]) === JSON.stringify(["Install an agent application", "no agent app runs here yet; install one"])
     && JSON.stringify([next([down(path), none[1]]), noAgentAppYet(["Claude Code", "pi"]).split(" and make sure")[0]]) === JSON.stringify(["Install an agent application (Claude Code)", "no agent app runs here yet; install Claude Code or pi"]));
+  const odd = down("constructor harness needs constructor on PATH - not found", "constructor");
+  check("an extension may give its agent a name that every object has, such as constructor",
+    JSON.stringify([next([down(path), odd]), next([{ agent: "constructor", state: "available" }]) ?? "nothing to install", names(down(unmanagedReason("toString", { linux: "never" }, "linux")!, "toString"))])
+      === JSON.stringify(["Install an agent application (Claude Code or constructor)", "nothing to install", "Claude Code, Codex, Hermes, Jcode, OpenCode, pi"]));
 }
 {
   const run = { version: "0.231.0", pid: 7, startedAt: "2026-12-25T20:00:00.000Z" }, yes = { confirm: true, agents: ["host:s"] };

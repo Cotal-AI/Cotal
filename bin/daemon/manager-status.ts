@@ -19,17 +19,20 @@ export function withoutAgentApp(manager: Pick<HostedManager, "state" | "connecto
 }
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
+// An extension names its own agent, so a name such as "constructor" must not find what every object has.
+const applicationName = (agent: string): string | undefined => Object.hasOwn(APPLICATIONS, agent) ? APPLICATIONS[agent] : undefined;
 
 /** The agent apps that an agent host can run here once they are installed, by the names people know them by. Empty where every one that
  *  Cotal knows is said not to run here. */
 export function installableApplications({ connectors = [] }: Pick<HostedManager, "connectors">): string[] {
   const named = [...new Set(connectors.flatMap(({ agent, reason }) => {
     if (cannotRunHere(reason)) return [];
-    if (APPLICATIONS[agent]) return [APPLICATIONS[agent]!];
+    const known = applicationName(agent);
+    if (known) return [known];
     const missing = / harness needs (.+) on PATH/.exec(reason ?? "");
     return missing ? missing[1]!.split(", ") : agent === "(inventory)" ? [] : [agent];
   }))];
-  const notHere = connectors.filter(({ reason }) => cannotRunHere(reason)).map(({ agent }) => APPLICATIONS[agent]);
+  const notHere = connectors.filter(({ reason }) => cannotRunHere(reason)).map(({ agent }) => applicationName(agent));
   return named.length ? named : Object.values(APPLICATIONS).filter(name => !notHere.includes(name));
 }
 
