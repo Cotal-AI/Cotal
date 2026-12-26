@@ -14,7 +14,7 @@
  */
 import "@cotal-ai/smoke-kit";
 import { exec, execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { checkBusyCatalog } from "./_catalog-busy.js";
@@ -666,6 +666,40 @@ console.log("C2) advertised space catalog cache");
   const invalid = await prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, force: true, validate, apply });
   check("an invalid candidate refuses the whole update and retains the prior snapshot", invalid[0]?.state === "failed" && invalid[0].snapshot !== undefined, invalid);
   invalidCatalog = false;
+  // A saved record that doesn't say which account it is: the refresh fails as before, and says which account and what to do.
+  {
+    const healthyCache = readFileSync(cacheFile, "utf8");
+    type Row = Record<string, unknown>;
+    const [ownKey, { failing: _failing, ...own }] = Object.entries((JSON.parse(healthyCache) as { accounts: Record<string, Row> }).accounts)[0]!;
+    const others = { earlier: { idpUrl: "https://earlier.example/api/auth", sub: "earlier" }, empty: null };
+    const registrations = () => workspaceMod.loadMeshes().map(({ ts: _ts, catalogFetchedAt: _fetched, catalogError: _error, ...entry }) => entry);
+    process.env.COTAL_HOME = catalogDir;
+    const registered = registrations();
+    for (const [lost, row, requests] of [
+      ["everything", {}, [0, 0]], ["its address", { ...own, idpUrl: undefined }, [0, 1]],
+      ["its issuer", { ...own, issuer: "" }, [0, 1]], ["its subject", { ...own, sub: undefined }, [0, 1]],
+    ] as [string, Row, number[]][]) {
+      const saved = JSON.parse(JSON.stringify(row)) as Row;
+      writeFileSync(cacheFile, JSON.stringify({ ver: 1, accounts: { ...others, [ownKey]: saved } }));
+      const before = [tokenRequests, catalogRequests], started = Date.now();
+      const { results } = await prepareCatalogTargets({ idpUrl: catalogIdp, force: true });
+      const { fetchedAt, ...kept } = (JSON.parse(readFileSync(cacheFile, "utf8")) as { accounts: Record<string, Row> }).accounts[ownKey]!;
+      const { fetchedAt: _was, ...expected } = { ...saved, failing: true } as Row;
+      // The provider's "nothing new" is stamped before the list is applied, so the record gets that time although the refresh fails.
+      const stamped = requests[1] === 1 ? Date.parse(String(fetchedAt)) >= started : fetchedAt === undefined;
+      const [failure] = results;
+      check(`a record that lost ${lost}: the failed refresh names the account, the file and the sign-in`,
+        results.length === 1 && failure?.state === "failed" && isDeepStrictEqual(failure.account, { idpUrl: catalogIdp, issuer: catalogBase, sub: "cat-user", ownerKey: ownKey }) &&
+          failure.error?.includes(`${cacheFile} is damaged (`) === true && failure.error.includes(`run \`cotal login --idp ${catalogIdp}\` to sign in again, with COTAL_HOME set to the file's folder if that isn't your own Cotal folder`), { account: failure?.account, error: failure?.error });
+      check(`a record that lost ${lost}: it gets only the mark of the failure${requests[1] === 1 ? " and the time of the provider's answer" : ""}, and the other records and the registrations stay`,
+        isDeepStrictEqual(kept, expected) && stamped && isDeepStrictEqual([tokenRequests - before[0]!, catalogRequests - before[1]!], requests) &&
+          isDeepStrictEqual(registrations(), registered) &&
+          isDeepStrictEqual({ ...(JSON.parse(readFileSync(cacheFile, "utf8")) as { accounts: Row }).accounts, [ownKey]: 0 }, { ...others, [ownKey]: 0 }), { kept: Object.keys(kept), fetchedAt, requests: [tokenRequests - before[0]!, catalogRequests - before[1]!], registrations: registrations().length });
+    }
+    if (priorHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = priorHome;
+    writeFileSync(cacheFile, healthyCache);
+  }
   const cacheBeforeTrustProbe = readFileSync(cacheFile, "utf8");
   const registryBeforeTrustProbe = new Map(readdirSync(meshDir).map((file) => [file, readFileSync(join(meshDir, file), "utf8")]));
   for (const trustCase of ["idp", "issuer", "endpoint"] as const) {
@@ -1307,6 +1341,20 @@ console.log("G) caller cancellation (AbortSignal): stops this local sign-in, rev
     const est = await establishIdpSession({ dir: okDir, idpUrl: cBase, clientId: CLIENT_ID, onPrompt: () => {} });
     check("without a signal the same flow completes and persists (existing callers unchanged)",
       est.sub === "cancel-user" && loadIdpSession(okDir, cBase)?.token === "opaque-cancel-session");
+    const catalogs = join(okDir, "space-catalogs.json");
+    const accounts = () => (JSON.parse(readFileSync(catalogs, "utf8")) as { accounts: Record<string, Record<string, unknown> | null> }).accounts;
+    const [[key, written]] = Object.entries(accounts()) as [[string, Record<string, unknown>]];
+    writeFileSync(catalogs, JSON.stringify({ ver: 1, accounts: { earlier: null, [key]: { failing: true } } }));
+    const [failure] = await prepareIdpSpaceCatalogs({ dir: okDir, idpUrl: cBase, force: true, validate: () => {}, apply: () => {} });
+    const command = /run `cotal ([^`]+)` to sign in again, with COTAL_HOME set to the file's folder /.exec(failure?.error ?? "")?.[1];
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_"))), HOME: okDir, USERPROFILE: okDir, XDG_CONFIG_HOME: join(okDir, "config"), COTAL_HOME: okDir, DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
+    reset();
+    approved = true;
+    await promisify(execFile)(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts"), ...(command ?? "").split(" ")], { cwd: okDir, env, timeout: 60_000 });
+    const { earlier, [key]: again } = accounts();
+    check("the command printed for a damaged record, run with COTAL_HOME set to its folder, writes a new record and leaves the others",
+      command === `login --idp ${cBase}` && earlier === null &&
+        isDeepStrictEqual({ ...again, advertisementCheckedAt: 0 }, { ...written, advertisementCheckedAt: 0 }), { command, earlier, again });
   }
   idp.close();
 }
