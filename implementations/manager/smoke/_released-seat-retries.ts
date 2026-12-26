@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
-import { managedRetirementOpId, mintLifecycleUid, newIdentity, type AgentHandle, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
+import { mintLifecycleUid, newIdentity, type AgentHandle, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import { launchSeat } from "@cotal-ai/seat";
 import { makeSeatRoot, privateUserHome } from "@cotal-ai/smoke-kit";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -16,7 +16,6 @@ import { Manager, type ManagedAgent, type ManagerOptions } from "../src/manager.
 import { preservationOf } from "../src/preservation.js";
 import { remoteRetainedAgentValidationRequest, retainedAgentAuthority } from "../src/remote-authority.js";
 import { retainedRetry } from "../src/released-adoption-retry.js";
-import type { Retirement } from "../src/retirement.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 
@@ -39,9 +38,6 @@ class ReleasedSeatManager extends Manager {
   }
   listed(): Map<string, ManagedAgent> {
     return this.agents;
-  }
-  names(): Retirement {
-    return this["retirement"];
   }
 }
 
@@ -135,7 +131,7 @@ async function measure(mode: Mode) {
     },
     prepareAgentRetirement: async ({ target }) => {
       prepared.push(target.actor);
-      if (prepared.length === 1 || mode === "refused after it ended" && target.actor === "two") throw new Error("the service is restarting");
+      if (prepared.length === 1 || mode === "refused after it ended") throw new Error("the service is restarting");
     },
     actors: { serve: "serve" } as NonNullable<ManagerOptions["remoteAuthority"]>["actors"],
     mintRetirementRequester: async ({ target, serveEpoch }) => {
@@ -213,16 +209,10 @@ async function measure(mode: Mode) {
       await manager.reclaimReleasedSeats();
       const atStart = requests.length;
       await manager.reclaimReleasedSeats();
-      const held = manager.names().held("one");
-      const first = { kept: names.filter((name) => readSeatRecord(root, space, name) || readReleasedSeatReference(root, space, name)), custody: readdirSync(seatRoot!),
-        prepared: [...prepared], asked: asked.length, secrets: left(), held: names.map((name) => manager.names().held(name)?.opId) };
-      // What a new start of the held name does.
-      await manager.names().deprovision(held!.target);
       console.log(`${mode}: ${atStart} at start, ${requests.length} after another check`);
-      assert.deepEqual({ first, prepared, asked, secrets: left() }, {
-        first: { kept: [], custody: [], prepared: names, asked: 0, secrets: ["one"], held: [managedRetirementOpId(uid.one!), undefined] },
-        prepared: ["one", "two", "one"], asked: [`one ${uid.one} 7`], secrets: [],
-      }, "a revoked agent's name is held until its cleanup is done; for another reason only the local secrets go");
+      assert.deepEqual({ kept: names.filter((name) => readSeatRecord(root, space, name) || readReleasedSeatReference(root, space, name)),
+        custody: readdirSync(seatRoot!), secrets: left(), prepared, asked }, { kept: [], custody: [], secrets: [], prepared: names, asked: [] },
+      "an agent that had already ended leaves nothing behind on this computer, also when the service fails its cleanup");
       return { counts: [atStart, atStart, requests.length], claims };
     }
     if (mode === "refused for good") {

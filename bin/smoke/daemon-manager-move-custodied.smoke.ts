@@ -3203,7 +3203,6 @@ try {
         },
         logSeatReaped: () => {},
         serveBound: () => true,
-        holdForRetirement: () => false,
         shredUserSecrets: async () => {},
         deprovision: async () => {},
         validateRetainedAuthority: async (entry: { name: string }) => {
