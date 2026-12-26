@@ -9,7 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND,
-  CotalEndpoint, createRequestAccount, createSpaceAuth, importRequestAccount, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
+  CotalEndpoint, EP_UNANSWERED, EpEnvelopeError, createRequestAccount, createSpaceAuth, importRequestAccount, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
   type SecretStore,
 } from "@cotal-ai/core";
@@ -45,7 +45,7 @@ const agents: MeshAgent[] = [];
 let daemon: DeliveryServiceHandle | undefined;
 let provisioner: CotalEndpoint | undefined;
 
-async function serveArtifacts(): Promise<DeliveryServiceHandle> {
+async function serveDelivery(endpoints: string[]): Promise<DeliveryServiceHandle> {
   const identity = { kind: "injected" as const, coordinate: `memory:${space}` };
   const rows = new Map<string, string>();
   const store: SecretStore = {
@@ -63,10 +63,10 @@ async function serveArtifacts(): Promise<DeliveryServiceHandle> {
   await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(auth, newIdentity()));
   const handle = await startDeliveryService({
     context: { accountPublicKey: auth.account.pub, lifecycleUid: "artifact-send" },
-    space, servers, store, storeIdentity: identity, stateDir: join(dir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+    space, servers, store, storeIdentity: identity, stateDir: join(dir, "state"), endpoints,
   });
   try {
-    await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+    for (const endpoint of endpoints) await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[endpoint]!());
     return handle;
   } catch (error) {
     await handle.close();
@@ -94,6 +94,25 @@ function toolFor(agent: MeshAgent, env: NodeJS.ProcessEnv, name: string) {
   const tool = cotalToolSpecs(agent.config, "smoke", env).find((spec) => spec.name === name);
   assert.ok(tool, `${name} is offered to a holder of the artifacts capability`);
   return (args: Record<string, unknown>) => tool.run(agent, agent.config, tool.schema.parse(args));
+}
+
+/** The delivery daemon runs and serves no files, as in a space where files are off. */
+async function filesOff(agent: MeshAgent, workspace: string): Promise<void> {
+  writeFileSync(join(workspace, "off.txt"), "off");
+  const env = { COTAL_WORKSPACE_ROOT: workspace };
+  const says = "no file service answered in this space, so this request did not run. Files may be off here, or the service may be restarting.";
+  const [sent, fetched] = await Promise.all([
+    toolFor(agent, env, "cotal_artifact_send")({ channel, path: "off.txt" }),
+    toolFor(agent, env, "cotal_artifact_fetch")({ channel, digest: `sha256:${"0".repeat(64)}` }),
+  ]);
+  check("where files are off, a send says that no file service answered and that nothing was posted",
+    sent.isError === true && sent.text.startsWith(`cotal_artifact_send: no post attempted: ${says}`), sent.text);
+  check("where files are off, a fetch says that no file service answered",
+    fetched.isError === true && fetched.text.startsWith(`cotal_artifact_fetch: ${says}`), fetched.text);
+  const list = await listArtifacts(agent.ep, { channel }).then(() => undefined, (e: unknown) => e);
+  check("the error keeps its code and its unanswered-describe detail, and its outcome is not-executed",
+    list instanceof EpEnvelopeError && list.code === "deadline-exceeded" && list.outcome === "not-executed" && list.message.startsWith(says) &&
+    !!list.details?.some((d) => d.kind === EP_UNANSWERED && d.command === "describe"), list);
 }
 
 async function exercise(sender: MeshAgent, reader: MeshAgent, workspace: string, readerRoot: string): Promise<void> {
@@ -125,13 +144,14 @@ async function exercise(sender: MeshAgent, reader: MeshAgent, workspace: string,
 
 async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: string, args: { channel: string; path: string }, since: number): Promise<void> {
   let puts = 0, posts = 0, confirms = 0;
-  let refuseConfirm = false;
+  let refuseConfirm = false, stopBeforeConfirm = false;
   const invoke = sender.invokeEndpoint.bind(sender);
   sender.invokeEndpoint = (endpoint, command, input, opts) => {
     if (endpoint === ARTIFACTS_ENDPOINT && command === ARTIFACTS_PUT_BEGIN_COMMAND) puts++;
     if (endpoint === ARTIFACTS_ENDPOINT && command === ARTIFACTS_CONFIRM_ATTACH_COMMAND) {
       confirms++;
       if (refuseConfirm) return Promise.reject(new Error("confirmation interrupted"));
+      if (stopBeforeConfirm) return daemon!.close().then(() => invoke(endpoint, command, input, opts));
     }
     return invoke(endpoint, command, input, opts);
   };
@@ -170,6 +190,15 @@ async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: st
     !posted.unanswered && posted.messages.length === 1 && posts === 2 && confirms === 1, { unconfirmed, posted });
   assert.deepEqual(posted.messages[0]?.parts, [{ kind: "artifact", name: "report.bin", mediaType: "application/octet-stream",
     digest: unconfirmed.structured?.digest, size: 4 }], "an omitted text produces only the artifact part and uses the defaults");
+
+  refuseConfirm = false;
+  stopBeforeConfirm = true;
+  const silent = await send(args);
+  daemon = await serveDelivery([ARTIFACTS_ENDPOINT]); // It also answers history.
+  const once = await reader.ep.recallChannel(channel, posted.seqs[0]!);
+  check("when the file service stops after the post, the answer names the post and says not to send again", silent.isError === true &&
+    silent.text.startsWith(`Posted ${silent.structured?.digest} to #${channel} at seq ${once.seqs[0]}. Do not send it again, that would create another post. Attachment confirmation failed: no file service answered`) &&
+    !/try (once more|again)/i.test(silent.text) && !once.unanswered && once.messages.length === 1 && posts === 3 && confirms === 2, { silent, once });
 }
 
 /** What an agent may send: files of the workspace root and of the folder its Manager started it in, wherever the
@@ -315,10 +344,12 @@ try {
     card: { id: identity.id, name: "provisioner", kind: "endpoint" } });
   provisioner.on("error", () => {});
   await provisioner.start();
-  daemon = await serveArtifacts();
-  const workspace = join(dir, "writer"), readerRoot = join(dir, "reader");
-  mkdirSync(workspace);
-  mkdirSync(readerRoot);
+  const workspace = join(dir, "writer"), readerRoot = join(dir, "reader"), offRoot = join(dir, "off");
+  for (const root of [workspace, readerRoot, offRoot]) mkdirSync(root);
+  daemon = await serveDelivery([]);
+  await filesOff(await startAgent(provisioner, "early", ["work.files.>"], offRoot), offRoot);
+  await daemon.close();
+  daemon = await serveDelivery([ARTIFACTS_ENDPOINT]);
   const writer = await startAgent(provisioner, "writer", ["work.files.>"], workspace);
   const reader = await startAgent(provisioner, "reader", [], readerRoot);
   await personalChat(writer, reader);
