@@ -793,10 +793,12 @@ try {
     const conn = await connect({ servers: SERVER });
     void (async () => { for await (const _ of conn.status()); })();
     const listening: ConsumerMessages[] = [];
+    let starts = 0;
     const cut = withPushConsumer(await new Kvm(conn).open("shape_big"), (oc) => {
       const info = oc.info.bind(oc), consume = oc.consume.bind(oc);
       if (when !== "is closing") oc.info = async (cached) => { const known = await info(cached); await end(conn); return known; };
       oc.consume = async (options) => {
+        starts++; // counted before the call: a start that throws still leaves its timer
         if (when === "is closing") void end(conn);
         const iter = await consume(options);
         listening.push(iter);
@@ -812,8 +814,8 @@ try {
     clearTimeout(timer);
     check(`a pass that starts while its connection ${when} ends as an incomplete one`, outcome instanceof IncompleteKvScan, String(outcome));
     check(`while its connection ${when}, ${when === "is closing" ? "it stops what it started" : "it starts nothing"}`,
-      listening.length === (when === "is closing" ? 1 : 0) && (await Promise.race([Promise.all(listening.map((iter) => iter.closed())), wait(1_000).then(() => "still listening")])) !== "still listening",
-      { started: listening.length });
+      starts === (when === "is closing" ? 1 : 0) && listening.length === starts && (await Promise.race([Promise.all(listening.map((iter) => iter.closed())), wait(1_000).then(() => "still listening")])) !== "still listening",
+      { starts, listening: listening.length });
   }
 
   await nc.close();
