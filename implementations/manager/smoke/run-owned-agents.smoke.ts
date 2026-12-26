@@ -839,12 +839,15 @@ try {
   writeFileSync(controlPath, "answer-toolasklost");
   await until(() => !!askTrace("toolasklost", "tool-ask-answer"), "seat got the unavailable Manager refusal");
   const lostReply = askTrace("toolasklost", "tool-ask-answer")!;
-  const lost = await Promise.race([drives.get(lostRun)!.done, wait(25_000).then(() => undefined)]);
+  const refusedAt = Date.now();
+  // After the ask expires, the run also tries to release the agent on the Manager that no longer answers.
+  const lost = await Promise.race([drives.get(lostRun)!.done, wait(90_000).then(() => undefined)]);
+  const endedAfterMs = Date.now() - refusedAt;
   cell("when the serving endpoint does not answer but the driver runs, the answer stays pinned and the ask expires as L4006",
     lostReply.isError === true && String(lostReply.text).includes("outcome not-executed") &&
     String(lostReply.text).includes(`TARGET_UNAVAILABLE: manager instance ${stateB.instanceId} did not answer manager.run-answer`) &&
     !receivedAnswers.some(({ instance, subject }) => instance === state.instanceId && subject.caller.actor === "toolasklost" && subject.caller.uid === lostReply.uid) &&
-    lost?.status === "failed" && lost.error.code === "L4006", { lostReply, lost });
+    lost?.status === "failed" && lost.error.code === "L4006", { lostReply, lost, endedAfterMs });
   await managerB.stop({ withAgents: true });
   managerB = undefined;
   const stopRoot = join(scratch, "participant-stop");
