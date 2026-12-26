@@ -669,7 +669,9 @@ can clear this computer's saved sign-in without moving files or contacting the p
 sign-in or sign-out prevents another review or sign-out. An unconfirmed provider
 response keeps the local login and reports an unknown outcome. Local cleanup failures report
 partial progress. The desktop's separate disconnect action uses `service-disconnect` for each
-named space and reports incomplete outcomes per space without signing out.
+named space and reports incomplete outcomes per space without signing out. **Remove spaces** beside an
+account sends one such request after another with that account's `provider` and the reviewed `custody`. A space
+that another account holds by then is refused with cause `DISCONNECT_ACCOUNT_CHANGED` and stays.
 
 A permission refusal from `logout-review` can include the relative paths and mode bits a repair
 would change. `logout-repair` checks that the current list matches the confirmed list before
@@ -721,9 +723,11 @@ On Linux, Settings and `cotal daemon status` report agents that are still runnin
 
 **Stop** and **Restart** ask for confirmation even when no agents are running. A bare `stop` or `restart` request reports `needs-confirm` and includes `lines` with stable ids and display names. When the running agents can't be read, the reply has `unread: true` and an empty list. A confirmation sends `confirm: true` and `agents` with the ids that were shown, or an empty array. A confirmed request goes ahead even if the list has changed since then. During a restart or removal, a service that supports it starts no new hosted agents. **Start** and a confirmed **Restart** of a stopped service turn automatic start back on. **Stop** leaves the service installed.
 
-**Remove** shows which managed agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no managed agents are listed. A bare request also asks first when agents are running without a Manager or Cotal cannot check for them. The operation removes the native service registration, its receipt and the local service records. The sign-in, spaces and Cotal Cloud computer registration stay in place.
+A confirmed **Restart** also works on a recorded service that runs and doesn't answer. On macOS and Linux the service manager ends it and starts it again, and hosted Managers with their agents keep running. On Windows it is stopped as a confirmed stop does it, which ends its agents, and then started again. If it stops and doesn't start again, `error.cause.code` is `RESTART_STOPPED`.
 
-If setup on macOS or Windows, removal on Linux, or an application search path update on macOS is interrupted, Setup or Repair can finish it from the saved record of the operation. A source or receipt that does not match that record is left in place.
+**Remove** shows which managed agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no managed agents are listed. A bare request also asks first when agents are running without a Manager or Cotal cannot check for them. The operation removes the native service registration, its receipt and the local service records. The sign-in, spaces and Cotal Cloud computer registration stay in place. A service that doesn't confirm its shutdown isn't removed: the reply is `OPERATION_UNKNOWN` with cause `REMOVE_FAILED`, and its registration and receipt stay. Choose **Stop** first, then **Remove**.
+
+If setup on macOS or Windows, removal on Linux, or an application search path update on macOS is interrupted, setup or `cotal daemon repair` can finish it from the saved record of the operation. A source or receipt that does not match that record is left in place.
 
 On macOS and Windows, setting up the background service also takes over one that has no record, for example because Cotal's folder was deleted. If it is the service this copy of Cotal would set up, it gets its record back. Otherwise its job is ended and removed and a new one is registered. The job and its file each have to be the ones Cotal writes for your user and this daemon home. Anything else of that name is left alone and the command refuses. It also refuses while that service is running, unless the service lists its agents, none of them is running, and it keeps new ones out until it has ended.
 
@@ -768,7 +772,7 @@ On Linux, repeating `cotal daemon install` verifies an unchanged recorded servic
 
 If the Linux service record is missing and the existing unit can be verified, `cotal daemon install`
 restores the record without starting or stopping the service or changing automatic start.
-On Linux and Windows, choose **Repair** in the app if the record is damaged. Repair restores the
+On Linux and Windows, choose **Restore the service record** in the app if the record is damaged. That restores the
 record when it can verify the existing unit or task. It leaves the running service and its agents alone.
 From a terminal, run `cotal daemon repair` to check a damaged record.
 
@@ -850,8 +854,8 @@ needed, and a running connector setup finishes first. If seed records are corrup
 built-in packages it can verify against the installed CLI's payload. A refusal from a replaced installation is
 `update-pending`, not this step's: the service-running step restarts the service with this version.
 The step stops nothing, so it asks nothing. The daemon request is `connectors-repair`, with no
-fields. A failed step's `detail` that names a command or a path stays out of the desktop app's
-Details, which shows the step's plain words instead.
+fields. A failed step's `detail` that names a command or a path stays out of the desktop app,
+which shows the step's plain words instead.
 
 With `--json`, the plan is `{digest, steps}`. Each step has `step`, `outcome` (`ok`, `fix`,
 `needs-you`, `cannot` or `unchecked`) and `found`, and may have `change`, `consent`, `space`, `spaces`,
@@ -919,19 +923,16 @@ current instance. The daemon request is `manager-repair-cleanup {space}`.
 
 A cleanup record can name no instance when its Manager never reached its first request. Disconnect then takes the instance from the Manager identity file, or from the instance the background service holds for that Manager, and asks the space to remove that registration under the same guard.
 
-The desktop app offers Repair as the one button on the error screens whose cause it handles, and in
-the tray menu. One approval names every change it approves. After a step fails, opening the same
-plan again says so and does not offer its apply button again. Agent apps, when another copy runs the
-service, names that copy by kind and offers Fix in Connection, which leads to the same Repair. Its bridge requests are `repair-plan` and `repair-apply {digest, consent}`, and
+The desktop app asks for the same plan when the service reports a problem, a change of it fails or a space's row
+needs it, and asking changes nothing. It shows what was found and one button that names the change, such as
+**Use this app**, **Start background service** or **Register again**. Where agents stop or file access changes, the button
+asks first and lists them. Its bridge requests are `repair-plan` and `repair-apply {digest, consent}`, and
 `repair-apply` sends `repair-progress {line}` events while it runs.
-The app checks which installation owns the service after the window loads, after install or Repair,
-and when you choose Refresh status. The bridge's private `about` request with `ownership: true` reads the
-native service and its receipt once. The result says whether the service is recorded and, if it is,
-whether it belongs to this installation. Another installation's owner is identified only as `app` or
-`cli`. The window keeps the latest successful answer in memory until a newer observation replaces it
-or the window closes. Status replies and watch updates do not repeat or replace this observation.
+The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
+result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
+installation's owner is identified only as `app` or `cli`.
 When the daemon does not answer, desktop status and watch use the local service receipt to tell a
-stopped service from one that has not been set up. Start and Repair check the native service when
+stopped service from one that has not been set up. Start and a fix check the native service when
 you choose them.
 The new service's startup never takes the admission lock, so waiting for it to answer during a move
 cannot deadlock.
@@ -1209,7 +1210,7 @@ Status names the holding account's sign-in address when the retained identity is
 The app's space row does not show that address. It says "This space is set up under another
 sign-in on this computer." with **Remove**.
 If the holding account is signed out or three consecutive account-computer
-polls fail, the space row offers **Move to this account**.
+polls fail, the space row offers **Move to this account**, which asks before it changes anything.
 Cancel leaves custody unchanged. Confirmation requires a fresh, available catalog registration
 for the space from the signed-in account and rechecks the holder before moving custody.
 A holder that answers again clears its failure count and cannot be replaced through a stale
@@ -1320,7 +1321,7 @@ JSON puts the cause in `error.cause` and the next step in `error.remedy`. The ou
 If the CLI cannot inspect the recorded unit file, keep its install receipt. Restore access to the
 file’s directory or correct its path, then retry the preview.
 
-On Linux, if the daemon home is lost while the service is still running, install can restore the service record and ask the verified daemon to restore its lifetime lock. The running service and its agents stay up. The app's Repair offers the same recovery when it can identify the installation. If it cannot verify the running service, Repair leaves it and its agents running.
+On Linux, if the daemon home is lost while the service is still running, install can restore the service record and ask the verified daemon to restore its lifetime lock. The running service and its agents stay up. The desktop app offers the same recovery when it can identify the installation. If it cannot verify the running service, it leaves the service and its agents running.
 
 `spaces` lists the registry through the daemon; `--refresh` uses the daemon-held sign-in to refresh
 its catalogs. If another process holds the catalog lock, the refresh waits while the daemon can
@@ -1342,32 +1343,22 @@ If desktop preferences cannot be parsed, the app keeps the original file beside 
 with a fresh `.invalid.<number>` suffix, opens with defaults, and reports the saved file's location.
 Recovery leaves Open at login unchanged until the person chooses that setting explicitly.
 On Windows, Open at login applies only to the current user, even when the desktop app runs as an administrator.
-Its first run offers Continue with Cotal Cloud or a custom host, opens browser approval after a
-click, then offers Connect this computer. Its four steps are Welcome, Sign in, Connect and Ready.
-A connection link prefills its host and space without starting setup. The app selects the linked
-space, then the personal space, then an account's only space. Several team spaces without a
-personal space show a choice on Connect. Nothing connects before the person's click.
-Ready lists the spaces using this computer, with Remove and Add to another space controls.
-Adding a space requires its own confirmation. Owner approval appears in that space's row.
-The app reports This computer is connected only with an answering registered Manager and an
-available connector. Open dashboard is the primary action on that screen and on later opens.
-After you add a space in the app, Open dashboard opens the computers list in that space on account-computer hosts.
-Sign-in and space forms appear only when needed. Five named progress steps use structured setup
-reports. Details shows the service's code and message without command lines. If an agent app is
-missing, **Set up agent apps** opens that view. When you return to Connection, Cotal checks the
-selected space again without rerunning setup. Machine-service approval is separate.
+Its window has three pages, **Home**, **Agent apps** and **Settings**, which open at any time. On a new computer
+Home offers **Sign in**, and **Use another Cotal host** for a custom one. Signing in sets up the background
+service and opens browser approval. Home then lists the account's spaces. **Add** runs the setup below for one of
+them, with its steps on that space's row, and **Remove** disconnects it. A connection link shows a sign-in for its
+host and marks its space without starting anything. The app reports This computer is connected only with an
+answering registered Manager and an available connector. **Open dashboard** is then the main action, and it opens
+the computers list on account-computer hosts.
 
-In the desktop app, **Connection**, **Agent apps**, and **Settings** are separate views. You can
-open **Agent apps** before connecting, including while Cotal sign-in is waiting. The app can list,
-install, and start sign-in for supported agent apps on this computer without setting up Cotal first.
-Once the background service runs, it uses the same installed apps and app-owned sign-ins. A service
-owned by another copy of Cotal allows viewing the apps but not changing them from this copy. While
-ownership is uncertain, the app checks again automatically. Checking apps does not restart the service.
+Everything the person starts runs in the background on its own row, and each row offers **Cancel** or, for a change
+that can't be stopped once it has begun, **Stop waiting**. Agent apps can be listed, installed and signed in to
+before Cotal is set up, several at once, and whatever state the background service is in. A space can be added
+before an agent app is installed; its row then offers **Set up agent apps**. Machine-service approval is separate.
 After installing or starting its recorded background service, the app waits up to 15 seconds for
 the daemon to answer. A timeout reports `DEPENDENCY_UNAVAILABLE` (`NOT_ANSWERING`), includes a
-startup refusal from that launch's `daemon.log` when one was written, and offers Check status in
-the app. While that screen is shown, a `NOT_RUNNING` status check keeps it on screen, and a `ready`
-answer clears it. The service remains installed; the timeout does not ask you to install it again
+startup refusal from that launch's `daemon.log` when one was written, and offers **Restart background
+service** in the app. The service remains installed; the timeout does not ask you to install it again
 or report it as ready.
 
 `setup` validates its arguments, including the space name, before installing or starting the service
@@ -1380,9 +1371,9 @@ separate Manager readiness wait. If preparation fails, the refusal names the exi
 on one line. A timeout also names the reconciliation bound. The hosted Manager gets
 the stock default persona in its own catalog, without replacing an existing file, so
 `cotal spawn --on <instance> --space <space>` can launch it. Setup succeeds when that registered
-instance answers `status` with an available connector. With no available connector it refuses with
-`no available connector` and a harness-install next step. Connector availability is read from the
-daemon-hosted Manager. Install an application named in the remedy. If its directory is already
+instance answers `status`. The computer is connected whether or not an agent app is installed. With none,
+JSON reports `launchReady: false`, and setup and `cotal daemon status` name the apps to install. Connector
+availability is read from the daemon-hosted Manager. Install one of those apps. If its directory is already
 on the service's PATH, the Manager discovers it on the next launch, model catalog or status read
 without a restart. If the directory is not on the service's PATH, confirm the application runs in
 the terminal that runs setup, then run the same setup command again. On Linux and macOS, setup
@@ -1419,7 +1410,7 @@ the old-process wait (up to 130 seconds) and replacement wait (up to 60 seconds)
 When no new application is found, setup keeps the service running. A Manager with no available
 connector still refreshes its inventory by restarting its idle child.
 The separate `ai.cotal.machine` registration and connection are reported even while owner approval
-is pending. That approval never holds up agent launches. JSON reports `launchReady: true`, the
+is pending. That approval never holds up agent launches. With an agent app installed, JSON reports `launchReady: true`, the
 registered Manager at `manager.instanceId`, its `manager` status and the separate machine
 `registration`. The top-level `instanceId`, when present, identifies the machine-service registration.
 The human report prints `Manager instance: <id>` and the machine-service connection state using
@@ -1911,7 +1902,7 @@ that Manager's space. Any refusal, an expired hold or a closed connection gives 
 the service asks again a Manager that does not confirm it. A commit keeps them, so no new seat starts
 while the service is away. The next service releases them when it adopts the Managers, and so does the
 previous service if setup restores it. Until then a Manager refuses a new seat with
-`Cotal is being updated or moved on this computer. New agents can start once that finishes. If it stopped partway, run the Cotal installer or Repair again.`
+``Cotal is being updated or moved on this computer. New agents can start once that finishes. If it stopped partway, run the Cotal installer again, or run `cotal daemon repair` and apply the plan it shows.``
 
 Setup reports code 20 with outcome
 `agents-not-kept` when the service cannot keep the agents, or when an agent's program runs from the

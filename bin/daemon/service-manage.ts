@@ -12,11 +12,14 @@ import { acquireLockAsync } from "@cotal-ai/core";
 import { submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, findMesh, isCommandFailure } from "@cotal-ai/workspace";
 import { repairLockHeld, tryServiceAdmission, withServiceChange } from "./agent-app-admission.js";
-import { openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
+import { observeLifetimeRecord } from "./lifetime.js";
+import { daemonAnswers, daemonConnectionLost, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { encode, type DaemonResponse } from "./protocol.js";
-import { applyUninstall, clearPersonStop, installationOwner, installedDaemon, installedDaemonIdentity, recordedUnit, restartWindowsInstalled } from "./install.js";
+import { applyUninstall, clearPersonStop, installationOwner, installedDaemon, installedDaemonIdentity, recordedUnit, restartWindowsInstalled, stopInstalled } from "./install.js";
 import { installationRoot } from "./install-identity.js";
+import { assertDesktopSetupComplete } from "./desktop-setup.js";
+import { uninstallLeftover } from "./install-leftover.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { offlineHostedAgents } from "./manager-unit-offline.js";
@@ -46,9 +49,14 @@ export interface ServicePortrait {
 }
 
 type Peer = Pick<QueryOptions, "peerUid" | "peerPid">;
-type Confirmed = { readonly confirm?: boolean; readonly agents?: readonly string[] };
+/** One run of the service, as its own status names it. */
+export interface ServiceRun { readonly version: string; readonly pid: number; readonly startedAt: string }
+/** `run` is the one that the person was asked about, or "none" where none answered then. A request without it is about whatever runs. */
+type Confirmed = { readonly confirm?: boolean; readonly agents?: readonly string[]; readonly run?: ServiceRun | "none" };
 type StatusBody = {
   readonly version?: unknown;
+  readonly pid?: unknown;
+  readonly startedAt?: unknown;
   readonly managers?: readonly { readonly state?: unknown; readonly space?: unknown }[];
   readonly agents?: readonly { readonly space?: unknown; readonly state?: unknown; readonly agents?: readonly { readonly name?: unknown; readonly state?: unknown; readonly lifecycleUid?: unknown }[] }[];
 };
@@ -56,7 +64,8 @@ type StatusBody = {
 type Listed = { state: "needs-confirm"; agents: readonly string[]; lines: readonly ServiceLine[]; unread?: true };
 type Identity = { same: boolean; installedEntry: string };
 
-const ABSENT: ServicePortrait = { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [] };
+/** Nothing is recorded, so nobody was asked which agents run. A service that lost its record may still run some. */
+const ABSENT: ServicePortrait = { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: null, lines: null };
 
 function versionOf(value: unknown): string | null {
   return typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
@@ -185,6 +194,60 @@ function serviceBusy(): CommandFailure {
 
 function keptRestart(): CommandFailure {
   return new CommandFailure("refused", "CONFLICT", "Another copy of Cotal runs the background service, so it was not restarted.", { native: { code: "SERVICE_KEPT" } });
+}
+
+export function isServiceRun(value: unknown): value is ServiceRun {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const run = value as Record<string, unknown>;
+  return Object.keys(run).length === 3 && typeof run.version === "string" && run.version.length > 0 && run.version.length <= 64
+    && typeof run.pid === "number" && Number.isSafeInteger(run.pid) && run.pid > 0
+    && typeof run.startedAt === "string" && run.startedAt.length <= 40 && Number.isFinite(Date.parse(run.startedAt));
+}
+
+function anotherRun(): CommandFailure {
+  return new CommandFailure("refused", "CONFLICT", "Another run of the background service took its place. Nothing was changed.", { native: { code: "SERVICE_CHANGED" } });
+}
+
+function runUnread(): CommandFailure {
+  return new CommandFailure("refused", "TARGET_UNAVAILABLE", "We couldn't tell whether this is still the run of the background service that you were asked about. Nothing was changed.", { native: { code: "SERVICE_RUN_UNREAD" } });
+}
+
+/** The process that holds the service's place, by the record it keeps there. A run that ended cleanly leaves that record empty. One that
+ *  is missing or damaged says neither who holds the place nor that nobody does. */
+type Holder = number | "nobody" | "unread";
+function holderOf(paths: DaemonPaths): Holder {
+  const { empty, record } = observeLifetimeRecord(paths.lock);
+  return record?.pid ?? (empty ? "nobody" : "unread");
+}
+
+/** The process that a yes is about. Where no run answered when the person was asked, it is the one that holds the place as the yes arrives. */
+function askedHolder(paths: DaemonPaths, asked: ServiceRun | "none" | undefined): Holder | undefined {
+  return asked === undefined ? undefined : asked === "none" ? holderOf(paths) : asked.pid;
+}
+
+/** A run that gives no answer is known by its process alone. One that has ended is no other run, so what was asked goes ahead. It also goes
+ *  ahead where nothing ever told which process it was. */
+function assertSameHolder(paths: DaemonPaths, known: Holder | undefined): void {
+  const now = holderOf(paths);
+  if (known === undefined || now === known || now === "nobody") return;
+  throw now === "unread" ? runUnread() : anotherRun();
+}
+
+/** The yes to Restart or Remove is for the run of the service that the person was asked about. Another one that took its place is asked
+ *  about first, also while it still starts or gives no answer. This is the last look before anything stops, while no other Cotal
+ *  operation can change the service. */
+async function assertAsked(paths: DaemonPaths, asked: ServiceRun | "none" | undefined, known: Holder | undefined, held: { readonly running: boolean; readonly status?: StatusBody } | undefined, opts: Peer): Promise<void> {
+  if (asked === undefined) return;
+  const now = held?.running === false ? undefined : held?.status ?? await answering(paths, opts);
+  if (!now) return assertSameHolder(paths, known);
+  if (asked === "none" || now.version !== asked.version || now.pid !== asked.pid || now.startedAt !== asked.startedAt) throw anotherRun();
+}
+
+async function answering(paths: DaemonPaths, opts: Peer): Promise<StatusBody | undefined> {
+  try {
+    const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid, timeoutMs: HANG_MS });
+    return reply.ok ? reply.result : undefined;
+  } catch { return undefined; }
 }
 
 function claimedIdentity(paths: DaemonPaths, home: string | undefined): "absent" | "unread" | "busy" | Identity {
@@ -412,6 +475,7 @@ async function withServiceLock<T>(paths: DaemonPaths, run: () => Promise<T>): Pr
 
 /** Stop the recorded service and start it again. Without `confirm` it names what stops and changes nothing. */
 export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<Listed | { state: "restarted"; unit: string }> {
+  const known = askedHolder(paths, req.run);
   const { portrait } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
@@ -419,18 +483,61 @@ export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, 
   if (!portrait.own) throw keptRestart();
   if (req.confirm !== true) return listed(portrait.lines);
   return withServiceLock(paths, async () => {
+    // Decided here and not before the wait for the lock: a service that answers by now is restarted like any other, after a last look at
+    // which run it is.
+    if (process.platform === "win32" && portrait.availability === "unknown") {
+      assertSameHolder(paths, known);
+      const hung = holderOf(paths);
+      if (await hangs(paths, opts)) return restartHung(paths, home, hung);
+    }
     const held = await holdServiceAgents(paths, opts);
-    try { return await restartChecked(paths, home, held?.running ?? portrait.availability !== "stopped"); }
-    finally { held?.release(); }
+    try {
+      await assertAsked(paths, req.run, known, held, opts);
+      return await restartChecked(paths, home, held?.running ?? portrait.availability !== "stopped");
+    } finally { held?.release(); }
   });
 }
 
-async function restartChecked(paths: DaemonPaths, home: string | undefined, running: boolean): Promise<{ state: "restarted"; unit: string }> {
+/** A restart is for the service that this installation set up. The one another copy set up is left as it is. */
+function assertOwn(paths: DaemonPaths, home: string | undefined): void {
   const identity = claimedIdentity(paths, home);
   if (identity === "busy") throw serviceBusy();
   if (identity === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
   if (identity === "unread") throw identityUnread();
   if (!identity.same) throw keptRestart();
+}
+
+const HANG_MS = 5_000;
+
+/** The service holds its place and gives no answer. One that isn't there, that ends just now or that can't be verified doesn't count. */
+async function hangs(paths: DaemonPaths, opts: Peer): Promise<boolean> {
+  const silent = (error: unknown) => !(error instanceof EndpointRefusal) && !daemonConnectionLost(error);
+  try { await daemonAnswers({ paths, ...opts }, HANG_MS); return false; }
+  catch (error) { if (!silent(error)) return false; }
+  // A watch stays silent where the service can't put its status together. A plain read says so in words, and that is an answer.
+  try { await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid, timeoutMs: HANG_MS }); return false; }
+  catch (error) { return silent(error); }
+}
+
+/** Windows restarts a task with the help of the service in it. One that hangs can't help, so it is ended as the person's Stop ends it,
+ *  with its agents, and started again as the person's Start starts it, also where its task was deleted. `hung` held the service's place
+ *  while it gave no answer: another process there is not ended. The caller holds the service lock. */
+async function restartHung(paths: DaemonPaths, home: string | undefined, hung: Holder): Promise<{ state: "restarted"; unit: string }> {
+  // What refuses the start refuses before anything ends.
+  assertDesktopSetupComplete();
+  const { unit } = await stopInstalled(paths, home, undefined, () => {
+    assertOwn(paths, home);
+    assertSameHolder(paths, hung);
+  }, true);
+  try {
+    await restartWindowsInstalled(paths, home, undefined, undefined, true, true, true);
+    clearPersonStop(paths);
+  } catch (error) { throw restartFailure("The background service was stopped, and it did not start again.", "RESTART_STOPPED", error); }
+  return { state: "restarted", unit };
+}
+
+async function restartChecked(paths: DaemonPaths, home: string | undefined, running: boolean): Promise<{ state: "restarted"; unit: string }> {
+  assertOwn(paths, home);
   try {
     return { state: "restarted", unit: await restartNative(paths, home, running) };
   } catch (error) {
@@ -454,16 +561,26 @@ async function removeForInstaller(paths: DaemonPaths, home: string | undefined):
 }
 
 /** Remove this installation's service after the window has shown what stops and what stays. */
-async function removeDesktopService(paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed"; unit?: string }> {
+async function removeDesktopService(paths: DaemonPaths, home: string | undefined, opts: Peer, asked?: ServiceRun | "none"): Promise<{ state: "absent" | "kept" | "removed"; unit?: string }> {
+  const known = askedHolder(paths, asked);
   const { portrait } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
-  if (portrait.availability === "absent") return { state: "absent" };
+  if (portrait.availability === "absent") {
+    // Nothing is recorded, but a service that lost its record may still be in the way. The person confirmed its removal.
+    const leftover = await uninstallLeftover(paths, home, false, () => assertAsked(paths, asked, known, undefined, opts));
+    if (leftover) return { state: "removed", unit: leftover.unit };
+    // Another operation may have recorded one while this one waited for its turn. The person was not asked about that one.
+    if (claimedIdentity(paths, home) !== "absent") throw new CommandFailure("refused", "CONFLICT", "The background service changed in the meantime. Nothing was removed.", { native: { code: "PLAN_CHANGED" } });
+    return { state: "absent" };
+  }
   if (!portrait.identityKnown) throw identityUnread();
   if (!portrait.own) return { state: "kept" };
   return withServiceLock(paths, async () => {
     const held = await holdServiceAgents(paths, opts);
-    try { return await removeChecked(paths, home, opts); }
-    finally { held?.release(); }
+    try {
+      await assertAsked(paths, asked, known, held, opts);
+      return await removeChecked(paths, home, opts);
+    } finally { held?.release(); }
   });
 }
 
@@ -500,5 +617,5 @@ export async function manageDesktopService(req: { readonly op: "service" } | ({ 
       return removeDesktopService(paths, home, opts);
     }
   }
-  return req.confirm === true ? removeDesktopService(paths, home, opts) : removeForInstaller(paths, home);
+  return req.confirm === true ? removeDesktopService(paths, home, opts, req.run) : removeForInstaller(paths, home);
 }

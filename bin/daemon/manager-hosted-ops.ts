@@ -199,7 +199,7 @@ export async function repairHostedManagerCleanup({ home, space, options, attachi
   if (blockedUnits.has(space) || live.get(space)?.child) return { ...status(space), repair: { state: "kept", reason: "liveness-uncertain", message: "The hosted Manager must be verified dead before repairing its registration" } };
   if (!options?.expected && status(space).registrationCleanup === "pending" && !status(space).hostingIntent) {
     try { await disconnect(space); }
-    catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Repair could not finish this step.", detail: safeDiagnostic(String(error)) } }; }
+    catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Cotal couldn't finish this step.", detail: safeDiagnostic(String(error)) } }; }
     return { ...status(space), repair: { state: "removed", message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
   }
   const deps = staleCleanupDeps(home, space);

@@ -23,6 +23,8 @@ import { CHOOSE_ACCOUNT, loginBeforeInstall, loginFailure, loginFromCli, refuseS
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
 import { reportWhileWaiting } from "./setup-wait.js";
+import { installableApplications } from "./manager-status.js";
+import { agentAppFailure } from "./account-state.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, resumeInterruptedServiceChange, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
@@ -41,6 +43,11 @@ export interface SetupStep {
   readonly detail: string;
   readonly applications?: readonly string[];
 }
+
+/** What setup ended with, in a few words. The agent host, the computer's own registration in the space and whether agents can start are
+ *  three separate things, and only a registration that connected is called that. */
+export const setupTitle = ({ launchReady, state, manager }: Pick<SetupResult, "launchReady" | "state" | "manager">): string =>
+  manager?.connection ? "Set up, not connected now" : launchReady ? "Ready to launch" : state === "connected" ? "Connected" : "Agent host connected";
 
 export interface SetupResult {
   readonly launchReady?: boolean;
@@ -693,23 +700,20 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     if (newlyResolvable) refreshed = await refreshApplications(effectiveOpts, steps);
     if (inspectedExisting || refreshed) manager = await managerViaDaemon(opts, { op: "manager-start", space: opts.space }) as HostedManager;
     if (isWorkflowUpdateWait(manager.reason)) opts.report(manager.reason);
-    steps.push({ step: "manager", outcome: manager.state, detail: manager.reason ?? manager.instanceId ?? manager.state });
-    opts.report(`manager: ${manager.state}${manager.instanceId ? `, instance ${manager.instanceId}` : ""}`, steps.at(-1));
+    const lost = manager.connection && `the agent host can't reach the space right now (${manager.connection.reason}); it reconnects by itself`;
+    steps.push({ step: "manager", outcome: manager.connection?.state ?? manager.state, detail: lost ?? manager.reason ?? manager.instanceId ?? manager.state });
+    opts.report(`manager: ${lost ?? manager.state}${manager.instanceId ? `, instance ${manager.instanceId}` : ""}`, steps.at(-1));
     // The service answered every request above, so it stays installed and running; say so rather than leave it unmentioned.
     if (manager.state !== "answering") throw managerNotAnswering(manager, unit, opts.space, opts.daemonHome);
     const available = manager.connectors?.filter(connector => connector.state === "available") ?? [];
-    const names: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
-    const applications = [...new Set((manager.connectors ?? []).flatMap(connector => {
-      if (names[connector.agent]) return [names[connector.agent]!];
-      const missing = / harness needs (.+) on PATH/.exec(connector.reason ?? "");
-      return missing ? missing[1]!.split(", ") : connector.agent === "(inventory)" ? [] : [connector.agent];
-    }))];
-    opts.report(`connectors: ${available.length} available`, { step: "applications", outcome: available.length ? "available" : "unavailable", detail: `${available.length} available`, applications: applications.length ? applications : Object.values(names) });
-    if (!available.length && !isWorkflowUpdateWait(manager.reason)) {
-      const claudeSetup = manager.connectors?.find(connector => connector.agent === "claude" && connector.reason?.startsWith("Claude wake channel setup failed:"));
-      if (claudeSetup?.reason) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", claudeSetup.reason, { native: { code: "NO_AVAILABLE_CONNECTOR" } });
-      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "no available connector in the hosted Manager's environment", { remedy: `install ${applications.length ? applications.join(" or ") : "Claude Code, Codex, Hermes, Jcode, OpenCode or pi"} and make sure the application runs in this terminal, then run the same setup command again`, native: { code: "NO_AVAILABLE_CONNECTOR" } });
-    }
+    const known = installableApplications(manager);
+    // A computer without an agent app connects all the same. Only its agents wait for the app.
+    const missing = available.length || isWorkflowUpdateWait(manager.reason) ? undefined
+      : agentAppFailure(manager.connectors)
+        ?? `no agent app runs here yet; install ${known.join(" or ")} and make sure it runs in this terminal, then run the same setup command again`;
+    const inventory: SetupStep = { step: "applications", outcome: available.length ? "available" : "unavailable", detail: missing ?? `${available.length} available`, applications: known };
+    if (missing) steps.push(inventory);
+    opts.report(`connectors: ${missing ?? `${available.length} available`}`, inventory);
     const registration = prerequisite ? registrationResult(opts, steps, prerequisite) : await step(() => requestRegistration(opts, steps));
     // A pending registration has no service credential yet. Report it without polling its owner.
     let state: ServiceConnectionState = fromRegister(registration);
@@ -721,7 +725,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     }
     steps.push({ step: "connect", outcome: state, detail: message });
     opts.report(`connect: machine service ${state}; Manager launch-readiness is independent`, steps.at(-1));
-    return { space: opts.space, launchReady: available.length > 0, state, manager, registration, ...("instanceId" in registration ? { instanceId: registration.instanceId } : {}), steps, ...(unit ? { unit } : {}) };
+    return { space: opts.space, launchReady: available.length > 0 && !lost, state, manager, registration, ...("instanceId" in registration ? { instanceId: registration.instanceId } : {}), steps, ...(unit ? { unit } : {}) };
   }
   await step(() => requestRegistration(opts, steps));
   const end = await connectWhenApproved(opts, steps);

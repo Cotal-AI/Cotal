@@ -411,7 +411,7 @@ if (process.platform === "linux") {
       "let failed;",
       "try {",
       "  if (mode === 'unread') await startInstalled({ state: home }, home, undefined, undefined, true, { service });",
-      "  else { rmSync(home + '/service-stopped-by-you', { force: true }); stopped = await stopInstalled(daemonPathsFor(home, process.env), home, service); }",
+      "  else { rmSync(home + '/service-stopped-by-you', { force: true }); stopped = await stopInstalled(daemonPathsFor(home, process.env), home, service, mode === 'not-allowed' ? () => { throw new CommandFailure('refused', 'CONFLICT', 'another copy set it up'); } : undefined); }",
       "} catch (error) {",
       "  failed = { message: error instanceof Error ? error.message : String(error), code: error && error.code, native: error && error.native && error.native.code, cause: error && error.cause && (error.cause.message || String(error.cause)), causeNative: error && error.cause && error.cause.native && error.cause.native.code };",
       "}",
@@ -445,6 +445,9 @@ if (process.platform === "linux") {
   check("a service whose automatic start cannot be turned off is ended, and that is reported", endedAnyway(keptOn, "unknown"), keptOn);
   const foreign = await probeStop("foreign", 100_000);
   check("a task that is not the recorded one is refused before anything ends", foreign.doc?.failed?.code === "CONFLICT" && JSON.stringify(foreign.doc.calls) === JSON.stringify(["prepare"]) && !foreign.doc.marker, foreign);
+  const notAllowed = await probeStop("not-allowed", 100_000);
+  check("a stop that its caller doesn't allow refuses before anything changes", notAllowed.doc?.failed?.code === "CONFLICT" && notAllowed.doc.failed.message === "another copy set it up"
+    && notAllowed.doc.calls.length === 0 && notAllowed.doc.enabled && !notAllowed.doc.marker, notAllowed);
   // launchd can answer `bootout` while the service is still ending: the job is gone and the lifetime lock is still held.
   const fixtureLifetime = readFileSync(livePaths.lock);
   const ending = spawn(process.execPath, ["--input-type=module", "-e", "import { holdLifetime } from './bin/dist/daemon/lifetime.js'; holdLifetime(process.argv[1]); process.on('SIGTERM', () => setTimeout(() => process.exit(0), 1500)); setInterval(() => {}, 1000); console.log('held');", livePaths.lock], { cwd: join(here, "../.."), stdio: ["ignore", "pipe", "inherit"] });
