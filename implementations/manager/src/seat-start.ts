@@ -211,8 +211,8 @@ export class SeatStart {
     const error = `${managed.name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
     this.watchExit(managed);
     this.stopAndTrack(managed, "idle-wake-unavailable");
-    // A reader that is attached, or an active Channel, can wake the agent. The failed check then has no cause of its own.
-    const wakes = wake?.commandReaderAttached || wake?.channelActive;
+    // A reader that is attached, or a Channel that a confirmed startup leaves active, can wake the agent. The failed check then has no cause of its own.
+    const wakes = wake?.commandReaderAttached || (startup === "confirmed" && wake?.channelActive);
     await hooks?.onOutcome?.({ kind: "failed", ...(wakes ? {} : { cause: "wake-not-proven" }), data: { error } });
     return { ok: false, error };
   }

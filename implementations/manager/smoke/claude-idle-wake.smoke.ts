@@ -139,6 +139,8 @@ try {
           const after = await controlWakeStatus(standIn.endpoint);
           assert.equal(after.channelActive, true);
           assert.equal(after.commandReaderAttached, false, "a refused update leaves the false-healthy state visible after the reader leaves");
+          const unattached = await wakeOutcome(standIn.endpoint);
+          assert.equal(unattached?.kind === "failed" ? unattached.cause : unattached?.kind, "wake-not-proven", "without a reader, a Channel that startup did not confirm proves nothing");
         } else {
           assert.equal((await reconcileControlWakeChannel(standIn.endpoint, false)).channelActive, false, "a lost update reply is proved by status read-back");
           assert.equal(await wakeOutcome(standIn.endpoint), undefined, "an attached reader proves the wake");
