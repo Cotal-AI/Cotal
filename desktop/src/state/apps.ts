@@ -194,7 +194,7 @@ export class Apps extends Store<AppsState> {
 
   /** The person wants a fresh look at every app, so what had failed by then gives way to it. It lets the service find new apps too, but not
    *  while nobody saw how something ended: then this button only looks, to its end. The button on the row of `one` app leaves what failed
-   *  for the others where it is. */
+   *  for the others where it is, unless the new list doesn't offer them what had failed any more. */
   async check(one?: string): Promise<void> {
     const looks = this.unsure(), before = this.rows().filter(({ key, state }) => (one === undefined ? key.startsWith("app:") : key === appKey(one)) && state === "failed");
     let asked = false;

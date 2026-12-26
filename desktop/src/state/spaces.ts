@@ -183,9 +183,10 @@ export class Spaces extends Store<SpacesState> {
     this.settle(space);
   }
 
-  /** Whether the row offers to take the space off this computer now. One that is on its way out finishes by itself. */
-  private removable({ space, group, word, fix }: SpaceRow): boolean {
-    return group === "using" || fix?.action === "remove" || word === "Needs you" && fix?.action === "check" && this.get().attempts[space]?.kind === "remove";
+  /** Whether the row offers to take the space off this computer now. One that is on its way out finishes by itself, unless nobody saw how
+   *  its removal ended: a removal that failed can leave such a row too. */
+  private removable({ space, group, fix }: SpaceRow): boolean {
+    return group === "using" || fix?.action === "remove" || fix?.action === "check" && this.get().attempts[space]?.kind === "remove";
   }
 
   /** Ask the service about the registrations that its status leaves out, one after the other, whenever something changed about them. */

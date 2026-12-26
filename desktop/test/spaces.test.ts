@@ -449,7 +449,7 @@ test("a question about an add nobody saw the end of closes as soon as something 
   });
 });
 
-test("a space that is on its way out is not asked about again, though nobody saw how its removal ended", async context => {
+test("a removal nobody saw the end of can be asked about again, also while the space still says that it is on its way out", async context => {
   const it = await started(context, perSpace(host("lab")), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; }), { spaces, operations } = it.app;
   it.replies["service-disconnect-review"] = { ...review("writer"), space: "lab" };
   it.replies["service-disconnect"] = refused("OPERATION_UNKNOWN", { message: "No answer." });
@@ -460,14 +460,14 @@ test("a space that is on its way out is not asked about again, though nobody saw
   assert.deepEqual([spaces.get().questions.lab?.kind, spaces.of(SELF).map(item => item.space)], ["remove", ["lab"]], "it still runs here");
   for (const state of ["answering", "stopping"]) {
     await it.say(perSpace(host("lab", { state, hostingIntent: false })));
-    assert.deepEqual([row(it, "lab").text, spaces.get().questions, spaces.of(SELF)], ["This space is being removed from this computer.", {}, []], state);
+    assert.deepEqual([row(it, "lab").text, spaces.of(SELF).map(item => item.space)], ["This space is being removed from this computer.", ["lab"]], state);
+    spaces.set({ questions: {} });
     await spaces.fix(row(it, "lab"));
-    assert.deepEqual([spaces.get().questions, it.state("space:lab"), it.sent("service-disconnect").length], [{}, undefined, 1], "the button only looks");
+    assert.deepEqual([spaces.get().questions.lab?.kind, it.state("space:lab"), it.sent("service-disconnect").length], ["remove", undefined, 1], "the button only looks, and asks");
   }
-  await it.say(perSpace());
-  it.replies["service-status"] = { state: "connected" };
-  await spaces.fix(row(it, "lab"));
-  assert.equal(spaces.get().questions.lab?.kind, "remove", "nothing says that it is leaving any more");
+  it.replies["service-disconnect"] = { state: "disconnected" };
+  await spaces.remove(row(it, "lab"));
+  assert.deepEqual([it.sent("service-disconnect").length, spaces.get().attempts, spaces.get().questions], [2, {}, {}], "the yes sends it again");
 });
 
 // Moving ----------------------------------------------------------------------------------------------------------------------------
@@ -590,7 +590,7 @@ test("a list that no account was asked for, or that one of them didn't give, say
   assert.equal(spaces.get().heard, false);
   it.replies.spaces = { spaces: [], refresh: "partial", collisions: 1, collisionSpaces: ["acme"], failedProviders: [] };
   await spaces.refresh();
-  assert.equal(spaces.get().heard, true, "every account answered, and a name that is taken is no gap");
+  assert.equal(spaces.get().heard, false, "every account answered, and a space whose name is taken here isn't listed");
   for (const refresh of ["not-signed-in", "not-requested"]) {
     it.replies.spaces = { spaces: [], refresh, failedProviders: [], unreadable: 0 };
     await spaces.refresh();

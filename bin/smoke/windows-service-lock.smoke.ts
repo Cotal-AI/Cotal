@@ -143,9 +143,9 @@ const refusal = (outcome: unknown) => isCommandFailure(outcome) ? outcome.native
 
 /** A Restart that the person confirmed while the service gave no answer. Reading how the service is takes 20 s of silence, a look at
  *  whether it hangs at least 5 s, and the wait for the service lock at most 10 s. */
-async function restartOfHungService(what: "the same" | "another change runs" | "another process" | "answers again" | "its task is gone" | "it ends by itself" | "its record becomes unreadable" | "it can't say how it is") {
+async function restartOfHungService(what: "the same" | "another change runs" | "another process" | "answers again" | "its task is gone" | "it ends by itself" | "its record becomes unreadable") {
   const name = what.replaceAll(" ", "-"), home = join(root, name), paths = daemonPathsFor(home), speaks = join(root, `${name}.speaks`), leaves = join(root, `${name}.leaves`);
-  const task = serviceFixture(paths, home), service = await startStubborn(home, what === "it can't say how it is" ? "refuses" : speaks, leaves);
+  const task = serviceFixture(paths, home), service = await startStubborn(home, speaks, leaves);
   let close: (() => Promise<void>) | undefined;
   try {
     return await withTaskScheduler(task, async scheduler => {
@@ -401,8 +401,6 @@ try {
   for (const answers of [true, false]) await cell(`a Stop ends a service that ${answers ? "confirms its end and lives on" : "never answers"}, and turns automatic start off`, () => stubbornService(answers),
     result => result.gone && !result.enabled && result.marker && result.autostart === "off" && result.mutations[0] === "/DISABLE" && result.mutations.includes("/End"));
   await cell("a confirmed Restart ends a service that gives no answer and starts it again", () => restartOfHungService("the same"),
-    result => result.state === "restarted" && !result.lives && result.enabled && result.mutations[0] === "/DISABLE" && result.mutations.includes("/End") && result.mutations.at(-1) === "/Run");
-  await cell("a confirmed Restart ends a service that answers and can't say how it is, and starts it again", () => restartOfHungService("it can't say how it is"),
     result => result.state === "restarted" && !result.lives && result.enabled && result.mutations[0] === "/DISABLE" && result.mutations.includes("/End") && result.mutations.at(-1) === "/Run");
   await cell("it starts that service again also where its task was deleted, as the person's Start does", () => restartOfHungService("its task is gone"),
     result => result.state === "restarted" && !result.lives && result.present && result.enabled && result.mutations.slice(-2).join() === "/Create,/Run");

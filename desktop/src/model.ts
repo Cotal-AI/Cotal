@@ -377,8 +377,9 @@ export function collisionNotice(result: Record<string, unknown>): string {
   return `${list} ${names.length === 1 ? "uses a name" : "use names"} another registration on this computer already has, so ${names.length === 1 ? "it was" : "they were"} not added. Your other spaces are up to date.`;
 }
 
-/** Whether the accounts were asked and every one of them gave its list. A name that is taken here already is no failure. */
-export const everyAccountAnswered = (result: Record<string, unknown>): boolean => !(Array.isArray(result.failedProviders) && result.failedProviders.length) && (result.refresh === "complete" || result.refresh === "partial" && Number(result.collisions) > 0);
+/** Whether the accounts were asked and every one of them gave its list, with all of it listed here. A space whose name is taken on this
+ *  computer is left out. */
+export const everyAccountAnswered = (result: Record<string, unknown>): boolean => !(Array.isArray(result.failedProviders) && result.failedProviders.length) && result.refresh === "complete";
 
 /** Return a non-blocking notice only when the active provider refreshed successfully. */
 export function catalogRefreshNotice(result: Record<string, unknown>, provider?: string): string {
