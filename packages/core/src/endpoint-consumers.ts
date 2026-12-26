@@ -18,7 +18,8 @@ import { isConsumerNotFound, isJetStreamMissing, isStreamNotFound } from "./jets
 import { taskDurableConfig } from "./streams.js";
 import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, subjectMatches } from "./subjects.js";
 import type { MessageMeta, CotalMessage, Delivery } from "./types.js";
-import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
+import { InboxReader, type ReaderReport } from "./inbox-reader.js";
+import { type JetStreamManager, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
 import { PermissionViolationError } from "@nats-io/transport-node";
 
 const PLUGIN_RECENT_RECEIPTS = 8192;
@@ -238,9 +239,8 @@ export class EndpointConsumers {
       : await this.bindTaskConsumer(stream, durable);
     const ackWaitMs = await ackWaitOf(consumer);
     const bound = await recordBound(this.conn, nc, consumer);
-    const msgs = await consumer.consume();
+    const msgs = new InboxReader(nc!, consumer, opts.inbox ? this.watchInbox(stream, durable) : undefined);
     this.delivery.streamMsgs.push(msgs);
-    if (opts.inbox) this.watchInbox(msgs, stream, durable);
     // Hoisted out of the loop: a closure built in the loop body belongs to that iteration's scope, and
     // V8 puts a variable in that scope only when some closure there names it. Anything the endpoint
     // keeps past the handler would otherwise reach this copy through a sibling closure's scope and
@@ -293,39 +293,35 @@ export class EndpointConsumers {
 
   /** Warn once when the broker reports this endpoint's own DM inbox missing while the connection is
    *  up, as after a store reset that the client's reconnect rode through, or after a manager restart
-   *  deletes the inbox. nats.js keeps checking and resumes pulling if the inbox comes back, so this
-   *  only reports. A `consumer_deleted` status is the consumer going away, so it warns at once. A
-   *  not-found can be a passing state, so that warning waits for a second report; the several 409s a
-   *  delete answers pending pulls with count once. A pull means the consumer was found again, which
-   *  re-arms the warning. The loop ends when the consumer is stopped, by `stop()` or by a rebuild
-   *  replacing this connection. */
-  private watchInbox(msgs: ConsumerMessages, stream: string, durable: string): void {
+   *  deletes the inbox. The reader keeps checking and resumes pulling if the inbox comes back, so this
+   *  only reports. `deleted` is the consumer going away, so it warns at once. `missing` can be a passing
+   *  state, so that warning waits for a second report. `found` re-arms the warning. A listener that throws
+   *  is reported as an error and does not end the reader. */
+  private watchInbox(stream: string, durable: string): (report: ReaderReport) => void {
     const boundNc = this.conn.nc;
-    void (async () => {
-      let absences = 0;
-      let deleted = false;
-      for await (const s of msgs.status()) {
-        if (this.lifecycle.stopped || this.conn.nc !== boundNc) break;
-        if (s.type === "next") {
-          absences = 0;
-          deleted = false;
-          continue;
-        }
-        if (s.type === "consumer_deleted") {
-          if (deleted) continue;
-          deleted = true;
-          absences = 1; // the deletion itself is the second report: warn on this one
-        } else if (s.type !== "consumer_not_found" && s.type !== "stream_not_found") continue;
-        if (++absences === 2)
-          this.emitRecoverable(new Error(
-            `DM inbox missing: the broker reports consumer "${durable}" on stream "${stream}" missing, so direct ` +
-              "messages to this endpoint are not delivered. The endpoint keeps checking; if the inbox does not " +
-              "come back, end this session and start a new one",
-          ));
+    let absences = 0;
+    let deleted = false;
+    return (report) => {
+      if (this.lifecycle.stopped || this.conn.nc !== boundNc) return;
+      if (report === "found") {
+        absences = 0;
+        deleted = false;
+        return;
       }
-    })().catch((e) => {
-      if (!this.lifecycle.stopped) this.emit("error", e as Error);
-    });
+      if (report === "deleted") {
+        if (deleted) return;
+        deleted = true;
+        absences = 1; // the deletion itself is the second report: warn on this one
+      }
+      if (++absences === 2)
+        void (async () => this.emitRecoverable(new Error(
+          `DM inbox missing: the broker reports consumer "${durable}" on stream "${stream}" missing, so direct ` +
+            "messages to this endpoint are not delivered. The endpoint keeps checking; if the inbox does not " +
+            "come back, end this session and start a new one",
+        )))().catch((e) => {
+          if (!this.lifecycle.stopped) this.emit("error", e as Error);
+        });
+    };
   }
 
   /** Decode one stream copy and apply the authenticity guard (fail closed): the sender is encoded in

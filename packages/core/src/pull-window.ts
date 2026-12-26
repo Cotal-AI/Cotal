@@ -7,6 +7,10 @@ import { JetStreamError, type Consumer, type ConsumerMessages, type JsMsg } from
  *  and everything else on the connection waits behind them. */
 const PULL_BYTES = 4 * 1024 * 1024;
 
+/** The most one pull asks for by default where the broker allows large messages, half of what it holds for a
+ *  connection by default. A message that is larger is pulled alone. A caller that names more gets more. */
+const PULL_BYTES_MOST = 32 * 1024 * 1024;
+
 /** The message count the client puts on a pull that is bounded by bytes. */
 const PULL_MESSAGES = 100;
 
@@ -15,7 +19,8 @@ const tooLarge = (error: unknown): boolean =>
   error instanceof JetStreamError && /^message size exceeds maxbytes$/i.test(error.message);
 
 /** One pull of `bytes`, about 4 MB by default, or two messages at the payload limit in `nc.info` where that
- *  is more, read to its own end or to `pending` messages. It yields fewer when it is full, when it expired or when the
+ *  is more, up to 32 MB, and never more than the consumer allowed when its info was last read. It is read
+ *  to its own end or to `pending` messages. It yields fewer when it is full, when it expired or when the
  *  connection closed. A window that yields nothing says that nothing arrived, not that nothing is left.
  *  A message that does not fit an empty pull is pulled alone, whatever its size.
  *
@@ -24,22 +29,24 @@ const tooLarge = (error: unknown): boolean =>
  *  the same consumer after a window that ended at `pending` or that it left early. A pull the client
  *  repeats after a reconnect keeps its first byte limit, also when the payload limit changed.
  *
- *  `opened` gets each reader of the client before it is read, for a caller that has to stop it. */
+ *  `opened` gets each reader of the client before it is read, for a caller that has to stop it. Where it
+ *  returns false, nothing is asked for, and that reader's subscription and timers are freed. */
 export async function* pullWindow(
   nc: Pick<NatsConnection, "info">, consumer: Consumer, pending: number, expires: number,
-  opened: (iter: ConsumerMessages) => void = () => {}, bytes = PULL_BYTES,
+  opened: (iter: ConsumerMessages) => boolean | void = () => {}, bytes = PULL_BYTES,
 ): AsyncGenerator<JsMsg, void, void> {
   if (pending <= 0) return;
   let got = 0;
   // A stored message may be larger than the payload limit of today, so only a single one goes by count.
   if (pending > 1) {
-    const iter = await consumer.fetch({ max_bytes: Math.max(bytes, 2 * (nc.info?.max_payload ?? 0)), expires });
+    const allowed = (await consumer.info(true)).config.max_bytes || Infinity;
+    const iter = await consumer.fetch({ max_bytes: Math.min(allowed, Math.max(bytes, Math.min(PULL_BYTES_MOST, 2 * (nc.info?.max_payload ?? 0)))), expires });
     // The broker ends a full batch without a word, so it is counted here, from the client's last request:
     // after a reconnect the client asks for a full pull again, once it has yielded what it had.
     let sinceAsked = 0;
-    void (async () => { for await (const status of iter.status()) if (status.type === "next") sinceAsked = 0; })();
     try {
-      opened(iter);
+      if (opened(iter) === false) return;
+      void (async () => { for await (const status of iter.status()) if (status.type === "next") sinceAsked = 0; })();
       for await (const m of iter) {
         got++; sinceAsked++;
         yield m;
@@ -56,7 +63,7 @@ export async function* pullWindow(
   }
   const alone = await consumer.fetch({ max_messages: 1, expires });
   try {
-    opened(alone);
+    if (opened(alone) === false) return;
     yield* alone;
   } finally {
     alone.stop();

@@ -1,5 +1,6 @@
 // The plane-3 delivery region of CotalEndpoint, as an internal component. Moved verbatim from
 // endpoint.ts; the endpoint keeps the public methods and forwards to it. Not re-exported by the index.
+import { InboxReader } from "./inbox-reader.js";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { LifecycleState } from "./endpoint-lifecycle-state.js";
@@ -31,7 +32,7 @@ import { fanoutDurableConfig, inboxReaderConfig, pluginFanoutDurableConfig } fro
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, FANOUT_DURABLE, INBOX_READER_DURABLE, assertLifecycleToken, assertValidChannel, channelInAllow, chatStream, dlvDurable, dlvStream, dlvSubject, inboxStream, isChannelFamily, isConcreteChannel, membershipInAllow, parseDinboxPrincipal, parsePrincipalKey, parseSubject, unicastSubject } from "./subjects.js";
 import type { ControlReply, ControlRequest, CotalMessage, MessageMeta, Plane3Entry } from "./types.js";
 import { PLUGIN_MENTION_POINTER_KEY } from "./types.js";
-import { DeliverPolicy, JetStreamApiCodes, jetstreamManager, type ConsumerConfig, type ConsumerMessages, type JsMsg } from "@nats-io/jetstream";
+import { DeliverPolicy, JetStreamApiCodes, jetstreamManager, type ConsumerConfig, type JsMsg } from "@nats-io/jetstream";
 import { headers, type NatsConnection } from "@nats-io/transport-node";
 
 const PLANE3_FRAME_HEADER = "Cotal-Delivery-Frame";
@@ -109,7 +110,7 @@ export class EndpointDeliveryPlane {
     retryDelay?: number;
   };
   private daemonRouteUnknown = false;
-  private dlvPump?: { bind: Promise<void>; messages?: ConsumerMessages };
+  private dlvPump?: { bind: Promise<void>; messages?: InboxReader };
 
   private withheldChannel(channel: string): boolean {
     const wire = this.daemonRouteWire;
@@ -1439,14 +1440,13 @@ export class EndpointDeliveryPlane {
     const ackWaitMs = await ackWaitOf(consumer);
     const bound = await recordBound(this.conn, nc, consumer, current);
     if (!current()) return;
-    const msgs = await consumer.consume();
-    if (!current()) { msgs.stop(); return; }
+    const msgs = new InboxReader(nc, consumer);
     pump.messages = msgs;
     this.delivery.streamMsgs.push(msgs);
     this.consumeDlv(pump, msgs, nc, bound, ackWaitMs, current, access?.canReceive);
   }
 
-  private consumeDlv(pump: NonNullable<EndpointDeliveryPlane["dlvPump"]>, msgs: ConsumerMessages, nc: NatsConnection,
+  private consumeDlv(pump: NonNullable<EndpointDeliveryPlane["dlvPump"]>, msgs: InboxReader, nc: NatsConnection,
     bound: BoundConsumer, ackWaitMs: number, current: () => boolean, canReceive?: (channel: string) => boolean): void {
     const stopped = () => this.lifecycle.stopped;
     void (async () => {
