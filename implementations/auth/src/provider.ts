@@ -225,7 +225,7 @@ export const cotalAuthProvider: AuthProvider = {
   syncSpaceCatalogAfterLogin: async ({ dir, idpUrl, validate, apply }) => {
     const results = await prepareIdpSpaceCatalogs({ dir, idpUrl, force: true, validate, apply });
     const failed = results.find((r) => r.state === "failed");
-    if (failed) throw new Error(`space catalog for ${idpUrl} failed after login: ${failed.error}`);
+    if (failed) throw new (failed.sessionRejected ? IdpSessionRejectedError : Error)(`space catalog for ${idpUrl} failed after login: ${failed.error}`);
     return results;
   },
   hasSpaceCatalog: ({ dir, idpUrl, sub }) => hasIdpSpaceCatalog(dir, idpUrl, sub),

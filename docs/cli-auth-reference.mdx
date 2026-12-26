@@ -349,7 +349,9 @@ grants against. When the trusted
 spaces immediately and lists them under `Your spaces`. If no space is already selected,
 login selects the personal space, or the only space. Several team spaces prompt in a terminal;
 otherwise use `cotal use <name>` to select one. An existing selection stays unchanged, and
-switching accounts does not select a replacement automatically. A
+switching accounts does not select a replacement automatically. When only the refresh of the spaces
+fails, login gives the reason, says that the sign-in was saved, and exits 4 (`OPERATION_PARTIAL`).
+`cotal sync` tries the refresh again without another approval. A
 space registered from elsewhere that has not granted your account refuses with those discovered
 spaces as its remedy, because only that space's operator can grant you. On the root that holds the
 space's grant ledger, the refusal names the operator's `cotal actor grant` command instead.
