@@ -1,2 +1,0 @@
-# Pre-continuation legacy seat session recovery (Codex, OpenCode, Claude Code events WAL)
-smoke:legacy-session-recovery

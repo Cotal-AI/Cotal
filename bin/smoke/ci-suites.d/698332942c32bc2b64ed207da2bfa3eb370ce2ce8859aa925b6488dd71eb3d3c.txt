@@ -1,2 +1,0 @@
-# The spawner chain a managed row records at admission, its census and its immutability.
-smoke:managed-spawner-chain

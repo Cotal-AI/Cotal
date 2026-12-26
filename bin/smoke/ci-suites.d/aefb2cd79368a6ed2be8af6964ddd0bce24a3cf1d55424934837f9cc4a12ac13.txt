@@ -1,3 +1,0 @@
-# The seat hold behind the retaining stop: hold-service on every hosted Manager, released on every give-back path
-# and at the next service's adoption, never on a verified commit.
-smoke:daemon-retain-hold

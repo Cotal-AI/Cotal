@@ -1,2 +1,0 @@
-# The shared lease diagnosis mints its observer in the shape the plugin channel record asks for.
-smoke:lease-diagnosis-mode

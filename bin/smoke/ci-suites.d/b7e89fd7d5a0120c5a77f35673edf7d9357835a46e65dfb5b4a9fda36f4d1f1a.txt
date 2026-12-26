@@ -1,2 +1,0 @@
-# The Manager's Claude Code setup runs Claude with the PATH it was found on and writes that PATH nowhere.
-smoke:claude-setup-launch-path

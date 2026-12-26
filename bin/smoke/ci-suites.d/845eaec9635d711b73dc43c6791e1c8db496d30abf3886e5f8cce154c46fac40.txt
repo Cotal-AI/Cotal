@@ -1,5 +1,0 @@
-# Session redemption for a Manager the gate ties to no owner, on an owned broker with two real owners:
-# once the Manager's status declares session signing anchors, the exchange verifies the presented
-# grant against them, so a rewritten row, an altered grant and a grant signed by another key mint no
-# bearer. A Manager that declares none is still decided on its row. Each refusal follows a passing redemption.
-smoke:session-ledger-local

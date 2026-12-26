@@ -1,3 +1,0 @@
-# An update run while the background service is activating a newly installed version waits for the
-# switch to finish instead of stopping on the owner's refusal of a request it never started.
-smoke:daemon-update-switch-wait

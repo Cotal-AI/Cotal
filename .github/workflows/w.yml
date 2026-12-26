@@ -1,0 +1,56 @@
+name: Where the update of the app spends its time on Windows
+on:
+  push:
+    branches: ['lane/probe-update-window']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        defender: ['as it is', 'on']
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Both releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir D:\in | Out-Null
+          foreach ($v in '0.232.1', '0.233.0') { gh release download "v$v" -R Cotal-AI/Cotal -p '*x64-setup.exe' -D D:\in }
+          Get-ChildItem D:\in | Select-Object Name, Length
+      - name: Let Defender look at every new file
+        if: matrix.defender == 'on'
+        shell: powershell
+        run: |
+          $before = Get-MpPreference
+          "excluded before: $($before.ExclusionPath -join ', ')"
+          foreach ($path in $before.ExclusionPath) { Remove-MpPreference -ExclusionPath $path }
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Start-Sleep 10
+      - name: What Defender does
+        shell: powershell
+        run: |
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled, AMServiceEnabled | Format-List
+          "excluded: $((Get-MpPreference).ExclusionPath -join ', ')"
+      - name: The older version, then the newer one over it
+        shell: powershell
+        run: |
+          $first = Get-Date
+          $setup = Start-Process -PassThru -FilePath D:\in\Cotal_0.232.1_x64-setup.exe -ArgumentList '/S'; $null = $setup.Handle; $setup.WaitForExit()
+          "0.232.1: $($setup.ExitCode) after $([int]((Get-Date) - $first).TotalSeconds) s"
+          $out = Join-Path $env:RUNNER_TEMP 'watch.txt'
+          $watch = Start-Process -PassThru -WindowStyle Hidden -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '.\watch-finish.ps1', '-Out', $out, '-Seconds', '300'
+          Start-Sleep 5
+          $first = Get-Date
+          $setup = Start-Process -PassThru -FilePath D:\in\Cotal_0.233.0_x64-setup.exe -ArgumentList '/P'; $null = $setup.Handle; $setup.WaitForExit()
+          "0.233.0: $($setup.ExitCode), $($first.ToString('HH:mm:ss')) to $((Get-Date).ToString('HH:mm:ss')), $([int]((Get-Date) - $first).TotalSeconds) s"
+          Start-Sleep 3
+          Stop-Process -Id $watch.Id -Force
+          Get-Content $out
+          Get-Content "$env:LOCALAPPDATA\CotalSetup\helper.log"

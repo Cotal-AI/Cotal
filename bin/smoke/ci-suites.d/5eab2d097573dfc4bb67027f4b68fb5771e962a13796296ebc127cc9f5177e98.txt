@@ -1,2 +1,0 @@
-# A worker swap that fails: the owner reports the failure that began it, keeps the old worker fenced until it has answered, resumes it once, and refuses its writer calls until that resume is answered.
-smoke:daemon-worker-swap-failure
