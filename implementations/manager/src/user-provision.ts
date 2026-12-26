@@ -12,7 +12,7 @@ import {
   type MeshEntry, type UserAuthInfo,
 } from "@cotal-ai/workspace";
 import { caughtEnvelope } from "./turn-relay.js";
-import { pendingEnrollment } from "./pending-enrollment.js";
+import { pendingEnrollment, unlabelled } from "./pending-enrollment.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { Manager } from "./manager.js";
@@ -310,7 +310,7 @@ export class UserProvision {
       await secrets.put(agentSecretKeyForFile(staged.actorToken, this.config.space), actorToken);
       await materializeSecretToFile(secrets, agentSecretKeyForFile(staged.actorToken, this.config.space), staged.actorToken);
       const saved = pending?.record.input ?? input;
-      if (canonicalJson(saved.target) !== canonicalJson(input.target))
+      if (canonicalJson(unlabelled(saved.target)) !== canonicalJson(unlabelled(input.target)))
         throw new Error(`pending enrollment for "${name}" names different target authority`);
       sent = true;
       // The original observation may have expired, or vanished on a host restart before commit.

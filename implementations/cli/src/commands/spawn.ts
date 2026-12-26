@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import {
+  agentEnrollmentLabel,
   assertValidRole,
   connectorServers,
   spawnEnvAllow,
@@ -859,7 +860,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     // dead auth plane.
     let eventGrant: string | undefined;
     const selected = await provisionFreshForeground(requested, values.name === undefined, true, (candidate) =>
-      provisionUserForeground(target, candidate, ref, {
+      provisionUserForeground(target, candidate, agentEnrollmentLabel(personaProject, path, candidate), {
         eventPayloads,
         subscribe,
         allowSubscribe,
