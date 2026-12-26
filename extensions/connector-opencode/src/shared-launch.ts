@@ -10,6 +10,7 @@ import { mintSessionStatePath } from './session-continuation.js';
 import { sharedDirectory, sharedSeatMarker } from './shared-store.js';
 import { routePath } from './shared-route-path.js';
 import type { ServeRead } from './private-serve.js';
+import { SHARED_SKILLS_UNAVAILABLE } from './skills.js';
 
 /** The Manager attests the account. Neither a persona nor a caller may select it. */
 export function hostPrincipal(opts: LaunchOpts, owner?: string): string | undefined {
@@ -60,6 +61,7 @@ export function sharedLaunch(build: Connector['buildLaunch'], host: ServeRead & 
     if (host.signal.aborted || opts.resume || opts.variant || opts.model !== host.model ||
         opts.events !== false || opts.askPermissions || opts.capabilities?.length || opts.launchOptions && Object.keys(opts.launchOptions).length)
       throw Error('incompatible shared OpenCode launch');
+    if (opts.skills?.view.skills.length) throw Error(SHARED_SKILLS_UNAVAILABLE);
     const binding = createHash('sha256').update(JSON.stringify([directory, uid, id, opts.name, opts.cwd, opts.model,
       opts.role, opts.subscribe, opts.allowSubscribe, opts.allowPublish, opts.capabilities])).digest('hex');
     if (prior) {

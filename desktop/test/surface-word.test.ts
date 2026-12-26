@@ -1,21 +1,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { spacePresentation, spaceRowRefusal, type ComputerSpace, type SurfaceWord as Word } from "../src/model.ts";
+import { spacePresentation, spaceRowRefusal, type ComputerSpace, type Host, type SpaceView, type SurfaceWord as Word } from "../src/model.ts";
 import { HOLD_MS, holdSurface, observeSilence, SILENCE_MS, type Held, type Silence } from "../src/surface-hold.ts";
-import { SURFACE_COPY } from "../src/surface-copy.ts";
+import { connectingCopy, SURFACE_COPY } from "../src/surface-copy.ts";
+import { SPACE_ACCESS_UNCONFIRMED } from "../../bin/daemon/account-state.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 
 const WORDS: Word[] = ["Working", "Reconnecting", "Needs you"];
 const INTERNAL = ["Starting", "Updating", "Offline", "Can't connect", "Service stopped", "Repair needed", "Not set up", "Disk full", "Sign in required"];
 const BANNED = /\bbusy\b|waiting to update|will update when idle|cannot update because/i;
-const OWNER_SENTENCE = "Waiting for the space owner to approve this computer.";
 const SPAWN_SCOPE = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 
-const team: ComputerSpace = { space: "team", desired: true, observed: "connected" };
-const afterExits = (exitsInARow: number): ComputerSpace => ({ space: "slow", desired: true, observed: "starting", machineService: "approval-pending", lastRefusal: "Manager is not answering", exitsInARow });
-const seen = (observed: string): ComputerSpace => ({ space: "team", desired: true, observed });
+/** The service saw these agents run. No other sentence may say so. */
+const UNCONFIRMED = "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.";
+const NOW = 1_800_000_000_000;
+const at = (ms: number): string => new Date(NOW + ms).toISOString();
+const seen = (observed: string, more: Partial<ComputerSpace> = {}): ComputerSpace => ({ space: "team", desired: true, observed, ...more });
+const team = seen("connected");
+/** An agent host that runs with an agent app, and one that is on its way there. */
+const RUNS: Host = { space: "team", state: "answering", instanceId: "host-team", connectors: [{ agent: "claude", state: "available" }] };
+const starts = (more: Host = {}): Host => ({ space: "team", state: "starting", hostingIntent: true, startup: { progress: 1, elapsedSeconds: 1 }, ...more });
+const waits = (more: Host = {}): Host => ({ space: "team", state: "restarting", hostingIntent: true, exitsInARow: 1, nextTryAt: at(20_000), ...more });
+const ended = (more: Host = {}): Host => ({ space: "team", state: "refused", hostingIntent: true, ...more });
+const view = (row: ComputerSpace, host?: Host): SpaceView => spacePresentation(row, host, NOW);
 
 test("SurfaceWord has exactly three values, and the tray and its tooltip use only those", () => {
   const declared = /export type SurfaceWord =([^;]+);/.exec(source("../src/model.ts"))?.[1] ?? "";
@@ -29,137 +38,135 @@ test("SurfaceWord has exactly three values, and the tray and its tooltip use onl
   assert.equal(WORDS.includes(/\.tooltip\("Cotal: ([^"]+)"\)/.exec(app)?.[1] as Word), true, "the first tooltip before any reading");
 });
 
-/** Every state a space row can be in and the word it gets. */
-type RowCase = { observed: string; ready?: boolean; word: Word | undefined };
-const ROW_STATES: RowCase[] = [
-  { observed: "connected", ready: true, word: "Working" },
-  { observed: "connected", ready: false, word: "Reconnecting" },
-  { observed: "not-requested", word: "Reconnecting" },
-  { observed: "connecting", word: "Reconnecting" },
-  { observed: "starting", word: "Reconnecting" },
-  { observed: "registering", word: "Reconnecting" },
-  { observed: "restarting", word: "Reconnecting" },
-  { observed: "stopping", word: "Reconnecting" },
-  { observed: "offline", word: "Reconnecting" },
-  { observed: "unreachable", word: "Reconnecting" },
-  { observed: "unavailable", word: "Reconnecting" },
-  { observed: "credential-not-yet-valid", word: "Reconnecting" },
-  { observed: "approval-pending", word: "Reconnecting" },
-  { observed: "refused", word: "Needs you" },
-  { observed: "conflict", word: "Needs you" },
-  { observed: "account-mismatch", word: "Needs you" },
-  { observed: "not-registered", word: "Needs you" },
-  { observed: "not-signed-in", word: "Needs you" },
-  { observed: "credential-expired", word: "Needs you" },
-  { observed: "local-state-error", word: "Needs you" },
-  { observed: "reconnect-not-saved", word: "Needs you" },
-  // Only Remove helps here.
-  { observed: "ended", word: "Needs you" },
-  { observed: "disconnected", word: "Needs you" },
-  { observed: "stopped", word: "Needs you" },
-  { observed: "unsupported", word: "Needs you" },
-  { observed: "removed on this computer", word: undefined },
+/** How an agent host can stand, and what the row of its space says and offers then. */
+type HostCase = { name: string; host: Host; word: Word; text: string; label?: string; since?: number; retryAt?: number };
+const connecting = (step: string, text: string, more: Host = {}): HostCase => ({ name: `it connects: ${step}`, host: starts({ startup: { progress: 2, elapsedSeconds: 12, startedAt: at(-12_000), step, ...more } }), word: "Reconnecting", text, since: -12_000 });
+const HOSTS: HostCase[] = [
+  { name: "it runs", host: RUNS, word: "Working", text: "Connected. Agents can run here." },
+  { name: "it runs, and the space hasn't named it", host: { ...RUNS, instanceId: undefined }, word: "Reconnecting", text: "Connected. This computer isn't known in the space yet, so no agent can start here.", label: "Check again" },
+  { name: "it runs and doesn't say with which apps", host: { ...RUNS, connectors: undefined }, word: "Reconnecting", text: "Connected. Cotal doesn't know yet which agent apps it can use here.", label: "Check again" },
+  { name: "it runs, and no agent app is installed", host: { ...RUNS, connectors: [{ agent: "claude", state: "unavailable", reason: "claude harness needs claude on PATH - not found" }] }, word: "Needs you", text: "Connected. Install an agent app to run agents here.", label: "Set up agent apps" },
+  { name: "it runs, and its agent app couldn't be made ready", host: { ...RUNS, connectors: [{ agent: "claude", state: "unavailable", reason: "Claude's setup failed." }] }, word: "Needs you", text: "Connected. Cotal couldn't get an agent app ready to run agents here.", label: "Try again" },
+  { name: "its connection is lost", host: { ...RUNS, state: "starting", connection: { state: "offline" } }, word: "Reconnecting", text: "No internet connection. Cotal connects again when it's back." },
+  { name: "it is started without a connection", host: waits({ connection: { state: "offline" } }), word: "Reconnecting", text: "No internet connection.", label: "Try now", retryAt: 20_000 },
+  { name: "the space doesn't answer it", host: { ...RUNS, state: "starting", connection: { state: "unreachable" } }, word: "Reconnecting", text: "Can't reach this space. Cotal keeps trying by itself." },
+  { name: "it waits to try a space that doesn't answer", host: waits({ connection: { state: "unreachable" } }), word: "Reconnecting", text: "Can't reach this space.", label: "Try now", retryAt: 20_000 },
+  { name: "it connects, and says no more", host: starts(), word: "Reconnecting", text: "Connecting…" },
+  connecting("asking", "Connecting. Asking the space to let this computer in…"),
+  connecting("checking", "Connecting. Checking the space…", { done: 3, total: 9 }),
+  connecting("clearing", "Connecting. Clearing this computer's old sign-ins…"),
+  { ...connecting("clearing", "Connecting. Clearing this computer's old sign-ins (60%)…", { done: 15_434, total: 25_303 }), name: "it connects, and says how far it is" },
+  connecting("joining", "Connecting. Almost there…"),
+  connecting("resuming", "Connecting. Picking up earlier work (50%)…", { done: 1, total: 2 }),
+  connecting("a part of a newer service", "Connecting…"),
+  { name: "it sets up its agent apps first, and last answered long ago", host: starts({ startup: undefined, observedAt: at(-120_000), startupPhase: { phase: "seed-repair", startedAt: at(-5_000) } }), word: "Reconnecting", text: "Connecting. Setting up your agent apps…", since: -5_000 },
+  { name: "it tries again", host: starts({ exitsInARow: 1, startup: { progress: 1, elapsedSeconds: 1, startedAt: at(-1_000), step: "asking" } }), word: "Reconnecting", text: "Trying again. Asking the space to let this computer in…", since: -1_000 },
+  { name: "it waits for its next try", host: waits(), word: "Reconnecting", text: "It didn't connect.", label: "Try now", retryAt: 20_000 },
+  { name: "it waits for a space that didn't answer", host: waits({ startupFailure: "space-unavailable" }), word: "Reconnecting", text: "The space didn't answer.", label: "Try now", retryAt: 20_000 },
+  { name: "it stopped several times", host: waits({ exitsInARow: 3 }), word: "Reconnecting", text: "Connecting stopped 3 times.", label: "Try now", retryAt: 20_000 },
+  { name: "the system takes long to start it", host: starts({ startup: undefined, unitUnconfirmedSince: at(-130_000) }), word: "Reconnecting", text: "This computer is taking long to start it. Cotal keeps trying by itself.", since: -130_000 },
+  { name: "an older service hasn't heard of it for long", host: starts({ startup: undefined, observedAt: at(-90_000) }), word: "Needs you", text: "This space hasn't answered for a while.", label: "Try again" },
+  { name: "its access isn't confirmed", host: starts({ accessObservation: SPACE_ACCESS_UNCONFIRMED }), word: "Reconnecting", text: UNCONFIRMED },
+  { name: "it stops", host: { space: "team", state: "stopping", hostingIntent: true }, word: "Reconnecting", text: "This space is stopping on this computer." },
+  { name: "the space's owner must allow it", host: ended({ lastRefusal: SPAWN_SCOPE }), word: "Needs you", text: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.", label: "Check again" },
+  { name: "its sign-in ended", host: ended({ startupFailure: "sign-in-required" }), word: "Needs you", text: "Sign in again to use this space.", label: "Sign in" },
+  { name: "its connections to the agent apps failed", host: ended({ startupFailure: "connector-setup-failed" }), word: "Needs you", text: "Cotal couldn't set up the connections to your agent apps.", label: "Set up agent apps again" },
+  { name: "the system never started it", host: ended({ startupFailure: "service-manager-silent" }), word: "Needs you", text: "This computer took too long to start it.", label: "Try again" },
+  { name: "an old registration is in its way", host: ended({ startupFailure: "manager-cleanup-repair-required" }), word: "Needs you", text: "This space can't connect while an old registration of this computer is in the way.", label: "Remove old registration" },
+  { name: "it stopped", host: ended({ lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }), word: "Needs you", text: "Stopped. Choose Try again to connect it.", label: "Try again" },
 ];
 
-// Saved refusals and flags the service reports for a row, with the word and the one button each keeps today.
-const REFUSALS: { name: string; row: ComputerSpace; word: Word; ready?: boolean; label: string }[] = [
-  { name: "held by another sign-in", row: { ...seen("not-requested"), lastRefusal: "The local space connection is held by https://cloud.cotal.ai/api/auth." }, word: "Needs you", label: "Remove" },
-  { name: "held by an unknown account", row: { ...seen("not-requested"), lastRefusal: "The local space connection is held by an unknown account." }, word: "Needs you", label: "Remove" },
-  { name: "another sign-in that can be moved", row: { ...seen("not-requested"), lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }, word: "Needs you", label: "Move to this account" },
-  { name: "not signed in", row: { ...seen("not-requested"), lastRefusal: "not-signed-in" }, word: "Needs you", label: "Sign in" },
-  { name: "credential expired", row: { ...seen("not-requested"), lastRefusal: "credential-expired" }, word: "Needs you", label: "Sign in" },
-  { name: "not a user sign-in", row: { ...seen("not-requested"), lastRefusal: "not-user-auth" }, word: "Needs you", label: "Sign in" },
-  { name: "Manager is not answering", row: { ...seen("not-requested"), lastRefusal: "Manager is not answering" }, word: "Reconnecting", label: "Check again" },
-  { name: "agent host keeps stopping", row: afterExits(2), word: "Reconnecting", label: "Remove" },
-  { name: "unreachable", row: { ...seen("not-requested"), lastRefusal: "unreachable" }, word: "Reconnecting", label: "Check again" },
-  { name: "account space unavailable", row: { ...seen("not-requested"), lastRefusal: "account space is currently unavailable" }, word: "Reconnecting", label: "Check again" },
-  { name: "disconnect refused", row: { ...seen("not-requested"), lastRefusal: "disconnect refused; inspect daemon status before retrying" }, word: "Reconnecting", label: "Check again" },
-  { name: "local removal could not stop", row: { ...seen("not-requested"), lastRefusal: "local removal could not stop the space; inspect daemon status" }, word: "Needs you", label: "Check again" },
-  { name: "the space owner must allow starting agents", row: { ...seen("not-requested"), lastRefusal: SPAWN_SCOPE }, word: "Needs you", label: "Check again" },
-  { name: "space connection refused", row: { ...seen("not-requested"), lastRefusal: "space connection refused; inspect daemon status" }, word: "Needs you", label: "Try again" },
-  { name: "a refusal never seen", row: { ...seen("not-requested"), lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }, word: "Needs you", label: "Try again" },
-  { name: "approval request expired", row: { ...seen("starting"), lastRefusal: "proposal-expired" }, word: "Needs you", label: "Ask again" },
-  { name: "approval request declined", row: { ...seen("starting"), lastRefusal: "proposal-refused" }, word: "Needs you", label: "Ask again" },
-  { name: "approval expired beside a working Manager", row: { ...team, lastRefusal: "proposal-expired" }, word: "Needs you", ready: true, label: "Ask again" },
-  { name: "approval declined beside a working Manager", row: { ...team, lastRefusal: "proposal-refused" }, word: "Needs you", ready: true, label: "Ask again" },
-  { name: "a lost registration", row: { ...seen("not-requested"), serviceIdentityNeedsRepair: "lost" }, word: "Needs you", label: "Register again" },
-  { name: "a damaged registration", row: { ...seen("not-requested"), serviceIdentityNeedsRepair: "damaged" }, word: "Needs you", label: "Register again" },
-  { name: "a registration the space could not confirm closed", row: { ...seen("not-requested"), serviceIdentityNeedsRepair: "unconfirmed" }, word: "Needs you", label: "Register again" },
-  { name: "a lost registration beside a working Manager", row: { ...team, serviceIdentityNeedsRepair: "lost" }, word: "Needs you", ready: true, label: "Register again" },
-  { name: "an old registration in the way", row: { ...seen("not-requested"), hostingNeedsRepair: true }, word: "Needs you", label: "Remove old registration" },
-  { name: "a space that must be withdrawn", row: { ...seen("not-requested"), withdrawalNeeded: true }, word: "Needs you", label: "Remove" },
-  { name: "a removal that stopped partway", row: { ...seen("not-requested"), desired: false, removalNeedsRepair: true }, word: "Needs you", label: "Finish removing" },
-  { name: "a removal that failed", row: { ...seen("not-requested"), desired: false, removal: { state: "failed" } }, word: "Needs you", label: "Finish removing" },
-  { name: "a removal that left local records unusable", row: { ...seen("local-state-error"), desired: false }, word: "Needs you", label: "Finish removing" },
-  { name: "a space that will not reconnect after a restart", row: seen("reconnect-not-saved"), word: "Needs you", label: "Try again" },
+/** What the service saves of a space whatever its agent host does, and the one button that helps. */
+const REFUSALS: { name: string; row: ComputerSpace; host?: Host; word: Word; label?: string }[] = [
+  { name: "held by another sign-in", row: seen("not-requested", { lastRefusal: "The local space connection is held by https://cloud.cotal.ai/api/auth." }), word: "Needs you", label: "Turn off" },
+  { name: "held by an unknown account", row: seen("not-requested", { lastRefusal: "The local space connection is held by an unknown account." }), word: "Needs you", label: "Turn off" },
+  { name: "another sign-in that can be moved", row: seen("not-requested", { lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }), word: "Needs you", label: "Move to this account" },
+  { name: "disconnect refused", row: seen("not-requested", { lastRefusal: "disconnect refused; inspect daemon status before retrying" }), word: "Reconnecting" },
+  { name: "local removal could not stop", row: seen("not-requested", { lastRefusal: "local removal could not stop the space; inspect daemon status" }), word: "Needs you", label: "Check again" },
+  { name: "a space that must be withdrawn", row: seen("not-requested", { withdrawalNeeded: true }), host: RUNS, word: "Needs you", label: "Turn off" },
+  { name: "a removal that stopped partway", row: seen("not-requested", { desired: false, removalNeedsRepair: true }), word: "Needs you", label: "Finish turning it off" },
+  { name: "a removal that failed", row: seen("not-requested", { desired: false, removal: { state: "failed" } }), host: RUNS, word: "Needs you", label: "Finish turning it off" },
+  { name: "a removal that left local records unusable", row: seen("local-state-error", { desired: false }), word: "Needs you", label: "Finish turning it off" },
+  { name: "a space that will not reconnect after a restart", row: seen("reconnect-not-saved"), host: RUNS, word: "Needs you", label: "Try again" },
+  // These count only while no agent host of the space is there.
+  { name: "not signed in", row: seen("not-requested", { lastRefusal: "not-signed-in" }), word: "Needs you", label: "Sign in" },
+  { name: "credential expired", row: seen("not-requested", { lastRefusal: "credential-expired" }), word: "Needs you", label: "Sign in" },
+  { name: "not a user sign-in", row: seen("not-requested", { lastRefusal: "not-user-auth" }), word: "Needs you", label: "Sign in" },
+  { name: "no agent app for an older service", row: seen("not-requested", { lastRefusal: "no available application" }), word: "Needs you", label: "Set up agent apps" },
+  { name: "account space unavailable", row: seen("not-requested", { lastRefusal: "account space is currently unavailable" }), word: "Reconnecting" },
+  { name: "unreachable", row: seen("not-requested", { lastRefusal: "unreachable" }), word: "Reconnecting" },
+  { name: "space connection refused", row: seen("not-requested", { lastRefusal: "space connection refused; inspect daemon status" }), word: "Needs you", label: "Try again" },
+  { name: "a refusal never seen", row: seen("not-requested", { lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }), word: "Needs you", label: "Try again" },
+  { name: "a lost registration", row: seen("not-requested", { serviceIdentityNeedsRepair: "lost" }), word: "Needs you", label: "Register again" },
+  { name: "a damaged registration", row: seen("not-requested", { serviceIdentityNeedsRepair: "damaged" }), word: "Needs you", label: "Register again" },
+  { name: "a registration the space could not confirm closed", row: seen("not-requested", { serviceIdentityNeedsRepair: "unconfirmed" }), word: "Needs you", label: "Register again" },
+  { name: "Manager is not answering", row: seen("not-requested", { lastRefusal: "Manager is not answering" }), word: "Reconnecting" },
+  { name: "nothing said", row: seen("not-requested"), word: "Reconnecting" },
 ];
+const EVERY = [...HOSTS.map(({ name, host }) => ({ name, ...view(seen("starting"), host) })), ...REFUSALS.map(({ name, row, host }) => ({ name, ...view(row, host) }))];
 
-test("every state the service reports for a space has its row word", () => {
-  for (const { observed, ready, word } of ROW_STATES) assert.equal(spacePresentation(seen(observed), ready === true).word, word, observed);
-  assert.equal(ROW_STATES.length, 26);
+test("every way an agent host can stand has its word, its sentence, its button and its clock", () => {
+  for (const { name, host, word, text, label, since, retryAt } of HOSTS) {
+    const { word: is, text: says, fix, since: from, retryAt: next } = view(seen("starting"), host);
+    assert.deepEqual([is, says, fix?.label, from, next], [word, text, label, since === undefined ? undefined : NOW + since, retryAt === undefined ? undefined : NOW + retryAt], name);
+  }
+  assert.equal(HOSTS.length, 32);
+});
+
+test("the agent host decides, and what the space's row says of its own registration changes nothing", () => {
+  for (const { name, host } of HOSTS) {
+    const expected = view(seen("starting"), host);
+    for (const row of [team, seen("not-registered"), seen("starting", { lastRefusal: "proposal-expired" }), seen("starting", { lastRefusal: "proposal-refused" }), seen("not-requested", { serviceIdentityNeedsRepair: "lost" }), seen("starting", { machineService: "approval-pending" } as Partial<ComputerSpace>)])
+      assert.deepEqual(view(row, host), expected, `${name}, ${JSON.stringify(row)}`);
+  }
+  // One that was never meant to run, or not yet, says nothing about why.
+  assert.equal(view(seen("not-requested", { lastRefusal: "not-signed-in" }), { space: "team", state: "stopped" }).fix?.label, "Sign in");
+});
+
+test("every part of a start that the service names has a sentence here", () => {
+  const named = [...(/export type ManagerStartStep =([^;]+);/.exec(source("../../bin/daemon/manager-start-progress.ts"))?.[1] ?? "").matchAll(/"([^"]+)"/g)].map(match => match[1]!);
+  assert.deepEqual(named, ["asking", "checking", "clearing", "joining", "resuming"]);
+  assert.deepEqual(named.filter(step => connectingCopy(step) === connectingCopy()), []);
 });
 
 test("a button on a row names what it does and never says only Repair", () => {
-  let read = 0;
-  for (const { name, row } of REFUSALS) for (const label of [spacePresentation(row).fix?.label, spaceRowRefusal(row)?.label]) if (label) { read++; assert.doesNotMatch(label, /repair/i, name); }
-  assert.ok(read >= REFUSALS.length, "every row's own button was read");
+  const labels = EVERY.flatMap(({ name, fix }) => fix ? [[name, fix.label]] : []);
+  for (const [name, label] of labels) assert.doesNotMatch(label!, /repair/i, name);
+  assert.equal(labels.length, 34);
 });
 
 test("each saved refusal has its row word and its one button", () => {
-  for (const item of REFUSALS) {
-    assert.equal(spacePresentation(item.row, item.ready === true).word, item.word, `${item.name}: row word`);
-    assert.equal(spaceRowRefusal(item.row)?.label, item.label, `${item.name}: its one button`);
-  }
+  for (const { name, row, host, word, label } of REFUSALS) assert.deepEqual([view(row, host).word, view(row, host).fix?.label], [word, label], name);
+  assert.equal(REFUSALS.length, 23);
 });
 
-test("a space whose removal is running is Reconnecting and a space taken off this computer has no word", () => {
-  assert.equal(spacePresentation({ ...seen("connected"), desired: false, removal: { state: "running" } }, true).word, "Reconnecting");
-  assert.equal(spacePresentation(seen("removed on this computer")).word, undefined);
+test("a space whose removal is running is Reconnecting and a space that is off has no word", () => {
+  assert.equal(view(seen("connected", { desired: false, removal: { state: "running" } }), RUNS).word, "Reconnecting");
+  assert.deepEqual(view(seen("removed on this computer")), { text: "Off. No agent can run here." });
 });
 
-const DEFERRED = "The installed release takes effect the next time the background service starts.";
-const ROW_UPDATING = "Cotal is updating. This space is connected.";
-
-test("a space still starting while the service updates is Reconnecting", () => {
-  for (const observed of ["starting", "restarting", "connecting"]) assert.equal(spacePresentation(seen(observed), false).word, "Reconnecting", observed);
-  assert.equal(spacePresentation(team, false).word, "Reconnecting", "connected, Manager not ready yet");
-  for (const observed of ["offline", "unreachable"]) assert.equal(spacePresentation(seen(observed), false).word, "Reconnecting", `${observed} stays Reconnecting`);
-  assert.equal(spacePresentation(seen("refused"), false).word, "Needs you");
-  assert.equal(spacePresentation({ ...seen("starting"), lastRefusal: "proposal-expired" }, false).word, "Needs you");
+test("a space whose service waits to be updated says only whether it is connected", () => {
+  const deferred = seen("connected", { windowsActivationDeferred: true, lastRefusal: "The installed release takes effect the next time the background service starts." });
+  assert.deepEqual(view(deferred, RUNS), { word: "Working", text: "Cotal is updating. This space is connected." });
+  assert.deepEqual(view(deferred, starts()), { word: "Reconnecting", text: "Cotal is updating this space. It connects again by itself." });
 });
 
-test("a space the service reports as unavailable says it keeps trying, and a lost connection keeps its own sentence", () => {
-  assert.equal(spacePresentation(seen("unavailable")).text, "Can't reach this space. Cotal keeps trying by itself.");
-  assert.equal(spacePresentation(seen("unreachable")).text, "Can't reach this space", "unchanged");
+test("where the service names no agent host, the connection it saw counts", () => {
+  assert.deepEqual(view(seen("offline")), { word: "Reconnecting", text: "No internet connection. Cotal connects again when it's back.", network: "offline" });
+  assert.deepEqual(view(seen("unreachable")), { word: "Reconnecting", text: "Can't reach this space. Cotal keeps trying by itself.", network: "unreachable" });
+  for (const observed of ["connected", "starting", "restarting", "connecting", "approval-pending", "stopping"]) assert.deepEqual(view(seen(observed)), { word: "Reconnecting", text: "Connecting…" }, observed);
 });
 
-test("a space waiting for its owner says so in one true sentence, and a working space beside that request stays Working", () => {
-  assert.equal(spacePresentation(seen("approval-pending")).text, OWNER_SENTENCE);
-  assert.equal(spacePresentation({ ...seen("starting"), machineService: "approval-pending" }).text, OWNER_SENTENCE);
-  const working: ComputerSpace = { ...team, machineService: "approval-pending" };
-  assert.equal(spacePresentation(working, true).word, "Working");
-  assert.equal(spacePresentation(working, true).text, "Connected. Sharing computer status needs owner approval.");
-  assert.equal(spacePresentation(working, false).text, OWNER_SENTENCE);
-});
-
-test("no space row ever claims that the agents kept running", () => {
-  const deferred = { ...team, windowsActivationDeferred: true as const };
-  for (const row of [seen("starting"), seen("restarting"), seen("connecting"), team, deferred]) {
-    for (const ready of [false, true]) assert.doesNotMatch(spacePresentation(row, ready).text, /agents keep running/i, JSON.stringify([row.observed, ready]));
-  }
-  assert.equal(spacePresentation(deferred, true).text, ROW_UPDATING, "a row while the service updates and its Manager is confirmed");
-  assert.equal(spacePresentation(deferred, false).text, "Cotal is updating this space. It connects again by itself.", "and when it is not confirmed");
-  for (const row of [seen("starting"), team]) assert.equal(spacePresentation(row, false).text, "Starting this space. Cotal keeps trying by itself.");
+test("no space row ever claims that the agents kept running, unless the service says so", () => {
+  assert.deepEqual(EVERY.filter(({ text }) => /agents (?:there )?keep running/i.test(text)).map(({ text }) => text), [UNCONFIRMED]);
 });
 
 test("no sentence a person reads is one of the internal words", () => {
-  const rows = [...ROW_STATES.map(item => [seen(item.observed), item.ready === true] as const), ...REFUSALS.map(item => [item.row, item.ready === true] as const)];
-  for (const [row, ready] of rows) {
-    const sentence = spacePresentation(row, ready).text;
-    assert.equal(INTERNAL.includes(sentence), false, `${JSON.stringify(row)} reads "${sentence}"`);
-    assert.doesNotMatch(sentence, /registering/i, JSON.stringify(row));
-    assert.doesNotMatch(sentence, BANNED, JSON.stringify(row));
-    assert.ok(sentence.trim(), JSON.stringify(row));
+  for (const { name, text } of EVERY) {
+    assert.equal(INTERNAL.includes(text), false, `${name} reads "${text}"`);
+    assert.doesNotMatch(text, /registering|approv/i, name);
+    assert.doesNotMatch(text, BANNED, name);
+    assert.ok(text.trim(), name);
   }
 });
 
@@ -171,41 +178,17 @@ test("a service that does not answer is Reconnecting, and its sentence says Cota
   assert.doesNotMatch(`${copy.title} ${copy.description}`, /\b(?:Start|Choose|Press|Click|Run|Repair)\b/, "nothing is asked of the person");
 });
 
-test("a Reconnecting row offers no fix button, and the other words keep the one button they have", () => {
-  for (const item of REFUSALS) {
-    const fix = spacePresentation(item.row, item.ready === true).fix;
-    if (item.word === "Reconnecting") assert.equal(fix, undefined, `${item.name}: Reconnecting shows no button`);
-    else assert.equal(fix?.label, item.label, `${item.name}: its one button`);
+test("a row that needs the person says what helps, and one that waits only offers what goes on sooner", () => {
+  for (const { name, word, fix, retryAt } of EVERY) {
+    if (word === "Needs you") assert.ok(fix?.label, `${name}: its one button`);
+    else if (fix) assert.ok(fix.label === "Check again" || (fix.label === "Try now" && retryAt !== undefined), `${name}: ${fix.label}`);
   }
-  for (const observed of ["starting", "restarting", "connecting", "offline", "unreachable", "approval-pending", "stopping"]) {
-    assert.equal(spacePresentation(seen(observed)).word, "Reconnecting", observed);
-    assert.equal(spacePresentation(seen(observed)).fix, undefined, `${observed}: no button`);
-  }
-  assert.equal(spaceRowRefusal({ ...seen("not-requested"), lastRefusal: "Manager is not answering" })?.label, "Check again", "what the button would say if there were one");
+  assert.equal(spaceRowRefusal(seen("not-requested", { lastRefusal: "disconnect refused; inspect daemon status before retrying" }))?.label, "Check again", "what the button would say if there were one");
 });
-
-const SPAWN_SENTENCE = "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.";
-const SPAWN_ROW: ComputerSpace = { space: "owner", desired: true, observed: "refused", lastRefusal: SPAWN_SCOPE };
 
 test("a space the space owner must allow is Needs you on its row, with Check again and the Manager-start retry", () => {
-  assert.equal(spacePresentation(SPAWN_ROW, false).word, "Needs you");
-  assert.equal(spacePresentation(SPAWN_ROW, false).text, SPAWN_SENTENCE);
-  assert.deepEqual(spaceRowRefusal(SPAWN_ROW), { text: SPAWN_SENTENCE, action: "start", label: "Check again" });
-  assert.deepEqual(spacePresentation(SPAWN_ROW, false).fix, { text: SPAWN_SENTENCE, action: "start", label: "Check again" }, "its one button stays, and it is the retry that starts the Manager");
-});
-
-test("a Reconnecting row keeps Remove as its constant action and nothing else, whatever the cause", () => {
-  const rows: ComputerSpace[] = [
-    seen("starting"), seen("offline"), seen("unreachable"), seen("approval-pending"), afterExits(3),
-    { ...seen("not-requested"), lastRefusal: "Manager is not answering" },
-    { ...seen("not-requested"), lastRefusal: "unreachable" },
-    { ...seen("not-requested"), lastRefusal: "disconnect refused; inspect daemon status before retrying" },
-    { ...team, lastRefusal: DEFERRED, windowsActivationDeferred: true },
-  ];
-  for (const row of rows) {
-    assert.equal(spacePresentation(row, false).word, "Reconnecting", JSON.stringify(row));
-    assert.equal(spacePresentation(row, false).fix, undefined, `${JSON.stringify(row)}: no fix button, so the row shows Remove only`);
-  }
+  const { word, text, fix } = view(seen("refused", { lastRefusal: SPAWN_SCOPE }), ended({ lastRefusal: SPAWN_SCOPE }));
+  assert.deepEqual([word, fix], ["Needs you", { text, action: "start", label: "Check again" }], "its one button is the retry that starts the Manager");
 });
 
 test("the local service's silence counts from its first silent reading, lasts 2 minutes, is not restarted by later readings, and one answer ends it", () => {
@@ -291,7 +274,7 @@ test("a manual check shows the current state at once, and the state it shows sta
 test("each space row is held on its own clock", () => {
   const memories = new Map<string, Held<{ word: Word; space: string }>>();
   const show = (space: string, observed: string, now: number) => {
-    const word = spacePresentation(seen(observed), observed === "connected").word ?? "Working";
+    const word = spacePresentation(seen(observed), observed === "connected" ? RUNS : observed === "refused" ? ended() : starts(), now).word!;
     const out = holdSurface(memories.get(space), { word, space }, now);
     memories.set(space, out.memory);
     return out.surface.word;

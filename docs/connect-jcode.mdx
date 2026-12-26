@@ -172,19 +172,15 @@ Open it on that host to read the harness's startup errors, which can contain cre
 If the manager reports readiness as `uncertain`, inspect `cotal ps` or attach to the allocated seat before launching another.
 A host `readiness_timeout` is different: the connector kills its private tree and never joins.
 
-The connector refuses exact-session continuation, `--share-tools`, and arbitrary `--opt` values.
-Use `--resume` for a private fork.
+The connector refuses `--share-tools` and arbitrary `--opt` values. Use `--resume` for a private fork.
 Project MCP configuration and container deployment are unsupported.
 See [Model selection](jcode-connector-reference.mdx#model-selection) and [Readiness](jcode-connector-reference.mdx#readiness) for the full contracts.
 
-## Skill stacks [#skill-stacks]
+## Change an agent's skills [#skill-stacks]
 
-A persona with `stacks: [coding]` launches with Cotal's coding skill stack. Jcode reads its skills
-from its home, and the seat's home is the private one Cotal owns, so the connector links the stack's
-17 skills there. Your own Jcode home is untouched, an agent whose persona names no stack gets none,
-and a relaunch after an upgrade re-points what it wrote before. If the persona later drops the
-stack, the agent's next launch removes the links. See
-[Skill stacks](agent-files.mdx#skill-stacks).
+Jcode 0.99.0 can add a skill between turns. Replacing or switching off a skill asks for a restart of the agent, because the running conversation keeps the old offer. The selection takes effect when the agent restarts in its saved conversation. Other versions also require a restart to add a skill.
+
+A personal skill in the working folder can still appear under the same name. The report shows its source as `other`.
 
 ## Keep the host boundary clear [#security-limits]
 

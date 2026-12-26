@@ -1,0 +1,35 @@
+{
+  "format": "cotal-operating-model/v1",
+  "purpose": "Several equal agents answer independent questions together, without a lead.",
+  "notFor": "Work with a fixed order, or parts that change the same thing.",
+  "guide": "GUIDE.md",
+  "roles": {
+    "peer": {
+      "guidance": "guidance/peer.md",
+      "skills": ["claim-a-question", "settle-a-disagreement", "finish-a-board"]
+    }
+  },
+  "keepApart": [],
+  "values": {
+    "board": { "neededBy": ["peer"], "ask": "Where is the board?" },
+    "goal": { "neededBy": ["peer"], "ask": "What should the board answer?" },
+    "person": { "neededBy": ["peer"], "ask": "Who ends the work and decides open disagreements?" }
+  },
+  "choices": {
+    "claimFreeAfter": { "default": "one day without news", "chosenBy": "person" },
+    "openClaimsPerPeer": { "default": 1, "minimum": 1, "chosenBy": "person" },
+    "secondPeerChecksEachAnswer": { "default": "yes", "allowed": ["yes", "no"], "chosenBy": "person" }
+  },
+  "fixed": [
+    "Nobody assigns work to anyone else.",
+    "Each claimed question has one owner.",
+    "Evidence goes on the board."
+  ],
+  "uses": [
+    { "package": "general-skills", "version": "^1.0.0", "skills": ["find-out-what-happened", "sum-up-finished-work"] }
+  ],
+  "needs": [
+    { "role": "peer", "text": "Can read the board, including older entries, and can post to it." }
+  ],
+  "templates": ["templates/board.md"]
+}

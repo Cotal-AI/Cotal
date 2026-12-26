@@ -1,0 +1,119 @@
+# Lead-run lanes
+
+An Operating Model for work that splits into independent parts. Each part of the work is a **lane** with
+one responsible lead. Someone outside the lane checks the result before it is closed.
+
+**Good for** a feature with several independent pieces, a campaign with several texts, or many similar
+cases at once. **Not for** small tasks, or work where every step waits for the one before.
+
+## Roles
+
+| Role | Owns | Decides | Tells whom |
+| --- | --- | --- | --- |
+| **Orchestrator** | the goal across all lanes | how the goal is split, and what lanes share | the responsible person |
+| **Lead** | one lane | scope and order inside the lane, and when it is finished | the orchestrator |
+| **Worker** | one part of a lane | how the part is done | the lead |
+| **Reviewer** | one judgment about one version | accepted, or a list of problems | the place named in the request |
+
+With one lane, the lead can also be the orchestrator. A lead may also be the worker of a small lane. The
+reviewer is always someone else.
+
+A large lane can have lanes of its own. Its lead is then the orchestrator for them. Add a level only if
+its lead can own and check a separate result, not to pass on messages.
+
+## How work moves
+
+1. **Split.** The orchestrator splits the goal into lanes that can move alone, gives each one lead, and
+   settles what they share.
+2. **Brief.** The lead opens the lane record, splits the lane if needed and gives each part to one worker.
+3. **Start.** The worker confirms and reports a first finding. Only then does the work count as started.
+4. **Work.** The worker changes only their own part. The lead checks at the agreed time.
+5. **Hand in.** The worker sends the lead the version, the proof and any doubts.
+6. **Outside check.** The reviewer judges the exact version. After a correction, the new version needs a
+   new check.
+7. **Close.** The lead closes the lane with the result, the proof and the open points.
+8. **Join.** The orchestrator checks that the closed lanes work together, and reports to the person.
+
+## Information
+
+- **The lane record is the common memory.** It holds the goal, the owners, the latest evidence and the
+  next check. A decision that is not in the record does not count yet.
+- **Workers tell their lead.** They don't have to inform everyone.
+- **Other lanes hear only what concerns them,** from the lead or the orchestrator.
+- **Everyone looks one level down.** The orchestrator follows the leads, not their workers.
+
+## Decisions
+
+| Question | Who decides |
+| --- | --- |
+| goal, money, access, publishing | the responsible person, unless they have passed it on |
+| the split, shared parts, disputes between lanes | the orchestrator |
+| scope and order inside a lane, a change of worker | the lead |
+| how a part is done | the worker |
+| whether a version is good enough | the reviewer, for that version. See "Settle an outside review" |
+
+Leading a lane gives no access. If a step needs a right that nobody has, ask the person.
+
+## Problems
+
+- **A worker is blocked:** they stop that step and tell the lead. The lead solves it inside the lane.
+- **A lead cannot solve it:** they tell the orchestrator what they need, from whom, and what they
+  recommend. The orchestrator goes to the person only for a real decision.
+- **One request, not several.** Send it again only when something has changed.
+- **Everything else continues.** One blocked lane does not stop the others.
+- **No answer:** silence does not prove that nothing happened. Find out before you give the work to
+  someone else.
+
+## Finished
+
+A lane is finished when all of these are true:
+
+- the result exists, in the exact version that was checked
+- the reviewer accepted this version, or every problem was settled openly
+- the record names the result, the proof and what is open
+- temporary things are gone and no worker of the lane is still running without a reason
+
+A finished step, a green check or a program that ended is not yet a finished lane.
+
+## Fixed
+
+Changing one of these makes it a different Operating Model. Then use another one, or a copy with a new
+name.
+
+- Each lane has one lead, and each part has one worker.
+- Someone outside the lane checks the exact version.
+- Only the lead closes the lane.
+- Worker and reviewer are different. So are lead and reviewer.
+- Nobody overrules a finding about their own work.
+
+## You can choose
+
+| Rule | Normally | Who chooses |
+| --- | --- | --- |
+| first finding before the first change | yes | lead |
+| time of the next check | set in the brief | lead |
+| number of reviewers | one | project |
+| reviewer uses a model from another maker | not required | project |
+| leads may start workers themselves | yes, if they have access | person |
+
+## Fill in
+
+The person, the orchestrator, the lead of each lane, the workers, where the record is, and where the
+reviewer sends the result.
+
+**If someone else starts a worker for a lead,** the first message to the worker names the lead and the
+record. The starter has no other duty in the lane.
+
+## Setting it up
+
+These are needs, not permissions. Somebody has to set them up:
+
+- the orchestrator can reach the leads and read the records
+- leads can reach or start workers and write to the record
+- workers can read the record, change their own part and reach the lead
+- the reviewer can read the version, but cannot change it
+
+## Stopping
+
+Settle open work first: finish it, or write a handover into the record. Then the roles end. The records
+stay.

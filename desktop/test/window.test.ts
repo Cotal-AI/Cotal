@@ -304,7 +304,7 @@ test("after the app moved to Applications it goes on with the space the person h
   assert.deepEqual(it.app.window.get().notices, []);
   context.mock.timers.reset();
   const gone = await relocated(it => { it.replies.spaces = { spaces: [listed("acme")] }; });
-  assert.deepEqual([gone.sent("setup"), gone.app.window.get().notices.map(notice => notice.text)], [[], ["Cotal moved, but it couldn't find the space you chose. Refresh your spaces, then choose Add."]]);
+  assert.deepEqual([gone.sent("setup"), gone.app.window.get().notices.map(notice => notice.text)], [[], ["Cotal moved, but it couldn't find the space you chose. Refresh your spaces, then turn it on."]]);
   context.mock.timers.reset();
   const off = await relocated(it => { it.replies.start = refused("DISK_FULL"); });
   assert.deepEqual([off.sent("setup"), off.state("service"), off.app.window.get().notices], [[], "failed", []], "the service's own row says why");

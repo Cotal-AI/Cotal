@@ -450,6 +450,8 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   const localRemoval = (space: string) => {
     const state = saved.spaces[space];
     if (state) { removedHere(state); persist(); }
+    // Why it didn't connect is over with it.
+    refusals.delete(space);
   };
   const localAddition = (space: string, owner?: string) => {
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? []), space]));
@@ -597,51 +599,51 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
   managerOnly: Set<string>; managers: Managers; services: ServiceConnections; home: string; observe?: ObserveWrite;
   connectedHere: (space: string) => boolean; disconnect: (space: string) => Promise<void>; log: (line: string) => void;
 }) {
-    for (const row of snapshot.spaces) {
+    const connect = async (row: SpaceCatalogSnapshot["spaces"][number]) => {
       signal?.throwIfAborted();
-      if (withdrawn(home, row.slug, account.ownerKey, row.id, bindingRevisions[row.id]!, session)) { failures.delete(row.id); continue; }
+      if (withdrawn(home, row.slug, account.ownerKey, row.id, bindingRevisions[row.id]!, session)) { failures.delete(row.id); return; }
       const prior = saved.spaces[row.slug];
       if (prior && prior.owner !== account.ownerKey && rekeyCloudAlias(prior, account, row, observe)) { persist(); conflicts.delete(row.slug); refusals.delete(row.slug); }
-      if (prior && movedToCurrentCloud(prior, account, row)) { failures.delete(row.id); continue; }
+      if (prior && movedToCurrentCloud(prior, account, row)) { failures.delete(row.id); return; }
       if (prior && prior.owner !== account.ownerKey) {
         const holder = knownMachineAccounts(home).find(item => item.ownerKey === prior.owner);
         if (holder && account.issuer && account.sub && !("unavailable" in row)) conflicts.set(row.slug, { owner: prior.owner, candidate: account.ownerKey, holder: holder.idpUrl });
         else if (conflicts.get(row.slug)?.candidate === account.ownerKey) conflicts.delete(row.slug);
         refusals.set(row.slug, `The local space connection is held by ${holder?.idpUrl ?? "an unknown account"}.`);
-        continue;
+        return;
       }
-      if (prior?.removedAt !== undefined && staysRemoved(prior, prior.removedAt, bindingRevisions[row.id]!, snapshot, fresh)) continue;
+      if (prior?.removedAt !== undefined && staysRemoved(prior, prior.removedAt, bindingRevisions[row.id]!, snapshot, fresh)) return;
       if (prior && prior.removedAt === undefined && !findMesh(row.slug)) {
         removedHere(prior); persist();
         try { await disconnect(row.slug); }
         catch { refusals.set(row.slug, "local removal could not stop the space; inspect daemon status"); }
-        continue;
+        return;
       }
       // Taken before the import below, which replaces row.registration with its checked copy: a hold must compare the row as the list sent it.
       const signature = rowSignature(row, bindingRevisions);
-      if (holds.active(row.slug) && !holds.endedBy(row, signature)) continue;
+      if (holds.active(row.slug) && !holds.endedBy(row, signature)) return;
       let awaitingManager = true;
       try {
         if ("unavailable" in row) throw new ManagerStartupError("space-unavailable", "account space is currently unavailable");
         const legacy = !prior && connectedHere(row.slug);
         catalogWrite(observe, () => { importAccountComputerSpace(account, row); foldCloudAuthorityRoute(home, row, account); });
-        if (legacy) { failures.delete(row.id); continue; }
+        if (legacy) { failures.delete(row.id); return; }
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
-        if (managers.startupFailure(row.slug) === "connector-generation-mismatch") continue;
+        if (managers.startupFailure(row.slug) === "connector-generation-mismatch") return;
         const check = await checkHostingPrerequisite(row.slug, home, observe);
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
-        if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); continue; }
+        if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); return; }
         if (manager.accessObservation === SPACE_ACCESS_UNCONFIRMED) {
-          refusals.set(row.slug, SPACE_ACCESS_UNCONFIRMED); holds.set(row.slug, signature); continue;
+          refusals.set(row.slug, SPACE_ACCESS_UNCONFIRMED); holds.set(row.slug, signature); return;
         }
         if (manager.state !== "answering") throw new Error("Manager is not answering");
         awaitingManager = false;
         if (check.outcome === "unsupported-by-space") {
           managerOnly.add(row.slug);
           refusals.delete(row.slug); holds.clear(row.slug);
-          continue;
+          return;
         }
         managerOnly.delete(row.slug);
         if (check.outcome !== "ready-to-register") throw new Error(check.outcome);
@@ -652,7 +654,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
           if (registered.outcome === "approval-required" || registered.outcome === "pending") {
             // The owner's approval is not this computer's to give. Ask again later, refuse nothing.
             refusals.delete(row.slug); holds.set(row.slug);
-            continue;
+            return;
           }
           if (registered.outcome !== "registered") throw new Error("reason" in registered && closedProposalReason(registered.reason) ? registered.reason : registered.outcome);
           const connected = await services.connect(row.slug);
@@ -669,5 +671,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         if (awaitingManager && !managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
           failures.set(row.id, managerStartupCode(error));
       }
-    }
+    };
+    // Side by side, so a space that takes long holds up no other one. The account goes on once each of them has ended.
+    for (const ended of await Promise.allSettled(snapshot.spaces.map(connect))) if (ended.status === "rejected") throw ended.reason;
 }

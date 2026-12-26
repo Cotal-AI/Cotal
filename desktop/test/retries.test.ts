@@ -33,10 +33,9 @@ const CASES: Readonly<Record<string, Case>> = {
   "remove the service": { op: "remove-service", key: "service", looks: "status", press: answered("remove") },
   "put right what was found": { status: refused("LOCK_HELD", { message: "Its lock is held." }), op: "repair-apply", key: "fix", looks: "repair-plan", given: it => { it.replies["repair-plan"] = plan; }, press: it => it.app.fixes.choose() },
   "sign in": { status: working({ account: undefined }), op: "login", key: `account:${CLOUD}`, looks: "status", press: it => it.app.accounts.signIn(CLOUD) },
-  "add a space": { op: "setup", key: "space:launch", looks: "status", press: it => it.app.spaces.add(row(it, "launch")) },
-  "remove a space": { op: "service-disconnect", key: "space:acme", looks: "service-disconnect-review", given: it => { it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "acme", agents: [] }; }, press: async it => { await it.app.spaces.askRemove(row(it, "acme")); await it.app.spaces.remove(row(it, "acme")); } },
+  "turn a space on": { op: "setup", key: "space:launch", looks: "status", press: it => it.app.spaces.add(row(it, "launch")) },
+  "turn a space off": { op: "service-disconnect", key: "space:acme", looks: "service-disconnect-review", given: it => { it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "acme", agents: [] }; }, press: it => it.app.spaces.askRemove(row(it, "acme")) },
   "move a space to this account": { status: one({ observed: "not-requested", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }), op: "space-recover", key: "space:acme", looks: "status", press: async it => { await it.app.spaces.fix(row(it, "acme")); await it.app.spaces.move(row(it, "acme")); } },
-  "ask a space's owner again": { op: "register-again", key: "space:acme", looks: "status", press: it => it.app.spaces.askAgain(row(it, "acme")) },
   "start a space": { status: one({ observed: "unavailable" }, { state: "stopped" }), op: "manager-start", key: "space:acme", looks: "status", press: it => it.app.spaces.start(row(it, "acme")) },
   "stop an agent": { status: running, op: "agent-stop", key: "agent:acme:uid-writer", looks: "status", press: it => it.app.agents.stop(it.app.agents.inventory()!.agents[0]!) },
   "open an agent's terminal": { status: running, op: "agent-terminal", key: "agent:acme:uid-writer", looks: "status", press: it => it.app.agents.terminal(it.app.agents.inventory()!.agents[0]!) },
@@ -88,5 +87,5 @@ test("every change the window can send is one of these, but for letting the serv
   covered.add("logout-repair");
   // No row's button sends the one that is left: the window does it by itself, or after a plain look.
   assert.deepEqual(TAKEN.filter(body => !reads(body) && !covered.has(body.op)), [{ op: "agent-apps", refresh: true }]);
-  assert.equal(Object.keys(CASES).length, 21);
+  assert.equal(Object.keys(CASES).length, 20);
 });

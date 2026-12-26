@@ -1,4 +1,4 @@
-import { drainAndClose } from "@cotal-ai/core";
+import { drainAndClose, removeSeatStore } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
 import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows, epRequestGrantRows } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
@@ -230,6 +230,7 @@ export class ManagedStaticLifecycle {
     // The process goes before its footprint: reap the orphan seat by reference, then tear down.
     const reapThenCleanup = async (): Promise<void> => {
       await this.deps.reapOrphanSeat(a);
+      removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
       await cleanup();
     };
     try {

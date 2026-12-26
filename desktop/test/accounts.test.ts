@@ -222,7 +222,7 @@ const asked = (it: Stage) => { const question = it.app.accounts.get().questions[
 test("every space of an account goes after one question, and the sign-in stays", async context => {
   const it = await withTwo(context), { accounts } = it.app;
   await accounts.askSpaces(CLOUD);
-  assert.deepEqual(asked(it), ["Remove your spaces at Cotal Cloud from this computer?", "Acme Research: This stops 1 running agent: writer (Codex).", "Launch week: No agents are running from this space."]);
+  assert.deepEqual(asked(it), ["Turn off your spaces at Cotal Cloud on this computer?", "Acme Research: This stops 1 running agent: writer (Codex).", "Launch week: No agents are running from this space."]);
   assert.deepEqual(it.sent("service-disconnect"), [], "nothing changed yet");
   await accounts.confirm(CLOUD);
   assert.deepEqual(it.sent("service-disconnect"), [
@@ -230,7 +230,7 @@ test("every space of an account goes after one question, and the sign-in stays",
     { op: "service-disconnect", space: "launch", provider: CLOUD, reviewed: { agents: [], custody: CUSTODY } },
   ], "one after the other, each only while it is this account's");
   assert.deepEqual([it.sent("logout"), accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [[], {}, {}, undefined]);
-  assert.equal(it.app.window.get().notices.at(-1)?.text, "Acme Research and Launch week are off this computer. You're still signed in to Cotal Cloud.");
+  assert.equal(it.app.window.get().notices.at(-1)?.text, "Acme Research and Launch week are off on this computer. You're still signed in to Cotal Cloud.");
 });
 
 test("agents that started meanwhile are asked about before anything else goes", async context => {
@@ -238,7 +238,7 @@ test("agents that started meanwhile are asked about before anything else goes", 
   await accounts.askSpaces(CLOUD);
   it.replies["service-disconnect"] = request => request.space === "acme" ? removes(request) : refused("REVIEW_REQUIRED", { message: "The agents changed.", review: agentsOf("launch", "reader") });
   await accounts.confirm(CLOUD);
-  assert.deepEqual(asked(it), ["Acme Research is off this computer. The running agents changed. Check the list again.", "Launch week: This stops 1 running agent: reader (Codex)."]);
+  assert.deepEqual(asked(it), ["Acme Research is off on this computer. The running agents changed. Check the list again.", "Launch week: This stops 1 running agent: reader (Codex)."]);
   it.replies["service-disconnect"] = removes;
   await accounts.confirm(CLOUD);
   assert.deepEqual(it.sent("service-disconnect").at(-1)?.reviewed, { agents: ["id-reader"], custody: CUSTODY });
@@ -247,9 +247,9 @@ test("agents that started meanwhile are asked about before anything else goes", 
 
 test("a space that went to another account, or whose end nobody saw, stops it there and says how far it came", async context => {
   for (const [name, answer, text] of [
-    ["another account's", refused("CONFLICT", { native: { code: "DISCONNECT_ACCOUNT_CHANGED" } }), /^One of these spaces belongs to another account by now, so Cotal stopped there\. Launch week is still here\.$/],
-    ["nobody saw the end", refused("OPERATION_UNKNOWN", { message: "No answer." }), /^Cotal couldn't confirm that Acme Research is off this computer\. Launch week is still here\.$/],
-    ["the new list can't be read", refused("REVIEW_REQUIRED", { message: "The agents changed." }), /^Acme Research wasn't removed\. .+ Launch week is still here\.$/],
+    ["another account's", refused("CONFLICT", { native: { code: "DISCONNECT_ACCOUNT_CHANGED" } }), /^One of these spaces belongs to another account by now, so Cotal stopped there\. Launch week is still on\.$/],
+    ["nobody saw the end", refused("OPERATION_UNKNOWN", { message: "No answer." }), /^Cotal couldn't confirm that Acme Research is off on this computer\. Launch week is still on\.$/],
+    ["the new list can't be read", refused("REVIEW_REQUIRED", { message: "The agents changed." }), /^Acme Research wasn't turned off\. .+ Launch week is still on\.$/],
   ] as const) await context.test(name, async each => {
     const it = await withTwo(each), { accounts } = it.app;
     await accounts.askSpaces(CLOUD);
@@ -269,7 +269,7 @@ test("a space that went to another account, or whose end nobody saw, stops it th
 test("an account without a space here says so and asks nothing", async context => {
   const it = await started(context, two(OFF, OFF, []));
   await it.app.accounts.askSpaces(CLOUD);
-  assert.deepEqual([asked(it), it.app.window.get().notices.at(-1)?.text], [undefined, "None of your spaces at Cotal Cloud is on this computer."]);
+  assert.deepEqual([asked(it), it.app.window.get().notices.at(-1)?.text], [undefined, "None of your spaces at Cotal Cloud is on for this computer."]);
 });
 
 test("files this account can't open are named before access to them changes", async context => {

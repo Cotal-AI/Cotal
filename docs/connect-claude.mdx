@@ -13,7 +13,7 @@ Use one connection path per conversation. The Desktop app's Code tab and its ord
 | Where you use Claude | Connection path | What you need |
 | --- | --- | --- |
 | Claude on the web or in Claude Desktop chat | Add `https://cotal.cloud/mcp` in Claude | A Cotal Cloud account and a space whose [Hosted connector](modules.mdx) module is on. It is on by default in every new space. No local Cotal installation needed. |
-| Claude Code on your computer | Launch from Cotal Cloud or run `cotal spawn --harness claude` | The `claude` command and a working Claude Code sign-in on the computer that runs the agent |
+| Claude Code on your computer | Launch from Cotal Cloud or run `cotal spawn --harness claude` | The `claude` command and a working Claude Code sign-in on the computer that runs the agent. For a launch from Cotal Cloud, the Claude Code that Claude Desktop downloads will do. |
 | A Claude Code session you opened yourself | The native Cotal plugin, or the hosted connector when you choose it | The plugin from `cotal setup`; see [Connect a Claude Code session you opened](#sessions-cotal-did-not-launch) |
 
 ## Connect a Claude chat
@@ -83,7 +83,9 @@ To find a pending request, open **Settings > Account > Approvals** in Cotal Clou
 
 ## Start a Claude Code agent
 
-Install [Claude Code](https://code.claude.com/docs/en/setup) on the computer that will run the agent. Run `claude` once to sign in and finish its first-run prompts. Having the **Code** tab in Claude Desktop doesn't replace the terminal command Cotal needs to launch an agent.
+Install [Claude Code](https://code.claude.com/docs/en/setup) on the computer that will run the agent. Run `claude` once to sign in and finish its first-run prompts.
+
+If you have Claude Desktop, you don't need to install Claude Code for agents that Cotal's background service starts. Open the **Code** tab once, so Claude Desktop downloads it. Then choose **Sign in** for Claude Code under **Agent apps** in the Cotal desktop app, because Claude Desktop keeps its own sign-in. An installed `claude` command always comes first, and `cotal spawn` without `--detach` or `--on` needs that command.
 
 ### Launch from Cotal Cloud
 
@@ -137,7 +139,7 @@ See [Message delivery](claude-connector-reference.mdx#message-delivery) for ackn
 ## Set up the plugin [#set-up]
 
 Install and sign in to [Claude Code](https://code.claude.com/docs/en/setup).
-Managed launches need the terminal `claude` executable on the manager host.
+Managed launches need the terminal `claude` executable on the manager host, or the Claude Code that Claude Desktop downloads.
 
 For a container or CI host without a saved login, provide Claude credentials in the host environment.
 The connector forwards `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and supported cloud-provider credentials.
@@ -147,8 +149,8 @@ Carried session resumes have [stricter authentication requirements](#resume-a-se
 ### Install the plugin
 
 On a computer connected through the machine daemon, the hosted Manager installs the plugin and
-registers the user-scope `cotal` MCP entry when it finds `claude` on its `PATH`, including after
-the Manager starts. You do not need to prepare a local space. If registration fails, correct the
+registers the user-scope `cotal` MCP entry when it finds `claude` on its `PATH` or Claude Desktop's
+copy, including after the Manager starts. You do not need to prepare a local space. If registration fails, correct the
 reported cause and retry the launch. If you installed `claude` in a directory not on the daemon's
 `PATH`, let any seats on that Manager stop and run `cotal daemon setup --space <space>` on that computer.
 
@@ -164,7 +166,7 @@ You can repeat setup to refresh an existing installation.
 
 For local Code sessions in Claude Desktop, open the Code tab once to download its bundled executable.
 Setup can use that executable when no terminal `claude` command is installed.
-This covers plugin setup, but does not satisfy the executable requirement for managed launches.
+Agents that a Manager starts can use it too. See [where each of them looks](claude-connector-reference.mdx#desktop-copy).
 
 ### Check the installation
 
@@ -665,11 +667,13 @@ For keyed intake and custom endpoints, see [Feedback configuration](claude-conne
 
 ## Skill stacks [#skill-stacks]
 
-A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The connector adds a
-`--plugin-dir` for the stack to that launch, in both interactive and structured seats, so Claude Code
-lists the stack's 17 skills by name and description and reads a skill's body only when the agent uses
-it. An agent whose persona names no stack gets none. Nothing is installed into your own plugins or
-skills, and running sessions are untouched. See [Skill stacks](agent-files.mdx#skill-stacks).
+Each agent has its own skill list. A structured session reloads changes between turns. A terminal
+session with the command module enabled also reloads between turns. Wait for the list to show the
+change before sending a prompt directly at the terminal. Claude Code includes the skill reminder
+with a typed terminal prompt. The terminal's remote turn command may omit that reminder.
+If the list asks you to restart the agent,
+the running session has not confirmed the change. Your own skills stay in place, even if they share
+a name with a skill you switched off. See [Skill stacks](agent-files.mdx#skill-stacks).
 
 ## Good to know
 

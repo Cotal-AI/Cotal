@@ -25,15 +25,15 @@ export interface InitializeResponse {
 
 interface ControlLine {
   type?: unknown;
-  response?: { request_id?: unknown; subtype?: unknown; error?: unknown; response?: Record<string, unknown> };
+  response?: { request_id?: unknown; subtype?: unknown; error?: unknown; error_code?: unknown; response?: Record<string, unknown> };
 }
 
 /** The control response on one line of claude's output, by the request it answers. */
-export function claudeControlReply(value: unknown): { id: string; error?: string; answer: Record<string, unknown> } | undefined {
+export function claudeControlReply(value: unknown): { id: string; error?: string; code?: string; answer: Record<string, unknown> } | undefined {
   const line = value as ControlLine | null;
   const reply = line?.response;
   if (line?.type !== "control_response" || typeof reply?.request_id !== "string") return undefined;
-  if (reply.subtype === "error") return { id: reply.request_id, error: String(reply.error), answer: {} };
+  if (reply.subtype === "error") return { id: reply.request_id, error: String(reply.error), ...(typeof reply.error_code === "string" && { code: reply.error_code }), answer: {} };
   if (reply.subtype !== "success") return undefined;
   const answer = reply.response;
   return { id: reply.request_id, answer: answer && typeof answer === "object" && !Array.isArray(answer) ? answer : {} };

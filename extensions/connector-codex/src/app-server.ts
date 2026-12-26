@@ -164,6 +164,8 @@ interface DriverOpts {
   /** Settings every `turn/start` carries, such as the reasoning summary a reasoningEvents launch
    *  asks for. */
   turnSettings?: Readonly<Record<string, unknown>>;
+  /** The agent's skill list, watched until {@link AppServerDriver.stop}. */
+  skills?: { beforeTurn(): Promise<void> | undefined; stop(): void };
   /** Extra env for the child, applied AFTER the COTAL_* scrub. The MCP bearer token rides here:
    *  the child genuinely needs that one capability, while everything else COTAL_* stays hidden.
    *  (That token is host-lifetime — the endpoint outlives app-server restarts — unlike the
@@ -948,6 +950,11 @@ export class AppServerDriver extends EventEmitter {
     }
   }
 
+  /** Take a changed skill list before the next turn is chosen. Undefined when none waits. */
+  prepareTurn(): Promise<void> | undefined {
+    return this.opts.skills?.beforeTurn();
+  }
+
   /** Begin a new user turn — wakes the session. The active turn id is adopted from the
    *  `turn/started` NOTIFICATION, never from this response: notifications are processed in wire
    *  order inside the read loop, so `turn/started` always precedes `turn/completed`, and by the
@@ -1131,6 +1138,7 @@ export class AppServerDriver extends EventEmitter {
    */
   async stop(): Promise<void> {
     this.terminal = true;
+    this.opts.skills?.stop();
     try {
       this.ws?.close();
     } catch {

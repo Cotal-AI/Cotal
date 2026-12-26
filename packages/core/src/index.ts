@@ -118,6 +118,8 @@ export * from "./evict.js";
 export * from "./lease.js";
 export * from "./liveness.js";
 export * from "./agent-file.js";
+export * from "./agent-selection.js";
+export * from "./skill-package.js";
 export * from "./launch.js";
 export * from "./fs-safe.js";
 // Explicit, NOT `export *`, and deliberately so: a star export would put the test-only seam

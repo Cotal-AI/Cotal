@@ -16,6 +16,7 @@
  *  - C5b abort-after-release-timeout-reclaims: release-custody releases both seats on the Manager while reply is lost/timed out -> daemon sends abort -> abort re-claims both seats under old Manager with zero stop.
  *  - C5c foreign-abort-refused-while-custody-released: release-custody under attempt A then abort under attempt B is refused (ok:false), zero reclaims, seats stay released.
  *  - C6a transient-work-in-flight-retries-and-moves: bounded work in flight defers with moveNote undefined, then retries on the next tick once cleared and moves.
+ *  - C6a2 a-move-that-gives-up-tells-the-watchers: a move that finds a workflow effect after its hold aborts and notifies the status watchers once the Manager is no longer marked as stopping.
  *  - C6b asleep-sleeper-moves-without-skip: Manager holding a durable state="asleep" v2 seat record alongside a custodied seat moves cleanly with moveNote undefined.
  *  - C6b2 asleep-only-manager-moves: Manager holding zero running seats and one durable state="asleep" v2 seat record moves cleanly instead of falling between idle and custodied movers.
  *  - W4 asleep-only-plus-active-workflow-handover: Manager holding zero running seats, one durable state="asleep" v2 sleeper, and one parked checkpoint workflow sends release-custody before stop so the run stays running/pending (not released/consumed by old gen) and completes once on generation 2.
@@ -100,6 +101,7 @@ const LINES = [
   "C5b abort-after-release-timeout-reclaims",
   "C5c foreign-abort-refused-while-custody-released",
   "C6a transient-work-in-flight-retries-and-moves",
+  "C6a2 a-move-that-gives-up-tells-the-watchers",
   "C6b asleep-sleeper-moves-without-skip",
   "C6b2 asleep-only-manager-moves",
   "W4 asleep-only-plus-active-workflow-handover",
@@ -348,6 +350,8 @@ function createMoverFixture(opts: {
   workflowsActive?: boolean;
   workflowEffectInFlight?: boolean;
   workflowStepStuck?: boolean;
+  /** A workflow effect starts between the hold and the check after it, so the move gives up there. */
+  effectAfterHold?: boolean;
   lifecycleInFlight?: number;
   reservedLaunches?: number;
   sleeperState?: "asleep" | "waking";
@@ -417,6 +421,7 @@ function createMoverFixture(opts: {
 
   const calls: string[] = [];
   const logged: string[] = [];
+  const notices: boolean[] = [];
   const realLog = console.log;
   console.log = (...args: unknown[]) => {
     const line = args.join(" ");
@@ -532,6 +537,7 @@ function createMoverFixture(opts: {
           throw new Error("workflow effect in flight");
         }
         fenced = true;
+        if (opts.effectAfterHold) workflowEffectInFlight = true;
         return undefined;
       }
       if (op === "prepare") {
@@ -610,7 +616,7 @@ function createMoverFixture(opts: {
     },
     schedule: () => { scheduled++; },
     refresh: async () => ({}),
-    notify: () => {},
+    notify: () => { notices.push(live.stopping); },
     root: () => root,
     intent: () => intent,
     mismatch: () => undefined,
@@ -628,6 +634,8 @@ function createMoverFixture(opts: {
     recoveredChild,
     calls,
     logged,
+    /** Whether the Manager was marked as stopping, at each notice to the status watchers. */
+    notices,
     count: (name: string) => calls.filter((c) => c === name).length,
     nonInspectCalls: () => calls.filter((c) => c !== "inspect"),
     releaseConfirmedBeforeStop: () => releaseConfirmedBeforeStop,
@@ -1223,6 +1231,22 @@ try {
         movedAfterClear,
         stops: f.count("stop"),
       });
+    } finally {
+      f.done();
+    }
+  }
+
+  // C6a2: while a move holds the Manager, its agent list reads as unreadable. A move that gives up after the hold tells the watchers that the list is back.
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      effectAfterHold: true,
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const gaveUp = f.count("hold-service") === 1 && f.count("abort") === 1 && f.count("stop") === 0 && f.live.child === f.oldChild && !f.live.stopping;
+      grade("C6a2 a-move-that-gives-up-tells-the-watchers", gaveUp && f.notices.at(-1) === false, { gaveUp, notices: f.notices.join(), calls: f.nonInspectCalls().join() });
     } finally {
       f.done();
     }
