@@ -1,0 +1,59 @@
+name: Probe suites of probe-host-only-4-long
+on:
+  push:
+    branches: ['lane/probe-host-only-4-long']
+permissions:
+  contents: read
+jobs:
+  suites:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 build
+      - run: pnpm --filter @cotal-ai/seat build:native
+      - name: Install the broker some suites use
+        if: '!cancelled()'
+        run: |
+          V=v2.12.12
+          curl -fsSL "https://github.com/nats-io/nats-server/releases/download/$V/nats-server-$V-linux-amd64.tar.gz" -o /tmp/nats-server.tar.gz
+          tar -xzf /tmp/nats-server.tar.gz -C /tmp
+          mkdir -p ~/nats-bin
+          install "/tmp/nats-server-$V-linux-amd64/nats-server" ~/nats-bin/nats-server
+          echo "$HOME/nats-bin" >> "$GITHUB_PATH"
+          # The service refuses a Node that other accounts can write, as GitHub's tool folder is.
+          cp -a "$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")" ~/node-own
+          chmod -R go-w ~/node-own
+          echo "$HOME/node-own/bin" >> "$GITHUB_PATH"
+      - name: Give the runner a user service manager
+        if: '!cancelled()'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 1 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus\n' "$XDG_RUNTIME_DIR" "$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          systemctl --user show -p SystemState
+      - name: Suites
+        if: '!cancelled()'
+        run: |
+          set -uo pipefail
+          T=/sys/kernel/tracing
+          sudo sh -c "echo 65536 > $T/buffer_size_kb; echo 'sig == 9 || sig == 15 || sig == 1 || sig == 2 || sig == 13' > $T/events/signal/signal_generate/filter; echo 1 > $T/events/signal/signal_generate/enable; echo 1 > $T/events/sched/sched_process_fork/enable"
+          umask 077; export TMPDIR=/tmp/p; mkdir /tmp/p; bad=0
+          for f in bin/smoke/daemon-service-connect.smoke.ts bin/smoke/daemon-service-manage.smoke.ts; do
+            a=""; case "$f" in *"#"*) a="${f#*#}"; f="${f%%#*}"; a="${a//,/ }";; esac
+            log="$RUNNER_TEMP/$(basename "$f").$RANDOM.log"
+            own=""; case "$f" in */daemon-lifetime.smoke.ts) own="env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR";; esac # expects no reachable user service manager
+            if $own timeout -k 20 1500 "$PWD/node_modules/.bin/tsx" "$f" $a > "$log" 2>&1; then echo "ok   $f: $(tail -1 "$log")"; else rc=$?; grep -a "NOT REACHED" "$log" || true; echo "BAD  $f (exit $rc)"; grep -a -A8 -E "✗|FAIL|not ok" "$log" | head -80 || true; tail -30 "$log"; bad=1
+              echo "== signals"; sudo cat $T/trace | grep -a signal_generate | tail -60; echo "== last forks"; sudo cat $T/trace | grep -a sched_process_fork | grep -a -E "tsx|node|MainThread|timeout" | tail -40; echo "== memory"; free -m; sudo dmesg | grep -a -i -E "oom|killed process" | tail -5; fi
+            sudo sh -c "echo > $T/trace"
+          done
+          exit $bad
