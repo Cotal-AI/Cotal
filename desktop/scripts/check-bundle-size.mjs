@@ -8,6 +8,10 @@ const native = process.env.COTAL_DESKTOP_NATIVE_DIR || fileURLToPath(new URL('..
 const release = join(native, 'target', 'release');
 const bundle = join(release, 'bundle');
 
+// The macOS and Windows builds of a version tag carry the app updater, which adds about 4 MB to the app's own program on Windows. A build
+// without it has a lower ceiling, so a program that grows too much fails in its own pull and not after the tag.
+const updater = Boolean(process.env.COTAL_UPDATER_PUBLIC_KEY);
+
 // The connectors share the docs data with the runtime, so the ceilings are back at their 0.206.0 values.
 // The app's own program grows with its features: 17.86 MB in 0.233.0, 17.97 MB in 0.235.0 and 18.25 MB in
 // 0.236.0 on Windows. Its ceiling catches something large that doesn't belong there, not that growth.
@@ -15,7 +19,7 @@ const CEILINGS = {
   installedFileMB: 220,
   installed4kMB: 235,
   nodeBinaryMB: 112,
-  desktopBinaryMB: 20,
+  desktopBinaryMB: updater ? 20 : 16,
   downloadInstallerMB: 75,
 };
 // The Linux installed size is printed and never fails the check. The other platforms keep their ceilings.
