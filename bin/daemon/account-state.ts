@@ -31,6 +31,20 @@ export const WITHDRAWAL_NEEDED = "An old registration of this computer is still 
 export const SPACE_ACCESS_UNCONFIRMED = "space-access-unconfirmed";
 export const SPACE_ACCESS_ACTION_REFUSAL = "Cotal couldn't confirm this computer's access to this space, so it can't open or stop this agent from here. The agent keeps running.";
 
+/** Apps that are simply not installed: the agent host names the programs it looked for and found nowhere. The whole text is read as one,
+ *  because a program's own path can hold any character that stands between two reasons. */
+const NOT_INSTALLED = /^(?!.* on PATH - found ).* harness needs .+ on PATH(?: - not found(?: \(no fallback to another copy on PATH\))?)?$/;
+/** Claude Code is here, and only its setup is missing. That says more than what is wrong with any other app. */
+const CLAUDE_SETUP = /^Claude (?:wake channel setup failed:|Code was found\.)/;
+
+/** Why an agent host can run no agent although that is not a matter of installing an app: its list of apps or its search path couldn't be
+ *  read, or an app that is installed couldn't be set up. */
+export function agentAppFailure(connectors: unknown): string | undefined {
+  if (!Array.isArray(connectors) || connectors.some(connector => connector?.state === "available")) return undefined;
+  const failures = connectors.map(connector => connector?.reason).filter((reason): reason is string => typeof reason === "string" && !NOT_INSTALLED.test(reason));
+  return failures.find(reason => CLAUDE_SETUP.test(reason)) ?? failures[0];
+}
+
 export function validAccountComputerStatus(raw: unknown): raw is AccountComputerStatus {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const r = raw as Record<string, unknown>;

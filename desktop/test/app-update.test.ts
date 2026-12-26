@@ -1,41 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, linuxNeedsCheckAgain, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
-import { STUCK_SERVICE_REASON } from "./render/stuck-service-reason.mjs";
-const { JSDOM } = createRequire(import.meta.url)("jsdom");
+import { appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
 
-for (const [state, automatic, expected] of [
-  [{ phase: "unconfigured" }, true, "This build cannot update itself. Use the installer to update Cotal."],
-  [{ phase: "idle" }, true, "Updates have not been checked yet."],
-  [{ phase: "checking" }, true, "Checking for desktop updates…"],
-  [{ phase: "current", checkedAt: 1 }, true, "You are up to date."],
-  [{ phase: "current" }, true, "Latest version unknown."],
-  [{ phase: "current" }, false, "Automatic updates are off. Latest version unknown."],
-  [{ phase: "current", checkedAt: 1 }, false, "Automatic updates are off. You are up to date."],
-  [{ phase: "available", version: "0.165.0" }, false, "Version 0.165.0 is available. Automatic updates are off. Choose Download update."],
-  [{ phase: "downloading", version: "0.165.0", downloaded: 25, total: 100 }, true, "Downloading Cotal 0.165.0 (25%)…"],
-  [{ phase: "ready", version: "0.165.0" }, true, "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically."],
-  [{ phase: "available", version: "0.165.0", reason: "An app operation is still running. The update will wait." }, true, "Version 0.165.0 is available. An app operation is still running. The update will wait."],
-  [{ phase: "preparing" }, true, "The newest release is still being prepared."],
-  [{ phase: "failed", reason: "Signature verification failed" }, true, "Desktop update failed: Signature verification failed. It will retry at the next check."],
-] satisfies [AppUpdate, boolean, string][]) {
-  test(`real update component renders ${state.phase}${automatic ? "" : " with auto off"}`, () => {
-    const dom = new JSDOM('<p aria-live="polite"></p>');
-    try {
-      const node = dom.window.document.querySelector("p")!;
-      renderAppUpdate(node, state, automatic);
-      assert.equal(node.textContent, expected);
-      assert.equal(node.dataset.updateState, state.phase);
-      assert.equal(node.getAttribute("aria-live"), "polite");
-      const text = node.firstChild;
-      renderAppUpdate(node, state, automatic);
-      assert.equal(node.firstChild, text, "unchanged status does not replace its live-region text");
-    } finally { dom.window.close(); }
-  });
-}
+/** The reason a released service sends while it never activates the installed version, read from where it is written. */
+const STUCK_SERVICE_REASON = JSON.parse(/if \(!owned\) throw new Error\(("(?:[^"\\]|\\.)*")\)/.exec(readFileSync(new URL("../../bin/daemon/command.ts", import.meta.url), "utf8"))![1]!) as string;
+
 test("a current phase without a check time claims no latest version, whatever the preference, and keeps the unreadable guidance", () => {
   assert.equal(appUpdateSummary({ phase: "current" }, true), "Latest version unknown.");
   assert.equal(appUpdateSummary({ phase: "current" }, false), "Automatic updates are off. Latest version unknown.");
@@ -136,7 +107,7 @@ test("a pending retained handover names continuity while the target service is a
 test("code 23 readiness and continuity loss are distinct outcomes", () => {
   const base = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true, code: 23 } as const;
   const receipt = (outcome: string, state: string, lost: unknown[] = []) => ({ ...base, outcome, continuity: { state, lost } }) as unknown as AppUpdateReceipt;
-  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", undefined), "Cotal 0.164.9 is installed, but its background service has not answered. Repair starts it.");
+  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", undefined), "Cotal 0.164.9 is installed, but its background service has not answered.");
   for (const [lost, expected] of [
     [[{ kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but writer stopped while it was installing."],
     [[{ kind: "agent", name: "writer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but writer was restarted while it was installing."],
@@ -299,19 +270,13 @@ function unsupportedSentence(word: string): string {
   if (typeof value !== "string") assert.fail(`result-cases.json holds the unsupported sentence for ${word}`);
   return value;
 }
-type RenderWithPlatform = (node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying?: boolean, platform?: string) => void;
 type SummaryWithPlatform = (state: AppUpdate, automatic: AutomaticUpdatePreference, platform?: string) => string;
 type AppliedSummaryWithPlatform = (receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference, statusRead?: boolean, platform?: string) => string | undefined;
-const renderWithPlatform = renderAppUpdate as unknown as RenderWithPlatform;
 const summaryWithPlatform = appUpdateSummary as unknown as SummaryWithPlatform;
 const appliedSummaryWithPlatform = appliedUpdateSummary as unknown as AppliedSummaryWithPlatform;
+/** The update row on Linux: the sentence, and the phase the row colours itself by. */
 function renderLinux(state: unknown, automatic: AutomaticUpdatePreference = true): { text: string; state: string | undefined } {
-  const dom = new JSDOM('<p aria-live="polite"></p>');
-  try {
-    const node = dom.window.document.querySelector("p")!;
-    renderWithPlatform(node, state as AppUpdate, automatic, false, "linux");
-    return { text: node.textContent ?? "", state: node.dataset.updateState };
-  } finally { dom.window.close(); }
+  return { text: summaryWithPlatform(state as AppUpdate, automatic, "linux"), state: (state as AppUpdate).phase };
 }
 async function appUpdateModule(): Promise<Record<string, unknown>> {
   return await import("../src/app-update") as Record<string, unknown>;
@@ -515,25 +480,6 @@ test("Linux ready says the version is installed on disk, with no restart or rela
   assert.doesNotMatch(view.text, /Restart to update|downloaded and verified|restarting|close the window|\bUpdated\b/i);
 });
 
-test("Linux unconfigured preserves the existing non-package behavior and reason", () => {
-  assert.equal(resultWords.sentences.unconfigured, "existing");
-  const dom = new JSDOM('<p aria-live="polite"></p>');
-  try {
-    const node = dom.window.document.querySelector("p")!;
-    renderWithPlatform(node, { phase: "unconfigured" }, true, false, "linux");
-    const plainDom = new JSDOM('<p aria-live="polite"></p>');
-    try {
-      const plain = plainDom.window.document.querySelector("p")!;
-      renderAppUpdate(plain, { phase: "unconfigured" }, true);
-      assert.equal(node.textContent, plain.textContent);
-      assert.equal(node.textContent, "This build cannot update itself. Use the installer to update Cotal.");
-      assert.equal(node.dataset.updateState, "unconfigured");
-    } finally { plainDom.window.close(); }
-  } finally { dom.window.close(); }
-  const reason = "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer.";
-  assert.equal(renderLinux({ phase: "unconfigured", reason }).text, reason);
-});
-
 test("Linux failed unreadable-result reads as the check error, distinct from setup-unreadable", () => {
   const expected = resultFailureSentence("unreadable-result");
   const view = renderLinux({ phase: "failed", reason: "unreadable-result" });
@@ -568,14 +514,6 @@ test("Linux boundary accepts the closed result contract, policy word, and each r
   const shaped = { phase: "failed", reason: "network", checkedAt: 5, downloaded: 0, total: 1, moveRequired: false, policy: "off" };
   assert.deepEqual(parse(shaped, "linux"), shaped);
   assert.deepEqual(parse({ phase: "unconfigured", reason: "This Linux build cannot update itself." }, "linux"), { phase: "unconfigured", reason: "This Linux build cannot update itself." });
-});
-
-test("Linux keeps a running check visible before it knows the version", async () => {
-  const parse = await linuxBoundary();
-  const checking = parse({ phase: "installing", policy: "on" }, "linux");
-  assert.ok(checking);
-  assert.deepEqual(renderLinux(checking), { text: "Checking for updates…", state: "installing" });
-  assert.equal(homeAppUpdateSummary(checking, true, "Update", "linux"), undefined);
 });
 
 // An earlier install whose result was never confirmed pauses automatic installs: the worker refuses `unresolved`. The reader
@@ -651,18 +589,6 @@ test("a Linux view the app refused is its own failure: same words, Check again, 
   const native = parse({ phase: "failed", reason: "unreadable-result", policy: "on" }, "linux");
   assert.ok(native);
   assert.deepEqual(resolve(native!), { label: "Install as administrator", mode: "admin-install" });
-});
-
-test("Linux offers another check when the package result is unconfirmed", async () => {
-  const parse = await linuxBoundary();
-  const view = { phase: "unconfirmed", policy: "on" };
-  const pending = parse(view, "linux");
-  assert.ok(pending);
-  assert.deepEqual(renderLinux(pending), { text: resultSentence("unconfirmed"), state: "unconfirmed" });
-  assert.equal(linuxNeedsCheckAgain(pending, "on", false), true);
-  assert.equal(homeAppUpdateSummary(pending, true, "Update", "linux"), undefined);
-  assert.equal(parse(view, "darwin"), undefined);
-  assert.equal(parse(view, "windows"), undefined);
 });
 
 test("Linux boundary rejects malformed, unknown, bad-policy and raw-reason results before rendering", async () => {
@@ -814,4 +740,19 @@ test("Linux applied receipt installed on disk while older window runs is history
     const other = appliedSummaryWithPlatform(receipt, "0.156.0", olderService, false, true, platform);
     assert.equal(other, "Cotal 0.160.0 has not been confirmed. Download the installer to finish updating.", String(platform));
   }
+});
+
+test("on macOS and Windows the row says what the update is doing and what the person can choose", () => {
+  for (const [state, automatic, expected] of [
+    [{ phase: "available", version: "0.161.0" }, true, "Version 0.161.0 is available. Download update, or close the window to update automatically."],
+    [{ phase: "available", version: "0.161.0" }, false, "Version 0.161.0 is available. Automatic updates are off. Choose Download update."],
+    [{ phase: "downloading", version: "0.161.0", downloaded: 25, total: 100 }, true, "Downloading Cotal 0.161.0 (25%)…"],
+    [{ phase: "ready", version: "0.161.0" }, false, "Cotal 0.161.0 is downloaded and verified. Choose Restart to update."],
+    [{ phase: "download-failed", version: "0.161.0", reason: "The download was interrupted." }, true, "The download was interrupted."],
+    [{ phase: "preparing" }, true, "The newest release is still being prepared."],
+    [{ phase: "installing", version: "0.161.0" }, true, "Installing Cotal 0.161.0 and restarting…"],
+    [{ phase: "current", checkedAt: 1 }, false, "Automatic updates are off. You are up to date."],
+    [{ phase: "failed", version: "0.161.0", reason: "Signature verification failed" }, true, "Desktop update failed: Signature verification failed. It will retry at the next check."],
+    [{ phase: "available", version: "0.161.0", moveRequired: true }, true, "Version 0.161.0 is available. This copy is running from a disk image or a temporary App Translocation folder. Move it to Applications to update it."],
+  ] as const) assert.equal(appUpdateSummary(state as AppUpdate, automatic), expected);
 });

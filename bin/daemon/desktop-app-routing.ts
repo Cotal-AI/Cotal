@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
 import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, SIGN_IN_TIMED_OUT, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
@@ -42,6 +43,9 @@ function nativeRefusal(error: unknown): BlockedManagement {
     ? "no-user-services" : "unrecorded-service";
 }
 
+/** The system's own service list did not answer. Only on Linux is that a login session without user services. */
+const unread: BlockedManagement = process.platform === "linux" ? "no-user-services" : "unrecorded-service";
+
 /** A lost socket alone is never permission to run the operation in this process. */
 async function route(target: Target): Promise<Route> {
   const { paths, home } = target;
@@ -74,22 +78,32 @@ async function route(target: Target): Promise<Route> {
     if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") return { management: "unrecorded-service" };
   }
   try {
+    // The app asks for this list when it opens, also on a computer that Cotal was never set up on, and looking leaves nothing behind
+    // there. Without the service's folder there is no lock to hold and no record to read, so only the system itself can name a service.
+    if (process.platform !== "win32" && !existsSync(paths.state)) {
+      const presence = nativeDaemonPresence(paths, home, true);
+      // A service that somebody starts by hand makes the folder and takes its lock before it answers, and the system does not name it.
+      return { management: presence !== "absent" ? presence === "unavailable" ? unread : "unrecorded-service" : existsSync(paths.state) ? "checking" : "local" };
+    }
     ensureStateDir(paths);
-    const held = excludeLifetime(paths.lock);
-    try {
-      // An existing unrecorded job or unverifiable native observation cannot enable mutations.
-      const identity = installedDaemon(paths, home);
-      if (!identity) {
-        const presence = nativeDaemonPresence(paths, home);
-        if (presence !== "absent") return { management: presence === "unavailable" ? "no-user-services" : "unrecorded-service" };
-      } else {
-        if (!identity.same) return { management: "other-copy", serviceOwner: installationOwner(identity.installedEntry) };
-        const activity = installedDaemonActivity(paths, home);
-        if (activity !== "stopped") return { management: activity === "transition" ? "checking"
-          : activity === "unavailable" ? "no-user-services" : "unrecorded-service" };
-      }
-      return { management: "local" };
-    } finally { held.release(); }
+    // The service's lock is tried and let go again. Asking the system takes a second or two on Windows, and a service that starts
+    // meanwhile gives up when its lock is taken. One that did start holds the lock by the second try.
+    const noneHoldsIt = () => excludeLifetime(paths.lock).release();
+    noneHoldsIt();
+    // An existing unrecorded job or unverifiable native observation cannot enable mutations.
+    const identity = installedDaemon(paths, home);
+    if (!identity) {
+      const presence = nativeDaemonPresence(paths, home);
+      if (presence !== "absent") return { management: presence === "unavailable" ? unread : "unrecorded-service" };
+    } else {
+      if (!identity.same) return { management: "other-copy", serviceOwner: installationOwner(identity.installedEntry) };
+      const activity = installedDaemonActivity(paths, home);
+      noneHoldsIt();
+      if (activity !== "stopped") return { management: activity === "transition" ? "checking"
+        : activity === "unavailable" ? unread : "unrecorded-service" };
+    }
+    noneHoldsIt();
+    return { management: "local" };
   } catch (error) {
     return { management: error instanceof EndpointRefusal && error.code === "LOCK_HELD" ? "checking" : nativeRefusal(error) };
   }
@@ -129,7 +143,7 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
     const stopNamed = () => { if (change) void stopChange(target, service, change).catch(() => {}); };
     const stop = () => {
       if (req.op === "agent-apps") return finish(cancelled());
-      waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check again to see where it stands.")), STOP_ANSWER_MS);
+      waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check where it stands before you try again.")), STOP_ANSWER_MS);
       stopNamed();
     };
     const lost = () => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service did not confirm the result. Choose Check again before trying again."));

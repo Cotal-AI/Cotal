@@ -1,12 +1,11 @@
 /** What the Agent apps screen shows for each application, as plain data. No window or asset needed. */
-import { DaemonRefusal } from "./model";
+import { DaemonRefusal } from "./model.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
 /** One status row of the app's setup provider; only rows marked `action: "connector"` count for this person's chats. */
 export interface ChatRow { action?: "connector"; label: string; state: "ok" | "warn" | "error" | "off"; text: string }
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
-  serviceReadiness?: "ready" | "pending-unconfirmed" | "pending-agents-running";
   selectedByUpdate?: true;
   pendingCodexUpdate?: string;
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
@@ -15,20 +14,11 @@ export interface AgentApp {
   /** The connector's own setup provider: its words and status rows. Absent when the connector declares none. */
   chats?: { title: string; explain?: string; rows?: ChatRow[]; setup?: true };
 }
-/** What the person started on one row, and how it went. */
-export type Activity =
-  | { kind: "installing" | "setting-up"; line?: string; url?: string; attempt?: number }
-  /** `service` is the attempt the background service named on the sign-in's first frame, which a cancel names; `cancelling` is
-   *  set once a cancel for it has been sent. */
-  | { kind: "signing-in"; line?: string; url?: string; attempt?: number; service?: string; cancelling?: true }
-  | { kind: "updating"; line?: string; attempt?: number }
-  | { kind: "replace-required"; folder?: string }
-  | { kind: "updated" }
-  | { kind: "update-failed"; message: string; folder?: string; recovery?: "folder" | "check-again"; detail?: string }
-  | { kind: "opening-recovery"; folder?: string }
-  | { kind: "failed"; action: "install" | "sign-in" | "set-up-chats"; message: string; detail?: string };
-
 const ORDER = ["claude", "codex", "opencode", "pi", "jcode", "hermes"];
+/** Where a maker offers its app when Cotal has no installer for this system. */
+export const DOWNLOADS: Record<string, string> = {
+  claude: "https://code.claude.com/docs/en/setup", codex: "https://developers.openai.com/codex/cli", opencode: "https://opencode.ai/docs/",
+};
 const SYSTEM_NAMES: Record<string, string> = { win32: "Windows", darwin: "macOS", linux: "Linux" };
 
 /** Claude Code first, then the other official apps, then any other connector by name. */
@@ -50,86 +40,70 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
  *  connector has no package field, so a connector merely named Hermes is not it. */
 export const usesUv = (app: AgentApp) => app.name === "hermes" && !app.package;
 
+/** The rows in which the provider says how this person's own chats stand. */
+export const ownChatRows = (app: AgentApp): readonly ChatRow[] => (Array.isArray(app.chats?.rows) ? app.chats.rows : []).filter(row => row?.action === "connector");
+
 /** What the provider's marked rows say about this person's chats: all ok is set up, all off is not set up, any warning or error or a
  *  mix of ok and off needs attention, and no marked row is unknown. Unmarked rows are diagnostics and never decide. Undefined when the
  *  app has no setup provider or is not installed. */
 export function chatsState(app: AgentApp): "set-up" | "not-set-up" | "needs-attention" | "unknown" | undefined {
   if (!app.chats || app.state === "missing") return undefined;
-  const rows = (Array.isArray(app.chats.rows) ? app.chats.rows : []).filter(row => row?.action === "connector");
+  const rows = ownChatRows(app);
   if (rows.length === 0) return "unknown";
   if (rows.every(row => row.state === "ok")) return "set-up";
   if (rows.every(row => row.state === "off")) return "not-set-up";
   return "needs-attention";
 }
 
-export interface RowView {
-  /** `installed`: only installation is known, since the connector declares no sign-in check. */
-  tone: "ready" | "installed" | "warn" | "missing" | "busy" | "failed" | "off";
-  status: string;
-  line?: string;
-  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "check-again" | "open-page" | "open-codex-folder" | "open-chats" | "set-up-chats"; label: string; primary?: boolean };
-  /** A service sign-in the person can cancel: shown beside `action`, in the same place while the sign-in waits. */
-  cancel?: true;
-  detail?: string;
+const OWN_CHATS = {
+  "set-up": "Set up for the chats you open yourself.",
+  "not-set-up": "Not set up for the chats you open yourself.",
+  "needs-attention": "Its setup for your own chats needs attention.",
+  unknown: "Cotal can't check its setup for your own chats.",
+} as const;
+
+export interface AppStatus {
+  /** `installed`: only that is known, since the connector declares no sign-in check. */
+  tone: "ready" | "installed" | "warn" | "missing" | "off";
+  text: string;
+  /** Which of several copies Cotal uses. */
+  copy?: string;
+  /** What else to know before choosing the button. */
+  note?: string;
+  action?: { kind: "install" | "replace" | "download" | "sign-in" | "check" | "chats"; label: string };
 }
 
-/** What one row says and offers. Pure, so every state is tested without a window. */
-export function rowView(app: AgentApp, activity: Activity | undefined, platform: string): RowView {
-  if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
-  if (activity?.kind === "updating") return { tone: "busy", status: codexUpdateStatus(activity.line), ...(activity.line ? { line: activity.line } : {}) };
-  if (activity?.kind === "setting-up") return { tone: "busy", status: "Setting up chats…", line: activity.line ?? "Setting up chats…" };
-  if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.url ? { line: "If the page didn’t open, choose Open sign-in page." } : activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}), ...(activity.service ? { cancel: true } : {}) };
-  if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", line: activity.folder, action: { kind: "update", label: "Update Codex" } };
-  if (activity?.kind === "opening-recovery") return { tone: "busy", status: "Opening Windows…", line: activity.folder };
-  if (activity?.kind === "update-failed") {
-    const action = activity.recovery === "folder" ? { kind: "open-codex-folder", label: "Open folder" } as const
-      : activity.recovery === "check-again" ? undefined : { kind: "retry-update", label: "Try again" } as const;
-    return { tone: "failed", status: activity.message, line: activity.folder, ...(action ? { action } : {}), ...(activity.detail ? { detail: activity.detail } : {}) };
+/** What a row says when nothing runs on it. `replace` is the older Codex folder its installer would write over. */
+export function appStatus(app: AgentApp, platform: string, replace?: string): AppStatus {
+  const version = app.version ? `, version ${app.version}` : "";
+  // The person already agreed to this one. Trying again only checks the new copy where the installer had put it in place.
+  if (app.pendingCodexUpdate) return { tone: "warn", text: "The Codex update isn't finished.", note: app.pendingCodexUpdate, action: { kind: "replace", label: "Try again" } };
+  if (replace !== undefined && app.state === "missing") return { tone: "warn", text: "OpenAI’s installer replaces your older Codex installation.", note: replace, action: { kind: "replace", label: "Update Codex" } };
+  const copy = app.selectedByUpdate === true ? { copy: "Cotal uses the standalone copy in the location chosen by Update Codex." } : {};
+  // How the person's own chats stand is said for every app that has such a setup. The button is there only where the setup can run.
+  const chats = chatsState(app), own = chats ? { note: OWN_CHATS[chats] } : {};
+  const more: Pick<AppStatus, "note" | "action"> = { ...own, ...(app.chats?.setup === true && chats !== "set-up" && chats ? { action: { kind: "chats", label: "Set up chats" } } : {}) };
+  switch (app.state) {
+    case "signed-in": return { tone: "ready", text: `Signed in${version}`, ...copy, ...more };
+    case "installed": return { tone: "installed", text: `${usesUv(app) ? "uv is installed" : "Installed"}${version}`, ...copy, ...more };
+    case "auth-unknown": return { tone: "warn", text: `Installed${version}. Cotal couldn't check whether you're signed in.`, ...copy, ...own, action: { kind: "check", label: "Check again" } };
+    case "signed-out": return { tone: "warn", text: `Installed${version}, not signed in`, ...copy, ...own, action: { kind: "sign-in", label: "Sign in" } };
   }
-  const version = app.version ? ` · version ${app.version}` : "";
-  const selection = app.selectedByUpdate === true ? { line: "Cotal uses the standalone copy in the location chosen by Update Codex." } : {};
-  if (activity?.kind === "updated") return { tone: app.state === "signed-in" ? "ready" : app.state === "installed" ? "installed" : "warn", status: "Codex is installed", ...selection, ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
-  if (activity?.kind === "failed" && activity.action === "set-up-chats") return { tone: "failed", status: `Couldn’t set up chats: ${activity.message}`, action: { kind: "set-up-chats", label: "Set up chats" }, ...(activity.detail ? { detail: activity.detail } : {}) };
-  if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
-  if (app.name === "codex" && typeof app.pendingCodexUpdate === "string" && app.pendingCodexUpdate) return {
-    tone: "warn", status: "Finish verifying the Codex update.", line: app.pendingCodexUpdate, action: { kind: "retry-update", label: "Try again" },
-  };
-  const chatsNow = chatsState(app);
-  const chats = chatsNow !== undefined && chatsNow !== "set-up" && app.chats?.setup === true && (app.state === "signed-in" || app.state === "installed")
-    ? { tail: chatsNow === "not-set-up" ? " · not set up for your chats" : chatsNow === "needs-attention" ? " · your chats need attention" : " · Cotal can't check your chats", action: { kind: "open-chats", label: "Set up chats…" } as const } : undefined;
-  if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}${chats?.tail ?? ""}`, ...selection, ...(chats ? { action: chats.action } : {}) };
-  if (app.state === "installed") return { tone: "installed", status: `${usesUv(app) ? "uv installed" : "Installed"}${version}${chats?.tail ?? ""}`, ...selection, ...(chats ? { action: chats.action } : {}) };
-  if (app.state === "auth-unknown") return { tone: "warn", status: "Cotal couldn't check whether you're signed in.", ...selection, action: { kind: "check-again", label: "Check again" } };
-  if (app.state === "signed-out") return { tone: "warn", status: `Installed${version}, not signed in`, ...selection, action: { kind: "sign-in", label: "Sign in", primary: true } };
-  if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
-  if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
-  return { tone: "missing", status: `Not installed · ${installsFrom(app)}`, action: { kind: "install", label: "Install" } };
-}
-
-/** Why another app's action waits while `title`'s change of `kind` runs: the line a blocked row shows, and what a press on it says. */
-export function busyReason(title: string, kind: "installing" | "updating" | "signing-in" | "setting-up" | "opening-recovery"): string {
-  switch (kind) {
-    case "installing": return `Waiting for ${title} to finish installing.`;
-    case "signing-in": return `Waiting for ${title}'s sign-in to finish.`;
-    case "setting-up": return `Waiting for ${title}'s chat setup to finish.`;
-    case "updating": return "Waiting for the Codex update to finish.";
-    case "opening-recovery": return "Waiting for Windows to open the Codex folder.";
+  if (!app.install) {
+    const system = SYSTEM_NAMES[platform], page = !app.package && DOWNLOADS[app.name];
+    return { tone: "off", text: "Not installed", ...(system ? { note: `Cotal can’t install it on ${system}. Install it yourself, then check again.` } : {}), ...(page ? { action: { kind: "download", label: "Open download page" } } : {}) };
   }
+  if (app.install.needs?.length) return { tone: "off", text: "Not installed", note: `Install ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} first.` };
+  return { tone: "missing", text: "Not installed", note: `Cotal ${installsFrom(app)}.`, action: { kind: "install", label: "Install" } };
 }
 
-export function codexUpdateStatus(line?: string): string {
-  if (!line) return "Checking Codex…";
-  return line === "Verifying the updated Codex executable…" ? "Verifying Codex…" : "Updating Codex…";
-}
-
-/** What the app says once an install finished, and again once the sign-in that follows it finished, so
- *  a background service that has not picked the app up yet is still said, with its reason. */
+/** Who runs the background service, where that is not this copy of Cotal, and what it means for the apps. */
 export const appManagementMessages = {
-  "other-copy": "Another copy of Cotal runs the background service on this computer, so this one can show your agent apps but can't change them.",
-  "version-conflict": "The app and the background service are different versions.",
-  "older-service": "This background service is too old to manage agent apps here.",
-  foreground: "Cotal is running without an installed background service. This app can show your agent apps, but it can’t change them.",
-  "unrecorded-service": "There's a background service on this computer that this copy of Cotal can't verify. It won't change your agent apps.",
+  "other-copy": "Another copy of Cotal runs the background service on this computer. You can install agent apps here. If your spaces don't find a new one, choose Use this app.",
+  "version-conflict": "The app and the background service are different versions. Restart the background service, and your spaces can use what you install here.",
+  "older-service": "The background service is older than this app. Restart it, and your spaces can use what you install here.",
+  foreground: "Cotal is running without an installed background service. You can install agent apps here. If your spaces don't find a new one, start Cotal again where you started it.",
+  "unrecorded-service": "There's a background service on this computer that this copy of Cotal can't verify. You can install agent apps here, but Cotal can't tell whether your spaces find them.",
   "no-user-services": "Cotal can't reach this Linux session's user services. Open Cotal from a desktop session, then choose Check again.",
   checking: "Checking the background service…",
 } as const;
@@ -141,31 +115,51 @@ export function serviceOwnerOf(value: unknown): ServiceOwner | undefined {
   return kind === "app" || kind === "cli" ? { kind } : undefined;
 }
 
-/** Another copy of Cotal runs the service. The one next step is the Fix in Connection button, where
- *  Repair offers to move the service to this app, so this sentence names the copy and no other step. */
+/** Another copy of Cotal runs the service. The one next step is the
+ *  Use this app button beside this sentence, so it names the copy and no other step. */
 export function otherCopyMessage(owner: ServiceOwner, installed?: { title: string; uv: boolean }): string {
   const where = owner.kind === "app" ? "the Cotal app" : "a command-line install of Cotal";
-  if (installed?.uv) return `uv is installed. Another copy of Cotal runs the background service (${where}), so this copy can't finish setting up Hermes.`;
-  const blocked = installed ? `, so ${installed.title} can't be used yet.` : ". This copy can show your agent apps but can't change them.";
-  return `${installed ? `${installed.title} is installed. ` : ""}Another copy of Cotal runs the background service (${where})${blocked}`;
+  const [said, one] = !installed ? ["", "a new one"] : installed.uv ? ["uv is installed. ", "Hermes"] : [`${installed.title} is installed. `, "it"];
+  return `${said}Another copy of Cotal runs the background service (${where}). ${installed ? "" : "You can install agent apps here. "}If your spaces don't find ${one}, choose Use this app.`;
 }
 
-export const unknownAppChange = "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.";
 export const appManagementRefusals: Partial<Record<string, AppManagement>> = {
   APP_OTHER_COPY: "other-copy", APP_VERSION_CONFLICT: "version-conflict", APP_OLDER_SERVICE: "older-service",
   APP_FOREGROUND: "foreground", APP_UNRECORDED_SERVICE: "unrecorded-service", APP_NO_USER_SERVICES: "no-user-services", APP_OWNER_CHECKING: "checking",
 };
-export type ServiceRefresh = { state: "refreshed" } | { state: "pending"; reason?: "agents-running" | "unconfirmed" };
+/** Why the background service can't use every app that is installed yet. */
+export type PickupWait = "agents-running" | "unconfirmed" | "apps-changing";
+/** What the service said about finding the apps. Nothing where it didn't say. */
+export function pickupOf(value: unknown): { readonly wait?: PickupWait } | undefined {
+  const { state, reason } = (value ?? {}) as { state?: unknown; reason?: unknown };
+  if (state === "refreshed") return {};
+  return state === "pending" ? { wait: reason === "agents-running" || reason === "apps-changing" ? reason : "unconfirmed" } : undefined;
+}
 
-/** `uv`: the official Hermes install, which installs only uv, so the sentence names uv. */
-export function installedMessage(title: string, result: { serviceRefresh?: ServiceRefresh; pathAdded?: string }, signedIn = false, uv = false): string {
-  const state = signedIn ? "signed in" : "installed";
-  const subject = uv ? "uv is installed." : `${title} is ${state}.`;
-  if (result.serviceRefresh?.state === "pending") return result.serviceRefresh.reason === "agents-running"
-    ? uv ? `${subject} The background service can’t pick it up while agents are running.` : `${subject} Your spaces can use it once the running agents finish.`
-    : `${subject} Cotal couldn't confirm that the background service can use it. Choose Check again.`;
-  const done = uv ? subject : signedIn ? `${title} is ready.` : `${title} is installed.`;
-  return result.pathAdded ? `${done} Cotal added its folder to PATH in ${result.pathAdded}.` : done;
+/** What a change to an app ended with. What the row says about it is worked out anew from what is known now. */
+export interface Done {
+  readonly did: "installed" | "updated" | "signed in" | "chats";
+  /** The file that its folder was added to PATH in. */
+  readonly pathAdded?: string;
+  /** The space that the person's chats were set up for. */
+  readonly space?: string;
+  /** The service said that it can use the app that was just installed. */
+  readonly found?: boolean;
+}
+
+/** What a row says for as long as the app stays what it was when the change ended. */
+export function finishedMessage(app: AgentApp, { did, pathAdded, space, found }: Done, { management, owner, wait }: { management?: AppManagement; owner?: ServiceOwner; wait?: PickupWait } = {}): string {
+  const { title } = app, uv = usesUv(app);
+  // The setup's own rows say that it is there. Whether the space lets those chats in shows only in one of them.
+  if (did === "chats") return `${title} is set up for your chats.${space ? ` Open a new chat to see whether it reaches ${space}.` : ""}`;
+  if (did !== "signed in" && management === "other-copy" && owner) return otherCopyMessage(owner, { title, uv });
+  const said = uv ? "uv is installed." : `${title} is ${did}.`, path = pathAdded ? ` Cotal added its folder to PATH in ${pathAdded}.` : "";
+  const waits = management === "service" ? wait : undefined;
+  if (waits === "agents-running") return `${said} ${uv ? "The background service can’t pick it up while agents are running." : "Your spaces can use it once the running agents finish."}${path}`;
+  if (waits === "apps-changing") return `${said} Your spaces can use it once Cotal is done with the other agent apps.${path}`;
+  if (waits) return `${said} Cotal couldn't confirm that the background service can use it. Choose Check again.${path}`;
+  // A sign-in shows the account and not the service, so under a service only the install before it can say that the app is ready.
+  return `${did === "signed in" && (management === "local" || found) ? `${title} is ready.` : said}${path}`;
 }
 
 /** Where Install downloads from, said before the click: the executables when they are not the app's
@@ -173,7 +167,13 @@ export function installedMessage(title: string, result: { serviceRefresh?: Servi
 export function installsFrom(app: AgentApp): string {
   const own = !app.missing?.length || app.missing.every(command => command === app.name);
   const what = own ? "installs" : `installs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.missing!)}`;
-  return `${what} from ${app.install?.source ?? "its maker"}${app.package ? ` · package ${app.package}` : ""}`;
+  return `${what} from ${app.install?.source ?? "its maker"}${app.package ? ` (package ${app.package})` : ""}`;
+}
+
+/** What an installer says, without the pictures some put in it: emoji, ticks, bars and spinners. The first emoji a window draws makes Windows
+ *  load its emoji font, and the window stands still for up to a second meanwhile. */
+export function installerLine(line: string): string {
+  return line.replace(/[\p{Extended_Pictographic}\u{FE0F}\u{200D}\u{221A}\u{2500}-\u{259F}\u{2800}-\u{28FF}]+/gu, " ").replace(/\s+/g, " ").trim();
 }
 
 /** The first https address a sign-in printed, which the person can open again if the browser did not. */
@@ -182,22 +182,15 @@ export function signInUrl(line: string): string | undefined {
   return match ? match[0] : undefined;
 }
 
-/** The app that the no-app prompt offers to install: Claude Code when it can be installed here. Only
+/** The app offered first when none is installed: Claude Code when it can be installed here. Only
  *  Cotal's own connectors are offered there; any other installs from its row, which names its package. */
 export function suggestedApp(apps: readonly AgentApp[]): AgentApp | undefined {
   return orderedApps(apps).find(app => app.state === "missing" && app.install && !app.install.needs?.length && !app.package);
 }
 
-/** The detail a refusal carries for the Details disclosure: the installer's last lines. */
+/** The detail a refusal carries for the Details disclosure: the installer's last lines, by themselves or beside what else it says. */
 export function refusalDetail(error: unknown): string | undefined {
   if (!(error instanceof DaemonRefusal)) return undefined;
-  const detail = error.detail as unknown;
+  const said = error.detail as unknown, detail = said && typeof said === "object" ? (said as { output?: unknown }).output : said;
   return typeof detail === "string" && detail.trim() ? detail : undefined;
-}
-
-/** The refusal's first line, without the "Next:" line the panel shows apart. */
-export function refusalMessage(error: unknown): string {
-  const text = error instanceof Error ? error.message : String(error);
-  const first = text.split("\n")[0]!.trim();
-  return first ? first[0]!.toUpperCase() + first.slice(1) : "The operation could not finish";
 }

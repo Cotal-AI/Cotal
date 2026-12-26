@@ -184,7 +184,7 @@ proof: try {
     ["unrelated sharing violation", `The process cannot access '${join(standalone, "current")}' because it is being used by another process.`, undefined, /stopped before completing/],
     ["sibling sharing violation", `The process cannot access '${bin}.backup.1' because it is being used by another process.`, undefined, /stopped before completing/],
     ["visible folder sharing violation", "The process cannot access the file because it is being used by another process.", undefined, /Close any running Codex/],
-    ["visible folder is non-empty", `Refusing to replace non-empty directory at ${bin.toUpperCase()} with a junction.`, undefined, /The installer stopped before finishing/],
+    ["visible folder is non-empty", `Refusing to replace non-empty directory at ${bin.toUpperCase()} with a junction.`, "folder", /move them out, then try again/],
   ] as const) {
     const result = (await request(census, label, { replace: true, fault: interruptionPreload("before-swap", "", approvalJournal, line) })).at(-1);
     assert.equal(result?.error?.native?.code, "CODEX_REPLACE_FAILED");

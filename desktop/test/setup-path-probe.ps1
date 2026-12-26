@@ -59,11 +59,11 @@ function Invoke-Probe([string]$Role,[string]$Launch,[string]$StatePath,[string]$
     $windows=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id))
     $names=@()
     foreach($window in $windows){foreach($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)){$names+=$element.Current.Name}}
-    if(($names -contains 'Setup was interrupted') -or ($names -contains 'The background service is not running') -or ($names -contains 'This operation could not finish')){break}
+    if($names -contains 'Setup was interrupted'){break}
     Start-Sleep -Milliseconds 300
    } while([DateTime]::UtcNow -lt $deadline)
    $entry.outcome=@{pid=$process.Id;uiNames=$names;exited=$process.HasExited;exit=$(if($process.HasExited){$process.ExitCode}else{$null})}
-   $entry.refused=($names -contains 'Setup was interrupted') -and (($names -join ' ') -match 'Run the installer again to finish updating Cotal\.')
+   $entry.refused=($names -contains 'Setup was interrupted') -and (($names -join ' ') -match 'Download the installer and run it again\.')
    $entry.screenValuesValid=!(($names -join ' ') -match 'undefined|NaN')
    $entry.observationComplete=($names.Count -gt 0 -or $process.HasExited)
   } else {

@@ -625,7 +625,6 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         }
         if (manager.state !== "answering") throw new Error("Manager is not answering");
         awaitingManager = false;
-        if (!manager.connectors?.some(connector => connector.state === "available")) throw new Error("no available application");
         if (check.outcome === "unsupported-by-space") {
           managerOnly.add(row.slug);
           refusals.delete(row.slug); holds.clear(row.slug);

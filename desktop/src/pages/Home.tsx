@@ -1,0 +1,274 @@
+import { ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
+import { useEffect, useState } from "react";
+import { splitPath, runningFor, shownAgentName, type LocalAgent } from "../agents";
+import { Approval } from "../components/Approval";
+import { Ask } from "../components/Ask";
+import { FixCard, FixQuestion, standsOnHome } from "../components/FixCard";
+import { HostForm } from "../components/HostForm";
+import { Icon, Spinner } from "../components/Icon";
+import { Mark, toneOf } from "../components/Mark";
+import { Group, Row } from "../components/Row";
+import { failureOf } from "../failures";
+import type { HomeAction, HomeStep, HomeSurface } from "../home-surface";
+import { uncertain } from "../lib/bridge";
+import { progressing, type Operation } from "../lib/operations";
+import { useStore } from "../lib/react";
+import { useApp, useHeadingFocus, useOperation, useSeconds } from "../lib/use-app";
+import { takeStep } from "../next-step";
+import { COTAL_CLOUD_IDP, canonicalProvider, holdsSignIn, hostOf, sameProvider } from "../model";
+import { accountsOf, type SpaceRow } from "../space-rows";
+import { accountKey } from "../state/accounts";
+import { agentKey } from "../state/agents";
+import type { App } from "../state/app";
+import { spaceKey } from "../state/spaces";
+import { SURFACE_COPY, type SurfaceCause } from "../surface-copy";
+import { Button } from "../ui/button";
+
+export function Home() {
+  const app = useApp(), { surface, rows } = useStore(app.home), { link, show } = useStore(app.window), { status } = useStore(app.service);
+  const accounts = accountsOf(status), linked = link && !accounts.some(account => holdsSignIn(account) && sameProvider(account.idpUrl, link.provider)) ? link : undefined;
+  return (
+    <>
+      <Headline surface={surface} linked={linked !== undefined} first={accounts.length === 0} />
+      <FixCard trouble />
+      <Activity />
+      {linked && <LinkRow provider={linked.provider} />}
+      <UpdateRows />
+      <MoveOffer />
+      <SpaceList rows={rows} led={surface.action?.step} show={show} signedIn={accounts.some(holdsSignIn)} several={new Set(rows.map(row => row.provider)).size > 1} />
+      <AgentList />
+    </>
+  );
+}
+
+/** What the big button does, and the work it gives way to while that runs. */
+function stepOf(app: App, { step, provider }: HomeAction): { key: string; act: (() => void) | undefined } {
+  switch (step) {
+    case "dashboard": return { key: "", act: () => app.openDashboard() };
+    case "set-up": return { key: "service", act: () => void app.service.start() };
+    case "reinstall": return { key: "update", act: () => void app.updates.reinstall() };
+    case "connectors": return { key: "fix", act: () => app.updateStep(step) };
+    case "result": return { key: "update", act: () => app.updateStep(step) };
+    case "sign-in": { const host = provider ?? COTAL_CLOUD_IDP; return { key: accountKey(host), act: () => app.signIn(host) }; }
+    default: {
+      const again = () => void app.service.read().then(() => app.home.refresh(true));
+      return { key: step === "installer" ? "update" : step === "move" || step === "open" ? "move" : step === "apps" ? "" : "service", act: takeStep(app, step, { again }) };
+    }
+  }
+}
+
+function Headline({ surface, linked, first }: { surface: HomeSurface; linked: boolean; first: boolean }) {
+  const app = useApp(), { all } = useStore(app.operations), { notice } = useStore(app.service), { all: fixes } = useStore(app.fixes), [host, setHost] = useState(false);
+  const { title, description, cause, action, openRow } = surface, mark = SURFACE_COPY[cause as SurfaceCause]?.mark;
+  const at = mark ? title.indexOf(mark) : -1, { key, act } = action ? stepOf(app, action) : { key: "", act: undefined };
+  // The row of what runs or failed has its own way on, and so has the card of what Cotal found. Where nobody saw the end of a start, a stop
+  // or a restart, that row only looks, so what this computer needs now is offered as well.
+  const run = all[key], taken = run !== undefined && (run.state !== "failed" || key !== "update" && !(key === "service" && uncertain(run.error))) || key === "service" && fixes[""]?.button?.act === "apply" && standsOnHome(fixes[""], surface);
+  const signIn = action?.step === "sign-in";
+  return (
+    <header>
+      <h1 id="connection-title" tabIndex={-1} className="max-w-[24ch] font-display text-title font-bold text-balance">
+        {mark && at >= 0 ? <>{title.slice(0, at)}<span className="ink-line">{mark}</span>{title.slice(at + mark.length)}</> : title}
+      </h1>
+      <p id="connection-description" role="status" className="mt-2 max-w-[60ch] text-muted-foreground">{description}</p>
+      {notice && <p className="mt-2 max-w-[60ch]">{notice}</p>}
+      {action && act && !taken && !(linked && signIn) && !(host && signIn) && (
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <Button id="recover" onClick={act}>{action.label}{action.step === "dashboard" && <Icon icon={ArrowUpRight01Icon} />}</Button>
+          {signIn && first && <Button variant="ghost" onClick={() => setHost(true)}>Use another Cotal host</Button>}
+        </div>
+      )}
+      {!action && openRow && <div className="mt-4"><Button id="show-space" onClick={() => app.show(openRow)}>Show this space</Button></div>}
+      {host && signIn && !taken && <div className="mt-4 rounded-xl border bg-card px-4 py-3"><HostForm onClose={() => setHost(false)} /></div>}
+    </header>
+  );
+}
+
+const ACTIVITY: Record<string, string> = { service: "Background service", fix: "Background service", move: "Cotal", update: "Cotal" };
+
+/** Whether Home offers to move the app by itself. The update's own row does that where the update needs it. */
+const offersMove = (app: App): boolean => app.presence.get().relocationOffer && !["move", "open"].includes(app.update().offer?.action?.step ?? "");
+
+/** What runs for the whole computer. A space's or an agent's own work is on its own row, and so is what an update asked for. */
+function Activity() {
+  const app = useApp(), { all } = useStore(app.operations), { all: approvals } = useStore(app.approvals), { forUpdate } = useStore(app.presence);
+  const shown = Object.values(all).filter(({ key, state }) => {
+    if (key === "update") return app.update().finish !== undefined;
+    if (key === "move") return !forUpdate && (state !== "failed" || !offersMove(app));
+    return Object.hasOwn(ACTIVITY, key) || key.startsWith("account:");
+  }).sort((a, b) => a.startedAt - b.startedAt);
+  if (!shown.length) return null;
+  return (
+    <Group label="What Cotal is doing">
+      {shown.map(operation => {
+        const provider = operation.key.startsWith("account:") ? operation.key.slice("account:".length) : undefined;
+        const name = provider ? hostOf(provider) : ACTIVITY[operation.key]!;
+        return <Row key={operation.key} name={name} title={name} operation={operation} provider={provider} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
+      })}
+    </Group>
+  );
+}
+
+/** A connection link was opened. It fills in where to sign in, and the person decides. */
+function LinkRow({ provider }: { provider: string }) {
+  const app = useApp(), operation = useOperation(accountKey(provider));
+  // What runs for that account, or how it failed, has its own row.
+  if (operation) return null;
+  return (
+    <Group label="Connection link">
+      <Row name={hostOf(provider)} title={`Sign in to ${hostOf(provider)}`} actions={<>
+        <Button size="sm" onClick={() => app.signIn(provider)}>Sign in</Button>
+        <Button size="sm" variant="ghost" onClick={() => app.window.set({ link: undefined })}>Not now</Button>
+      </>}>The link you opened connects this computer to it.</Row>
+    </Group>
+  );
+}
+
+/** The update's own rows: how the last one ended, what is offered, and what runs for it now, also when the offer was put away. The question
+ *  before a restart and the progress stand once, on the row they belong to. */
+function UpdateRows() {
+  const app = useApp(), { all } = useStore(app.operations), { asking, app: updater } = useStore(app.updates), { forUpdate } = useStore(app.presence);
+  useStore(app.facts);
+  useStore(app.service);
+  const { offer, ended, older, progress, finish, summary, state } = app.update(), moves = forUpdate && progressing(all.move) ? all.move : undefined, operation = moves ?? all.update;
+  if (finish) return null;
+  // A check that the person started in Settings says how it goes there.
+  const lives = moves !== undefined || progressing(all.update) && (all.update!.way === "cancel" || ["downloading", "installing"].includes(updater?.phase ?? ""));
+  const own = !offer && !ended && (lives || asking !== undefined), late = older && !progress ? older : undefined, said = state === "downloading";
+  if (!offer && !ended && !own && !late) return null;
+  return (
+    <Group label="Updates">
+      {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : "ok"} />} operation={offer ? undefined : operation}
+        actions={ended.action && !(asking && !offer) && <Button id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>} below={!offer && asking && <RestartQuestion />} />}
+      {offer && <Row name="The update" title={offer.text} operation={operation} said={said}
+        actions={!asking && <>
+          {offer.action && <Button size="sm" onClick={() => app.updateStep(offer.action!.step)}>{offer.action.label}</Button>}
+          {offer.fallback && <Button size="sm" variant="outline" onClick={() => app.updateStep(offer.fallback!.step)}>{offer.fallback.label}</Button>}
+          <Button size="sm" variant="ghost" onClick={() => app.updates.dismiss()}>Not now</Button>
+        </>} below={asking && <RestartQuestion />} />}
+      {own && <Row name="The update" title={summary} operation={operation} said={said} below={asking && <RestartQuestion />} />}
+      {late && <Row name="Background service" title={late.text} operation={late.action?.step === "check" && !offer && !ended && !own ? operation : undefined} actions={late.action && !progressing(all.service) && <Button size="sm" variant="outline" onClick={() => app.updateStep(late.action!.step)}>{late.action.label}</Button>} />}
+    </Group>
+  );
+}
+
+/** What a restart into an update cancels. The yes is for what stands here and nothing else. */
+export function RestartQuestion() {
+  const app = useApp(), { asking } = useStore(app.updates);
+  if (!asking) return null;
+  return <Ask items={asking.map(({ label }) => label)} confirm="Restart to update" onConfirm={() => void app.updates.restart(asking)} onCancel={() => app.updates.keep()}>Restarting Cotal cancels what is still running here:</Ask>;
+}
+
+function MoveOffer() {
+  const app = useApp(), { forUpdate } = useStore(app.presence), operation = useOperation("move");
+  useStore(app.updates);
+  if (!offersMove(app) || operation && (forUpdate || operation.state !== "failed")) return null;
+  return (
+    <Group label="Where Cotal is installed">
+      <Row name="Move Cotal to Applications" title="Move Cotal to Applications" operation={operation} actions={<>
+        <Button size="sm" onClick={() => void app.presence.move()}>Move to Applications</Button>
+        <Button size="sm" variant="ghost" onClick={() => void app.presence.dismiss("relocation")}>Not now</Button>
+      </>}>Its Dock icon and Open at login then keep working. Cotal reopens from there, and a copy that is already there isn't replaced.</Row>
+    </Group>
+  );
+}
+
+// Spaces --------------------------------------------------------------------------------------------------------------------------
+
+function SpaceList({ rows, led, show, signedIn, several }: { rows: readonly SpaceRow[]; /** What the one button at the top of the page does. */ led: HomeStep | undefined; /** The space the person asked to be led to. */ show?: { readonly space: string; readonly n: number }; signedIn: boolean; several: boolean }) {
+  const app = useApp(), { notice, unread, partial } = useStore(app.spaces), operation = useOperation("spaces");
+  if (!rows.length && !signedIn && !partial) return null;
+  const empty = app.spaces.empty(), none = empty === "none", known = "url" in app.dashboard(), page = none && known && led !== "dashboard", missing = empty === "unread", note = notice || (unread && rows.length ? "Your saved spaces couldn't be read, so there may be more than these. Choose Refresh to try again." : "");
+  return (
+    <Group title="Spaces" id="spaces" note={note || undefined} action={<Refresh operation={operation} />}>
+      {rows.length ? rows.map(row => <Space key={row.space} row={row} led={led} marked={app.linked(row.space)} shown={show?.space === row.space ? show.n : undefined} several={several} />)
+        : <Row name="Spaces" title={none ? "You have no spaces yet" : missing ? "Your spaces couldn't be read" : "Reading your spaces…"} actions={page && <Button size="sm" onClick={() => app.openDashboard()}>Open dashboard<Icon icon={ArrowUpRight01Icon} /></Button>}>{none ? known ? "Make one in the dashboard, then choose Refresh." : app.whoGives() : missing && "Choose Refresh to try again."}</Row>}
+    </Group>
+  );
+}
+
+function Refresh({ operation }: { operation: Operation | undefined }) {
+  const app = useApp();
+  const stops = operation?.state === "stopping";
+  if (!operation || operation.state === "failed") return <Button size="sm" variant="ghost" aria-label="Refresh spaces" onClick={() => void app.spaces.refresh()}>Refresh</Button>;
+  return (
+    <span data-operation={operation.key} data-started={operation.startedAt} className="flex items-center gap-2 text-muted-foreground">
+      <Spinner size={14} /><span role="status">{stops ? "Stopping…" : "Refreshing…"}</span>
+      {!stops && <Button size="sm" variant="ghost" aria-label="Cancel: Refresh spaces" onClick={() => app.operations.end("spaces")}>Cancel</Button>}
+    </span>
+  );
+}
+
+function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeStep | undefined; marked: boolean; shown?: number; several: boolean }) {
+  const app = useApp(), { space, label, kind, text, fix, group, word } = row;
+  // What puts the connections to the agent apps right is for the whole computer, and the row it was pressed on shows it as well.
+  const own = useOperation(spaceKey(space)), computer = useOperation("fix"), operation = own ?? (fix?.action === "connectors" && progressing(computer) ? computer : undefined);
+  const { questions: { [space]: question }, notes: { [space]: note } } = useStore(app.spaces), settle = useStore(app.fixes).all[space], approvals = useStore(app.approvals).all;
+  const provider = canonicalProvider(row.provider ?? COTAL_CLOUD_IDP), asks = question || settle?.asking;
+  const act = () => {
+    if (fix?.action === "sign-in") app.signIn(provider);
+    else if (fix?.action === "apps") app.open("apps");
+    else void app.spaces.fix(row);
+  };
+  const actions = asks ? null : group === "other" && !fix ? <Button size="sm" variant="outline" aria-label={`Add ${label}`} onClick={() => void app.spaces.add(row)}>Add</Button> : (
+    <>
+      {fix && !(led === "apps" && fix.action === "apps") && <Button size="sm" variant={led || fix.action === "check" ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>}
+      {group === "using" && fix?.action !== "remove" && <Button size="sm" variant="ghost" aria-label={`Remove ${label}`} onClick={() => void app.spaces.askRemove(row)}>Remove</Button>}
+    </>
+  );
+  const below = question?.kind === "move" ? <Ask lead={question.lead} confirm="Move to this account" harmless onConfirm={() => void app.spaces.move(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
+    : question?.kind === "add" ? <Ask lead={question.lead} confirm="Add" harmless onConfirm={() => void app.spaces.addAgain(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
+    : question ? <Ask lead={question.lead} confirm="Remove" onConfirm={() => void app.spaces.remove(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
+    : settle?.asking ? <FixQuestion fix={settle} space={space} />
+    : operation && operation.state !== "failed" && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined;
+  return (
+    <Row name={label} title={kind === "Space" ? label : <>{label} <span className="font-normal text-muted-foreground">{kind}</span></>} media={<Mark tone={group === "other" ? "off" : toneOf(word)} />} operation={operation} provider={provider} space={space} marked={marked} shown={shown} actions={actions} below={below}>
+      {text}{row.note && <span className="block">{row.note}</span>}{note && group !== "other" && <span className="block">{note}</span>}{several && row.provider && <span className="block text-xs">{hostOf(row.provider)}</span>}
+    </Row>
+  );
+}
+
+// Agents --------------------------------------------------------------------------------------------------------------------------
+
+function AgentList() {
+  const app = useApp(), { status, phase } = useStore(app.service), { rows, surface } = useStore(app.home);
+  useStore(app.operations);
+  useSeconds(0, 30_000);
+  useHeadingFocus("agents");
+  const inventory = app.agents.inventory();
+  if (!inventory) return null;
+  const { agents, unreadable, starting, tooLong = [], available, kept } = inventory, label = app.spaces.label;
+  const here = [...agents.filter(agent => agent.state === "running"), ...kept, ...agents.filter(agent => agent.state !== "running")], silent = unreadable.filter(space => !starting.includes(space) && !tooLong.includes(space));
+  const notes = [
+    // A short gap says nothing here either, though nothing can be done with an agent meanwhile.
+    ...phase !== "ready" && kept.length && surface.word !== "Working" ? ["These ran when the background service last answered."] : [],
+    ...!available && rows.some(row => row.group !== "other") ? ["Cotal couldn't read which agents run here."] : [],
+    ...silent.map(space => `Cotal couldn't read the agents in ${label(space)}.`), ...tooLong.map(space => `${label(space)} runs more agents than this list can show.`),
+    ...starting.map(space => `Agents in ${label(space)} show here once it has started.`),
+  ];
+  if (!here.length && !notes.length) return null;
+  return (
+    <Group title="Agents on this computer" id="agents" note={notes.length ? notes.map(note => <p key={note}>{note}</p>) : undefined}>
+      {here.length > 0 && here.map(agent => <Agent key={agentKey(agent)} agent={agent} space={label(agent.space)} runs={agent.state === "running" && !kept.includes(agent)} terminal={status?.agentTerminal === true && agent.terminal !== false} />)}
+    </Group>
+  );
+}
+
+function Agent({ agent, space, runs, terminal }: { agent: LocalAgent; space: string; /** It is on the list and runs, so there is something to do with it. */ runs: boolean; terminal: boolean }) {
+  const app = useApp(), [asking, setAsking] = useState(false), operation = useOperation(agentKey(agent)), name = shownAgentName(agent.name), [folder, last] = splitPath(agent.cwd), time = runningFor(agent.startedAt);
+  // A question about an agent that nobody can see any more is over.
+  useEffect(() => { if (!runs) setAsking(false); }, [runs]);
+  const looks = !runs && operation?.state === "failed" && failureOf(operation.error, operation.failure).next === "retry";
+  return (
+    <Row name={name} title={name} operation={operation}
+      instead={looks && <Button size="sm" variant="outline" onClick={() => void app.agents.check(agent)}>Check again</Button> || undefined}
+      actions={!asking && runs && agent.lifecycleUid && <>
+        {terminal && <Button size="sm" variant="ghost" aria-label={`Open in terminal: ${name}`} onClick={() => void app.agents.terminal(agent)}>Open in terminal</Button>}
+        <Button size="sm" variant="outline" aria-label={`Stop ${name}`} onClick={() => setAsking(true)}>Stop</Button>
+      </>}
+      below={asking && runs && <Ask lead={`Stop ${name}?`} confirm="Stop" onConfirm={() => { setAsking(false); void app.agents.stop(agent); }} onCancel={() => setAsking(false)}>It ends what it is working on now.</Ask>}>
+      <span className="block">{agent.application}{agent.model ? ` (${agent.model})` : ""} in {space}{agent.state === "exited" ? ", ended" : !runs ? "" : time === "Just started" ? ", just started" : `, running for ${time}`}</span>
+      <span title={agent.cwd} className="flex max-w-full font-mono text-xs"><span className="truncate">{folder}</span><span className="max-w-full shrink-0 truncate">{last}</span></span>
+    </Row>
+  );
+}

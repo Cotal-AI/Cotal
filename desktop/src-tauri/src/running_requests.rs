@@ -67,7 +67,13 @@ pub(crate) fn stopped() -> Value {
 
 /// The answer for a change the app no longer waits for, whose end it did not see.
 pub(crate) fn unconfirmed() -> Value {
-    json!({"v":1,"event":"result","ok":false,"error":{"code":"OPERATION_UNKNOWN","message":"Cotal stopped waiting, and can’t tell whether this finished. Check again to see where it stands."}})
+    json!({"v":1,"event":"result","ok":false,"error":{"code":"OPERATION_UNKNOWN","message":"Cotal stopped waiting, and can’t tell whether this finished. Check where it stands before you try again."}})
+}
+
+/// What the app says when it lost sight of a request before the end: it took too long, or its bridge died. A request that could change
+/// something is marked, so the window looks how things stand before anybody does it again.
+pub(crate) fn unseen(changes_nothing: bool, error: String) -> String {
+    if changes_nothing { error } else { format!("OPERATION_UNKNOWN: {error}") }
 }
 
 /// The work's result, or `None` if the person stopped it first.
@@ -122,6 +128,12 @@ mod tests {
             assert!(!running.stop(1).await, "a request stops once");
             assert!(!running.stop(3).await, "an unknown number stops nothing");
         });
+    }
+
+    #[test]
+    fn only_a_change_whose_end_nobody_saw_is_marked_as_unconfirmed() {
+        assert_eq!(unseen(false, "The daemon client timed out.".into()), "OPERATION_UNKNOWN: The daemon client timed out.");
+        assert_eq!(unseen(true, "The daemon client timed out.".into()), "The daemon client timed out.");
     }
 
     #[test]
