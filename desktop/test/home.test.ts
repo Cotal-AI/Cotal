@@ -18,7 +18,7 @@ test("each state of this computer has one word, one sentence and at most one but
     ["stopped by the person", stoppedByYou(), ["Needs you", "The background service is stopped", "start", "Start background service"]],
     ["no answer yet", silent(), ["Reconnecting", "The background service is restarting", undefined, undefined]],
     ["setup runs", refused("SETUP_RUNNING"), ["Working", "Cotal is updating", undefined, undefined]],
-    ["setup stopped partway", refused("SETUP_INTERRUPTED"), ["Needs you", "Setup was interrupted", "installer", "Download installer"]],
+    ["setup stopped partway, and no update finishes it", refused("SETUP_INTERRUPTED"), ["Needs you", "Cotal didn't finish updating", "installer", "Download installer"]],
     ["another copy", refused("CONFLICT", { native: { code: "ANOTHER_INSTALLATION" } }), ["Needs you", "Another copy of Cotal runs the background service", "take-over", "Use this app"]],
     ["another program on its place", refused("CONFLICT", { native: { code: "SOCKET_IN_USE" } }), ["Needs you", "The background service can't start", "retry", "Try again"]],
     ["another user's service", refused("PEER_UID_MISMATCH"), ["Needs you", "The background service belongs to another user account", undefined, undefined]],

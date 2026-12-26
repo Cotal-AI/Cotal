@@ -462,6 +462,34 @@ test("a cancelled install after a setup that stopped partway is no failure, and 
   assert.deepEqual([it.state("update"), (it.app.operations.of("update")?.error as Error).message], ["failed", "The file didn't match."]);
 });
 
+test("a setup that ended before it was finished has one button that finishes it, in the new version too", async context => {
+  const own = { phase: "available", version: VERSION }, failed = (reason: string) => ({ ...installed, phase: "failed", reason });
+  const partway = `Cotal ${VERSION} stopped partway through installing, so its background service is off. Install again finishes the update.`;
+  const cases: [string, unknown, unknown, (string | undefined)[]][] = [
+    ["the installer was ended and left no result", failed(`The installer did not report a result for ${VERSION}`), own, ["Cotal didn't finish updating", partway, "reinstall", "Install again"]],
+    ["the person had started it by hand", null, own, ["Cotal didn't finish updating", partway, "reinstall", "Install again"]],
+    ["the next try met a program that still runs", failed("Setup code 24: These programs still run: node.exe (5724). No files were replaced by this run. The background service stays off until setup finishes."), own,
+      ["Cotal didn't finish updating", `Cotal ${VERSION} wasn't installed because a Cotal command or program is still running from this installation. Close it, then choose Try again.`, "reinstall", "Try again"]],
+    ["a copy that can't update itself", null, { phase: "unconfigured" }, ["Setup was interrupted", "This copy of Cotal did not finish installing. Download the installer and run it again.", "installer", "Download installer"]],
+  ];
+  for (const [name, result, offer, expected] of cases) await context.test(name, async each => {
+    const it = await offered(each, it => {
+      it.status = refused("SETUP_INTERRUPTED");
+      it.commands.app_update_receipt = () => ({ attempt: "5", taken: "startup", result });
+      it.commands.app_update_check = () => offer;
+    }, "win32");
+    const { title, description, action } = it.app.home.get().surface;
+    assert.deepEqual([title, description, action?.step, action?.label], expected);
+    assert.equal(applied(it).length, 0, "nobody has asked for it yet");
+    if (action?.step !== "reinstall") return;
+    it.app.updateStep("reinstall");
+    await settle();
+    assert.deepEqual([applied(it).length, it.app.update().finish?.busy], [1, true]);
+    await it.finish("app_update_apply", { phase: "installing", version: VERSION });
+    assert.equal(it.state("update"), undefined);
+  });
+});
+
 test("Linux: a copy no package installed keeps its choice to be told about new versions", async context => {
   const status = (notify: boolean) => ({ channel: "desktop", current: VERSION, lastResult: "current", automatic: true, notify });
   const it = await started(context, undefined, it => {

@@ -141,6 +141,7 @@ export const scenes = [
   { name: "updated", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.229.0", target: "0.230.0", phase: "installed", reopen: true } } }, expect: waitForText("Updated to Cotal 0.230.0.") },
   { name: "update-failed", native: { ...working, auto: false, update: { phase: "failed", version: "0.231.0", reason: "The file didn't match.", checkedAt: Date.now() } }, expect: waitForText("Download installer") },
   { name: "update-result-unreadable", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { unreadable: true } } }, expect: waitForText("read the update result") },
+  { name: "setup-unfinished", native: { ...silent("SETUP_INTERRUPTED"), platform: "win32", update: { phase: "available", version: "0.230.0", checkedAt: Date.now() } }, expect: waitForText("Install again finishes the update.") },
   { name: "older-service", native: { ...working, status: { ...working.status, version: "0.229.0" } }, act: settings, expect: waitForText("still runs Cotal 0.229.0") },
   { name: "linux-settings", native: { ...working, platform: "linux" }, act: settings },
 ];

@@ -297,8 +297,14 @@ mod configured {
     /// The one download, among the requests the person can stop.
     const DOWNLOAD: u32 = 0;
 
+    /// Whether a setup of this installation has not finished. One whose handover can't be read counts, as it does for the window.
+    fn unfinished_setup(app: &AppHandle) -> bool {
+        app.path().resource_dir().is_ok_and(|install| crate::setup_state::interrupted(&install) != Ok(false))
+    }
     fn updater_builder(app: &AppHandle) -> Result<UpdaterBuilder, Error> {
+        let handle = app.clone();
         Ok(app.updater_builder().endpoints(vec![ENDPOINT.parse()?])?
+            .version_comparator(move |current, release| crate::setup_state::offers(&current, &release.version, unfinished_setup(&handle)))
             .configure_client(|client| client.connect_timeout(DOWNLOAD_STALL_LIMIT).read_timeout(DOWNLOAD_STALL_LIMIT)))
     }
     /// What a person reads when the updater library's check fails. The library's own words name its parser and the address.
@@ -370,7 +376,8 @@ mod configured {
         let restored = cache.release.map(|release| updater.restore_update(release)).transpose().map_err(|error| check_failure(&error))?.flatten();
         with_pending(&state, |pending| {
             pending.view.phase = match cache.phase.as_str() {
-                "current" if restored.is_none() => "current",
+                // A check from before the setup that didn't finish says nothing about what finishes it.
+                "current" if restored.is_none() && !unfinished_setup(app) => "current",
                 "available" | "ready" if restored.is_some() => "available",
                 "preparing" => "preparing",
                 "failed" => "failed",
@@ -708,9 +715,9 @@ mod configured {
         let saved = state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?;
         let version = app.package_info().version.to_string();
         match saved.as_ref() {
-            // Setup stopped partway: the background service stays off until the update finishes, so the
-            // window always opens to say so and offer the fix, even after an automatic update.
-            Some(Ok(receipt)) if receipt.phase == "failed" && crate::update_receipt::stopped_partway(receipt) => Ok(Some(true)),
+            // Setup ended before it was finished: the background service stays off until it is, so the window
+            // always opens to say so and offer the fix, even after an automatic update.
+            _ if unfinished_setup(app) && !crate::setup_state::running() => Ok(Some(true)),
             Some(Ok(receipt)) if receipt.relaunch_pending && (receipt.target == version || (cfg!(target_os = "windows") && receipt.phase == "failed" && receipt.from == version)) => Ok(Some(receipt.reopen)),
             _ => Ok(None),
         }

@@ -1,5 +1,5 @@
 /** What the window says about the app's own updates, and the one thing the person can do next. No window needed. */
-import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, stoppedPartwayRecovery, updateStillClosing, updateStoppedPartway, type AppUpdate, type AppUpdateReceipt } from "./app-update";
+import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, unfinishedSetup, updateStillClosing, updateStoppedPartway, type AppUpdate, type AppUpdateReceipt } from "./app-update";
 import type { Failure } from "./failures";
 import type { Facts } from "./state/context";
 import { anotherVersion, type ServiceState } from "./state/service";
@@ -30,7 +30,7 @@ export interface UpdateView {
   readonly ended?: { readonly text: string; readonly problem: boolean; readonly action?: UpdateButton };
   /** An update that is being put in place now, or one that can't go on without `action`. */
   readonly progress?: { readonly text: string; readonly failed?: true; readonly action?: UpdateButton };
-  /** Setup stopped partway: the card that finishes it. */
+  /** Setup ended before it was finished: the card that finishes it. */
   readonly finish?: { readonly title: string; readonly text: string; readonly action: UpdateButton; readonly busy: boolean };
   /** The background service runs another version than this app. */
   readonly older?: { readonly text: string; readonly action?: UpdateButton };
@@ -143,8 +143,8 @@ export function updateView(input: UpdateInput): UpdateView {
   const status = answering(service);
   const policy = policyView(input, managed, serviceUpdates(status)), progress = updateProgress(input), older = olderView(input);
 
-  // The update stopped partway and took the service with it. Installing it again is the one thing that helps.
-  const recovery = service.phase === "setup-interrupted" ? stoppedPartwayRecovery(stopped, app, busy) : undefined;
+  // Setup ended before it was finished and took the service with it. Installing again is the one thing that helps.
+  const recovery = service.phase === "setup-interrupted" ? unfinishedSetup(stopped, facts.version, app, busy) : undefined;
   if (recovery) {
     const action: UpdateButton = { step: recovery.action, label: recovery.label };
     return { policy, summary: recovery.description, action, detail: stopped?.reason, finish: { title: recovery.title, text: recovery.description, action, busy: recovery.busy } };

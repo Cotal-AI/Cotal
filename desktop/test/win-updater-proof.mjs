@@ -272,6 +272,28 @@ async function recoverInterruptedCopy() {
   }
 }
 
+/** Setup's last step is ended before it checked a file, so the new app stands there with its service off. One press finishes it. */
+async function proveFinishFromTheNewApp() {
+  const marker = join(out, 'last-step-interruption.json');
+  const preload = new URL('win-updater-interrupt-finish.mjs', import.meta.url).href;
+  await assert.rejects(() => run(join(root, 'N1-setup.exe'), ['/S', '/UPDATE'], { env: { ...env, NODE_OPTIONS: `--import=${preload}`, WIN_UPDATER_INTERRUPT_MARKER: marker, WIN_UPDATER_INTERRUPT_BEFORE: 'inspect' }, timeout: 420_000 }));
+  const service = await nativeService();
+  record('last step ended', { interrupted: JSON.parse(readFileSync(marker, 'utf8')), handover: readHandover(), service, version: installed() });
+  assert.deepEqual([installed(), readHandover()?.phase, service.enabled, service.instances], ['0.164.9', 'copying', false, 0]);
+  mode = 'valid';
+  // As at sign-in: the window opens by itself, because nothing else would say that the service is off.
+  launchApp(['--background']);
+  await until('new app opened its window', () => ui('describe'), value => value.visible);
+  await until('new app offers Install again', () => ui('text', 'recover'), text => text === 'Install again');
+  record('unfinished setup main view', await ui('dump'));
+  assert.equal(requests.filter(item => item.path === '/update.exe').length, 0, 'nothing is downloaded before the press');
+  await ui('click', 'recover');
+  await recoverInterruptedCopy();
+  assert.equal(installed(), '0.164.9');
+  assert.equal(readHandover(), null);
+  await until('app confirms the finished setup', () => ui('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+}
+
 let fixture, seat, manager;
 let seatStarted = false;
 let serviceInstalled = false;
@@ -539,6 +561,11 @@ proof: try {
   record('service N kernel lifetime', { pid: before.result.pid, birth: await processBirth(before.result.pid) });
   if (resumeServiceProof) {
     await proveResumeService();
+    break proof;
+  }
+  if (recoveryMode === 'finish') {
+    await proveFinishFromTheNewApp();
+    writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, finishedFromTheNewApp: true }, null, 2));
     break proof;
   }
   if (installAgainProof) {

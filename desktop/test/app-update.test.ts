@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
+import { appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, unfinishedSetup, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
 
 /** The reason a released service sends while it never activates the installed version, read from where it is written. */
 const STUCK_SERVICE_REASON = JSON.parse(/if \(!owned\) throw new Error\(("(?:[^"\\]|\\.)*")\)/.exec(readFileSync(new URL("../../bin/daemon/command.ts", import.meta.url), "utf8"))![1]!) as string;
@@ -158,22 +158,27 @@ test("a program still running from the installation is named as the thing to clo
   // The interrupted-setup card offers Install again whenever the updater is configured, and keeps the
   // installer download only for a build without one.
   const stopped = { ...receipt, reason: "Setup code 25: x" };
-  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" })?.label, "Install again");
-  assert.equal(stoppedPartwayRecovery(stopped, { phase: "idle" })?.label, "Install again");
-  assert.equal(stoppedPartwayRecovery(stopped, undefined)?.label, "Install again");
-  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.165.0" })?.label, "Install again");
-  assert.equal(stoppedPartwayRecovery(stopped, { phase: "unconfigured" }), undefined);
+  assert.equal(unfinishedSetup(stopped, "0.164.8", { phase: "available", version: "0.164.9" })?.label, "Install again");
+  assert.equal(unfinishedSetup(stopped, "0.164.8", { phase: "idle" })?.label, "Install again");
+  assert.equal(unfinishedSetup(stopped, "0.164.8", undefined)?.label, "Install again");
+  assert.equal(unfinishedSetup(stopped, "0.164.8", { phase: "available", version: "0.165.0" })?.label, "Install again");
+  assert.equal(unfinishedSetup(stopped, "0.164.8", { phase: "unconfigured" }), undefined);
   // A finished check that offers nothing leaves no in-app path; a failed check still offers Install again.
-  const withdrawn = stoppedPartwayRecovery(stopped, { phase: "current" })!;
+  const withdrawn = unfinishedSetup(stopped, "0.164.8", { phase: "current" })!;
   assert.equal(withdrawn.label, "Download installer");
   assert.equal(withdrawn.action, "installer");
   assert.match(withdrawn.description, /^Cotal 0\.164\.9 is no longer offered as an update\./);
-  assert.equal(stoppedPartwayRecovery(stopped, { phase: "failed", reason: "offline" })?.label, "Install again");
-  assert.equal(stoppedPartwayRecovery(stopped, { phase: "current" }, true)?.label, "Install again");
-  assert.equal(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })?.busy, true);
-  assert.match(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })!.description, /Downloading Cotal 0\.164\.9 \(25%\)/);
-  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" }, true)?.busy, true);
-  assert.equal(stoppedPartwayRecovery(receipt, { phase: "available", version: "0.164.9" }), undefined);
+  assert.equal(unfinishedSetup(stopped, "0.164.8", { phase: "failed", reason: "offline" })?.label, "Install again");
+  assert.equal(unfinishedSetup(stopped, "0.164.8", { phase: "current" }, true)?.label, "Install again");
+  assert.equal(unfinishedSetup(stopped, "0.164.8", { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })?.busy, true);
+  assert.match(unfinishedSetup(stopped, "0.164.8", { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })!.description, /Downloading Cotal 0\.164\.9 \(25%\)/);
+  assert.equal(unfinishedSetup(stopped, "0.164.8", { phase: "available", version: "0.164.9" }, true)?.busy, true);
+  // Setup met a program that still runs when it was started again: the card names what to do first.
+  const closing = unfinishedSetup(receipt, "0.164.8", { phase: "available", version: "0.164.9" })!;
+  assert.deepEqual([closing.action, closing.label], ["reinstall", "Try again"]);
+  assert.match(closing.description, /still running from this installation\..*Close it, then choose Try again\.$/);
+  // Setup the person ran by hand is not known here. It was for this version.
+  assert.equal(unfinishedSetup(undefined, "0.164.9", { phase: "available", version: "0.164.9" })!.description, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Install again finishes the update.");
 });
 
 test("connector repair progress follows the Manager's startup phase and nothing else", () => {
