@@ -517,6 +517,9 @@ function runUnixGateway(childEnv: NodeJS.ProcessEnv, sidecar: ReturnType<typeof 
   managed?: { root: string; home: string }; home: string; journal?: string; controlPath: string; material: string; inherited: boolean;
 }): void {
   const { managed, home, journal, controlPath, material, inherited } = opts;
+  // Before the gateway starts: a stop that arrives while it is being started must not end this launcher and leave the gateway running.
+  process.on("SIGINT", () => void shutdown(0));
+  process.on("SIGTERM", () => void shutdown(0));
   const child = spawnHermesGateway({ pkgDir: PKG_DIR, env: childEnv });
   const gatewayExit = new Promise<void>((done) => child.once("exit", () => done()));
 
@@ -596,8 +599,6 @@ function runUnixGateway(childEnv: NodeJS.ProcessEnv, sidecar: ReturnType<typeof 
     log(`failed to launch hermes gateway: ${e.message} — is uv (and hermes-agent) available?`);
     void shutdown(1);
   });
-  process.on("SIGINT", () => void shutdown(0));
-  process.on("SIGTERM", () => void shutdown(0));
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
