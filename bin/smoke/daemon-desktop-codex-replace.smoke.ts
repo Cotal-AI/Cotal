@@ -39,6 +39,29 @@ const record = join(env.LOCALAPPDATA!, "Cotal", "codex-selection.json");
 const journal = join(dirname(record), "codex-replacement.json");
 const powershell = join(env.SystemRoot ?? env.SYSTEMROOT!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 
+/** A Manager keeps the command it chose, also where a link to the Claude app's copy stands beside it under a name that Windows tries first. */
+function verifyCommandBesideAppLink(): void {
+  const home = join(root, "beside"), dir = join(home, "bin"), copy = join(home, "local", "Claude-Data", "claude_pzs8sxrjxfjjc", "claude-code", "2.1.340", "0123456789ab");
+  const own = join(dir, "claude.cmd"), app = join(copy, "claude.exe"), lookup = { PATH: dir, HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "local"), APPDATA: join(home, "roaming") };
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(copy, { recursive: true });
+  writeFileSync(app, "x");
+  writeFileSync(join(copy, ".verified"), "");
+  symlinkSync(app, join(dir, "claude.exe"), "file");
+  const look = (recorded?: Parameters<typeof resolveHarness>[2]) => resolveHarness("claude", ["claude"], recorded, lookup, OFFICIAL_CONNECTORS.claude);
+  assert.equal(look().programs.claude?.desktopApp, "Claude", "a link alone is no installed command");
+  writeFileSync(own, "@exit /b 0\r\n");
+  const first = look();
+  assert.equal(first.binaries.claude?.toLowerCase(), own.toLowerCase());
+  assert.equal(first.programs.claude?.desktopApp, undefined);
+  assert.deepEqual(look(first.programs), first, "the next look keeps it");
+  rmSync(own);
+  assert.match(look(first.programs).reason ?? "", /needs pinned claude/, "once it is gone, the app's copy doesn't stand in for it");
+  symlinkSync(app, own, "file");
+  assert.match(look(first.programs).reason ?? "", /needs pinned claude/, "nor does a link to that copy in its place");
+  console.log("[Codex smoke] 0: a command beside a link to the app's copy verified");
+}
+
 interface Frame {
   event: string;
   line?: string;
@@ -121,6 +144,7 @@ let census: Awaited<ReturnType<typeof watchCodexProcesses>> | undefined;
 proof: try {
   mkSecretDir(root);
   mkSecretDir(daemonHome);
+  verifyCommandBesideAppLink();
   for (const dir of [env.HOME!, env.COTAL_HOME!, env.XDG_CONFIG_HOME!, env.APPDATA!, env.TEMP!, bin]) mkdirSync(dir, { recursive: true });
   // The installer identifies the older layout by its filenames; it does not run these files.
   writeFileSync(join(bin, "codex.exe"), "old Codex fixture");

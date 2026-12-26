@@ -81,7 +81,9 @@ export function resolveHarness(
     const found = findAgentProgram(connector, bin, env);
     if (found.unread) unread.push(found.unread);
     if (pinned && !pinned.desktopApp) {
-      if (found.program)
+      // On Windows a link to the app's copy can stand beside the command under a name that is tried first. The command is still the one it was.
+      if (found.program && !found.program.desktopApp && found.program.executable === pinned.executable) programs[bin] = pinned;
+      else if (found.program)
         moved.push(`${name} harness needs pinned ${bin} (${pinned.executable}) on PATH - found ${found.program.executable} instead (restart this Manager to use it)`);
       else unpinned.push(`${bin} (${pinned.executable})`);
     } else if (found.program && (!pinned || !found.program.desktopApp || found.program.desktopApp === pinned.desktopApp)) programs[bin] = found.program;
