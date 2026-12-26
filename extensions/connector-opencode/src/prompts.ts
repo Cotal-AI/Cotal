@@ -32,29 +32,38 @@ export interface OpenCodeAsk {
 export interface OpenCodePrompts {
   /** Whether this ask has a prompt here now. */
   serves(id: string): boolean;
-  /** OpenCode raised an ask that has no prompt here, at `at` when it says so. One the desk refuses stays with OpenCode's own dialog. */
+  /** OpenCode raised an ask that has no prompt here, at position `at` in its session's log where there is one.
+   *  One the desk refuses stays with OpenCode's own dialog. */
   asked(ask: OpenCodeAsk, at?: number): void;
   /** OpenCode announced the reply to an ask, with what the reply did. */
   replied(id: string, effect: PromptEffect): void;
   /** A turn of the agent, or of the subagent session `scope` names, ended. OpenCode waits on nothing
-   *  that session had asked, up to the time `at` when OpenCode gives one. */
+   *  that session had asked, before position `at` in its log where there is one. */
   turnEnded(scope?: string, at?: number): void;
 }
 
 export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; warn(msg: string): void }): OpenCodePrompts {
-  type Entry = { hold: PromptHold; answered: boolean; at: number; scope: string | undefined };
+  /** `answer` is set once an answer was given here: its reply is on its way, or came to nothing. `over`
+   *  says that the turn ended meanwhile. */
+  type Entry = { hold: PromptHold; answer?: "sent" | "lost"; over?: true; at: number; scope: string | undefined };
   const live = new Map<string, Entry>();
   return {
     serves: (id) => live.has(id),
-    asked(ask, at = 0) {
+    asked(ask, at = -1) {
       const desk = opts.desk();
       if (!desk) return;
-      const entry = { answered: false, at, scope: ask.content.source?.scope } as Entry;
+      const entry = { at, scope: ask.content.source?.scope } as Entry;
       try {
         entry.hold = desk.open({ content: ask.content, openMs: OPEN_MS, settleMs: SETTLE_MS }, {
           deliver: async (verdict) => {
-            entry.answered = true;
-            return (await ask.reply(verdict)) ? { kind: "confirmed" } : { kind: "gone" };
+            entry.answer = "sent";
+            try {
+              return (await ask.reply(verdict)) ? { kind: "confirmed" } : { kind: "gone" };
+            } catch (e) {
+              entry.answer = "lost";
+              if (entry.over) entry.hold.settle({ kind: "withdrawn" });
+              throw e;
+            }
           },
           end: () => {
             live.delete(ask.id);
@@ -69,10 +78,15 @@ export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; wa
     replied(id, effect) {
       const entry = live.get(id);
       // The reply to an answer given here is reported by `deliver`, from OpenCode's own answer.
-      if (entry && !entry.answered) entry.hold.settle({ kind: "local", seen: { tie: "prompt", effect } });
+      if (entry && !entry.answer) entry.hold.settle({ kind: "local", seen: { tie: "prompt", effect } });
     },
     turnEnded(scope, at = Infinity) {
-      for (const entry of live.values()) if (!entry.answered && entry.scope === scope && entry.at <= at) entry.hold.settle({ kind: "withdrawn" });
+      for (const entry of live.values()) {
+        if (entry.scope !== scope || entry.at >= at) continue;
+        // An answer can itself end the turn, as dismissing a question does. Its reply says whether it arrived.
+        if (entry.answer === "sent") entry.over = true;
+        else entry.hold.settle({ kind: "withdrawn" });
+      }
     },
   };
 }

@@ -26,7 +26,7 @@ const flush = async (): Promise<void> => {
 };
 
 const SESSION = "ses_main";
-interface World { desk: ServedPromptDesk; asks: OpenCodeAsks; sent: { path: string; method: string; body?: unknown }[]; holds: boolean; warnings: string[] }
+interface World { desk: ServedPromptDesk; asks: OpenCodeAsks; sent: { path: string; method: string; body?: unknown }[]; holds: boolean | (() => Promise<boolean>); warnings: string[] }
 
 function world(line: 1 | 2, opts: { served?: boolean } = {}): World {
   let seq = 0;
@@ -40,7 +40,7 @@ function world(line: 1 | 2, opts: { served?: boolean } = {}): World {
     session: () => SESSION,
     send: async (path, init) => {
       w.sent.push({ path, method: String(init.method), ...(init.body ? { body: JSON.parse(String(init.body)) } : {}) });
-      return w.holds;
+      return typeof w.holds === "function" ? w.holds() : w.holds;
     },
   });
   return w;
@@ -162,26 +162,26 @@ function subagents(line: 1 | 2, ...sessions: string[]) {
   if (line === 2) void runOpencode2Events({ event: { subscribe: stream } } as unknown as OpenCode2Context, new AbortController().signal,
     { agent: { noteActivity() {} } as never, asks: w.asks, commands: nothing, native: nothing, sessionSteer: nothing, safeStatus: done, completeTurn: done, ack() {}, abandon() {}, state: { sessionID: SESSION } },
     { owns: () => true, shutdown() {}, ended() {} });
-  const emit = async (type: string, data: Record<string, unknown>, when: Pick<OpenCode2Event, "created" | "durable"> = {}): Promise<void> => {
+  const emit = async (type: string, data: Record<string, unknown>, durable?: OpenCode2Event["durable"]): Promise<void> => {
     if (line === 1) w.asks.event(type, data);
-    else { queue.push({ type, data, ...when }); wake(); }
+    else { queue.push({ type, data, ...(durable ? { durable } : {}) }); wake(); }
     await flush();
   };
   for (const id of ["ses_child", ...sessions]) w.asks.event("session.created", line === 1 ? { info: { id, parentID: SESSION } } : { sessionID: id, parentID: SESSION });
   return {
     w,
     ends: line === 1 ? ["session.idle"] : ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
-    /** An event of a session's life at position `seq` of its log. 1.x names a deleted session in `info` alone here. */
-    event: (type: string, session: string, seq: number, created?: number) => emit(type, line === 1 && type === "session.deleted" ? { info: { id: session, parentID: SESSION } } : { sessionID: session },
-      { durable: { aggregateID: session, seq }, ...(created !== undefined ? { created } : {}) }),
     emit,
+    /** An event of a session's life, at position `seq` of its log when given. 1.x names a deleted session in `info`. */
+    event: (type: string, session: string, seq?: number) => emit(type, line === 1 && type === "session.deleted" ? { info: { id: session, parentID: SESSION } } : { sessionID: session },
+      seq === undefined ? undefined : { aggregateID: session, seq }),
     started: (id: string, session: string, command: string) => w.asks.toolStarted(id, { name: "bash", input: () => ({ command }) }, session),
     /** Raises an ask that names the call `call`, and answers the id of its prompt. */
-    async ask(id: string, session: string, call: string, created: number): Promise<string> {
+    async ask(id: string, session: string, call: string): Promise<string> {
       const before = new Set(list(w).open.map((s) => s.id));
       await emit("permission.asked", line === 1
         ? { id, sessionID: session, permission: "bash", patterns: ["git push"], always: [], tool: { messageID: "msg_1", callID: call } }
-        : { ...permission2(id, session), source: { type: "tool", messageID: "msg_1", id: call } }, { created });
+        : { ...permission2(id, session), source: { type: "tool", messageID: "msg_1", id: call } });
       return list(w).open.find((s) => !before.has(s.id))?.id ?? "none";
     },
     subject: (id: string) => id === "none" ? undefined : read(w, id).content.subject,
@@ -191,83 +191,88 @@ const shownInput = (command: string) => ({ type: "tool", name: "bash", input: { 
 const isOpen = (w: World, id: string) => stateOf(w, id)?.kind === "open";
 const isWithdrawn = (w: World, id: string) => closedAs(stateOf(w, id), { kind: "withdrawn" });
 for (const line of [1, 2] as const) {
-  // Later than any call this process starts, so an end at this time or after it takes them all.
-  const T = Date.now() + 60_000;
   {
     const { w, ask, started, subject } = subagents(line);
     started("call_c", "ses_child", "git push");
-    const own = await ask("per_own", SESSION, "call_o", T), child = await ask("per_child", "ses_child", "call_c", T);
+    const own = await ask("per_own", SESSION, "call_o"), child = await ask("per_child", "ses_child", "call_c");
     w.asks.turnEnded();
     await flush();
-    check(`${line}.x: the end of the agent's own turn withdraws its own ask and leaves a subagent's open`, isWithdrawn(w, own) && isOpen(w, child), [stateOf(w, own), stateOf(w, child)]);
+    check(`${line}.x: \`turnEnded\`, for the agent's own turn, withdraws its own ask and leaves a subagent's open`, isWithdrawn(w, own) && isOpen(w, child), [stateOf(w, own), stateOf(w, child)]);
     await answer(w, child, "once");
-    check(`${line}.x: the subagent's ask can still be answered, and OpenCode gets that answer`,
+    check(`${line}.x: the subagent's ask can still be answered, and the answer goes out for its request`,
       closedAs(stateOf(w, child), { kind: "answered" }) && isDeepStrictEqual(w.sent, [line === 1
         ? { path: "/permission/per_child/reply", method: "POST", body: { reply: "once" } }
         : { path: "/api/session/ses_child/permission/per_child/reply", method: "POST", body: { decision: "once" } }]), [stateOf(w, child), w.sent]);
-    check(`${line}.x: a call the subagent started before that is still shown with its input`, isDeepStrictEqual(subject(await ask("per_later", "ses_child", "call_c", T)), shownInput("git push")));
+    check(`${line}.x: a call the subagent started before that is still shown with its input`, isDeepStrictEqual(subject(await ask("per_later", "ses_child", "call_c")), shownInput("git push")));
   }
   for (const type of [...subagents(line).ends, "session.deleted"]) {
-    // No start of the subagent's turn was read, as when its events moved to another reader.
     const { w, ask, event, started, subject } = subagents(line, "ses_sibling");
     for (const session of [SESSION, "ses_child", "ses_sibling"]) started("call_1", session, `echo ${session}`);
-    const own = await ask("per_own", SESSION, "call_1", T), mine = await ask("per_child", "ses_child", "call_1", T), sibling = await ask("per_sibling", "ses_sibling", "call_1", T);
+    const own = await ask("per_own", SESSION, "call_1"), mine = await ask("per_child", "ses_child", "call_1"), sibling = await ask("per_sibling", "ses_sibling", "call_1");
     const shown = [own, mine, sibling].map(subject);
-    await event(type, "ses_other", 9, T + 1);
+    await event(type, "ses_other", 9);
     const before = isOpen(w, mine);
-    await event(type, "ses_child", 9, T + 1);
+    await event(type, "ses_child", 9);
     check(`${line}.x: \`${type}\` of a subagent's session withdraws its ask and no other`, before && isWithdrawn(w, mine) && isOpen(w, own) && isOpen(w, sibling), [before, stateOf(w, mine), stateOf(w, own), stateOf(w, sibling)]);
-    const again = [await ask("per_own2", SESSION, "call_1", T + 2), await ask("per_child2", "ses_child", "call_1", T + 2), await ask("per_sibling2", "ses_sibling", "call_1", T + 2)].map(subject);
+    const again = [await ask("per_own2", SESSION, "call_1"), await ask("per_child2", "ses_child", "call_1"), await ask("per_sibling2", "ses_sibling", "call_1")].map(subject);
     const inputs = [SESSION, "ses_child", "ses_sibling"].map((session) => shownInput(`echo ${session}`));
     check(`${line}.x: a call id used in three sessions shows each its own input, and \`${type}\` forgets only that session's call`,
-      isDeepStrictEqual(shown, inputs) && isDeepStrictEqual([again[0], again[2]], [inputs[0], inputs[2]]) && again[1]?.type === "ai.cotal.opencode.permission" && w.warnings.length === 1, [shown, again, w.warnings]);
+      isDeepStrictEqual(shown, inputs) && isDeepStrictEqual([again[0], again[2]], [inputs[0], inputs[2]]) && !isDeepStrictEqual(again[1], inputs[1]), [shown, again]);
+    check(`${line}.x: after \`${type}\` ${type === "session.deleted" ? "no ask of that session opens a prompt" : "the session's next ask opens a prompt"}`,
+      type === "session.deleted" ? again[1] === undefined : again[1]?.type === "ai.cotal.opencode.permission", again[1]);
+  }
+  for (const type of [...subagents(line).ends, "session.deleted"]) for (const arrives of [true, false]) {
+    const { w, ask, event } = subagents(line);
+    const mine = await ask("per_child", "ses_child", "call_1");
+    let settle = (_arrived: boolean): void => {};
+    w.holds = () => new Promise<boolean>((resolve, reject) => { settle = (arrived) => arrived ? resolve(true) : reject(new Error("no reply")); });
+    const answered = answer(w, mine, "once");
+    await event(type, "ses_child", 9);
+    const meanwhile = stateOf(w, mine);
+    settle(arrives);
+    await answered;
+    await flush();
+    check(`${line}.x: an answer on its way at \`${type}\` closes as ${arrives ? "answered once OpenCode confirms it" : "unconfirmed once its reply fails"}`,
+      meanwhile?.kind === "sent" && closedAs(stateOf(w, mine), { kind: arrives ? "answered" : "unconfirmed" }), [meanwhile, stateOf(w, mine)]);
   }
 }
 {
   const { w, ask, emit } = subagents(1);
-  const mine = await ask("per_child", "ses_child", "call_1", 0);
+  const mine = await ask("per_child", "ses_child", "call_1");
   await emit("session.error", { sessionID: "ses_child" });
   check("1.x: an error in a subagent's session, as for a command OpenCode refused, leaves its ask open", isOpen(w, mine), stateOf(w, mine));
 }
 for (const type of subagents(2).ends) {
-  // The subagent's earlier turn ends in the very millisecond in which its next turn starts, calls a tool and asks.
-  const T = Date.now() - 60_000;
-  const EARLIER: [string, boolean, (e: ReturnType<typeof subagents>["event"]) => Promise<void>][] = [
-    ["is sent again", true, (event) => event(type, "ses_child", 2, T)],
-    ["is sent again without a time", true, (event) => event(type, "ses_child", 2)],
-    ["comes after the next turn's start", false, (event) => event(type, "ses_child", 2, T)],
-  ];
-  for (const [what, inOrder, late] of EARLIER) {
+  {
     const { w, ask, event, started, subject } = subagents(2);
-    if (inOrder) await event(type, "ses_child", 2, T);
-    await event("session.execution.started", "ses_child", 3, T);
+    await event("session.execution.started", "ses_child", 1);
+    const first = await ask("per_first", "ses_child", "call_0");
+    await event("session.execution.started", "ses_child", 3);
     started("call_1", "ses_child", "git push");
-    const mine = await ask("per_child", "ses_child", "call_1", T);
-    await late(event);
-    check(`2.x: an earlier turn's \`${type}\` that ${what} leaves the next turn's ask and call`,
-      isOpen(w, mine) && isDeepStrictEqual(subject(await ask("per_more", "ses_child", "call_1", T)), shownInput("git push")), [stateOf(w, mine), list(w)]);
+    const second = await ask("per_second", "ses_child", "call_1");
+    await event(type, "ses_child", 2);
+    await event(type, "ses_child", 2);
+    check(`2.x: \`${type}\` withdraws what was asked before its position in the session's log, and leaves an ask and a call from after it`,
+      isWithdrawn(w, first) && isOpen(w, second) && isDeepStrictEqual(subject(await ask("per_more", "ses_child", "call_1")), shownInput("git push")), [stateOf(w, first), stateOf(w, second), list(w)]);
+    await event(type, "ses_child", 4);
+    check(`2.x: the next \`${type}\` withdraws those too`, isWithdrawn(w, second) && list(w).open.length === 0, list(w));
+  }
+  for (const [what, durable] of [["no position", undefined], ["a position in another session's log", { aggregateID: "ses_other", seq: 1 }], ...["12", Infinity, NaN].map((seq) => [`the position ${String(seq)}`, { aggregateID: "ses_child", seq: seq as number }] as const)] as const) {
+    const { w, ask, event, emit } = subagents(2);
+    await event("session.execution.started", "ses_child", 3);
+    const mine = await ask("per_child", "ses_child", "call_1");
+    await emit(type, { sessionID: "ses_child" }, durable);
+    const next = await ask("per_next", "ses_child", "call_2");
+    const open = isOpen(w, next);
+    await event(type, "ses_child", 4);
+    check(`2.x: \`${type}\` with ${what} withdraws the session's open asks, and its later events still count`, isWithdrawn(w, mine) && open && isWithdrawn(w, next), list(w));
   }
 }
 {
-  // Neither the earlier turn's end nor the next turn's start was read before the next turn's ask.
-  const { w, ask, event, emit, started, subject } = subagents(2);
-  const T = Date.now() - 60_000;
-  started("call_1", "ses_child", "git push");
-  const mine = await ask("per_child", "ses_child", "call_1", T);
-  await event("session.execution.succeeded", "ses_child", 2, T - 1);
-  await emit("session.execution.succeeded", { sessionID: "ses_child" }, { created: T + 1 });
-  await emit("session.execution.succeeded", { sessionID: "ses_child" }, { created: T + 1, durable: { aggregateID: "ses_other", seq: 9 } });
-  check("2.x: an end from before the ask, one with no position in the log and one from another session's log leave the ask and the call",
-    isOpen(w, mine) && isDeepStrictEqual(subject(await ask("per_more", "ses_child", "call_1", T)), shownInput("git push")), [stateOf(w, mine), list(w)]);
-  await event("session.execution.succeeded", "ses_child", 4);
-  check("2.x: the end of its own turn withdraws it also when the event carries no time", isWithdrawn(w, mine), stateOf(w, mine));
-}
-for (const type of ["session.execution.interrupted", "session.deleted"]) {
   const { w, ask, event } = subagents(2);
-  const T = Date.now();
-  await event(type, "ses_child", 2, T);
-  const dead = await ask("per_child", "ses_child", "call_1", T - 1), next = await ask("per_next", "ses_child", "call_2", T + 1);
-  check(`2.x: an ask read after the \`${type}\` it was raised before opens no prompt, and a later one does`, dead === "none" && isOpen(w, next), list(w));
+  const mine = await ask("per_child", "ses_child", "call_1");
+  await event("session.deleted", "ses_child");
+  check("2.x: a deletion without a position withdraws the session's ask, and no later one opens a prompt", isWithdrawn(w, mine) && await ask("per_next", "ses_child", "call_2") === "none", list(w));
 }
 
 console.log("\nThe gated tool call as the subject");

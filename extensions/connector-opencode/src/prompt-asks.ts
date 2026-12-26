@@ -119,13 +119,11 @@ function form2Ask(form: Form2, send: Send, scope?: string): OpenCodeAsk | string
   };
 }
 
-export type EventTime = Pick<OpenCode2Event, "created" | "durable">;
-
 /** The asks one plugin serves: its own session's and those of the subagent sessions under it. */
 export interface OpenCodeAsks {
-  /** Every event the plugin sees, by its type and payload, with what OpenCode 2.x says about when it was.
-   *  2.x can deliver an event late or again; its time and its position in the session's log stay the same. */
-  event(type: string, data: Record<string, unknown>, when?: EventTime): void;
+  /** Every event the plugin sees, by its type and payload. An event that OpenCode 2.x keeps in a session's
+   *  log comes with its position there. */
+  event(type: string, data: Record<string, unknown>, log?: OpenCode2Event["durable"]): void;
   /** A tool call of `session` started, from the plugin's `execute.before` hook. */
   toolStarted(callID: string, call: ToolCallSeen, session: string): void;
   /** The driven session's turn ended, so OpenCode waits on no ask of it any more. A subagent can go on
@@ -141,11 +139,11 @@ export interface ToolCallSeen {
 }
 
 /** The started tool calls of the running turns, by session and call id, for the permission asks that name them. */
-function toolCalls(warn: (msg: string) => void) {
+function toolCalls(warn: (msg: string) => void, position: (session: string) => number) {
   const calls = new Map<string, { call: ToolCallSeen; session: string; at: number }>();
   const key = (session: string, id: string) => JSON.stringify([session, id]);
   return {
-    started: (id: string, call: ToolCallSeen, session: string) => void calls.set(key(session, id), { call, session, at: Date.now() }),
+    started: (id: string, call: ToolCallSeen, session: string) => void calls.set(key(session, id), { call, session, at: position(session) }),
     gated(session: string, id: string | undefined): PermissionAsk["tool"] {
       if (id === undefined) return undefined;
       const call = calls.get(key(session, id))?.call;
@@ -154,7 +152,7 @@ function toolCalls(warn: (msg: string) => void) {
       warn(`OpenCode asked permission for tool call ${id}, whose input this plugin did not see; the prompt shows what the call would touch`);
       return undefined;
     },
-    /** Forget the calls that had started before `at` in the sessions whose turn is over. */
+    /** Forget the calls of the sessions whose turn is over, before position `at` in a log where there is one. */
     forget: (over: (session: string) => boolean, at = Infinity) => { for (const [k, c] of calls) if (c.at < at && over(c.session)) calls.delete(k); },
   };
 }
@@ -167,15 +165,27 @@ interface AsksOptions {
   session(): string | undefined;
 }
 
-/** Whose asks are served: the driven session's, with no scope, and its subagents', scoped to theirs. */
+/** Whose asks are served: the driven session's, with no scope, and its subagents', scoped to theirs. Each
+ *  subagent's session has the last position read in its log, which 1.x doesn't give. */
 function scopes(session: () => string | undefined) {
-  const children = new Set<string>();
+  const children = new Map<string, number>();
   const of = (id: unknown): { scope?: string } | undefined =>
     typeof id !== "string" ? undefined : id === session() ? {} : children.has(id) ? { scope: id } : undefined;
-  return { of, child: (id: unknown, parent: unknown) => { if (typeof id === "string" && of(parent)) children.add(id); } };
+  return {
+    of,
+    child: (id: unknown, parent: unknown) => { if (typeof id === "string" && of(parent) && !children.has(id)) children.set(id, -1); },
+    deleted: (id: string) => void children.delete(id),
+    position: (id: string) => children.get(id) ?? -1,
+    /** Note an event's position in the log of `child`, and answer it. */
+    read(child: string, log: OpenCode2Event["durable"]): number | undefined {
+      if (log?.aggregateID !== child || !Number.isFinite(log.seq)) return undefined;
+      children.set(child, Math.max(children.get(child)!, log.seq));
+      return log.seq;
+    },
+  };
 }
 
-/** What a turn's end takes with it: the asks its session had raised by then, and the calls it had started. */
+/** What a turn's end takes with it: the asks its session had raised, and the calls it had started. */
 function turnEnds(prompts: OpenCodePrompts, calls: ReturnType<typeof toolCalls>, scope: ReturnType<typeof scopes>) {
   return {
     /** The driven session's. What a session that isn't served left behind goes too. */
@@ -183,11 +193,14 @@ function turnEnds(prompts: OpenCodePrompts, calls: ReturnType<typeof toolCalls>,
       prompts.turnEnded();
       calls.forget((session) => scope.of(session)?.scope === undefined);
     },
-    /** A subagent's. The `execute.before` hook runs ahead of the events, so with a time a call of the
-     *  next turn, which may have started by now, is kept. */
+    /** A subagent's, before position `at` in its log where there is one. */
     subagent(child: string, at?: number): void {
       prompts.turnEnded(child, at);
       calls.forget((session) => session === child, at);
+    },
+    deleted(child: string): void {
+      this.subagent(child);
+      scope.deleted(child);
     },
   };
 }
@@ -211,7 +224,7 @@ function open(prompts: OpenCodePrompts, warn: (msg: string) => void, id: string,
 export function opencode1Asks(opts: AsksOptions): OpenCodeAsks {
   const prompts = createOpenCodePrompts(opts);
   const scope = scopes(opts.session);
-  const calls = toolCalls(opts.warn);
+  const calls = toolCalls(opts.warn, scope.position);
   const ends = turnEnds(prompts, calls, scope);
   return {
     event(type, p) {
@@ -228,52 +241,39 @@ export function opencode1Asks(opts: AsksOptions): OpenCodeAsks {
       else if (type === "question.replied") prompts.replied(String(p.requestID), "proceed");
       else if (type === "question.rejected") prompts.replied(String(p.requestID), "cancel");
       // Every end of a turn sets the session idle. A `session.error` alone can be a command OpenCode refused.
-      else if (type === "session.idle" || type === "session.deleted") {
-        const child = scope.of(type === "session.idle" ? p.sessionID : info?.id)?.scope;
-        if (child !== undefined) ends.subagent(child);
-      }
+      else if (type === "session.idle" && scope.of(p.sessionID)?.scope) ends.subagent(p.sessionID as string);
+      else if (type === "session.deleted" && scope.of(info?.id)?.scope) ends.deleted(info!.id as string);
     },
     toolStarted: calls.started,
     turnEnded: ends.own,
   };
 }
 
-/** The events that start or end a subagent session's turn on 2.x. Each has a position in the session's log. */
-const TURNS2 = new Set(["session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted"]);
+const ENDS2 = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]);
 
 export function opencode2Asks(opts: AsksOptions): OpenCodeAsks {
   const prompts = createOpenCodePrompts(opts);
   const scope = scopes(opts.session);
-  const calls = toolCalls(opts.warn);
+  const calls = toolCalls(opts.warn, scope.position);
   const ends = turnEnds(prompts, calls, scope);
-  /** How far each subagent session was read: its last turn event's position in its log, and the time of its last end. */
-  const last = new Map<string, { seq: number; ended: number }>();
   return {
-    event(type, d, when) {
+    event(type, d, log) {
       const form = d.form as Form2 | undefined;
-      const at = when?.created;
-      // An ask of a turn whose end was read already is over, and OpenCode takes no reply to it.
-      const over = (child: string | undefined) => child !== undefined && at !== undefined && at < (last.get(child)?.ended ?? 0);
+      const child = scope.of(d.sessionID ?? form?.sessionID)?.scope;
+      const at = child === undefined ? undefined : scope.read(child, log);
       if (type === "session.created") scope.child(d.sessionID, d.parentID);
       else if (type === "permission.asked") {
         const who = scope.of(d.sessionID);
         const ask = d as unknown as Permission2;
-        if (who && !over(who.scope)) open(prompts, opts.warn, ask.id, () => permission2Ask(ask, opts.send, calls.gated(ask.sessionID, ask.source?.id), who.scope), at);
+        if (who) open(prompts, opts.warn, ask.id, () => permission2Ask(ask, opts.send, calls.gated(ask.sessionID, ask.source?.id), who.scope), scope.position(ask.sessionID));
       } else if (type === "form.created" && form) {
         const who = scope.of(form.sessionID);
-        if (who && !over(who.scope)) open(prompts, opts.warn, form.id, () => form2Ask(form, opts.send, who.scope), at);
+        if (who) open(prompts, opts.warn, form.id, () => form2Ask(form, opts.send, who.scope), scope.position(form.sessionID));
       } else if (type === "permission.replied") prompts.replied(String(d.requestID), d.reply === "reject" ? "refuse" : "proceed");
       else if (type === "form.replied") prompts.replied(String(d.id), "proceed");
       else if (type === "form.cancelled") prompts.replied(String(d.id), "cancel");
-      else if (TURNS2.has(type)) {
-        const child = scope.of(d.sessionID)?.scope, log = when?.durable;
-        const { seq, ended } = last.get(child ?? "") ?? { seq: -1, ended: 0 };
-        // An event read before, or one from before the last one read, says nothing about the turn that runs now.
-        if (child === undefined || log?.aggregateID !== child || !(log.seq > seq)) return;
-        const starts = type === "session.execution.started";
-        last.set(child, { seq: log.seq, ended: starts ? ended : at ?? ended });
-        if (!starts) ends.subagent(child, at);
-      }
+      else if (ENDS2.has(type) && child !== undefined) ends.subagent(child, at);
+      else if (type === "session.deleted" && child !== undefined) ends.deleted(child);
     },
     toolStarted: calls.started,
     turnEnded: ends.own,
