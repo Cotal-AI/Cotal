@@ -337,6 +337,12 @@ export class Apps extends Store<AppsState> {
     if (page) void this.app.native.invoke("open_browser", { url: page }).catch(error => this.app.tell(String(error), true));
   }
 
+  /** Open the page of Windows Settings with the one setting that is in the way. Only the person changes it there, and the list is read again
+   *  when they come back. */
+  openDeveloperSettings(): void {
+    void this.app.native.invoke("open_developer_settings").catch(error => this.app.tell(String(error), true));
+  }
+
   /** Windows keeps files of its own beside an older Codex. They have to go before it can be replaced, so the row asks about that update
    *  again once the folder is open. Where it can't be opened, only a fresh look says whether there still is one. */
   openCodexFolder(app: AgentApp): Promise<void> {

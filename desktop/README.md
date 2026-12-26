@@ -66,6 +66,8 @@ A `cotal` you installed with npm or the shell installer keeps running. The app's
 
 Agents run in an application on this computer, such as Claude Code or Codex. Where Claude Code isn't installed by itself, Cotal uses the copy inside the Claude desktop app, and the row says so. On macOS and Linux it does the same with Codex and the ChatGPT desktop app. Each row shows the app's logo, status, version when known and at most one button. Any number of apps can install or sign in at the same time, and **Check again** answers meanwhile. Only one change of the same app runs at a time.
 
+A connector can say what keeps its agents from starting on this computer although the app is installed. On Windows, Codex agents need a link to your sign-in that Windows makes only for some accounts. When Windows says that yours is none of them, the Codex row says so and offers **Open Windows Settings**. That opens the page with Developer Mode and changes nothing. Your organization may block this setting. When you come back, the app reads the row again. When Windows gives no clear answer, the row says that too, and offers no setting.
+
 This page works before you sign in to Cotal and in every state of the background service. When another copy of Cotal runs the service, the page says so and offers **Use this app**.
 
 Before you choose **Install**, each row says where the installer comes from, such as "Cotal installs from claude.ai", and what it installs when that is not the application itself: Hermes says "Cotal installs uv from astral.sh". A connector that is not one of Cotal's own also shows its npm package, because its title and maker are its own claims.

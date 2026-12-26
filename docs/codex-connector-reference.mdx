@@ -101,6 +101,9 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   answer, when `CODEX_HOME` is a relative path or an agent's own folder, and when the agent starts on
   another computer. A link that then fails stops it with the reason. Cotal never copies `auth.json`
   instead, because a copy would fork the token and break plan refreshes. `cotal setup` is not affected.
+  The Cotal app shows the same answer on the Codex row of **Agent apps** before you start an agent. When
+  both are a clear no, the row offers **Open Windows Settings**, which opens the page with Developer Mode
+  and changes nothing. When Windows gives no clear answer, the row says so and offers no setting.
 - **Autonomy defaults.** Spawned agents run `approval_policy=never` unless asked otherwise,
   `sandbox_mode=workspace-write`, and `sandbox_workspace_write={network_access=true}`.
   See [Sandbox autonomy](#sandbox-options) for what each one means and how to

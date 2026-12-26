@@ -82,7 +82,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   const app = useApp(), { platform } = useStore(app.facts), { replace, pages, choose } = useStore(app.apps), operation = useOperation(appKey(item.name));
   // The spaces to choose from are the ones on Home at this moment.
   useStore(app.home);
-  const { tone, text, copy, note, action } = appStatus(item, platform, replace[item.name]), { name, title } = item, finished = app.apps.finished(item), older = replace[name] || item.pendingCodexUpdate;
+  const { tone, text, copy, obstacle, note, action } = appStatus(item, platform, replace[item.name]), { name, title } = item, finished = app.apps.finished(item), older = replace[name] || item.pendingCodexUpdate;
   const spaces = !operation && choose[name] && action?.kind === "chats" ? app.apps.spaces(item).list : [];
   const run = operation !== undefined && operation.state !== "failed", failed = operation?.state === "failed", folder = operation?.error instanceof DaemonRefusal && operation.error.detail?.recovery === "folder";
   const act = () => {
@@ -103,12 +103,21 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
       below={asks ? <Ask confirm="Update Codex" harmless onConfirm={act} onCancel={() => app.apps.clear(name)}>{note ? `The older Codex is in ${note}.` : "Then this computer has one Codex again."}</Ask>
         : spaces.length ? <Ask lead={`Which space should your chats in ${title} use?`} choices={spaces.map(({ space, label }) => ({ value: space, label }))} confirm="Set up chats" harmless onConfirm={chosen => void app.apps.setUpChats(item, chosen)} onCancel={() => app.apps.clear(name)} />
         : failed && older ? <p className="text-muted-foreground break-words">The older Codex is in {older}.</p>
-        : run && pages[name] ? <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5"><p className="min-w-0 flex-1 basis-56">Your browser opened its sign-in page.</p><Button size="sm" variant="outline" onClick={() => app.apps.openPage(name)}>Open it again</Button></div> : undefined}>
+        : run && pages[name] ? <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5"><p className="min-w-0 flex-1 basis-56">Your browser opened its sign-in page.</p><Button size="sm" variant="outline" onClick={() => app.apps.openPage(name)}>Open it again</Button></div>
+        : !operation && obstacle?.setting ? (
+          <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
+            <div className="min-w-0 flex-1 basis-56 space-y-1">
+              <p>{obstacle.reason}</p>
+              <p className="text-muted-foreground">Developer Mode allows more than Cotal needs, and your organization may block this setting. Opening Settings changes nothing.</p>
+            </div>
+            <Button size="sm" aria-label={`Open Windows Settings: ${title}`} onClick={() => app.apps.openDeveloperSettings()}>Open Windows Settings</Button>
+          </div>
+        ) : undefined}>
       <div className="flex items-start gap-1.5">
         <Mark tone={TONES[tone]!} className="mt-0.5" />
         <div className="min-w-0">
           {finished && <p className="text-foreground">{finished}</p>}
-          {[text, copy, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line}>{line}</p>)}
+          {[text, copy, obstacle?.setting ? undefined : obstacle?.reason, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line}>{line}</p>)}
           <OwnChats item={item} />
         </div>
       </div>

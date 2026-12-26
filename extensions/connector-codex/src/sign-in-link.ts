@@ -7,10 +7,12 @@ import { spawnSync } from "node:child_process";
 import { statSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve, sep, win32 } from "node:path";
+import type { LaunchObstacle } from "@cotal-ai/core";
 
 const NEEDS_DEVELOPER_MODE =
   "Codex agents can't run on this computer yet. Windows doesn't let this account make the link they need for the sign-in. " +
   "It allows that when Developer Mode is on, a setting for the whole computer that an administrator can change in Windows Settings.";
+const UNCLEAR = "Cotal couldn't check whether Windows lets Codex agents use your sign-in. The next agent you start shows it.";
 const CURRENT_VERSION = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion", UNLOCK = `${CURRENT_VERSION}\\AppModelUnlock`;
 
 /** The person's Codex folder, as this process finds it. */
@@ -75,19 +77,33 @@ function holdsLinkRight(): boolean | undefined {
   return rights.includes("SeCreateSymbolicLinkPrivilege");
 }
 
-/** True only when Windows itself said that this account can't make a link. */
-const linksRefused = (): boolean => process.platform === "win32" && developerMode() === false && holdsLinkRight() === false;
+/** Whether this account may make a link: no only when Windows itself said so about both, and undefined when it isn't clear. */
+function mayLink(): boolean | undefined {
+  if (process.platform !== "win32") return true;
+  const mode = developerMode();
+  if (mode) return true;
+  const right = holdsLinkRight();
+  return right || (mode === false ? right : undefined);
+}
 
-/** Why an agent that this process starts can't get its link, or undefined. It reads and changes nothing. Undefined says only that
- *  it isn't sure, and is no permission: {@link linkSignIn} then finds out. */
-export function signInLinkRefusal(): string | undefined {
-  if (process.platform !== "win32" || !linksTheSame()) return undefined;
+/** What keeps the agents that this account starts here from the sign-in found here, or undefined when nothing is known to. It reads
+ *  and changes nothing, and is no permission: {@link linkSignIn} still finds out. */
+export function signInLinkObstacle(): LaunchObstacle | undefined {
+  if (process.platform !== "win32") return undefined;
   try {
     if (!isThere(signInOf(operatorCodexHome()))) return undefined;
   } catch {
-    return undefined;
+    return { reason: UNCLEAR };
   }
-  return linksRefused() ? NEEDS_DEVELOPER_MODE : undefined;
+  const may = mayLink();
+  if (may) return undefined;
+  return may === false && linksTheSame() ? { reason: NEEDS_DEVELOPER_MODE, setting: "windows-developer-mode" } : { reason: UNCLEAR };
+}
+
+/** Why an agent that this process starts can't get its link, or undefined when that isn't certain. */
+export function signInLinkRefusal(): string | undefined {
+  const found = linksTheSame() ? signInLinkObstacle() : undefined;
+  return found?.setting && found.reason;
 }
 
 /** Link the sign-in in `operatorHome` into `agentHome`. Without a sign-in there is nothing to link, and Codex says so itself. */
@@ -103,7 +119,7 @@ export function linkSignIn(operatorHome: string, agentHome: string): void {
   try {
     symlinkSync(signIn, signInOf(agentHome));
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EPERM" && linksRefused()) throw new Error(NEEDS_DEVELOPER_MODE, { cause: e });
+    if ((e as NodeJS.ErrnoException).code === "EPERM" && mayLink() === false) throw new Error(NEEDS_DEVELOPER_MODE, { cause: e });
     throw new Error(`Cotal couldn't link your Codex sign-in into this agent's own Codex folder: ${(e as Error).message}`, { cause: e });
   }
 }

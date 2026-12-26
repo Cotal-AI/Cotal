@@ -9,7 +9,7 @@ import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
-import { registry, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
+import { registry, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller, type LaunchObstacle } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
 import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findAgentProgram, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection, type AgentProgramSearch } from "@cotal-ai/workspace";
@@ -45,6 +45,8 @@ export interface AgentApp {
   readonly unread?: string;
   /** No agent of this kind can start in a space on this system: never, or only in a terminal that the person starts it in. */
   readonly unmanaged?: "never" | "terminal";
+  /** What the connector says keeps its agents from starting on this computer. */
+  readonly obstacle?: LaunchObstacle;
   /** The maker's installer for this system: where it downloads from, and the executables it needs
    *  that PATH does not find yet. */
   readonly install?: { readonly source: string; readonly needs?: readonly string[] };
@@ -283,6 +285,16 @@ async function chatsOf(app: Declared, resolvedPath: string): Promise<AgentApp["c
   } catch { return { title: "Set up chats" }; }
 }
 
+/** What the connector itself says is in the way of its agents here. Its package is loaded by now where it has a setup for the person's
+ *  own chats. It is not loaded for this alone. */
+function obstacleOf(app: Declared): LaunchObstacle | undefined {
+  const connector = registry.all().find(ext => ext.kind === "connector" && ext.name === app.name) as Connector | undefined;
+  try {
+    const found = connector?.launchObstacle?.();
+    return typeof found?.reason === "string" ? { reason: found.reason, ...(found.setting === "windows-developer-mode" ? { setting: found.setting } : {}) } : undefined;
+  } catch { return undefined; }
+}
+
 async function row(app: Declared, path: string, verifiedCodexVersion?: string): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
   const selected = codexSelection(app, app.requires[0]!);
@@ -308,8 +320,8 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
     selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(executable, path),
     signedIn(app, path),
   ]);
-  const chats = await chatsOf(app, path);
-  return { ...base, ...(desktopApp ? { desktopApp } : {}), ...(version ? { version } : {}), ...(chats ? { chats } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
+  const chats = await chatsOf(app, path), obstacle = obstacleOf(app);
+  return { ...base, ...(desktopApp ? { desktopApp } : {}), ...(version ? { version } : {}), ...(chats ? { chats } : {}), ...(obstacle ? { obstacle } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
 }
 
 function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined): installer is HarnessInstaller {

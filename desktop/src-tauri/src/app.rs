@@ -509,6 +509,21 @@ fn open_codex_recovery() -> Result<(), String> {
     Err("This Codex recovery action is unavailable.".into())
 }
 
+/// The page of Windows Settings with Developer Mode. The address is fixed, and opening it changes nothing.
+#[tauri::command]
+#[cfg(windows)]
+fn open_developer_settings(app: AppHandle) -> Result<(), String> {
+    app.opener()
+        .open_url("ms-settings:developers", None::<&str>)
+        .map_err(|_| "Windows Settings couldn't be opened. Open it yourself and search for Developer Mode.".into())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+fn open_developer_settings() -> Result<(), String> {
+    Err("Only Windows has this setting.".into())
+}
+
 #[tauri::command]
 fn set_update_notice(app: AppHandle, version: Option<String>) -> Result<(), String> {
     if let Some(value) = &version { if value.len() > 64 || !value.bytes().all(|c| c.is_ascii_digit() || c == b'.') { return Err("Invalid update version.".into()); } }
@@ -633,6 +648,7 @@ pub fn run() {
             app_version,
             open_browser,
             open_codex_recovery,
+            open_developer_settings,
             set_connection_state,
             first_paint,
             crate::native_presence::desktop_presence,

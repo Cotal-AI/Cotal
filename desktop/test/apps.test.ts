@@ -556,6 +556,25 @@ test("the question about an older Codex stays until something says that its fold
   assert.deepEqual([it.sent("agent-app-install").length, it.sent("agent-apps").at(-1), apps.get().replace.codex, it.state("app:codex")], [sent, { op: "agent-apps" }, undefined, undefined], "the folder is gone, so it looks, and the row offers Install");
 });
 
+test("Windows Settings open on the one page, change nothing here, and coming back reads the list again", async context => {
+  const blocked = { ...codex, state: "signed-in" as const, obstacle: { reason: "Windows doesn't let this account make the link.", setting: "windows-developer-mode" as const } };
+  const it = await open(context, blocked), { apps } = it.app;
+  it.app.open("apps");
+  await settle();
+  const sent = it.asked.length;
+  apps.openDeveloperSettings();
+  await settle();
+  assert.deepEqual([it.called("open_developer_settings"), it.asked.length, it.state("app:codex")], [[{}], sent, undefined], "it takes no argument, sends no request and holds up nothing");
+  it.replies["agent-apps"] = list({ ...codex, state: "signed-in" });
+  it.app.focused();
+  await settle();
+  assert.deepEqual([appStatus(row(it, "codex")!, "win32").tone, it.sent("agent-apps").at(-1)], ["ready", { op: "agent-apps" }]);
+  it.commands.open_developer_settings = () => { throw "Windows Settings couldn't be opened."; };
+  apps.openDeveloperSettings();
+  await settle();
+  assert.deepEqual(it.app.window.get().notices.map(({ text, problem }) => [text, problem]), [["Windows Settings couldn't be opened.", true]]);
+});
+
 test("coming back to the window reads the list again", async context => {
   const it = await open(context, claude), before = it.sent("agent-apps").length;
   it.app.focused();

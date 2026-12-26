@@ -83,6 +83,9 @@ Declare only the features your connector implements:
 - Implement `launchUnavailable(opts)` to return a host-specific refusal, or `undefined` when the launch is supported.
   Take no action and write nothing. A defined `opts.cwd` means a supervised Manager launch.
   `buildLaunch` must refuse the same conditions even if the caller skips preflight.
+- Implement `launchObstacle()` when something on the computer can keep every agent of this type from starting, whatever the launch asks for.
+  An app shows its `reason` before the person starts an agent. Name the `setting` only when the system itself said that it is in the way. Without it, the app says that nobody could tell.
+  It reads for the current account and changes nothing. No answer is no permission, so `launchUnavailable` and `buildLaunch` still decide.
 - Declare `install` so the desktop app can install what `requires` names for the person.
   It is data: the application's `title` and `maker`, and for each of `darwin`, `linux` and `win32` the maker's https installer `script`, the `shell` a POSIX script is piped to, documented `env` for a run without a terminal, the `binDir` it installs into (`~/…` with folder names made of letters, digits, `.`, `_` and `-`, or `%LOCALAPPDATA%\…`, `%APPDATA%\…`, `%USERPROFILE%\…`) and any executables it `needs` first.
   Add `signIn` with a `status` command that exits 0 when signed in and a `login` command that signs in through the browser, each starting with an executable from `requires`.
