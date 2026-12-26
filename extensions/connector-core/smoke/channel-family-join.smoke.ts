@@ -12,7 +12,7 @@
  * Run: `pnpm smoke:channel-family:join`
  */
 import { declaredChannelAccess } from "@cotal-ai/core";
-import type { MeshAgent } from "../src/agent.js";
+import { MeshAgent } from "../src/agent.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import type { AgentConfig } from "../src/config.js";
 
@@ -95,6 +95,24 @@ const agentFor = (result: JoinResult): MeshAgent =>
 {
   const r = await join.run(agentFor({ joined: true, backfilled: 0, durable: true }), cfg, { channel: "ops" });
   check("a concrete durable channel keeps its own headline", r.text.startsWith("Joined #ops (durable backstop active"), r.text);
+}
+
+{
+  // A channel joined again replays a post the agent has read, and its inbox does not take that post again.
+  const agent = new MeshAgent({ ...cfg, servers: "nats://127.0.0.1:1" });
+  const ops = (historical: boolean): void => {
+    agent.ep.emit("message", {
+      id: "m1", ts: 1, space: cfg.space, from: { id: "bob", name: "bob" }, channel: "ops", parts: [{ kind: "text", text: "ready" }],
+    }, { ack: () => {}, nak: () => {}, durable: false }, { kind: "channel", historical });
+  };
+  ops(false);
+  const read = agent.drainInbox();
+  (agent as unknown as { _connected: boolean })._connected = true;
+  (agent.ep as unknown as { joinChannel: unknown }).joinChannel = async () => { ops(true); return { joined: true, backfilled: 1, durable: true }; };
+  const r = await join.run(agent, cfg, { channel: "ops" });
+  check("a post read before the channel was joined again stays out of the inbox, and the reply says so",
+    read.length === 1 && agent.inboxCount() === 0 && r.text.includes("Backfilled 1 earlier message (") && r.text.includes("Posts you already read are not put in your inbox again."),
+    { read: read.length, inbox: agent.inboxCount(), text: r.text });
 }
 
 calls.length = 0;

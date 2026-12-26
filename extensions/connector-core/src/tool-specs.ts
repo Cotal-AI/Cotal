@@ -953,7 +953,7 @@ export function cotalToolSpecs(
           const info = renderChannelInfo(channel, agent.channelInfo(channel), isolated);
           const caught =
             r.backfilled > 0
-              ? `\nBackfilled ${r.backfilled} earlier message${r.backfilled === 1 ? "" : "s"} into your inbox (marked "history" — they pre-date your join; read with cotal_inbox).`
+              ? `\nBackfilled ${r.backfilled} earlier message${r.backfilled === 1 ? "" : "s"} (marked "history" — they pre-date your join; read with cotal_inbox). Posts you already read are not put in your inbox again.`
               : "";
           // Delivery-state surface (SPEC §7): `durable:true` = a Plane-3 durable backstop is active
           // (offline posts replay on your next turn). `durable:false` with a `reason` = a backstop was
