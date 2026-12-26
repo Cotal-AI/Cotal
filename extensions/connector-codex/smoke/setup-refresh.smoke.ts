@@ -40,7 +40,7 @@ for (const method of ["statSync", "lstatSync", "accessSync"]) {
   const original = fs[method];
   fs[method] = (file, ...args) => original(map(file), ...args);
 }
-for (const method of ["spawnSync", "execFile"]) {
+for (const method of ["spawn", "spawnSync", "execFile"]) {
   const original = cp[method];
   cp[method] = (file, ...args) => original(map(file), ...args);
 }
@@ -128,7 +128,7 @@ function runSetupCase(root: string, platform: keyof typeof desktopPaths | "path"
     if (platform !== "path") {
       const status = run(alias, [cli, "status", "--space", "desktop-fixture", "--plain", "--verbose"], setupPath);
       assert.equal(status.status, 0, `${status.stdout}\n${status.stderr}`);
-      assert.match(status.stdout, /^\s*codex\b[^\n]*codex not on PATH/m);
+      assert.match(status.stdout, /^\s*codex\b[^\n]*codex from the ChatGPT app/m);
       assert.match(status.stdout, /Codex plugin[^\n]*current/);
     }
     const replacement = join(dirname(physical), "node-next");
@@ -249,10 +249,16 @@ function desktopFixture(root: string, runtime: string) {
     { FIXTURE_ACTION: operation, FIXTURE_CLI: cli, FIXTURE_CONTEXT: JSON.stringify(context), ...patch });
     return JSON.parse(output);
   };
+  // The row of the agents Cotal starts. They run the app's Codex with the person's own profile, so its plugin rows and its calls
+  // are none of the app's.
+  const managedCalls = join(root, "managed-calls.jsonl");
   const managedRow = () => {
-    const frames = run([cli, "daemon", "desktop"], "", '{"op":"agent-apps"}\n').trim().split("\n").map(line => JSON.parse(line));
+    const frames = run([cli, "daemon", "desktop"], "", '{"op":"agent-apps"}\n', { FIXTURE_CALLS: managedCalls }).trim().split("\n").map(line => JSON.parse(line));
     assert.equal(frames.at(-1).ok, true, JSON.stringify(frames));
-    return frames.at(-1).result.apps.find((row: { name: string }) => row.name === "codex");
+    const { chats: _plugin, ...row } = frames.at(-1).result.apps.find((app: { name: string }) => app.name === "codex");
+    assert.equal(row.missing, undefined, "without a command on PATH, Cotal's agents have the app's Codex");
+    assert.ok(existsSync(managedCalls), "and their row comes from asking it");
+    return row;
   };
   const installEngine = () => writeFileSync(engine, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(runner)} "$@"\n`, { mode: 0o700 });
   return { home, profile, ambient, installEngine, config, calls, unrelated, cotalHome: env.COTAL_HOME, inspect, managedRow };
@@ -268,8 +274,6 @@ function checkDesktopIntegration(root: string, runtime: string): void {
   renameSync(join(root, "moved-app"), app);
   installEngine();
   const codexBefore = managedRow();
-  assert.deepEqual(codexBefore.missing, ["codex"]);
-  assert.equal(codexBefore.state, "missing");
   const unavailable = { state: "unknown", reason: "profile-unavailable" };
   for (const invalid of ["", "relative", config]) {
     assert.deepEqual(inspect("status", "", { profile: invalid }), unavailable);
@@ -326,7 +330,6 @@ function checkDesktopFirstUse(root: string, runtime: string): void {
   const { profile, installEngine, calls, cotalHome, inspect, managedRow } = desktopFixture(root, runtime);
   installEngine();
   const before = managedRow();
-  assert.deepEqual(before.missing, ["codex"]);
   // A usable bundled engine is visible, but the GUI has not created the selected profile yet.
   assert.deepEqual(inspect("status", "", { profile }), { state: "not-connected" });
   const beforeCalls = readFileSync(calls);
