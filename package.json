@@ -1494,6 +1494,7 @@
     "smoke:daemon-damaged-update-recovery": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-damaged-update-recovery.smoke.ts",
     "smoke:manager-preset:live": "tsx bin/smoke/manager-preset-live.smoke.ts",
     "smoke:service-commands": "tsx bin/smoke/service-commands.smoke.ts",
+    "smoke:service-scope": "tsx implementations/cli/smoke/service-scope.smoke.ts",
     "smoke:service-commands:live": "tsx bin/smoke/service-commands-live.smoke.ts",
     "smoke:service-install-refusal": "tsx bin/smoke/service-install-refusal.smoke.ts",
     "smoke:service-private-store": "tsx bin/smoke/service-private-store.smoke.ts",
