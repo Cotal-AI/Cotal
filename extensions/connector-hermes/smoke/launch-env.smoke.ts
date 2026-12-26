@@ -553,7 +553,8 @@ console.log(
 
 // ---- the launcher's stop: the control socket's directory goes only once the gateway is gone -----
 // Drives the real launcher (src/launch.ts) with an adopted profile and a stand-in `uv` whose
-// gateway ignores SIGTERM, so the stop has to kill its process tree, which needs `ps`.
+// gateway ignores SIGTERM, so the stop has to kill its process tree, which needs `ps`. It runs for 30 s,
+// twice as long as `stopRun` waits, so a gateway that is gone was ended by the stop.
 const launcher = fileURLToPath(new URL("../src/launch.ts", import.meta.url));
 const stopRoot = mkdtempSync(join(tmpdir(), "cotal-hermes-stop-"));
 const bin = join(stopRoot, "bin");
@@ -562,7 +563,7 @@ const home = join(stopRoot, "home");
 for (const d of [bin, noPs, home]) mkdirSync(d);
 writeFileSync(
   join(bin, "uv"),
-  "#!/bin/sh\ncase \"$*\" in\n  *\"python -c\"*) echo 0.19.0 ;;\n  *\"gateway run\"*) trap '' TERM; echo $$ > \"$FAKE_GW_PID\"; i=0; while [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done ;;\n  *) exit 2 ;;\nesac\n",
+  "#!/bin/sh\ncase \"$*\" in\n  *\"python -c\"*) echo 0.19.0 ;;\n  *\"gateway run\"*) trap '' TERM; echo $$ > \"$FAKE_GW_PID\"; i=0; while [ $i -lt 120 ]; do sleep 0.25; i=$((i+1)); done ;;\n  *) exit 2 ;;\nesac\n",
   { mode: 0o755 },
 );
 // Stops the launcher as soon as its gateway runs, while the call that started the gateway has not returned yet.
