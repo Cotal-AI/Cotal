@@ -1,5 +1,10 @@
 # Upgrading a running deployment
 
+## Restarting sign-in
+
+Where `--callout-only` is supported, start the new replica and wait for it to answer broker connects before stopping the old one; a connect already assigned to the old replica may need to retry.
+The full sign-in service restarts in place: on an isolated Linux test, `0.235.0` returned the first successful exchange about 1.4 seconds after the stop signal.
+
 ## Files an agent may send in 0.227.0
 
 From 0.227.0 on, `cotal_artifact_send` also takes files from the folder a manager started the agent in.
