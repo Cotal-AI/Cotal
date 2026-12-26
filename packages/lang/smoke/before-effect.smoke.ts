@@ -108,6 +108,7 @@ const A = 'await sleep("1s", { name: "a0" }); await spawn("ops", { name: "a1" })
 const B = 'await sleep("1s", { name: "b0" }); await sleep("1s", { name: "b1" });';
 const SCOPES = {
   parallel: `await parallel({ a: async () => { ${A} }, b: async () => { ${B} }, c: async () => { ${C} } }, { name: "s" });`,
+  race: `await race({ a: async () => { ${A} }, b: async () => { ${B} }, c: async () => { ${C} } }, { name: "s" });`,
   fanOut: `await fanOut(["a", "b", "c"], async (x) => { if (x === "a") { ${A} } else if (x === "b") { ${B} } else { ${C} } }, { name: "s", key: (x) => x });`,
 };
 type Closure = (...args: unknown[]) => Promise<unknown>;
@@ -137,7 +138,7 @@ async function rejections(scope: keyof typeof SCOPES, how: "released" | "held", 
   } };
   const evaluate = (module: string) => (ctx: EngineCtx) => (runInThisContext(module) as (ctx: EngineCtx) => () => Promise<unknown>)({ ...ctx,
     effect: (name, args, site) => {
-      if (name === "parallel") for (const [k, body] of Object.entries(args[0] as Record<string, Closure>)) (args[0] as Record<string, Closure>)[k] = watch(k, body);
+      if (name === "parallel" || name === "race") for (const [k, body] of Object.entries(args[0] as Record<string, Closure>)) (args[0] as Record<string, Closure>)[k] = watch(k, body);
       if (name !== "fanOut") return ctx.effect(name, args, site);
       const body = args[1] as () => Promise<Closure>;
       return ctx.effect(name, [args[0], async () => { const each = await body(); return (x: unknown, i: unknown) => watch(String(x), each)(x, i); }, ...args.slice(2)], site);
@@ -204,13 +205,60 @@ for (const version of ["1", "2"] as const) {
   check(`${v}: an empty reason is a reason too, and stays empty`, empty.error?.name === "RunReleased" && empty.error.message.endsWith("next effect: "), empty.error);
 }
 
-for (const scope of ["parallel", "fanOut"] as const) for (const how of ["released", "held"] as const) for (const b1 of ["pending", "refused"] as const) {
+for (const scope of ["parallel", "race", "fanOut"] as const) for (const how of ["released", "held"] as const) for (const b1 of ["pending", "refused"] as const) {
   const { order, ended, slept } = await rejections(scope, how, b1);
   const seen = order.map(([branch, e]) => `${branch} ${e.name}${e instanceof JournalAppendRejected ? ` ${e.stepKey.split("/").at(-1)} ${e.state} ${e.status}` : ""}`);
   const rows = ["b JournalAppendRejected sleep:b1#0 pending undefined", "c JournalAppendRejected sleep:c0#0 settled ok"];
   if (b1 === "refused") rows.splice(0, 2, rows[1]!, "b JournalAppendRejected sleep:b1#0 settled refused");
   check(`${scope}: with a branch ${how} first, a second effect ${b1 === "pending" ? "that never started" : "its host refused"} and a finished one, the run ends with the finished one's row`,
     seen.join(", ") === [`a ${how === "held" ? "RunHeld" : "RunReleased"}`, ...rows].join(", ") && slept === (b1 === "pending" ? 3 : 4) && ended === order.find(([branch]) => branch === "c")?.[1], [seen, slept, String(ended)]);
+}
+
+/** Runs `source` on the engine in this process with that store, and answers what it ended with and how many sleeps started. */
+async function ending(runId: string, source: string, append: (e: JournalEntry) => Promise<void>): Promise<{ ended: unknown; slept: number }> {
+  let slept = 0;
+  class Handler extends SimHandler { override sleep(...args: Parameters<SimHandler["sleep"]>) { slept++; return super.sleep(...args); } }
+  try { await runOnEngine(source, transform(source).module, { runId, handler: new Handler({}), evaluate: (module) => runInThisContext(module) as never, journal: new Journal({ run: runId, entries: [], store: { append } }) }); }
+  catch (ended) { return { ended, slept }; }
+  return { ended: undefined, slept };
+}
+const isFinished = (e: unknown) => e instanceof JournalAppendRejected && e.stepKey.endsWith("/sleep:c0#0") && e.status === "ok";
+
+/** `a` wins while the first row of `b1` and the last row of `c0`, which is done, are on their way. So `b1` is cancelled before it
+ *  starts, and the store refuses that row and the one of `c0`. */
+for (const branches of [["b", "c"], ["c", "b"]]) {
+  const body: Record<string, string> = { b: B, c: C }, rows: string[] = [];
+  let won = (): void => {};
+  const aWon = new Promise<void>((resolve) => { won = () => void setImmediate(resolve); });
+  const source = `await race({ ${branches.map((k) => `${k}: async () => { ${body[k]} }`).join(", ")}, a: async () => { await sleep("2s", { name: "a0" }); } }, { name: "s" });`;
+  const { ended, slept } = await ending(`race-cancelled-${branches.join("")}`, source, async (e) => {
+    if (e.name === "a0" && e.state === "settled") won();
+    if (e.name !== "b1" && !(e.name === "c0" && e.state === "settled")) return;
+    await aWon;
+    if (e.state === "pending") return;
+    rows.push(`${e.name} ${e.status}`);
+    throw new Error(`the store refused the row of ${e.name}`);
+  });
+  check(`race: with ${branches.join(" before ")}, a finished step's refused row is named, not the one of a step the winner cancelled before it started`,
+    rows.sort().join() === "b1 cancelled,c0 ok" && slept === 3 && isFinished(ended), [rows, slept, String(ended)]);
+}
+
+/** The store refuses the first row of `b1`, which never starts, and only then the last row of `c0`, which is done. */
+for (const [scope, source] of [
+  ["parallel", `await parallel({ b: async () => { ${B} }, c: async () => { ${C} } }, { name: "s" });`],
+  ["fanOut", `await fanOut(["b", "c"], async (x) => { if (x === "b") { ${B} } else { ${C} } }, { name: "s", key: (x) => x });`],
+] as const) {
+  const rows: string[] = [];
+  let next = (): void => {};
+  const bEnded = new Promise<void>((resolve) => { next = () => void setImmediate(resolve); });
+  const { ended, slept } = await ending(`${scope}-row-first`, source, async (e) => {
+    if (e.name !== "b1" && !(e.name === "c0" && e.state === "settled")) return;
+    if (e.name === "b1") next(); else await bEnded;
+    rows.push(`${e.name} ${e.state}`);
+    throw new Error(`the store refused the row of ${e.name}`);
+  });
+  check(`${scope}: a finished step's refused row is named, not the one refused before it of a step that never started`,
+    rows.join() === "b1 pending,c0 settled" && slept === 2 && isFinished(ended), [rows, slept, String(ended)]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

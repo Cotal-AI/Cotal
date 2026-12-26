@@ -31,7 +31,7 @@
     "micromark-extension-mdxjs": "^3.0.0",
     "micromark-util-decode-string": "^2.0.1",
     "micromark-util-sanitize-uri": "^2.0.1",
-    "next": "^16.4.3",
+    "next": "^16.5.3",
     "next-themes": "^0.4.6",
     "parse5": "^7.3.0",
     "react": "^19.2.0",

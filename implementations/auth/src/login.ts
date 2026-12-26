@@ -186,6 +186,11 @@ export class IdpDeviceApprovalDeniedError extends Error {}
 /** The device approval grant expired without a session. An unanswered provider is a separate failure. */
 export class IdpDeviceCodeExpiredError extends Error {}
 
+/** `idp-sessions.json` or `space-catalogs.json` on this computer can't be read or is damaged. No provider said so. */
+export class SavedAccountsUnreadableError extends Error {
+  constructor(message: string, readonly path?: string) { super(message); }
+}
+
 /** The IdP answered 401 to a cached session: it expired or was revoked there. */
 export class IdpSessionRejectedError extends Error {
   readonly code = "session-rejected";
@@ -707,10 +712,10 @@ function readCatalogsFile(dir: string): CatalogsFile {
   try {
     parsed = JSON.parse(readFileSync(path, "utf8")) as CatalogsFile;
   } catch (e) {
-    throw new Error(`${path}: the space catalog cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal sync\``);
+    throw new SavedAccountsUnreadableError(`${path}: the space catalog cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal sync\``, path);
   }
   if (parsed?.ver !== CATALOG_VER || parsed.accounts === null || typeof parsed.accounts !== "object" || Array.isArray(parsed.accounts))
-    throw new Error(`${path}: malformed or unsupported space catalog cache`);
+    throw new SavedAccountsUnreadableError(`${path}: malformed or unsupported space catalog cache`, path);
   return parsed;
 }
 
@@ -1142,19 +1147,19 @@ function readSessionsFile(dir: string): SessionsFile {
     parsed = JSON.parse(readFileSync(f, "utf8")) as SessionsFile;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ver: SESSIONS_VER, sessions: {} };
-    throw new Error(`${f}: the session cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal login\` again`);
+    throw new SavedAccountsUnreadableError(`${f}: the session cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal login\` again`, f);
   }
   if (parsed === null || typeof parsed !== "object")
-    throw new Error(`${f}: the session cache is not a JSON object - delete it and run \`cotal login\` again`);
+    throw new SavedAccountsUnreadableError(`${f}: the session cache is not a JSON object - delete it and run \`cotal login\` again`, f);
   if (parsed.ver !== SESSIONS_VER)
-    throw new Error(`${f}: unknown version ${String(parsed.ver)} (expected ${SESSIONS_VER}) - refusing to guess at a credential file`);
+    throw new SavedAccountsUnreadableError(`${f}: unknown version ${String(parsed.ver)} (expected ${SESSIONS_VER}) - refusing to guess at a credential file`, f);
   if (parsed.sessions === null || typeof parsed.sessions !== "object" || Array.isArray(parsed.sessions))
-    throw new Error(`${f}: malformed sessions map`);
+    throw new SavedAccountsUnreadableError(`${f}: malformed sessions map`, f);
   for (const [idp, session] of Object.entries(parsed.sessions)) {
-    if (normalizeIdpUrl(idp) !== idp || !session || typeof session !== "object" || Array.isArray(session)
+    if (!checkIdpUrl(idp).ok || normalizeIdpUrl(idp) !== idp || !session || typeof session !== "object" || Array.isArray(session)
       || typeof session.token !== "string" || !session.token
       || typeof session.expiresAt !== "number" || !Number.isFinite(session.expiresAt))
-      throw new Error(`${f}: malformed session record`);
+      throw new SavedAccountsUnreadableError(`${f}: malformed session record`, f);
   }
   return parsed;
 }

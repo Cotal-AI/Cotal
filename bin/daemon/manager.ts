@@ -309,10 +309,15 @@ function managerLaunchEnv(version: string): NodeJS.ProcessEnv {
   return env;
 }
 
+/** False while the saved sign-ins can't be read: nobody knows then that one is missing. */
+function signInMissing(home: string, idpUrl: string): boolean {
+  try { return !loadIdpSession(home, idpUrl); } catch { return false; }
+}
+
 function cleanupRemedyForSpace(home: string, space: string, instanceId: string | undefined, idpUrl?: string): string {
   const entry = findMesh(space);
   const idp = idpUrl ?? entry?.userAuth?.idp.url;
-  if (idp && !loadIdpSession(home, idp)) {
+  if (idp && signInMissing(home, idp)) {
     return `run \`${loginRecoveryCommand(idp)}\`, then retry \`cotal daemon service-disconnect --space ${space}\``;
   }
   if (!entry) {

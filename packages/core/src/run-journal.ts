@@ -62,11 +62,12 @@
  * fence that fails open when misconfigured is worse than one coordinate less addressable.
  */
 import { randomBytes } from "node:crypto";
-import { jetstream, jetstreamManager, type ConsumerInfo, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, type ConsumerInfo, type ConsumerMessages, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import { headers as natsHeaders, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { wfjStreamName, wfjSubject, runJournalConsumerConfig } from "./endpoint-binding.js";
 import { isCasLoss } from "./endpoint-records.js";
 import { isConsumerAlreadyExists, isConsumerNotFound } from "./jetstream-missing.js";
+import { pullWindow } from "./pull-window.js";
 
 /**
  * The successor's first act, and the only record the runtime layer writes that is not a step.
@@ -390,9 +391,17 @@ async function dropReplayConsumer(jsm: JetStreamManager, stream: string, durable
   }
 }
 
-/** How long the broker holds a replay's pull open, and the client's grace on top of it. */
+/** How long the broker holds a replay's pull open, and how long a replay waits for its next record. */
 const REPLAY_FETCH_EXPIRES_MS = 15_000;
-const REPLAY_FETCH_GRACE_MS = 5_000;
+const REPLAY_SILENCE_MS = 20_000;
+
+/** How many pulls one replay keeps open, and the bytes each may bring. The broker queues what a pull asks
+ *  for on the connection at once and cuts off a connection that cannot read its queue in time, so a replay
+ *  is bounded by bytes. A record that is larger is pulled alone, and each pull may do that at the same time.
+ *  The client puts at most 100 records on a pull by bytes. A drive reads its journal at every effect, so
+ *  several are open together and a long journal of short records takes few round trips. */
+const REPLAY_PULLS = 4;
+const REPLAY_PULL_BYTES = 1024 * 1024;
 
 /** The replays still queued on one durable name, keyed `<stream>/<durable>`. */
 const replaysOnDurable = new Map<string, Promise<void>>();
@@ -510,26 +519,68 @@ async function readReplay(
   // The CACHED info from the create, so the count is the one this consumer was born with rather
   // than a second round trip that a concurrent append could have moved under us.
   const pending = (await consumer.info(true)).num_pending;
-  const records: StoredRunJournalRecord[] = [];
-  if (pending === 0) return { records, lastSeq: 0 };
-  const iter = await consumer.fetch({ max_messages: pending, expires: REPLAY_FETCH_EXPIRES_MS });
-  // `expires` is the broker's. The client stops watching for missed heartbeats while its connection
-  // is down, so a fetch that began on a link that then dropped would wait for as long as the outage
-  // lasts. `stop` with an error rejects the loop below; `close` would end it as a short replay.
+  if (pending === 0) return { records: [], lastSeq: 0 };
+  // By stream position, so a record that the broker delivers again takes its own place and no other.
+  const stored = new Map<number, StoredRunJournalRecord>();
+  // The delivery numbers that arrived ahead of a missing one, the last number before the first missing one,
+  // and the lowest number that proves a hole in the journal.
+  const arrived = new Set<number>();
+  let through = 0, proof = Infinity;
+  const open = new Set<ConsumerMessages>();
+  // A pull may still be opening when the reading ends, so it is stopped once it is open.
+  let over: { error?: Error } | undefined;
+  const stopAll = (error?: Error) => { over ??= { error }; for (const iter of open) iter.stop(error); };
+  // Only silence ends a read that is not whole. The client stops watching for missed heartbeats while its
+  // connection is down, so a pull that began on a link that then dropped would wait for as long as the
+  // outage lasts. The time starts again with every new record of this read, so a slow link that delivers may
+  // take longer, and a run that goes on appending does not keep a read alive.
+  // Where a hole is proven by then, the read says so. Which record is gone may not be known.
   const deadline = setTimeout(
-    () => iter.stop(new TimeoutError()),
-    REPLAY_FETCH_EXPIRES_MS + REPLAY_FETCH_GRACE_MS,
+    () => stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError()),
+    REPLAY_SILENCE_MS,
   );
-  try {
-    for await (const m of iter) {
-      records.push({ seq: m.seq, record: parseRunJournalRecord(m.json(), subject) });
-      m.ack();
-      if (records.length >= pending) break;
+  const read = async (): Promise<void> => {
+    while (!over) {
+      const mine: ConsumerMessages[] = [];
+      try {
+        const window = pullWindow({ info: undefined }, consumer, Infinity, REPLAY_FETCH_EXPIRES_MS,
+          (iter) => { mine.push(iter); open.add(iter); if (over) iter.stop(over.error); }, REPLAY_PULL_BYTES);
+        for await (const m of window) {
+          m.ack();
+          const delivery = m.info.deliverySequence;
+          if (delivery <= pending) arrived.add(delivery);
+          while (arrived.delete(through + 1)) through++;
+          if (!stored.has(m.seq)) {
+            const record = parseRunJournalRecord(m.json(), subject);
+            // The records that were counted are the first ones the broker delivers, and in a whole journal they
+            // are numbered below the count. One numbered higher that comes later was appended since. One that
+            // comes among the first proves that a record before it is gone. The numbering check below says
+            // which, so the read goes on until every delivery before the proof has arrived. A delivery that
+            // went to another reader comes again under a later number, and then the read has all it counted.
+            // Where deliveries were repeated, the proof can come too late to be told from an append. Then the
+            // silence ends this read, and the next one decides.
+            if (record.n < pending || delivery <= pending) {
+              deadline.refresh();
+              stored.set(m.seq, { seq: m.seq, record });
+              if (record.n >= pending) proof = Math.min(proof, delivery);
+            }
+          }
+          if (stored.size >= pending || through >= proof) return stopAll();
+        }
+      } finally {
+        for (const iter of mine) open.delete(iter);
+      }
     }
+  };
+  try {
+    await Promise.all(Array.from({ length: REPLAY_PULLS }, read));
   } finally {
     clearTimeout(deadline);
+    stopAll();
   }
-  if (records.length !== pending) throw new RunJournalReplayIncomplete(runId, pending, records.length);
+  if (over?.error) throw over.error;
+  // Each record went to one of the pulls, so the order they arrived in is not the order of the journal.
+  const records = [...stored.values()].sort((a, b) => a.seq - b.seq);
   // A count is only self-consistency: it says the consumer delivered what it promised, not that what
   // it promised is the whole run. The CHAIN is the integrity check — every record carries its
   // ordinal, so `records[i].n === i` fails on a short front (a purge that retired the run, a
@@ -541,6 +592,7 @@ async function readReplay(
       throw new RunJournalPrefixTruncated(runId, records[i]!.seq, i, records[i]!.record.n);
     }
   }
+  if (records.length !== pending) throw new RunJournalReplayIncomplete(runId, pending, records.length);
   // The chain proves the records are CONSECUTIVE; it does not prove they start where a run starts.
   // A step numbered 0, or an activation that replayed something, is a journal beginning in the
   // middle of a story with its page numbers rewritten — so the genesis anchor stays alongside it.

@@ -1,23 +1,26 @@
 import { spawnSync } from "node:child_process";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { join, resolve } from "node:path";
-import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type LaunchOpts, type LaunchSpec, type SeatModeInfo, type SeatModeOpts } from "@cotal-ai/core";
+import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type FullAccessLaunch, type LaunchOpts, type LaunchSpec, type SeatModeInfo, type SeatModeOpts } from "@cotal-ai/core";
 import { aclEnv, controlEndpoint, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv, npmProgram, stackPluginDirs } from "@cotal-ai/connector-core";
 import { modeSettings } from "./launch-fields.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { STRUCTURED_FLOOR, structuredArgs, structuredVersionRefusal } from "./structured-transport.js";
-import { claudeProfile, folderTrust } from "./structured-trust.js";
+import { claudeProfile, folderRestricts, folderTrust } from "./structured-trust.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { reopenArgs } from "./session-reopen.js";
 import { pinSession } from "./session-state.js";
 
 export const PERMISSION_MODE_ID = "permission-mode";
-/** Full access is not among them: Claude Code asks the person to accept it, and a launch option is not that answer. */
+/** The modes a running seat can be switched between. */
 export const STRUCTURED_PERMISSION_MODES = ["default", "acceptEdits", "auto", "plan"] as const;
+/** Claude Code asks for nothing in it. In a terminal it shows its own warning first. A seat has none, so it only starts
+ *  in this mode where the Manager decided that it may ({@link LaunchOpts.fullAccess}), and none is switched to it later. */
+export const FULL_ACCESS_MODE = "bypassPermissions" as const;
 export const STRUCTURED_PLAN_ENV = "COTAL_CLAUDE_STRUCTURED_PLAN";
-export type ClaudePermissionMode = typeof STRUCTURED_PERMISSION_MODES[number];
+export type ClaudePermissionMode = typeof STRUCTURED_PERMISSION_MODES[number] | typeof FULL_ACCESS_MODE;
 
 export interface StructuredLaunchPlan {
   readonly bin: string;
@@ -39,11 +42,11 @@ export interface StructuredLaunchPlan {
 /** Whether a seat runs without Claude's terminal when its launch does not say. On Windows Claude draws
  *  its startup dialogs in a way a launch cannot answer, so a managed seat there does. A foreground
  *  launch names no managed folder and keeps the person's own terminal. */
-function structuredByDefault(opts: Pick<LaunchOpts, "cwd" | "carried">, platform: NodeJS.Platform): boolean {
+function structuredByDefault(opts: Pick<FullAccessLaunch, "cwd" | "carried">, platform: NodeJS.Platform): boolean {
   return platform === "win32" && opts.cwd !== undefined && opts.carried === undefined;
 }
 
-export function claudeSeatMode(opts: Pick<LaunchOpts, "cwd" | "carried" | "launchOptions">, platform: NodeJS.Platform = process.platform): "interactive" | "structured" {
+export function claudeSeatMode(opts: FullAccessLaunch, platform: NodeJS.Platform = process.platform): "interactive" | "structured" {
   const value = opts.launchOptions?.["seat-mode"];
   if (value === undefined) return structuredByDefault(opts, platform) ? "structured" : "interactive";
   if (value === "interactive" || value === "structured") return value;
@@ -70,14 +73,19 @@ export function claudeSeatModes(opts: SeatModeOpts = {}): readonly SeatModeInfo[
 }
 
 export function readMode(value: unknown): ClaudePermissionMode | undefined {
-  return STRUCTURED_PERMISSION_MODES.find((mode) => mode === value);
+  return [...STRUCTURED_PERMISSION_MODES, FULL_ACCESS_MODE].find((mode) => mode === value);
+}
+
+/** Whether a launch starts without Claude's terminal in the mode where it asks for nothing. */
+export function claudeNeedsFullAccess(opts: FullAccessLaunch, platform: NodeJS.Platform = process.platform): boolean {
+  return opts.launchOptions?.[PERMISSION_MODE_ID] === FULL_ACCESS_MODE && claudeSeatMode(opts, platform) === "structured";
 }
 
 function permission(opts: LaunchOpts): Pick<StructuredLaunchPlan, "permissionMode" | "permissionFallback"> {
   const named = opts.launchOptions?.[PERMISSION_MODE_ID];
   if (opts.askPermissions && named !== undefined) throw new Error("Use askPermissions or a structured Claude Code permission-mode, not both.");
-  if (named === "bypassPermissions") {
-    throw new Error("Claude Code asks you to accept Full access yourself, and this seat has no terminal to ask in. Choose Auto, Ask or Auto-approve edits.");
+  if (named === FULL_ACCESS_MODE && opts.fullAccess !== true) {
+    throw new Error("This computer hasn't allowed Full access for this launch, and the seat has no terminal where Claude Code could ask. Choose Auto, Ask or Auto-approve edits.");
   }
   // A managed terminal seat starts in Auto, so a seat that is structured only because of its system does too.
   const unchosen = named === undefined && !opts.askPermissions && opts.launchOptions?.["seat-mode"] === undefined;
@@ -85,7 +93,8 @@ function permission(opts: LaunchOpts): Pick<StructuredLaunchPlan, "permissionMod
   const modes = STRUCTURED_PERMISSION_MODES.join(", ");
   if (!value) throw new Error(`Structured Claude Code starts in one of these permission modes: ${modes}.`);
   const fixed = opts.fixedOptions?.[PERMISSION_MODE_ID];
-  if (fixed && (!fixed.includes(value) || fixed.some((mode) => !readMode(mode)))) {
+  // A policy names Full access only for a seat that starts in it: nothing switches a seat to it later.
+  if (fixed && (!fixed.includes(value) || fixed.some((mode) => !readMode(mode) || (mode === FULL_ACCESS_MODE && value !== mode)))) {
     throw new Error(`The structured Claude Code permission-mode policy must include its starting mode and name only ${modes}.`);
   }
   return { permissionMode: value, ...(unchosen && (!fixed || fixed.includes("default")) ? { permissionFallback: "default" } : {}) };
@@ -129,6 +138,9 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   const { bin } = qualified;
   const folderSettings = takesFolderSettings(opts.cwd, nativeEnv);
   const { permissionMode, permissionFallback } = permission(opts);
+  if (permissionMode === FULL_ACCESS_MODE && !folderSettings && folderRestricts(opts.cwd, nativeEnv)) {
+    throw new Error("This folder has Claude Code settings that limit what an agent may do. Cotal applies them only after you accept the folder in Claude Code, and Full access doesn't start without them. Open the folder once in Claude Code and accept it, or choose another permission mode.");
+  }
   const args = [...structuredArgs(), "--permission-mode", permissionMode, "--allowedTools", "mcp__cotal__*", "--disallowedTools", "EnterPlanMode,ExitPlanMode",
     "--settings", JSON.stringify({ fastMode: false, ultracode: false, ...modeSettings(opts.modes), ...(opts.reasoningEvents ? { showThinkingSummaries: true } : {}) })];
   if (opts.model) args.push("--model", opts.model);
