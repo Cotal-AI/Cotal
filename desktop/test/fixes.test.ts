@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, planOutcome, planQuestion, readPlan, readSteps, type PlanStep } from "../src/fixes-model.ts";
-import { account, CLOUD, connected, host, refused, settle, started, working } from "./stage.ts";
+import { account, CLOUD, connected, refused, settle, started, working } from "./stage.ts";
 
 const DIGEST = "a".repeat(64);
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
@@ -31,7 +31,7 @@ test("the one button names the change it makes", () => {
     [[step({ consent: "takeover", resumesMove: true })], "Finish the move", "apply"],
     [[step({ consent: "start-stopped" })], "Start background service", "apply"],
     [[step({ step: "space", consent: "remove-old-registration" })], "Remove old registration", "apply"],
-    [[step({ step: "space", consent: "remove-old-registration", finishDisconnect: true })], "Finish removing", "apply"],
+    [[step({ step: "space", consent: "remove-old-registration", finishDisconnect: true })], "Finish turning it off", "apply"],
     [[step({ step: "space", consent: "replace-service-registration" })], "Register again", "apply"],
     [[step()], "Restart background service", "apply"],
     [[step({ step: "space-reconnect" })], "Try again", "apply"],
@@ -109,7 +109,7 @@ test("a change that does more than its button can say is told in full first, als
     [lost("acme"), "Register again", "acme: Close the old request and send a new one."],
     [stale("acme"), "Remove old registration", "acme: Remove the old registration and start the agent host again."],
     [step({ consent: "takeover", resumesMove: true, change: "Finish that move, or put the earlier service back." }), "Finish the move", "Finish that move, or put the earlier service back."],
-    [{ ...stale("acme"), finishDisconnect: true }, "Finish removing", undefined],
+    [{ ...stale("acme"), finishDisconnect: true }, "Finish turning it off", undefined],
     [step({ consent: "start-stopped", change: "Start it." }), "Start background service", undefined],
   ];
   for (const [found, pressed, text] of cases) assert.deepEqual([planButton(plan(found))?.label, planQuestion(plan(found), { pressed })], [pressed, text === undefined ? undefined : [{ text }]]);
@@ -369,7 +369,7 @@ test("a plan that no longer fits is read again and nothing was changed", async c
 /** Only how the window shows them. The service itself makes such changes one after the other. */
 test("two spaces have a fix on its way at the same time, and each row says only its own progress", async context => {
   const lost = (space: string) => connected(space, { observed: "not-requested" });
-  const it = await started(context, working({ account: account([lost("acme"), lost("lab")]), managers: [host("acme"), host("lab")], serviceIdentityRepair: [{ space: "acme" }, { space: "lab" }] }));
+  const it = await started(context, working({ account: account([lost("acme"), lost("lab")]), managers: [], serviceIdentityRepair: [{ space: "acme" }, { space: "lab" }] }));
   it.replies["repair-plan"] = plan(step({ step: "space", consent: "replace-service-registration" }));
   it.replies["repair-apply"] = undefined;
   for (const row of it.app.home.get().rows) { assert.equal(row.fix?.label, "Register again"); void it.app.spaces.fix(row); }

@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { failureOf } from "../src/failures.ts";
 import { accountsHere, spaceRows, type SpaceRow } from "../src/space-rows.ts";
-import { account, agent, CLOUD, connected, host, listed, Lost, nothingSetUp, refused, seats, settle, silent, started, stoppedByYou, working, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, connected, host, listed, Lost, nothingSetUp, refused, seats, settle, silent, started, stoppedByYou, working, NOW, type Stage } from "./stage.ts";
 
 /** What setup says right before it switches a space on. */
 const CONNECTING = { event: "setup-progress", progress: { step: "connect", outcome: "", detail: "" } } as const;
@@ -32,8 +31,8 @@ test("several spaces are added at once, each with its own progress and its own C
   await settle();
   assert.deepEqual(it.sent("setup"), [{ op: "setup", space: "launch", idp: CLOUD }, { op: "setup", space: "lab", idp: CLOUD }]);
   const [launch, lab] = it.asked.filter(item => item.body.op === "setup");
-  lab!.tell({ event: "setup-progress", progress: { step: "manager", outcome: "", detail: "" } });
-  assert.deepEqual([operations.of("space:launch")?.line, operations.of("space:lab")?.line], [undefined, "Starting the agent host…"]);
+  lab!.tell({ event: "setup-progress", progress: { step: "applications", outcome: "", detail: "" } });
+  assert.deepEqual([operations.of("space:launch")?.line, operations.of("space:lab")?.line], [undefined, "Looking for your agent apps…"]);
   operations.end("space:launch");
   await settle();
   assert.deepEqual([launch!.stopped, lab!.stopped], [true, false]);
@@ -76,7 +75,7 @@ test("a Cancel that comes too late says that the space is here, and leaves takin
     await settle();
     assert.deepEqual([it.state("space:launch"), row(it, "launch").group], [undefined, "using"]);
     if (when === "after Cancel") { assert.deepEqual([spaces.get().notes, row(it, "launch").word], [{}, "Reconnecting"]); await it.say(here); }
-    assert.match(spaces.get().notes.launch!, /^It was added before Cancel reached it\./);
+    assert.match(spaces.get().notes.launch!, /^It was turned on before Cancel reached it\./);
     assert.deepEqual([row(it, "launch").word, spaces.get().attempts, spaces.added], ["Working", {}, undefined]);
     assert.ok(it.asked.every(({ body }) => !["space-intent", "service-disconnect"].includes(body.op)), "somebody may have turned it on in the dashboard meanwhile");
   });
@@ -92,7 +91,7 @@ test("a Cancel that comes after setup finished says the same, also in a space wh
   operations.end("space:lab");
   await settle();
   assert.deepEqual([it.state("space:lab"), row(it, "lab").group], [undefined, "using"]);
-  assert.match(spaces.get().notes.lab!, /^It was added before Cancel reached it\./);
+  assert.match(spaces.get().notes.lab!, /^It was turned on before Cancel reached it\./);
 });
 
 test("a Cancel whose end can't be read stays in review, and its button only looks", async context => {
@@ -110,17 +109,13 @@ test("a Cancel whose end can't be read stays in review, and its button only look
   assert.deepEqual([it.sent("setup").length, spaces.get().questions, spaces.get().attempts, row(it, "launch").group], [1, {}, {}, "other"], "nobody is asked to add what they cancelled");
 });
 
-test("what an add still waits for in the space is said, and an agent host that answers is not called missing", async context => {
+test("what else is registered for this computer in a space changes nothing on its row, because agents run without it", async context => {
   const it = await open(context);
-  it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch", { machineService: "approval-pending" })]), managers: [host("acme"), host("launch")] }); return { state: "approval-pending", launchReady: true }; };
+  it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch", { machineService: "approval-pending", lastRefusal: "proposal-expired" })]), managers: [host("acme"), host("launch")] }); return { state: "approval-pending", launchReady: true }; };
   await it.app.spaces.add(row(it, "launch"));
-  assert.deepEqual([row(it, "launch").word, row(it, "launch").text, row(it, "launch").works], ["Working", "Connected. Sharing computer status needs owner approval.", true]);
-  context.mock.timers.reset();
-  const other = await started(context, perSpace(), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; });
-  other.replies["service-status"] = { state: "refused" };
-  other.replies.setup = () => { other.status = perSpace(host("lab")); return { state: "refused", launchReady: true }; };
-  await other.app.spaces.add(row(other, "lab"));
-  assert.deepEqual([row(other, "lab").word, row(other, "lab").note], ["Working", "The space didn't accept this computer's registration, so it can't show this computer's status."]);
+  assert.deepEqual([row(it, "launch").word, row(it, "launch").text, row(it, "launch").fix, row(it, "launch").works], ["Working", "Connected. Agents can run here.", undefined, true]);
+  await it.say(working({ account: account([connected("acme"), connected("launch", { observed: "starting", machineService: "approval-pending", lastRefusal: "proposal-refused" })]), managers: [host("acme"), host("launch", { state: "starting" })] }));
+  assert.deepEqual([row(it, "launch").text, row(it, "launch").fix], ["Connecting…", undefined], "and a start is no question for the space's owner");
 });
 
 test("an add nobody saw the end of stays in review, and is sent again only after a new yes", async context => {
@@ -131,7 +126,7 @@ test("an add nobody saw the end of stays in review, and is sent again only after
   operations.dismiss("space:launch");
   await it.say(working());
   assert.deepEqual([row(it, "launch").group, row(it, "launch").fix?.label], ["review", "Check again"]);
-  assert.match(row(it, "launch").text, /couldn.t confirm whether this space was added/);
+  assert.match(row(it, "launch").text, /couldn.t confirm whether this space is on for this computer/);
   await spaces.fix(row(it, "launch"));
   assert.deepEqual([spaces.get().questions.launch?.kind, it.sent("setup").length, it.state("space:launch")], ["add", 1, undefined], "the service not showing it doesn't mean that nothing is on its way");
   it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch")] }); return { state: "connected" }; };
@@ -194,7 +189,6 @@ test("a yes to add a space once more is for the space that the question was abou
 test("a look never asks about another space or account than the one that was tried, nor while the space says itself how it stands", async context => {
   const SUB = { sub: "ada" }, both = (managers?: unknown[]) => ({ ...perSpace(), account: { ...account([connected("acme")], SUB), accounts: [account([connected("acme")], SUB), account([], { idpUrl: SELF, mode: "per-space", hostSupport: "unsupported" })] }, managers });
   const it = await started(context, both([host("acme")]), given => { given.replies.spaces = { spaces: [listed("acme"), listed("launch", "Launch week"), listed("lab", "The lab", SELF)] }; }), { spaces, operations } = it.app;
-  it.replies["service-status"] = { state: "disconnected" };
   it.replies.setup = refused("OPERATION_UNKNOWN", { message: "No answer." });
   for (const space of ["launch", "lab"]) await spaces.add(row(it, space));
   // The button on the failure looks, and by then somebody else is signed in.
@@ -216,9 +210,8 @@ test("a space can't be added while it is on its way out, or while nobody says wh
   const it = await started(context, perSpace(host("lab")), given => { given.replies.spaces = { spaces: [listed("acme"), listed("launch"), listed("lab", "The lab", SELF)] }; });
   for (const state of ["answering", "stopping"]) {
     await it.say(perSpace(host("lab", { state, hostingIntent: false })));
-    assert.deepEqual([row(it, "lab").group, row(it, "lab").word, row(it, "lab").text, row(it, "lab").fix?.label], ["review", "Reconnecting", "This space is being removed from this computer.", "Check again"], state);
+    assert.deepEqual([row(it, "lab").group, row(it, "lab").word, row(it, "lab").text, row(it, "lab").fix?.label], ["review", "Reconnecting", "Cotal is turning this space off.", "Check again"], state);
   }
-  it.replies["service-status"] = { state: "disconnected" };
   await it.say(perSpace());
   assert.deepEqual([row(it, "lab").group, row(it, "lab").fix], ["other", undefined], "it is gone, so it can be added again");
   await it.say({ ...perSpace(), managers: undefined });
@@ -228,9 +221,9 @@ test("a space can't be added while it is on its way out, or while nobody says wh
 test("a row stays while something runs for its space, and goes with it", async context => {
   const stray = working({ managers: [host("acme"), host("stray")] }), it = await open(context, stray), { spaces } = it.app;
   it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "stray", agents: [] };
-  await spaces.askRemove(row(it, "stray"));
   it.replies["service-disconnect"] = undefined;
-  void spaces.remove(row(it, "stray"));
+  void spaces.askRemove(row(it, "stray"));
+  await settle();
   await it.say(working());
   assert.deepEqual([row(it, "stray").group, it.state("space:stray")], ["review", "running"], "nothing else names it any more");
   it.last("service-disconnect").answer({ state: "disconnected" });
@@ -242,38 +235,18 @@ test("a space's own agent host says what it needs", async context => {
   const it = await started(context, perSpace(host("lab")), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; });
   const seen = (space = "lab") => { const { group, word, text, fix, works } = row(it, space); return [group, word, text, fix?.action, fix?.label, works]; };
   for (const [name, more, expected] of [
-    ["its registration is lost", {}, ["using", "Needs you", "This computer's registration in this space was lost.", "fix", "Register again", true]],
-    ["it says nothing of its agent apps", { connectors: undefined }, ["using", "Reconnecting", "Connected. The agent host hasn't said which agent apps it can use.", "check", "Check again", false]],
+    ["its other registration is lost", {}, ["using", "Working", "Connected. Agents can run here.", undefined, undefined, true]],
+    ["it says nothing of its agent apps", { connectors: undefined }, ["using", "Reconnecting", "Connected. Cotal doesn't know yet which agent apps it can use here.", "check", "Check again", false]],
     ["the space doesn't know it yet", { instanceId: undefined }, ["using", "Reconnecting", "Connected. This computer isn't known in the space yet, so no agent can start here.", "check", "Check again", false]],
     ["it needs a sign-in", { state: "refused", hostingIntent: true, startupFailure: "sign-in-required" }, ["using", "Needs you", "Sign in again to use this space.", "sign-in", "Sign in", false]],
     ["the agent app connections couldn't be set up", { state: "refused", hostingIntent: true, startupFailure: "connector-setup-failed" }, ["using", "Needs you", "Cotal couldn't set up the connections to your agent apps.", "connectors", "Set up agent apps again", false]],
-    ["it stopped", { state: "stopped", hostingIntent: true }, ["using", "Needs you", "The agent host for this space stopped.", "start", "Try again", false]],
+    ["it stopped", { state: "stopped", hostingIntent: true }, ["using", "Needs you", "Stopped. Choose Try again to connect it.", "start", "Try again", false]],
   ] as const) {
-    await it.say({ ...perSpace(host("lab", more)), ...(name === "its registration is lost" ? { serviceIdentityRepair: [{ space: "lab" }] } : {}) });
+    await it.say({ ...perSpace(host("lab", more)), ...(name === "its other registration is lost" ? { serviceIdentityRepair: [{ space: "lab" }] } : {}) });
     assert.deepEqual(seen(), expected, name);
   }
   await it.say(perSpace(host("stray", { state: "refused", hostingIntent: true })));
-  assert.deepEqual(seen("stray").slice(0, 5), ["using", "Needs you", "The agent host for this space stopped.", "start", "Try again"], "no list names it, and it failed here");
-});
-
-test("a late answer about a registration never replaces a newer one", async context => {
-  const it = await started(context, perSpace(host("lab")), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; given.replies["service-status"] = undefined; }), { spaces } = it.app;
-  const late = it.last("service-status");
-  it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "lab", agents: [] };
-  it.replies["service-disconnect"] = () => { it.status = perSpace(); return { state: "disconnected" }; };
-  await spaces.askRemove(row(it, "lab"));
-  await spaces.remove(row(it, "lab"));
-  late.answer({ space: "lab", state: "approval-pending" });
-  await settle();
-  assert.deepEqual([row(it, "lab").group, row(it, "lab").text], ["other", "Not on this computer."]);
-  await it.say(perSpace(host("lab")));
-  it.last("service-status").answer({ space: "lab", state: "approval-pending" });
-  await settle();
-  assert.equal(row(it, "lab").note, "Sharing computer status needs owner approval.", "the newest answer counts");
-  it.replies["service-status"] = { state: "connected" };
-  await spaces.refresh();
-  await settle();
-  assert.equal(row(it, "lab").note, undefined, "Refresh asks again");
+  assert.deepEqual(seen("stray").slice(0, 5), ["using", "Needs you", "Stopped. Choose Try again to connect it.", "start", "Try again"], "no list names it, and it failed here");
 });
 
 test("an add whose result nobody can read says that, and its button only looks", async context => {
@@ -331,7 +304,7 @@ test("adding a space opens the approval page once and says what it waits for", a
 const OFF = { observed: "removed on this computer", desired: false };
 const review = (...names: string[]) => ({ kind: "service-disconnect-review", space: "acme", agents: names.map(name => ({ id: `id-${name}`, name, application: "claude-code" })) });
 
-test("removing a space says which agents stop, and sends the list that was shown", async context => {
+test("turning a space off says which agents stop, and sends the list that was shown", async context => {
   const it = await open(context), { spaces } = it.app;
   it.replies["service-disconnect-review"] = review("writer");
   await spaces.askRemove(row(it, "acme"));
@@ -343,18 +316,54 @@ test("removing a space says which agents stop, and sends the list that was shown
   assert.equal(row(it, "acme").group, "other");
 });
 
-test("when other agents run by then, the question is asked again", async context => {
+test("a space where no agent runs is turned off without a question, and an agent that started by then brings the question", async context => {
   const it = await open(context), { spaces } = it.app;
   it.replies["service-disconnect-review"] = review();
-  await spaces.askRemove(row(it, "acme"));
-  assert.equal(spaces.get().questions.acme?.text, "No agents are running from this space.");
   it.replies["service-disconnect"] = refused("REVIEW_REQUIRED", { review: review("writer") });
-  await spaces.remove(row(it, "acme"));
+  await spaces.askRemove(row(it, "acme"));
+  assert.deepEqual(it.sent("service-disconnect"), [{ op: "service-disconnect", space: "acme", reviewed: { agents: [] } }], "sent for no agents, so it stops none");
   assert.deepEqual([spaces.get().questions.acme?.lead, spaces.get().questions.acme?.text], ["The running agents changed. Check the list again.", "This stops 1 running agent: writer (Claude Code)."]);
   assert.equal(it.state("space:acme"), undefined, "a question is not a failure");
   spaces.keep("acme");
   await spaces.remove(row(it, "acme"));
-  assert.equal(it.sent("service-disconnect").length, 1, "nothing is removed without a question that was answered");
+  assert.equal(it.sent("service-disconnect").length, 1, "nothing is turned off without a question that was answered");
+  it.replies["service-disconnect"] = () => { it.status = working({ account: account([connected("acme", OFF)]), managers: [] }); return { state: "disconnected" }; };
+  await spaces.askRemove(row(it, "acme"));
+  assert.deepEqual([it.sent("service-disconnect").length, spaces.get().questions, it.state("space:acme"), row(it, "acme").group, row(it, "acme").text], [2, {}, undefined, "other", "Off. No agent can run here."]);
+});
+
+test("where nobody can say which agents run, the person is asked", async context => {
+  const it = await open(context), { spaces } = it.app;
+  it.replies["service-disconnect-review"] = { ...review(), agents: null };
+  await spaces.askRemove(row(it, "acme"));
+  assert.deepEqual([spaces.get().questions.acme?.text, it.sent("service-disconnect")], ["Cotal couldn't check which agents are running. Any that are running from this space stop.", []]);
+});
+
+test("the switch takes back what it started, and ends a start that goes on by itself", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  it.replies.setup = undefined;
+  spaces.turn(row(it, "launch"), true);
+  await settle();
+  assert.deepEqual([operations.of("space:launch")?.turns, it.sent("setup").length], ["on", 1]);
+  spaces.turn(row(it, "launch"), false);
+  await settle();
+  assert.deepEqual([it.last("setup").stopped, it.state("space:launch"), it.sent("service-disconnect-review")], [true, undefined, []], "it wasn't here yet, so there is nothing to turn off");
+  it.replies["service-disconnect-review"] = undefined;
+  spaces.turn(row(it, "acme"), false);
+  await settle();
+  assert.equal(operations.of("space:acme")?.turns, "off");
+  spaces.turn(row(it, "acme"), true);
+  await settle();
+  assert.deepEqual([it.state("space:acme"), it.sent("setup").length, row(it, "acme").word], [undefined, 1, "Working"], "nothing was turned off, so nothing is turned on");
+  await it.say(working({ account: account([connected("acme", { observed: "not-requested" })]), managers: [host("acme", { state: "refused", hostingIntent: true })] }));
+  it.replies["manager-start"] = undefined;
+  void spaces.fix(row(it, "acme"));
+  await settle();
+  assert.deepEqual([operations.of("space:acme")?.turns, operations.of("space:acme")?.way], ["on", "leave"]);
+  it.replies["service-disconnect-review"] = review("writer");
+  spaces.turn(row(it, "acme"), false);
+  await settle();
+  assert.deepEqual([spaces.get().questions.acme?.kind, it.state("space:acme"), it.last("manager-start").answered], ["remove", undefined, false]);
 });
 
 test("a removal that could not be confirmed is never shown as done", async context => {
@@ -363,7 +372,6 @@ test("a removal that could not be confirmed is never shown as done", async conte
   for (const state of ["unavailable", "refused", "local-state-error", "removed"]) {
     it.replies["service-disconnect"] = { state };
     await spaces.askRemove(row(it, "acme"));
-    await spaces.remove(row(it, "acme"));
     assert.equal(it.state("space:acme"), "failed", state);
     it.app.operations.dismiss("space:acme");
   }
@@ -394,7 +402,6 @@ test("a removal that wasn't confirmed stays in review until the service shows th
   it.replies["service-disconnect-review"] = review();
   it.replies["service-disconnect"] = { state: "local-state-error" };
   await spaces.askRemove(row(it, "acme"));
-  await spaces.remove(row(it, "acme"));
   operations.dismiss("space:acme");
   const left = connected("acme", OFF);
   for (const [name, status] of [
@@ -460,7 +467,7 @@ test("a removal nobody saw the end of can be asked about again, also while the s
   assert.deepEqual([spaces.get().questions.lab?.kind, spaces.of(SELF).map(item => item.space)], ["remove", ["lab"]], "it still runs here");
   for (const state of ["answering", "stopping"]) {
     await it.say(perSpace(host("lab", { state, hostingIntent: false })));
-    assert.deepEqual([row(it, "lab").text, spaces.of(SELF).map(item => item.space)], ["This space is being removed from this computer.", ["lab"]], state);
+    assert.deepEqual([row(it, "lab").text, spaces.of(SELF).map(item => item.space)], ["Cotal is turning this space off.", ["lab"]], state);
     spaces.set({ questions: {} });
     await spaces.fix(row(it, "lab"));
     assert.deepEqual([spaces.get().questions.lab?.kind, it.state("space:lab"), it.sent("service-disconnect").length], ["remove", undefined, 1], "the button only looks, and asks");
@@ -545,19 +552,6 @@ test("a space that runs here is on the list, whoever it belongs to", async conte
   assert.deepEqual(seen("lost"), ["using", "Working", "Cotal can't tell which account it belongs to."], "the service couldn't tell whose it is");
   assert.deepEqual(seen("stray"), ["using", "Working", "Cotal can't tell which account it belongs to."], "no list names it");
   assert.deepEqual(seen("launch"), ["using", "Working", undefined], "its account lists it as off, and its agent host answers");
-});
-
-test("a space whose host keeps no record of this computer says how its registration stands, also in a window that opens later", async context => {
-  const it = await started(context, perSpace(host("lab")), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF), listed("den", "The den", SELF)] }; given.replies["service-status"] = { state: "approval-pending" }; });
-  assert.deepEqual([row(it, "lab").word, row(it, "lab").note], ["Working", "Sharing computer status needs owner approval."]);
-  assert.deepEqual([row(it, "den").group, row(it, "den").text], ["using", "Waiting for the space owner to approve this computer."], "also without an agent host");
-  assert.ok(it.sent("service-status").every(({ space }) => space !== "acme"), "an account that keeps the record says it by itself");
-  const asked = it.sent("service-status").length;
-  it.replies["service-status"] = { state: "connected" };
-  await it.pass(60_000);
-  assert.deepEqual([row(it, "lab").note, it.sent("service-status").length], [undefined, asked + 2], "the owner's approval arrives without a word from the service");
-  await it.pass(10 * 60_000);
-  assert.equal(it.sent("service-status").length, asked + 2, "and is not asked for again");
 });
 
 test("a list that can't be read or has gaps takes no space away, and is never called empty", async context => {
@@ -667,10 +661,8 @@ test("each fix button on a row asks for its own change", async context => {
     it.app.operations.dismiss("space:acme");
     return it.asked.slice(from).map(item => item.body.op).filter(op => op !== "status");
   };
-  it.replies["register-again"] = { outcome: "pending" };
   it.replies["space-recover"] = {};
-  it.replies["service-disconnect-review"] = review();
-  assert.deepEqual(await press("ask-again"), ["register-again"]);
+  it.replies["service-disconnect-review"] = review("writer");
   assert.deepEqual(await press("recover", { custody: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }), [], "it asks first");
   assert.deepEqual(await press("check"), []);
   assert.deepEqual(await press("remove"), ["service-disconnect-review"]);
@@ -682,32 +674,17 @@ test("each fix button on a row asks for its own change", async context => {
   assert.equal(it.sent("repair-plan").at(-1)?.space, undefined, "the connections belong to the whole computer, and the plan for one space leaves them out");
 });
 
-test("a request to the space's owner that couldn't be sent says why, and once that is read the row offers to ask again", async context => {
-  const waits = working({ account: account([connected("acme", { lastRefusal: "proposal-expired" })]) }), it = await open(context, waits), { spaces, operations } = it.app;
-  const said = () => { const { state, error, failure } = operations.of("space:acme")!, { text, next } = failureOf(error, failure); return [state, text, next]; };
-  for (const [reason, text, next] of [
-    ["not-signed-in", "This computer is not signed in.", "sign-in"],
-    ["credential-expired", "Your saved sign-in has expired.", "sign-in"],
-    ["not-registered", "This space is not registered on this computer.", "retry"],
-    ["unsupported-by-space", "This space does not support background service approval.", "retry"],
-    ["rate-limited", "The space takes no more requests for now. Try again in a few minutes.", "retry"],
-    ["something new", "The background service refused the request. Nothing is assumed to have changed.", "retry"],
-  ] as const) {
-    it.replies["register-again"] = { outcome: "refused", reason };
-    await spaces.askAgain(row(it, "acme"));
-    assert.deepEqual(said(), ["failed", text, next], reason);
-    operations.dismiss("space:acme");
-    assert.deepEqual([row(it, "acme").fix?.action, row(it, "acme").fix?.label], ["ask-again", "Ask again"], "a new sign-in, or a wait, may be all it took");
-  }
-  it.replies["register-again"] = { outcome: "unconfirmed" };
-  await spaces.askAgain(row(it, "acme"));
-  assert.deepEqual(failure(it, "acme"), ["failed", "OPERATION_UNKNOWN"], "it may have arrived all the same");
-  const sent = it.sent("register-again").length;
-  operations.again("space:acme");
-  await settle();
-  assert.deepEqual([it.sent("register-again").length, it.state("space:acme")], [sent, undefined], "the button only looks");
-  await it.say(working({ account: account([connected("acme", { machineService: "approval-pending" })]) }));
-  assert.equal(row(it, "acme").text, "Connected. Sharing computer status needs owner approval.");
+test("a space that connects says how far it is and since when, and one that waits says when it goes on", async context => {
+  const at = (ms: number) => new Date(NOW + ms).toISOString(), one = (more: Record<string, unknown>) => working({ account: account([connected("acme", { observed: "starting" })]), managers: [host("acme", { state: "starting", hostingIntent: true, ...more })] });
+  const it = await open(context, one({ startup: { progress: 3, elapsedSeconds: 20, startedAt: at(-20_000), step: "clearing", done: 15_434, total: 25_303 } })), { spaces } = it.app;
+  const seen = () => { const { word, text, since, retryAt, fix } = row(it, "acme"); return [word, text, since === undefined ? undefined : since - NOW, retryAt === undefined ? undefined : retryAt - NOW, fix?.label]; };
+  assert.deepEqual(seen(), ["Reconnecting", "Connecting. Clearing this computer's old sign-ins (60%)…", -20_000, undefined, undefined]);
+  await it.say(one({ state: "restarting", exitsInARow: 1, nextTryAt: at(30_000) }));
+  assert.deepEqual(seen(), ["Reconnecting", "It didn't connect.", undefined, 30_000, "Try now"]);
+  it.replies["manager-start"] = () => { it.status = one({ exitsInARow: 1, startup: { progress: 1, elapsedSeconds: 0, startedAt: at(500), step: "asking" } }); return { space: "acme", state: "starting" }; };
+  await spaces.fix(row(it, "acme"));
+  assert.deepEqual([it.sent("manager-start"), it.state("space:acme")], [[{ op: "manager-start", space: "acme" }], undefined]);
+  assert.deepEqual(seen(), ["Reconnecting", "Trying again. Asking the space to let this computer in…", 500, undefined, undefined]);
 });
 
 test("a cancelled refresh says that nobody saw its end, and shows the list that is saved by then", async context => {
@@ -776,7 +753,7 @@ test("a space whose host keeps no record of this computer is not called removed 
   const entry = { space: "lab", label: "The lab", provider: "https://cloud.example.com/api/auth" };
   const view = (manager: Record<string, unknown>) => { const { group, word, fix, works } = spaceRows({ managers: [{ space: "lab", ...manager }] }, [entry])[0]!; return [group, word, fix?.action, fix?.label, works]; };
   assert.deepEqual(view({ hostingIntent: false, state: "stopped" }), ["other", undefined, undefined, undefined, false]);
-  assert.deepEqual(view({ hostingIntent: false, state: "stopped", registrationCleanup: "pending" }), ["review", "Needs you", "remove", "Finish removing", false]);
+  assert.deepEqual(view({ hostingIntent: false, state: "stopped", registrationCleanup: "pending" }), ["review", "Needs you", "remove", "Finish turning it off", false]);
   assert.deepEqual(view({ hostingIntent: false, state: "stopped", registrationCleanup: "unknown" }), ["review", "Needs you", "check", "Check again", false]);
   assert.deepEqual(view({ hostingIntent: true, state: "refused", startupFailure: "manager-cleanup-repair-required" }), ["using", "Needs you", "fix", "Remove old registration", false], "starting it again would fail the same way");
 });

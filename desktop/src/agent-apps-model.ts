@@ -41,7 +41,7 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
 export const usesUv = (app: AgentApp) => app.name === "hermes" && !app.package;
 
 /** The rows in which the provider says how this person's own chats stand. */
-export const ownChatRows = (app: AgentApp): readonly ChatRow[] => (Array.isArray(app.chats?.rows) ? app.chats.rows : []).filter(row => row?.action === "connector");
+const ownChatRows = (app: AgentApp): readonly ChatRow[] => (Array.isArray(app.chats?.rows) ? app.chats.rows : []).filter(row => row?.action === "connector");
 
 /** What the provider's marked rows say about this person's chats: all ok is set up, all off is not set up, any warning or error or a
  *  mix of ok and off needs attention, and no marked row is unknown. Unmarked rows are diagnostics and never decide. Undefined when the
@@ -56,10 +56,10 @@ export function chatsState(app: AgentApp): "set-up" | "not-set-up" | "needs-atte
 }
 
 const OWN_CHATS = {
-  "set-up": "Set up for the chats you open yourself.",
-  "not-set-up": "Not set up for the chats you open yourself.",
-  "needs-attention": "Its setup for your own chats needs attention.",
-  unknown: "Cotal can't check its setup for your own chats.",
+  "set-up": "Cotal is set up in the chats you open yourself.",
+  "not-set-up": "Cotal isn't set up in the chats you open yourself.",
+  "needs-attention": "Cotal's setup in the chats you open yourself needs attention.",
+  unknown: "Cotal can't check its setup in the chats you open yourself.",
 } as const;
 
 export interface AppStatus {
