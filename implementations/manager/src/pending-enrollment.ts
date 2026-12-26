@@ -12,8 +12,9 @@ interface PendingEnrollment<T> {
 }
 
 /** A launch's target without its label, which only names the agent for people: another release may label the same
- *  start differently. Throws on a label that is no text, so a damaged target matches none. */
+ *  start differently. Throws on a target that is no object or a label that is no text, so a damaged target matches none. */
 export function unlabelled<T extends { label?: unknown }>(target: T): Omit<T, "label"> {
+  if (target === null || typeof target !== "object" || Array.isArray(target)) throw new Error("the launch target is not an object");
   const { label, ...rest } = target;
   if (label !== undefined && (typeof label !== "string" || !label)) throw new Error("the target's label is not a name");
   return rest;
@@ -34,6 +35,8 @@ export async function pendingEnrollment<T>(args: {
 }): Promise<{ key: string; record: PendingEnrollment<T>; created: boolean }> {
   const key = `manager/enrollments/${spaceKey(args.space)}/${args.instanceId}/${args.actor}.json`;
   const authority = canonicalJson(JSON.parse(JSON.stringify(args.authority)));
+  // Before anything is stored: a record that no launch can match would hold the name for good.
+  const wanted = authorityText(JSON.parse(authority));
   const candidate = {
     v: 1 as const,
     requestId: `enroll${mintLifecycleUid()}`,
@@ -53,7 +56,7 @@ export async function pendingEnrollment<T>(args: {
     throw new Error(`pending enrollment for "${args.actor}" is invalid; refusing to replace its token`);
   let held: string | undefined;
   try { held = typeof record.authority === "string" ? authorityText(JSON.parse(record.authority)) : undefined; } catch { /* Unreadable, it matches none. */ }
-  if (held === undefined || held !== authorityText(JSON.parse(authority)))
+  if (held === undefined || held !== wanted)
     throw new Error(`the name "${args.actor}" is held by this manager's earlier enrollment with different launch authority. Retry the original persona and caller, then stop the launched agent before changing its authority`);
   // Validate JSON before any saved request is sent. A corrupt record must never become a new request.
   canonicalJson(record.input);

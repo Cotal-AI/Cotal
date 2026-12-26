@@ -26,7 +26,7 @@
  * half, alongside the join link.
  */
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { EndpointKind } from "./types.js";
 import { assertValidName } from "./resolve.js";
@@ -583,10 +583,11 @@ export function agentFilePath(root: string, nameOrPath: string): string {
   return join(personaDir(root), `${nameOrPath}.md`);
 }
 
-/** The label an agent is enrolled with and listed by: the catalog name `persona` when `path`, the file it was
- *  read from, is that catalog entry, and otherwise the agent's own name. */
-export function agentEnrollmentLabel(root: string, persona: string, path: string, agentName: string): string {
-  return path === join(personaDir(root), `${persona}.md`) ? persona : agentName;
+/** The label an agent is enrolled with and listed by: the catalog name when `path`, the file its persona was read
+ *  from, is an entry of the catalog, and otherwise the agent's own name. */
+export function agentEnrollmentLabel(root: string, path: string, agentName: string): string {
+  const { dir, name, ext } = parse(path);
+  return dir === personaDir(root) && ext === ".md" && name.trim() ? name : agentName;
 }
 
 /** One local persona catalog entry. A malformed file is an error row, not a throw. */

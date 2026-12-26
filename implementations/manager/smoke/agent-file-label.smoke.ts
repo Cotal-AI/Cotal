@@ -28,7 +28,7 @@ Object.assign(inner, { userMode: true, managerInstanceId: mintLifecycleUid(),
   runtime: { kind: "pty", supportsWorkClosure: true, spawn: () => { throw new Error("no seat may start"); } },
   ep: { ref: () => ({ id: `${owner}.manager` }), on: () => {}, off: () => {}, waitForPresenceSnapshot: async () => {}, getRoster: () => [] } });
 inner.config.remoteAuthority = { owner, lifecycleUid: mintLifecycleUid(), enrollManagedAgent: async (request: Sent) => { sent.push(structuredClone(request)); throw new EpEnvelopeError("unavailable", "the smoke host enrolls nobody", undefined, "not-executed"); } };
-const start = (name: string, config?: string) => manager.startAgent({ name, agent: "label-smoke", events: false, ...(config ? { config } : {}) }, principalKey(owner, "cli").key);
+const start = (name: string, config?: string) => manager.startAgent({ name, agent: "label-smoke", events: false, ...(config !== undefined ? { config } : {}) }, principalKey(owner, "cli").key);
 
 let cells = 0, failed = 0;
 const check = (name: string, ok: boolean, detail: unknown) => { cells++; console.log(`  ${ok ? "✓" : "✗ FAIL:"} ${name}${ok ? "" : ` ${JSON.stringify(detail)}`}`); if (!ok) failed++; };
@@ -41,11 +41,14 @@ try {
   const labelled = async (name: string, config?: string) => { sent.length = 0; await start(name, config); return `${sent[0]?.target.actor} ${sent[0]?.target.label}`; };
   // The file that was read decides, however the start is named.
   const cases = { "a file under another name": [await labelled("helper", file), "ada ada"], "a catalog persona": [await labelled("critic"), "socrates critic"],
-    "a catalog persona whose own name ends in .md": [await labelled("review.md"), "grace review.md"], "a catalog persona under a name like a file's": [await labelled("notes.md", "critic"), "socrates critic"] };
+    "a catalog persona whose own name ends in .md": [await labelled("review.md"), "grace review.md"], "a catalog persona under a name like a file's": [await labelled("notes.md", "critic"), "socrates critic"],
+    "a catalog persona given by its path": [await labelled("helper", join(agents, "critic.md")), "socrates critic"], "a catalog persona with an empty config": [await labelled("critic", ""), "socrates critic"] };
   for (const [name, [got, wanted]] of Object.entries(cases)) check(`${name} is enrolled as ${wanted}`, got === wanted, got);
   // The foreground start reads the same two sources: a file, and a catalog entry.
-  check("a file and a catalog entry of one name are told apart", agentEnrollmentLabel(root, "review.md", join(root, "review.md"), "grace") === "grace"
-    && agentEnrollmentLabel(root, "review.md", join(agents, "review.md.md"), "grace") === "review.md", root);
+  check("a file and a catalog entry of one name are told apart", agentEnrollmentLabel(root, join(root, "review.md"), "grace") === "grace"
+    && agentEnrollmentLabel(root, join(agents, "review.md.md"), "grace") === "review.md", root);
+  const others = [join(agents, "sub", "critic.md"), join(root, ".cotal", "critic.md"), join(agents, "critic"), join(agents, ".md"), join(agents, "   .md")].map((path) => agentEnrollmentLabel(root, path, "ada"));
+  check("a file that is no catalog entry never names the agent", others.every((label) => label === "ada"), others);
 } finally { rmSync(root, { recursive: true, force: true }); }
 console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells - failed} failed=${failed}`);
 process.exit(failed ? 1 : 0);

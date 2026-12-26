@@ -860,7 +860,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     // dead auth plane.
     let eventGrant: string | undefined;
     const selected = await provisionFreshForeground(requested, values.name === undefined, true, (candidate) =>
-      provisionUserForeground(target, candidate, agentEnrollmentLabel(personaProject, ref, path, candidate), {
+      provisionUserForeground(target, candidate, agentEnrollmentLabel(personaProject, path, candidate), {
         eventPayloads,
         subscribe,
         allowSubscribe,
