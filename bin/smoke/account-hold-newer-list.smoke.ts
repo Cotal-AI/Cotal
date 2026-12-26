@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
-import { meshesDir } from "@cotal-ai/workspace";
+import { meshesDir, removeMesh } from "@cotal-ai/workspace";
 import type { createAccountReconciler } from "../daemon/account-reconcile.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { managerStatusScopeRefusal } from "../daemon/manager-start-failure.js";
@@ -58,9 +58,9 @@ const changed = (row: ReturnType<typeof ready>, change?: "registration") =>
 
 type Reconciler = ReturnType<typeof createAccountReconciler>;
 /** One wanted list: how it shows the space ("none" leaves it out), what it changes in a ready row, the binding revision it carries,
- *  whether a second signed-in account sends it, whether it is the last list again because the account's host had nothing new, and
- *  what happens just before it is applied. */
-type Step = { row: "ready" | "unavailable" | "none"; revision: number; change?: "registration"; as?: "other"; cached?: true;
+ *  whether a second signed-in account sends it, whether the account's host had nothing new, so that it is the last list again or, for "other list", one
+ *  the reconciler has not seen, and what happens just before it is applied. */
+type Step = { row: "ready" | "unavailable" | "none"; revision: number; change?: "registration"; as?: "other"; cached?: true | "other list";
   before?: (reconciler: Reconciler, ownerKey: string, otherKey: string) => void };
 /** After each list: how many Manager starts were asked for, and how many log lines were written; and every line. */
 type Run = { starts: number[]; logged: number[]; lines: string[] };
@@ -100,12 +100,14 @@ async function reconcile(steps: Step[], slug = "alpha", scopeRefused = false): P
     const { createAccountReconciler: create } = await import("../daemon/account-reconcile.js");
     const reconciler = create(home, services as never, managers as never, undefined, undefined, line => { lines.push(line); });
     const run: Run = { starts: [], logged: [], lines };
+    let last: unknown;
     for (const step of steps) {
       step.before?.(reconciler, account.ownerKey, other.ownerKey);
       const sender = step.as === "other" ? other : account;
       const row = step.row === "unavailable" ? unavailable(slug) : changed(ready(origin, slug), step.change);
       const listed = step.row === "none" ? [] : [row];
-      await reconciler.apply(sender as never, { v: 1, account: sender, spaces: listed } as never, step.revision, step.row === "none" ? {} : { [row.id]: step.revision }, !step.cached);
+      if (step.cached !== true) last = { v: 1, account: sender, spaces: listed };
+      await reconciler.apply(sender as never, last as never, step.revision, step.row === "none" ? {} : { [row.id]: step.revision }, !step.cached);
       run.starts.push(starts.length);
       run.logged.push(lines.length);
     }
@@ -253,6 +255,14 @@ cell("a space turned on again whose registration failed is tried again when the 
 const removedAgain = await reconcile([{ row: "ready", revision: 1 }, turnedOnAgain, { row: "ready", revision: 2, cached: true, before: reconciler => { removedHere(reconciler); afterTheHold(); } }]);
 cell("guard: a space removed here after that failure stays removed when the account's host has nothing new", removedAgain, failedOnce,
   run => run.starts[2] === 1 ? { pass: "no start from the same list" } : { fail: `${run.starts[2]} starts from the same list, expected 1` });
+const otherList = await reconcile([{ row: "ready", revision: 1 }, turnedOnAgain, { row: "ready", revision: 2, cached: "other list", before: afterTheHold }]);
+cell("guard: another list with the same revision doesn't bring the space back after that failure", otherList, failedOnce,
+  run => run.starts[2] === 1 ? { pass: "no start from the other list" } : { fail: `${run.starts[2]} starts from the other list, expected 1` });
+// The space is turned on here, and before the next list its registration is deleted by hand, which counts as a removal here.
+const deletedByHand = await reconcile([{ row: "ready", revision: 1 }, turnedOnAgain,
+  { row: "ready", revision: 2, cached: true, before: (reconciler, owner) => { afterTheHold(); reconciler.localAddition("alpha", owner); removeMesh("alpha"); } }, { row: "ready", revision: 2, cached: true }]);
+cell("guard: a space whose registration is deleted here after that failure stays removed when the account's host has nothing new", deletedByHand, failedOnce,
+  run => run.starts[3] === 1 ? { pass: "no start from the same list" } : { fail: `${run.starts[3]} starts from the same list, expected 1` });
 const cachedOnly = await reconcile([{ row: "ready", revision: 1 }, { row: "ready", revision: 2, cached: true, before: removedHere }, { row: "ready", revision: 2 }]);
 cell("guard: a list from before the removal doesn't bring the space back, and a new one does", cachedOnly, run => run.starts[2] === 2,
   run => run.starts[1] === 1 ? { pass: "no start from the earlier list, one from the new one" } : { fail: `${run.starts[1]} starts from the earlier list, expected 1` });
