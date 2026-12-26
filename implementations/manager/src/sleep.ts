@@ -1,7 +1,7 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { DEV_OWNER, parsePrincipalKey, rejectionText, type ControlReply, type EpCaller } from "@cotal-ai/core";
+import { DEV_OWNER, parsePrincipalKey, principalKey, rejectionText, type ControlReply, type EpCaller } from "@cotal-ai/core";
 import { bootToken, processStatFields } from "@cotal-ai/seat";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -114,6 +114,12 @@ export class ManagerSleep {
       handle: { kind: rec.launch.runtime, name: entry.name, status: () => "exited", stop: () => {}, interrupt: () => {}, attach: () => { throw new Error(`${entry.name} is asleep`); } },
       launch: { runtime: rec.launch.runtime, source: rec.launch.source, cwd: rec.launch.cwd, allowSubscribe: rec.launch.allowSubscribe, allowPublish: rec.launch.allowPublish, events: rec.launch.events },
     };
+  }
+
+  /** The principals this Manager holds asleep, as presence names them. A seat whose wake did not end is not one. */
+  heldPrincipals(): string[] {
+    return [...this.asleep.values()].filter((e) => e.record.state === "asleep")
+      .map((e) => principalKey(seatOwnerOf(e.record), seatActorOf(e.record)).key);
   }
 
   /** Build `ps` / `inspect` rows for sleeping seats matching `ownerFilter`. */

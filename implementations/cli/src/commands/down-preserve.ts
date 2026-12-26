@@ -134,6 +134,12 @@ export function retainedPrincipalKeys(inventory: unknown): Set<string> {
   }).filter((id): id is string => Boolean(id)));
 }
 
+/** Whether this row is an agent the Manager holds asleep: the Manager names it, and the row doesn't show it
+ *  running. An older Manager names none, so its sleeping agents refuse the cut. */
+export function heldAsleep(presence: Presence, plan: { asleep?: unknown }): boolean {
+  return presence.status === "asleep" && Array.isArray(plan.asleep) && plan.asleep.includes(presence.card.id);
+}
+
 /**
  * The operator's `--session-store` paths, resolved and proven to be directories.
  *
@@ -347,7 +353,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
       // An open mesh runs no daemon, so one an earlier open boot left behind stays stopped.
       restartDelivery = deliveryFenced && mesh.mode !== "open";
       if (delivery && deliveryFenced) await stopLocalProcess(delivery, context); // fence an uncertain delivery: no MEMBERS mutation may race the inventory
-      let plan: { inventory?: unknown; failures?: unknown[]; state?: string } | undefined;
+      let plan: { inventory?: unknown; asleep?: unknown; failures?: unknown[]; state?: string } | undefined;
       try {
         const prepared = await askManager(
           cliControl,
@@ -361,18 +367,19 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         );
         holder ??= prepared.managerInstanceId;
         if (!prepared.ok) throw new Error(prepared.error ?? "manager preservation prepare failed");
-        plan = prepared.data as { inventory?: unknown; failures?: unknown[]; state?: string } | undefined;
+        plan = prepared.data as typeof plan;
         if (!plan?.inventory || (plan.failures?.length ?? 0) !== 0 || (plan.state !== "prepared" && plan.state !== "preserved"))
           throw new Error("manager returned an invalid or incomplete preservation plan");
         const retainedPrincipals = retainedPrincipalKeys(plan.inventory);
+        const cutOff = (presence: Presence) => !retainedPrincipals.has(presence.card.id) && !heldAsleep(presence, plan!);
         let observed = await readPresenceWithoutConsumer(mesh.space, mesh.server);
         retainedPrincipals.add(observed.managerId);
-        let unmanaged = observed.roster.filter((presence) => !retainedPrincipals.has(presence.card.id));
+        let unmanaged = observed.roster.filter(cutOff);
         if (unmanaged.length) {
           await sleep(11_000); // Let stopped predecessor presence and manager leases expire before refusing.
           observed = await readPresenceWithoutConsumer(mesh.space, mesh.server);
           retainedPrincipals.add(observed.managerId);
-          unmanaged = observed.roster.filter((presence) => !retainedPrincipals.has(presence.card.id));
+          unmanaged = observed.roster.filter(cutOff);
         }
         // A known, clean refusal, classified as one: it used to be a bare Error, reported as an
         // unknown outcome (`OPERATION_UNKNOWN`) with no next step (#4510).
