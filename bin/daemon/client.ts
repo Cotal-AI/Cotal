@@ -113,8 +113,12 @@ export type CheckReply<T> = { readonly ok: true; readonly result: T } | { readon
 /** Ask the daemon whether it could register with `space`. Nothing is registered either way. */
 export const connectCheckViaDaemon = (opts: SpaceQuery): Promise<CheckReply<ConnectCheckResult>> => askCheck(opts, {}) as Promise<CheckReply<ConnectCheckResult>>;
 
-/** Ask the daemon whether an agent host for `space` may run here. A daemon from before this question existed refuses it. */
-export const hostingCheckViaDaemon = (opts: SpaceQuery): Promise<CheckReply<HostingCheckResult>> => askCheck(opts, { hosting: true }) as Promise<CheckReply<HostingCheckResult>>;
+/** Ask the daemon whether an agent host for `space` may run here. One that started before this question existed refuses it, also when
+ *  its worker is newer, and answers the question about its own connection. That compares the same pinned account. */
+export async function hostingCheckViaDaemon(opts: SpaceQuery): Promise<CheckReply<ConnectCheckResult | HostingCheckResult>> {
+  const reply = await askCheck(opts, { hosting: true });
+  return !reply.ok && reply.code === "UNKNOWN_FIELD" ? connectCheckViaDaemon(opts) : reply;
+}
 
 async function askCheck(opts: SpaceQuery, more: { hosting?: true }): Promise<CheckReply<ConnectCheckResult | HostingCheckResult>> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });

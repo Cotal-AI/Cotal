@@ -75,6 +75,8 @@ export function spaceRowRefusal(row: ComputerSpace): (SpaceRowRefusal & { retryi
   if (row.observed === "local-state-error" && !row.desired) return { ...REMOVAL_COPY.failed, action: "remove" };
   if (row.observed === "reconnect-not-saved") return { text: ROW_COPY.notSaved, action: "fix", label: "Try again" };
   if (row.custodyRecovery) return { text: TAKEN, action: "recover", label: "Move to this account" };
+  // It stands however the agent host does. A start would only run agents in that other space.
+  if (saved === "account-mismatch" && row.observed !== "removed on this computer") return { text: ROW_COPY.otherSpace, action: "remove", label: "Turn off" };
   if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
   if (saved.startsWith("The local space connection is held by ")) return { text: `${TAKEN} Turn it off to use it with this one.`, action: "remove", label: "Turn off" };
   if (saved.startsWith("disconnect refused")) return { text: ROW_COPY.removeRefused, action: "check", label: "Check again", retrying: true };
@@ -85,7 +87,6 @@ function notBegun({ lastRefusal = "" }: ComputerSpace): SpaceView | undefined {
   const needs = (action: SpaceRowRefusal["action"], label: string, text: string): SpaceView => ({ word: "Needs you", text, fix: { action, label, text } });
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(lastRefusal)) return needs("sign-in", "Sign in", ROW_COPY.signIn);
   if (["unreachable", "account space is currently unavailable"].includes(lastRefusal)) return { word: "Reconnecting", text: ROW_COPY.unreachable };
-  if (lastRefusal === "account-mismatch") return needs("remove", "Turn off", ROW_COPY.otherSpace);
   // A service from before this version doesn't connect a space while no agent app is installed.
   if (lastRefusal === "no available application") return needs("apps", "Set up agent apps", "No agent app is installed.");
   if (["", "Manager is not answering", SPACE_ACCESS_UNCONFIRMED, "proposal-expired", "proposal-refused"].includes(lastRefusal)) return undefined;

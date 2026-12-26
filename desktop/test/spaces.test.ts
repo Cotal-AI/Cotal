@@ -685,6 +685,21 @@ test("starting a space again is over once the service says it starts, without wa
   assert.equal(it.state("space:acme"), undefined);
 });
 
+test("the button of a space that answers as another one than before turns it off and starts nothing", async context => {
+  const it = await open(context), { spaces } = it.app;
+  it.replies["service-disconnect-review"] = review("writer");
+  const stands = [{ state: "stopped" }, { state: "stopped", hostingIntent: true }, { state: "refused", hostingIntent: true }, { state: "restarting", hostingIntent: true, nextTryAt: new Date(NOW + 20_000).toISOString() }];
+  for (const [index, more] of stands.entries()) {
+    await it.say(working({ account: account([connected("acme", { observed: "unavailable", lastRefusal: "account-mismatch" })]), managers: [host("acme", more)] }));
+    const { word, fix } = row(it, "acme");
+    assert.deepEqual([word, fix?.label], ["Needs you", "Turn off"], JSON.stringify(more));
+    await spaces.fix(row(it, "acme"));
+    assert.deepEqual([spaces.get().questions.acme?.kind, it.sent("service-disconnect-review").length], ["remove", index + 1], JSON.stringify(more));
+    spaces.keep("acme");
+  }
+  assert.deepEqual([it.sent("manager-start"), it.sent("setup"), it.sent("service-disconnect")], [[], [], []]);
+});
+
 test("only a start from after the button counts as one", async context => {
   const at = (pid: number) => working({ account: account([connected("acme", { observed: "unreachable" })]), managers: [host("acme", { state: "restarting", pid })] });
   const it = await open(context, at(7)), { spaces } = it.app;

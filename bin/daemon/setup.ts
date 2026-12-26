@@ -643,8 +643,8 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   let discoveredSignIn = false;
   const { unit, activeVersion } = await ensureInstalled(opts, steps);
   const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
-  // An agent host needs no service registration of this computer. A daemon of another version may not know that question yet.
-  const check: SpaceCheck = opts.noManager || activeVersion !== opts.version ? connectCheckViaDaemon : hostingCheckViaDaemon;
+  // An agent host needs no service registration of this computer.
+  const check: SpaceCheck = opts.noManager ? connectCheckViaDaemon : hostingCheckViaDaemon;
   if (opts.discoveryPins) {
     const listed = await exchangeDesktopRequest(opts, { op: "spaces" });
     const provider = listed.ok && !("event" in listed) && "spaces" in listed.result
