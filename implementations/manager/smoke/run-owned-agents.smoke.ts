@@ -839,15 +839,18 @@ try {
   writeFileSync(controlPath, "answer-toolasklost");
   await until(() => !!askTrace("toolasklost", "tool-ask-answer"), "seat got the unavailable Manager refusal");
   const lostReply = askTrace("toolasklost", "tool-ask-answer")!;
-  const refusedAt = Date.now();
-  // After the ask expires, the run also tries to release the agent on the Manager that no longer answers.
-  const lost = await Promise.race([drives.get(lostRun)!.done, wait(90_000).then(() => undefined)]);
-  const endedAfterMs = Date.now() - refusedAt;
+  // The ask's own record decides. The run ends later: it first tries to release its agent on the Manager that no longer answers.
+  let expired: { step?: string; state?: string; status?: string; errorCode?: string; errorMessage?: string } | undefined;
+  await until(async () => {
+    expired = ((await status(lostRun)).journal as Array<NonNullable<typeof expired>>).find((e) => e.step === "/ask:size#0" && e.state === "settled");
+    return expired !== undefined;
+  }, "the lost ask settled", 40_000).catch(() => {});
   cell("when the serving endpoint does not answer but the driver runs, the answer stays pinned and the ask expires as L4006",
     lostReply.isError === true && String(lostReply.text).includes("outcome not-executed") &&
     String(lostReply.text).includes(`TARGET_UNAVAILABLE: manager instance ${stateB.instanceId} did not answer manager.run-answer`) &&
     !receivedAnswers.some(({ instance, subject }) => instance === state.instanceId && subject.caller.actor === "toolasklost" && subject.caller.uid === lostReply.uid) &&
-    lost?.status === "failed" && lost.error.code === "L4006", { lostReply, lost, endedAfterMs });
+    expired?.status === "failed" && expired.errorCode === "L4006" && String(expired.errorMessage).includes("before its recorded deadline"), { lostReply, expired });
+  if (await Promise.race([drives.get(lostRun)!.done.then(() => false), wait(90_000).then(() => true)])) console.log("    the lost run was still releasing its agent after 90 s");
   await managerB.stop({ withAgents: true });
   managerB = undefined;
   const stopRoot = join(scratch, "participant-stop");
