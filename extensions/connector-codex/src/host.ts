@@ -6,7 +6,7 @@
  * launch custody open for the lifetime of the seat OS process, while dynamically importing the
  * versioned connector worker (`dist/host-worker.js`) from a verified private copy.
  */
-import { createWriteStream, existsSync, mkdirSync, rmSync, symlinkSync, type WriteStream } from "node:fs";
+import { createWriteStream, existsSync, linkSync, mkdirSync, readlinkSync, rmSync, symlinkSync, type WriteStream } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve, sep } from "node:path";
 import { hardenPrivate, loadAgentFile, openPrivateAppend } from "@cotal-ai/core";
@@ -79,6 +79,17 @@ function developerInstructions(config: ReturnType<typeof configFromEnv>, persona
   return persona ? `${persona}\n\n${mesh}` : mesh;
 }
 
+/** Windows lets an ordinary account make no link to a file. It lets it give a link that exists another name. */
+function linkSignIn(signIn: string, to: string): void {
+  try {
+    symlinkSync(signIn, to);
+  } catch (e) {
+    const shared = join(process.env.COTAL_HOME || join(process.env.LOCALAPPDATA ?? homedir(), "Cotal"), "codex", "sign-in.json");
+    if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM" || !existsSync(shared) || resolve(readlinkSync(shared)) !== signIn) throw e;
+    linkSync(shared, to);
+  }
+}
+
 function prepareCodexHome(space: string, name: string): string {
   const dataRoot = process.env.COTAL_CODEX_HOME?.trim();
   if (!dataRoot) throw new Error("COTAL_CODEX_HOME is not set — the connector must pin the agent's data root");
@@ -89,7 +100,7 @@ function prepareCodexHome(space: string, name: string): string {
   const operatorAuth = join(operatorHome, "auth.json");
   if (resolve(agentHome) !== operatorHome) {
     rmSync(join(agentHome, "auth.json"), { force: true });
-    if (existsSync(operatorAuth)) symlinkSync(operatorAuth, join(agentHome, "auth.json"));
+    if (existsSync(operatorAuth)) linkSignIn(operatorAuth, join(agentHome, "auth.json"));
   }
   return agentHome;
 }
