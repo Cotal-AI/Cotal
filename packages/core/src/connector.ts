@@ -545,6 +545,14 @@ export interface ConnectorModelCatalog extends ModelCatalog {
   error?: string;
 }
 
+/** Why agents of one type can't start on this computer, or may not. */
+export interface LaunchObstacle {
+  /** What to tell the person, in whole sentences. */
+  readonly reason: string;
+  /** The system's setting that is certainly in the way. Absent: nobody could tell, and a launch finds out. */
+  readonly setting?: "windows-developer-mode";
+}
+
 /** How a person installs the harness a connector runs, from its maker. It is data, cached in the
  *  extensions manifest beside {@link Connector.requires}, so an app can offer the install before it
  *  imports the connector. The app builds every command from these fields and from nothing else. */
@@ -631,6 +639,10 @@ export interface Connector extends Extension {
   /** Return a host-specific refusal without taking action or writing anything. A defined `cwd`
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;
+  /** What on this computer keeps every agent of this type from starting here, whatever the launch asks for, for an app that shows it
+   *  before one is started. It speaks only of this process's own account and environment, and reads without changing anything. No
+   *  answer says only that nothing is known to be in the way. It is no permission, and {@link launchUnavailable} still decides. */
+  launchObstacle?(): LaunchObstacle | undefined;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
   /** Whether this launch starts in a mode where the harness asks for nothing, and has no terminal to
    *  show its own warning about that in. The Manager then decides whether it may, and `buildLaunch`
