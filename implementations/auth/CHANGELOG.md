@@ -1,5 +1,18 @@
 # @cotal-ai/auth
 
+## 0.236.0
+
+### Patch Changes
+
+- Updated dependencies [e9965e6]
+- Updated dependencies [a5cdbd9]
+- Updated dependencies [436444d]
+- Updated dependencies [90ed26d]
+- Updated dependencies [3978317]
+  - @cotal-ai/workspace@0.236.0
+  - @cotal-ai/core@0.236.0
+  - @cotal-ai/lang@0.236.0
+
 ## 0.235.0
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @cotal-ai/connector-claude-code
 
+## 0.236.0
+
+### Patch Changes
+
+- 0b80604: When an agent can't start because Claude Code shows its new one-time question about compacting long sessions, the error says so and that your own setting is unchanged. Start the agent again: Claude Code asks this only once.
+- 26f4241: When the Cotal tools of a Claude Code session can't start because of their socket folder, the error says why and what to do: it names the other user who owns the folder, or the mode the folder needs.
+
 ## 0.235.0
 
 ### Minor Changes

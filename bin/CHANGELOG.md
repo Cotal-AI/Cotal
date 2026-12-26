@@ -1,5 +1,50 @@
 # cotal-ai
 
+## 0.236.0
+
+### Minor Changes
+
+- e9965e6: If Codex isn't installed, agents in your spaces now run the one inside the ChatGPT desktop app, on macOS and Linux. The app must be installed for all users, which is `/Applications` on macOS. If the Codex row under **Agent apps** in the Cotal desktop app says that you aren't signed in, choose **Sign in** there.
+  
+  - An installed `codex` command always comes first. With `COTAL_CODEX_BIN` set, the app's Codex isn't used.
+  - `cotal spawn` without `--detach` or `--on`, `cotal up -f` and `cotal status` still look for the installed command only.
+  - After an update of Codex in the same place, a launch is checked against the models of the new one.
+- 436444d: You can now choose in the app whether Claude Code may run on this computer with Full access and without a terminal. Settings has a **Full access** row with **Review and allow**, **Never allow** and **Reset to Not decided**. Allowing it shows the whole warning first and takes a yes in the app's own window. It is the same choice as `cotal host full-access`, kept in the usual Cotal folder. A command or a Manager that uses another folder has a choice of its own there.
+  
+  When an agent isn't started because of this choice, the message now also names the app's Settings. A Manager that uses another folder than the app names only the command.
+
+### Patch Changes
+
+- e80828e: In the app on Windows and macOS, "Restart to update" works again after an earlier update whose end was never saved. It used to answer "The background service refused the request" from then on, every time. The app now also saves that end when another program, such as a virus scanner, has the file open for a moment.
+- 90ed26d: When the connection to the broker breaks for a moment while older posts are being read, the posts that were on their way are read again. Before, they were lost, and a join, a catch-up or the copy of older posts for a new durable member could report the posts that had arrived as if they were all. When reading again doesn't bring them either, the join fails and says how many posts it delivered, a catch-up says that it has no answer, and the copy fails and does not count as done. At an agent's start, and for older posts of a plugin channel, that shows only as an error or warning event.
+- 3d87a3b: Turning on a space no longer asks its owner to approve this computer a second time. The background service starts the space's agent host, and that is all agents need. A service registration that a computer already has stays as it is: it reconnects after a restart and is closed when the space is turned off. `cotal daemon register` and `cotal daemon service-connect` still make one.
+  
+  If a space isn't the one that this computer knew before, setup now says so before it turns the space on. Until now it started the agent host first.
+- b6c9609: `cotal daemon status` says that a space's Manager is starting. Until it had answered, the status said that the agents of the space could not be read.
+- Updated dependencies [e9965e6]
+- Updated dependencies [b9fef34]
+- Updated dependencies [a5cdbd9]
+- Updated dependencies [436444d]
+- Updated dependencies [90ed26d]
+- Updated dependencies [a647e3d]
+- Updated dependencies [3978317]
+- Updated dependencies [64f67a1]
+- Updated dependencies [ac542c8]
+- Updated dependencies [b04ec7a]
+- Updated dependencies [cbbd3cb]
+- Updated dependencies [83a8e6f]
+  - @cotal-ai/manager@0.236.0
+  - @cotal-ai/workspace@0.236.0
+  - @cotal-ai/core@0.236.0
+  - @cotal-ai/cli@0.236.0
+  - @cotal-ai/auth@0.236.0
+  - @cotal-ai/delivery@0.236.0
+  - @cotal-ai/runtime@0.236.0
+  - @cotal-ai/connector-core@0.236.0
+  - @cotal-ai/registry@0.236.0
+  - @cotal-ai/owner-session@0.236.0
+  - @cotal-ai/seat@0.236.0
+
 ## 0.235.0
 
 ### Minor Changes

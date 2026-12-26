@@ -1,5 +1,25 @@
 # @cotal-ai/cli
 
+## 0.236.0
+
+### Patch Changes
+
+- a5cdbd9: An agent started from a file is listed by its name. A file in the persona catalog counts as that catalog persona, also when it is given by its path.
+- 436444d: You can now choose in the app whether Claude Code may run on this computer with Full access and without a terminal. Settings has a **Full access** row with **Review and allow**, **Never allow** and **Reset to Not decided**. Allowing it shows the whole warning first and takes a yes in the app's own window. It is the same choice as `cotal host full-access`, kept in the usual Cotal folder. A command or a Manager that uses another folder has a choice of its own there.
+  
+  When an agent isn't started because of this choice, the message now also names the app's Settings. A Manager that uses another folder than the app names only the command.
+- cbbd3cb: An update that moves an older stack cleans up when the Manager refuses to stop its agents. Before, delivery stayed stopped and the Manager refused every new agent, while the update said that the agent host stays on its version. Now delivery starts again and the Manager takes new agents. If the Manager had already begun to stop its agents, the update says that it did not finish. A new installation that is not complete is noticed before the agents are stopped.
+- 83a8e6f: An update of an older stack no longer leaves its Manager refusing new agents. The update asks the Manager to prepare a stop that keeps the agents, and gives up after ten seconds. When an agent was starting at that moment, or the request was lost, the Manager kept the request and refused every new agent until it restarted. The update now takes the request back until the Manager confirms it, for up to a minute, and says so when the Manager does not.
+- Updated dependencies [e9965e6]
+- Updated dependencies [a5cdbd9]
+- Updated dependencies [436444d]
+- Updated dependencies [90ed26d]
+- Updated dependencies [3978317]
+  - @cotal-ai/workspace@0.236.0
+  - @cotal-ai/core@0.236.0
+  - @cotal-ai/owner-session@0.236.0
+  - @cotal-ai/seat@0.236.0
+
 ## 0.235.0
 
 ### Minor Changes
