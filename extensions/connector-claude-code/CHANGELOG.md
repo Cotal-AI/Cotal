@@ -1,5 +1,18 @@
 # @cotal-ai/connector-claude-code
 
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+### Patch Changes
+
+- fde364a: A managed interactive Claude Code agent that stops at a question about its folder now fails with an error that names the question and the step that clears it. This covers Claude Code's question about MCP servers that the folder declares in its `.mcp.json`, and its question about an extra folder passed with `--add-dir`. Before, the error named a different prompt that did not appear within 15 seconds. Cotal answers neither question for you.
+- dc3ce87: Claude Code: the Cotal tools now start when the temp folder (`TMPDIR`) has a long path. The sockets that wake the session and carry its commands then go to a private folder in `/tmp`. Until now the tool server ended with "listen EINVAL: invalid argument". Connecting to a space needs one more socket, which stays in the temp folder. If the path is too long for that one too, the connection is refused with a sentence that names the limit, as it already is for a session that Cotal starts.
+- f94295e: A Claude Code conversation can connect again after `cotal_connect` failed late. When the last steps of a connection failed after it had joined the space, for example because the temp folder's path was too long for the permission socket, the conversation was told so. Every further `cotal_connect` in it then answered "this native conversation already has a connection", although it had none to disconnect. The failed connection is now forgotten, so the next call tries again.
+- 058c398: A conversation that is already connected can find its connection again. When a person interrupted `cotal_connect`, the connection could still come up while its `connection_id` never reached the conversation. The next `cotal_connect` was refused with "disconnect it before connecting again", which needs that ID. The refusal now names the agent's current name, its space and the `connection_id`, so the conversation can use the connection or disconnect it. While several Claude Code conversations are bound to one connector, the refusal names no connection.
+
 ## 0.234.0
 
 ### Patch Changes
