@@ -22,9 +22,10 @@ export function serviceUpdates(status: Record<string, unknown> | undefined): Upd
   return update && typeof update === "object" && typeof (update as UpdateStatus).current === "string" && typeof (update as UpdateStatus).lastResult === "string" ? update as UpdateStatus : undefined;
 }
 
-/** The newest version anyone here knows of: the app's own look, or what the background service found. On Linux the later of the two counts. */
+/** The newest version there is an installer for, by the app's own look. The background service hears of a version before its installer is out,
+ *  so what it found counts only on Linux, where the later of the two does. */
 export function newestKnown(release: ReleaseCheck | undefined, update: UpdateStatus | undefined, platform: string): { release?: ReleaseCheck; version?: string } {
-  const own = release && !(platform === "linux" && release.checkedAt < Date.parse(update?.lastCheck ?? "")) ? release : undefined, version = own?.version ?? update?.latest;
+  const linux = platform === "linux", own = release && !(linux && release.checkedAt < Date.parse(update?.lastCheck ?? "")) ? release : undefined, version = own?.version ?? (linux ? update?.latest : undefined);
   return { ...(own ? { release: own } : {}), ...(version ? { version } : {}) };
 }
 

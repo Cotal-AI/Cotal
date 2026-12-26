@@ -338,12 +338,39 @@ test("a move that failed and is tried again still knows what it was for", async 
 
 test("Windows asks about its taskbar once, and its no ends the offer", async context => {
   for (const [answer, text] of [[true, "Cotal is pinned to your taskbar."], [false, "Windows did not pin Cotal. Your connection is unchanged."], ["Windows can't ask now.", "Windows can't ask now."]] as const) {
-    const it = await started(context, undefined, it => { it.commands.desktop_presence = () => ({ loginEnabled: true, relocationOffer: false, pinOffer: true, pinMessage: "" }); it.commands.pin_to_taskbar = () => { if (typeof answer === "string") throw answer; return answer; }; });
+    const now = { asked: false }, it = await started(context, undefined, it => { it.commands.desktop_presence = () => ({ loginEnabled: true, relocationOffer: false, pinOffer: !now.asked, pinMessage: "" }); it.commands.pin_to_taskbar = () => { now.asked = true; if (typeof answer === "string") throw answer; return answer; }; });
     assert.equal(it.app.presence.get().pinOffer, true);
     await it.app.presence.pin();
     assert.deepEqual([it.state("pin"), it.app.presence.get().pinOffer, it.app.presence.get().pinMessage], [undefined, false, text]);
     context.mock.timers.reset();
   }
+});
+
+test("an offer that Windows never asked about stays, and one that was answered doesn't come back", async context => {
+  const offers = (pinOffer: boolean) => ({ loginEnabled: true, relocationOffer: false, pinOffer, pinMessage: "" }), it = await started(context, undefined, it => { it.commands.desktop_presence = () => offers(true); }), { presence } = it.app;
+  it.commands.pin_to_taskbar = () => { throw "Bring Cotal to the foreground before pinning."; };
+  await presence.pin();
+  assert.deepEqual([presence.get().pinOffer, presence.get().pinMessage], [true, "Bring Cotal to the foreground before pinning."], "it can be pressed again");
+  // Reads that are still on their way when the person answers know nothing of that answer.
+  const late: ((answer: unknown) => void)[] = [], saved: { done?: (answer: unknown) => void } = {};
+  it.commands.desktop_presence = () => new Promise(resolve => { late.push(resolve); });
+  it.commands.dismiss_presence_offer = () => new Promise(resolve => { saved.done = resolve; });
+  void presence.read();
+  void presence.dismiss("pin");
+  void presence.read();
+  await settle();
+  late[1]!(offers(true));
+  await settle();
+  assert.equal(presence.get().pinOffer, false, "the answer isn't saved yet");
+  late[0]!(offers(true));
+  saved.done!(null);
+  await settle();
+  assert.equal(presence.get().pinOffer, false, "and this one is older still");
+  void presence.read();
+  await settle();
+  late[2]!({ ...offers(true), loginEnabled: false });
+  await settle();
+  assert.deepEqual([presence.get().pinOffer, presence.get().loginEnabled], [true, false], "control: what is read after it was saved counts");
 });
 
 test("what the app changed by itself once this computer was connected shows without a restart", async context => {

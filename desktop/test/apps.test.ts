@@ -148,7 +148,7 @@ test("what the service still waits for is said above the list and on the row, an
   await it.pass(29_000);
   assert.equal(lists(it, before).length, 2, "and not again at once");
   await it.pass(1_000);
-  assert.deepEqual([lists(it, before), apps.notice(), said(it, "claude")], [["read", "pick up", "pick up"], undefined, "Claude Code is signed in. Cotal added its folder to PATH in ~/.zshrc."]);
+  assert.deepEqual([lists(it, before), apps.notice(), said(it, "claude")], [["read", "pick up", "pick up"], undefined, "Claude Code is ready. Cotal added its folder to PATH in ~/.zshrc."]);
   await it.pass(120_000);
   assert.equal(lists(it, before).length, 3);
 });
@@ -352,6 +352,17 @@ test("a sign-in right after an install says that the app is ready where the serv
   }
 });
 
+test("the service's own later look makes a new app ready", async context => {
+  const it = await open(context, claude), { apps } = it.app, out = { ...claude, state: "signed-out" as const }, signedIn = { ...claude, state: "signed-in" as const };
+  it.replies["agent-app-install"] = { app: out, serviceRefresh: { state: "pending", reason: "unconfirmed" } };
+  it.replies["agent-app-sign-in"] = () => { it.replies["agent-apps"] = list(signedIn); return { app: signedIn }; };
+  await apps.install(claude);
+  assert.match(said(it, "claude")!, /^Claude Code is signed in\. Cotal couldn't confirm/);
+  it.replies["agent-apps"] = { ...list(signedIn), serviceRefresh: { state: "refreshed" } };
+  await apps.check();
+  assert.equal(said(it, "claude"), "Claude Code is ready.");
+});
+
 test("what finished is said for as long as the app stays what it was then", async context => {
   const it = await open(context, claude), { apps } = it.app, installed = { ...claude, state: "installed" as const };
   it.replies["agent-app-install"] = { app: installed };
@@ -422,6 +433,13 @@ test("chats count as set up only when a list that was read afterwards says so", 
   operations.again("app:claude");
   await settle();
   assert.deepEqual([it.sent("agent-app-setup").length, it.state("app:claude")], [sent, undefined], "its button only looks");
+  const { chats: _, ...silent } = after;
+  it.replies["agent-apps"] = list(silent);
+  await apps.setUpChats(before);
+  assert.deepEqual([it.state("app:claude"), (operations.of("app:claude")!.error as DaemonRefusal).code, said(it, "claude")], ["failed", "OPERATION_UNKNOWN", undefined], "a list that says nothing about the chats doesn't either");
+  operations.dismiss("app:claude");
+  it.replies["agent-apps"] = list(before);
+  await apps.load();
   it.replies["agent-apps"] = list(after);
   await apps.setUpChats(before);
   assert.equal(said(it, "claude"), "Claude Code is set up for your chats. Open a new chat to see whether it reaches acme.");
@@ -498,6 +516,21 @@ test("a Codex update that didn't work keeps its folder, and the button tries the
   await settle();
   assert.deepEqual(it.sent("agent-app-install").at(-1), { op: "agent-app-install", name: "codex", replace: true });
   assert.deepEqual([it.state("app:codex"), apps.get().replace], [undefined, {}]);
+});
+
+test("another Codex that turns up doesn't take the way back to an update that was agreed to", async context => {
+  const it = await open(context, codex), { apps } = it.app, another = { ...codex, state: "signed-in" as const };
+  it.replies["agent-app-install"] = body => refused("OPERATION_FAILED", { native: { code: body.replace ? "CODEX_REPLACE_FAILED" : "CODEX_REPLACE_REQUIRED", detail: body.replace ? { recovery: "folder", output: "access denied" } : { folder: "C:\\Codex" } } });
+  await apps.install(codex);
+  it.replies["agent-apps"] = list(another);
+  await apps.load();
+  assert.equal(apps.status(row(it, "codex")!).action, undefined, "control: before the person agreed there is nothing left to ask");
+  it.replies["agent-apps"] = list(codex);
+  await apps.load();
+  await apps.install(codex, true);
+  it.replies["agent-apps"] = list(another);
+  await apps.load();
+  assert.deepEqual([it.state("app:codex"), apps.status(row(it, "codex")!).action], ["failed", { kind: "replace", label: "Update Codex" }]);
 });
 
 test("an updated Codex is not signed in without being asked, and one that nobody can find is no success", async context => {
@@ -592,6 +625,22 @@ test("a list that was asked for before a change never puts the older state back"
   older.answer(list(claude));
   await settle();
   assert.equal(states(it).claude, "signed-in");
+  it.last("agent-apps").answer(list({ ...claude, state: "signed-in" }));
+  await settle();
+  // The same where the older list doesn't have the app at all.
+  it.replies["agent-apps"] = undefined;
+  void apps.load();
+  const without = it.last("agent-apps");
+  void apps.install(claude);
+  await settle();
+  without.answer(list(codex));
+  await settle();
+  assert.deepEqual(states(it), { claude: "signed-in", codex: "missing" });
+  it.last("agent-apps").answer(list({ ...claude, state: "signed-in" }));
+  await settle();
+  it.replies["agent-apps"] = list(codex);
+  await apps.load();
+  assert.deepEqual(states(it), { codex: "missing" }, "control: a newer list takes it away");
 });
 
 test("a list that can't be read says so once, and keeps the one that was there", async context => {

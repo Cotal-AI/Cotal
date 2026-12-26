@@ -1,5 +1,5 @@
 /** Fills each form of the window with another valid value and leaves it again. Its own button sends the value once and changes nothing else.
- *  Cancel and Escape change nothing at all, however they are pressed. */
+ *  Cancel and Escape change nothing at all, however they are pressed. And a press that starts something never stops it too. */
 import assert from "node:assert/strict";
 import { openRenderer } from "./browser.mjs";
 import { openScene } from "./open.mjs";
@@ -22,8 +22,16 @@ const WAYS = {
   "Enter in its field": { leave: page => page.keyboard.press("Enter"), sent: 1 },
 };
 
+const hold = key => async (page, button) => {
+  await button.focus();
+  for (let i = 0; i < 40; i++) { await page.keyboard.down(key); await page.waitForTimeout(15); }
+  await page.keyboard.up(key);
+};
+/** Presses that go on after the button they are for has made way for Cancel. */
+const PRESSES = { "one click": (_, button) => button.click(), "a double click": (_, button) => button.dblclick(), "three clicks": (_, button) => button.click({ clickCount: 3 }), "Enter, held down": hold("Enter"), "Space, held down": hold("Space") };
+
 const { browser, address, close } = await openRenderer(), failed = [];
-let left = 0;
+let left = 0, kept = 0;
 try {
   for (const [form, { from, act, value, send, op, carries }] of Object.entries(FORMS)) for (const [way, { leave, sent }] of Object.entries(WAYS)) try {
     const scene = scenes.find(item => item.name === from), { page, context } = await openScene(browser, address, { ...scene, native: structuredClone(scene.native) });
@@ -42,6 +50,24 @@ try {
     console.log(`ok   ${form}, ${way}: ${op} sent ${asked.length} times`);
     await context.close();
   } catch (error) { failed.push(`${form}, ${way}`); console.log(`BAD  ${form}, ${way}: ${error.message}`); }
+  for (const [way, press] of Object.entries(PRESSES)) try {
+    const { native, act } = scenes.find(item => item.name === "apps-windows"), { page, context } = await openScene(browser, address, { native: { ...structuredClone(native), hold: ["agent-app-install"] }, act });
+    const cancel = page.getByRole("button", { name: "Cancel: Codex" }), row = page.locator('[data-row="Codex"]');
+    await page.evaluate(() => { const native = window.__TAURI_INTERNALS__, { invoke } = native; window.__stopped = 0; native.invoke = (command, args) => { if (command === "cancel_request") window.__stopped++; return invoke.call(native, command, args); }; });
+    await press(page, page.getByRole("button", { name: "Install: Codex" }));
+    await cancel.waitFor();
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(() => window.__asked.filter(({ op }) => op === "agent-app-install").length), 1, "it was started once");
+    assert.equal(await page.evaluate(() => window.__stopped), 0, "and the same press didn't stop it");
+    assert.ok(!(await row.innerText()).includes("Stopping"), "the row says that it goes on");
+    // The next press is meant for Cancel, also when it is a double click.
+    await cancel.dblclick();
+    await page.waitForFunction(() => window.__stopped > 0);
+    kept++;
+    console.log(`ok   Install pressed with ${way}: started once, and stopped only by Cancel`);
+    await context.close();
+  } catch (error) { failed.push(`Install, ${way}`); console.log(`BAD  Install, ${way}: ${error.message}`); }
 } finally { await close(); }
 assert.deepEqual(failed, [], "these forms failed");
+assert.equal(kept, Object.keys(PRESSES).length);
 assert.equal(left, Object.keys(FORMS).length * Object.keys(WAYS).length);

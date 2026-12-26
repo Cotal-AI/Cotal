@@ -6,7 +6,7 @@ import opencode from "../../../assets/agents/opencode.svg";
 import pi from "../../../assets/agents/pi.svg";
 import { CommandLineIcon } from "@hugeicons/core-free-icons";
 import { cn } from "cn";
-import { appStatus, ownChatRows, suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
+import { ownChatRows, suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
 import { Ask } from "../components/Ask";
 import { FixCard } from "../components/FixCard";
 import { Icon } from "../components/Icon";
@@ -79,10 +79,11 @@ function OwnChats({ item }: { item: AgentApp }) {
 }
 
 function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
-  const app = useApp(), { platform } = useStore(app.facts), { replace, pages, choose } = useStore(app.apps), operation = useOperation(appKey(item.name));
+  const app = useApp(), { replace, pages, choose } = useStore(app.apps), operation = useOperation(appKey(item.name));
+  useStore(app.facts);
   // The spaces to choose from are the ones on Home at this moment.
   useStore(app.home);
-  const { tone, text, copy, note, action } = appStatus(item, platform, replace[item.name]), { name, title } = item, finished = app.apps.finished(item), older = replace[name] || item.pendingCodexUpdate;
+  const { tone, text, copy, note, action } = app.apps.status(item), { name, title } = item, finished = app.apps.finished(item), older = replace[name] || item.pendingCodexUpdate;
   const spaces = !operation && choose[name] && action?.kind === "chats" ? app.apps.spaces(item).list : [];
   const run = operation !== undefined && operation.state !== "failed", failed = operation?.state === "failed", folder = operation?.error instanceof DaemonRefusal && operation.error.detail?.recovery === "folder";
   const act = () => {

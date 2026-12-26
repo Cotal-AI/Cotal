@@ -1,7 +1,7 @@
 /** The one sentence at the top of Home, and the one button beside it. It is worked out from what is known, with no window needed. */
 import { failureOf, type NextStep } from "./failures";
 import { APPS_FAILED, COTAL_CLOUD_IDP, hasDashboard, isSignedOutComputerAccount, type ComputerAccount, type SurfaceState } from "./model";
-import type { SpaceRow } from "./space-rows";
+import { accountsUnread, type SpaceRow } from "./space-rows";
 import { notRunning, unsureOf, type ServiceState } from "./state/service";
 import { NOT_ALL_CONNECTED, ROW_COPY, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, WAITING_TITLE } from "./surface-copy";
 import type { UpdateView } from "./updates-view";
@@ -42,7 +42,10 @@ function readySurface({ service, rows, accounts }: HomeInput): HomeSurface {
   const page = accounts.some(hasDashboard) ? { action: DASHBOARD } : {}, using = rows.filter(row => row.group !== "other"), works = using.some(row => row.word === "Working" || row.word === "Needs you" && row.works);
   if (using.some(row => row.network === "offline")) return surfaceOf("offline");
   if (service.status?.diskFull === true) return surfaceOf("disk-full");
-  const expired = accounts.find(account => account.mode === "sign-in-required");
+  // A sign-in would be saved in the file that can't be read. The spaces that work go on without it.
+  const unread = accountsUnread(service.status);
+  if (unread && !works) return { ...surfaceOf("accounts-unread"), description: unread };
+  const expired = unread ? undefined : accounts.find(account => account.mode === "sign-in-required");
   if (expired) return { ...surfaceOf((expired as { reason?: unknown }).reason === "computer-removed" ? "computer-removed" : "sign-in"), action: signIn(expired.idpUrl) };
   if (service.status?.recovery != null) return surfaceOf("needs-fix");
   const waiting = using.filter(row => row.word === "Needs you" && !row.works);

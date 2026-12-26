@@ -79,6 +79,12 @@ export function accountsOf(status: Status | undefined): ComputerAccount[] {
   return all.filter(item => typeof item.idpUrl === "string" && item.idpUrl.length > 0);
 }
 
+/** Why the service can't read the accounts saved here. What it still shows of them is from before, so nobody is asked to sign in for it. */
+export function accountsUnread(status: Status | undefined): string | undefined {
+  const { unread } = (status?.account ?? {}) as { unread?: unknown };
+  return typeof unread === "string" && unread ? unread : undefined;
+}
+
 /** The accounts on this computer. While no service runs that could name them, it is the one whose sign-in is still saved here. */
 export function accountsHere({ status, account }: { readonly status?: Status; readonly account?: { readonly idpUrl: string; readonly label?: string } }): ComputerAccount[] {
   const accounts = accountsOf(status);

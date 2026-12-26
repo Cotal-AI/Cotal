@@ -47,6 +47,7 @@ test("what finished is worked out from what is known now", () => {
     [[codex, { did: "signed in" }, service], "Codex is signed in."],
     [[codex, { did: "signed in", pathAdded: "your user PATH" }, { management: "local" }], "Codex is ready. Cotal added its folder to PATH in your user PATH."],
     [[codex, { did: "signed in", found: true }, service], "Codex is ready."],
+    [[codex, { did: "signed in", found: true }, { management: "other-copy", owner: { kind: "cli" } }], "Codex is signed in."],
     [[codex, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in. Your spaces can use it once the running agents finish."],
     [[codex, { did: "signed in" }, { management: "other-copy", owner: { kind: "cli" } }], "Codex is signed in."],
     [[codex, { did: "chats" }, service], "Codex is set up for your chats."],

@@ -28,7 +28,7 @@ export function Sidebar() {
     document.getElementById(PAGES[to]!.id)?.focus();
   };
   return (
-    <aside className="flex min-h-0 flex-col gap-5 overflow-y-auto border-r bg-sidebar px-4 pt-5 pb-4 max-[640px]:items-center max-[640px]:px-2">
+    <aside className="flex min-h-0 flex-col gap-5 overflow-y-auto border-r bg-sidebar px-4 pt-5 pb-4 max-[640px]:items-center max-[640px]:px-0">
       <div className="flex items-center gap-2 px-1">
         <img id="brand-mark" src={brand} alt="" className="size-7" />
         <strong className="text-[20px] font-extrabold tracking-[-.04em] max-[640px]:sr-only">cotal</strong>

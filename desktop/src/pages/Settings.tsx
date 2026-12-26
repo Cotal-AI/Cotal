@@ -4,6 +4,7 @@ import { Ask } from "../components/Ask";
 import { Copy } from "../components/Copy";
 import { FixCard } from "../components/FixCard";
 import { HostForm } from "../components/HostForm";
+import { Mark } from "../components/Mark";
 import { Details, Group, Row } from "../components/Row";
 import { Switch } from "../components/Switch";
 import { computerName } from "../computer-name";
@@ -12,9 +13,10 @@ import { useStore } from "../lib/react";
 import { useApp, useOperation } from "../lib/use-app";
 import { canonicalProvider, COTAL_CLOUD_IDP, holdsSignIn, hostOf, shownAccountLabel, type ComputerAccount } from "../model";
 import { servicePortraitLine, serviceQuestion, serviceRuns, setUpElsewhere, type ServiceAction } from "../service-manage";
-import { accountsHere } from "../space-rows";
+import { accountsHere, accountsUnread } from "../space-rows";
 import { accountKey } from "../state/accounts";
 import { unsureOf } from "../state/service";
+import { surfaceOf } from "../surface-copy";
 import { releaseUrl } from "../updates";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -85,14 +87,15 @@ function Rename({ name, onClose }: { name: string; onClose: () => void }) {
 
 function Accounts() {
   const app = useApp(), { all } = useStore(app.operations), [adding, setAdding] = useState(false);
-  const accounts = accountsHere(useStore(app.service)), known = new Set(accounts.map(account => canonicalProvider(account.idpUrl!))), { questions, outcomes } = useStore(app.accounts);
+  const service = useStore(app.service), unread = accountsUnread(service.status), accounts = accountsHere(service), known = new Set(accounts.map(account => canonicalProvider(account.idpUrl!))), { questions, outcomes } = useStore(app.accounts);
   // How something ended is said also where the account is gone by then.
   const others = [...new Set([...Object.keys(all).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length)), ...Object.keys(questions), ...Object.keys(outcomes)])].filter(provider => !known.has(provider));
   return (
     <Group title="Accounts" action={!adding && <Button size="sm" variant="ghost" onClick={() => setAdding(true)}>Add account</Button>}>
+      {unread && !accounts.some(({ message }) => message === unread) && <Row name="Saved accounts" title={surfaceOf("accounts-unread").title} media={<Mark tone="problem" />}>{unread}</Row>}
       {accounts.map(account => <Account key={account.idpUrl} account={account} />)}
       {others.map(provider => <Account key={provider} account={{ idpUrl: provider, mode: "none", hostSupport: "", spaces: [] }} />)}
-      {!accounts.length && !others.length && !adding && <Row name="Accounts" title="No account" actions={<Button size="sm" onClick={() => app.signIn(COTAL_CLOUD_IDP)}>Sign in</Button>}>Sign in, and your spaces can run agents on this computer.</Row>}
+      {!unread && !accounts.length && !others.length && !adding && <Row name="Accounts" title="No account" actions={<Button size="sm" onClick={() => app.signIn(COTAL_CLOUD_IDP)}>Sign in</Button>}>Sign in, and your spaces can run agents on this computer.</Row>}
       {adding && <Row name="Add account" title="Another Cotal host" below={<HostForm onClose={() => setAdding(false)} />} />}
     </Group>
   );

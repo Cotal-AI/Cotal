@@ -16,7 +16,7 @@ import { useStore } from "../lib/react";
 import { useApp, useHeadingFocus, useOperation, useSeconds } from "../lib/use-app";
 import { takeStep } from "../next-step";
 import { COTAL_CLOUD_IDP, canonicalProvider, holdsSignIn, hostOf, sameProvider } from "../model";
-import { accountsOf, type SpaceRow } from "../space-rows";
+import { accountsOf, accountsUnread, type SpaceRow } from "../space-rows";
 import { accountKey } from "../state/accounts";
 import { agentKey } from "../state/agents";
 import type { App } from "../state/app";
@@ -58,8 +58,8 @@ function stepOf(app: App, { step, provider }: HomeAction): { key: string; act: (
 }
 
 function Headline({ surface, linked, first }: { surface: HomeSurface; linked: boolean; first: boolean }) {
-  const app = useApp(), { all } = useStore(app.operations), { notice } = useStore(app.service), { all: fixes } = useStore(app.fixes), [host, setHost] = useState(false);
-  const { title, description, cause, action, openRow } = surface, mark = SURFACE_COPY[cause as SurfaceCause]?.mark;
+  const app = useApp(), { all } = useStore(app.operations), { notice, status } = useStore(app.service), { all: fixes } = useStore(app.fixes), [host, setHost] = useState(false);
+  const { title, description, cause, action, openRow } = surface, unread = accountsUnread(status), mark = SURFACE_COPY[cause as SurfaceCause]?.mark;
   const at = mark ? title.indexOf(mark) : -1, { key, act } = action ? stepOf(app, action) : { key: "", act: undefined };
   // The row of what runs or failed has its own way on, and so has the card of what Cotal found. Where nobody saw the end of a start, a stop
   // or a restart, that row only looks, so what this computer needs now is offered as well.
@@ -72,6 +72,7 @@ function Headline({ surface, linked, first }: { surface: HomeSurface; linked: bo
       </h1>
       <p id="connection-description" role="status" className="mt-2 max-w-[60ch] text-muted-foreground">{description}</p>
       {notice && <p className="mt-2 max-w-[60ch]">{notice}</p>}
+      {unread && unread !== description && <p className="mt-2 max-w-[60ch]">{unread}</p>}
       {action && act && !taken && !(linked && signIn) && !(host && signIn) && (
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <Button id="recover" onClick={act}>{action.label}{action.step === "dashboard" && <Icon icon={ArrowUpRight01Icon} />}</Button>

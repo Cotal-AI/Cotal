@@ -18,6 +18,8 @@ const installed = [apps[0], ...none.slice(1)];
 
 const working = { status: { state: "ready", pid: 4242, startedAt: "2026-12-25T08:00:00.000Z", account: account([connected]), managers: [host("acme")], agents, agentTerminal: true }, spaces: catalog, apps };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
+const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
+const accountsUnread = { ...working, spaces: [], status: { ...working.status, account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [], agents: [] } };
 const silent = (code, detail) => ({ ...working, status: undefined, refusals: { status: { code, message: "The background service did not answer.", detail } } });
 const takeover = { space: "acme", desired: true, observed: "not-requested", provider: SELF, custodyRecovery: { holder: SELF, candidate: "b".repeat(64) } };
 const portrait = { availability: "running", version: "0.230.0", location: "/Applications/Cotal.app", kind: "app", own: true, identityKnown: true, agents: ["reviewer (Claude Code)"], lines: [{ id: "a", label: "reviewer (Claude Code)", kind: "agent" }, { id: "h", label: "Acme Research's agent host", kind: "host" }] };
@@ -110,6 +112,14 @@ export const scenes = [
     if (await page.locator("#service-start").count()) throw new Error("another copy's service is offered a Start that is refused");
   } },
   { name: "settings-account-message", native: { ...working, status: { ...working.status, account: account([connected], { message: "Cotal Cloud refused this computer. Cotal asks again by itself." }) } }, act: settings, expect: waitForText("Cotal asks again by itself.") },
+  { name: "home-accounts-unread", native: accountsUnread, expect: async page => {
+    await waitForText("so it can't check the accounts")(page);
+    if (await page.locator("#recover").count()) throw new Error("a sign-in is offered that can't be saved");
+  } },
+  { name: "settings-accounts-unread", native: accountsUnread, act: settings, expect: async page => {
+    await waitForText("Cotal can't read your saved accounts")(page);
+    if (await page.getByRole("button", { name: /^Sign in/ }).count()) throw new Error("a sign-in is offered that can't be saved");
+  } },
   { name: "settings-login-error", native: { ...working, platform: "win32", presence: { loginError: "An older entry still opens Cotal for everyone on this computer. Remove it as an administrator." } }, act: settings, expect: async page => {
     await waitForText("Remove it as an administrator.")(page);
     if (!await page.getByRole("switch", { name: "Open Cotal at login" }).isEnabled()) throw new Error("the switch can't be used beside the error");

@@ -1,4 +1,4 @@
-import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DOWNLOADS, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, pickupOf, serviceOwnerOf, signInUrl, type AgentApp, type AppManagement, type Done, type PickupWait, type ServiceOwner } from "../agent-apps-model";
+import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DOWNLOADS, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, pickupOf, serviceOwnerOf, signInUrl, type AgentApp, type AppManagement, type AppStatus, type Done, type PickupWait, type ServiceOwner } from "../agent-apps-model";
 import { uncertain, type Answer } from "../lib/bridge";
 import type { Handle, Operation, Start } from "../lib/operations";
 import { Store } from "../lib/store";
@@ -89,8 +89,9 @@ export class Apps extends Store<AppsState> {
           if (management === "service" && was !== "service" && wait) this.returned = true;
           this.manage(management, serviceOwnerOf(result.serviceOwner), mine);
         }
-        // A change that answered since then knows its own app better than this list.
-        this.take(apps.map(app => (this.changed.get(app.name) ?? 0) > mine ? before.find(({ name }) => name === app.name) ?? app : app));
+        // A change that answered since then knows its own app better than this list, also where the list doesn't have the app at all.
+        const newer = new Map(before.filter(({ name }) => (this.changed.get(name) ?? 0) > mine).map(app => [app.name, app]));
+        this.take([...apps.filter(({ name }) => !newer.has(name)), ...newer.values()]);
       }
       this.hear(result, mine);
       read = true;
@@ -109,7 +110,9 @@ export class Apps extends Store<AppsState> {
     const said = pickupOf(serviceRefresh);
     if (!said || mine < this.answered) return;
     this.answered = mine;
-    this.set({ wait: said.wait });
+    // A service that has looked again since an app was changed knows that app.
+    const found = Object.entries(this.get().done).map(([name, value]) => [name, (this.changed.get(name) ?? mine) < mine ? { ...value, found: true } : value] as const);
+    this.set({ wait: said.wait, ...(said.wait ? {} : { done: Object.fromEntries(found) }) });
   }
 
   /** What was said about an app, and what failed for it, goes with the app it was about. */
@@ -129,7 +132,9 @@ export class Apps extends Store<AppsState> {
     for (const app of apps) if (!this.stands(app)) this.app.operations.dismiss(appKey(app.name));
   }
 
-  private offered(app: AgentApp): string | undefined { return appStatus(app, this.app.facts.get().platform, this.get().replace[app.name]).action?.kind; }
+  /** What an app's row says when nothing runs on it. */
+  status(app: AgentApp): AppStatus { return appStatus(app, this.app.facts.get().platform, this.get().replace[app.name], this.tried.get(app.name)?.change === "replace"); }
+  private offered(app: AgentApp): string | undefined { return this.status(app).action?.kind; }
 
   /** Whether what failed for an app would still be tried again: the row would offer the same, or its button only looks. */
   private stands(app: AgentApp): boolean {
@@ -254,7 +259,9 @@ export class Apps extends Store<AppsState> {
       catch { if (done.did === "chats") throw new DaemonRefusal("OPERATION_UNKNOWN", `The setup ran, but Cotal couldn't read how ${title} stands now.`); }
       over = true;
       const row = this.of(name);
-      if (done.did === "chats" && row && chatsState(row) === "not-set-up") throw new DaemonRefusal("OPERATION_FAILED", `The setup ended, but ${title} still says that it isn't set up.`);
+      const chats = done.did === "chats" && row && row.state !== "missing" ? chatsState(row) ?? "unknown" : undefined;
+      if (chats === "not-set-up") throw new DaemonRefusal("OPERATION_FAILED", `The setup ended, but ${title} still says that it isn't set up.`);
+      if (chats === "unknown") throw new DaemonRefusal("OPERATION_UNKNOWN", `The setup ran, but Cotal can't tell whether ${title} is set up for your chats now.`);
       // Only what the list says of the very thing that was done is said. Another copy of Codex says nothing about the update.
       if (!row || row.state === "missing" || done.did === "updated" && row.selectedByUpdate !== true || done.did === "signed in" && row.state !== "signed-in" || done.did === "chats" && chatsState(row) !== "set-up") return;
       this.set({ done: { ...this.get().done, [name]: { ...done, standing: standing(row) } } });

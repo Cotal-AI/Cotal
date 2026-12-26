@@ -124,7 +124,7 @@ function installerView(input: UpdateInput, view: Pick<UpdateView, "policy" | "pr
   const known = serviceUpdates(answering(service)), { release, version } = newestKnown(updates.release, known, facts.platform), install = serviceInstall(known);
   const newer = newerVersion(version, facts.version ?? "") ? version! : undefined;
   const action: UpdateButton | undefined = install?.kind === "stopped" ? { step: "release", label: "Open release page" } : install?.kind === "setup-incomplete" ? { step: "finish-setup", label: "Finish setup" } : newer && !install ? INSTALLER : undefined;
-  const summary = install ? serviceUpdateSummary(known!, facts.version ?? "") : release ? releaseUpdateRow(release, facts.version ?? "", version).summary : known ? serviceUpdateSummary(known, facts.version ?? "") : app?.reason ?? (facts.version ? `Version ${facts.version}` : "");
+  const summary = install ? serviceUpdateSummary(known!, facts.version ?? "") : release ? releaseUpdateRow(release, facts.version ?? "", version).summary : known && facts.platform === "linux" ? serviceUpdateSummary(known, facts.version ?? "") : app?.reason ?? (facts.version ? `Version ${facts.version}` : "");
   return {
     ...view, summary: checking ? "Checking for updates…" : putting ?? summary, action,
     lastCheck: updates.opened ?? release?.failure ?? lastChecked(release ? new Date(release.checkedAt).toISOString() : known?.lastCheck),
@@ -181,12 +181,14 @@ export function updateView(input: UpdateInput): UpdateView {
   const action = stuck ? moveButton(input.moveFailure) : resolve ? { step: "resolve", label: resolve.label } as const : installButton(app, receipt, linux, facts.version);
   const fallback = !stuck && !linux && (app.phase === "failed" || app.phase === "download-failed") && newerVersion(app.version, facts.version ?? "") ? INSTALLER : undefined;
   // What happened to the last attempt says more than that the version is still there.
-  const refused = action !== undefined && (updateStillClosing(receipt) || updateStoppedPartway(receipt) && app.phase !== "failed") || occupied(receipt);
+  // Before the first check it is all there is to say. After one, what the check found comes first where there is nothing to install.
+  const refused = action !== undefined && (updateStillClosing(receipt) || updateStoppedPartway(receipt) && app.phase !== "failed" || occupied(receipt)) || occupied(receipt) && ["idle", "checking"].includes(app.phase);
   const refusal = !linux && !progress && refused ? said : undefined;
   const moved = stuck && input.moveFailure ? `${app.version ? `Cotal ${app.version} is available. ` : ""}${input.moveFailure.text}` : undefined;
   const plain = `${updates.failed ? `${appUpdateFailure(updates.failed)} ` : ""}${appUpdateSummary(app, auto, facts.platform)}`;
   const summary = updates.retrying ? RETRYING : updates.unconfirmed ?? (checking ? "Checking for updates…" : putting ?? refusal ?? moved ?? plain);
-  const before = summary === refusal || app.phase === "failed" ? undefined : failedBefore;
+  // A failure that names no version, such as a check that couldn't run, doesn't explain why the install before it failed.
+  const before = summary === refusal || app.phase === "failed" && app.version !== undefined ? undefined : failedBefore;
   const version = appUpdateNotice(app, dismissed, facts.platform);
   // Linux: an install the person chose here and that didn't work stays on Home, also once there is nothing to offer any more.
   const tried = linux && updates.tried && !progress && !version && !["current", "ready", "installing", "idle"].includes(app.phase);
