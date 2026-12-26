@@ -235,7 +235,10 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
     hole.counted === 6 && gap instanceof RunJournalPrefixTruncated && gap.expectedN === 3 && gap.foundN === 4 && tornMs > 1_500 && tornMs < 10_000,
     { counted: hole.counted, read: hole.read, expected: gap?.expectedN, found: gap?.foundN, tornMs });
   const plainAt = Date.now(), plain = await readWith(async () => {}, "r-torn"), plainMs = Date.now() - plainAt;
-  c("and at once where nothing was taken back", plain.error instanceof RunJournalPrefixTruncated && plain.error.expectedN === 3 && plainMs < 1_500, { read: plain.read, plainMs });
+  c("and at once where nothing was taken back", plain.error instanceof RunJournalPrefixTruncated && plain.error.expectedN === 3 && plain.error.foundN === 4 && plainMs < 1_500, { read: plain.read, plainMs });
+  const heldAt = Date.now(), held = await readWith(async (consumer) => { await consumer.next(); }, "r-torn"), heldMs = Date.now() - heldAt;
+  c("and after 20 seconds, still as a lost record and not as a timeout, where another reader keeps one",
+    held.error instanceof RunJournalPrefixTruncated && heldMs > 19_000 && heldMs < 30_000, { read: held.read, heldMs });
 
   // One record is taken back for 17 seconds. Its next delivery has a number above the count, and it comes
   // after every pull that was open at the start has expired without it.
