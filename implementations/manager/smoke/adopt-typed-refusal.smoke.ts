@@ -115,6 +115,8 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
     },
     logSeatReaped: () => {},
     serveBound: () => true,
+    holdForRetirement: () => false,
+    shredUserSecrets: async () => {},
     dropInlineSnapshot: () => true,
     deprovision: async () => { deprovisions++; },
   } as unknown as PreservationDeps;

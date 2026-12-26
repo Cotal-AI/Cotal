@@ -270,6 +270,15 @@ export class NamesCapacity {
     }
   }
 
+  /** Hold the name of a lifecycle that ended without {@link freeSlot} until it is retired. A name that is in
+   *  use stays with its agent, and the answer is false. */
+  holdForRetirement(target: TeardownTarget): boolean {
+    const p = parsePrincipalKey(target.id);
+    if (!p || this.nameInUse(target.name, new Set())) return false;
+    this.deps.holdRetirement(target.name, { opId: managedRetirementOpId(target.lifecycleUid), owner: p.owner, actor: p.actor, target, startedAt: Date.now() });
+    return true;
+  }
+
   /** Prune expired cooling stamps (drop those at/before now) and return the live count - the
    *  recycle floor's contribution to the ceiling (P4c). Lazy: pruned only when the gate consults it. */
   coolingCount(): number {

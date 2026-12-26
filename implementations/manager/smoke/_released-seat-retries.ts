@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
-import { mintLifecycleUid, newIdentity, type AgentHandle, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
+import { managedRetirementOpId, mintLifecycleUid, newIdentity, type AgentHandle, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import { launchSeat } from "@cotal-ai/seat";
 import { makeSeatRoot, privateUserHome } from "@cotal-ai/smoke-kit";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -16,6 +16,7 @@ import { Manager, type ManagedAgent, type ManagerOptions } from "../src/manager.
 import { preservationOf } from "../src/preservation.js";
 import { remoteRetainedAgentValidationRequest, retainedAgentAuthority } from "../src/remote-authority.js";
 import { retainedRetry } from "../src/released-adoption-retry.js";
+import type { Retirement } from "../src/retirement.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 
@@ -38,6 +39,9 @@ class ReleasedSeatManager extends Manager {
   }
   listed(): Map<string, ManagedAgent> {
     return this.agents;
+  }
+  names(): Retirement {
+    return this["retirement"];
   }
 }
 
@@ -100,7 +104,7 @@ function service(mode: Mode, during: { validation?: (actor: string) => Promise<v
     if (mode.startsWith("refused")) {
       const { space, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target } = request;
       return Response.json({ v: 1, kind: "manager-retained-agent-refusal", space, owner, actor, instanceId, managerLifecycleUid,
-        requestId, registrationProof, serveEpoch, target, reason: target.actor === "one" ? "retired" : "superseded" });
+        requestId, registrationProof, serveEpoch, target, reason: target.actor === "two" ? "superseded" : mode === "refused after it ended" ? "revoked" : "retired" });
     }
     if (mode === "no answer") throw new TypeError("fetch failed", { cause: { code: requests.length <= 2 ? "ECONNRESET" : "ECONNREFUSED" } });
     const { space, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target } = request;
@@ -131,7 +135,7 @@ async function measure(mode: Mode) {
     },
     prepareAgentRetirement: async ({ target }) => {
       prepared.push(target.actor);
-      if (prepared.length === 1) throw new Error("the service is restarting");
+      if (prepared.length === 1 || mode === "refused after it ended" && target.actor === "two") throw new Error("the service is restarting");
     },
     actors: { serve: "serve" } as NonNullable<ManagerOptions["remoteAuthority"]>["actors"],
     mintRetirementRequester: async ({ target, serveEpoch }) => {
@@ -200,14 +204,25 @@ async function measure(mode: Mode) {
       return { counts: [requests.length, requests.length, requests.length], claims };
     }
     if (mode === "refused after it ended") {
+      const uid = Object.fromEntries(names.map((name) => [name, readReleasedSeatReference(root, space, name)!.lifecycleUid]));
+      const left = () => names.filter((name) => {
+        const paths = agentLifecycleSecretFilePaths(root, space, name, uid[name]!);
+        return existsSync(paths.actorToken) || existsSync(paths.sentinelCreds);
+      });
       manager.bindService(7);
       await manager.reclaimReleasedSeats();
       const atStart = requests.length;
       await manager.reclaimReleasedSeats();
+      const held = manager.names().held("one");
+      const first = { kept: names.filter((name) => readSeatRecord(root, space, name) || readReleasedSeatReference(root, space, name)), custody: readdirSync(seatRoot!),
+        prepared: [...prepared], asked: asked.length, secrets: left(), held: names.map((name) => manager.names().held(name)?.opId) };
+      // What a new start of the held name does.
+      await manager.names().deprovision(held!.target);
       console.log(`${mode}: ${atStart} at start, ${requests.length} after another check`);
-      assert.deepEqual({ kept: names.filter((name) => readSeatRecord(root, space, name) || readReleasedSeatReference(root, space, name)), custody: readdirSync(seatRoot!),
-        prepared, asked: asked.length, unfinished: logs.filter((line) => line.includes("the service is restarting")).length },
-        { kept: [], custody: [], prepared: names, asked: 1, unfinished: 1 }, "an agent that had already ended leaves nothing behind, also when its one cleanup fails");
+      assert.deepEqual({ first, prepared, asked, secrets: left() }, {
+        first: { kept: [], custody: [], prepared: names, asked: 0, secrets: ["one"], held: [managedRetirementOpId(uid.one!), undefined] },
+        prepared: ["one", "two", "one"], asked: [`one ${uid.one} 7`], secrets: [],
+      }, "a revoked agent's name is held until its cleanup is done; for another reason only the local secrets go");
       return { counts: [atStart, atStart, requests.length], claims };
     }
     if (mode === "refused for good") {

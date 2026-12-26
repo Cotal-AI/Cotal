@@ -1,5 +1,5 @@
-import { copyPersonaEndpoints, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
-import type { CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
+import { copyPersonaEndpoints, describeCleanupFailures, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
+import type { CleanupFailure, CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, identityVerdict, readRecord, recordPath, socketPath } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
@@ -16,6 +16,7 @@ import { RELEASED_LIMIT_STEPS_MS, RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEP
 import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
+import type { TeardownTarget } from "./retirement.js";
 import type { ReleaseOutcome } from "@cotal-ai/seat";
 import { requireRuntimeReap } from "./runtime/index.js";
 import { recordsItsStop, unendedRecorded } from "./runtime/linux-stop.js";
@@ -135,6 +136,7 @@ export interface PreservationDeps {
   dropSeatRecord: (...args: Parameters<Manager["dropSeatRecord"]>) => ReturnType<Manager["dropSeatRecord"]>;
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   fileDigest: (...args: Parameters<Manager["fileDigest"]>) => ReturnType<Manager["fileDigest"]>;
+  holdForRetirement: (target: TeardownTarget) => boolean;
   logSeatReaped: (...args: Parameters<Manager["logSeatReaped"]>) => ReturnType<Manager["logSeatReaped"]>;
   onAgentExit: (...args: Parameters<Manager["onAgentExit"]>) => ReturnType<Manager["onAgentExit"]>;
   recordContinuityAtStop: (...args: Parameters<Manager["recordContinuityAtStop"]>) => ReturnType<Manager["recordContinuityAtStop"]>;
@@ -145,6 +147,7 @@ export interface PreservationDeps {
   resumesRefusedFullAccess: (entries: readonly ManagerResumeAgent[]) => Promise<ReadonlyMap<string, string>>;
   runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
   serveBound: () => boolean;
+  shredUserSecrets: (...args: Parameters<Manager["shredUserSecrets"]>) => ReturnType<Manager["shredUserSecrets"]>;
   /** {@link ManagedStaticLifecycle.startupRecovery}. */
   startupRecovery: () => Promise<void> | undefined;
   stopHandle: (...args: Parameters<Manager["stopHandle"]>) => ReturnType<Manager["stopHandle"]>;
@@ -182,6 +185,7 @@ export function preservationDeps(m: Manager): PreservationDeps {
     dropSeatRecord: (...args) => m["dropSeatRecord"](...args),
     executionRefusal: (...args) => m["executionRefusal"](...args),
     fileDigest: (...args) => m["fileDigest"](...args),
+    holdForRetirement: (target) => m["namesCapacity"].holdForRetirement(target),
     logSeatReaped: (...args) => m["logSeatReaped"](...args),
     onAgentExit: (...args) => m["onAgentExit"](...args),
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
@@ -191,6 +195,7 @@ export function preservationDeps(m: Manager): PreservationDeps {
     resumesRefusedFullAccess: (entries) => resumesRefusedFullAccess(m, entries),
     runtimeFor: (...args) => m["runtimeFor"](...args),
     serveBound: () => m.serveBound(),
+    shredUserSecrets: (...args) => m["shredUserSecrets"](...args),
     startupRecovery: () => m["staticLifecycle"].startupRecovery,
     stopHandle: (...args) => m["stopHandle"](...args),
     validateRetainedAuthority: (...args) => m["validateRetainedAuthority"](...args),
@@ -1070,7 +1075,7 @@ export class Preservation {
         unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
       },
     };
-    if (refused) return this.endRefusedSeat(agent);
+    if (refused) return this.endRefusedSeat(agent, refused.reason);
     this.agents.set(name, agent);
     this.watchExit(agent);
     if (agent.control) {
@@ -1086,9 +1091,8 @@ export class Preservation {
   }
 
   /** Stop a seat whose lifecycle the service refused for good. It is never listed as an agent of this Manager.
-   *  Until its exit is proved both of its records stay, so the next check finds the same seat again. After that
-   *  they go, and the service is asked once to retire a lifecycle it has already called over. */
-  private async endRefusedSeat(a: ManagedAgent): Promise<ReleasedAdoptionOutcome> {
+   *  Until its exit is proved both of its records stay, so the next check finds the same seat again. */
+  private async endRefusedSeat(a: ManagedAgent, reason: RetainedAgentRefusalError["reason"]): Promise<ReleasedAdoptionOutcome> {
     const unstopped = this.stopHandle(a, true, { kind: "stopped-shutdown" });
     try {
       if (unstopped !== undefined) throw new Error(unstopped);
@@ -1102,8 +1106,16 @@ export class Preservation {
     this.logSeatReaped(a, { kind: "stopped-shutdown" });
     if (a.launch.source.kind === "inline") this.dropInlineSnapshot(a.name, a.lifecycleUid);
     removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
-    await this.deprovision(this.parts.seatStop.teardownTarget(a)).catch((e) =>
-      console.error(`! ${a.name}: the refused seat ended, but the cleanup of its lifecycle ${a.lifecycleUid} did not finish and is not tried again: ${rejectionText(e)}`));
+    // A revoked lifecycle still has to be retired, so its name is held for that, as after a despawn. The other
+    // reasons leave nothing to wait for, so there the local secrets go whatever the service answers.
+    const target = this.parts.seatStop.teardownTarget(a);
+    const held = reason === "revoked" && this.deps.holdForRetirement(target);
+    const unshredded: CleanupFailure[] = [];
+    if (!held) await this.deps.shredUserSecrets(unshredded, a.secretPaths ?? {});
+    const failure = await this.deprovision(target).then(() => undefined, rejectionText);
+    const left = [unshredded.length ? describeCleanupFailures(unshredded) : undefined, failure].filter(Boolean).join("; ");
+    if (left)
+      console.error(`! ${a.name}: the refused seat ended, but the cleanup of its lifecycle ${a.lifecycleUid} did not finish (${left}); ${held ? "the name is held, and starting it again repeats the cleanup" : "it is not tried again"}`);
     return "done";
   }
 }
