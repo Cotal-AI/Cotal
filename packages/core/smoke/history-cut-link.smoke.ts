@@ -134,12 +134,12 @@ async function newAgent(name: string) {
 }
 
 const say = (text: string) => async () => { await poster.multicast(text, { channel: "incident" }); };
-const LOST = "the connection broke during the read, and messages the broker had sent were lost";
-/** A link that breaks shows the loss in two ways: nothing more comes, or a later post comes after the hole. */
+const LOST = "some of the messages the broker sent for this read did not arrive";
+/** The link breaks with nothing sent meanwhile, or with one more post sent while it is away. */
 const LINKS = [
   { on: "a whole link", breaks: 0 },
   { on: "a link that loses the last posts", breaks: 1 },
-  { on: "a link that loses posts before a later one", breaks: 1, later: true },
+  { on: "a link that loses the last posts while one more is sent", breaks: 1, later: true },
 ] as const;
 type Link = Awaited<ReturnType<typeof faultyLink>>;
 const arm = ({ state }: Link, { breaks, ...link }: typeof LINKS[number], what: string) => {
@@ -187,7 +187,7 @@ for (const test of LINKS) {
     const entry = m.json<{ msg: CotalMessage; channel: string; seq: number; generation: number }>();
     stored.push({ channel: entry.channel, generation: entry.generation, seq: entry.seq, text: textOf(entry.msg) });
   }
-  assert.deepEqual(stored, all.map((post) => ({ channel: "incident", generation, ...post })), `${test.on}: in the end the member's inbox has every post, once and in order`);
+  assert.deepEqual(stored, all.map((post) => ({ channel: "incident", generation, ...post })), `${test.on}: in the end the inbox stream holds every post for this member, once and in order`);
 }
 
 for (const e of [...agents, dlv, sup, poster, mgr]) await e.stop().catch(() => {});

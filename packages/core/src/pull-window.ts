@@ -27,7 +27,7 @@ export class Arrivals {
   /** For a pull that yielded nothing: throws when the broker has sent more than arrived, by the consumer's fresh `info`. */
   complete(info: Pick<ConsumerInfo, "delivered">): void { this.upTo(info.delivered.consumer_seq); }
   private upTo(sent: number): void {
-    if (sent !== this.last) throw new Error("the connection broke during the read, and messages the broker had sent were lost");
+    if (sent !== this.last) throw new Error("some of the messages the broker sent for this read did not arrive");
   }
 }
 

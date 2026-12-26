@@ -1307,7 +1307,7 @@ export class EndpointHistory {
     try {
       raw = await this.collectHistory(subject, { seq: sinceSeq + 1 }, {}, route.stream);
     } catch (e) {
-      this.deps.emit("error", e as Error);
+      this.deps.emitReplayError(e as Error);
       if (isPermissionDenied(e)) throw e;
       return { messages: [], seqs: [], dropped: true, unanswered: true };
     }
@@ -1375,7 +1375,7 @@ export class EndpointHistory {
         : raw.some((sm, i) => !Number.isSafeInteger(sm.seq) || sm.seq !== sinceSeq + 1 + i);
     } catch (e) {
       // Completeness could not be read, so the read is reported as unanswered: nothing settles on it.
-      this.deps.emit("error", e as Error);
+      this.deps.emitReplayError(e as Error);
       if (isPermissionDenied(e)) throw e;
       return { messages: [], seqs: [], dropped: true, unanswered: true };
     }
