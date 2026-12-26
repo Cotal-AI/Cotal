@@ -4,9 +4,9 @@ import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
 import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
 import { retainAdmission, RetainStopBusy } from "./retain-admission.js";
-import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
+import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, HostingCheckResult, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
-import { connectCheck } from "./connect.js";
+import { connectCheck, hostingCheck } from "./connect.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { serviceIdentityRepairSpaces } from "./service-records.js";
 import { hasCheckableServiceRegistration } from "./register.js";
@@ -287,7 +287,8 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
   return (req: ServiceRequest, write: WorkerConnection["write"], replyTask: WorkerConnection["replyTask"], managerResult: RunManagerResult): void => {
     if (req.op === "connect-check") {
-      replyTask(connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull).catch((error: unknown): ConnectCheckResult => {
+      const check: Promise<ConnectCheckResult | HostingCheckResult> = req.hosting ? hostingCheck(req.space, machineHome) : connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull);
+      replyTask(check.catch((error: unknown): ConnectCheckResult => {
           observeRequest(error, req.space);
           return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the check" };
         })

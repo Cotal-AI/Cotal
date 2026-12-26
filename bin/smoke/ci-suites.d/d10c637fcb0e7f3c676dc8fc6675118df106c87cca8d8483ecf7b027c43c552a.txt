@@ -1,0 +1,2 @@
+# A space that an account turns on gets its agent host and asks for no service registration; what is registered already stays as it is.
+smoke:account-agent-host-only

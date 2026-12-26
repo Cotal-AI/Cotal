@@ -163,9 +163,8 @@ async function runCell(opts: CellOptions): Promise<void> {
           ? [{ agent: "claude", state: "unavailable", reason: "claude harness needs claude on PATH" }]
           : [{ agent: "claude", state: "available" }];
         const managers = [{ space: "alpha", state: "answering", instanceId: "mgr_1", connectors }];
-        const spaceResult = req.op === "connect-check" ? { space: "alpha", outcome: "ready-to-register" }
+        const spaceResult = req.op === "connect-check" ? { space: "alpha", outcome: "ready-to-host" }
           : req.op === "manager-status" || req.op === "manager-start" ? managers[0]
-          : req.op === "register" ? { space: "alpha", outcome: "pending", message: "Waiting for approval" }
           : undefined;
         const account = {
           idpUrl: idp,
@@ -276,6 +275,8 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
         [{ step: "install", outcome: "already-installed", detail: `${unit} is already installed` }],
       );
       await checkDisabledSetup(dir, env, unit);
+      assert.ok(ops.includes("space-intent") && ops.includes("manager-start"), "setup turned the space on and started its agent host");
+      assert.ok(!ops.includes("register") && !ops.includes("service-connect"), "setup asks for no service registration of this computer");
       const discoveryAt = ops.length;
       const missingSetup = await setupCli(dir, env, "--space", "absent", "--json");
       const missing = JSON.parse(missingSetup.stdout).error;
