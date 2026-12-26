@@ -488,7 +488,7 @@ export async function runLocalLegacyBoundaryCutover(
   const dropAttempt = async (attemptId: string): Promise<boolean> => {
     for (const giveUpAt = clock() + DROP_WAIT_MS; ; await pause(DROP_POLL_MS)) {
       abortCalls++;
-      if (await opts.deps.abortPreservation(attemptId).catch(() => false)) return true;
+      try { if (await opts.deps.abortPreservation(attemptId)) return true; } catch { /* It confirms nothing. */ }
       if (clock() >= giveUpAt) return false;
     }
   };

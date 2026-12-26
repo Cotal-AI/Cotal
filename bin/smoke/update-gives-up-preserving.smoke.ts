@@ -41,7 +41,11 @@ const update = async (label: string, startMs: number, { lost = false, rejects = 
       if (lost) throw new Error("the connection was lost");
       return outcome;
     },
-    abortPreservation: async (attemptId) => { if (asked++ < rejects) throw new Error("the connection was lost"); try { manager.abortPreservation(attemptId); return true; } catch { return false; } },
+    abortPreservation: (attemptId) => {
+      // The first failure is a throw, the later ones are rejections.
+      if (asked++ < rejects) { const gone = new Error("the connection was lost"); if (asked === 1) throw gone; return Promise.reject(gone); }
+      try { manager.abortPreservation(attemptId); return Promise.resolve(true); } catch { return Promise.resolve(false); }
+    },
     fenceDelivery: async () => async () => { delivery = "running"; },
     commitPreservation: refuse, stopSourceManager: refuse, startCandidateManager: refuse, resumeCandidate: refuse, commitResume: refuse, finalizeResume: refuse,
     now: () => time, sleep: async (ms) => { time += ms; await after(Math.min(ms, 20)); },
@@ -49,7 +53,7 @@ const update = async (label: string, startMs: number, { lost = false, rejects = 
   const outcome = await runLocalLegacyBoundaryCutover({ space: "gives-up", root: workspaceRoot, servers: "nats://127.0.0.1:1", mode: "auth", auth, oldVersion: "0.1.0", targetVersion: "0.2.0", stackKind: "controller", seats: [seat], deps });
   const state = inner.maintenanceState;
   await starting;
-  return { kind: outcome.kind, reason: outcome.kind === "stayed" ? outcome.reason : undefined, released: outcome.lift?.ok, detail: outcome.detail, line: outcome.userLine, aborts: outcome.abortCalls, delivery, state, admits: inner.beginLifecycle() !== undefined };
+  return { kind: outcome.kind, reason: outcome.kind === "stayed" ? outcome.reason : undefined, released: outcome.lift?.ok, detail: outcome.detail, line: outcome.userLine, aborts: outcome.abortCalls, waited: time, delivery, state, admits: inner.beginLifecycle() !== undefined };
 };
 
 try {
@@ -58,13 +62,13 @@ try {
   const lost = await update("request-lost", 300, { lost: true });
   check("and also after the request to it was lost", lost.kind === "stayed" && lost.state === "active" && lost.admits && lost.delivery === "running", lost);
   const kept = await update("start-hangs", 4_000);
-  check("an update says so when the Manager still holds the attempt after a minute", kept.kind === "stayed" && kept.state === "preserving" && kept.aborts > 1 && kept.delivery === "running" && kept.line === "The agent host for gives-up stays on 0.1.0. It may refuse new agents until it restarts.", kept);
+  check("an update says so when the Manager still holds the attempt after a minute", kept.kind === "stayed" && kept.state === "preserving" && kept.waited >= 60_000 && kept.delivery === "running" && kept.line === "The agent host for gives-up stays on 0.1.0. It may refuse new agents until it restarts.", kept);
   const again = await update("take-back-lost-once", 300, { rejects: 1 });
   check("a request to take the attempt back that fails is asked again, and a failed release of a hold stays visible", again.reason === "aborted-post-prepare" && again.state === "active" && again.released === false && !again.line?.includes("refuse"), again);
   for (const lost of [false, true]) {
     const never = await update(`take-back-lost-${lost}`, 300, { lost, rejects: Infinity }).catch((error: Error) => ({ thrown: error.message }));
     check(`the update ends after one minute when every such request fails${lost ? ", also after a lost request to prepare" : ""}`,
-      !("thrown" in never) && never.reason === (lost ? "refused" : "aborted-post-prepare") && never.released === false && never.aborts > 1 && never.aborts <= 62 && never.line?.includes("It may refuse new agents until it restarts.") === true, never);
+      !("thrown" in never) && never.reason === (lost ? "refused" : "aborted-post-prepare") && never.released === false && never.waited >= 60_000 && never.waited < 62_000 && never.line?.includes("It may refuse new agents until it restarts.") === true, never);
   }
 } finally { rmSync(root, { recursive: true, force: true }); }
 console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells - failed} failed=${failed}`);
