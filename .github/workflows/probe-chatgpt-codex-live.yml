@@ -1,0 +1,79 @@
+name: The ChatGPT app's own Codex (trial)
+on:
+  push:
+    branches: ['lane/probe-chatgpt-codex-live']
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  live:
+    name: ${{ matrix.tree }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, tree: after }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+          call pnpm build
+          if errorlevel 1 exit /b 1
+          call pnpm --filter cotal-ai seeded-connectors
+          if errorlevel 1 exit /b 1
+      - name: Build on Linux
+        if: runner.os == 'Linux'
+        run: |
+          pnpm --filter @cotal-ai/seat build:native
+          pnpm build
+          pnpm --filter cotal-ai seeded-connectors
+      - name: nats-server (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $Name = "nats-server-v2.12.12-windows-amd64"; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest -Uri "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
+          if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne "66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e") { throw "checksum" }
+          Expand-Archive -Path $Zip -DestinationPath $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\$Name" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: nats-server (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://github.com/nats-io/nats-server/releases/download/v2.12.12/nats-server-v2.12.12-linux-amd64.tar.gz -o "$RUNNER_TEMP/n.tgz"
+          echo "0ade8c59f966a37b9898e5f9ae408ad47f64e529423d3d07330848f4c3bb9300  $RUNNER_TEMP/n.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/n.tgz" -C "$RUNNER_TEMP"; echo "$RUNNER_TEMP/nats-server-v2.12.12-linux-amd64" >> "$GITHUB_PATH"
+      - name: An agent on a computer with only the desktop app
+        if: '!cancelled()'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          command -v codex && { echo "a Codex is installed here already"; exit 1; } || true
+          P="$HOME/npm-codex"
+          npm install --prefix "$P" --no-audit --no-fund @openai/codex@0.180.0
+          REAL="$(find "$P/node_modules" -type f -name codex -path '*vendor*' | head -1)"; test -n "$REAL"
+          "$REAL" --version; ls -la "$(dirname "$REAL")"
+          sudo mkdir -p /usr/lib/chatgpt /etc/codex; sudo chown "$USER" /usr/lib/chatgpt /etc/codex; sudo chmod 755 /usr/lib/chatgpt /etc/codex
+          CODEX_SYSTEM=/etc/codex/config.toml node probe-chatgpt-codex-live.mjs "$REAL"
