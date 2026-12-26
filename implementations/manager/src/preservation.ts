@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { credRenewIntervalMs } from "./credential-renewal.js";
+import { resumesRefusedFullAccess } from "./full-access.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -129,6 +130,8 @@ export interface PreservationDeps {
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
   resumeEntry: (...args: Parameters<Manager["resumeEntry"]>) => ReturnType<Manager["resumeEntry"]>;
   resumeEntryOf: (...args: Parameters<Manager["resumeEntryOf"]>) => ReturnType<Manager["resumeEntryOf"]>;
+  /** {@link resumesRefusedFullAccess}. */
+  resumesRefusedFullAccess: (entries: readonly ManagerResumeAgent[]) => Promise<readonly ManagerResumeAgent[]>;
   runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
   stopHandle: (...args: Parameters<Manager["stopHandle"]>) => ReturnType<Manager["stopHandle"]>;
   validateRetainedAuthority: (...args: Parameters<Manager["validateRetainedAuthority"]>) => ReturnType<Manager["validateRetainedAuthority"]>;
@@ -171,6 +174,7 @@ export function preservationDeps(m: Manager): PreservationDeps {
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
     resumeEntry: (...args) => m["resumeEntry"](...args),
     resumeEntryOf: (...args) => m["resumeEntryOf"](...args),
+    resumesRefusedFullAccess: (entries) => resumesRefusedFullAccess(m, entries),
     runtimeFor: (...args) => m["runtimeFor"](...args),
     stopHandle: (...args) => m["stopHandle"](...args),
     validateRetainedAuthority: (...args) => m["validateRetainedAuthority"](...args),
@@ -370,6 +374,7 @@ export class Preservation {
       if (a.seatHome) failures.push({ name: a.name, id: a.id, error: "a carried resume seat's private home is not kept for a later manager; stop it before preserving" });
       if (a.once) failures.push({ name: a.name, id: a.id, error: "a once seat runs its one task in this process, and a later manager would start it again; let its task end or stop it before preserving" });
     }
+    failures.push(...await this.fullAccessFailures(inventory));
     const unverifiedStops = this.unverifiedStops.filter((stopped) => {
       try {
         if (!stopped.authoritative && stopped.handle.status() === "exited") return false;
@@ -402,6 +407,14 @@ export class Preservation {
     };
   }
 
+  /** The running seats that a later manager could not start again, because this computer doesn't allow
+   *  Full access. A seat that no later manager starts again has its own refusal in the plan. */
+  private async fullAccessFailures(inventory: ManagerResumeInventory): Promise<ManagerPreserveFailure[]> {
+    const seats = new Map([...this.agents.values()].filter((a) => !a.handedOff && !a.seatHome && !a.once).map((a) => [a.name, a.id]));
+    const refused = await this.deps.resumesRefusedFullAccess(inventory.agents.filter(({ name }) => seats.has(name)));
+    return refused.map(({ name }) => ({ name, id: seats.get(name)!, error: "it needs Full access, and a later manager starts it again only where this computer allows that. Run `cotal host full-access allow` there, or stop the agent before preserving" }));
+  }
+
   /** Stop children only after the coordinator has persisted the prepared inventory. Same-attempt
    * retries are idempotent; a different attempt is refused. */
   commitPreservation(attemptId: string): Promise<ManagerPreserveResult> {
@@ -421,7 +434,6 @@ export class Preservation {
     if (this.maintenanceState === "preserved")
       return Promise.resolve({ ok: true, attemptId, state: "preserved", inventory: this.preservationInventory, failures: [] });
     if (this.preservationTask) return this.preservationTask;
-    this.preservationStarted = true;
     this.preservationTask = this.runPreservation(attemptId).finally(() => {
       this.preservationTask = undefined;
     });
@@ -468,7 +480,11 @@ export class Preservation {
   }
 
   private async runPreservation(attemptId: string): Promise<ManagerPreserveResult> {
-    const failures: ManagerPreserveFailure[] = [];
+    // The person may have taken Full access back since the plan was made. Then nothing is stopped, and
+    // the attempt can still be abandoned.
+    const failures = await this.fullAccessFailures(this.preservationInventory!);
+    if (failures.length) return { ok: false, attemptId, state: "preserving", inventory: this.preservationInventory!, failures };
+    this.preservationStarted = true;
     for (const a of [...this.agents.values()]) a.suppressCleanup = true;
     await Promise.all(
       [...this.agents.values()].map(async (a) => {

@@ -110,6 +110,8 @@ and returns `cotal-manager-resume/v3`. A caller should send the optional version
 resolved `prepare-preservation` input contract accepts it. Editing the caller's copy of the
 inventory does not change any running seat. The coordinator must fsync it into its locked maintenance
 attempt before commit hard-stops and authoritatively awaits managed children without deprovisioning.
+Commit reads this computer's choice about Full access once more. Where a running seat could no longer
+come back, it returns `ok: false` before it stops anything, and the attempt can still be aborted.
 A failed child stop returns `ok: false` with the inventory and per-agent failures; callers must not
 publish a completed maintenance cut. `abortPreservation {attemptId}` returns an abandoned prepare to
 active mode only before commit starts. Runtime providers must implement `AgentHandle.waitForExit()`;

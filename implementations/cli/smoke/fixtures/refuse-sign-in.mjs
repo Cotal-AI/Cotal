@@ -13,20 +13,23 @@
  *                                 manager refuses it while retaining the attempt the command holds.
  * SMOKE_DROP_BEFORE_ABORT=1       sends a valid abort before the command's abort, so the second real
  *                                 manager answer proves that it does not hold the attempt.
+ * SMOKE_REFUSE_COMMIT=1           changes the commit's attempt id in the same way as the abort's, so
+ *                                 the real manager refuses it before it stops anything.
  *
- * Each prepare and abort sent appends "prepare:<attempt>" or "abort:<attempt>", and an answer that
+ * Each prepare, commit and abort sent appends "prepare:<attempt>" and so on, and an answer that
  * the manager does not hold the attempt appends "answer:not-held".
  */
 import { appendFileSync, existsSync } from "node:fs";
 import { Socket } from "node:net";
 import { cotalAuthProvider } from "@cotal-ai/auth";
 
-const { SMOKE_TRACE: trace, SMOKE_REFUSE_VIEW: views = "", SMOKE_REFUSE_DIALS: dials = "", SMOKE_REFUSE_ABORT: refuseAbort, SMOKE_DROP_BEFORE_ABORT: dropBeforeAbort } = process.env;
+const { SMOKE_TRACE: trace, SMOKE_REFUSE_VIEW: views = "", SMOKE_REFUSE_DIALS: dials = "", SMOKE_REFUSE_ABORT: refuseAbort, SMOKE_DROP_BEFORE_ABORT: dropBeforeAbort, SMOKE_REFUSE_COMMIT: refuseCommit } = process.env;
 // A daemon this command starts loads the preload too, and must connect as it normally does.
 delete process.env.SMOKE_REFUSE_VIEW;
 delete process.env.SMOKE_REFUSE_DIALS;
 delete process.env.SMOKE_REFUSE_ABORT;
 delete process.env.SMOKE_DROP_BEFORE_ABORT;
+delete process.env.SMOKE_REFUSE_COMMIT;
 /** The exchanges each refused view still gets. */
 const answered = new Map(views.split(",").filter(Boolean).map((entry) => entry.split(":")).map(([view, n]) => [view, Number(n)]));
 const stock = cotalAuthProvider.userCredentials;
@@ -58,11 +61,11 @@ Socket.prototype.write = function (chunk, ...rest) {
     return write.call(this, 'CONNECT {"verbose":false,"pedantic":false,"protocol":1}\r\nPING\r\n', ...rest);
   }
   let text = bytes.toString("utf8");
-  const command = /"command":"(prepare-preservation|abort-preservation)"/.exec(text)?.[1];
+  const command = /"command":"((?:prepare|commit|abort)-preservation)"/.exec(text)?.[1];
   const attempt = command ? /"args":\{"attemptId":"([^"]+)"/.exec(text)?.[1] : undefined;
   if (command && attempt) {
-    appendFileSync(trace, `${command === "prepare-preservation" ? "prepare" : "abort"}:${attempt}\n`);
-    if (command === "abort-preservation" && refuseAbort === "1") {
+    appendFileSync(trace, `${command.replace("-preservation", "")}:${attempt}\n`);
+    if ((command === "abort-preservation" && refuseAbort === "1") || (command === "commit-preservation" && refuseCommit === "1")) {
       const last = attempt.at(-1);
       const changed = `${attempt.slice(0, -1)}${last === "x" ? "y" : "x"}`;
       text = text.replace(`"attemptId":"${attempt}"`, `"attemptId":"${changed}"`);

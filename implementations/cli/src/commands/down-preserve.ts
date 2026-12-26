@@ -175,11 +175,11 @@ async function restartFencedDelivery(space: string, server: string, tls: boolean
  *  its fence, `forget` drops the cut's record, and the delivery daemon stopped as the Plane 3 fence
  *  starts again, so the operator keeps a running, unfenced mesh. A fenced manager accepts only the
  *  attempt it holds, so the record stays, and the next run repeats it, unless `holder`, the manager
- *  instance this cut prepared, answers that it does not hold this attempt. The failure names what
- *  could not be undone. */
-async function undoCut(target: ControlTarget, holder: string | undefined, attemptId: string, startDelivery: boolean, forget: () => void, cause: unknown): Promise<unknown> {
+ *  instance this cut prepared, answers that it does not hold this attempt. With `given`, the manager
+ *  has released its fence already. The failure names what could not be undone. */
+async function undoCut(target: ControlTarget, holder: string | undefined, attemptId: string, startDelivery: boolean, forget: () => void, cause: unknown, given?: true): Promise<unknown> {
   const left: string[] = [];
-  const dropped = await askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000)
+  const dropped = given ?? await askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000)
     .then((reply) => reply.ok || (reply.answered === true && reply.managerInstanceId === holder && reply.error === `preservation attempt ${attemptId} is not the active manager attempt`), () => false);
   if (dropped) forget();
   else left.push(`the manager could not be told to drop preservation attempt ${attemptId}, so it may refuse new agents until \`cotal down --preserve-state\` runs again`);
@@ -192,6 +192,17 @@ async function undoCut(target: ControlTarget, holder: string | undefined, attemp
   const again = "address the refusal and run `cotal down --preserve-state` again";
   return new CommandFailure("refused", isCommandFailure(refusal) ? refusal.code : "LIFECYCLE_BLOCKED", [refusal instanceof Error ? refusal.message : String(refusal), ...left].join("; "),
     { remedy: notRestarted === undefined ? again : `start the delivery daemon with \`cotal up\`, then ${again}` });
+}
+
+/** The failure to report for a commit that the manager refused. A manager that stopped nothing gives the
+ *  attempt back, and the cut is undone. Once it began to stop its children it refuses that, and the cut
+ *  is kept for the next run. */
+async function refusedCommit(lock: ReturnType<typeof acquirePreserveLock>, target: ControlTarget, attemptId: string, startDelivery: boolean, reason: string): Promise<unknown> {
+  const given = await askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000).then((reply) => reply.ok, () => false);
+  if (!given) return new Error(reason);
+  clearPreservationCommitIntent(lock);
+  return undoCut(target, undefined, attemptId, startDelivery, () => { abortMaintenanceCut(lock); },
+    new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${reason}; no agent was stopped`, { remedy: "address that, then run `cotal down --preserve-state` again" }), true);
 }
 
 function acquirePreserveLock(root: string, space: string) {
@@ -456,7 +467,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         if (existing) throw refusal; // an interrupted cut is kept for the next run
         throw await undoCut(target, holder, attemptId, restartDelivery, () => { abortMaintenanceCut(lock); }, refusal);
       });
-      if (!commit.ok) throw new Error(commit.error ?? "manager preservation commit was incomplete");
+      if (!commit.ok) throw await refusedCommit(lock, target, attemptId, restartDelivery || (existing !== undefined && mesh.mode !== "open"), commit.error ?? "manager preservation commit was incomplete");
       const result = commit.data as { state?: string; failures?: unknown[] } | undefined;
       if (result?.state !== "preserved" || (result.failures?.length ?? 0) !== 0)
         throw new Error("manager could not prove every retained child stopped");
