@@ -6,7 +6,7 @@ export * from "./auth-paths.js";
 export * from "./agent-secrets.js";
 export * from "./agent-health.js";
 export * from "./bin-path.js";
-export * from "./claude-app-copy.js";
+export * from "./desktop-app-copy.js";
 export * from "./codex-selection.js";
 export * from "./cloud-login.js";
 export * from "./colors.js";
