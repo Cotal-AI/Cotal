@@ -1022,9 +1022,9 @@ several signed-in providers, pass an explicit provider; the several-provider ref
 the choices. An explicit provider keeps the installation and sign-in flow. The result lists
 spaces already turned on for this computer, or explains that no agents can be launched yet
 and prints the space setup command under Next. An enabled-space result omits that guidance.
-The sign-in runs in your shell, and the background service adds the computer to the account. If the service can't do
-that within 60 seconds, setup says whether it could not reach the account's host or the host did not accept it. The
-service does not see variables set only in your shell, such as `NODE_EXTRA_CA_CERTS` for a private certificate.
+The background service adds the computer to the account. If it can't do that within 60 seconds, setup says whether it
+could not reach the account's host or the host did not accept it. The service does not see variables set only in your
+shell, such as `NODE_EXTRA_CA_CERTS` for a private certificate.
 After setup restarts the service, it shows progress if it needs to wait for the account to confirm
 which spaces use this computer. If the account has not confirmed the list within 60 seconds, setup says so instead of
 suggesting you connect a space. JSON uses `result.message` and omits `result.next` and `result.dashboard`.
