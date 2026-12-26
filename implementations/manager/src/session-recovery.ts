@@ -345,7 +345,7 @@ export class SessionRecovery {
 
   /** Restart one managed process in place. Identity, lifecycle, credentials, durables, children,
    *  and the manager row remain owned; only the process handle/control endpoint change. Budget
-   *  comes from `restart.policy` when spawn carried `supervise`; otherwise the Pi session-recovery
+   *  comes from `restart.policy` when spawn carried `supervise`; otherwise the session-recovery
    *  constants. Spending the budget falls through to normal retirement. */
   recoverManagedSession(a: ManagedAgent): void {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.deps.executionRefusal());
@@ -360,7 +360,7 @@ export class SessionRecovery {
     restart.crashes = restart.crashes.filter((at) => now - at < windowMs);
     restart.crashes.push(now);
     if (restart.crashes.length > limit) {
-      console.error(`! ${a.name}: ${supervised ? "supervised" : "Pi"} crash loop (${restart.crashes.length} crashes in ${windowMs / 1000}s) - retiring the managed seat`);
+      console.error(`! ${a.name}: ${supervised ? "supervised " : ""}crash loop (${restart.crashes.length} crashes in ${windowMs / 1000}s) - retiring the managed seat`);
       restart.armed = false;
       this.deps.freeSlot(a, true, supervised ? "supervise-crash-loop" : "pi-crash-loop");
       this.deps.reapChildrenOf(this.deps.managedPrincipal(a));
@@ -471,7 +471,7 @@ export class SessionRecovery {
         restart.recovering = false;
         this.deps.refreshSeatRecord(a);
         if (continueSession !== undefined)
-          console.error(`! ${a.name}: recovered ${a.agent === "claude" ? "Claude Code" : "Pi"} session ${continueSession} after crash (${restart.crashes.length}/${limit})`);
+          console.error(`! ${a.name}: recovered session ${continueSession} after crash (${restart.crashes.length}/${limit})`);
         else
           console.error(`! ${a.name}: restarted under the same lifecycle after crash (${restart.crashes.length}/${limit})`);
         this.deps.watchExit(a);
@@ -481,7 +481,7 @@ export class SessionRecovery {
         let tail = "";
         try { tail = await this.deps.tail((replacement ?? a.handle).attach()); }
         catch (error) { console.error(`! ${a.name}: last output unavailable: ${rejectionText(error)}`); }
-        const recovery = supervised ? "supervised restart" : a.agent === "claude" ? "Claude Code session recovery" : "Pi session recovery";
+        const recovery = supervised ? "supervised restart" : "session recovery";
         console.error(`! ${a.name}: ${recovery} failed: ${rejectionText(error)}${tail ? ` - last output: ${tail}` : ""} - retiring the managed seat`);
         // The replacement may be alive but unable to prove readiness. Stop it BEFORE
         // retiring credentials/durables; otherwise an untracked process survives under torn auth.

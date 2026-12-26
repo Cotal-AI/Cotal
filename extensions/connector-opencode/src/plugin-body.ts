@@ -728,7 +728,7 @@ class CotalSeat {
     },
 
     "tool.execute.before": async (input, output) => {
-      this.asks.toolStarted(input.callID, { name: input.tool, input: () => output.args });
+      this.asks.toolStarted(input.callID, { name: input.tool, input: () => output.args }, input.sessionID);
       if (!this.ours(input.sessionID)) return;
       this.agent.noteActivity();
       await this.safeStatus("working", input.tool);

@@ -428,7 +428,9 @@ shows no dialog.
 - An answer given in OpenCode's dialog closes the prompt, and the end of the turn withdraws a
   prompt nobody answered.
 
-Asks from subagent sessions under the seat's session are served too, scoped to that session.
+Asks from subagent sessions under the seat's session are served too, scoped to that session. An
+unanswered one is withdrawn when that session's turn ends or the session is deleted. So the ask of a
+subagent in the background stays open after the agent's own turn.
 
 ## Startup diagnostics
 

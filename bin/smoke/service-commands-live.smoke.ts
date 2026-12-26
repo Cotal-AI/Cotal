@@ -292,12 +292,12 @@ const retryScopes: string[] = [];
  *  scope loaded, and the retry still gets a scope of its own. */
 function checkRetryScope(): void {
   const ids = { space: "scope-retry", instanceId: randomUUID(), launchRequestId: randomUUID() };
-  const first = inOwnScope({ program: "/bin/sh", args: ["-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 & exit 1"], cwd: root }, env, ids);
+  const first = inOwnScope({ program: "/bin/sh", args: ["-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 & exit 1"], cwd: root }, env, ids, "0::/");
   retryScopes.push(unitOf(first));
   const failed = spawnSync(first.program, [...first.args], { cwd: first.cwd, env, encoding: "utf8" });
   const held = spawnSync("systemctl", ["--user", "show", "--property=ActiveState", "--value", unitOf(first)], { env, encoding: "utf8" }).stdout.trim();
   check("an attempt that exits and leaves a descendant keeps its scope loaded", failed.status === 1 && held === "active", { status: failed.status, held, unit: unitOf(first) });
-  const retry = inOwnScope({ program: "/bin/true", args: [], cwd: root }, env, ids);
+  const retry = inOwnScope({ program: "/bin/true", args: [], cwd: root }, env, ids, "0::/");
   retryScopes.push(unitOf(retry));
   const again = spawnSync(retry.program, [...retry.args], { cwd: retry.cwd, env, encoding: "utf8" });
   check("  and a retry under its instance and launch IDs starts in a scope of its own, named for the same IDs",

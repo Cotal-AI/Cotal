@@ -800,7 +800,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
 
     // Surface the running tool as presence activity — parity with 1.x's `tool.execute.before`.
     await target.tool.hook("execute.before", (e) => {
-      asks.toolStarted(e.id, { name: e.tool, input: () => e.input }); // a subagent's call too: its asks are served
+      asks.toolStarted(e.id, { name: e.tool, input: () => e.input }, e.sessionID); // a subagent's call too: its asks are served
       if (sessionID && e.sessionID !== sessionID) return;
       agent.noteActivity();
       void safeStatus("working", e.tool);
@@ -1027,8 +1027,8 @@ interface Opencode2LoopState {
   workAt?: OpenCode2Event["durable"];
 }
 
-/** The 2.x event stream. Setup returns without awaiting it. */
-async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, seat: {
+/** The 2.x event stream. Setup returns without awaiting it. Exported for its smoke. */
+export async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, seat: {
   agent: MeshAgent;
   commands: { event(type: string): void };
   modes?: { event(type: string, data: Record<string, unknown>): void };
@@ -1037,7 +1037,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
   idleGate?: Pick<IdleGate, "executionStarted">;
   unboundDeletions?: Pick<UnboundDeletions, "seen">;
   plane?: { stream: { event(ev: OpenCode2Event): void }; compaction: { event(ev: OpenCode2Event): void } };
-  asks: { event(type: string, data: Record<string, unknown>): void };
+  asks: { event(type: string, data: Record<string, unknown>, log: OpenCode2Event["durable"]): void };
   events?: { path?: string; flush(id: string): void };
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
   completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
@@ -1061,7 +1061,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
       seat.sessionSteer.event(ev);
       seat.plane?.stream.event(ev);
       seat.plane?.compaction.event(ev);
-      seat.asks.event(ev.type, data);
+      seat.asks.event(ev.type, data, ev.durable);
       await dispatchOpencode2Event(ev, data, seat, state);
     }
   } catch (e) {

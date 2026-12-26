@@ -153,7 +153,7 @@ export const seatFrameFiles = {
     'display-label-client.js', 'display-label-commands.js', 'display-label-contract.js', 'display-label-kv.js',
     'display-label-record.js', 'display-label-reply.js', 'dm-address-fence.js', 'endpoint-action.js', 'endpoint-anycast.js',
     'endpoint-auth-digest.js', 'endpoint-binding.js', 'endpoint-boot-memberships.js', 'endpoint-call.js', 'endpoint-caller.js',
-    'endpoint-capability-policy.js', 'endpoint-channel-discovery.js', 'endpoint-channel-positions.js',
+    'endpoint-capability-policy.js', 'endpoint-channel-access.js', 'endpoint-channel-discovery.js', 'endpoint-channel-positions.js',
     'endpoint-channel-registry-state.js',
     'endpoint-channel-route.js', 'endpoint-checkpoint.js', 'endpoint-cluster.js', 'endpoint-connection-state.js',
     'endpoint-connection.js', 'endpoint-consumers.js', 'endpoint-contract-store.js', 'endpoint-control-plane.js',
@@ -181,7 +181,7 @@ export const seatFrameFiles = {
     'plugin-channel-space-state.js', 'presence-ages.js', 'presence-heartbeat.js', 'presence-text.js', 'private-tool-results.js',
     'process-runtime.js', 'provision-jwt.js', 'provision-observer-permissions.js', 'provision-permission-builders.js',
     'provision-permissions.js', 'provision-resources.js', 'provision-server-config.js', 'provision-service-permissions.js',
-    'provision.js', 'registry-call-coverage.js', 'registry-client.js', 'registry-contract.js', 'registry-service.js',
+    'provision.js', 'pull-window.js', 'registry-call-coverage.js', 'registry-client.js', 'registry-contract.js', 'registry-service.js',
     'registry.js', 'remote-endpoint-deregister.js', 'remote-manager-authority.js', 'remote-service-authority.js',
     'renewal-overlap.js', 'renewal.js', 'request-account.js', 'request-safe-reconnect.js', 'resolve.js', 'run-admission.js', 'run-cancel.js',
     'run-driver-grants.js', 'run-host.js', 'run-journal.js', 'run-migration.js', 'run-notice.js', 'run-program.js',
@@ -568,8 +568,8 @@ function emittedWord(emitted) {
  */
 export const reapCauseSentences = [
   ['process-exit', 'its own process exited and this manager did not stop it'],
-  ['pi-crash-loop', 'this manager retired it after a Pi crash loop'],
-  ['pi-recovery-failed', 'this manager retired it after Pi session recovery failed'],
+  ['pi-crash-loop', 'this manager retired it after a crash loop'],
+  ['pi-recovery-failed', 'this manager retired it after its session recovery failed'],
   ['supervise-crash-loop', 'this manager retired it after its supervise restart budget was spent'],
   ['supervise-recovery-failed', 'this manager retired it after a supervised restart failed'],
   ['session-bind-failed', 'this manager stopped it: its host session could not be bound at launch'],
