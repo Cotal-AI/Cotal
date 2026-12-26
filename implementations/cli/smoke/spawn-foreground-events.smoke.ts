@@ -65,7 +65,7 @@ if (process.argv[2] === "agent-bearer") {
 await import("../src/index.js");
 const { runCli } = await import("../src/command.js");
 const { registry, eventChannel } = await import("@cotal-ai/core");
-const { recordMesh } = await import("@cotal-ai/workspace");
+const { extensionsManifestPath, OFFICIAL_CONNECTORS, recordMesh } = await import("@cotal-ai/workspace");
 type LaunchOpts = import("@cotal-ai/core").LaunchOpts;
 type LaunchSpec = import("@cotal-ai/core").LaunchSpec;
 type Connector = import("@cotal-ai/core").Connector;
@@ -369,6 +369,27 @@ try {
       process.env.COTAL_OPENCODE_BIN = join(root, "missing-opencode");
       const invalid = await openRun(["--agent", "fg-probe-binary"]);
       check("an invalid executable pin refuses before launch construction", invalid.opts === undefined && invalid.exited === 2, invalid.stderr);
+      if (process.platform === "linux") {
+        // As the Claude desktop app lays out the Claude Code that it downloads for itself. This config folder is the suite's own.
+        const copy = join(process.env.XDG_CONFIG_HOME!, "Claude", "claude-code", "2.1.400", "0123456789ab"), program = join(copy, "claude");
+        mkdirSync(copy, { recursive: true });
+        writeFileSync(join(copy, ".verified"), "");
+        writeFileSync(program, "#!/bin/sh\n", { mode: 0o755 });
+        const manifest = extensionsManifestPath(), claude: Connector = { ...liveProbe, name: "claude", requires: ["claude"] };
+        mkdirSync(join(manifest, ".."), { recursive: true });
+        registry.register(claude);
+        try {
+          for (const pkg of ["someone-elses-claude", OFFICIAL_CONNECTORS.claude!]) {
+            writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg, version: "1.0.0", commands: [], provides: [{ kind: "connector", name: "claude" }], connectors: [{ name: "claude", requires: ["claude"], eventPlane: false, setup: null }] }] }));
+            const launched = await openRun(["--agent", "claude"]);
+            if (pkg === OFFICIAL_CONNECTORS.claude) check("without an installed command, a launch runs the Claude Code inside the Claude desktop app", launched.opts?.resolvedBinaries?.claude === program && launched.exited === undefined, launched);
+            else check("another package's connector of that name doesn't get the desktop app's copy", launched.opts === undefined && launched.exited === 2, launched);
+          }
+        } finally {
+          registry.unregister("connector", "claude");
+          rmSync(manifest);
+        }
+      }
     } finally {
       if (path === undefined) delete process.env.PATH; else process.env.PATH = path;
       if (pin === undefined) delete process.env.COTAL_OPENCODE_BIN; else process.env.COTAL_OPENCODE_BIN = pin;
@@ -563,7 +584,7 @@ try {
   rmSync(store, { recursive: true, force: true });
 }
 
-const EXPECTED = process.platform === "win32" ? 42 : 52;
+const EXPECTED = process.platform === "win32" ? 42 : process.platform === "linux" ? 54 : 52;
 check(`every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`SUITE COMPLETE: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

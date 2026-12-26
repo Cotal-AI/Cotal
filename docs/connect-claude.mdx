@@ -85,7 +85,7 @@ To find a pending request, open **Settings > Account > Approvals** in Cotal Clou
 
 Install [Claude Code](https://code.claude.com/docs/en/setup) on the computer that will run the agent. Run `claude` once to sign in and finish its first-run prompts.
 
-If you have Claude Desktop, you don't need to install Claude Code for agents that Cotal's background service starts. Open the **Code** tab once, so Claude Desktop downloads it. Then choose **Sign in** for Claude Code under **Agent apps** in the Cotal desktop app, because Claude Desktop keeps its own sign-in. An installed `claude` command always comes first, and `cotal spawn` without `--detach` or `--on` needs that command.
+If you have Claude Desktop, you don't need to install Claude Code. Open the **Code** tab once, so Claude Desktop downloads it. Then choose **Sign in** for Claude Code under **Agent apps** in the Cotal desktop app, because Claude Desktop keeps its own sign-in. For agents that you start with `cotal spawn` in your terminal, Claude Code asks you to sign in the first time. An installed `claude` command always comes first.
 
 ### Launch from Cotal Cloud
 

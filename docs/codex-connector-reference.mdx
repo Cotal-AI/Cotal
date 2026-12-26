@@ -12,11 +12,11 @@ The `codex` connector runs a host process that owns one mesh endpoint and drives
 
 `cotal setup` uses `codex` on PATH first. If it is absent, setup looks for the ChatGPT desktop app's Codex at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` on macOS or `/usr/lib/chatgpt/resources/codex` on Linux. Setup reports which executable it used. Install the Codex CLI or, on macOS and Linux, the ChatGPT desktop app if setup cannot find either.
 
-This search applies to the personal plugin. The next section says which Codex your agents run. The Codex harness row in `cotal status` looks for the installed command only, and is separate from the plugin's status.
+This search applies to the personal plugin. The next section says which Codex your agents run. The Codex harness row in `cotal status` is separate from the plugin's status.
 
 ## The Codex inside the ChatGPT app [#chatgpt-app]
 
-An installed `codex` command always comes first. Without one, agents that a Manager starts, such as the one in Cotal's background service, run the Codex inside the ChatGPT desktop app on macOS and Linux. `cotal spawn` without `--detach` or `--on` and `cotal up -f` look for the installed command only.
+An installed `codex` command always comes first. Without one, agents run the Codex inside the ChatGPT desktop app on macOS and Linux. That holds for agents that a Manager starts, such as the one in Cotal's background service, and for `cotal spawn` in your terminal. `cotal status` and `cotal up -f` count that Codex too.
 
 - The app must be installed for all users, at the place that setup looks at too. An app in a person's own `Applications` folder isn't used, and neither is the one on Windows.
 - With `COTAL_CODEX_BIN` set, the app's Codex isn't used. The Manager still looks for a `codex` command on your `PATH` before it starts an agent, so that variable doesn't replace an installed one.
