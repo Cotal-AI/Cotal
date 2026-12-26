@@ -18,6 +18,8 @@ export interface Operation {
   readonly percent?: number;
   /** How the person gets out of it. `cancel` stops it. `leave` stops waiting for a change that goes on by itself. */
   readonly way: "cancel" | "leave";
+  /** Where it takes the switch on its row. */
+  readonly turns?: "on" | "off";
   readonly error?: unknown;
   /** Nobody saw how something ended here, and no look has told since. */
   readonly unseen?: true;
@@ -33,7 +35,7 @@ export interface Handle {
 
 /** `again` is what the button on the failure does where doing the same at once would be wrong. `look` only reads how things stand after a
  *  failure, so a look that fails or is stopped settles nothing about it. */
-export interface Start { label: string; failure: string; way?: "leave"; again?: (error: unknown) => void; look?: true }
+export interface Start { label: string; failure: string; way?: "leave"; turns?: "on" | "off"; again?: (error: unknown) => void; look?: true }
 
 /** Runs what the person starts: one operation per thing, any number of things at once, each with its own way out. */
 export class Operations extends Store<{ readonly all: Readonly<Record<string, Operation>>; /** What just ended, for a screen reader. The row shows it. */ readonly said?: { readonly id: number; readonly text: string } }> {
@@ -60,7 +62,7 @@ export class Operations extends Store<{ readonly all: Readonly<Record<string, Op
     const leaving = new Promise<undefined>(resolve => { leave = () => resolve(undefined); });
     const mine = { stop, leave };
     this.open.set(key, mine);
-    this.put({ key, id: ++this.runs, label: start.label, failure: start.failure, state: "running", startedAt: this.now(), way: start.way ?? "cancel", ...(before?.unseen ? { unseen: true as const } : {}) });
+    this.put({ key, id: ++this.runs, label: start.label, failure: start.failure, state: "running", startedAt: this.now(), way: start.way ?? "cancel", ...(start.turns ? { turns: start.turns } : {}), ...(before?.unseen ? { unseen: true as const } : {}) });
     const update: Handle["update"] = patch => {
       const current = this.of(key);
       if (current && this.open.get(key) === mine) this.put({ ...current, ...patch });

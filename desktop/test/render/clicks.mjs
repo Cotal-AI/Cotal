@@ -14,12 +14,12 @@ const ENDS_AGENTS = { stop: /^Stop the background service\?/, restart: /^Restart
 
 /** Runs in the page: what can be pressed now, by a name that finds it again. */
 function controlsOf(selector) {
-  return [...document.querySelectorAll(selector)].map((el, index) => ({ index, name: el.id || el.getAttribute("aria-label") || el.textContent.trim() || el.tagName, off: el.disabled || !el.getClientRects().length || el.getAttribute("aria-current") === "page" || el.type === "radio" && el.checked })).filter(({ off }) => !off);
+  return [...document.querySelectorAll(selector)].map((el, index) => ({ index, name: el.id || el.getAttribute("aria-label") || el.textContent.trim() || el.tagName, off: el.disabled || el.getAttribute("aria-disabled") === "true" || !el.getClientRects().length || el.getAttribute("aria-current") === "page" || el.type === "radio" && el.checked })).filter(({ off }) => !off);
 }
 
 /** Runs in the page: from the press on nothing the window asks for answers, and the first frame after it is looked at. */
 function watch(el) {
-  const native = window.__TAURI_INTERNALS__, invoke = native.invoke, calls = window.__calls = [], ended = window.__ended = [], quiet = ["about", "status", "status-watch", "command-line", "service", "agent-apps", "repair-plan", "spaces", "service-status"];
+  const native = window.__TAURI_INTERNALS__, invoke = native.invoke, calls = window.__calls = [], ended = window.__ended = [], quiet = ["about", "status", "status-watch", "command-line", "service", "agent-apps", "repair-plan", "spaces"];
   const look = () => JSON.stringify([document.body.innerText, [...document.querySelectorAll("[aria-current], details[open], input, select")].map(item => item.id + item.value + item.checked + item.getAttribute("aria-current"))]);
   // What a choice shows once it is made is the choice itself.
   const before = look(), pressed = el.localName === "select" ? "change" : "click", ring = getComputedStyle(el).boxShadow;

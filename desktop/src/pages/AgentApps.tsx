@@ -6,7 +6,7 @@ import opencode from "../../../assets/agents/opencode.svg";
 import pi from "../../../assets/agents/pi.svg";
 import { CommandLineIcon } from "@hugeicons/core-free-icons";
 import { cn } from "cn";
-import { ownChatRows, suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
+import { suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
 import { Ask } from "../components/Ask";
 import { FixCard } from "../components/FixCard";
 import { Icon } from "../components/Icon";
@@ -65,19 +65,6 @@ function Logo({ item }: { item: AgentApp }) {
   );
 }
 
-/** What the app's own setup says about the chats the person opens in it, in the provider's words. */
-function OwnChats({ item }: { item: AgentApp }) {
-  const rows = ownChatRows(item), explain = item.chats?.explain;
-  if (item.state === "missing" || !explain && !rows.length) return null;
-  return (
-    <details className="mt-1">
-      <summary aria-label={`Your own chats: ${item.title}`} className="w-fit rounded-md text-xs font-medium hover:text-foreground">Your own chats</summary>
-      {explain && <p className="mt-1 max-w-[64ch]">{explain}</p>}
-      {rows.length > 0 && <pre tabIndex={0} aria-label={`How ${item.title}'s chat setup stands`} className="mt-1 max-h-48 overflow-auto rounded-lg border bg-card p-2 font-mono text-xs whitespace-pre-wrap">{rows.map(({ label, text }) => `${label}: ${text}`).join("\n")}</pre>}
-    </details>
-  );
-}
-
 function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   const app = useApp(), { replace, pages, choose } = useStore(app.apps), operation = useOperation(appKey(item.name));
   useStore(app.facts);
@@ -110,7 +97,6 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         <div className="min-w-0">
           {finished && <p className="text-foreground">{finished}</p>}
           {[text, copy, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line} className="break-words">{line}</p>)}
-          <OwnChats item={item} />
         </div>
       </div>
     </Row>
