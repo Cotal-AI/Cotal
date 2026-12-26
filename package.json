@@ -906,6 +906,7 @@
     "smoke:service-custody:auth": "tsx implementations/auth/smoke/service-custody.smoke.ts",
     "smoke:service-custody-writer:auth": "tsx implementations/auth/smoke/service-custody-writer.smoke.ts",
     "smoke:service-custody-recovery:auth": "tsx implementations/auth/smoke/service-custody-recovery.smoke.ts",
+    "smoke:public-request-places": "tsx implementations/auth/smoke/public-request-places.smoke.ts",
     "smoke:service-host-ops:auth": "tsx implementations/auth/smoke/service-host-ops.smoke.ts",
     "smoke:service-host-effect:auth": "tsx implementations/auth/smoke/service-host-effect.smoke.ts",
     "smoke:native-issuance-startup": "pnpm --filter @cotal-ai/auth... build && tsx implementations/auth/smoke/native-issuance-startup.smoke.ts",
