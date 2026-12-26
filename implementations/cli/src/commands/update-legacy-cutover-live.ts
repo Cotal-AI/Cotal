@@ -376,7 +376,8 @@ export function buildLiveCutoverDeps(
       return { ok: true };
     },
     abortPreservation: async (attemptId) => {
-      await askManager(cliControl, controlTarget.space, controlTarget.server, "abortPreservation", { attemptId }, controlTarget.auth, "owner", 10_000, pin).catch(() => {});
+      const reply = await askManager(cliControl, controlTarget.space, controlTarget.server, "abortPreservation", { attemptId }, controlTarget.auth, "owner", 10_000, pin).catch(() => undefined);
+      return reply?.ok === true || (reply?.answered === true && reply.error === `preservation attempt ${attemptId} is not the active manager attempt`);
     },
     commitPreservation: async (attemptId) => {
       const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "commitPreservation", { attemptId }, controlTarget.auth, "owner", 120_000, pin);

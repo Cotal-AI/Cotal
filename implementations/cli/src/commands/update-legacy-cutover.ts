@@ -25,6 +25,10 @@ export const MAX_PAUSE_SLICE_MS = 30_000;
 
 const MAX_BOUNDARY_PAUSER_TTL_SEC = 600;
 const IDLE_POLL_MS = 50;
+/** How long, and how often, a given-up attempt is taken back. The Manager keeps it while a start it accepted is
+ *  still running, which can take over half a minute. */
+const DROP_WAIT_MS = 60_000;
+const DROP_POLL_MS = 1_000;
 const NON_CARRYABLE_CONNECTORS = new Set(["hermes", "jcode"]);
 
 /** Seat metadata evaluated for a local legacy-Manager cutover attempt. */
@@ -57,7 +61,8 @@ export interface LocalLegacyCutoverDeps {
   readonly hasMaintenanceJournal?: (root: string) => boolean;
   readonly checkSeatIdle: (seat: LocalLegacyCutoverSeat) => Promise<boolean>;
   readonly preparePreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
-  readonly abortPreservation: (attemptId: string) => Promise<void>;
+  /** Whether the Manager confirmed that it has let the attempt go. */
+  readonly abortPreservation: (attemptId: string) => Promise<boolean>;
   readonly commitPreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
   readonly fenceDelivery: () => Promise<() => Promise<void>>;
   readonly stopSourceManager: (attemptId: string) => Promise<void>;
@@ -479,15 +484,23 @@ export async function runLocalLegacyBoundaryCutover(
     await holdLoop.close();
     return lift;
   };
+  /** Take the attempt back. A Manager that keeps it refuses every new agent. */
+  const dropAttempt = async (attemptId: string): Promise<boolean> => {
+    for (const giveUpAt = clock() + DROP_WAIT_MS; ; await pause(DROP_POLL_MS)) {
+      abortCalls++;
+      if (await opts.deps.abortPreservation(attemptId)) return true;
+      if (clock() >= giveUpAt) return false;
+    }
+  };
   const stayed = (
     reason: "cap-reached" | "aborted-post-prepare" | "refused",
     resolvedLift: BoundaryHoldReleaseResult,
-    extra: { detail?: string; attemptId?: string } = {},
+    extra: { detail?: string; attemptId?: string; kept?: boolean } = {},
   ): LocalLegacyCutoverOutcome => ({
     kind: "stayed",
     reason,
     ...(extra.detail ? { detail: extra.detail } : {}),
-    userLine: legacyStayLine(opts.space, opts.oldVersion),
+    userLine: legacyStayLine(opts.space, opts.oldVersion) + (extra.kept ? " It may refuse new agents until it restarts." : ""),
     ...(extra.attemptId ? { attemptId: extra.attemptId } : {}),
     holdsPlaced,
     stops: 0,
@@ -517,8 +530,6 @@ export async function runLocalLegacyBoundaryCutover(
     prepareCalls = 1;
     const prepared = await opts.deps.preparePreservation(attemptId);
     if (!prepared.ok || !(await allSeatsStillIdle(opts))) {
-      abortCalls = 1;
-      await opts.deps.abortPreservation(attemptId);
       const abortRelease = releaseDelivery;
       releaseDelivery = undefined;
       await abortRelease();
@@ -527,7 +538,7 @@ export async function runLocalLegacyBoundaryCutover(
       await holdLoop.close();
       const rawReason = prepared.reason ?? "post-prepare-turn-opened";
       const detail = rawReason.includes(attemptId) ? "prepare-preservation-refused" : rawReason;
-      return stayed("aborted-post-prepare", abandonLift, { detail, attemptId });
+      return stayed("aborted-post-prepare", abandonLift, { detail, attemptId, kept: !(await dropAttempt(attemptId)) });
     }
 
     // The handle is cleared before the call so no path can run it twice, and `deliveryRestarted` is
@@ -554,7 +565,9 @@ export async function runLocalLegacyBoundaryCutover(
     }
     const rawDetail = error instanceof Error ? error.message : String(error);
     const detail = currentAttemptId && rawDetail.includes(currentAttemptId) ? "cutover-step-refused" : rawDetail;
-    return stayed("refused", await finishLift(), { detail });
+    const liftedAll = await finishLift();
+    // A request that was lost can still have reached the Manager.
+    return stayed("refused", liftedAll, { detail, kept: prepareCalls > 0 && !(await dropAttempt(currentAttemptId!)) });
   } finally {
     if (cutLock) {
       try { releaseMaintenanceLock(cutLock); } catch { /* ignore */ }

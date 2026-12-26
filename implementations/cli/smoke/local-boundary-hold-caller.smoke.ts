@@ -255,7 +255,7 @@ function makeBaseDeps(
     isSeedCurrent: () => true,
     checkSeatIdle: async () => true,
     preparePreservation: async () => ({ ok: true }),
-    abortPreservation: async () => {},
+    abortPreservation: async () => true,
     commitPreservation: async () => ({ ok: true }),
     fenceDelivery: async () => async () => {},
     stopSourceManager: async () => {},
@@ -812,7 +812,7 @@ async function runCell2(root: string): Promise<void> {
           return false;
         },
         preparePreservation: async () => { throw new Error("preparePreservation must not run at cap"); },
-        abortPreservation: async () => {},
+        abortPreservation: async () => true,
         commitPreservation: async () => { throw new Error("commitPreservation must not run at cap"); },
         fenceDelivery: async () => async () => {},
         stopSourceManager: async () => { throw new Error("stopSourceManager must not run at cap"); },
@@ -851,7 +851,7 @@ async function runCell3(root: string): Promise<void> {
   const base = makeBaseDeps(tracker, [seat], {
     checkSeatIdle: async () => !prepared,
     preparePreservation: async () => { prepared = true; return { ok: true }; },
-    abortPreservation: async () => { aborted = true; },
+    abortPreservation: async () => { aborted = true; return true; },
     fenceDelivery: async () => async () => { deliveryRestarted = true; },
   });
   const out = await runLocalLegacyBoundaryCutover({
@@ -1639,7 +1639,7 @@ async function runCell15(root: string, sharedXdgHome: string): Promise<void> {
         isSeedCurrent: () => true,
         checkSeatIdle: async () => true,
         preparePreservation: async () => ({ ok: true }),
-        abortPreservation: async () => {},
+        abortPreservation: async () => true,
         commitPreservation: async () => ({ ok: true }),
         fenceDelivery: async () => async () => {},
         stopSourceManager: async () => {
