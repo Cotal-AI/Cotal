@@ -22,7 +22,8 @@ try {
   const parent = parentGenerationHandler(manager, (frame) => replies.push(frame as Reply));
   const ask = async (attemptId: string, op: string) => { await parent({ kind: "machine-generation", attemptId, op }); return replies.at(-1)!; };
   const refused = await ask("first", "prepare");
-  check("a Manager with more than 50 agents refuses the preparation", !refused.ok && refused.op === "prepare", refused);
+  const held = manager.preservationAttemptId;
+  check("a Manager with more than 50 agents refuses the preparation before it closes its fence", !refused.ok && refused.op === "prepare" && held === undefined, { refused, held });
   const taken = await ask("first", "abort");
   check("the service can take the refused attempt back", taken.ok && taken.op === "abort", taken);
   const next = await ask("second", "hold-workflows");
