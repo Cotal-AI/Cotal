@@ -1,5 +1,18 @@
 # @cotal-ai/connector-core
 
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+### Patch Changes
+
+- dc3ce87: Claude Code: the Cotal tools now start when the temp folder (`TMPDIR`) has a long path. The sockets that wake the session and carry its commands then go to a private folder in `/tmp`. Until now the tool server ended with "listen EINVAL: invalid argument". Connecting to a space needs one more socket, which stays in the temp folder. If the path is too long for that one too, the connection is refused with a sentence that names the limit, as it already is for a session that Cotal starts.
+- 058c398: A conversation that is already connected can find its connection again. When a person interrupted `cotal_connect`, the connection could still come up while its `connection_id` never reached the conversation. The next `cotal_connect` was refused with "disconnect it before connecting again", which needs that ID. The refusal now names the agent's current name, its space and the `connection_id`, so the conversation can use the connection or disconnect it. While several Claude Code conversations are bound to one connector, the refusal names no connection.
+- f4006bb: In a space that serves no files, `cotal_artifact_send` and `cotal_artifact_fetch` now say that no file service answered, that the request did not run, and whom to ask. Before, they said "no describe reply from artifacts within 10000ms on the ep rail". When a file was posted but its confirmation fails, `cotal_artifact_send` now says not to send the file again, because that would create another post.
+- ec420f5: When the outcome of a `cotal_spawn` is not known yet, its answer now gives the agent only the tool call that reads the outcome. Before, it also told the agent to inspect `'ps'/'inspect'`, which reads like a command line, and for an accepted spawn it did not write out the call.
+
 ## 0.234.0
 
 ### Patch Changes

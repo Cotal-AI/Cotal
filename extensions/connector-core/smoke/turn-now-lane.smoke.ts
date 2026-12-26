@@ -322,4 +322,47 @@ const queueTurn = async (lane: CommandLane, text: string) => {
     && lane.queued === 1 && !lane.ownerFirst && h.stops.length === 0, r);
 }
 
+const sent = (h: ReturnType<typeof harness>) => h.log.filter((line) => line.startsWith("turn:"));
+
+// What a harness has to do before a turn, such as taking a changed skill list, happens while the next
+// entry is still queued: a Stop finds no turn, and the sender can take the entry back.
+{
+  const h = harness();
+  h.setRunning(undefined);
+  let ready!: () => void;
+  let asked = 0;
+  const lane = createCommandLane({ ...h.d, prepare: () => { asked++; return new Promise<void>((resolve) => { ready = resolve; }); } }, () => {});
+  const first = await queueTurn(lane, "first");
+  const second = await queueTurn(lane, "second");
+  const taking = lane.dispatchNext();
+  await flush();
+  check("prepare: the entry stays queued and nothing is handed over while the harness gets ready",
+    asked === 1 && sent(h).length === 0 && (await stateOf(lane, first))?.kind === "queued");
+  const stopping = call(lane, "interrupt", {});
+  await flush();
+  h.stops.at(-1)?.answer("idle");
+  const stopped = await stopping;
+  check("prepare: a Stop answers idle and leaves the entry queued", stopped.ok && (stopped.data as unknown as { state: string }).state === "idle"
+    && (await stateOf(lane, first))?.kind === "queued", stopped);
+  const cancelled = await call(lane, "command-cancel", { id: first });
+  ready();
+  const outcome = await taking;
+  check("prepare: an entry cancelled meanwhile is never handed over, and the lane says look again", cancelled.ok && outcome === "busy" && sent(h).length === 0, { outcome, log: h.log });
+  const next = lane.dispatchNext();
+  await flush();
+  ready();
+  await next;
+  check("prepare: the next entry then goes out as usual", asked === 2 && sent(h).length === 1 && (await stateOf(lane, second))?.kind === "started", h.log);
+}
+{
+  const h = harness();
+  h.setRunning(undefined);
+  const lane = createCommandLane({ ...h.d, prepare: () => undefined }, () => {});
+  const id = await queueTurn(lane, "at once");
+  const taking = lane.dispatchNext();
+  check("prepare: with nothing to wait for, the entry is taken before the call returns", lane.queued === 0);
+  await taking;
+  check("prepare: and it goes out", sent(h).length === 1 && (await stateOf(lane, id))?.kind === "started", h.log);
+}
+
 finish();

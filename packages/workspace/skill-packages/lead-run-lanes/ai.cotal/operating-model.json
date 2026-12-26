@@ -1,0 +1,55 @@
+{
+  "format": "cotal-operating-model/v1",
+  "purpose": "Work that splits into independent parts, with one responsible lead for each.",
+  "notFor": "Small tasks, or work where every step waits for the one before.",
+  "guide": "GUIDE.md",
+  "roles": {
+    "orchestrator": {
+      "guidance": "guidance/orchestrator.md",
+      "skills": ["check-your-lanes", "change-the-owner-of-a-lane", "settle-an-outside-review"]
+    },
+    "lead": {
+      "guidance": "guidance/lead.md",
+      "skills": ["give-work-to-a-worker", "check-your-lanes", "change-the-owner-of-a-lane", "close-a-lane", "settle-an-outside-review"]
+    },
+    "worker": {
+      "guidance": "guidance/worker.md",
+      "skills": ["change-the-owner-of-a-lane"]
+    },
+    "reviewer": {
+      "guidance": "guidance/reviewer.md",
+      "skills": []
+    }
+  },
+  "keepApart": [["worker", "reviewer"], ["lead", "reviewer"]],
+  "values": {
+    "person": { "neededBy": ["orchestrator"], "ask": "Who decides the goal, money and access?" },
+    "orchestrator": { "neededBy": ["lead"], "ask": "Who coordinates the lanes?" },
+    "lead": { "neededBy": ["worker"], "ask": "Who leads this lane?" },
+    "record": { "neededBy": ["orchestrator", "lead", "worker"], "ask": "Where is the lane record?" },
+    "resultTo": { "neededBy": ["reviewer"], "ask": "Where does the review result go?" }
+  },
+  "choices": {
+    "firstFindingBeforeChange": { "default": "yes", "allowed": ["yes", "no"], "chosenBy": "lead" },
+    "reviewers": { "default": 1, "minimum": 1, "chosenBy": "project" },
+    "reviewerFromAnotherModelMaker": { "default": "no", "allowed": ["yes", "no"], "chosenBy": "project" },
+    "leadMayStartWorkers": { "default": "yes, if you have the access", "chosenBy": "person" }
+  },
+  "fixed": [
+    "Each lane has one lead, and each part has one worker.",
+    "Someone outside the lane checks the exact version.",
+    "Only the lead closes the lane.",
+    "Worker and reviewer are different agents or people. So are lead and reviewer.",
+    "Nobody overrules a finding about their own work."
+  ],
+  "uses": [
+    { "package": "general-skills", "version": "^1.0.0", "skills": ["find-out-what-happened", "review-independently"] }
+  ],
+  "needs": [
+    { "role": "orchestrator", "text": "Can reach the leads and read every lane record." },
+    { "role": "lead", "text": "Can reach or start workers, and can write to the lane record." },
+    { "role": "worker", "text": "Can read the lane record, change its own part and reach the lead." },
+    { "role": "reviewer", "text": "Can read the exact version, but cannot change it." }
+  ],
+  "templates": ["templates/lane-record.md", "templates/worker-brief.md", "templates/review-request.md"]
+}

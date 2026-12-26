@@ -6,15 +6,15 @@
  * `wake-feed.ts`, so a restarted or second server never takes another's.
  */
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 import {
   MAX_LINE_BYTES, MAX_REQUEST_BYTES, parseModFrame, type CommandAsk, type CommandRequest, type ModAnswer, type ModCompaction, type ModDelta, type ModHello, type StreamRequest,
 } from "./command-frames.js";
 import { CLAUDE_FLOOR_TEXT as FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
+import { socketFolder, socketFolders } from "./socket-folder.js";
 
 const NO_READER =
   `the command mod is not running in this Claude Code session; it needs Claude Code ${FLOOR_TEXT} or later with mods on ` +
@@ -25,16 +25,9 @@ const NO_READER =
 export const WINDOWS_UNSUPPORTED =
   "agent commands do not run on Windows yet, because another account on this machine could pose as the session's command pipe";
 
-/** Where this user's command sockets live: a private directory. */
-function commandDir(): string {
-  // Only reached where the feed runs: Windows opens no socket (`openCommandFeed`), and its reader exits first.
+/** Only reached where the feed runs: Windows opens no socket (`openCommandFeed`), and its reader exits first. */
+function refuseWindows(): void {
   if (process.platform === "win32") throw new Error(WINDOWS_UNSUPPORTED);
-  const uid = process.getuid!();
-  const dir = join(tmpdir(), `cotal-claude-cmd-${uid}`);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
-  if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0) throw new Error(`${dir} is not a private directory of this user's`);
-  return dir;
 }
 
 const ENTRY = /^(\d+)-(\d+)\.sock$/;
@@ -50,21 +43,23 @@ function alive(pid: number): boolean {
 
 /** The command socket server `serverPid` opens for the Claude Code process `claudePid`. */
 export function commandSocketPath(claudePid: number, serverPid: number = process.pid): string {
-  return join(commandDir(), `${claudePid}-${serverPid}.sock`);
+  refuseWindows();
+  const name = `${claudePid}-${serverPid}.sock`;
+  return join(socketFolder("cmd", name), name);
 }
 
 /** The command sockets of the Claude Code process `claudePid` whose server is running. */
 export function commandSockets(claudePid: number): string[] {
-  return readdirSync(commandDir()).flatMap((name) => {
+  refuseWindows();
+  return socketFolders("cmd").flatMap((dir) => readdirSync(dir).flatMap((name) => {
     const m = ENTRY.exec(name);
-    return m?.[1] === String(claudePid) && alive(Number(m[2])) ? [commandSocketPath(claudePid, Number(m[2]))] : [];
-  });
+    return m?.[1] === String(claudePid) && alive(Number(m[2])) ? [join(dir, name)] : [];
+  }));
 }
 
 /** Remove the sockets that servers which exited without closing left behind. */
 function removeDeadSockets(): void {
-  const dir = commandDir();
-  for (const name of readdirSync(dir)) {
+  for (const dir of socketFolders("cmd")) for (const name of readdirSync(dir)) {
     const server = ENTRY.exec(name)?.[2];
     if (server && !alive(Number(server))) rmSync(join(dir, name), { force: true });
   }
@@ -134,9 +129,9 @@ export interface CommandFeed {
   /** True from the feed's opening until a reader says hello, accepted or refused, or the feed closes. A
    *  reader that leaves later does not make it true again. */
   awaiting(): boolean;
-  /** Send one request to the mod; resolves with its answer. Rejects at once when unsupported, and
-   *  when the reader disconnects or the feed closes before the answer. No timeout of its own. */
-  request(ask: CommandAsk): Promise<ModAnswer>;
+  /** Send one request to the mod; resolves with its answer. Rejects when unsupported, on disconnect,
+   *  or when the caller stops waiting. A request already handed to the mod may still run. */
+  request(ask: CommandAsk, signal?: AbortSignal): Promise<ModAnswer>;
   /** Call `listener` each time {@link unsupported} may answer differently: a reader said hello, its
    *  hello was refused, it disconnected, or the feed closed. Returns what stops the calls. */
   watch(listener: () => void): () => void;
@@ -188,17 +183,21 @@ class CommandSocket implements CommandFeed {
 
   readonly awaiting = (): boolean => this.waiting;
 
-  readonly request = (ask: CommandAsk): Promise<ModAnswer> => {
+  readonly request = (ask: CommandAsk, signal?: AbortSignal): Promise<ModAnswer> => {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const reader = this.reader;
     if (reader.state !== "ready") return Promise.reject(new Error(this.unsupported()));
     const frame: CommandRequest = { id: requestId(), ...ask };
     const line = JSON.stringify(frame);
     // The reader drops a longer line, and its connection with it.
     if (Buffer.byteLength(line, "utf8") > MAX_REQUEST_BYTES) return Promise.reject(new Error(`the ${ask.op} request is over ${MAX_REQUEST_BYTES} bytes`));
-    return new Promise((resolve, reject) => {
+    let cancel: () => void;
+    return new Promise<ModAnswer>((resolve, reject) => {
+      cancel = () => { this.pending.delete(frame.id); reject(new Error("Claude Code did not answer in time.")); };
+      signal?.addEventListener("abort", cancel, { once: true });
       this.pending.set(frame.id, { op: ask.op, resolve, reject });
       reader.socket.write(`${line}\n`);
-    });
+    }).finally(() => signal?.removeEventListener("abort", cancel));
   };
 
   readonly watch = (listener: () => void): (() => void) => {

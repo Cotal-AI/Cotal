@@ -1,5 +1,22 @@
 # @cotal-ai/auth
 
+## 0.235.0
+
+### Patch Changes
+
+- 6ba519b: When the sign-in service is busy, it can make room for a new request by ending the oldest request still arriving. Requests already received in full keep their place.
+- 5453714: When a signed-in account's saved record in `space-catalogs.json` has lost its address, issuer or subject, a refresh that fails on it now names the account, the damaged file and the way out, which is to sign in again. For a file outside your own Cotal folder, the message says to sign in with `COTAL_HOME` set to that folder. Before, `cotal sync` could report "space catalog for undefined failed".
+- Updated dependencies [db33f59]
+- Updated dependencies [ea3c496]
+- Updated dependencies [120f035]
+- Updated dependencies [ea289f5]
+- Updated dependencies [49349e7]
+- Updated dependencies [6b64741]
+- Updated dependencies [f4006bb]
+  - @cotal-ai/core@0.235.0
+  - @cotal-ai/workspace@0.235.0
+  - @cotal-ai/lang@0.235.0
+
 ## 0.234.0
 
 ### Patch Changes

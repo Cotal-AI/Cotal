@@ -74,6 +74,8 @@ export async function serviceRequest(request: Request, { home, services, manager
     // reach the head of the account queue and read custody again, after the agent review's awaits.
     const disconnect = removing && removing.provider === undefined ? services.disconnect(space) : undefined;
     void disconnect?.catch(() => {});
+    // The account queue may be waiting for this very space to start. The person doesn't want it any more, so that start ends now.
+    if (disconnect) void managers.endStart(space).catch(() => {});
     return reconciler.serial(() => withIdpSessionDir(home, async () => {
       if (op === "service-connect") {
         reconciler.localAddition(space);

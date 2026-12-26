@@ -119,12 +119,13 @@ export type JcodeCommandHost = Pick<
  *  `startTurn` runs the owner's turn; the host binds it once its turn closures exist. `idle` is
  *  called when a model switch or a native rename releases the session, so the host drives what
  *  waited for it. `cwd` is the seat's working folder, which bounds the saved sessions its native
- *  controls show. */
+ *  controls show. `prepare` is what a queued entry waits for before it is taken. */
 export function jcodeCommands(
   host: JcodeCommandHost,
   startTurn: (turn: AgentTurn) => Promise<void>,
   idle: () => void = () => {},
   cwd: string = process.cwd(),
+  prepare?: () => Promise<void> | undefined,
 ): CommandDispatcher {
   const native = jcodeNativeControls(host as never, cwd, idle);
   const modelChoices = jcodeModelChoices(host);
@@ -137,6 +138,7 @@ export function jcodeCommands(
     native,
     steer: jcodeSteer(),
     options: { unsupported: () => JCODE_OPTIONS_UNSUPPORTED },
+    ...(prepare ? { prepare } : {}),
     turn: (turn) => startTurn(turn),
     usage: async () => jcodeUsage(host.provider, host.tokenUsage, host.contextWindow, host.model),
     setModel: (model, variant) => switchJcodeModel(host, model, variant, idle),

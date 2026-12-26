@@ -5380,7 +5380,8 @@ process.stdin.once('data', () => {
           const waiting = setup.doc.result?.steps?.find((step: { step: string }) => step.step === "applications");
           check("P1 initial setup starts the agent host without applications and says that agents wait", setup.code === 0 && setup.doc.result?.launchReady === false && setup.doc.result?.manager?.state === "answering" && waiting?.outcome === "unavailable", setup);
           check("P1 setup reports the registration in the space apart from the agent host", separate(setup.doc.result), setup);
-          check("P1 the next step names applications in the setup terminal", waiting?.detail?.includes("terminal") && !waiting?.detail?.includes("daemon's PATH"), waiting);
+          // The account's login shell fails here. Setup in a terminal says that first, because no app can be found until it works.
+          check("P1 the next step names what to do in the terminal", waiting?.detail?.includes(desktopSetupOnly ? "make sure it runs in this terminal" : "Check that the login shell returns") && !waiting?.detail?.includes("daemon's PATH"), waiting);
           const daemonBefore = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })).pid : child.pid;
           const unitBeforePickup = readFileSync(pathUnit, "utf8");
           const pinFromUnit = (source: string): string => JSON.parse(/^Environment=PATH=(.+)$/m.exec(source)![1]!);

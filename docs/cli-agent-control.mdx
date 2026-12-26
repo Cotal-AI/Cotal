@@ -489,6 +489,16 @@ defaults to 64 concurrent sessions (`--max-sessions`); the browser console opens
 pane, so a dashboard over a large mesh should size for agents × panes. A pane whose agent name is missing or only whitespace is labelled with that agent's id. Hitting the ceiling refuses
 before a credential is minted and names `--max-sessions`.
 
+A viewer that loses its connection for good cannot tell the Manager. While a slot is free, its session
+stays open. While live sessions take every slot, the Manager asks the broker whether each session still has a
+viewer, waits for the answers, pauses for 30 seconds and asks again. A session ends when nobody was there
+twice in a row and nothing came from the viewer in between, so it is worth trying a refused attach again
+after about a minute. The agent keeps running, and a connected viewer that types nothing keeps its
+session. If the broker cannot say whether anybody is there, the session stays. A session whose own
+connection to the broker has closed for good ends without a question. The answer is true for the moment
+it is given: a viewer that comes back in that same moment can still see its session end, and can attach
+again.
+
 
 ### Session grant redemption
 

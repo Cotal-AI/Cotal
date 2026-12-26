@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "lead-run-lanes",
+  "version": "1.0.0",
+  "description": "An Operating Model for Cotal: work splits into independent lanes, each lane has one lead, and someone outside the lane checks the result.",
+  "author": { "name": "Cotal", "url": "https://cotal.ai" },
+  "homepage": "https://cotal.ai",
+  "repository": "https://github.com/Cotal-AI/Cotal",
+  "license": "Apache-2.0",
+  "keywords": ["operating-model", "teams", "leads"],
+  "extensions": {
+    "ai.cotal": {
+      "displayName": "Lead-run lanes",
+      "operatingModel": "ai.cotal/operating-model.json"
+    }
+  }
+}

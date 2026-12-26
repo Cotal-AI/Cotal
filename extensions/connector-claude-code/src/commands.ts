@@ -29,6 +29,7 @@ const NO_FEED =
   "this session's MCP server serves no command socket, because the host that runs it named no Claude Code process for it";
 
 interface ClaudeCommandsOptions {
+  settleSkills?: () => Promise<void> | undefined;
   /** The seat's command socket, read at each call because it opens after the agent that owns the
    *  dispatcher. Undefined when the session names no Claude Code process. */
   feed(): CommandFeed | undefined;
@@ -133,6 +134,7 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
     ...(o.imageStore ? { turnImages: o.imageStore } : {}),
     ...(o.native ? { native: o.native } : {}),
     ...(o.mcp ? { mcp: o.mcp } : {}),
+    ...(o.settleSkills ? { prepare: o.settleSkills } : {}),
     async turn({ text, images }: AgentTurn) {
       const feed = served();
       const late = `Claude Code did not take the prompt within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;

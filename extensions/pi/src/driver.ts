@@ -108,11 +108,15 @@ export class PiDriver {
   private lastWasCommand = false;
   private readonly startWaiters = new Set<() => void>();
   private readonly endWaiters = new Set<() => void>();
+  private skillWait?: Promise<void>;
+  /** A role request taken just as a skill change arrived keeps its place across the reload. */
+  private skillBatch?: { force: boolean; taken: InboxItem[] };
 
   constructor(
     private readonly mesh: MeshAgent,
     private readonly startTimeoutMs = DEFAULT_START_TIMEOUT_MS,
     private readonly pendingSteer: () => boolean = () => false,
+    private readonly skills?: () => { pending: boolean; reloading: boolean; settle(): Promise<void> } | undefined,
   ) {
     this.inbox = new InboxTurn(mesh);
   }
@@ -137,7 +141,16 @@ export class PiDriver {
   get forkIdle(): boolean {
     return this._state === "idle" && this.context !== undefined && !this.running && this.context.isIdle() &&
       this.context.hasPendingMessages?.() !== true && !this.pendingSteer() &&
-      this.batches.length === 0 && !this.taking && !this.commandTaking && this.mesh.queuedCommands === 0;
+      this.batches.length === 0 && !this.taking && !this.commandTaking && !this.skills?.()?.reloading && this.mesh.queuedCommands === 0;
+  }
+
+  get skillIdle(): boolean {
+    return this._state !== "shuttingDown" && !this.mesh.quiesced && !!this.context?.isIdle() && !this.running &&
+      !this.skillBlocked && !this.pendingSteer() && !this.commandTaking && !this.taking;
+  }
+
+  private get skillBlocked(): boolean {
+    return (this._state !== "held" && this.hasUnstartedBatch) || this.context?.hasPendingMessages?.() === true;
   }
 
   /** Cooperative sleep gate: verify Pi and this driver have no turn, batch, take, or command in flight,
@@ -153,7 +166,7 @@ export class PiDriver {
     if (this.running || !this.context.isIdle()) return { ok: false, reason: "Pi turn is active" };
     if (this.batches.length > 0) return { ok: false, reason: "dispatched Cotal batch is still in flight" };
     if (this.taking) return { ok: false, reason: "role request take is in flight" };
-    if (this.commandTaking || this.mesh.queuedCommands > 0 || this.context.hasPendingMessages?.() === true || this.pendingSteer())
+    if (this.commandTaking || this.mesh.queuedCommands > 0 || this.context.hasPendingMessages?.() === true || this.pendingSteer() || this.skills?.()?.reloading)
       return { ok: false, reason: "owner command is in flight" };
     beforeLatch?.();
     this.mesh.quiesce();
@@ -471,12 +484,18 @@ export class PiDriver {
    *  goes out ahead of anything else so nothing taken waits behind a later choice. */
   private pump(force = false, taken?: InboxItem[]): void {
     if (!this.host || !this.context || this._state === "shuttingDown" || this.commandTaking || this.mesh.quiesced) return;
+    if (this.waitForSkills(force, taken)) return;
     if (this.mesh.queuedCommands > 0 && this.commandDue(this.inbox.preview())) return this.startCommand(this.context);
     if (this._state === "held") return;
     if (this.batches.some((batch) => !batch.confirmed)) return;
     if (this.taking && !taken) {
       if (force) this.forcedDuringTake = true;
       return;
+    }
+    if (this.skillBatch) {
+      force ||= this.skillBatch.force;
+      taken ??= this.skillBatch.taken;
+      this.skillBatch = undefined;
     }
 
     this.inbox.discardTombstoned();
@@ -536,6 +555,24 @@ export class PiDriver {
     this.batches.push(batch);
     this._state = "dispatching";
     this.dispatch(batch);
+  }
+
+  private waitForSkills(force: boolean, taken?: InboxItem[]): boolean {
+    const skills = this.skills?.();
+    if (!skills || (!skills.pending && !skills.reloading)) return false;
+    if (taken?.length) this.skillBatch = { force, taken };
+    if (this.running) return true;
+    if (this.skillWait || this.skillBlocked) return true;
+    if (!this.skillIdle && !skills.reloading) {
+      this.skillWait = new Promise((resolve) => setTimeout(resolve, SETTLE_POLL_MS).unref());
+    } else {
+      this.skillWait = skills.settle();
+    }
+    void this.skillWait.finally(() => {
+      this.skillWait = undefined;
+      this.pump(force);
+    });
+    return true;
   }
 
   /** The only call to `host.sendMessage`, the only thing that starts a Pi turn. Shared by `pump`
@@ -607,6 +644,12 @@ export class PiDriver {
   private continueBatch(): void {
     this.continuationTimer = undefined;
     if (this._state !== "held" || !this.pendingContinuation || !this.host) return;
+    const skills = this.skills?.();
+    if (skills?.pending) {
+      if (!this.skillIdle) return this.scheduleContinuation();
+      void skills.settle().then(() => this.continueBatch());
+      return;
+    }
     const batch = this.batches.find((candidate) => !candidate.confirmed);
     if (!batch) return;
     // A re-dispatch takes the permit again. A once task's permit was spent on the first dispatch, so
@@ -668,5 +711,6 @@ export class PiDriver {
     this.clearWatchdogs();
     if (this.continuationTimer) clearTimeout(this.continuationTimer);
     this.continuationTimer = undefined;
+    this.skillBatch = undefined;
   }
 }

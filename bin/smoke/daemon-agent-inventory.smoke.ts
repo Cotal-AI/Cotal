@@ -77,6 +77,15 @@ async function listAfterFailedMove() {
     const fresh: HostedAgents = { space: "moving", observedAt: startedAt, state: "read", agents: [] };
     l.agents = fresh;
     check("a late answer of the replaced Manager does not touch the new one's list", (await late)?.state === "unreadable" && await read(true) === fresh, l.agents);
+    // A Manager that crashed leaves its list behind, and the one started after it has not answered yet.
+    l.view = { ...l.view, state: "starting" };
+    l.starting = new Promise(() => {});
+    const booting = await read(true);
+    check("while a Manager starts again, its predecessor's list is not shown as the current one", booting?.state === "unreadable" && booting.starting === true, booting);
+    // Right after the crash there is no process at all: the daemon waits a moment before it starts the next one.
+    Object.assign(l, { view: { ...l.view, state: "restarting" }, agents: fresh, child: undefined, starting: undefined });
+    const waiting = await read(true);
+    check("while a crashed Manager waits for its restart, the answer says that it is starting", waiting?.state === "unreadable" && waiting.starting === true, waiting);
   } finally { for (const child of children) child.kill(); await Promise.all(exits); }
 }
 

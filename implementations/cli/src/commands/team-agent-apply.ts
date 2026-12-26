@@ -90,6 +90,8 @@ export async function applyAgentTeam(file: string, values: TeamValues): Promise<
     const deploymentId = genRunId();
     if (legacy.valid.some(({ ledger }) => ledger.runId === deploymentId) || prior.valid.some((row) => row.deploymentId === deploymentId) || boots.valid.some((row) => row.deploymentId === deploymentId) || summaries.valid.some((row) => row.deploymentId === deploymentId)) throw new CommandFailure("refused", "CONFLICT", "the proposed deployment id is already recorded; no alternative was silently allocated", { target });
     spec = buildLaunchSpec(prepared, deploymentId);
+    if (spec.agents.some((agent) => agent.skills !== undefined || agent.operatingModel !== undefined))
+      throw new CommandFailure("refused", "UNSUPPORTED", "the remote launch contract does not carry skills or operatingModel; use a local launch file", { target });
     if (Buffer.byteLength(JSON.stringify(spec)) > 256 * 1024) throw new CommandFailure("refused", "SCHEMA_INVALID", "the resolved launch specification exceeds the bounded native submission size", { target });
     attempt = { schemaVersion: 1, kind: "additive-team-attempt", deploymentId, root, space, server: selected.server, manifestPath: path, manifestHash, authMode: selected.mode, tlsRequired: selected.tlsRequired === true, declaredChannels: manifest.channels.map((row) => row.name), requestedAgents: spec.agents.map((row) => row.name), agentHashes: spec.agents.map((row) => ({ name: row.name, hash: row.hash })), managerInstanceId: instanceId, createdAt: new Date().toISOString() };
     unchanged();

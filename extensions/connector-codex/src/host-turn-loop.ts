@@ -133,6 +133,8 @@ export class CodexTurnLoop {
     let resolveDrive!: () => void;
     this.driveSettled = new Promise<void>((done) => { resolveDrive = done; });
     try {
+      await driver.prepareTurn?.();
+      if (this.surface.isStopping() || this.swapDraining || driver.busy || this.awaitingTurnEnd) return;
       this.pruneFailedTurns();
       const parts: string[] = [];
       let ids: string[] = [];

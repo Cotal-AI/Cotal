@@ -3,6 +3,8 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { DEV_OWNER, parsePrincipalKey, principalKey, rejectionText, type ControlReply, type EpCaller } from "@cotal-ai/core";
 import { bootToken, processStatFields } from "@cotal-ai/seat";
+import { previewSeatSkills } from "@cotal-ai/workspace";
+import { readRetainedSource } from "./retained-source.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -559,6 +561,14 @@ export class ManagerSleep {
   private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined): Promise<ControlReply> {
     const { name } = entry;
     const sleepInfo = entry.record.sleep;
+    const retained = entry.record.agent;
+    try {
+      const source = readRetainedSource(this.config.workspaceRoot, this.config.space, retained);
+      if ("refusal" in source) return wakeDidNotStart(name, source.refusal);
+      previewSeatSkills(name, source.skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: retained.identity.lifecycleUid });
+    } catch (error) {
+      return wakeDidNotStart(name, error);
+    }
     const preAuth = await preValidateWakeAuthority(this.m, this.config, this.state, name, entry.record);
     if (!preAuth.ok) return preAuth.reply;
     entry.record = preAuth.record;

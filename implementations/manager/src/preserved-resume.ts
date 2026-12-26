@@ -1,7 +1,7 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
 import type { ControlReply, LaunchOpts, LaunchSpec, Presence, RuntimeReference, UserAuthLaunch } from "@cotal-ai/core";
-import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, resolveSkillStacks, userAuthStateDir, decideLaunchConsent } from "@cotal-ai/workspace";
+import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, prepareSeatSkills, previewSeatSkills, userAuthStateDir, decideLaunchConsent, type SkillChoice } from "@cotal-ai/workspace";
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -54,6 +54,7 @@ export function bearerEntryArgv(): string[] {
 
 interface PreparedResume {
   spec?: LaunchSpec;
+  skillChoice: SkillChoice;
   /** The retained manifest declaration says `continuity: exact`. */
   exact?: boolean;
   /** Set once the spec is handed to runtime.spawn, which owns its launch artifacts from then on. A
@@ -927,6 +928,9 @@ export class PreservedResume {
     await this.parts.connectorInventory.refreshConnectors(connector.name, true);
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return harness.refusal;
+    // The Claude app replaces its copy of Claude Code when it updates, also while earlier seats of the batch start.
+    prepared.launchOpts.resolvedBinaries = harness.binaries;
+    prepared.launchOpts.resolvedPath = harness.path;
     try {
       return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries, harness.path) ?? connector;
     } catch (e) {
@@ -939,7 +943,7 @@ export class PreservedResume {
       const connector = await this.recheckPreparedResume(entry, cached);
       if (typeof connector === "string") return { ok: false, error: connector };
       const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
-      const materialized = await this.materializeResume(connector, cached, config,
+      const materialized = await this.materializeResume(entry, connector, cached, config,
         batchReserved && !supervised && this.preservationExitProved);
       return this.launchPreparedResume(entry, materialized, batchReserved, supervised);
     } catch (e) {
@@ -947,10 +951,11 @@ export class PreservedResume {
     }
   }
 
-  private async materializeResume(connector: ExecutionConnector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>, preservedExit = false): Promise<MaterializedResume> {
+  private async materializeResume(entry: ManagerResumeAgent, connector: ExecutionConnector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>, preservedExit = false): Promise<MaterializedResume> {
     // The restart record keeps the original options, never this cut's exit proof. The consent is read
     // here, at final materialization, once: a batch prepared earlier never carries a stale value.
     prepared.launchOpts.fullAccess = await this.deps.fullAccess(connector, prepared.launchOpts);
+    prepared.launchOpts.skills = prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid, agent: entry.name, space: entry.space, choice: prepared.skillChoice });
     const opts: LaunchOpts = preservedExit ? { ...prepared.launchOpts, preservedExit: true } : prepared.launchOpts;
     const consent = decideLaunchConsent(opts);
     const spec = await connector.buildLaunch(consent.opts);
@@ -1023,7 +1028,7 @@ export class PreservedResume {
 
       const source = readRetainedSource(this.config.workspaceRoot, this.config.space, entry);
       if ("refusal" in source) return { ok: false, error: source.refusal };
-      const { launchOptions, stackNames, exact } = source;
+      const { launchOptions, skillChoice, exact } = source;
       // Asked once `exact` is known: an exact seat reopens its retained session or fails, like its
       // manifest launch, so the connector must honor reopenSession before the batch starts any child.
       const unsupported = this.capabilityRefusal(connector, { ...entry.launch, exact })
@@ -1061,7 +1066,6 @@ export class PreservedResume {
           model: entry.launch.model,
           variant: entry.launch.variant,
           modes: entry.launch.modes,
-          stacks: resolveSkillStacks(connector.name, stackNames),
           launchOptions,
           resume: retainedSession ? undefined : entry.launch.forkSource,
           continueSession: exact ? undefined : retainedSession,
@@ -1079,8 +1083,9 @@ export class PreservedResume {
           // The host fields come last, so nothing a request, persona or record carries can stand in for them.
           ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
         };
-        const value = { launchOpts, ...authority, exact } satisfies PreparedResume;
+        const value = { launchOpts, skillChoice, ...authority, exact } satisfies PreparedResume;
         if (preflightOnly) {
+          launchOpts.skills = previewSeatSkills(entry.name, skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid });
           launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, true);
           if (connector.supportsLaunchValidation) {
             const preflightSpec = await connector.buildLaunch({ ...launchOpts, validateOnly: true });
@@ -1090,7 +1095,7 @@ export class PreservedResume {
           if (!session.deferred) prepared?.set(entry.name, value);
           return { ok: true, data: { name: entry.name, preflight: true } };
         }
-        return this.launchPreparedResume(entry, await this.materializeResume(connector, value, config), batchReserved, supervised);
+        return this.launchPreparedResume(entry, await this.materializeResume(entry, connector, value, config), batchReserved, supervised);
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
       }

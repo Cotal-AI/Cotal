@@ -30,6 +30,7 @@ export type CommandAsk =
   | { op: "model"; model?: string; effort?: string }
   /** Whether a main turn is running, for a live fork's read of the session's transcript. */
   | { op: "state" }
+  | { op: "skills"; reload?: true }
   /** The session's effective preferences, permission rules and hook events, for native reads. */
   | { op: "policy" }
   /** The prompts a rewind can return to. */
@@ -97,6 +98,7 @@ export type ModAnswer =
   /** `turns` counts the main turns that started in the session, so two idle answers with the same
    *  count saw no turn between them. */
   | { id: RequestId; op: "state"; running: boolean; turns: number; session: string }
+  | { id: RequestId; op: "skills"; skills: { name: string; source: string; plugin?: string; ambiguous?: true }[] }
   /** Each rule and hook names the settings source it came from, as Claude Code's control reply does.
    *  `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none.
    *  `serversComplete` says `servers` holds every server the engine named. */
@@ -331,6 +333,20 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     if (typeof f.running !== "boolean") refuse("running is not a boolean");
     if (!Number.isSafeInteger(f.turns) || (f.turns as number) < 0) refuse("turns is not a whole number");
     matches(f.session, SESSION, "session");
+  },
+  skills(f) {
+    only(f, ["id", "op", "skills"]);
+    matches(f.id, ID, "id");
+    if (!Array.isArray(f.skills) || f.skills.length > MAX_COMMANDS) refuse("invalid skill list");
+    for (const row of f.skills) {
+      if (!isFields(row)) refuse("a skill is not an object");
+      only(row, ["name", "source", "plugin", "ambiguous"]);
+      matches(row.name, NAME, "name");
+      matches(row.source, NAME, "source");
+      if (Object.hasOwn(row, "plugin")) matches(row.plugin, NAME, "plugin");
+      if (Object.hasOwn(row, "ambiguous") && row.ambiguous !== true) refuse("ambiguous is not true");
+      if (Object.hasOwn(row, "ambiguous") && Object.hasOwn(row, "plugin")) refuse("an ambiguous skill names a plugin");
+    }
   },
   checkpoints(f) {
     only(f, ["id", "op", "points"]);
