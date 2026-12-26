@@ -1,0 +1,24 @@
+name: probe setup step in a job
+on: { push: { branches: ["lane/probe-setup-step-job"] } }
+permissions: { contents: read }
+jobs:
+  loop:
+    strategy: { fail-fast: false, matrix: { mode: [job, breakaway, none] } }
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: { node-version: 24 }
+      - shell: pwsh
+        run: |
+          rustc -O -o probe.exe probe-setup-step.rs
+          $out = Join-Path $env:RUNNER_TEMP 'steps.txt'
+          $p = Start-Process -FilePath .\probe.exe -ArgumentList '${{ matrix.mode }}', '150', (Get-Command node).Source, (Join-Path $PWD 'probe-setup-step.mjs'), $out -PassThru
+          if (-not $p.WaitForExit(2400000)) { Write-Output 'the loop did not end in 40 minutes' }
+          $rows = Get-Content $out | ForEach-Object { $_ | ConvertFrom-Json }
+          $rows | Where-Object { $_.action } | Group-Object action, ok | ForEach-Object { $m = $_.Group.ms | Measure-Object -Average -Maximum; "$($_.Name): $($_.Count), $([int]$m.Average) ms on average, $($m.Maximum) at most" }
+          Write-Output "joined: $(($rows | Where-Object { $_.runner } | Group-Object joined | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', ')"
+          $rows | Where-Object { $_.ok -eq $false } | ForEach-Object { $_ | ConvertTo-Json -Compress }
+          Write-Output '--- last steps of the helper'
+          Get-Content (Join-Path $env:LOCALAPPDATA 'CotalSetup\helper.log') -Tail 40
