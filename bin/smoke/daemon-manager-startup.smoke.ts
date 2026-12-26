@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import dns from "node:dns";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -237,7 +237,25 @@ try {
       assert.equal(JSON.parse(readFileSync(installedManifest, "utf8")).version, version);
       assert.ok(existsSync(launched), skew.lastExit ?? skew.reason ?? "the Manager child did not start");
       assert.equal(readFileSync(launched, "utf8"), "started");
-    } finally { await restored.close(); Reflect.deleteProperty(globalThis, key); }
+    } finally { await restored.close(); }
+    // A sign-in prepares what the first Manager waits for, and starts none.
+    const stores = ["daemon-runtimes", "app-manager-runtimes"].map(name => join(home, "daemon", name)), copies = () => stores.flatMap(store => existsSync(store) ? readdirSync(store) : []);
+    for (const store of stores) rmSync(store, { recursive: true, force: true });
+    rmSync(launched);
+    const early = createInstalledManagers(home, version);
+    try {
+      early.prepare();
+      assert.ok(early.connectorWriteBusy(), "a stop that keeps the agents waits for it");
+      const until = Date.now() + 60_000;
+      while (early.connectorWriteBusy() && Date.now() < until) await pause(25);
+      const kept = copies();
+      assert.equal(kept.length, 1, `one copy of the program: ${kept.join()}`);
+      assert.deepEqual([existsSync(launched), early.hasLiveChild("startup-proof")], [false, false]);
+      const begun = await early.start("startup-proof");
+      assert.ok(existsSync(launched), begun.lastExit ?? begun.reason ?? "the Manager child did not start");
+      assert.deepEqual(copies(), kept, "the start uses that copy");
+    } finally { await early.close(); Reflect.deleteProperty(globalThis, key); }
+    console.log("PASS what the first Manager waits for is prepared ahead, without a start");
     console.log("PASS failed connector repair persists a refusal without launching or retrying");
     console.log("PASS successful connector repair permits the Manager launch");
   }

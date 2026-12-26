@@ -279,6 +279,7 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
     background?.(started.settled);
     counters.loginsStarted++;
     loginStarted(started.attempt);
+    managers.prepare(); // The person takes a while to approve, and the first space waits for less after it.
   };
 }
 

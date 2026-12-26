@@ -7,7 +7,7 @@ import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
-import { retainedManagerRuntime } from "./manager-runtime-node.js";
+import { firstStart, managerProgram } from "./manager-program.js";
 import { abortMoveHold, attachHostedManagerUnit, attachHostedManagerUnits, SEAT_HOLD_UNCONFIRMED, settleAdoptedExit, verifyHostedHandoff } from "./manager-adoption.js";
 import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
@@ -610,6 +610,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   let closed = false;
   let generationPending = false;
   let handoffPending = false;
+  const program = (): Promise<string[]> => managerProgram(!!independentUnits, retainAppRuntime);
+  const ahead = firstStart(() => !closed && !generationPending && !live.size, () => writer.reconcile(), program);
   let generationPrepared = false;
   let workflowHoldOwner: string | undefined;
   let serviceHoldOwner: string | undefined;
@@ -974,10 +976,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const root = prepareHostedManagerRoot(home, space);
     const logFile = join(root, "manager.log");
     const append = (text: string) => appendManagerLog(logFile, redactConsoleLinks(safeDiagnostic(text)));
-    let [node, ...argv] = daemonArgv();
-    const identity = executionIdentity();
-    const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
-    const appRuntime = existsSync(join(source, "desktop-runtime.json"));
     // Read beside the rest of the start, so a slow service manager is not in front of it.
     const pins = independentUnits && process.platform === "linux" ? linuxSupervisorPins(daemonHome).then(supervisorLaunchArgs) : Promise.resolve([]);
     const repair = repairMismatch();
@@ -989,13 +987,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       notify();
     }
     if (closed || generationPending || l.stopping) return l.view;
-    const retaining = retainedManagerRuntime(source, argv.at(-1)!, identity?.logicalEntry, !!independentUnits, appRuntime, retainAppRuntime);
-    if (retaining) {
-      const retained = await retaining;
-      if (closed || generationPending || l.stopping) return l.view;
-      node = retained.node;
-      argv[argv.length - 1] = retained.entry;
-    }
+    const [node, ...argv] = await program();
+    if (closed || generationPending || l.stopping) return l.view;
     closeProbeSession(l);
     l.exchangeFailedUntil = undefined;
     l.lastExchangeError = undefined;
@@ -1288,7 +1281,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     prepareHandoff: () => prepareHostedHandoff(independentUnits, () => generationPending,
       () => { handoffPending = generationPending = true; }, () => { handoffPending = false; resumeGenerationActivity(); }, live, blockedUnits),
     abortHandoff() { handoffPending = false; resumeGenerationActivity(); },
-    connectorWriteBusy: writer.busy,
+    connectorWriteBusy: () => writer.busy() || ahead.running() !== undefined, prepare: ahead.prepare,
     verifyHandoff: () => verifyHostedHandoff(live, blockedUnits, process.platform === "linux" && independentUnits ? { paths: independentUnits, home } : undefined),
     holdHandoffSeats: () => holdRetainedSeats(live, generationAttempts, generationCall, retries),
     releaseHandoffSeats: () => releaseRetainedSeats(live, generationAttempts, generationCall, retries),
@@ -1334,7 +1327,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           await generationCall(child, attemptId, "abort");
           retries.settle(child, attemptId);
         }
-        await Promise.all([...live.values()].map((l) => l.starting));
+        await Promise.all([ahead.running(), ...[...live.values()].map((l) => l.starting)]);
         if (holdWorkflowsOnly) {
           await holdGenerationWorkflows(live.values(), generationCall, generationAttempts);
           workflowHoldOwner = owner;

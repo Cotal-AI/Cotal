@@ -273,6 +273,22 @@ test("a refused add stays on its own row with its reason, and Try again asks aga
   assert.equal(it.sent("setup").length, 2);
 });
 
+test("an add that failed is said once: on the row where that has the button for it, and beside it otherwise", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  for (const [name, more, failed, says] of [
+    ["the agent app connections couldn't be set up", { state: "refused", startupFailure: "connector-setup-failed" }, undefined, ["Cotal couldn't set up the connections to your agent apps.", "Set up agent apps again"]],
+    ["it needs a sign-in", { state: "refused", startupFailure: "sign-in-required" }, undefined, ["Sign in again to use this space.", "Sign in"]],
+    ["it stopped, and only trying again helps", { state: "stopped" }, "failed", ["Stopped. Choose Try again to connect it.", "Try again"]],
+  ] as const) {
+    it.status = working();
+    await it.app.service.read();
+    it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, ...more })] }); return refused("DEPENDENCY_UNAVAILABLE", { message: "The background service refused this request." }); };
+    await spaces.add(row(it, "launch"));
+    assert.deepEqual([it.state("space:launch"), row(it, "launch").group, row(it, "launch").text, row(it, "launch").fix?.label], [failed, "using", ...says], name);
+    operations.dismiss("space:launch");
+  }
+});
+
 test("a computer without any agent app is connected all the same", async context => {
   const it = await open(context);
   it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { connectors: [] })] }); return { launchReady: false }; };

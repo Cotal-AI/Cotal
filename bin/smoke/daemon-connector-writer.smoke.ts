@@ -11,6 +11,7 @@ import { delimiter, join } from "node:path";
 import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { connectorWriter, ConnectorRepairRefusal } from "../daemon/connector-writer.js";
 import { refusalLine } from "../daemon/generation.js";
+import { firstStart } from "../daemon/manager-program.js";
 
 const failed: string[] = [];
 let cells = 0;
@@ -113,6 +114,43 @@ await cell("W6 the local repair is unchanged: it waits for a reconcile in flight
   repair.fail("connector repair failed (exit 1)");
   await assert.rejects(local, /connector repair failed/);
   await assert.rejects(after, /connector repair failed/, "as on main, a launch during the local repair takes its result");
+});
+
+await cell("A1 a reconcile ahead of any launch is the one a launch joins, and it waits for an account's repair", async () => {
+  const reconcile = gate(), repair = gate();
+  const writer = connectorWriter({ reconcile: reconcile.work, repair: repair.work });
+  const ahead = writer.reconcile(), launching = writer.reconcile("team");
+  await tick();
+  assert.equal(reconcile.runs(), 1);
+  reconcile.release();
+  await Promise.all([ahead, launching]);
+  const repairing = writer.repairFor(["team"], none);
+  await tick();
+  const later = writer.reconcile();
+  assert.equal((await settled(later)).done, false, "it waits for the repair");
+  repair.fail("connector repair failed (exit 1)");
+  await assert.rejects(repairing, /connector repair failed/);
+  await tick(); await tick();
+  assert.equal(reconcile.runs(), 2, "then runs, and doesn't take the repair's failure");
+  reconcile.release(); await later;
+});
+await cell("A2 a computer's first start is prepared once: the connectors, then the program, and a failure is left to the start", async () => {
+  const connectors = gate(), program = gate();
+  let wanted = true;
+  const ahead = firstStart(() => wanted, connectors.work, program.work);
+  ahead.prepare(); ahead.prepare();
+  assert.deepEqual([connectors.runs(), program.runs()], [1, 0]);
+  connectors.release(); await tick(); await tick();
+  assert.deepEqual([program.runs(), ahead.running() !== undefined], [1, true]);
+  program.release(); await ahead.running();
+  assert.equal(ahead.running(), undefined);
+  ahead.prepare();
+  wanted = false; connectors.release(); await ahead.running();
+  ahead.prepare();
+  assert.deepEqual([connectors.runs(), program.runs()], [2, 1], "a start that came meanwhile, a stop or an update takes the rest over");
+  wanted = true;
+  ahead.prepare(); connectors.fail("no npm"); await ahead.running();
+  assert.deepEqual([connectors.runs(), program.runs(), ahead.running()], [3, 1, undefined]);
 });
 
 await cell("R1 a failed connector install is recorded with the CLI's refusal and its next step, in one line, in any locale", async () => {
