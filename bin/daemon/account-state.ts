@@ -32,6 +32,17 @@ export const WITHDRAWAL_NEEDED = "An old registration of this computer is still 
 export const SPACE_ACCESS_UNCONFIRMED = "space-access-unconfirmed";
 export const SPACE_ACCESS_ACTION_REFUSAL = "Cotal couldn't confirm this computer's access to this space, so it can't open or stop this agent from here. The agent keeps running.";
 
+/** A space that this computer knew before answers as another one, or doesn't say which one it is. No start helps there: the space has to
+ *  be turned off on this computer, then on again. */
+const OTHER_SPACE = {
+  "account-mismatch": "This space isn't the one that this computer knew before. If its owner set it up again, turn it off on this computer, then on again.",
+  "unsupported-by-space": "This space doesn't say which account it has, so Cotal can't tell whether it is still the one that this computer knew before. To use it as it is now, turn it off on this computer, then on again.",
+} as const;
+export type OtherSpace = keyof typeof OTHER_SPACE;
+export const otherSpaceMessage = (code: OtherSpace): string => OTHER_SPACE[code];
+/** Which of the two a refusal is. The account's own check names the code, and the agent host the sentence. */
+export const otherSpace = (refusal: unknown): OtherSpace | undefined => (Object.keys(OTHER_SPACE) as OtherSpace[]).find(code => refusal === code || refusal === OTHER_SPACE[code]);
+
 /** Apps that are simply not installed: the agent host names the programs it looked for and found nowhere. The whole text is read as one,
  *  because a program's own path can hold any character that stands between two reasons. */
 const NOT_INSTALLED = /^(?!.* on PATH - found ).* harness needs .+ on PATH(?: - not found(?: \(no fallback to another copy on PATH\))?)?$/;

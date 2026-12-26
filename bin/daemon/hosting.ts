@@ -1,4 +1,5 @@
 import type { HostedManager } from "./protocol.js";
+import { otherSpaceMessage } from "./account-state.js";
 import { hostingCheck } from "./connect.js";
 import type { Live } from "./manager.js";
 import { registeredAccount } from "./service-records.js";
@@ -18,8 +19,6 @@ export function hostingPrerequisite(outcome: string): boolean {
   return ["ready-to-host", "ready-to-register", "unsupported-by-space", "account-mismatch"].includes(outcome);
 }
 
-export const OTHER_SPACE_MESSAGE = "This space isn't the one that this computer knew before. If its owner set it up again, turn it off on this computer, then on again.";
-const UNNAMED_SPACE_MESSAGE = "This space doesn't say which account it has, so Cotal can't tell whether it is still the one that this computer knew before. To use it as it is now, turn it off on this computer, then on again.";
 const UNANSWERED_SPACE_MESSAGE = "The space didn't answer, so Cotal can't tell yet whether it is still the one that this computer knew before.";
 
 /** Why an agent host doesn't start now. `waits`: the space gave no usable answer, and the next try may get one. */
@@ -34,8 +33,8 @@ export async function heldStart(space: string, home: string, signal?: AbortSigna
   const answer = await hostingCheck(space, home, signal, code => { refusals.push(code); });
   if (answer.outcome === "ready-to-host") return undefined;
   const again = `run \`cotal daemon service-disconnect --space ${space}\`, then \`cotal daemon setup --space ${space}\``;
-  if (answer.outcome === "account-mismatch") return { reason: OTHER_SPACE_MESSAGE, next: again, code: "space-unavailable", waits: false };
-  if (answer.outcome === "unsupported-by-space") return { reason: UNNAMED_SPACE_MESSAGE, next: again, code: "space-unavailable", waits: false };
+  if (answer.outcome === "account-mismatch" || answer.outcome === "unsupported-by-space")
+    return { reason: otherSpaceMessage(answer.outcome), next: again, code: "space-unavailable", waits: false };
   if (answer.outcome === "unreachable" || (answer.outcome === "refused" && refusals.length === 0))
     return { reason: UNANSWERED_SPACE_MESSAGE, next: `read \`cotal daemon status --space ${space}\`; the daemon will retry`, code: "space-unavailable", waits: true };
   return { reason: answer.message, next: answer.remedy ?? `correct the cause and run \`cotal daemon setup --space ${space}\``,
@@ -53,14 +52,19 @@ export async function mayLaunch(l: Live, home: string, host: {
   if (host.ended()) return false;
   if (!held) return true;
   if (!held.waits) { host.refuse(l, held.reason, held.next, held.code); return false; }
-  l.view = { ...l.view, state: "restarting", connection: { state: "unreachable", reason: held.reason }, reason: held.reason, next: held.next };
+  // Why it didn't start before is over, and the account's host is told what holds it up now.
+  l.startupFailure = held.code;
+  l.view = { ...l.view, state: "restarting", connection: { state: "unreachable", reason: held.reason }, reason: held.reason, lastRefusal: undefined, next: held.next };
   host.schedule(l);
   return false;
 }
 
-/** Refuse to start an agent host that the space can't have here. A space may run agents without taking service registrations. */
-export async function checkHostingPrerequisite(space: string, home: string): Promise<void> {
+/** Refuse to start an agent host that the space can't have here, before anything is saved for it. A space may run agents without taking
+ *  service registrations. It doesn't say which account it has then, which matters only where this computer knew one: an agent host that
+ *  `runs` there goes on, and none is started. */
+export async function checkHostingPrerequisite(space: string, home: string, runs: boolean): Promise<void> {
   let refusal: ManagerStartFailureCode | undefined;
   const { outcome } = await hostingCheck(space, home, undefined, code => { refusal = code; });
-  if (outcome !== "ready-to-host" && outcome !== "unsupported-by-space") throw new ManagerStartupError(refusal ?? startupPrerequisiteCode(outcome), outcome);
+  if (outcome === "ready-to-host" || (outcome === "unsupported-by-space" && (runs || registeredAccount(space, home) === undefined))) return;
+  throw new ManagerStartupError(refusal ?? startupPrerequisiteCode(outcome), outcome);
 }

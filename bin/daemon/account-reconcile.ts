@@ -8,14 +8,14 @@ import { isDaemonSpaceName, type HostedManager } from "./protocol.js";
 import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, isMeshRegistryError, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccounts } from "@cotal-ai/auth";
-import { checkHostingPrerequisite, ensureHostedManager, OTHER_SPACE_MESSAGE } from "./hosting.js";
+import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { isManagerStatusScopeRefused, managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } from "./manager-withdrawal.js";
 import { loadIdpSession } from "@cotal-ai/auth";
 import { readManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
-import type { StaleCleanup, StaleCleanupOutcome } from "./manager-stale-cleanup.js";
-import { canFinishSpaceWithdrawal, SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED, type AccountComputerStatus } from "./account-state.js";
+import { afterRemovalUnfinished, type StaleCleanup, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
+import { canFinishSpaceWithdrawal, otherSpace, SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED, type AccountComputerStatus } from "./account-state.js";
 
 interface RemovalAttempt { recorded: string; current: string; failure?: string }
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number; removalAttempt?: RemovalAttempt }
@@ -403,6 +403,13 @@ async function disconnectAccountSpace(services: ServiceConnections, managers: Ma
   }
 }
 
+/** The old registration of the space's agent host is gone, and the removal is finished once this computer's own records of the space are
+ *  gone too. Where they aren't, it is a removal like any other that failed, and a later list tries it again. */
+async function ownRecordsGone(services: ServiceConnections, space: string, state: ManagedSpace): Promise<boolean> {
+  delete state.removalAttempt;
+  return (await services.disconnect(space)).state !== "local-state-error";
+}
+
 /** Reconcile through the same checked service and Manager operations as local setup. */
 async function askForApprovalAgain(services: ServiceConnections, space: string, refusals: Map<string, string>, holds: Holds) {
   const result = await services.register(space, undefined, true);
@@ -413,7 +420,8 @@ async function askForApprovalAgain(services: ServiceConnections, space: string, 
 function currentManagerRefusal(saved: string | undefined, hosted: HostedManager | undefined, deferred: boolean): string | undefined {
   if (isManagerStatusScopeRefused(hosted)) return hosted?.lastRefusal;
   // The same as where the account's own check found it, so the row offers the same way out.
-  if (hosted?.state === "refused" && hosted.lastRefusal === OTHER_SPACE_MESSAGE) return "account-mismatch";
+  const other = hosted?.state === "refused" ? otherSpace(hosted.lastRefusal) : undefined;
+  if (other) return other;
   if (saved === undefined && deferred) return hosted?.lastRefusal;
   if (saved !== SPACE_ACCESS_UNCONFIRMED) return saved;
   return hosted?.accessObservation ?? (hosted?.state === "starting" ? "Manager is not answering" : undefined);
@@ -491,7 +499,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     removing.add(space); notify();
     try {
       const { repair } = await managers.repairCleanup(space, { withdrawnOnly: true, expected: stale });
-      if (repair.state === "removed") finishRemoval(space, state);
+      if (repair.state === "removed") { if (await ownRecordsGone(services, space, state)) finishRemoval(space, state); else persist(); }
       else if (repair.state === "removed-unfinished") attempt.failure = "The old registration was removed, but disconnect did not finish.";
       else if (repair.state === "still-answers") attempt.failure = "The space could not verify that the old agent host is gone.";
       else attempt.failure = "The space did not confirm removal of the old registration.";
@@ -541,8 +549,10 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       return { ...managers.status(space), repair: { state: "removed" as const, message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
     }
     const result = await managers.repairCleanup(space, { withdrawnOnly });
-    if (result.repair.state === "removed" && state && !wanted(space) && result.hostingIntent === false) finishRemoval(space, state);
-    return result;
+    if (result.repair.state !== "removed" || !state || wanted(space) || result.hostingIntent !== false) return result;
+    if (await ownRecordsGone(services, space, state)) { finishRemoval(space, state); return result; }
+    persist();
+    return { ...result, repair: afterRemovalUnfinished(space, "disconnect", "local service records were not fully removed") };
   });
   const recoverable = (owner: string) => !signedIn.has(owner) || (health.get(owner) ?? 0) >= 3;
   const recoveryFor = (space: string) => {
@@ -635,7 +645,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
         if (managers.startupFailure(row.slug) === "connector-generation-mismatch") return;
-        await checkHostingPrerequisite(row.slug, home);
+        await checkHostingPrerequisite(row.slug, home, managers.hasLiveChild(row.slug));
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
         if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); return; }

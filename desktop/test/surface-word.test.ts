@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { spacePresentation, spaceRowRefusal, type ComputerSpace, type Host, type SpaceView, type SurfaceWord as Word } from "../src/model.ts";
 import { HOLD_MS, holdSurface, observeSilence, SILENCE_MS, type Held, type Silence } from "../src/surface-hold.ts";
 import { connectingCopy, SURFACE_COPY } from "../src/surface-copy.ts";
-import { SPACE_ACCESS_UNCONFIRMED } from "../../bin/daemon/account-state.ts";
+import { otherSpaceMessage, SPACE_ACCESS_UNCONFIRMED } from "../../bin/daemon/account-state.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -74,6 +74,8 @@ const HOSTS: HostCase[] = [
   { name: "the system never started it", host: ended({ startupFailure: "service-manager-silent" }), word: "Needs you", text: "This computer took too long to start it.", label: "Try again" },
   { name: "what this computer saved about it can't be used", host: ended({ startupFailure: "local-state-error" }), word: "Needs you", text: "Cotal can't use what this computer saved about this space.", label: "Try again" },
   { name: "an old registration is in its way", host: ended({ startupFailure: "manager-cleanup-repair-required" }), word: "Needs you", text: "This space can't connect while an old registration of this computer is in the way.", label: "Remove old registration" },
+  { name: "its space is another one now", host: ended({ startupFailure: "space-unavailable", lastRefusal: otherSpaceMessage("account-mismatch") }), word: "Needs you", text: "This space isn't the one that this computer knew before. If its owner set it up again, turn it off, then on again.", label: "Turn off" },
+  { name: "its space doesn't say which it is", host: ended({ startupFailure: "space-unavailable", lastRefusal: otherSpaceMessage("unsupported-by-space") }), word: "Needs you", text: "This space doesn't say whether it is still the one that this computer knew before. To use it as it is now, turn it off, then on again.", label: "Turn off" },
   { name: "it stopped", host: ended({ lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }), word: "Needs you", text: "Stopped. Choose Try again to connect it.", label: "Try again" },
 ];
 
@@ -90,6 +92,7 @@ const REFUSALS: { name: string; row: ComputerSpace; host?: Host; word: Word; lab
   { name: "a removal that left local records unusable", row: seen("local-state-error", { desired: false }), word: "Needs you", label: "Finish turning it off" },
   { name: "a space that will not reconnect after a restart", row: seen("reconnect-not-saved"), host: RUNS, word: "Needs you", label: "Try again" },
   { name: "a space that answers as another one than before", row: seen("not-requested", { lastRefusal: "account-mismatch" }), word: "Needs you", label: "Turn off" },
+  { name: "a space that doesn't say whether it is the one from before", row: seen("not-requested", { lastRefusal: "unsupported-by-space" }), word: "Needs you", label: "Turn off" },
   // These count only while no agent host of the space is there.
   { name: "not signed in", row: seen("not-requested", { lastRefusal: "not-signed-in" }), word: "Needs you", label: "Sign in" },
   { name: "credential expired", row: seen("not-requested", { lastRefusal: "credential-expired" }), word: "Needs you", label: "Sign in" },
@@ -110,7 +113,7 @@ test("every way an agent host can stand has its word, its sentence, its button a
     const { word: is, text: says, fix, since: from, retryAt: next } = view(seen("starting"), host);
     assert.deepEqual([is, says, fix?.label, from, next], [word, text, label, since === undefined ? undefined : NOW + since, retryAt === undefined ? undefined : NOW + retryAt], name);
   }
-  assert.equal(HOSTS.length, 33);
+  assert.equal(HOSTS.length, 35);
 });
 
 test("the agent host decides, and what the space's row says of its own registration changes nothing", () => {
@@ -123,8 +126,8 @@ test("the agent host decides, and what the space's row says of its own registrat
   assert.equal(view(seen("not-requested", { lastRefusal: "not-signed-in" }), { space: "team", state: "stopped" }).fix?.label, "Sign in");
 });
 
-test("a space that answers as another one than before is never offered a start, however its agent host stands", () => {
-  const other = (more: Partial<ComputerSpace> = {}) => seen("not-requested", { lastRefusal: "account-mismatch", ...more });
+for (const lastRefusal of ["account-mismatch", "unsupported-by-space"]) test(`a space that may be another one than before is never offered a start, however its agent host stands: ${lastRefusal}`, () => {
+  const other = (more: Partial<ComputerSpace> = {}) => seen("not-requested", { lastRefusal, ...more });
   const expected = view(other());
   assert.deepEqual([expected.word, expected.fix?.action, expected.fix?.label], ["Needs you", "remove", "Turn off"]);
   const hosts: (Host | undefined)[] = [undefined, { space: "team", state: "stopped" }, { space: "team", state: "stopped", hostingIntent: true }, ended(), waits(), starts(), RUNS, ...HOSTS.map(({ host }) => host)];
@@ -134,7 +137,7 @@ test("a space that answers as another one than before is never offered a start, 
     assert.deepEqual(view(other({ windowsActivationDeferred: true }), host), expected, `an update waits, ${JSON.stringify(host)}`);
     assert.equal(view(other({ observed: "removed on this computer" }), host).fix, undefined, `it is off, ${JSON.stringify(host)}`);
   }
-  assert.equal(hosts.length, 40);
+  assert.equal(hosts.length, 42);
 });
 
 test("every part of a start that the service names has a sentence here", () => {
@@ -146,12 +149,12 @@ test("every part of a start that the service names has a sentence here", () => {
 test("a button on a row names what it does and never says only Repair", () => {
   const labels = EVERY.flatMap(({ name, fix }) => fix ? [[name, fix.label]] : []);
   for (const [name, label] of labels) assert.doesNotMatch(label!, /repair/i, name);
-  assert.equal(labels.length, 34);
+  assert.equal(labels.length, 37);
 });
 
 test("each saved refusal has its row word and its one button", () => {
   for (const { name, row, host, word, label } of REFUSALS) assert.deepEqual([view(row, host).word, view(row, host).fix?.label], [word, label], name);
-  assert.equal(REFUSALS.length, 22);
+  assert.equal(REFUSALS.length, 23);
 });
 
 test("a space whose removal is running is Reconnecting and a space that is off has no word", () => {

@@ -14,6 +14,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { globalConfigDir } from "@cotal-ai/core";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
+import { workspaceSecretStore } from "@cotal-ai/workspace";
 
 privateUserHome();
 const root = mkdtempSync(join(realpathSync(tmpdir()), "cotal-host-only-"));
@@ -75,6 +76,9 @@ const { daemonIdentityFile, daemonRegisterFile } = await import("../daemon/servi
 const { serviceDisconnectReview, serviceRequest } = await import("../daemon/service-request.js");
 const { createHostedManagers } = await import("../daemon/manager.js");
 const { movePrerequisites } = await import("../daemon/manager-move.js");
+const { readManagerCleanup, rebindRemovedManagerCleanup, STALE_MANAGER_CLEANUP, writeManagerCleanup } = await import("../daemon/manager-cleanup.js");
+const { daemonManagerRoot } = await import("../daemon/manager-root.js");
+const { loadOrCreateRemoteManagerIdentity } = await import("@cotal-ai/manager/remote-authority");
 /** The records of a registration, by name and content. */
 const records = (space: string): Record<string, string> => {
   const folder = join(daemonIdentityFile(space, home), "..");
@@ -150,6 +154,7 @@ try {
   const unnamed = await real.start("fresh");
   assert.deepEqual([launched(), unnamed.state], [[], "refused"]);
   assert.match(unnamed.reason ?? "", /^This space doesn't say which account it has/);
+  assert.equal(seen(createAccountReconciler(home, fourth.services, real), "fresh")[2], "unsupported-by-space", "its row offers the same");
   ok("a start in that other space, or in one that doesn't say which it is, starts nothing and says why");
 
   silent.set("fresh", "error");
@@ -194,6 +199,19 @@ try {
   assert.equal(looked.length, unknown, "where this computer knew nothing, nothing is asked");
   await real.disconnect("plain", { local: true }); await unasked;
   ok("only a space that this computer knew before is asked");
+
+  // The account's own look at such a space, with the agent host as the service runs it.
+  silent.set("fresh", "unknown");
+  const untouched = records("fresh"), programs = launched().length, own = (space: string): any => space === "fresh" ? real : hosts;
+  const looking = createAccountReconciler(home, fourth.services, { ...hosts, status: (space: string) => own(space).status(space), startupFailure: (space: string) => own(space).startupFailure(space),
+    hasLiveChild: (space: string) => own(space).hasLiveChild(space), refresh: (space: string) => own(space).refresh(space), start: (space: string) => own(space).start(space) } as never);
+  await apply(looking, "fresh", "waits", "plain");
+  assert.deepEqual([records("fresh"), launched().length, real.status("fresh").state, seen(looking, "fresh")[2]], [untouched, programs, "stopped", "unsupported-by-space"]);
+  answering.add("fresh");
+  await apply(fourth.reconciler, "fresh", "waits", "plain");
+  assert.deepEqual([seen(fourth.reconciler, "fresh")[0], seen(fourth.reconciler, "fresh")[2]], ["connected", undefined]);
+  answering.delete("fresh"); silent.delete("fresh");
+  ok("where such a space doesn't say which it is, nothing is saved for a start that can't be, and an agent host that runs goes on");
 
   // What the window and setup say to do when the owner set the space up again.
   const { agents } = await serviceDisconnectReview("fresh", managers, fourth.reconciler);
@@ -243,8 +261,16 @@ try {
     unreadable("ENOENT");
     assert.equal((await hostingCheck("fresh", home)).outcome, "ready-to-host", "a file that went away in the meantime names no account");
   } finally { replaced(read); }
-  await real.disconnect("fresh", { local: true });
   ok("a registration that can't be read is no lost one: the space gets no agent host, and the reason is its own");
+
+  assert.equal(real.startupFailure("fresh"), "local-state-error");
+  silent.set("fresh", "error");
+  await real.start("fresh");
+  waits("fresh");
+  assert.equal(real.startupFailure("fresh"), "space-unavailable");
+  await real.disconnect("fresh", { local: true });
+  silent.delete("fresh");
+  ok("a start that waits tells the account what holds it up now, and not what did before");
 
   // Off in the dashboard, while a file of this computer can't be deleted. The service closed the connection, and that is not the whole removal.
   const partial = start(), remove = fs.rmSync;
@@ -259,6 +285,36 @@ try {
   await apply(later.reconciler, "waits");
   assert.deepEqual([later.reconciler.spacesForOwner(account.ownerKey).includes("fresh"), records("fresh")], [false, {}], "the next try finishes it");
   ok("a removal that left a file here stays open and is tried again");
+
+  // The same where an older registration of the agent host had to go first. The account finds that out itself, or a person asks for it again.
+  const older = daemonIdentityFile("older", home);
+  for (const [who, ...outcomes] of [["the account", "removed"], ["a person", "still-answers", "removed"]] as const) {
+    await apply(start().reconciler, "waits", "older");
+    assert.equal((await connectCheck("older", home)).outcome, "ready-to-register");
+    writeManagerCleanup(home, { version: 1, space: "older", provider: "cotal", root: home, storeIdentity: workspaceSecretStore(home).identity as never, instanceId: "a".repeat(31), phase: "hosted" });
+    const { instanceId } = loadOrCreateRemoteManagerIdentity(daemonManagerRoot("older", home), "older"), left = [...outcomes];
+    answering.delete("older");
+    const stands = (space: string) => space === "older" ? { space, state: "refused", restarts: 0, hostingIntent: false, lastRefusal: STALE_MANAGER_CLEANUP } : host(space);
+    const cleaning = createAccountReconciler(home, start().services, { ...hosts, status: stands, refresh: async (space: string) => stands(space),
+      disconnect: async (space: string) => { if (readManagerCleanup(home, space)?.instanceId !== instanceId) throw new Error(STALE_MANAGER_CLEANUP); return {}; },
+      repairCleanup: async (space: string) => {
+        const state = left.shift();
+        if (state === "removed") rebindRemovedManagerCleanup(home, readManagerCleanup(home, space)!, instanceId);
+        return { ...stands(space), repair: { state, message: "" } };
+      } } as never);
+    replaced((path: unknown, ...rest: unknown[]) => { if (String(path) === older) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return Reflect.apply(remove, fs, [path, ...rest]); }, "rmSync");
+    try {
+      await apply(cleaning, "waits");
+      const again = who === "a person" ? (await cleaning.repairRemoval("older", true)).repair : undefined;
+      assert.deepEqual([again?.state, left.length], [who === "a person" ? "removed-unfinished" : undefined, 0], who);
+      assert.deepEqual([cleaning.spacesForOwner(account.ownerKey).includes("older"), existsSync(older), seen(cleaning, "older")[0]], [true, true, "local-state-error"], who);
+    } finally { replaced(remove, "rmSync"); }
+    const last = createAccountReconciler(home, start().services, { ...hosts, disconnect: async () => ({}) } as never);
+    await apply(last, "waits");
+    assert.deepEqual([last.spacesForOwner(account.ownerKey).includes("older"), existsSync(older)], [false, false], `${who}: the next try finishes it`);
+    rmSync(join(older, ".."), { recursive: true, force: true });
+  }
+  ok("so does one that first had to clear an older registration of the agent host");
 
   writeFileSync(daemonIdentityFile("waits", home), "{", { mode: 0o600 }); answering.delete("waits");
   const fifth = start();

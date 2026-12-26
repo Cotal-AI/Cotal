@@ -1,4 +1,4 @@
-import { agentAppFailure, SPACE_ACCESS_UNCONFIRMED } from "../../bin/daemon/account-state.js";
+import { agentAppFailure, otherSpace, SPACE_ACCESS_UNCONFIRMED } from "../../bin/daemon/account-state.js";
 import { connectingCopy, ROW_COPY, type SurfaceCause } from "./surface-copy.js";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -66,6 +66,11 @@ const REMOVAL_COPY = {
   failed: { text: "Turning this space off didn't finish.", action: "fix", label: "Finish turning it off" },
 } as const;
 const TAKEN = "This space is set up under another sign-in on this computer.";
+/** A start would only run agents in a space that this computer doesn't know, so none is offered. */
+function otherSpaceFix(refusal: unknown): SpaceRowRefusal | undefined {
+  const which = otherSpace(refusal);
+  return which && { text: which === "account-mismatch" ? ROW_COPY.otherSpace : ROW_COPY.unnamedSpace, action: "remove", label: "Turn off" };
+}
 /** What stands between this computer and the space, whatever its agent host does. The service's own sentence is never shown: it can name a
  *  sign-in address or a command. */
 export function spaceRowRefusal(row: ComputerSpace): (SpaceRowRefusal & { retrying?: true }) | undefined {
@@ -75,8 +80,9 @@ export function spaceRowRefusal(row: ComputerSpace): (SpaceRowRefusal & { retryi
   if (row.observed === "local-state-error" && !row.desired) return { ...REMOVAL_COPY.failed, action: "remove" };
   if (row.observed === "reconnect-not-saved") return { text: ROW_COPY.notSaved, action: "fix", label: "Try again" };
   if (row.custodyRecovery) return { text: TAKEN, action: "recover", label: "Move to this account" };
-  // It stands however the agent host does. A start would only run agents in that other space.
-  if (saved === "account-mismatch" && row.observed !== "removed on this computer") return { text: ROW_COPY.otherSpace, action: "remove", label: "Turn off" };
+  // It stands however the agent host does.
+  const other = row.observed === "removed on this computer" ? undefined : otherSpaceFix(saved);
+  if (other) return other;
   if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
   if (saved.startsWith("The local space connection is held by ")) return { text: `${TAKEN} Turn it off to use it with this one.`, action: "remove", label: "Turn off" };
   if (saved.startsWith("disconnect refused")) return { text: ROW_COPY.removeRefused, action: "check", label: "Check again", retrying: true };
@@ -122,6 +128,9 @@ export function hostView(host: Host, now: number): SpaceView {
   // It runs. What it leaves out only keeps this window from saying that agents can start.
   if (state === "answering") { const text = Array.isArray(host.connectors) ? ROW_COPY.unnamedHost : ROW_COPY.unsaidApps; return { word: "Reconnecting", text, fix: { action: "check", label: "Check again", text } }; }
   if (state === "stopping") return { word: "Reconnecting", text: ROW_COPY.stopping };
+  // The agent host says it itself, and where no account lists the space here nothing else does.
+  const other = state === "refused" ? otherSpaceFix(host.lastRefusal) : undefined;
+  if (other) return needs(other.action, other.label, other.text);
   if (host.lastRefusal === SPAWN_SCOPE_REFUSAL) return needs("start", "Check again", ROW_COPY.spaceOwnerMustAllow);
   switch (startupFailure) {
     case "sign-in-required": return needs("sign-in", "Sign in", ROW_COPY.signIn);
