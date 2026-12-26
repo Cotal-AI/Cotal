@@ -62,10 +62,15 @@ function spaceProviders(home: string) {
   };
 }
 
+/** For the space list: while the accounts saved here can't be read, no space's account is known. */
+function listProviders(home: string): ReturnType<typeof spaceProviders> {
+  try { return spaceProviders(home); } catch { return () => null; }
+}
+
 /** The account each space belongs to, for the space list and for a removal scoped to one account. */
-function spaceAccounts(home: string, saved: Saved, { entries, unusable } = readMeshRegistry()) {
-  const registered = new Map(entries.map(entry => [entry.space, entry]));
-  const providerFor = spaceProviders(home);
+function spaceAccounts(home: string, saved: Saved, providers = spaceProviders) {
+  const { entries, unusable } = readMeshRegistry(), registered = new Map(entries.map(entry => [entry.space, entry]));
+  const providerFor = providers(home);
   return { registered, provider: (space: string): string | null => {
     const entry = registered.get(space);
     // A file that can't be read may be this space's own registration, and may name another account than the saved record.
@@ -75,10 +80,7 @@ function spaceAccounts(home: string, saved: Saved, { entries, unusable } = readM
 
 function reconciledSpaceRows(home: string, saved: Saved, desired: Set<string>, connectedHere: (space: string) => boolean,
   spaceView: (space: string, desired: boolean) => AccountComputerStatus["spaces"][number]): AccountComputerStatus["spaces"] {
-  const registry = readMeshRegistry();
-  // Only a space to list, or a registration that can't be read, needs the accounts saved here.
-  if (!desired.size && !Object.keys(saved.spaces).length && !registry.unusable.length && !registry.entries.some(entry => connectedHere(entry.space))) return [];
-  const { registered, provider } = spaceAccounts(home, saved, registry);
+  const { registered, provider } = spaceAccounts(home, saved, listProviders);
   const spaces = new Set([...desired, ...Object.keys(saved.spaces), ...[...registered.keys()].filter(connectedHere)]);
   return [...spaces].map(space => ({ ...spaceView(space, desired.has(space)), provider: provider(space) }));
 }

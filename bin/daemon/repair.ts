@@ -472,12 +472,12 @@ function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean
 
 /** Each signed-in account that needs the person to sign in again. A short Cloud outage (`cloud.state` retrying)
  *  is not one: the service retries by itself, so Repair leaves it alone. A removed computer or an expired
- *  sign-in needs the person to sign in again, which Repair cannot do for them. Saved accounts that can't be read are
- *  reported as not checked, so Repair doesn't call the computer repaired. */
+ *  sign-in needs the person to sign in again, which Repair cannot do for them. Saved accounts that can't be read are a
+ *  row of their own, for no one account. */
 export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
   const account = status?.account;
   const accounts = account?.accounts ?? (account ? [account] : []);
-  const unread = account?.mode === "unavailable" ? [unchecked("account", account.message ?? "Cotal couldn't check the accounts saved on this computer.")] : [];
+  const unread: RepairStep[] = account?.unread ? [{ step: "account", outcome: "cannot", found: account.unread }] : [];
   return [...unread, ...accounts.filter(item => item.mode === "sign-in-required").map((item): RepairStep => {
     const removed = (item as { reason?: unknown }).reason === "computer-removed";
     let host = "your account";
@@ -531,7 +531,7 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
     if (step.step === "service-registration" || step.step === "sign-out-cleanup") return [];
     if (step.step === "spaces" && (step.spaces || stateRow(step))) return index === firstSpaces ? scopeSpaces(plan.steps, scope) : [];
     if (step.step === "stale-registration" || step.step === "space-reconnect") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
-    if (step.step === "account") return step.space === scope.idpUrl ? [step] : [];
+    if (step.step === "account") return step.space === scope.idpUrl || step.outcome === "cannot" ? [step] : [];
     if (step.step === "connectors" && step.outcome === "fix") {
       const own = failed?.some(space => scope.spaces.has(space)) === true;
       return [own ? { ...step, ownFailure: true } : step];

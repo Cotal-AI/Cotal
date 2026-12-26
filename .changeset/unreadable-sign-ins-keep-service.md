@@ -1,5 +1,6 @@
 ---
 "cotal-ai": patch
+"@cotal-ai/auth": patch
 ---
 
-The background service no longer ends when `idp-sessions.json`, `space-catalogs.json` or the list of your spaces can't be read while it runs. A damaged file signs nobody out. On a computer with no space to list, `cotal daemon status` answers and names the file that keeps your saved accounts from being read, and `cotal daemon repair` says that it couldn't check them.
+The background service no longer ends when `idp-sessions.json` or `space-catalogs.json` can't be read while it runs. Each account keeps the state it last had, and `cotal daemon status` and `cotal daemon repair` name the file. A service started with a damaged file shows the account as `unavailable` instead of refusing its status. "Sign out on this computer" works again while the sign-in file is damaged.

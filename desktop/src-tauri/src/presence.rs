@@ -202,6 +202,8 @@ where
 
 /// A verified inventory retains login startup during a manager restart, not after disconnect.
 pub fn has_connected_space(result: &serde_json::Value) -> Option<bool> {
+    // The accounts saved on this computer could not be read, so this status proves no disconnection.
+    if result["account"]["mode"] == "unavailable" { return None; }
     if let Some(connected) = account_connected(result) { return Some(connected); }
     let managers = result.get("managers")?.as_array()?;
     Some(managers.iter().any(|manager| {
@@ -360,6 +362,7 @@ mod tests {
         use serde_json::json;
         assert_eq!(has_connected_space(&json!({})), None);
         assert_eq!(has_connected_space(&json!({"managers": []})), Some(false));
+        assert_eq!(has_connected_space(&json!({"account": {"mode": "unavailable", "hostSupport": "unknown"}, "managers": []})), None);
         assert_eq!(has_connected_space(&json!({"managers": [{"state":"stopped"}]})), Some(false));
         for state in ["starting", "answering", "restarting", "refused"] {
             assert_eq!(has_connected_space(&json!({"managers": [{"state":"stopped"}, {"state": state}]})), Some(true));
