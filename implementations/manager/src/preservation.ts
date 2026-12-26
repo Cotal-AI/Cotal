@@ -975,9 +975,11 @@ export class Preservation {
       // not require its launch form to be replayable until a path actually starts a new process.
       await this.validateRetainedAuthority(record.agent, "adopt-running");
     } catch (e) {
-      if (!(e instanceof RetainedAgentRefusalError)) return retainedRetry(e, this.config.space);
-      refused = e;
-      console.error(`! ${name}: the released seat's lifecycle was refused (${e.reason}); stopping and retiring it`);
+      // The validation names the agent in an error of its own and carries the service's refusal as the cause.
+      const answer = e instanceof Error && e.cause instanceof RetainedAgentRefusalError ? e.cause : e;
+      if (!(answer instanceof RetainedAgentRefusalError)) return retainedRetry(e, this.config.space);
+      refused = answer;
+      console.error(`! ${name}: the released seat's lifecycle was refused (${refused.reason}); stopping and retiring it`);
     }
     const held = this.agents.get(name);
     if (held?.lifecycleUid === identity.lifecycleUid) return "done";
