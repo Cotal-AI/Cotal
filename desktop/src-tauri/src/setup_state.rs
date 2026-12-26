@@ -58,26 +58,50 @@ pub fn mutex_state() -> SetupMutex {
     }
 }
 
-pub fn interrupted(install: &Path) -> Result<bool, String> {
-    #[cfg(not(windows))]
-    { let _ = install; Ok(false) }
-    #[cfg(windows)]
-    {
-        let local = std::env::var_os("LOCALAPPDATA").ok_or("The Windows application data directory is unavailable.")?;
-        let file = std::path::PathBuf::from(local).join("CotalSetup/service-update.json");
-        let bytes = match std::fs::read(file) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(_) => return Err("Setup handover could not be read. Run the installer again.".into()),
-        };
-        if bytes.len() > 8192 { return Err("Setup handover is oversized. Run the installer again.".into()); }
-        let state: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "Setup handover is invalid. Run the installer again.")?;
-        let path = state["installPath"].as_str().ok_or("Setup handover has no installation path.")?;
-        if state["schema"] != 1 { return Err("Setup handover version is unsupported. Run the installer again.".into()); }
-        let installed = std::fs::canonicalize(install).map_err(|_| "Setup installation folder could not be identified. Run the installer again.")?;
-        let recorded = std::fs::canonicalize(path).map_err(|_| "Setup handover installation folder could not be identified. Run the installer again.")?;
-        Ok(recorded.to_string_lossy().eq_ignore_ascii_case(&installed.to_string_lossy()) && state["phase"] != "ready")
-    }
+/// What setup writes down before it stops the background service, and removes once the service is back.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Handover {
+    /// The installation's folder, as setup names it.
+    pub folder: String,
+    /// Every new file is in place and was checked. Only the service may still have to start.
+    pub ready: bool,
+    /// The version that setup installs.
+    pub target: Option<String>,
+}
+
+pub fn read_handover(bytes: &[u8]) -> Result<Handover, String> {
+    if bytes.len() > 8192 { return Err("Setup handover is oversized. Run the installer again.".into()); }
+    let state: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "Setup handover is invalid. Run the installer again.")?;
+    let folder = state["installPath"].as_str().ok_or("Setup handover has no installation path.")?.to_string();
+    if state["schema"] != 1 { return Err("Setup handover version is unsupported. Run the installer again.".into()); }
+    Ok(Handover { folder, ready: state["phase"] == "ready", target: state["targetVersion"].as_str().map(str::to_string) })
+}
+
+/// The handover of the installation in this folder. None where setup finished, or where another installation's setup did not.
+#[cfg(not(windows))]
+pub fn handover(_install: &Path) -> Result<Option<Handover>, String> { Ok(None) }
+#[cfg(windows)]
+pub fn handover(install: &Path) -> Result<Option<Handover>, String> {
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("The Windows application data directory is unavailable.")?;
+    let file = std::path::PathBuf::from(local).join("CotalSetup/service-update.json");
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Setup handover could not be read. Run the installer again.".into()),
+    };
+    let handover = read_handover(&bytes)?;
+    let installed = std::fs::canonicalize(install).map_err(|_| "Setup installation folder could not be identified. Run the installer again.")?;
+    let recorded = std::fs::canonicalize(&handover.folder).map_err(|_| "Setup handover installation folder could not be identified. Run the installer again.")?;
+    Ok(recorded.to_string_lossy().eq_ignore_ascii_case(&installed.to_string_lossy()).then_some(handover))
+}
+
+pub fn interrupted(install: &Path) -> Result<bool, String> { Ok(handover(install)?.is_some_and(|handover| !handover.ready)) }
+
+/// Why the window may start nothing from the installed files now, as the code of its refusal. While a setup or its last step runs, that
+/// holds for files that an earlier run had checked too, because they are being checked again.
+pub fn closed(running: bool, handover: Result<Option<Handover>, String>) -> Option<&'static str> {
+    let ready = match handover { Ok(None) => return None, Ok(Some(handover)) => handover.ready, Err(_) => false };
+    if running { Some("SETUP_RUNNING") } else if ready { None } else { Some("SETUP_INTERRUPTED") }
 }
 
 #[cfg(test)]
@@ -90,5 +114,28 @@ mod tests {
         assert_eq!(mutex_from_open(Some(2)), SetupMutex::Absent);
         // Access denied, invalid name, and anything else: the check could not tell.
         for code in [5, 123, 6, 0, 1] { assert_eq!(mutex_from_open(Some(code)), SetupMutex::Unknown, "code {code}"); }
+    }
+
+    #[test]
+    fn nothing_starts_from_the_files_while_a_setup_runs_or_after_one_that_did_not_check_them() {
+        let handover = |ready| Ok(Some(Handover { folder: r"C:\Cotal".into(), ready, target: None }));
+        for running in [false, true] { assert_eq!(closed(running, Ok(None)), None, "no setup of this installation is open"); }
+        assert_eq!(closed(true, handover(true)), Some("SETUP_RUNNING"), "checked by an earlier run, and checked again now");
+        assert_eq!(closed(true, handover(false)), Some("SETUP_RUNNING"));
+        assert_eq!(closed(true, Err("unreadable".into())), Some("SETUP_RUNNING"));
+        assert_eq!(closed(false, handover(true)), None, "only the service may still have to start");
+        assert_eq!(closed(false, handover(false)), Some("SETUP_INTERRUPTED"));
+        assert_eq!(closed(false, Err("unreadable".into())), Some("SETUP_INTERRUPTED"));
+    }
+
+    #[test]
+    fn a_handover_says_which_folder_and_version_setup_was_at() {
+        let handover = |phase: &str| read_handover(format!(r#"{{"schema":1,"installPath":"C:\\Cotal","targetVersion":"1.2.3","phase":"{phase}"}}"#).as_bytes());
+        for (phase, ready) in [("preparing", false), ("copying", false), ("ready", true), ("another", false)] {
+            assert_eq!(handover(phase), Ok(Handover { folder: r"C:\Cotal".into(), ready, target: Some("1.2.3".into()) }), "{phase}");
+        }
+        for damaged in [r#"{"schema":1,"installPa"#, r#"{"schema":2,"installPath":"C:\\Cotal","phase":"ready"}"#, r#"{"schema":1,"phase":"ready"}"#, "null", ""] {
+            assert!(read_handover(damaged.as_bytes()).is_err(), "{damaged}");
+        }
     }
 }

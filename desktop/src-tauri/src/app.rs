@@ -51,7 +51,7 @@ pub(crate) mod bridge_job {
         }
     }
 
-    pub(super) struct Job(HANDLE);
+    pub(crate) struct Job(HANDLE);
     impl Drop for Job {
         fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
     }
@@ -91,7 +91,7 @@ pub(crate) mod bridge_job {
         if let Some(job) = BRIDGE_JOB.get_or_init(|| new_job(true)) { assign(job, pid); }
     }
 
-    pub(super) fn installer(pid: u32) -> Option<Job> {
+    pub(crate) fn installer(pid: u32) -> Option<Job> {
         let job = new_job(false)?;
         assign(&job, pid).then_some(job)
     }
@@ -136,13 +136,10 @@ pub(crate) fn packaged_runtime(app: &AppHandle) -> Result<Result<std::path::Path
         .map_err(|_| "The packaged runtime is unavailable.")?
         .join("runtime");
     let install = runtime.parent().ok_or("The packaged installation is unavailable.")?;
-    let interrupted = crate::setup_state::interrupted(install);
-    if matches!(interrupted, Ok(false)) { return Ok(Ok(runtime)); }
-    // The handover is open while every setup runs. Only one that is no longer running was interrupted.
-    if interrupted.is_ok() && crate::setup_state::running() {
-        return Ok(Err(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_RUNNING","message":"Cotal is being updated. This window updates when it finishes."}})));
-    }
-    Ok(Err(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_INTERRUPTED","message":"Run the installer again to finish updating Cotal."}})))
+    // Whether one runs is looked up first: a setup that ends in between has taken its handover away by then.
+    let Some(code) = crate::setup_state::closed(crate::setup_state::running(), crate::setup_state::handover(install)) else { return Ok(Ok(runtime)) };
+    let message = if code == "SETUP_RUNNING" { "Cotal is being updated. This window updates when it finishes." } else { "Run the installer again to finish updating Cotal." };
+    Ok(Err(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":code,"message":message}})))
 }
 
 /// The app's own Node, with the few variables of this session that Cotal's programs may see. It ends when the app lets go of it.
@@ -554,7 +551,7 @@ fn set_connection_state(app: AppHandle, connected: bool, label: String) -> Resul
     .map_err(|_| "The tray status could not be updated.".into())
 }
 
-fn show(app: &AppHandle) {
+pub(crate) fn show(app: &AppHandle) {
     let action = app.state::<PaintState>().0.lock().expect("first paint state poisoned").request();
     match action {
         ShowAction::Show => show_now(app),
@@ -671,11 +668,18 @@ pub fn run() {
             crate::announcement::say_to_screen_reader
         ])
         .setup(|app| {
+            // First, because the updater reads setup's result next. An update asked for in a terminal leaves it out: the updater refuses to
+            // work while a setup runs. Where it finds nothing newer, the next ordinary start finishes setup.
+            #[cfg(windows)]
+            #[cfg_attr(not(cotal_updater), allow(unused_variables))]
+            let finishing = !std::env::args().any(|arg| arg == "--update") && crate::setup_finish::begin(app.handle());
             #[cfg(all(cotal_updater, not(target_os = "linux")))]
             {
                 app.handle().plugin(tauri_plugin_updater::Builder::new()
                     .pubkey(env!("COTAL_UPDATER_PUBLIC_KEY")).build())?;
                 app.manage(crate::updater::load(app.handle()));
+                #[cfg(windows)]
+                if finishing { crate::updater::read_ahead(app.handle()); }
                 crate::updater::watch_service(app.handle().clone());
             }
             let window = app.get_webview_window("main").ok_or("The main window is unavailable.")?;

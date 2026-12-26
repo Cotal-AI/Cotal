@@ -674,7 +674,7 @@ const RECORDED = {
   'updater-followup': "inputs.updater_apply",
   'updater-closed-window': "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window",
   'updater-closed-window-preference': "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window_preference",
-  'updater-windows': "inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual'",
+  'updater-windows': "inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual' || inputs.updater_windows_install_again == 'finish'",
   'release': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
 };
 const DEFAULTS = Object.keys(RECORDED).filter(name => RECORDED[name] === undefined || RECORDED[name].startsWith('!'));
