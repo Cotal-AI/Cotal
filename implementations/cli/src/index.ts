@@ -52,6 +52,8 @@ import { update, updateFlags, validateUpdateArguments } from "./commands/update.
 import { service, serviceComplete, serviceFlags, validateServiceArguments } from "./commands/service-registry.js";
 import { sync, syncFlags, validateSyncArguments } from "./commands/sync.js";
 import { historyCommand, inputCommand, psCommand, sendCommand, statusCommand, stopCommand, whoamiCommand, whoCommand } from "./repeated-commands.js";
+import { agentSelectionCommand } from "./commands/agent-selection.js";
+import { libraryCommand } from "./commands/library.js";
 
 /** The minimal mesh CLI: thin NATS clients (up/join/console), plus `spawn` — an agent launch
  *  (foreground or --detach) that reuses the connector's launch recipe. Self-registers on import;
@@ -589,6 +591,8 @@ const baseCommands: Command[] = [
     run: feedback,
   },
   // ---- Agents -------------------------------------------------------------------------------
+  libraryCommand,
+  agentSelectionCommand,
   {
     kind: "command",
     name: "spawn",

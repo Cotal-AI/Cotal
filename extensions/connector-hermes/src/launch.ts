@@ -21,10 +21,11 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LAUNCH_MATERIAL_ENV, discardLaunchArtifacts, discardLaunchMaterial, loadAgentFile, peerLabel, readLaunchMaterial, writeLaunchMaterial, hardenPrivate } from "@cotal-ai/core";
-import { hasIdentity, configFromEnv, controlEndpoint, controlFromEnv, eventPlaneArmed, SUN_PATH_MAX_BYTES, briefing, stackSkillsFromEnv, type AgentConfig } from "@cotal-ai/connector-core";
+import { hasIdentity, configFromEnv, controlEndpoint, controlFromEnv, eventPlaneArmed, SUN_PATH_MAX_BYTES, briefing, seatSkillLinks, SKILLS_DIR_ENV, type AgentConfig } from "@cotal-ai/connector-core";
 import { hermesUvCommand, spawnHermesGateway } from "./binary.js";
 import { hermesEfforts } from "./models.js";
 import { startSidecar } from "./sidecar.js";
+import { hermesLiveSkills } from "./seat-skills.js";
 import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef, moveLegacyHermesFork } from "./seat-home.js";
 import { runWindowsGateway, windowsHostFromPreload, type WindowsHost } from "./windows-gateway.js";
 
@@ -166,9 +167,10 @@ export function setupProfile(
   writeFileSync(join(home, "config.yaml"), lines.join("\n") + "\n");
 
   // Persona → SOUL.md (Hermes' identity file) — the one place a system prompt can be set, with the
-  // shared briefing after it; gated on persona so we don't clobber the default SOUL.
-  if (opts.persona)
-    writeFileSync(join(home, "SOUL.md"), `${opts.persona.trim()}\n\n${briefing(opts.config, "hermes")}\n`);
+  // shared briefing after it, which carries the owner's standing guidance. Without either, the
+  // default SOUL stays.
+  if (opts.persona || opts.config.guidance)
+    writeFileSync(join(home, "SOUL.md"), `${[opts.persona?.trim(), briefing(opts.config, "hermes")].filter(Boolean).join("\n\n")}\n`);
 }
 
 /** The launch's variant (`COTAL_VARIANT`) as the reasoning effort the managed profile sets, or
@@ -238,7 +240,7 @@ export function adoptedHome(env: NodeJS.ProcessEnv = process.env): string | unde
  * refuses rather than making it for them. That is the "no fallbacks" rule doing real work: a
  * silent enable would be a write to a human's configuration that they never asked for.
  */
-export function setupAdoptedProfile(home: string, opts: { persona?: string }): void {
+export function setupAdoptedProfile(home: string, opts: { persona?: string; guidance?: string }): void {
   if (!existsSync(home))
     throw new Error(`${ADOPT_HOME_ENV}=${home} does not exist — point it at an existing Hermes profile directory (usually ~/.hermes)`);
   if (!statSync(home).isDirectory())
@@ -249,6 +251,8 @@ export function setupAdoptedProfile(home: string, opts: { persona?: string }): v
   // it is refused the same way an unsubmittable initial prompt is.
   if (opts.persona)
     throw new Error(`${ADOPT_HOME_ENV} runs the operator's own profile, whose SOUL.md is not overwritten, so the agent file's persona cannot be applied — remove the persona from the agent file, or drop ${ADOPT_HOME_ENV} to use a managed profile`);
+  if (opts.guidance)
+    throw new Error(`${ADOPT_HOME_ENV} runs the operator's own profile, whose SOUL.md is not overwritten, so the agent's Operating Model or limits cannot be applied — take them off the agent, or drop ${ADOPT_HOME_ENV} to use a managed profile`);
 
   const pluginDst = join(home, "plugins", "cotal");
   rmSync(pluginDst, { recursive: true, force: true });
@@ -279,7 +283,7 @@ export function assertHermesVersion(opts: {
   pkgDir?: string;
   execFileImpl?: (file: string, args: readonly string[], options: { encoding: "utf8" }) => string;
   logImpl?: (message: string) => void;
-} = {}): void {
+} = {}): string {
   let raw: string;
   try {
     const execFileImpl = opts.execFileImpl ?? ((file, args, options) => execFileSync(file, args, { ...options, windowsHide: true }));
@@ -302,6 +306,7 @@ export function assertHermesVersion(opts: {
   if (cmp(line, parseLine(HERMES_MAX_EXCLUSIVE)!) >= 0)
     throw new Error(`hermes-agent ${raw} is at or above the ${HERMES_MAX_EXCLUSIVE} ceiling this connector supports (${supported}) — the plugin/platform/hook contract has not been checked against it; update src/launch.ts + pyproject.toml together after verifying the surfaces in plugin/cotal/`);
   (opts.logImpl ?? log)(`hermes-agent ${raw} (supported range ${supported}) ✓`);
+  return raw;
 }
 
 /** What {@link forkHermesSession} returns: the seat's fork and where it came from. */
@@ -381,7 +386,7 @@ async function runWindowsLaunch(host: WindowsHost, env: NodeJS.ProcessEnv, root:
   env.TEMP = env.TMP = gatewayTmp;
   await runWindowsGateway(PKG_DIR, env, root, host.startProcess,
     (onShutdown) => {
-      const sidecar = startSidecar({ onShutdown, listenPipe: host.listenOwnerPipe }, { managedProfile: true });
+      const sidecar = startSidecar({ onShutdown, listenPipe: host.listenOwnerPipe }, { managedProfile: true, version: env.COTAL_HERMES_VERSION });
       // After this handoff only the verified drain may remove the profile.
       localArtifacts.splice(localArtifacts.indexOf(root), 1);
       return sidecar;
@@ -430,14 +435,14 @@ async function main(): Promise<void> {
   if (windows) {
     secureWindowsProfile(disposableRoot || undefined, !!adopt);
     localArtifacts.push(managed!.root);
-    // A synchronous version probe can take time on a cold install. Do not leave a key on disk
-    // during that probe if the terminal closes before the gateway's signal handlers are armed.
-    assertHermesVersion();
   }
+  // The probe can take time on a cold install. Do it before creating the control socket and keys.
+  const version = assertHermesVersion();
   if (moved) log(`moved this seat's --resume fork from ${moved} to ${home}`);
   const effort = launchEffort(adopt);
-  if (adopt) setupAdoptedProfile(home, { persona });
-  else setupProfile(home, { model: process.env.HERMES_MODEL, persona, config, effort, skills: stackSkillsFromEnv() });
+  const skillsDir = process.env[SKILLS_DIR_ENV]?.trim();
+  if (adopt) setupAdoptedProfile(home, { persona, guidance: config.guidance });
+  else setupProfile(home, { model: process.env.HERMES_MODEL, persona, config, effort, skills: skillsDir ? [seatSkillLinks(skillsDir)] : [] });
 
   // `cotal spawn --resume`: fork before the seat joins the mesh, so a session that cannot be read is
   // refused while nothing has joined. A relaunch reuses the fork and does not read the source again.
@@ -449,14 +454,9 @@ async function main(): Promise<void> {
     // TMPDIR that differs from the manager's) would leave it unrecorded.
     if (process.env.COTAL_HERMES_RESUME_RECORD !== join(home, HERMES_FORK_RECORD))
       throw new Error(`the seat's Hermes profile ${home} is not where the launch records its fork (${process.env.COTAL_HERMES_RESUME_RECORD ?? "unset"})`);
-    assertHermesVersion();
     fork = forkHermesSession({ sourceHome, source: resume, seatHome: home, ...(approved === undefined ? {} : { approved }) });
     log(`${fork.created ? "forked" : "continuing the fork of"} Hermes session ${fork.source}${fork.title ? ` ${JSON.stringify(fork.title)}` : ""} as ${fork.fork} (${fork.messages} messages, transcript sha256:${fork.transcriptSha256})`);
   }
-
-  // Fail loudly before we hand control to the gateway if the Hermes API line is wrong, and before the
-  // control endpoint is minted, since minting makes its socket directory.
-  if (!fork && !windows) assertHermesVersion();
 
   // Paths shared by the sidecar and the gateway child — set in our env so startSidecar reads
   // them, and forwarded verbatim to the child so the plugin connects to the same sockets/file.
@@ -485,7 +485,7 @@ async function main(): Promise<void> {
   process.env.COTAL_TOOLS_FILE = toolsFile;
   const journal = eventPlaneArmed(config) ? createTurnJournal(home) : undefined;
   if (journal) process.env.COTAL_HERMES_EVENTS = journal;
-  const unixSidecar = process.platform === "win32" ? undefined : startSidecar(undefined, { managedProfile: !adopt, adoptedProfile: !!adopt });
+  const unixSidecar = process.platform === "win32" ? undefined : startSidecar(undefined, { managedProfile: !adopt, adoptedProfile: !!adopt, version });
 
   // A managed gateway's temp files land inside the root a stop removes, not in the shared temp dir.
   const gatewayTmp = managed && join(managed.root, "tmp");
@@ -498,6 +498,8 @@ async function main(): Promise<void> {
     COTAL_CONTROL_SOCKET: control.path,
     COTAL_BRIDGE_SOCKET: bridgeSock,
     COTAL_TOOLS_FILE: toolsFile,
+    COTAL_HERMES_VERSION: version,
+    COTAL_HERMES_LIVE_SKILLS: hermesLiveSkills(version) ? "1" : "",
     // The adapter writes session metadata only on the profile this launch wrote (plugin/cotal/native.py).
     COTAL_HERMES_MANAGED: adopt ? "" : "1",
     COTAL_HERMES_ADOPTED: adopt ? "1" : "",

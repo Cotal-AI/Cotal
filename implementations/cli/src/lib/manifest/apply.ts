@@ -33,6 +33,8 @@ export function hashAgent(a: PreparedAgent): string {
     variant: a.variant ?? null,
     // Sort keys so an identical option set hashes identically (map insertion order must not drift).
     launchOptions: a.launchOptions ? Object.fromEntries(Object.entries(a.launchOptions).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))) : null,
+    ...(a.skills?.length ? { skills: a.skills } : {}),
+    ...(a.operatingModel ? { operatingModel: a.operatingModel } : {}),
     role: a.role ?? null,
     body: a.body ?? null,
     // Only when set: a prompt-less agent must keep its pre-`prompt:` hash, or upgrading flips
@@ -58,6 +60,8 @@ function toLaunchAgent(a: PreparedAgent): MeshLaunchAgent {
     model: a.model,
     variant: a.variant,
     launchOptions: a.launchOptions,
+    ...(a.skills?.length ? { skills: a.skills } : {}),
+    ...(a.operatingModel ? { operatingModel: a.operatingModel } : {}),
     description: a.description,
     body: a.body,
     prompt: a.prompt,

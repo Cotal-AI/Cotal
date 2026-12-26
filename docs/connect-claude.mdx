@@ -667,11 +667,13 @@ For keyed intake and custom endpoints, see [Feedback configuration](claude-conne
 
 ## Skill stacks [#skill-stacks]
 
-A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The connector adds a
-`--plugin-dir` for the stack to that launch, in both interactive and structured seats, so Claude Code
-lists the stack's 17 skills by name and description and reads a skill's body only when the agent uses
-it. An agent whose persona names no stack gets none. Nothing is installed into your own plugins or
-skills, and running sessions are untouched. See [Skill stacks](agent-files.mdx#skill-stacks).
+Each agent has its own skill list. A structured session reloads changes between turns. A terminal
+session with the command module enabled also reloads between turns. Wait for the list to show the
+change before sending a prompt directly at the terminal. Claude Code includes the skill reminder
+with a typed terminal prompt. The terminal's remote turn command may omit that reminder.
+If the list asks you to restart the agent,
+the running session has not confirmed the change. Your own skills stay in place, even if they share
+a name with a skill you switched off. See [Skill stacks](agent-files.mdx#skill-stacks).
 
 ## Good to know
 

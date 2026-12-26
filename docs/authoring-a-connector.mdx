@@ -57,6 +57,10 @@ Read that file only for the persona text.
 Throw when the application cannot honor a launch option.
 The caller reports the thrown value's `message`, or its text representation when no message exists.
 
+### Apply an agent's skill selection
+
+Use the selection supplied in `LaunchOpts.skills`. Keep managed skills in the agent's own folders and leave personal skills alone. The shared `SkillSync` watches the selection and reads the application's list back. Supply an idle check, an apply function and a list function. Wait for `settle()` before starting a turn. If the application cannot apply the change while it runs, throw `SkillsNeedRestart`, and the report asks for a restart of the agent. See [Skills and Operating Models](skills-and-operating-models.mdx).
+
 ### Declare supported features
 
 Declare only the features your connector implements:

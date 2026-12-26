@@ -21,6 +21,7 @@ import { hermesConnector } from "../src/extension.js";
 import { bridgeToken, startBridgeServer } from "../src/bridge.js";
 import { ADOPT_HOME_ENV, LaunchRefused, adoptedHome, assertHermesVersion, setupAdoptedProfile, setupProfile } from "../src/launch.js";
 import { windowsHostFromPreload } from "../src/windows-gateway.js";
+import { SKILL_VIEW_FORMAT } from "@cotal-ai/core/agent-selection";
 import { briefing, DeltaJournal, type AgentConfig, type MeshAgent } from "@cotal-ai/connector-core";
 
 /**
@@ -53,7 +54,7 @@ const assert: typeof nodeAssert = new Proxy(nodeAssert, {
  * guarantee is the false-green shape this package keeps being bitten by. Pinning the floor turns a
  * smaller green into a red. Raise it deliberately when you add a cell; a drop means one vanished.
  */
-const EXPECTED_CELLS = process.platform === "linux" ? 212 : 202;
+const EXPECTED_CELLS = process.platform === "linux" ? 215 : 205;
 const EXPECTED_WINDOWS_CELLS = 29;
 
 if (process.platform === "win32") {
@@ -348,7 +349,7 @@ assert.deepEqual(
 // test, so it stayed green on a tree that refused every hermes-agent an operator could install.
 // Both ends of the range are asserted here, and so is the shape of the check: a REFUSE row for a
 // version just outside each end, an ACCEPT row for the version just inside it.
-const checkVersion = (raw: string): void =>
+const checkVersion = (raw: string): string =>
   assertHermesVersion({
     env: bootResolved,
     pkgDir: "/connector/hermes",
@@ -448,6 +449,7 @@ assert.throws(
   /persona cannot be applied/,
   "a persona that would overwrite the operator's SOUL.md must refuse the launch",
 );
+assert.throws(() => setupAdoptedProfile(opAdopt, { guidance: "Ask Ada before you publish." }), /Operating Model or limits cannot be applied/, "standing guidance that would overwrite the operator's SOUL.md must refuse the launch");
 
 // A profile that has not enabled the plugin is told what to add, and is NOT edited into shape.
 const opBare = mkdtempSync(join(tmpdir(), "cotal-hermes-adopt-bare-"));
@@ -522,6 +524,8 @@ const mgdPersona = mkdtempSync(join(tmpdir(), "cotal-hermes-managed-persona-"));
 setupProfile(mgdPersona, { model: "vendor/some-model", persona: "I review changes.", config: mgdConfig });
 const soul = readFileSync(join(mgdPersona, "SOUL.md"), "utf8");
 assert.equal(soul, `I review changes.\n\n${briefing(mgdConfig, "hermes")}\n`, "a managed persona's SOUL.md is the persona followed by the shared briefing for Hermes");
+setupProfile(mgdPersona, { model: "vendor/some-model", config: { ...mgdConfig, guidance: "Ask Ada before you publish." } });
+assert.match(readFileSync(join(mgdPersona, "SOUL.md"), "utf8"), /^You are connected to the Cotal mesh[\s\S]*Ask Ada before you publish\.\n$/, "standing guidance reaches an agent without a persona");
 rmSync(mgdPersona, { recursive: true, force: true });
 rmSync(mgdNone, { recursive: true, force: true });
 rmSync(mgdSet, { recursive: true, force: true });
@@ -531,6 +535,11 @@ rmSync(mgdSet, { recursive: true, force: true });
 process.env.COTAL_HERMES_ADOPT_HOME = "/srv/op/.hermes";
 const adoptEnv = buildLaunch({ space: "smoke", name: "hermes-adopt" }).env ?? {};
 assert.equal(adoptEnv.COTAL_HERMES_ADOPT_HOME, "/srv/op/.hermes", "the adopt-home opt-in reaches the launcher");
+assert.throws(
+  () => hermesConnector.buildLaunch({ space: "smoke", name: "hermes-adopt", validateOnly: true, skills: { view: { format: SKILL_VIEW_FORMAT, revision: 1, store: "/store", skills: [] }, guided: true } }),
+  /Operating Model or limits/,
+  "a check before the launch already refuses standing guidance for an adopted profile",
+);
 delete process.env.COTAL_HERMES_ADOPT_HOME;
 const plainEnv = buildLaunch({ space: "smoke", name: "hermes-plain" }).env ?? {};
 assert.ok(!("COTAL_HERMES_ADOPT_HOME" in plainEnv), "without the opt-in the child gets the managed default");

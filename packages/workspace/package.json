@@ -81,6 +81,7 @@
   },
   "files": [
     "dist",
+    "skill-packages",
     "stacks",
     "build/Release",
     "native",

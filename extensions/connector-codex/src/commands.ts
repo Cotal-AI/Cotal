@@ -25,7 +25,7 @@ import { APPROVAL_VALUES, SANDBOX_VALUES, settingsWrite, writeRefusal, type Code
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
-type ThreadHost = Pick<AppServerDriver, "compactThread" | "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "currentTurnId" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "activeBuild" | "gen" | "isCurrent"> & SettingsHost & NativeHost;
+type ThreadHost = Pick<AppServerDriver, "compactThread" | "listSkills" | "startSkillTurn" | "prepareTurn" | "startTurn" | "interruptTurn" | "currentTurnId" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "activeBuild" | "gen" | "isCurrent"> & SettingsHost & NativeHost;
 
 /** Codex's own `/compact`, the one built-in slash command the app-server runs. */
 export const CODEX_COMPACT: CommandEntry = {
@@ -178,6 +178,8 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
       const found = skill;
       await started(() => host().startSkillTurn(found.name, found.path, args));
     },
+    // A supervisor from an earlier version has no skill list to take.
+    prepare: () => host().prepareTurn?.(),
     interrupt: (handle) => host().interruptTurn(typeof handle === "string" ? handle : undefined),
     running: () => host().currentTurnId,
     images: true,

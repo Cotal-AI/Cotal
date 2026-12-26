@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
+import { skillPluginArgs } from "./skill-plugins.js";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { join, resolve } from "node:path";
 import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type FullAccessLaunch, type LaunchOpts, type LaunchSpec, type SeatModeInfo, type SeatModeOpts } from "@cotal-ai/core";
-import { aclEnv, controlEndpoint, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv, npmProgram, stackPluginDirs } from "@cotal-ai/connector-core";
+import { aclEnv, controlEndpoint, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv, npmProgram, skillsEnv } from "@cotal-ai/connector-core";
 import { modeSettings } from "./launch-fields.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
@@ -147,7 +148,7 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (opts.variant) args.push("--effort", opts.variant);
   if (opts.mcpServersExclusive) args.push("--strict-mcp-config");
   if (!folderSettings) args.push("--setting-sources", "user");
-  for (const dir of stackPluginDirs(opts.stacks ?? [])) args.push("--plugin-dir", dir);
+  args.push(...skillPluginArgs(opts.skills));
   if (opts.resume !== undefined) args.push("--resume", opts.resume, "--fork-session");
   // It also refuses a launch that names a second session or a first turn beside the one it reopens.
   args.push(...reopenArgs(opts, nativeEnv));
@@ -188,7 +189,7 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
     const persona = agentFile ? loadAgentFile(agentFile).persona : undefined;
     if (persona) plan.args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", persona));
     return { command: process.execPath, args: [controller], headless: true, control, artifacts, ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}), env: {
-      ...env, ...pin.env, ...aclEnv(opts), ...nameEnv(opts),
+      ...env, ...pin.env, ...aclEnv(opts), ...nameEnv(opts), ...skillsEnv(opts.skills),
       ...materialEnv({ ...opts, control }, artifacts),
       ...seatFileEnv(plan, opts, env, artifacts),
       ...firstCommandEnv(opts.firstCommand, artifacts),

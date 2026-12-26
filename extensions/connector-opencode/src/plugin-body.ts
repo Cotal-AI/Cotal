@@ -39,6 +39,7 @@ import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } fr
 import { sessionStatusIdle } from "./native-idle.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
 import { newEventHolder as buildEventHolder } from "./event-holder.js";
+import { openCode1SkillSync } from "./skills.js";
 
 export {
   SESSION_RETIRED,
@@ -105,6 +106,7 @@ class CotalSeat {
   private activeNativeHooks = 0;
   private sessionReady!: Promise<string | undefined>;
   private readonly turnEnds = new Map<string, Promise<void>>();
+  private skills?: ReturnType<typeof openCode1SkillSync>;
 
   async start(): Promise<Hooks> {
     return this.run();
@@ -198,6 +200,7 @@ class CotalSeat {
 
   private async quiesce(): Promise<void> {
       this.stopping = true;
+      this.skills?.stop();
       this.commands.close();
       try {
         this.controlServer?.close();
@@ -337,6 +340,10 @@ class CotalSeat {
       // A refusal holds nothing: a pending wake stays in `pendingWake`, and the next turn end or wake
       // drives it.
       if (this.phaseClosed() || this.driving || this.busy) return;
+      if (this.skills) {
+        await this.skills.settle();
+        if (this.phaseClosed() || this.driving || this.busy) return;
+      }
       // THE BOOT TURN GOES FIRST AND IS RETRIED HERE. While it is pending, other work waits; once its
       // preconditions are met, whichever wake reaches this line carries it, so one early return no
       // longer decides whether the operator's prompt is ever submitted. "Other work" is not only an
@@ -416,7 +423,7 @@ class CotalSeat {
         if (brief) parts.unshift({ type: "text", text: brief });
         if (parts.length === 0 && !turnPeek) return;
         // persona once, as system (no --append-system-prompt), with the shared briefing after it —
-        // gated on persona so we never replace OpenCode's default system. The model an owner switched
+        // gated on a persona or standing guidance so we never replace OpenCode's default system otherwise. The model an owner switched
         // to rides every prompt, since 1.x has no route that sets a session's model.
         const body = { parts, ...this.commands.promptModel(), system: this.firstTurnSystem() };
         // The surface opens the batch, which arms the turn end BEFORE the await: a turn-end signal can
@@ -548,7 +555,7 @@ class CotalSeat {
       this.clearErrorRetry(true);
       if (this.workPending()) void this.drive();
     }
-  private firstTurnSystem(): string | undefined { return (!this.primed && this.persona ? `${this.persona}\n\n${briefing(this.config, "opencode")}` : undefined); }
+  private firstTurnSystem(): string | undefined { return !this.primed && (this.persona || this.config.guidance) ? [this.persona, briefing(this.config, "opencode")].filter(Boolean).join("\n\n") : undefined; }
 
   private noteTurnEnd(): void {
       this.turnEndsSeen += 1;
@@ -924,16 +931,14 @@ class CotalSeat {
       if (!this.ours(input.sessionID)) return;
       this.activeNativeHooks++;
       try {
-      for (let barrier = this.turnEnds.get(input.sessionID); barrier !== undefined; barrier = this.turnEnds.get(input.sessionID))
-        await barrier;
-      const resolved = output.message?.model;
-      if (input.model)
-        await this.track(this.agent.setModel(`${input.model.providerID}/${input.model.modelID}`, input.variant));
-      else if (resolved) {
-        const variant = "variant" in resolved && typeof resolved.variant === "string" ? resolved.variant : undefined;
-        await this.track(this.agent.setModel(`${resolved.providerID}/${resolved.modelID}`, variant));
-      }
-      await this.injectIntoPrompt(output);
+        if (this.skills) {
+          await this.skills.settle();
+          if (this.phaseClosed()) throw new Error("opencode is asleep");
+        }
+        for (let barrier = this.turnEnds.get(input.sessionID); barrier !== undefined; barrier = this.turnEnds.get(input.sessionID))
+          await barrier;
+        await this.reportPromptModel(input, output);
+        await this.injectIntoPrompt(output);
       } finally { this.activeNativeHooks--; }
     },
 
@@ -941,8 +946,21 @@ class CotalSeat {
   };
 
   guard.__cotalOpencodeHooks = hooks;
+  this.skills = openCode1SkillSync(this.opencodeApi, () => this.sessionID !== undefined && !this.busy && !this.stopping);
+  this.skills?.start();
   log(`opencode plugin ready — space="${this.config.space}" name="${this.config.name}"${this.config.role ? ` role="${this.config.role}"` : ""}`);
     return hooks;
+  }
+
+  /** Report the model a native prompt names, or else the one OpenCode chose for its message. */
+  private async reportPromptModel(...[input, output]: Parameters<NonNullable<Hooks["chat.message"]>>): Promise<void> {
+    const resolved = output.message?.model;
+    if (input.model)
+      await this.track(this.agent.setModel(`${input.model.providerID}/${input.model.modelID}`, input.variant));
+    else if (resolved) {
+      const variant = "variant" in resolved && typeof resolved.variant === "string" ? resolved.variant : undefined;
+      await this.track(this.agent.setModel(`${resolved.providerID}/${resolved.modelID}`, variant));
+    }
   }
 
   private async presenceEvent(event: { type: string; properties: Record<string, unknown> }): Promise<boolean> {
