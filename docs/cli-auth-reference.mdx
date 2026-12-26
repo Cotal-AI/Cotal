@@ -159,7 +159,8 @@ replaced warns `REPLACED_PROFILE_CHANGED`. A replacement holds only the grants i
 agent-profile credentials, the old one names this space's account as issuer, and their ordinary
 grants differ, the receipt warns `REPLACED_GRANTS_CHANGED`, naming those channels and the
 `--allow-subscribe`, `--allow-publish` and
-`--role` flags that name the replaced ones. A standing credential with plugin-channel rows refuses
+`--role` flags that name the replaced ones. It also names each deny row that the old credential held
+and the replacement does not hold. A standing credential with plugin-channel rows refuses
 replacement before its bytes change. With no standing credential under the label, `--replace`
 mints a new one and warns `NOTHING_REPLACED`. Exported files stay unchanged; the warning names
 `doctor auth --space <space>` to inspect their state and the guidance for each file, and the

@@ -741,6 +741,20 @@ try {
     await runMint(["acl2", ...grantFlags, "--no-expiry"]);
     const sameGrants = await runMint(["acl2", "--replace", ...grantFlags]);
     check("  and warns no change when its flags name the same grants", sameGrants.code === 0 && !sameGrants.out.includes("the credential this replaced held"), sameGrants.out);
+    // No mint flag names a deny row, so a replacement never holds the ones an owner put into the credential it replaces.
+    const team = ["--allow-subscribe", "team.>", "--allow-publish", "team.>"], closed = newIdentity();
+    const lift = async (label: string, flags: string[]) => {
+      writeFileSync(standing(label), await mintCreds(auth, closed, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: ["team.>"], allowPublish: ["team.>"], denyPublish: ["team.private"], denySubscribe: ["team.quiet"] }), { mode: 0o600 });
+      const { out, code } = await runMint([label, "--replace", ...flags, "--json"]);
+      const envelope = JSON.parse(out.split("\n").find((text) => text.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code: string; message: string; target: { missingDenyRows?: unknown } }[] };
+      return { out, code, warning: envelope.warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED") };
+    };
+    const rows = { pub: [`cotal.${SPACE}.chat.local.${closed.id}.team.private`], sub: [`cotal.${SPACE}.chat.*.*.team.quiet`] };
+    const opened = `the credential this replaced denied publish to ${rows.pub[0]}, subscribe to ${rows.sub[0]}, and this one does not`;
+    const lifted = await lift("deny", team), both = await lift("deny2", []);
+    check("--replace names each deny row the replacement does not hold, also when its flags name the same grants",
+      lifted.code === 0 && lifted.warning?.message === opened && JSON.stringify(lifted.warning.target.missingDenyRows) === JSON.stringify(rows), lifted.out);
+    check("  and beside the grants that changed", both.code === 0 && both.warning?.message.startsWith("the credential this replaced held read team.>, post team.> and no role, ") === true && both.warning.message.endsWith(`; ${opened}`), both.out);
     const unreplaced = await runMint(["neu", "--replace"]);
     check("--replace on a label with no standing credential mints one and warns that it replaced nothing",
       unreplaced.code === 0 && unreplaced.out.includes('! --replace found no standing credential named "neu", so this is a new standing credential and it replaced nothing') && existsSync(standing("neu")), unreplaced.out);
