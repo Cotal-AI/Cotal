@@ -90,7 +90,7 @@ let heldReply: import("node:http").ServerResponse | undefined;
 const isolatedHosts = new Map<string, ReturnType<typeof recordIsolationHost>>();
 const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
 function recordIsolationHost() {
-  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "", refuse: undefined as (() => number) | undefined, refusal: {}, tagged: false, unchanged: 0,
+  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "", refuse: undefined as ((req: import("node:http").IncomingMessage) => number | undefined) | undefined, refusal: {}, tagged: false, unchanged: 0,
     held: undefined as ((res: import("node:http").ServerResponse) => void) | undefined };
 }
 function isolationReply(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse): void {
@@ -99,7 +99,8 @@ function isolationReply(req: import("node:http").IncomingMessage, res: import("n
   assert.equal(req.headers.host, new URL(host.issuer).host);
   const intent = req.url?.match(/^\/api\/machines\/([0-9a-f-]+)\/spaces\/fixture-space$/);
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
-  if (host.refuse) { const status = host.refuse(); req.resume(); res.writeHead(status); res.end(JSON.stringify(host.refusal)); return; }
+  const status = host.refuse?.(req);
+  if (status) { req.resume(); res.writeHead(status); res.end(JSON.stringify(host.refusal)); return; }
   if (intent && req.method === "PUT") {
     let body = "";
     req.on("data", chunk => { body += String(chunk); });
@@ -239,11 +240,11 @@ async function checkQueuedIntent(): Promise<void> {
     };
     host.tagged = true;
     await waitFor(() => host.unchanged > 0, "the service holds the list's tag");
-    host.refuse = () => 503;
+    // Only the service's own read carries the tag. It is refused until the write is held, so the retry lasts until then.
+    host.refuse = req => req.headers["if-none-match"] ? 503 : undefined;
     await waitFor(() => account.status().cloud?.state === "retrying", "the status shows a retry");
-    host.refuse = undefined;
     let held: import("node:http").ServerResponse | undefined, unchanged = 0;
-    host.held = res => { held = res; ({ unchanged } = host); };
+    host.held = res => { held = res; ({ unchanged } = host); host.refuse = undefined; };
     const refused = account.intent(host.sub, true).then(() => undefined, (error: Error) => error.message);
     await waitFor(() => held !== undefined && host.unchanged > unchanged, "a read is answered during the write");
     assert.equal(account.status().cloud?.state, "retrying", "the retry still shows");
