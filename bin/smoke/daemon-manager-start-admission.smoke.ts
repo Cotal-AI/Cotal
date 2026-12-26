@@ -26,7 +26,8 @@ function pending<T>() {
   return { promise, resolve };
 }
 
-async function fixture(home: string, version: number) {
+/** `waiting` is a Manager that ended and waits for its next try. */
+async function fixture(home: string, version: number, waiting: boolean) {
   const boot = pending<void>();
   const bootEntered = pending<void>();
   const running = pending<HostedManager>();
@@ -45,6 +46,10 @@ async function fixture(home: string, version: number) {
       ...createHostedManagers(...args),
       async resume() { bootEntered.resolve(); await boot.promise; },
       async start(space) { launchedSpaces.push(space); return { ...await running.promise, space }; },
+      ...(waiting ? {
+        status: (space: string): HostedManager => ({ space, state: "restarting", restarts: 1, nextTryAt: new Date(Date.now() + 30_000).toISOString() }),
+        async startWaiting(space: string) { launchedSpaces.push(space); return { ...await running.promise, space }; },
+      } : {}),
     }),
   });
   type Peer = NonNullable<ReturnType<Parameters<typeof routeRequests>[0]["active"]>>;
@@ -96,13 +101,13 @@ async function fixture(home: string, version: number) {
 
 let cellsRun = 0;
 
-async function cell(runCell: (run: Awaited<ReturnType<typeof fixture>>) => Promise<void>, version = MANAGER_START_ADMISSION_PROTOCOL, mockTimeouts = true): Promise<void> {
+async function cell(runCell: (run: Awaited<ReturnType<typeof fixture>>) => Promise<void>, version = MANAGER_START_ADMISSION_PROTOCOL, mockTimeouts = true, waiting = false): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), "manager-start-admission-"));
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = home;
   if (mockTimeouts) mock.timers.enable({ apis: ["setTimeout"] });
   try {
-    const run = await fixture(home, version);
+    const run = await fixture(home, version, waiting);
     try { await runCell(run); cellsRun++; } finally { await run.close(); }
   } finally {
     if (mockTimeouts) mock.timers.reset();
@@ -262,6 +267,16 @@ for (const disconnectFirst of [true, false]) await cell(async run => {
   assert.equal(run.launches(), disconnectFirst ? 0 : 1, "only a recorded grant can launch");
   if (disconnectFirst) assert.deepEqual(run.replies, [], "a withdrawn start writes no reply");
 });
+
+// The queue is still held by what else starts here, and the person asked for this one.
+await cell(async run => {
+  run.start();
+  await flush();
+  assert.deepEqual([run.decisions, run.launches()], [[true], 1], "a Manager that waits for its next try starts without waiting for the queue");
+  run.running.resolve(run.answer);
+  await flush();
+  assert.deepEqual(run.replies, [{ v: DAEMON_PROTOCOL_VERSION, id: "start", ok: true, result: run.answer }]);
+}, MANAGER_START_ADMISSION_PROTOCOL, true, true);
 
 async function socketDisconnectCell(run: Awaited<ReturnType<typeof fixture>>, inProcess: boolean): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), "mq-"));

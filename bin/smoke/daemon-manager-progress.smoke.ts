@@ -84,17 +84,24 @@ try {
   assert.ok(readingView.pid && readingView.pid === readingPid);
   assert.match(readingView.startup?.lastLine ?? "", /^manager registration: read \d+ of 22162 retained credential rows$/);
   assert.ok((readingView.startup?.progress ?? 0) >= 10, "each reported count that rises is progress");
+  const { step, done, total, startedAt, lastLine } = readingView.startup!;
+  assert.deepEqual([step, total, lastLine?.includes(` read ${done} of `)], ["clearing", 22162, true], "the status says which part of the start this is, and how far it is");
+  assert.ok(Math.abs(Date.now() - Date.parse(startedAt!) - readingView.startup!.elapsedSeconds * 1000) < 3_000, "and when this attempt began");
+  assert.equal(managers.status(repeated).startup?.step, undefined, "a line that belongs to no part names none");
+  assert.equal(readingView.nextTryAt, undefined, "nothing waits while it starts");
   const quietAt = performance.now();
   writeFileSync(quiet, "done");
   const repeatResult = await repeatedLaunch;
   const [stalled, stalledRead] = await Promise.race([Promise.all([launched, readingLaunch]), pause(105_000, undefined, { ref: false }).then(() => assert.fail("silent child did not stop"))]);
   assert.ok(performance.now() - quietAt >= 86_000, "the stall wait began at the last progress, not at launch");
+  assert.ok(Date.parse(stalledRead.nextTryAt!) - Date.now() <= 30_000, "the next start is never further away than the longest wait");
   const repeatedLog = readFileSync(join(daemonManagerRoot(repeated, home), "manager.log"), "utf8");
   assert.ok([...repeatedLog.matchAll(new RegExp(`${stamped}manager startup: binding the service endpoint$`, "gm"))].length >= 25, "the repeated line was still being emitted");
   for (const [view, evidence] of [[repeatResult, /binding the service endpoint/], [stalled, /revoked \d+ of 200/],
     [stalledRead, /read \d+ of 22162 retained credential rows/]] as const) {
     assert.equal(view.state, "restarting");
     assert.match(view.reason ?? "", /no startup progress for 90 seconds/);
+    assert.ok(Number.isFinite(Date.parse(view.nextTryAt ?? "")), "the status says when it starts again by itself");
     assert.match(view.lastExit ?? "", evidence);
     assert.ok(readFileSync(join(daemonManagerRoot(view.space, home), "manager.log"), "utf8").includes(view.lastExit!));
     console.log(`${view.space}: ${view.lastExit}`);

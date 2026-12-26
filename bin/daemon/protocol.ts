@@ -22,6 +22,7 @@ import type { UnconfirmedConversation } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
+import type { ManagerStartStep } from "./manager-start-progress.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
 
 const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout-review", "logout-repair", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-disconnect-review", "service-status", "daemon-handoff", "ack"] as const;
@@ -330,7 +331,11 @@ export interface HostedManager {
   readonly restarts: number;
   /** How many times in a row the agent host exited at start since it last answered. Present only while it is starting or restarting. */
   readonly exitsInARow?: number;
-  readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string };
+  /** How far this start is. `step` is the part that it is in, and `done` of `total` how far that part is. `startedAt` is when this attempt began. */
+  readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string; readonly startedAt?: string;
+    readonly step?: ManagerStartStep; readonly done?: number; readonly total?: number };
+  /** When the service starts this agent host again by itself. Present only while it waits to do that. */
+  readonly nextTryAt?: string;
   readonly startupPhase?: { readonly kind: "connector-repair"; readonly startedAt: string };
   readonly unitUnconfirmedSince?: number;
   readonly reason?: string;
