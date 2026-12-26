@@ -68,7 +68,7 @@ export { MCP_CONSENT_ENV, launchConsent, materialConsent } from "./mcp-consent.j
 export { protectedBroker } from "@cotal-ai/core";
 export {
   PromptRefused, PROMPT_ANSWER_REPLY_MS, PROMPT_DESK_MIN_MAX_PAYLOAD, PROMPT_OPEN_MS, PROMPT_SETTLE_MS,
-  PROMPT_SUMMARY_MAX_BYTES,
+  PROMPT_SUMMARY_MAX_BYTES, promptTitle,
   type Delivery, type Evidence, type PromptDesk, type PromptHold, type PromptHooks, type PromptSpec, type PromptVerdict,
 } from "./prompt-desk.js";
 export { registerOnceExit } from "./once.js";

@@ -18,7 +18,7 @@
  * served.
  */
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type PromptContent, type PromptOption } from "@cotal-ai/core";
-import type { Delivery, PromptDesk, PromptHold, PromptVerdict } from "@cotal-ai/connector-core";
+import { promptTitle, type Delivery, type PromptDesk, type PromptHold, type PromptVerdict } from "@cotal-ai/connector-core";
 import type { AppServerDriver, ServerRequest, ThreadItem } from "./app-server.js";
 
 /** How long a prompt is offered: a prompt left on a Friday can still be answered on Monday. */
@@ -31,7 +31,6 @@ const FILE_CHANGE = "item/fileChange/requestApproval";
 const PERMISSIONS = "item/permissions/requestApproval";
 const QUESTIONS = "item/tool/requestUserInput";
 const ELICITATION = "mcpServer/elicitation/request";
-const TITLE_MAX = 200;
 
 /** The decisions both v2 approval requests take, in the order Codex's own dialog offers them, each
  *  under an option id SPEC 13.22 admits. */
@@ -102,12 +101,6 @@ function body(lines: (string | undefined)[]): PromptContent["body"] {
 function decisions(params: Record<string, unknown>): PromptOption[] {
   const listed = Array.isArray(params.availableDecisions) ? new Set(params.availableDecisions.filter((d) => typeof d === "string")) : undefined;
   return DECISIONS.filter((o) => listed === undefined || listed.has(o.decision)).map(({ decision: _, ...option }) => option);
-}
-
-/** `text` as a title: one line, cut to the desk's limit. */
-function oneLine(text: string, fallback: string): string {
-  const line = text.replace(/[\r\n]+/g, " ").trim() || fallback;
-  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1)}…` : line;
 }
 
 /** The tool call an approval gates. */
@@ -231,7 +224,7 @@ function elicitationContent(params: Record<string, unknown>, call: ThreadItem | 
   const schema = params.requestedSchema as Record<string, unknown> | null | undefined;
   if (params.mode !== "form" || message === undefined || typeof schema !== "object" || schema === null) return undefined;
   const meta = (typeof params._meta === "object" && params._meta !== null ? params._meta : {}) as Record<string, unknown>;
-  const title = oneLine(message, "An MCP server asks");
+  const title = promptTitle(message, "An MCP server asks");
   const full = title === message ? undefined : message;
   const server = asString(params.serverName);
   if (meta.codex_approval_kind === "mcp_tool_call") {

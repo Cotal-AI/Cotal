@@ -23,6 +23,11 @@ export interface WindowsSecurity {
   readonly reparse: boolean;
 }
 
+/** A path another account could write or replace, and why. `wayOut` is the rest of the sentence when the cause
+ *  is the access list: whose right to take away, or that there is no list. Whether this account may change the
+ *  list is not checked. */
+export interface WindowsWriterGap { path: string; reason: string; wayOut?: string }
+
 const ALLOWED = 0;
 const DENIED = 1;
 const INHERIT_ONLY = 0x8;
@@ -48,6 +53,16 @@ const ADMINISTRATORS = "S-1-5-32-544";
 const TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 /** CREATOR OWNER applies only to entries created later, as their new owner; never to this entry. */
 const CREATOR_OWNER = "S-1-3-0";
+
+/** Groups a folder is most often open to. Windows shows them in its own language, so the SID goes with the name. */
+const GROUPS: ReadonlyMap<string, string> = new Map([["S-1-1-0", "Everyone"], ["S-1-5-11", "Authenticated Users"], ["S-1-5-32-545", "Users"]]);
+
+/** How to close an entry that grants `sid` a right, or that has no access list and so grants everyone every right. */
+function closing(security: WindowsSecurity, sid: string): string {
+  if (security.dacl === null) return ". It has no access list: give it one that lets only your account change it, then try again";
+  const group = GROUPS.get(sid);
+  return `. Take that right away from ${group ? `${group} (${sid})` : sid} there and on the folders above it, then try again`;
+}
 
 /** Generic and maximum bits mapped through the file generic mapping, as the access check would. */
 export function mapGeneric(mask: number): number {
@@ -125,7 +140,7 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
  *  - Every reparse tag is refused, not only links. That includes WOF/CompactOS-compressed files,
  *    OneDrive placeholders, dedup files, and app-execution aliases such as WinGet `Links` and Store
  *    `WindowsApps` entries, so those always report a gap. */
-export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string, requireEntryOwner = false): { path: string; reason: string } | undefined {
+export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string, requireEntryOwner = false): WindowsWriterGap | undefined {
   if (!chain.length) return { path: "", reason: "could not be read" };
   for (const [index, { path, security }] of chain.entries()) {
     const entry = index === 0;
@@ -136,13 +151,14 @@ export function windowsWriterGap(chain: readonly { path: string; security: Windo
     const entryRights = privateEntry && security.directory ? ENTRY_RIGHTS | FILE_DELETE_CHILD : ENTRY_RIGHTS;
     const own = untrustedRights(security, self, entry ? entryRights : ANCESTOR_RIGHTS);
     if (own?.unknown) return { path, reason: "has an access entry this check does not understand" };
-    if (own) return { path, reason: `lets another account ${names(own.mask)}` };
+    if (own) return { path, reason: `lets another account ${names(own.mask)}`, wayOut: closing(security, own.sid) };
     // The folder above can let an account delete this entry and put another in its place.
     const above = chain[index + 1];
     if (above) {
       const child = untrustedRights(above.security, self, FILE_DELETE_CHILD);
       if (child?.unknown) return { path: above.path, reason: "has an access entry this check does not understand" };
-      if (child) return { path: above.path, reason: "lets another account delete its contents" };
+      const refusedAnyway = above.security.reparse || !trusted(above.security.owner, self);
+      if (child) return { path: above.path, reason: "lets another account delete its contents", ...(refusedAnyway ? {} : { wayOut: closing(above.security, child.sid) }) };
     }
   }
   return undefined;
