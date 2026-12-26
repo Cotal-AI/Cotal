@@ -81,17 +81,25 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   per space+name under `.cotal/codex/`, rooted at the manager's workspace): your `~/.codex`
   config.toml, hooks, and MCP servers never load into a managed agent, and Codex's per-project
   trust records never touch your real config. Your `auth.json` is symlinked in (re-linked each
-  launch), so ChatGPT-plan token refreshes never fork. Without an `auth.json` the launch fails
-  loud at thread start; `OPENAI_API_KEY` in the environment does not count, because Codex's
-  app-server does not read it. Keyring-stored credentials are not wired through the isolated
-  home; use the file store (a saved API key is one) for managed agents. That
-  symlink is why managed Codex agents are **POSIX-only** today: on Windows without Developer
-  Mode the link fails, and the launch fails loud rather than copying `auth.json` (a copy would
-  fork the token and break plan refreshes).
+  launch), so ChatGPT-plan token refreshes never fork. Without a sign-in the launch fails with that
+  reason once Codex reports it, unless the model provider needs no OpenAI sign-in.
+  `OPENAI_API_KEY` in the environment does not count, because Codex's app-server does not read it.
+  When Cotal can't tell whether `auth.json` is there, the launch stops and says so. Keyring-stored credentials are not wired through the isolated
+  home; use the file store (a saved API key is one) for managed agents.
   The app-server and TUI inherit non-secret seat attribution for `cotal stop --self`:
   `COTAL_SPACE`, `COTAL_MANAGER_INSTANCE`, `COTAL_NAME`, `COTAL_ID`, `COTAL_LIFECYCLE_UID`,
   `COTAL_ACCEPTED_TOKEN` and `COTAL_HOME`. Broker credentials and the launch-material pointer
   remain private to the connector host.
+- **The link on Windows.** Windows lets a program make that link when Developer Mode is on, or
+  when the program holds the right to create symbolic links, as an administrator's does. When there
+  is an `auth.json` to link, Cotal asks Windows about the first with `reg.exe` and, if that is a
+  clear no, about the second with `whoami.exe`. When both are a clear no, the agent is refused. A
+  start through the Manager is refused before the agent is created. A start in the terminal, a restart,
+  a wake and a resume are refused before Codex starts, and may have prepared other things by then.
+  The check is an early answer and no permission. The launch goes on when Windows gives no clear
+  answer, when `CODEX_HOME` is a relative path or an agent's own folder, and when the agent starts on
+  another computer. A link that then fails stops it with the reason. Cotal never copies `auth.json`
+  instead, because a copy would fork the token and break plan refreshes. `cotal setup` is not affected.
 - **Autonomy defaults.** Spawned agents run `approval_policy=never` unless asked otherwise,
   `sandbox_mode=workspace-write`, and `sandbox_workspace_write={network_access=true}`.
   See [Sandbox autonomy](#sandbox-options) for what each one means and how to

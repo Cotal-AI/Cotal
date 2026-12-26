@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -997,6 +998,56 @@ let openInventory: ManagerResumeAgent;
   } finally {
     server?.close();
     discardLaunchArtifacts(actualSpec?.artifacts);
+  }
+}
+
+// The batch's launches come from a cache and don't ask `launchUnavailable` again. Codex's own launch
+// asks what it asked: here Windows allows its sign-in link while the batch is checked, and refuses it at the launch.
+{
+  const codexHome = join(root, "linked-codex-home"), platform = process.platform, spawnSync = childProcess.spawnSync;
+  const saved = { CODEX_HOME: process.env.CODEX_HOME, SystemRoot: process.env.SystemRoot };
+  mkdirSync(codexHome);
+  writeFileSync(join(codexHome, "auth.json"), "{}");
+  const put = (target: object, key: string, value: unknown) => {
+    Object.defineProperty(target, key, { value, configurable: true, enumerable: true, writable: true });
+    syncBuiltinESMExports();
+  };
+  const calls: string[] = [];
+  const onWindows = <T>(developerMode: "on" | "off", body: () => T): T => {
+    put(process, "platform", "win32");
+    put(childProcess, "spawnSync", (program: string) => ({ status: 0, stdout: program.endsWith("whoami.exe")
+      ? '"SeChangeNotifyPrivilege","","Enabled"\r\n'
+      : `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock\r\n    AllowDevelopmentWithoutDevLicense    REG_DWORD    ${developerMode === "on" ? "0x1" : "0x0"}\r\n` }));
+    try { return body(); }
+    finally { put(process, "platform", platform); put(childProcess, "spawnSync", spawnSync); }
+  };
+  const codex: Connector = { ...codexConnector, name: "preserve-codex-link", requires: [],
+    launchUnavailable: (opts) => { calls.push("asked"); return onWindows("on", () => codexConnector.launchUnavailable!(opts)); },
+    buildLaunch: (opts) => {
+      calls.push(opts.validateOnly ? "checked" : "launched");
+      return onWindows(opts.validateOnly ? "on" : "off", () => codexConnector.buildLaunch(opts));
+    } };
+  registry.register(codex);
+  const name = "linked_codex", lifecycleUid = uidFor(name);
+  const { sessionStatePath, artifacts } = codexConnector.buildLaunch({ space: openInventory.space, name, lifecycleUid, workspaceRoot: root, events: false });
+  discardLaunchArtifacts(artifacts);
+  const pointer = `${JSON.stringify({ version: 1, sessionId: "01999999-9999-7999-8999-000000000124", status: "quit" })}\n`;
+  mkdirSync(dirname(sessionStatePath!), { recursive: true });
+  writeFileSync(sessionStatePath!, pointer);
+  process.env.CODEX_HOME = codexHome;
+  process.env.SystemRoot = "C:\\Windows";
+  let spawns = 0;
+  const manager = managerWith((seat) => { spawns++; return fakeHandle(seat); });
+  try {
+    const result = await manager.resumePreserved(inventoryOf({ ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid },
+      launch: { ...openInventory.launch, connector: codex.name, sessionStatePath } }));
+    const error = result.agents[0]?.reply.error ?? result.error;
+    check("a resume that passed the batch is refused at its launch when Codex's sign-in can't be linked there",
+      !result.ok && spawns === 0 && error?.startsWith("Codex agents can't run on this computer yet.") === true, JSON.stringify({ spawns, result }));
+    check("the batch asked once and was allowed, and its launch came without another question", calls.join() === "asked,checked,launched", calls.join());
+    check("and the record of its conversation stays as it was", readFileSync(sessionStatePath!, "utf8") === pointer);
+  } finally {
+    for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
 }
 

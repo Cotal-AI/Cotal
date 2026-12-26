@@ -207,6 +207,7 @@
     "smoke:codex-event-plane-port": "tsx extensions/connector-codex/smoke/event-plane-port.smoke.ts",
     "smoke:windows-npm-programs": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/windows-npm-programs.smoke.ts",
     "smoke:codex-model-catalog": "tsx extensions/connector-codex/smoke/model-catalog.smoke.ts",
+    "smoke:codex-sign-in-link": "tsx extensions/connector-codex/smoke/sign-in-link.smoke.ts",
     "smoke:codex-prompts": "tsx extensions/connector-codex/smoke/prompts.smoke.ts",
     "smoke:codex-ask-permissions": "tsx extensions/connector-codex/smoke/ask-permissions.smoke.ts",
     "smoke:codex-fixed-options": "tsx extensions/connector-codex/smoke/fixed-options.smoke.ts",

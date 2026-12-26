@@ -6,8 +6,7 @@
  * launch custody open for the lifetime of the seat OS process, while dynamically importing the
  * versioned connector worker (`dist/host-worker.js`) from a verified private copy.
  */
-import { createWriteStream, existsSync, mkdirSync, rmSync, symlinkSync, type WriteStream } from "node:fs";
-import { homedir } from "node:os";
+import { createWriteStream, existsSync, mkdirSync, rmSync, type WriteStream } from "node:fs";
 import { delimiter, join, resolve, sep } from "node:path";
 import { hardenPrivate, loadAgentFile, openPrivateAppend } from "@cotal-ai/core";
 import {
@@ -30,6 +29,7 @@ import { codexHostTui } from "./host-tui.js";
 import { MCP_SERVER_NAME, MCP_TOKEN_ENV, startDelegatedCotalMcp, type DelegatedCotalMcpEndpoint } from "./mcp.js";
 import { claimMcpCredentials, dropMcpCredentials, MCP_FILE_STORE_OVERRIDE } from "./mcp-credentials.js";
 import { codexSeatHome, codexSessionCheckpoint, codexSessionTarget, persistCodexSession } from "./session.js";
+import { linkSignIn, operatorCodexHome } from "./sign-in-link.js";
 import { deriveOwnAnchor, loadInitialWorker, type LoadedCodexWorker } from "./worker-loader.js";
 
 const RESTART_WINDOW_MS = 120_000;
@@ -85,11 +85,10 @@ function prepareCodexHome(space: string, name: string): string {
   const agentHome = codexSeatHome(dataRoot, space, name);
   mkdirSync(agentHome, { recursive: true });
   hardenPrivate(agentHome, "dir");
-  const operatorHome = resolve(process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"));
-  const operatorAuth = join(operatorHome, "auth.json");
+  const operatorHome = operatorCodexHome();
   if (resolve(agentHome) !== operatorHome) {
     rmSync(join(agentHome, "auth.json"), { force: true });
-    if (existsSync(operatorAuth)) symlinkSync(operatorAuth, join(agentHome, "auth.json"));
+    linkSignIn(operatorHome, agentHome);
   }
   return agentHome;
 }

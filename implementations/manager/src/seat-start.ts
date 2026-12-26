@@ -358,7 +358,8 @@ export class SeatStart {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", error, undefined, "not-executed");
       return { ok: false, error };
     }
-    const connectorLaunchRestriction = await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot, resume: opts.resume });
+    // The connector speaks of this computer. Where the runtime starts the agent on another one, that one asks its own.
+    const connectorLaunchRestriction = runtime.spawnDelegated ? undefined : await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot, resume: opts.resume });
     if (connectorLaunchRestriction) {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", connectorLaunchRestriction, undefined, "not-executed");
       return { ok: false, error: connectorLaunchRestriction };
