@@ -14,7 +14,9 @@ export class AppChangeRunning extends CommandFailure {
 }
 
 const SERVICE_CHANGE = "agent-app.lock";
-const APP_CHANGE = /^agent-app-[a-z0-9][a-z0-9-]{0,69}\.lock$/;
+const APP_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+/** The lock of a change, and the one of a request that hands a change to the service. An app's name holds no dot, so neither is another app's. */
+const APP_CHANGE = /^agent-app-[a-z0-9][a-z0-9-]{0,63}(?:\.asked)?\.lock$/;
 /** A service change takes up to a minute: the service restarts and answers again. */
 const SERVICE_CHANGE_WAIT_MS = 60_000;
 /** The end of a stopped change of the same app, whose installer is still going away. */
@@ -57,21 +59,24 @@ export async function withServiceChange<T>(paths: DaemonPaths, run: () => Promis
 /** Change one agent app. Changes of different apps run side by side; a second change of the same app is refused. It starts once
  *  no service change runs. A service change that must not end a running app change looks for one with `appChangeRunning` after it
  *  has its own lock, and this looks for a service change after it has its own, so one of the two always sees the other. */
-export async function withAppChange<T>(paths: DaemonPaths, app: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  ensureStateDir(paths);
-  const file = `agent-app-${app}.lock`;
-  if (!APP_CHANGE.test(file)) throw new Error("invalid agent app name");
-  const release = await takeLock(join(paths.state, file), APP_CHANGE_WAIT_MS, signal);
-  try {
-    (await takeLock(join(paths.state, SERVICE_CHANGE), SERVICE_CHANGE_WAIT_MS, signal))();
-    return await run();
-  } finally { release(); }
+export function withAppChange<T>(paths: DaemonPaths, app: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return holdApp(paths, app, "", run, signal);
 }
 
 /** Hand a change of one app to the service. The service takes the app's lock itself, once the request has reached it. A service change that
  *  begins before that would end the request, so it counts as a running change from here on, under a lock of its own. */
 export function withAppRequest<T>(paths: DaemonPaths, app: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  return withAppChange(paths, `${app}-asked`, run, signal);
+  return holdApp(paths, app, ".asked", run, signal);
+}
+
+async function holdApp<T>(paths: DaemonPaths, app: string, kind: "" | ".asked", run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!APP_NAME.test(app)) throw new Error("invalid agent app name");
+  ensureStateDir(paths);
+  const release = await takeLock(join(paths.state, `agent-app-${app}${kind}.lock`), APP_CHANGE_WAIT_MS, signal);
+  try {
+    (await takeLock(join(paths.state, SERVICE_CHANGE), SERVICE_CHANGE_WAIT_MS, signal))();
+    return await run();
+  } finally { release(); }
 }
 
 /** Change the account's PATH: read it, then write it, with no other change of Cotal's in between. */
