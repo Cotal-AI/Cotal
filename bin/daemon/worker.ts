@@ -20,7 +20,6 @@ import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
 import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
-import { leftDisconnected } from "./account-state.js";
 import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
@@ -301,7 +300,7 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
     if (req.op === "register" || req.op === "register-again") {
       const register = () => withIdpSessionDir(machineHome, () => {
         if (req.op === "register-again") return reconciler.askAgain(req.space);
-        if (req.repair && reconciler.view().some(row => row.space === req.space && (leftDisconnected(row.observed) || (!row.desired && account.status().mode === "account"))))
+        if (req.repair && reconciler.view().some(row => row.space === req.space && (row.observed === "removed on this computer" || (!row.desired && account.status().mode === "account"))))
           return Promise.resolve<RegisterResult>({ outcome: "refused", space: req.space, message: "This space stays disconnected from this computer." });
         return services.register(req.space, req.repair);
       });

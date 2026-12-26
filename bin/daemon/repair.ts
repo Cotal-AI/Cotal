@@ -21,7 +21,7 @@ import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
-import { canFinishSpaceWithdrawal, leftDisconnected } from "./account-state.js";
+import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
 import { installationRoot } from "./install-identity.js";
@@ -400,7 +400,7 @@ function restartable(manager: HostedManager, account: DaemonStatus["account"]): 
   if (manager.state !== "refused" || manager.registrationCleanup !== undefined || staleCleanup(manager)) return false;
   if (manager.hostingIntent === true) return true;
   if (!connectorSetupFailed(manager) && manager.startupFailure !== "start-failed") return false;
-  return account?.spaces.some(row => row.space === manager.space && row.desired && !leftDisconnected(row.observed)) === true;
+  return account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
 }
 
 /** The row for a space whose Manager has not answered yet. Repair changes nothing for it: the background service handles it. */
@@ -558,7 +558,7 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
   }));
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
   for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
-    if (status?.account?.spaces.some(row => row.space === space && (leftDisconnected(row.observed) || (!row.desired && status.account?.mode === "account")))) continue;
+    if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
       ...(damaged ? { damagedServiceIdentity: true as const } : {}),
       found: damaged ? "This computer's registration in this space is damaged. Repair registers it again." : `This computer needs a new registration in ${space}.`,

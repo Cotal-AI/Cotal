@@ -234,8 +234,7 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
   const sessions = join(home, "idp-sessions.json"), catalogs = join(home, "space-catalogs.json");
   writeFileSync(catalogs, JSON.stringify({ ver: 1, accounts: { [owner]: { idpUrl, issuer, sub, ownerKey: owner, advertised: false } } }));
   // This computer already holds the space for the account, and it was removed here with the present sign-in.
-  const intent = daemonManagerIntentFile(sub, home);
-  mkdirSync(dirname(intent), { recursive: true, mode: 0o700 });
+  mkdirSync(dirname(daemonManagerIntentFile(sub, home)), { recursive: true, mode: 0o700 });
   writeManagerWithdrawal(home, sub, { unit: "cotal-manager-0.service", invocation: "0".repeat(32), launch: "0".repeat(64),
     binding: { ...managerLogin(idpUrl, sub, `fixture-${sub}`), id: "fixture-space", revision: 1 } }, true, true);
   writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [sub]: { owner, id: "fixture-space", revision: 1 } } }));
@@ -256,11 +255,9 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
   let scoped = await start();
   const account = () => scoped.status().account!;
   const provider = () => account().spaces.find(row => row.space === sub)?.provider;
-  const observed = () => account().spaces.find(row => row.space === sub)?.observed;
   const current = () => account().unread === undefined && account().desiredRevision === host.revision && typeof provider() === "string";
   try {
     await waitFor(current, "the account and its space are read");
-    assert.equal(observed(), "removed on this computer");
     for (const file of [sessions, catalogs]) {
       const original = readFileSync(file);
       // The host's bare refusal makes the service look at the saved sign-in, so the first damage meets a request under way.
@@ -277,10 +274,7 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
       const damaged = await status(), shown = damaged.account!;
       assert.deepEqual([shown.unread, shown.mode, shown.hostSupport, shown.lastRegistration, shown.desiredRevision, shown.message, shown.cloud],
         [words(file), "account", "supported", lastRegistration, host.revision, undefined, undefined], "the account keeps what its host said");
-      assert.deepEqual(shown.spaces.map(row => [row.space, row.desired, row.provider, row.observed]), [[sub, true, null, "unknown"]], "its space stays in the list, without its account or a removal that can't be checked");
-      writeFileSync(intent, "{}");
-      assert.equal(observed(), "not-requested", "a space this computer hosts again shows its own state");
-      rmSync(intent);
+      assert.deepEqual(shown.spaces.map(row => [row.space, row.desired, row.provider, row.observed]), [[sub, true, null, "removed on this computer"]], "its space stays in the list as it was, without its account");
       assert.equal(logs.filter(line => line === `daemon: ${words(file)}`).length, 1, "the log names the file once");
       const steps = accountSteps(damaged);
       assert.deepEqual(steps, [{ step: "account", outcome: "cannot", found: words(file) }]);

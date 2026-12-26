@@ -202,14 +202,14 @@ where
 
 /// A verified inventory retains login startup during a manager restart, not after disconnect.
 pub fn has_connected_space(result: &serde_json::Value) -> Option<bool> {
-    // While the accounts saved on this computer can't be read, a hosted space counts and nothing proves a disconnection.
-    let unread = result["account"]["unread"].is_string();
-    if let Some(connected) = account_connected(result).filter(|_| !unread) { return Some(connected); }
+    // The accounts saved on this computer can't be read, so this status changes nothing.
+    if result["account"]["unread"].is_string() { return None; }
+    if let Some(connected) = account_connected(result) { return Some(connected); }
     let managers = result.get("managers")?.as_array()?;
     Some(managers.iter().any(|manager| {
         matches!(manager.get("state").and_then(|v| v.as_str()),
             Some("starting" | "answering" | "restarting" | "refused"))
-    })).filter(|hosted| *hosted || !unread)
+    }))
 }
 
 fn account_connected(result: &serde_json::Value) -> Option<bool> {
@@ -365,7 +365,7 @@ mod tests {
         for account in [json!({"mode": "unavailable", "hostSupport": "unknown", "unread": "why"}), json!({"mode": "sign-in-required", "hostSupport": "supported", "unread": "why"})] {
             assert_eq!(has_connected_space(&json!({"account": account})), None);
             assert_eq!(has_connected_space(&json!({"account": account, "managers": []})), None);
-            assert_eq!(has_connected_space(&json!({"account": account, "managers": [{"state":"answering"}]})), Some(true));
+            assert_eq!(has_connected_space(&json!({"account": account, "managers": [{"state": "answering"}]})), None);
         }
         assert_eq!(has_connected_space(&json!({"managers": [{"state":"stopped"}]})), Some(false));
         for state in ["starting", "answering", "restarting", "refused"] {

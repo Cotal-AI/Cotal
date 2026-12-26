@@ -2072,10 +2072,11 @@ step instead of reporting a generic spaces failure. Signing in again cannot repa
 The sign-in cache check includes provider keys and session records, not only the file's JSON shape.
 
 A running background service goes on while it can't read one of these files. It logs the file's name
-once and tries again every few seconds. Meanwhile each account keeps the state it last had, the status
+and tries again every few seconds. Meanwhile each account keeps the state it last had, the status
 gives the reason in `account.unread`, and a space's `provider` is `null`. A space that was removed on
-this computer reads `unknown` until its sign-in can be checked. A service that was started like this
-shows the mode `unavailable`. `cotal daemon repair` then reports an `account` step that it `cannot` fix.
+this computer stays listed as removed, even if it was set up here again since. A service that was
+started like this shows the mode `unavailable`. `cotal daemon repair` then reports an `account` step
+that it `cannot` fix.
 
 `connect-check` asks the running daemon whether it could register with a space as its own service.
 If the selected daemon is stopped, the refusal gives a foreground startup command that keeps the

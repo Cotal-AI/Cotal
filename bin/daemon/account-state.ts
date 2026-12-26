@@ -22,11 +22,6 @@ export interface AccountComputerStatus {
   spaces: { space: string; provider?: string | null; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" } | { state: "failed"; reason: string }; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }[];
 }
 
-/** Whether Repair leaves the space alone: it was removed on this computer, or that can't be checked now. */
-export function leftDisconnected(observed: string): boolean {
-  return observed === "removed on this computer" || observed === "unknown";
-}
-
 /** Disconnected cleanup can only finish a withdrawal. The account may still list a space removed locally. */
 export function canFinishSpaceWithdrawal(hostingIntent: boolean, desired: boolean, locallyRemoved: boolean): boolean {
   return !hostingIntent && (!desired || locallyRemoved);
