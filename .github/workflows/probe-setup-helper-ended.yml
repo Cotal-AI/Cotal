@@ -1,0 +1,24 @@
+name: An update whose last helper is ended (trial)
+on:
+  push:
+    branches: ['lane/probe-setup-helper-ended']
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  published:
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [0, 1]
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: foreach ($v in '0.233.0','0.234.0') { gh release download "v$v" -R "$env:GITHUB_REPOSITORY" -p "Cotal_${v}_x64-setup.exe" -D "$env:RUNNER_TEMP/setups"; if ($LASTEXITCODE -ne 0) { throw $v } }
+      - shell: pwsh
+        run: ./ended.ps1 -First "$env:RUNNER_TEMP/setups/Cotal_0.233.0_x64-setup.exe" -Next "$env:RUNNER_TEMP/setups/Cotal_0.234.0_x64-setup.exe" -Code ${{ matrix.code }}
