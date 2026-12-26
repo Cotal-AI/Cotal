@@ -316,6 +316,13 @@ export function cacheConnector(connector: Connector): CachedConnector {
   };
 }
 
+/** What a connector declares about its agents on `platform`: a Manager never starts them there, or they run only in a terminal. Any value
+ *  but these two declares nothing. */
+export function unmanagedLimit(connector: Pick<CachedConnector, "unmanagedOn">, platform: string = process.platform): "never" | "terminal" | undefined {
+  const limit = (connector.unmanagedOn as Record<string, unknown> | undefined)?.[platform];
+  return limit === "never" || limit === "terminal" ? limit : undefined;
+}
+
 /** True when an entry's connector metadata predates what `cacheConnector` records now: an advertised
  *  connector with no cached entry, or one cached before setup providers or event-plane facts were.
  *  Never throws. */
