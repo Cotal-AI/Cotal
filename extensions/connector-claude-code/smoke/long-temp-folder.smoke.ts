@@ -3,6 +3,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { SUN_PATH_MAX_BYTES } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { openCommandFeed } from "../src/command-feed.js";
 import { openWakeFeed, wakeSocketPath } from "../src/wake-feed.js";
@@ -47,9 +48,9 @@ if (process.platform === "win32") {
 
     // A reader knows no server's process id beforehand, so the length of one must not move the folder.
     const rest = `/cotal-claude-wake-${process.getuid!()}/4194304-4194304.sock.native`.length;
-    useTempFolder(root, 103 - rest);
+    useTempFolder(root, SUN_PATH_MAX_BYTES - rest);
     check("a temp folder with room for the longest socket name is used", wakeSocketPath(1, 1).startsWith(`${process.env.TMPDIR}/`), wakeSocketPath(1, 1));
-    useTempFolder(root, 104 - rest);
+    useTempFolder(root, SUN_PATH_MAX_BYTES + 1 - rest);
     check("with one byte less room, short process ids give /tmp too", wakeSocketPath(1, 1).startsWith("/tmp/cotal-claude-wake-"), wakeSocketPath(1, 1));
   } finally {
     for (const child of children) child.kill("SIGKILL");

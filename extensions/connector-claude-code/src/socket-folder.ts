@@ -1,9 +1,8 @@
 import { lstatSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SUN_PATH_MAX_BYTES } from "@cotal-ai/connector-core/relay";
 
-/** The longest socket path macOS takes, in bytes. Linux takes 107. */
-const LONGEST_PATH = 103;
 /** The longest socket name in these folders: two process ids and the ending of the native socket. */
 const LONGEST_NAME = "4194304-4194304.sock.native";
 
@@ -13,7 +12,7 @@ const LONGEST_NAME = "4194304-4194304.sock.native";
 export function socketFolder(kind: "wake" | "cmd"): string {
   const uid = process.getuid!();
   const name = `cotal-claude-${kind}-${uid}`;
-  const fits = Buffer.byteLength(join(tmpdir(), name, LONGEST_NAME)) <= LONGEST_PATH;
+  const fits = Buffer.byteLength(join(tmpdir(), name, LONGEST_NAME)) <= SUN_PATH_MAX_BYTES;
   const dir = join(fits ? tmpdir() : "/tmp", name);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = lstatSync(dir);
