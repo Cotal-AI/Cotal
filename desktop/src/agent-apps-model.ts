@@ -7,6 +7,10 @@ export interface ChatRow { action?: "connector"; label: string; state: "ok" | "w
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
   selectedByUpdate?: true;
+  /** The maker's desktop app whose own copy Cotal uses, where the command isn't installed by itself. */
+  desktopApp?: string;
+  /** Why that desktop app couldn't be looked at. It may bring the command. */
+  unread?: string;
   pendingCodexUpdate?: string;
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
@@ -66,7 +70,7 @@ export interface AppStatus {
   /** `installed`: only that is known, since the connector declares no sign-in check. */
   tone: "ready" | "installed" | "warn" | "missing" | "off";
   text: string;
-  /** Which of several copies Cotal uses. */
+  /** Which copy Cotal uses where that isn't plain, or why it can't tell whether there is one. */
   copy?: string;
   /** What else to know before choosing the button. */
   note?: string;
@@ -79,7 +83,8 @@ export function appStatus(app: AgentApp, platform: string, replace?: string): Ap
   // The person already agreed to this one. Trying again only checks the new copy where the installer had put it in place.
   if (app.pendingCodexUpdate) return { tone: "warn", text: "The Codex update isn't finished.", note: app.pendingCodexUpdate, action: { kind: "replace", label: "Try again" } };
   if (replace !== undefined && app.state === "missing") return { tone: "warn", text: "OpenAI’s installer replaces your older Codex installation.", note: replace, action: { kind: "replace", label: "Update Codex" } };
-  const copy = app.selectedByUpdate === true ? { copy: "Cotal uses the standalone copy in the location chosen by Update Codex." } : {};
+  const copy = app.selectedByUpdate === true ? { copy: "Cotal uses the standalone copy in the location chosen by Update Codex." }
+    : app.desktopApp ? { copy: `Cotal uses the copy inside the ${app.desktopApp} desktop app.` } : app.unread ? { copy: `${app.unread}.` } : {};
   // How the person's own chats stand is said for every app that has such a setup. The button is there only where the setup can run.
   const chats = chatsState(app), own = chats ? { note: OWN_CHATS[chats] } : {};
   const more: Pick<AppStatus, "note" | "action"> = { ...own, ...(app.chats?.setup === true && chats !== "set-up" && chats ? { action: { kind: "chats", label: "Set up chats" } } : {}) };
@@ -91,10 +96,10 @@ export function appStatus(app: AgentApp, platform: string, replace?: string): Ap
   }
   if (!app.install) {
     const system = SYSTEM_NAMES[platform], page = !app.package && DOWNLOADS[app.name];
-    return { tone: "off", text: "Not installed", ...(system ? { note: `Cotal can’t install it on ${system}. Install it yourself, then check again.` } : {}), ...(page ? { action: { kind: "download", label: "Open download page" } } : {}) };
+    return { tone: "off", text: "Not installed", ...copy, ...(system ? { note: `Cotal can’t install it on ${system}. Install it yourself, then check again.` } : {}), ...(page ? { action: { kind: "download", label: "Open download page" } } : {}) };
   }
-  if (app.install.needs?.length) return { tone: "off", text: "Not installed", note: `Install ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} first.` };
-  return { tone: "missing", text: "Not installed", note: `Cotal ${installsFrom(app)}.`, action: { kind: "install", label: "Install" } };
+  if (app.install.needs?.length) return { tone: "off", text: "Not installed", ...copy, note: `Install ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} first.` };
+  return { tone: "missing", text: "Not installed", ...copy, note: `Cotal ${installsFrom(app)}.`, action: { kind: "install", label: "Install" } };
 }
 
 /** Who runs the background service, where that is not this copy of Cotal, and what it means for the apps. */

@@ -12,7 +12,7 @@ import { mkSecretDir, registry, writeSecretFileCreateOnly, type Connector } from
 import { ConnectorInventory } from "../../implementations/manager/src/connector-inventory.js";
 import { homeCotalDir, OFFICIAL_CONNECTORS, resolveOnPath, win32ProcessBinding, type Win32ProcessPin } from "@cotal-ai/workspace";
 import { skipSuite } from "@cotal-ai/smoke-kit";
-import { desktopAppBinary } from "../daemon/desktop-agent-apps.js";
+import { programOf } from "../daemon/desktop-agent-apps.js";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
 import { windowsApplicationPath } from "../daemon/desktop-path.js";
 import { daemonPaths } from "../daemon/endpoint.js";
@@ -229,8 +229,8 @@ proof: try {
   const lookup = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_"))), PATH: path };
   assert.ok(resolveOnPath("codex", lookup)?.toLowerCase().startsWith(`${npm.prefix.toLowerCase()}\\`));
   const codex = join(bin, "codex.exe");
-  assert.equal(desktopAppBinary({ name: "codex", pkg: OFFICIAL_CONNECTORS.codex }, "codex"), codex, "sign-in uses the standalone executable");
-  assert.equal(resolveHarness("codex", ["codex"], { codex: join(npm.prefix, "codex.cmd") }, lookup).binaries.codex, codex);
+  assert.equal(programOf({ name: "codex", pkg: OFFICIAL_CONNECTORS.codex }, "codex").program?.executable, codex, "sign-in uses the standalone executable");
+  assert.equal(resolveHarness("codex", ["codex"], { codex: { executable: join(npm.prefix, "codex.cmd") } }, lookup).binaries.codex, codex);
   await verifyManagerBootPin(path, codex);
   const connector = new URL("../../extensions/connector-codex/dist/index.js", import.meta.url).href;
   const statusAndLaunch = `

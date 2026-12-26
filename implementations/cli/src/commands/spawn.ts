@@ -73,7 +73,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
+import { agentProgramInput, installedProviderPackage, resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
@@ -87,7 +87,7 @@ import { askSpawnPlace, managerRosterHint } from "../lib/manager-choice.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { listDeclaredChannels, listDeclaredRoles, listPersonaNames } from "../lib/personas.js";
 import { personaCatalog, unreadablePersona } from "../lib/persona-files.js";
-import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, missingConnector, missingHarnessExecutables, missingPersona, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
+import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, missingConnector, missingHarnessExecutables, missingPersona, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, unreadHarness, type PersonaSite } from "../lib/spawn-defaults.js";
 import { writeDefaultPersonaForLaunch } from "../lib/default-persona.js";
 import { spawnLaunchPreview } from "./spawn-preview.js";
 import { protectedCredentialReference, readLocalRecordSource } from "../lib/protected-records.js";
@@ -639,11 +639,13 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   }
   const unavailable = connector.launchUnavailable?.({ resume: values.resume });
   if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { space, path } });
-  const missing = missingHarnessExecutables(connector.requires ?? []);
+  const source = { name: connector.name, pkg: installedProviderPackage(connector) };
+  const missing = missingHarnessExecutables(source, connector.requires ?? []);
   if (missing.length) {
     const binaries = missing.join(", ");
     const guide = ["claude", "codex", "opencode", "jcode", "hermes", "pi"].includes(agentType) ? `https://docs.cotal.ai/docs/connect-${agentType}/` : "https://docs.cotal.ai/docs/connectors/";
-    const message = `${agentType} needs ${binaries} on PATH; nothing was launched`;
+    const unread = unreadHarness(source, connector.requires ?? []);
+    const message = `${agentType} needs ${binaries} on PATH; nothing was launched${unread ? `. ${unread}` : ""}`;
     const install = `Follow ${guide} to install ${binaries}`;
     if (agentType === "hermes") {
       if (process.env.COTAL_HERMES_ADOPT_HOME?.trim()) {
@@ -728,6 +730,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     process.exit(1);
   }
   const launchOpts: LaunchOpts = {
+    ...agentProgramInput(source),
     ...(connector.name === "codex" ? resolvedWindowsCodex() : {}),
     space, name, role, servers: server, configPath: path,
     model, variant, modes, stacks: resolveSkillStacks(connector.name, def.stacks), launchOptions, subscribe, allowSubscribe, allowPublish,

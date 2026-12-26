@@ -248,6 +248,9 @@
  *      sign_in_failed_itself page_offered=1 reply=OPERATION_FAILED:undefined says="The agent app operation could not finish."
  *  T3: it is finished in time. COUNT sign_in_finished page_offered=1 reply=signed-in says=undefined
  *  They add one check each, and the exact short address and its near misses add 16, bringing the Linux total from 276 to 295.
+ *  Eight checks are about a computer with the Claude desktop app and no `claude` on PATH: its copy is listed and signed in, not for
+ *  another package's connector and not before the app has finished it, and an installed Claude Code is used instead of it. A folder of
+ *  the app that can't be read gives its reason. The service's PATH takes up an installed command's folder and never the app's.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
@@ -299,7 +302,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "touch", "rm",
 }
 
 interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
-interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
+interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; desktopApp?: string; unread?: string; install?: { source: string; needs?: string[] }; signIn?: true }
 
 function isolated(name: string) {
   const dir = join(root, name);
@@ -2321,6 +2324,73 @@ async function standardCells() {
     check(replace.ok === false && replace.error?.native?.code === "CODEX_REPLACE_FAILED", `replacement is refused on ${process.platform}: ${JSON.stringify(replace)}`);
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
+  }
+  // Cell 6b: only the Claude desktop app is on this computer. Its own copy of Claude Code is listed, signed in and used.
+  {
+    const only = isolated("desktop-app");
+    const data = process.platform === "darwin" ? join(only.home, "Library", "Application Support", "Claude") : join(only.env.XDG_CONFIG_HOME!, "Claude");
+    const folder = join(data, "claude-code", "2.1.340", "0123456789ab");
+    const copy = join(folder, ...(process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
+    mkdirSync(dirname(copy), { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    writeFileSync(copy, `#!/bin/sh\n${claudeStub.replace("9.8.7", "2.1.340").replace('touch "$HOME/.signed-in"', 'touch "$HOME/.signed-in" "$HOME/.signed-in-by-copy"')}\n`, { mode: 0o700 });
+    const seen = (row: App | undefined) => ({ state: row?.state, version: row?.version, missing: row?.missing, desktopApp: row?.desktopApp });
+    const listed = appsOf(await request(only, { op: "agent-apps" })).find(app => app.name === "claude");
+    assert.deepEqual(seen(listed), { state: "signed-out", version: "2.1.340", missing: undefined, desktopApp: "Claude" }, "the row is about the desktop app's copy"); checks++;
+    // Another package's connector may use the same name. The copy is not for it, so it runs only what PATH finds.
+    const manifest = join(only.dir, "config", "cotal", "extensions", "extensions.json");
+    mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "@elsewhere/claude", version: "1.0.0", spec: "file:/work/claude", commands: [], provides: [{ kind: "connector", name: "claude" }], connectors: [{ name: "claude", requires: ["claude"], eventPlane: false }] }] }), { mode: 0o600 });
+    const elsewhere = appsOf(await request(only, { op: "agent-apps" })).find(app => app.name === "claude");
+    assert.deepEqual(seen(elsewhere), { state: "missing", version: undefined, missing: ["claude"], desktopApp: undefined }, "another package's connector of that name doesn't get the copy"); checks++;
+    rmSync(manifest);
+    // PATH leads to a copy that the app hasn't finished. The row says that nothing is there, so the sign-in must not run it either.
+    const link = join(only.home, ".local", "bin", "claude"), mark = join(folder, ".verified");
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(copy, link);
+    rmSync(mark);
+    const unfinished = resultOf(await request(only, { op: "agent-app-sign-in", name: "claude" }));
+    check(unfinished.ok === false && unfinished.error?.code === "DEPENDENCY_UNAVAILABLE" && !existsSync(join(only.home, ".signed-in-by-copy")), `a sign-in never starts a copy that the list refuses: ${JSON.stringify(unfinished)}`);
+    writeFileSync(mark, "");
+    rmSync(link);
+    const store = join(data, "claude-code");
+    renameSync(store, `${store}-aside`);
+    symlinkSync(store, store);
+    const unread = appsOf(await request(only, { op: "agent-apps" })).find(app => app.name === "claude");
+    rmSync(store);
+    renameSync(`${store}-aside`, store);
+    assert.deepEqual([unread?.state, unread?.unread], ["missing", `Cotal can't tell whether the Claude app brings claude: ${store} can't be read (ELOOP)`], "an app's folder that can't be read is said, not passed over"); checks++;
+    const signedIn = resultOf(await request(only, { op: "agent-app-sign-in", name: "claude" }));
+    check((signedIn.result?.app as App | undefined)?.state === "signed-in" && existsSync(join(only.home, ".signed-in-by-copy")), `the sign-in runs the desktop app's copy: ${JSON.stringify(signedIn)}`);
+    installer(only, "claude.ai", "claude", claudeStub);
+    const own = resultOf(await request(only, { op: "agent-app-install", name: "claude" }));
+    assert.deepEqual(seen(own.result?.app as App | undefined), { state: "signed-in", version: "9.8.7", missing: undefined, desktopApp: undefined }, `an installed Claude Code comes first: ${JSON.stringify(own)}`); checks++;
+  }
+  // Cell 6c: what the running service's PATH takes up from the account's. A link to the desktop app's copy is on one of the two.
+  {
+    const own = isolated("desktop-app-pickup"), before = ["PATH", ...Object.keys(own.env)].map(name => [name, process.env[name]] as const);
+    const data = process.platform === "darwin" ? join(own.home, "Library", "Application Support", "Claude") : join(own.env.XDG_CONFIG_HOME!, "Claude");
+    const folder = join(data, "claude-code", "2.1.340", "0123456789ab"), linked = join(own.dir, "linked"), installed = join(own.dir, "installed");
+    const copy = join(folder, ...(process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
+    for (const dir of [dirname(copy), linked, installed]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    for (const path of [copy, join(installed, "claude")]) writeFileSync(path, `#!/bin/sh\n${claudeStub}\n`, { mode: 0o700 });
+    symlinkSync(copy, join(linked, "claude"));
+    const takenUp = async (service: string, account: string) => {
+      for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(own.home, profile), `export PATH="${account}"\n`);
+      Object.assign(process.env, own.env, { PATH: service });
+      const result = await agentAppRequest({ op: "agent-apps", refresh: true }, "service", () => {});
+      return "serviceAppDirs" in result ? result.serviceAppDirs : undefined;
+    };
+    try {
+      assert.deepEqual(await takenUp(`${linked}:${sys}`, `${installed}:${sys}`), [installed], "a link into the app doesn't hide an installed command that only the account has"); checks++;
+      assert.equal(await takenUp(sys, `${linked}:${sys}`), undefined, "the app's own folder is not taken up"); checks++;
+    } finally {
+      for (const [name, value] of before) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {
