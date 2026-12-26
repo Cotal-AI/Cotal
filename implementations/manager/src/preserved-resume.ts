@@ -873,7 +873,7 @@ export class PreservedResume {
         }, this.remoteAuthority),
       };
     } catch (e) {
-      throw new Error(`retained user principal ${entry.identity.owner}.${entry.identity.actor} could not be reused: ${rejectionText(e)}`);
+      throw new Error(`retained user principal ${entry.identity.owner}.${entry.identity.actor} could not be reused: ${rejectionText(e)}`, { cause: e });
     }
   }
 
