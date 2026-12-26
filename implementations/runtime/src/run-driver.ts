@@ -608,7 +608,7 @@ async function drive(
     engine = served;
   }
 
-  let appender;
+  let appender, replayed = false;
   try {
     appender = await activateRun(js, jsm, {
       space: req.space,
@@ -624,15 +624,16 @@ async function drive(
       // anything: an activation appended over a rolled-back head is another record written into a
       // journal already known to be wrong, at an ordinal the deleted records already used.
       onReplayed: (replay) => {
+        replayed = true;
         assertJournalTailIntact(req.runId, recordedStatus, lastOrdinal(replay.records));
       },
     });
   } catch (e) {
     // Every one of these means "this driver does not hold this run", and none of them is a fact
     // about the program. A caller that treated them as a run result would be recording a conclusion
-    // about work it never saw. A journal that did not arrive whole or in time is the same: the
-    // program has not run in this attempt, and no result was recorded.
-    if (isNotOurs(e) || e instanceof RunJournalReplayIncomplete || e instanceof TimeoutError)
+    // about work it never saw. A journal that did not arrive whole or in time is the same: nothing
+    // was sent. Once it has arrived, a timeout is an activation that may have landed, and is raised.
+    if (isNotOurs(e) || !replayed && (e instanceof RunJournalReplayIncomplete || e instanceof TimeoutError))
       return { status: "released", reason: e as Error };
     throw e;
   }

@@ -18,7 +18,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, sym
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { connect } from "@nats-io/transport-node";
+import { connect, TimeoutError } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { isReachable, createEndpointStreams, activateRun, replayRunJournal, openRecordsBucket, readRunRecord, createRunSpec, writeRunStatus, RunJournalTailTruncated } from "@cotal-ai/core";
@@ -1204,18 +1204,24 @@ console.log(`  (${seam.cells.length} cited cells checked against ${EXECUTED.leng
   for (const runId of ["d-late", "d-short"])
     await attempt(startRun(js, jsm, { space: SPACE, endpoint: EP, kv, runId, source: PROGRAM, handler, lease: lease("m1", 1, 1) }));
   const effects = handler.effects.length;
-  const whole = await replayRunJournal(js, jsm, SPACE, "d-late", "before");
   const { records } = await replayRunJournal(js, jsm, SPACE, "d-short", "before");
   await jsm.streams.deleteMessage("WFJ_" + SPACE, records[1]!.seq);
+  /** The last record of each journal, and the revision of each run's status. */
+  const written = async () => JSON.stringify(await Promise.all(["d-late", "d-short"].map(async (runId) => [
+    (await jsm.streams.getMessage("WFJ_" + SPACE, { last_by_subj: `cotal.${SPACE}.wfj.${runId}` }))!.seq, (await readRunRecord(kv, EP, runId))!.status!.revision])));
+  const before = await written();
   const [late, short] = await Promise.all([drive("d-late", holding, "m2", 2), drive("d-short", holding, "m2", 2)]);
   c("a takeover whose journal read runs out of time is released", late.status === "released" && late.reason.name === "TimeoutError", why(late));
   c("a takeover whose journal arrives incomplete is released", short.status === "released" && short.reason.name === "RunJournalReplayIncomplete", why(short));
-  c("neither ran the program, and neither wrote to the journal or the record", handler.effects.length === effects
-    && (await replayRunJournal(js, jsm, SPACE, "d-late", "after")).lastSeq === whole.lastSeq
-    && (await readRunRecord(kv, EP, "d-late"))?.status?.value.epoch === 1 && (await readRunRecord(kv, EP, "d-short"))?.status?.value.epoch === 1, handler.effects.length - effects);
+  const after = await written();
+  c("neither performed an effect, and neither wrote to its journal or its status", handler.effects.length === effects && after === before, { before, after });
+  // The activation lands and its answer is lost. That is not a journal that could not be read.
+  const unheard = { consumers: js.consumers, publish: async (...args: Parameters<typeof js.publish>) => { await js.publish(...args); throw new TimeoutError(); } } as unknown as typeof js;
+  const lost = await drive("d-late", unheard, "m3", 3);
+  c("a takeover whose activation got no answer is not called released", lost.status !== "released" && await written() !== after, why(lost));
 }
 
-const EXPECTED_CELLS = 105;
+const EXPECTED_CELLS = 106;
 console.log(`run-driver.smoke: ${ok} passed, ${fail} failed`);
 if (ok + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${ok + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

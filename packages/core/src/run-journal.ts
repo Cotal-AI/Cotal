@@ -497,13 +497,7 @@ export async function replayRunJournal(
       await dropReplayConsumer(jsm, stream, durable).catch(() => {});
       throw e;
     }
-    try {
-      await dropReplayConsumer(jsm, stream, durable);
-    } catch (e) {
-      // A removal that got no answer takes nothing from a journal that was read whole. The next replay of this
-      // name removes what it left, above, or the server does once it is idle. A refusal is still raised.
-      if (!(e instanceof TimeoutError)) throw e;
-    }
+    await dropReplayConsumer(jsm, stream, durable);
     return replay;
   });
 }
@@ -543,19 +537,20 @@ async function readReplay(
   // A pull may still be opening when the reading ends, so it is stopped once it is open.
   let over: { error?: Error } | undefined;
   const stopAll = (error?: Error) => { over ??= { error }; for (const iter of open) iter.stop(error); };
-  // Only silence ends a read that is not whole. The client stops watching for missed heartbeats while its
-  // connection is down, so a pull that began on a link that then dropped would wait for as long as the
-  // outage lasts. The time starts again with every new record of this read, so a slow link that delivers may
-  // take longer, and a run that goes on appending does not keep a read alive.
-  // Where the broker has nothing left and every delivery it made was of a record that came here, what is not
-  // here is gone, and the numbering check below says which. A delivery to another reader leaves that open.
+  // Only silence ends a read that is not whole, once the broker has said what it delivered or has not
+  // answered. The client stops watching for missed heartbeats while its connection is down, so a pull that
+  // began on a link that then dropped would wait for as long as the outage lasts. The time starts again with
+  // every new record of this read, so a slow link that delivers may take longer, and a run that goes on
+  // appending does not keep a read alive.
+  // Where the broker has nothing left and had made no delivery but those that had come here before it was
+  // asked, a counted record that is not here is gone. The checks below say so, and which one where the records
+  // that came show it. A delivery to another reader, or one on its way, leaves it open.
   // Where a hole is proven all the same, the read says so. Which record is gone may not be known.
   const silent = async (): Promise<void> => {
-    const had = stored.size;
+    const had = stored.size, seen = [...deliveries.values()].reduce((sum, times) => sum + times, 0);
     const info = had > 0 ? await consumer.info().catch(() => undefined) : undefined;
     // A record that came meanwhile has started the time again.
     if (stored.size > had) return;
-    const seen = [...deliveries.values()].reduce((sum, times) => sum + times, 0);
     if (info?.num_pending === 0 && info.delivered.consumer_seq === seen) return stopAll();
     stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError());
   };
