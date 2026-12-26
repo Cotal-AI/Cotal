@@ -40,6 +40,7 @@ import {
 } from "@cotal-ai/workspace";
 import { authorizeNamedControl } from "./authorize.js";
 import { controlSessionBy } from "./control-session.js";
+import { decideFullAccess } from "./full-access.js";
 import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
@@ -356,6 +357,8 @@ export async function renewSleepingStaticCredIfNeeded(
 
 export interface WokenLaunchDeps {
   m: Manager;
+  /** Who asked for this wake. The agent's first start says nothing about it. */
+  caller: EpCaller | undefined;
   config: Readonly<ManagerConfig>;
   state: ManagerStartState;
   parts: ManagerParts;
@@ -554,6 +557,7 @@ async function resolveWakeLaunchSpec(
   };
   // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
   const consent = decideLaunchConsent(launchOpts);
+  consent.opts.fullAccess = await decideFullAccess(deps.m, connector, consent.opts, { caller: deps.caller });
   const spec = await connector.buildLaunch(consent.opts);
   return { ok: true as const, connector, runtime, launchOpts: consent.opts, consentEnv: consent.env, spec, retainedSession, config };
 }

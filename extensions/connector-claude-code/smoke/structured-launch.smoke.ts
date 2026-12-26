@@ -6,13 +6,13 @@
  * Run: pnpm smoke:claude-structured-launch
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
-import { claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv } from "../src/structured-launch.js";
+import { claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv } from "../src/structured-launch.js";
 import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusal } from "../src/structured-transport.js";
 
 if (process.platform === "darwin") skipSuite("Claude Code runs without its terminal on Linux and Windows only");
@@ -173,7 +173,60 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       check("a managed seat on Windows is structured and asks for Auto when its launch says neither", unsaid.permissionMode === "auto" && unsaid.args.includes("stdio"), unsaid);
     }
     check("a launch that names only structured asks for the mode that asks", planOf({}).plan.permissionMode === "default" && planOf({ askPermissions: true }).plan.permissionMode === "default");
-    check("structured seat refuses to accept Full access for the person", /accept Full access yourself/.test(refusal(option("bypassPermissions"))));
+    // Full access. The Manager decides whether a launch may have it, and the launch carries that decision.
+    const full = option("bypassPermissions"), given = { ...full, fullAccess: true };
+    check("a launch without a terminal is refused Full access unless the Manager gave it", /hasn't allowed Full access for this launch/.test(refusal(full)), refusal(full));
+    check("an option the launch brings itself does not give it", refusal({ launchOptions: { ...full.launchOptions, fullAccess: true } }) !== "" && /hasn't allowed Full access/.test(refusal({ ...full, fixedOptions: { "permission-mode": ["bypassPermissions"] } })));
+    check("with it, Claude starts in that mode and in no other one", refusal(given) === "" && planOf(given).plan.permissionMode === "bypassPermissions" && valueOf(planOf(given).plan, "--permission-mode") === "bypassPermissions" && planOf(given).plan.permissionFallback === undefined, refusal(given));
+    check("and a launch in another mode stays in that one", planOf({ ...option("auto"), fullAccess: true }).plan.permissionMode === "auto");
+    const needs = (launchOptions: Record<string, unknown>, managed = true): boolean => claudeNeedsFullAccess({ launchOptions, ...(managed ? { cwd } : {}) });
+    check("only a launch without a terminal in that mode needs the Manager's decision",
+      needs(full.launchOptions) && !needs(option("auto").launchOptions) && !needs({}) && !needs({ "seat-mode": "interactive", "permission-mode": "bypassPermissions" }) &&
+      needs({ "permission-mode": "bypassPermissions" }) === windows && !needs({ "permission-mode": "bypassPermissions" }, false) && claudeConnector.needsFullAccess === claudeNeedsFullAccess);
+    const windowsNeeds = (carried: boolean): boolean => claudeNeedsFullAccess({ cwd, launchOptions: { "permission-mode": "bypassPermissions" }, ...(carried ? { carried: { transcript: join(cwd, "session.jsonl"), cwd } } : {}) }, "win32");
+    check("on Windows a carried conversation opens in a terminal, so it needs none", windowsNeeds(false) && !windowsNeeds(true));
+    {
+      // A folder nobody accepted. Claude starts there without the folder's settings, so its limits would be missing.
+      const limited = repository(join(cwd, "limited")), sub = join(limited, "packages", "one"), dir = join(limited, ".claude"), said = /limit what an agent may do/;
+      for (const folder of [sub, dir]) mkdirSync(folder, { recursive: true });
+      const holds = (value: unknown, name = "settings.json"): void => { rmSync(dir, { recursive: true, force: true }); mkdirSync(dir); writeFileSync(join(dir, name), typeof value === "string" ? value : JSON.stringify(value)); };
+      const at = (folder: string): string => refusal({ ...given, cwd: folder });
+      check("control: a new folder without settings of its own starts with Full access", at(limited) === "" && at(sub) === "", [at(limited), at(sub)]);
+      const limits: [string, unknown, string?][] = [["a deny rule", { permissions: { deny: ["Bash(rm *)"] } }], ["an ask rule", { permissions: { ask: ["Bash"] } }], ["its own local deny rule", { permissions: { deny: ["WebFetch"] } }, "settings.local.json"],
+        ["a ban on that mode", { permissions: { disableBypassPermissionsMode: "disable" } }], ["settings that can't be read", "{ not json"], ["rules of another shape", { permissions: ["odd"] }]];
+      for (const [what, value, name] of limits) {
+        holds(value, name);
+        check(`a folder nobody accepted is refused Full access over ${what}, from a folder inside it too`, said.test(at(limited)) && said.test(at(sub)), [at(limited), at(sub)]);
+      }
+      check("and it still starts in a mode that asks", refusal({ ...option("auto"), cwd: limited }) === "");
+      for (const [what, value] of [["other settings", { model: "opus", env: {} }], ["empty lists and only allow rules", { permissions: { deny: [], ask: [], allow: ["Bash(ls *)"] } }]] as const) {
+        holds(value);
+        check(`${what} limit nothing`, at(limited) === "", at(limited));
+      }
+      holds({ permissions: { deny: ["Bash(rm *)"] } });
+      const profile = readFileSync(join(cwd, ".claude.json"), "utf8");
+      record(answers(limited));
+      check("an accepted folder starts with its limits, so it is not refused", at(limited) === "" && planOf({ ...given, cwd: limited }).plan.folderSettings === undefined, at(limited));
+      record(profile);
+      // The settings found on the way up can be the person's own.
+      const kept = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = dir;
+      const named = join(cwd, "own-settings"), otherCase = [...dir].map((letter) => letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase()).join("");
+      symlinkSync(dir, named, "junction");
+      try {
+        check("the person's own settings are no limit of the folder, because every start has them", at(limited) === "", at(limited));
+        process.env.CLAUDE_CONFIG_DIR = named;
+        check("and neither are they when the profile names them through a link", at(limited) === "", at(limited));
+        if (windows) {
+          process.env.CLAUDE_CONFIG_DIR = otherCase;
+          check("or in another letter case on Windows", at(limited) === "", at(limited));
+        }
+        // Claude Code reads this one only in its own folder, so a start without the folder's settings leaves it out.
+        holds({ permissions: { deny: ["Bash(rm *)"] } }, "settings.local.json");
+        process.env.CLAUDE_CONFIG_DIR = dir;
+        check("a settings.local.json beside them is still a limit", said.test(at(limited)), at(limited));
+      } finally { process.env.CLAUDE_CONFIG_DIR = kept; }
+    }
     check("structured seat refuses a mode it does not know, by the ones it does", /default, acceptEdits, auto, plan/.test(refusal(option("dontAsk"))), refusal(option("dontAsk")));
     check("only a launch that says nothing about the mode may start in another one", [option("auto"), option("default"), { askPermissions: true }].every((opts) => planOf(opts).plan.permissionFallback === undefined));
     if (windows) {
@@ -235,6 +288,8 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     check("a launch nobody chose a mode for may start in Ask where Claude does not offer Auto, and in no other mode",
       structuredHandshakeRefusal(reply, "auto", "default") === undefined && /permission-mode check/.test(structuredHandshakeRefusal(reply, "auto") ?? "")
       && /permission-mode check/.test(structuredHandshakeRefusal({ ...reply, current_permission_mode: "acceptEdits" }, "auto", "default") ?? ""));
+    check("a seat with Full access is refused where Claude does not confirm it, as under a company policy",
+      structuredHandshakeRefusal({ ...reply, current_permission_mode: "bypassPermissions" }, "bypassPermissions") === undefined && /permission-mode check/.test(failed({}, "bypassPermissions")));
     const init = { type: "system", subtype: "init", session_id: "s", cwd: "/w", claude_code_version: "2.1.348" };
     const session = { threadId: "s", cwd: "/w" };
     check("an init frame of this session on 2.1.348 passes", structuredInitFrameRefusal(init, session) === undefined);
