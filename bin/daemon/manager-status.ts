@@ -39,9 +39,17 @@ export function installableApplications({ connectors = [] }: Pick<HostedManager,
 /** What setup says last on a computer where no agent app runs yet. */
 export const noAgentAppYet = (apps: readonly string[]): string => `no agent app runs here yet; install ${apps.join(" or ") || "one"} and make sure it runs in this terminal, then run the same setup command again`;
 
-/** Start a Manager that waits for its next try now, as its timer would. Undefined where none waits. */
+/** A start that takes itself off its host when it ends, and only itself. */
+export function ownStart(l: Live, start: Promise<HostedManager>): Promise<HostedManager> {
+  const own: Promise<HostedManager> = start.finally(() => { if (l.starting === own) l.starting = undefined; });
+  return own;
+}
+
+/** Start a Manager that waits for its next try now, as its timer would. Where its timer or another request was first, this is the start
+ *  they began. Undefined where there is neither, as in a space that was turned off meanwhile. */
 export function startWaitingHost(l: Live | undefined, launch: (l: Live) => Promise<HostedManager>): Promise<HostedManager> | undefined {
-  if (!l?.timer || l.retryAt === undefined || l.stopping || l.view.state !== "restarting") return undefined;
+  if (!l || l.stopping) return undefined;
+  if (l.starting || !l.timer || l.retryAt === undefined || l.view.state !== "restarting") return l.starting;
   clearTimeout(l.timer);
   l.timer = undefined;
   return l.starting = launch(l);
@@ -58,11 +66,12 @@ export function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;
 }
 
-export function hostedManagerStatus(space: string, view: HostedManager, current: Live | undefined, home: string, startupFailure: (space: string) => ManagerStartFailureCode | undefined, command: (text: string) => string): HostedManager {
+/** `held`: an update or another change of the service lets nothing start now, so nobody can say when the next try is. */
+export function hostedManagerStatus(space: string, view: HostedManager, current: Live | undefined, home: string, startupFailure: (space: string) => ManagerStartFailureCode | undefined, command: (text: string) => string, held = false): HostedManager {
   const starting = view.state === "starting" || view.state === "restarting" ? current : undefined;
   const retried = starting?.exits;
   const wait = starting?.stopping ? undefined : starting?.unitUnconfirmedSince;
   const code = view.state === "refused" ? startupFailure(space) : retried?.code;
   const target = code === "update-pending" ? current?.deferredWindowsTarget : undefined;
-  return { ...view, ...(wait !== undefined ? { unitUnconfirmedSince: wait } : {}), ...(view.state === "starting" && accessUnconfirmed(current) ? { accessObservation: SPACE_ACCESS_UNCONFIRMED } : {}), hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(retried ? { exitsInARow: retried.count } : {}), ...(starting?.timer && starting.retryAt !== undefined ? { nextTryAt: new Date(starting.retryAt).toISOString() } : {}), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
+  return { ...view, ...(wait !== undefined ? { unitUnconfirmedSince: wait } : {}), ...(view.state === "starting" && accessUnconfirmed(current) ? { accessObservation: SPACE_ACCESS_UNCONFIRMED } : {}), hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(retried ? { exitsInARow: retried.count } : {}), ...(!held && starting?.timer && starting.retryAt !== undefined ? { nextTryAt: new Date(starting.retryAt).toISOString() } : {}), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
 }

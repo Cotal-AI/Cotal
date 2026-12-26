@@ -8,8 +8,24 @@ import { globalConfigDir } from "@cotal-ai/core";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { recordMesh } from "@cotal-ai/workspace";
 import { createHostedManagers, daemonManagerRoot } from "../daemon/manager.js";
+import { ManagerStartProgress } from "../daemon/manager-start-progress.js";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
 privateUserHome();
+
+// A line that is no progress changes nothing of what the status says: not the part, and not how far it is.
+{
+  const progress = new ManagerStartProgress();
+  const says = (line: string) => { const counted = progress.line(line), { step, done, total } = progress.status(); return [counted, step, done, total]; };
+  const checking = "manager registration: verifying 9 contract artifacts and publishing any that are missing";
+  const read = (done: number | string, total: number | string) => `manager registration: read ${done} of ${total} retained credential rows`;
+  assert.deepEqual(says(checking), [true, "checking", undefined, undefined]);
+  assert.deepEqual(says(read(5000, 22_000)), [true, "clearing", 5000, 22_000]);
+  for (const line of [checking, read(100, 22_000), read(5000, 22_000), read(23_000, 22_000), read("9".repeat(400), "9".repeat(400))])
+    assert.deepEqual(says(line), [false, "clearing", 5000, 22_000], line.slice(0, 80));
+  assert.deepEqual(says(read(5100, 22_000)), [true, "clearing", 5100, 22_000]);
+  progress.seal();
+  assert.deepEqual(says(read(5200, 22_000)), [false, "clearing", 5100, 22_000], "nor does one that comes after the start has ended");
+}
 
 const home = mkdtempSync(join(tmpdir(), "manager-progress-"));
 const space = "startup-progress";
@@ -65,6 +81,9 @@ try {
   while (!managers.hasLiveChild(space) && performance.now() - created < 15_000) await pause(50);
   const { pid } = managers.status(space);
   assert.ok(pid, "the real hosted Manager child started");
+  while (!managers.status(repeated).startup?.lastLine && performance.now() - created < 60_000) await pause(50);
+  const { state: repeatedState, startup: repeatedStartup } = managers.status(repeated);
+  assert.deepEqual([repeatedState, repeatedStartup?.lastLine, repeatedStartup?.step], ["starting", "manager startup: binding the service endpoint", undefined], "a line that belongs to no part names none");
   const observed = await Promise.race([launched.then(view => ({ view, completed: true })),
     pause(96_000, undefined, { ref: false }).then(() => ({ view: managers.status(space), completed: false }))]);
   const log = readFileSync(join(daemonManagerRoot(space, home), "manager.log"), "utf8");
@@ -87,7 +106,6 @@ try {
   const { step, done, total, startedAt, lastLine } = readingView.startup!;
   assert.deepEqual([step, total, lastLine?.includes(` read ${done} of `)], ["clearing", 22162, true], "the status says which part of the start this is, and how far it is");
   assert.ok(Math.abs(Date.now() - Date.parse(startedAt!) - readingView.startup!.elapsedSeconds * 1000) < 3_000, "and when this attempt began");
-  assert.equal(managers.status(repeated).startup?.step, undefined, "a line that belongs to no part names none");
   assert.equal(readingView.nextTryAt, undefined, "nothing waits while it starts");
   const quietAt = performance.now();
   writeFileSync(quiet, "done");

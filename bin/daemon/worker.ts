@@ -382,8 +382,9 @@ function workerRequests(deps: WorkerRequestDependencies) {
         return undefined;
       };
       // One that only waits for its next try has its place already. The queue can be held for as long as another space takes to connect.
+      // The space can be turned off before this one is admitted. Then it starts nothing and says how the space stands.
       managerResult(() => req.op === "manager-start" ? managers.status(req.space).nextTryAt !== undefined
-        ? admitted(() => managers.startWaiting(req.space) ?? reconciler.serial(() => managers.start(req.space)))
+        ? admitted(() => managers.startWaiting(req.space) ?? managers.status(req.space))
         : reconciler.serial(() => admitted(() => {
           clearCompletedLocalWithdrawal(machineHome, req.space);
           return managers.start(req.space);

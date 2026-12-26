@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
-import { accessUnconfirmed, childIsLive, endHostedStart, hostedManagerStatus, startWaitingHost } from "./manager-status.js";
+import { accessUnconfirmed, childIsLive, endHostedStart, hostedManagerStatus, ownStart, startWaitingHost } from "./manager-status.js";
 import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
@@ -696,7 +696,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     notify();
     return l.view;
   };
-  const status = (space: string): HostedManager => hostedManagerStatus(space, rawStatus(space), live.get(space), home, startupFailure, command);
+  const status = (space: string): HostedManager => hostedManagerStatus(space, rawStatus(space), live.get(space), home, startupFailure, command, closed || generationPending);
   const cleanupRemedy = (space: string, instanceId: string | undefined, idpUrl?: string): string => cleanupRemedyForSpace(home, space, instanceId, idpUrl);
   const rawStatus = (space: string): HostedManager => {
     const current = live.get(space);
@@ -935,7 +935,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (l.view.state !== "refused" && !l.child) schedule(l);
     throw error;
   };
-  const tryLaunch = (l: Live): Promise<HostedManager> => launch(l).catch((error: unknown) => launchFailed(l, error)).finally(() => { l.starting = undefined; });
+  const tryLaunch = (l: Live): Promise<HostedManager> => ownStart(l, launch(l).catch((error: unknown) => launchFailed(l, error)));
   async function launch(l: Live): Promise<HostedManager> {
     const space = l.view.space;
     if (closed || generationPending || l.stopping) return l.view;
@@ -1292,7 +1292,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     verifyHandoff: () => verifyHostedHandoff(live, blockedUnits, process.platform === "linux" && independentUnits ? { paths: independentUnits, home } : undefined),
     holdHandoffSeats: () => holdRetainedSeats(live, generationAttempts, generationCall, retries),
     releaseHandoffSeats: () => releaseRetainedSeats(live, generationAttempts, generationCall, retries),
-    startWaiting: (space: string) => startWaitingHost(live.get(space), tryLaunch)?.then(() => status(space)),
+    startWaiting(space: string) { if (closed || generationPending) throw generationPendingRefusal(space); return startWaitingHost(live.get(space), tryLaunch)?.then(() => status(space)); },
     endStart: (space: string) => endHostedStart(live.get(space), stopChild), start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),

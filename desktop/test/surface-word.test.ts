@@ -59,7 +59,7 @@ const HOSTS: HostCase[] = [
   connecting("joining", "Connecting. Almost there…"),
   connecting("resuming", "Connecting. Picking up earlier work (50%)…", { done: 1, total: 2 }),
   connecting("a part of a newer service", "Connecting…"),
-  { name: "it sets up its agent apps first", host: starts({ startup: undefined, observedAt: at(-1_000), startupPhase: { phase: "seed-repair", startedAt: at(-5_000) } }), word: "Reconnecting", text: "Connecting. Setting up your agent apps…", since: -5_000 },
+  { name: "it sets up its agent apps first, and last answered long ago", host: starts({ startup: undefined, observedAt: at(-120_000), startupPhase: { phase: "seed-repair", startedAt: at(-5_000) } }), word: "Reconnecting", text: "Connecting. Setting up your agent apps…", since: -5_000 },
   { name: "it tries again", host: starts({ exitsInARow: 1, startup: { progress: 1, elapsedSeconds: 1, startedAt: at(-1_000), step: "asking" } }), word: "Reconnecting", text: "Trying again. Asking the space to let this computer in…", since: -1_000 },
   { name: "it waits for its next try", host: waits(), word: "Reconnecting", text: "It didn't connect.", label: "Try now", retryAt: 20_000 },
   { name: "it waits for a space that didn't answer", host: waits({ startupFailure: "space-unavailable" }), word: "Reconnecting", text: "The space didn't answer.", label: "Try now", retryAt: 20_000 },

@@ -272,14 +272,16 @@ export class Spaces extends Store<SpacesState> {
     void this.askRemove(row);
   }
 
-  /** Turn a space off here. Where agents stop with it, or nobody can say whether any do, the person is asked first. `again` is for one whose
-   *  end nobody saw: it looks whether there is still something to turn off, and asks in any case before it is sent once more. */
-  async askRemove(row: Named, again = false): Promise<void> {
-    const { space, label } = row;
+  /** Turn a space off here. Where agents stop with it, or nobody can say whether any do, the person is asked first. After one whose end
+   *  nobody saw, it looks whether there is still something to turn off, and asks in any case before it is sent once more. */
+  async askRemove(row: Named, failed = false): Promise<void> {
+    const { space, label } = row, again = failed || this.get().attempts[space]?.kind === "remove";
     let idle: DisconnectReview | undefined;
     await this.app.operations.run(spaceKey(space), { label: REMOVAL_QUESTION.checking, failure: `${label} wasn't turned off`, turns: "off" }, async ({ signal }) => {
       if (again) { const now = await this.reread(space, signal); if (!now || !this.removable(now)) return; }
       const review = await this.disconnectReview(space, signal);
+      // The answer can come after the person took it back.
+      signal.throwIfAborted();
       if (!again && review.agents?.length === 0) idle = review; else this.review(row, review);
     });
     if (idle) await this.takeOff(row, idle);
@@ -385,9 +387,9 @@ export class Spaces extends Store<SpacesState> {
       const { state, reason, startupFailure } = await Promise.race([answer, seen()]);
       await this.service.read();
       if (runs({ state })) return;
-      // The row has a button of its own for most of what can be missing.
-      const fix = this.now(space)?.fix;
-      if (fix && fix.action !== "start" && fix.action !== "check") return;
+      // It was turned off meanwhile, or the row has a button of its own, as for most of what can be missing.
+      const now = this.now(space), fix = now?.fix;
+      if (!now || now.group === "other" || fix && fix.action !== "start" && fix.action !== "check") return;
       throw startupFailure === "sign-in-required" ? new DaemonRefusal("NOT_SIGNED_IN", "This computer is not signed in.") : new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? reason : "");
     });
   }

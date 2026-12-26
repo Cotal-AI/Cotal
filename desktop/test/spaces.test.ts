@@ -332,6 +332,17 @@ test("a space where no agent runs is turned off without a question, and an agent
   assert.deepEqual([it.sent("service-disconnect").length, spaces.get().questions, it.state("space:acme"), row(it, "acme").group, row(it, "acme").text], [2, {}, undefined, "other", "Off. No agent can run here."]);
 });
 
+for (const [way, ...agents] of [["Cancel"], ["the switch"], ["Cancel", "writer"]] as const) test(`a space stays on when the person takes it back while Cotal checks for ${agents.length} running agents, also when the answer is there already: ${way}`, async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  it.replies["service-disconnect-review"] = () => {
+    if (way === "Cancel") operations.end("space:acme"); else spaces.turn(row(it, "acme"), true);
+    return review(...agents);
+  };
+  spaces.turn(row(it, "acme"), false);
+  await settle();
+  assert.deepEqual([it.sent("service-disconnect-review").length, it.sent("service-disconnect"), spaces.get().questions, it.state("space:acme"), row(it, "acme").word], [1, [], {}, undefined, "Working"]);
+});
+
 test("where nobody can say which agents run, the person is asked", async context => {
   const it = await open(context), { spaces } = it.app;
   it.replies["service-disconnect-review"] = { ...review(), agents: null };
@@ -366,15 +377,12 @@ test("the switch takes back what it started, and ends a start that goes on by it
   assert.deepEqual([spaces.get().questions.acme?.kind, it.state("space:acme"), it.last("manager-start").answered], ["remove", undefined, false]);
 });
 
-test("a removal that could not be confirmed is never shown as done", async context => {
-  const it = await open(context), { spaces } = it.app;
+for (const state of ["unavailable", "refused", "local-state-error", "removed"]) test(`a removal that could not be confirmed is never shown as done: ${state}`, async context => {
+  const it = await open(context);
   it.replies["service-disconnect-review"] = review();
-  for (const state of ["unavailable", "refused", "local-state-error", "removed"]) {
-    it.replies["service-disconnect"] = { state };
-    await spaces.askRemove(row(it, "acme"));
-    assert.equal(it.state("space:acme"), "failed", state);
-    it.app.operations.dismiss("space:acme");
-  }
+  it.replies["service-disconnect"] = { state };
+  await it.app.spaces.askRemove(row(it, "acme"));
+  assert.equal(it.state("space:acme"), "failed");
 });
 
 test("the button on a removal nobody saw the end of looks first, and asks again before it removes anything", async context => {
@@ -395,6 +403,28 @@ test("the button on a removal nobody saw the end of looks first, and asks again 
   operations.again("space:acme");
   await settle();
   assert.deepEqual([it.state("space:acme"), spaces.get().questions.acme, it.sent("service-disconnect-review").length], [undefined, undefined, 2], "it is gone, so there is nothing to ask");
+});
+
+test("after a removal nobody saw the end of, the switch asks as well, also when its message was closed and no agent runs", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  it.replies["service-disconnect-review"] = review();
+  it.replies["service-disconnect"] = { state: "unavailable" };
+  spaces.turn(row(it, "acme"), false);
+  await settle();
+  assert.deepEqual([it.sent("service-disconnect").length, failure(it, "acme")], [1, ["failed", "OPERATION_UNKNOWN"]]);
+  operations.dismiss("space:acme");
+  spaces.turn(row(it, "acme"), false);
+  await settle();
+  assert.deepEqual([it.sent("service-disconnect").length, spaces.get().questions.acme?.kind], [1, "remove"], "it asks before it is sent once more");
+  await spaces.remove(row(it, "acme"));
+  assert.equal(it.sent("service-disconnect").length, 2);
+});
+
+test("a space that was turned off while Try now was on its way is not a failure", async context => {
+  const it = await open(context), { spaces } = it.app;
+  it.replies["manager-start"] = () => { it.status = working({ account: account([connected("acme", OFF)]), managers: [] }); return { space: "acme", state: "stopped", restarts: 0 }; };
+  await spaces.start(row(it, "acme"));
+  assert.deepEqual([it.state("space:acme"), row(it, "acme").text], [undefined, "Off. No agent can run here."]);
 });
 
 test("a removal that wasn't confirmed stays in review until the service shows that nothing is left", async context => {

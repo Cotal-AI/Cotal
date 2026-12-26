@@ -40,11 +40,16 @@ export class ManagerStartProgress {
   }
 
   line(line: string): boolean {
-    if (this.sealed) return false;
+    if (this.sealed || !this.counts(line)) return false;
     for (const [step, pattern] of steps) {
       const match = pattern.exec(line);
       if (match) this.at = { step, ...(match[1] === undefined ? {} : { done: Number(match[1]), total: Number(match[2]) }) };
     }
+    return true;
+  }
+
+  /** Whether a line is progress. A repeated line, a count that doesn't rise and one that can't be right are none. */
+  private counts(line: string): boolean {
     for (const [kind, pattern] of completedWork.entries()) {
       const match = pattern.exec(line);
       if (!match) continue;

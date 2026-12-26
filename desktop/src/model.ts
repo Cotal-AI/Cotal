@@ -115,7 +115,7 @@ export function hostView(host: Host, now: number): SpaceView {
     if (host.accessObservation === SPACE_ACCESS_UNCONFIRMED) return { word: "Reconnecting", text: ROW_COPY.spaceAccessUnconfirmed };
     const slow = time(host.unitUnconfirmedSince), quiet = time(host.observedAt);
     if (slow !== undefined && now - slow >= SLOW_SYSTEM_MS) return { word: "Reconnecting", text: ROW_COPY.slowSystem, since: slow };
-    if (state === "starting" && startup === undefined && quiet !== undefined && now - quiet >= START_BOUND_MS) return needs("start", "Try again", ROW_COPY.silent);
+    if (state === "starting" && startup === undefined && repair === undefined && quiet !== undefined && now - quiet >= START_BOUND_MS) return needs("start", "Try again", ROW_COPY.silent);
     const since = time(repair?.startedAt) ?? time(startup?.startedAt);
     return { word: "Reconnecting", text: connectingCopy(repair ? "apps" : startup?.step, startup?.done, startup?.total, failed > 0), ...(since === undefined ? {} : { since }) };
   }
