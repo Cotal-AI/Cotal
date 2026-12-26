@@ -32,7 +32,8 @@ impl SetupMutex {
     }
 }
 
-/// Runs setup's last step in the background if only that is missing, and says whether it does. Call it before anything reads setup's result.
+/// Runs setup's last step in the background if only that is missing, and says whether it does. Call it before anything reads setup's
+/// result or starts something from the installed files: from here on the mutex keeps the window from that until the step is over.
 pub fn begin(app: &tauri::AppHandle) -> bool {
     let version = app.package_info().version.to_string();
     let Some(directory) = std::env::current_exe().ok().and_then(|executable| executable.parent().map(Path::to_path_buf)) else { return false };
@@ -55,8 +56,8 @@ pub fn begin(app: &tauri::AppHandle) -> bool {
     true
 }
 
-/// True when the step got to its end. Its exit code doesn't tell: what ends a program can give it a 0. The step removes the handover once
-/// the service is back, and then writes its result.
+/// True when setup is over: the step wrote that the service is back, or only slow to start, and the handover is gone. Its exit code doesn't
+/// tell, because what ends a program can give it a 0. A refusal writes its result too.
 fn run(directory: &Path, folder: &str, version: &str) -> bool {
     let child = Command::new(directory.join(format!("{}.exe", crate::NODE_SIDECAR)))
         .arg(directory.join("setup").join("service-update.mjs"))
@@ -76,6 +77,7 @@ fn run(directory: &Path, folder: &str, version: &str) -> bool {
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < end { std::thread::sleep(Duration::from_millis(200)); }
     let _ = job.terminate();
     while !job.empty() { std::thread::sleep(Duration::from_millis(25)); }
-    let result = std::env::var_os("LOCALAPPDATA").is_some_and(|local| Path::new(&local).join("CotalSetup").join("result.json").is_file());
-    result && matches!(crate::setup_state::handover(directory), Ok(None))
+    let result = std::env::var_os("LOCALAPPDATA").and_then(|local| std::fs::read(Path::new(&local).join("CotalSetup").join("result.json")).ok());
+    let result = result.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    result.is_some_and(|result| matches!(result["code"].as_u64(), Some(0 | 23))) && matches!(crate::setup_state::handover(directory), Ok(None))
 }

@@ -134,6 +134,11 @@ test('the installed app carries the last step of setup, and gives it as long as 
   assert.ok(finish.includes('w!("Local\\\\CotalDesktopSetup")') && readText('hooks.nsh').includes('w "Local\\CotalDesktopSetup"'), 'both hold the same mutex');
   const app = readText('../src/app.rs'), setup = app.indexOf('.setup(|app| {'), begin = app.indexOf('crate::setup_finish::begin(', setup);
   assert.ok(setup > 0 && begin > setup && begin < app.indexOf('crate::updater::load(', setup), 'before the updater reads the result');
+  const taken = finish.indexOf('SetupMutex::take()'), away = finish.indexOf('std::thread::spawn(');
+  assert.ok(taken > 0 && away > taken, 'the mutex is held before the window goes on');
+  const helper = readText('service-update.mjs'), body = helper.slice(helper.indexOf('async function finish('), helper.indexOf("\ntry {\n  if (mode === 'drain')"));
+  const reopened = body.indexOf("if (!rollback && state.phase === 'ready') { state.phase = 'copying'; write(stateFile, state); }"), looked = body.search(/task\(|join\(root/);
+  assert.ok(reopened > 0 && looked > reopened, 'files that an earlier run checked are closed again before anything about them is read');
 });
 test('setup owns task suppression without task termination and persists caller-readable results', () => {
   const hooks = readText('hooks.nsh');
@@ -178,8 +183,8 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.match(helper, /rmSync\(stateFile\);\n    outcome\(23/);
   assert.doesNotMatch(helper, /outcome\(0,.*'prepared'/);
   const app = readText('../src/app.rs');
-  assert.ok(app.indexOf('setup_state::interrupted') < app.indexOf('.sidecar(NODE_SIDECAR)'));
-  assert.match(app, /SETUP_INTERRUPTED/);
+  const closed = app.indexOf('setup_state::closed(');
+  assert.ok(closed > 0 && closed < app.indexOf('.sidecar(NODE_SIDECAR)'), 'an unfinished setup is looked for before the runtime starts');
   const roots = helper.indexOf('// GUI launchers and their bounded bridge children');
   assert.ok(roots < helper.indexOf('  let changed;', roots));
   assert.match(task, /\$state.targetVersion=\$env:COTAL_SETUP_VERSION/);

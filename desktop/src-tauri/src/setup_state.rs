@@ -78,6 +78,8 @@ pub fn read_handover(bytes: &[u8]) -> Result<Handover, String> {
 }
 
 /// The handover of the installation in this folder. None where setup finished, or where another installation's setup did not.
+#[cfg(not(windows))]
+pub fn handover(_install: &Path) -> Result<Option<Handover>, String> { Ok(None) }
 #[cfg(windows)]
 pub fn handover(install: &Path) -> Result<Option<Handover>, String> {
     let local = std::env::var_os("LOCALAPPDATA").ok_or("The Windows application data directory is unavailable.")?;
@@ -93,11 +95,13 @@ pub fn handover(install: &Path) -> Result<Option<Handover>, String> {
     Ok(recorded.to_string_lossy().eq_ignore_ascii_case(&installed.to_string_lossy()).then_some(handover))
 }
 
-pub fn interrupted(install: &Path) -> Result<bool, String> {
-    #[cfg(not(windows))]
-    { let _ = install; Ok(false) }
-    #[cfg(windows)]
-    { Ok(handover(install)?.is_some_and(|handover| !handover.ready)) }
+pub fn interrupted(install: &Path) -> Result<bool, String> { Ok(handover(install)?.is_some_and(|handover| !handover.ready)) }
+
+/// Why the window may start nothing from the installed files now, as the code of its refusal. While a setup or its last step runs, that
+/// holds for files that an earlier run had checked too, because they are being checked again.
+pub fn closed(running: bool, handover: Result<Option<Handover>, String>) -> Option<&'static str> {
+    let ready = match handover { Ok(None) => return None, Ok(Some(handover)) => handover.ready, Err(_) => false };
+    if running { Some("SETUP_RUNNING") } else if ready { None } else { Some("SETUP_INTERRUPTED") }
 }
 
 #[cfg(test)]
@@ -110,6 +114,18 @@ mod tests {
         assert_eq!(mutex_from_open(Some(2)), SetupMutex::Absent);
         // Access denied, invalid name, and anything else: the check could not tell.
         for code in [5, 123, 6, 0, 1] { assert_eq!(mutex_from_open(Some(code)), SetupMutex::Unknown, "code {code}"); }
+    }
+
+    #[test]
+    fn nothing_starts_from_the_files_while_a_setup_runs_or_after_one_that_did_not_check_them() {
+        let handover = |ready| Ok(Some(Handover { folder: r"C:\Cotal".into(), ready, target: None }));
+        for running in [false, true] { assert_eq!(closed(running, Ok(None)), None, "no setup of this installation is open"); }
+        assert_eq!(closed(true, handover(true)), Some("SETUP_RUNNING"), "checked by an earlier run, and checked again now");
+        assert_eq!(closed(true, handover(false)), Some("SETUP_RUNNING"));
+        assert_eq!(closed(true, Err("unreadable".into())), Some("SETUP_RUNNING"));
+        assert_eq!(closed(false, handover(true)), None, "only the service may still have to start");
+        assert_eq!(closed(false, handover(false)), Some("SETUP_INTERRUPTED"));
+        assert_eq!(closed(false, Err("unreadable".into())), Some("SETUP_INTERRUPTED"));
     }
 
     #[test]
