@@ -736,7 +736,7 @@ async function disconnectWithDamagedRegistration(): Promise<void> {
   const own = mkdtempSync(join(root, "damaged-registration-"));
   process.env.COTAL_HOME = own;
   const closed: string[] = [];
-  const managers = { agents: async () => [], hasLiveChild: () => false, status: (space: string) => ({ space, state: "stopped", restarts: 0 }),
+  const managers = { agents: async () => [], hasLiveChild: () => false, endStart: async () => {}, status: (space: string) => ({ space, state: "stopped", restarts: 0 }),
     disconnect: async (space: string) => { closed.push(`manager ${space}`); } } as unknown as ReturnType<typeof createHostedManagers>;
   const services = { status: (space: string) => ({ space, state: "connected" }),
     disconnect: async (space: string) => { closed.push(`service ${space}`); return { space, state: "disconnected" }; } } as unknown as Parameters<typeof createAccountReconciler>[1];

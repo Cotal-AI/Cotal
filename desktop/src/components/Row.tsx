@@ -35,6 +35,8 @@ export interface RowProps {
   children?: ReactNode;
   /** The row's buttons while nothing runs. How something failed has its own. */
   actions?: ReactNode;
+  /** What stands at the end of the row whatever runs, such as its switch. */
+  control?: ReactNode;
   operation?: Operation;
   /** Whose sign-in a failure may ask for. */
   provider?: string;
@@ -56,7 +58,7 @@ export interface RowProps {
 const LIT_MS = 1_500;
 
 /** One thing, and what runs for it. The row shows its own progress and its own way out, and never holds up another one. */
-export function Row({ name, title, id, media, children, actions, operation, provider, space, rescue, instead, below, marked, shown, said }: RowProps) {
+export function Row({ name, title, id, media, children, actions, control, operation, provider, space, rescue, instead, below, marked, shown, said }: RowProps) {
   const ref = useRef<HTMLLIElement>(null), [lit, setLit] = useState(false);
   useKeptFocus(ref);
   useEffect(() => { if (marked) ref.current?.scrollIntoView({ block: "nearest" }); }, [marked]);
@@ -76,23 +78,35 @@ export function Row({ name, title, id, media, children, actions, operation, prov
         <div className="font-medium break-words">{title}</div>
         {running ? <Progress operation={operation} said={said} /> : children && <div className="text-muted-foreground break-words">{children}</div>}
       </div>
-      <div className="flex flex-wrap items-center gap-2 empty:hidden">{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}</div>
+      <div className="flex flex-wrap items-center gap-2 empty:hidden">{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{control}</div>
       {operation?.state === "failed" && <Failed operation={operation} provider={provider} space={space} rescue={rescue} instead={instead} />}
       {below && <div className="basis-full">{below}</div>}
     </li>
   );
 }
 
+/** How long something has gone on, once that is more than a moment. */
+export function Elapsed({ since }: { since: number }) {
+  const seconds = useSeconds(since);
+  return seconds < 3 ? null : <span aria-hidden="true" className="text-xs tabular-nums">{clock(seconds)}</span>;
+}
+
+/** When something is tried again by itself. */
+export function NextTry({ at }: { at: number }) {
+  useSeconds(0);
+  const left = Math.ceil((at - Date.now()) / 1_000);
+  return left > 0 ? <>Trying again in <span className="tabular-nums">{clock(left)}</span>.</> : <>Trying again now…</>;
+}
+
 const clock = (seconds: number): string => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 
 function Progress({ operation: { label, line, percent, startedAt, state }, said }: { operation: Operation; said?: boolean }) {
-  const seconds = useSeconds(startedAt);
   return (
     <div className="mt-0.5 text-muted-foreground">
       <div className="flex items-baseline gap-2">
         <Spinner size={14} className="translate-y-0.5" />
         <p role="status" className="min-w-0 break-words">{state === "stopping" ? "Stopping…" : said ? "" : label}{percent === undefined || said ? "" : ` ${percent}%`}</p>
-        {seconds >= 3 && <span aria-hidden="true" className="text-xs tabular-nums">{clock(seconds)}</span>}
+        <Elapsed since={startedAt} />
       </div>
       {percent !== undefined && <progress className="mt-1.5 max-w-72" max={100} value={percent} aria-label={label} />}
       {line && state !== "stopping" && <p title={line} className="mt-0.5 line-clamp-2 text-xs break-words">{line}</p>}

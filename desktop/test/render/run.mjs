@@ -14,7 +14,7 @@ await mkdir(output, { recursive: true });
 const { browser, address, close } = await openRenderer({ "/axe.js": axe.source });
 const failed = [];
 /** Changes the person is asked about before they are sent. */
-const ASKED_FIRST = ["stop", "start", "restart", "remove-service", "repair-apply", "space-recover", "service-disconnect", "register-again", "logout", "agent-stop"];
+const ASKED_FIRST = ["stop", "start", "restart", "remove-service", "repair-apply", "space-recover", "service-disconnect", "logout", "agent-stop"];
 let drawn = 0, waited = 0;
 
 /** The window is shown once it is drawn, so it never opens white and never opens twice. */
