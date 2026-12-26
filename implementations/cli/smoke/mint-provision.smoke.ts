@@ -57,7 +57,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { codeSpan } from "@cotal-ai/workspace";
+import { agentGrants, codeSpan } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { shellWord } from "../src/lib/endpoint-errors.js";
 
@@ -739,22 +739,27 @@ try {
       dropped.code === 0 && grantsWarning?.message === "the credential this replaced held read general, post general and role board, and this one holds read no channel, post no channel and no role: a replacement holds only the grants its persona file, --identity or its grant flags name, and `--allow-subscribe general --allow-publish general --role board --no-persona` names the replaced ones"
         && JSON.stringify(grantsWarning.target.replacedGrants) === JSON.stringify({ read: ["general"], post: ["general"], role: "board" }), dropped.out);
     await runMint(["acl2", ...grantFlags, "--no-expiry"]);
-    const sameGrants = await runMint(["acl2", "--replace", ...grantFlags]);
-    check("  and warns no change when its flags name the same grants", sameGrants.code === 0 && !sameGrants.out.includes("the credential this replaced held"), sameGrants.out);
+    const sameGrants = await runMint(["acl2", "--replace", ...grantFlags, "--json"]);
+    check("  and warns no change when its flags name the same grants", sameGrants.code === 0 && sameGrants.out.includes('"credential-minted"') && !sameGrants.out.includes("REPLACED_GRANTS_CHANGED"), sameGrants.out);
     // No mint flag names a deny row, so a replacement never holds the ones an owner put into the credential it replaces.
     const team = ["--allow-subscribe", "team.>", "--allow-publish", "team.>"], closed = newIdentity();
     const lift = async (label: string, flags: string[]) => {
       writeFileSync(standing(label), await mintCreds(auth, closed, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: ["team.>"], allowPublish: ["team.>"], denyPublish: ["team.private"], denySubscribe: ["team.quiet"] }), { mode: 0o600 });
       const { out, code } = await runMint([label, "--replace", ...flags, "--json"]);
       const envelope = JSON.parse(out.split("\n").find((text) => text.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code: string; message: string; target: { missingDenyRows?: unknown } }[] };
-      return { out, code, warning: envelope.warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED") };
+      const { sub, nats = {} } = credsClaims(readFileSync(standing(label), "utf8")), { read, post, role } = agentGrants(nats, SPACE);
+      // The standing file is the replacement: another key, none of the listed rows, and the grants its flags name.
+      const replaced = sub !== closed.id && !nats.pub?.deny?.some((row) => rows.pub.includes(row)) && !nats.sub?.deny?.some((row) => rows.sub.includes(row));
+      const warning = envelope.warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED");
+      return { out: `${out}\n${JSON.stringify({ replaced, read, post, role })}`, code, message: warning?.message, written: replaced && JSON.stringify(warning?.target.missingDenyRows) === JSON.stringify(rows), grants: JSON.stringify({ read, post, role }) };
     };
     const rows = { pub: [`cotal.${SPACE}.chat.local.${closed.id}.team.private`], sub: [`cotal.${SPACE}.chat.*.*.team.quiet`] };
-    const opened = `the credential this replaced denied publish to ${rows.pub[0]}, subscribe to ${rows.sub[0]}, and this one does not`;
+    const lacks = `the credential this replaced had deny rows this one does not have: publish to ${rows.pub[0]}, subscribe to ${rows.sub[0]}`;
     const lifted = await lift("deny", team), both = await lift("deny2", []);
-    check("--replace names each deny row the replacement does not hold, also when its flags name the same grants",
-      lifted.code === 0 && lifted.warning?.message === opened && JSON.stringify(lifted.warning.target.missingDenyRows) === JSON.stringify(rows), lifted.out);
-    check("  and beside the grants that changed", both.code === 0 && both.warning?.message.startsWith("the credential this replaced held read team.>, post team.> and no role, ") === true && both.warning.message.endsWith(`; ${opened}`), both.out);
+    check("--replace names each deny row the replacement does not have, also when its flags name the same grants",
+      lifted.code === 0 && lifted.message === lacks && lifted.written && lifted.grants === JSON.stringify({ read: ["team.>"], post: ["team.>"], role: null }), lifted.out);
+    check("  and beside the grants that changed", both.code === 0 && both.message?.startsWith("the credential this replaced held read team.>, post team.> and no role, ") === true && both.message.endsWith(`; ${lacks}`)
+      && both.written && both.grants === JSON.stringify({ read: [], post: [], role: null }), both.out);
     const unreplaced = await runMint(["neu", "--replace"]);
     check("--replace on a label with no standing credential mints one and warns that it replaced nothing",
       unreplaced.code === 0 && unreplaced.out.includes('! --replace found no standing credential named "neu", so this is a new standing credential and it replaced nothing') && existsSync(standing("neu")), unreplaced.out);

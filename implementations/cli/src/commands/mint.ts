@@ -138,16 +138,16 @@ const sameChannels = (a: readonly string[], b: readonly string[]) => a.length ==
 
 /** A replacement holds only the grants its persona file, --identity or grant flags name, not the replaced
  *  credential's, so grants that differ from those are named, with the flags that name the replaced ones.
- *  No flag names a deny row, so one the replacement lacks opens what it closed, and is named too. */
+ *  No flag names a deny row, so each one the replacement does not have is named too. */
 function replacedGrantsChanged(held: AgentGrants | undefined, grants: AgentGrantSummary | null, missing: ReturnType<typeof missingDenyRows>, space: string, name: string): OutputWarning[] {
   if (!held || !grants) return [];
   const same = sameChannels(held.read, grants.read) && sameChannels(held.post, grants.post) && held.role === grants.role;
-  const denied = [...missing.pub.map((row) => `publish to ${row}`), ...missing.sub.map((row) => `subscribe to ${row}`)];
-  if (same && !denied.length) return [];
+  const rows = [...missing.pub.map((row) => `publish to ${row}`), ...missing.sub.map((row) => `subscribe to ${row}`)];
+  if (same && !rows.length) return [];
   const changed = `the credential this replaced held ${grantText(held)}, and this one holds ${grantText(grants)}: a replacement holds only the grants its persona file, --identity or its grant flags name, and \`${grantMintFlags(held).trim()}\` names the replaced ones`;
-  const opened = `the credential this replaced denied ${denied.join(", ")}, and this one does not`;
-  return [{ code: "REPLACED_GRANTS_CHANGED", target: { space, name, grants: { read: grants.read, post: grants.post, role: grants.role }, replacedGrants: { read: held.read, post: held.post, role: held.role }, ...(denied.length ? { missingDenyRows: missing } : {}) },
-    message: [...(same ? [] : [changed]), ...(denied.length ? [opened] : [])].join("; ") }];
+  const lacks = `the credential this replaced had deny rows this one does not have: ${rows.join(", ")}`;
+  return [{ code: "REPLACED_GRANTS_CHANGED", target: { space, name, grants: { read: grants.read, post: grants.post, role: grants.role }, replacedGrants: { read: held.read, post: held.post, role: held.role }, ...(rows.length ? { missingDenyRows: missing } : {}) },
+    message: [...(same ? [] : [changed]), ...(rows.length ? [lacks] : [])].join("; ") }];
 }
 
 /** A replaced credential with no expiry claim is not revoked by its replacement, so any copy of it
