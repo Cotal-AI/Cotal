@@ -51,6 +51,13 @@ export class NameTaken extends Error {
   }
 }
 
+/** Refuses a second connection and names the one this conversation has. It may never have seen that id: an
+ *  interrupted `cotal_connect` finishes without a reader. Only for a host that knows which conversation asks. */
+export function alreadyConnected(who: string, { id, agent, config }: GatewayConnection): Error {
+  return new Error(`${who} already has a connection as ${JSON.stringify(agent.displayName)} in space ${JSON.stringify(config.space)}, with connection_id ${id}. ` +
+    "Use that connection_id, or pass it to cotal_disconnect before connecting again");
+}
+
 const SPACE_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** An issuer is waiting for the person to review permissions. This is not a connection or an
