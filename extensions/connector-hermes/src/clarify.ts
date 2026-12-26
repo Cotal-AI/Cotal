@@ -11,7 +11,7 @@
  * model can ask it in its reply instead.
  */
 import type { PromptContent, PromptOption } from "@cotal-ai/core";
-import { PROMPT_OPEN_MS, type Delivery, type PromptDesk, type PromptHold, type PromptVerdict } from "@cotal-ai/connector-core";
+import { PROMPT_OPEN_MS, promptTitle, type Delivery, type PromptDesk, type PromptHold, type PromptVerdict } from "@cotal-ai/connector-core";
 
 const SUBMIT: PromptOption = { id: "submit", label: "Submit", effect: "proceed", form: "required" };
 const DISMISS: PromptOption = { id: "dismiss", label: "Dismiss", effect: "cancel" };
@@ -20,7 +20,6 @@ export const DISMISSED = "[the user dismissed the question without answering]";
 /** The answer of one's own beside the choices: the companion name ACP clients such as T3 Code fold
  *  into the choice as its "Other" entry. */
 const OTHER = "answer__other";
-const TITLE_MAX = 200;
 /** How much longer a prompt stays open than Hermes waits, so Hermes's end of the wait settles it. */
 const OPEN_MARGIN_MS = 5_000;
 /** How long an answered prompt waits for the plugin to report how Hermes took it. */
@@ -60,7 +59,6 @@ function parse(frame: Record<string, unknown>): ClarifyAsk | string {
 }
 
 function content(ask: ClarifyAsk): PromptContent {
-  const line = ask.question.replace(/[\r\n]+/g, " ").trim();
   const notes = { title: "Answer", description: ask.question };
   const choices = ask.choices.map((c) => ({ const: c, title: c }));
   const properties: Record<string, unknown> = !choices.length
@@ -71,7 +69,7 @@ function content(ask: ClarifyAsk): PromptContent {
       };
   return {
     kind: "question",
-    title: line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1)}…` : line,
+    title: promptTitle(ask.question),
     options: [SUBMIT, DISMISS],
     form: { schema: { type: "object", properties, ...(choices.length ? {} : { required: ["answer"] }) } },
     source: { harness: "hermes" },

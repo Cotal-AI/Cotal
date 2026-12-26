@@ -296,6 +296,11 @@ const optionsOf = (w: World, id: string | undefined) => (id ? read(w, id).conten
   const long = longId ? read(w, longId).content : undefined;
   check("a message longer than a title keeps its full text in the body",
     long !== undefined && !long.title.includes("\n") && long.title.length <= 200 && long.body?.text === `${message}\n\nAsked by the elicit MCP server.`, long);
+  const emoji = `${"x".repeat(198)}\u{1F600} and more`;
+  const emojiId = hold(w, form(emoji));
+  const cut = emojiId ? read(w, emojiId).content : undefined;
+  check("a message with an emoji where a title ends is held, its title cut before the emoji and its text whole in the body",
+    cut?.title === `${"x".repeat(198)}…` && cut.body?.text === `${emoji}\n\nAsked by the elicit MCP server.`, { cut, warnings: w.warnings });
   const nested = request(ELICIT, { serverName: "elicit", mode: "form", _meta: null, message: "?", requestedSchema: { type: "object", properties: { a: { type: "object", properties: {} } } } });
   check("a form outside the desk's form profile is not held, and the host says so", w.prompts.hold(nested) === false && w.warnings.some((m) => m.includes(ELICIT)), w.warnings);
   check("a url elicitation is not held", w.prompts.hold(request(ELICIT, { serverName: "elicit", mode: "url", _meta: null, message: "Sign in", url: "https://example.com", elicitationId: "e1" })) === false);
