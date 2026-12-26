@@ -396,8 +396,9 @@ After an account's last logout systemd stops its user manager and every scope in
 lingering is on for the account. A login over SSH or on a console runs in a scope outside the user
 manager. systemd keeps that scope while a process runs in it, unless `KillUserProcesses` is set in
 `logind.conf`. So without lingering, a service started from such a login stays in the login's scope
-and keeps running after the logout. A desktop terminal runs under the user manager, so a service
-started there ends after the last logout. `loginctl enable-linger` turns lingering on.
+and keeps running after the logout. A program that runs under the user manager, as terminals do on
+many desktops, starts a service that ends after the last logout. `loginctl enable-linger` turns
+lingering on.
 
 On Windows each background instance runs under its own custodian. The custodian is a detached
 Cotal process that creates the program inside a new job object. The job ends every member when its
