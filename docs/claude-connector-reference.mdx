@@ -391,6 +391,8 @@ proof, also need a new conversation.
 A saved approval does not block a local mesh.
 An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
 the refusal names its approved access and how to reconnect. Use the new ID that `cotal_connect` returns.
+A second `cotal_connect` in a connected conversation is refused, and the refusal names the
+connection it has. A conversation whose first call was interrupted finds its `connection_id` there.
 The connector keeps an owner-private proof on this computer and requires a sign-in on this computer
 for the account that requested the approval. The saved expiry time of a sign-in is advisory. Once it
 has passed, the connector asks the provider, and the provider's answer decides. If the provider
