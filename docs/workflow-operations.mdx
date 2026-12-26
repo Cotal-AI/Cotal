@@ -64,6 +64,8 @@ The manager hosts runs. `cotal run start` hands the program to the manager of th
 it in its own process, and answers with the id once the run is recorded. The terminal is free the
 moment the id prints. The run continues on the manager through every pause. On restart, the manager
 takes back eligible runs recorded as running, using the journal to continue under a new epoch.
+A run whose journal has lost a record, or holds one this version cannot read, stays parked and recorded
+as running. The manager's log names it, the other runs are taken back, and the next start tries it again.
 A manager that joined the space by signing in leaves the runs of the space's other managers alone and
 logs how many it left.
 The manager reports ready while this scan can still be in progress. Workflow start and resume

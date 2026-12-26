@@ -334,36 +334,44 @@ function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** A stored record this build cannot read: damaged, or written in a format it does not know. */
+export class RunJournalRecordMalformed extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RunJournalRecordMalformed";
+  }
+}
+
 function assertKeys(o: Record<string, unknown>, allowed: readonly string[], what: string): void {
   for (const k of Object.keys(o))
-    if (!allowed.includes(k)) throw new Error(`${what} carries unknown key ${JSON.stringify(k)}`);
+    if (!allowed.includes(k)) throw new RunJournalRecordMalformed(`${what} carries unknown key ${JSON.stringify(k)}`);
 }
 
 /** Parse one stored record. The envelope is validated; the step's `entry` is passed through. */
 export function parseRunJournalRecord(raw: unknown, subject: string): RunJournalRecord {
-  if (!isObj(raw)) throw new Error(`run-journal record on ${subject} is not an object`);
-  if (raw.v !== 1) throw new Error(`run-journal record on ${subject} has version ${JSON.stringify(raw.v)}, expected 1`);
+  if (!isObj(raw)) throw new RunJournalRecordMalformed(`run-journal record on ${subject} is not an object`);
+  if (raw.v !== 1) throw new RunJournalRecordMalformed(`run-journal record on ${subject} has version ${JSON.stringify(raw.v)}, expected 1`);
   if (typeof raw.run !== "string" || raw.run.length === 0)
-    throw new Error(`run-journal record on ${subject} has no run id`);
-  if (typeof raw.at !== "number") throw new Error(`run-journal record on ${subject} has no timestamp`);
+    throw new RunJournalRecordMalformed(`run-journal record on ${subject} has no run id`);
+  if (typeof raw.at !== "number") throw new RunJournalRecordMalformed(`run-journal record on ${subject} has no timestamp`);
   if (raw.kind === "step") {
     assertKeys(raw, ["v", "kind", "run", "n", "at", "entry"], `run-journal step on ${subject}`);
-    if (!("entry" in raw)) throw new Error(`run-journal step on ${subject} carries no entry`);
+    if (!("entry" in raw)) throw new RunJournalRecordMalformed(`run-journal step on ${subject} carries no entry`);
     if (typeof raw.n !== "number" || !Number.isInteger(raw.n) || raw.n < 0)
-      throw new Error(`run-journal step on ${subject} has no n`);
+      throw new RunJournalRecordMalformed(`run-journal step on ${subject} has no n`);
     return raw as unknown as RunJournalStep;
   }
   if (raw.kind === "activation") {
     assertKeys(raw, ["v", "kind", "run", "n", "holder", "fencingToken", "epoch", "replayedTo", "at"], `run-journal activation on ${subject}`);
     if (typeof raw.holder !== "string" || raw.holder.length === 0)
-      throw new Error(`run-journal activation on ${subject} has no holder`);
+      throw new RunJournalRecordMalformed(`run-journal activation on ${subject} has no holder`);
     for (const k of ["epoch", "replayedTo", "n"] as const)
-      if (typeof raw[k] !== "number") throw new Error(`run-journal activation on ${subject} has no ${k}`);
+      if (typeof raw[k] !== "number") throw new RunJournalRecordMalformed(`run-journal activation on ${subject} has no ${k}`);
     if (typeof raw.fencingToken !== "number" || !Number.isInteger(raw.fencingToken) || raw.fencingToken < 1)
-      throw new Error(`run-journal activation on ${subject} has no fencingToken`);
+      throw new RunJournalRecordMalformed(`run-journal activation on ${subject} has no fencingToken`);
     return raw as unknown as RunJournalActivation;
   }
-  throw new Error(`run-journal record on ${subject} has unknown kind ${JSON.stringify(raw.kind)}`);
+  throw new RunJournalRecordMalformed(`run-journal record on ${subject} has unknown kind ${JSON.stringify(raw.kind)}`);
 }
 
 export interface RunJournalReplay {

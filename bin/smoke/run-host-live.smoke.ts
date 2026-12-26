@@ -37,7 +37,7 @@ const {
   mintGeneration, mintAcceptedToken, withIssuerSession, readRunAdmission, EP_UNBOUND_CALLER_AUTHORITY,
   issuedPermitsSubject, issuedPermitsPattern, chatSubject, registry, eventChannel, LEASE_TTL_MS,
   instanceOnlyManagerCapabilities, runCallerCapabilities, createRunAdmission, admissionBucket,
-  activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
+  activateRun, wfjSubject, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 type EpCallerT = import("@cotal-ai/core").EpCaller;
@@ -1140,6 +1140,56 @@ try {
   c("RUN_LAUNCH_DEADLINE_MS > RUN_ACTIVATION_WAIT_MS, so the manager's own \"still launching\" refusal is what a slow activation reads as",
     RUN_LAUNCH_DEADLINE_MS > RUN_ACTIVATION_WAIT_MS, { RUN_LAUNCH_DEADLINE_MS, RUN_ACTIVATION_WAIT_MS });
 
+  console.log("A8a. a restart takes back the whole runs beside two whose journals cannot be read");
+  {
+    const current = await resolveService(nc, spaceA, "manager", caller, { deadlineMs: 10_000 });
+    callB = async (command, args) => (await invokeCommand(nc!, spaceA, current, command, args, { deadlineMs: 30_000, currentEpoch: async () => current.responder.epoch })).reply;
+    await waitForRunGate(callB);
+    const ids: string[] = [];
+    for (const file of ["whole-1.cotal.js", "torn.cotal.js", "newer.cotal.js", "whole-2.cotal.js"]) {
+      const r = await callB("run-start", { source: CHECKPOINT, file });
+      const runId = (r.data as { runId?: string } | undefined)?.runId ?? "";
+      if (!await until(async () => pending(await statusB(runId), "Ship it?"), 15_000)) throw new Error(`${file} did not park: ${JSON.stringify(r)}`);
+      ids.push(runId);
+    }
+    await mgrB.stop({ withAgents: true });
+    mgrB = undefined;
+    // The next record of the first run is numbered past the ones it would follow, as after a loss. The one of
+    // the second is in a later format.
+    for (const [runId, extra] of [[ids[1]!, { v: 1, n: 9 }], [ids[2]!, { v: 2, n: 2 }]] as const) {
+      const takeoverId = newTakeoverId();
+      const driver = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-driver", { runDriver: { endpoint: "manager", runId, takeoverId, instanceId: mintLifecycleUid(), epoch: 1 } }), tls: false }) });
+      try { await jetstream(driver).publish(wfjSubject(spaceA, runId), JSON.stringify({ kind: "step", run: runId, at: Date.now(), entry: {}, ...extra })); }
+      finally { await driver.close(); }
+    }
+    const reader = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", takeoverId: newTakeoverId() } }), tls: false }) });
+    const lines: string[] = [];
+    const real = { log: console.log, error: console.error };
+    for (const k of ["log", "error"] as const) console[k] = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); real[k](...a); };
+    try {
+      const kv = await openRecordsBucket(reader, spaceA);
+      const recorded = async () => (await Promise.all(ids.map(async (runId) => (await readRunRecord(kv, "manager", runId))?.status?.value))).map((s) => `${s?.state} ${s?.epoch}`).join(", ");
+      for (const epoch of [2, 3]) {
+        lines.length = 0;
+        mgrB = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsA });
+        await mgrB.start();
+        const want = `running ${epoch}, running 1, running 1, running ${epoch}`;
+        await until(async () => await recorded() === want || undefined, 10_000);
+        // Past the first retry, which a failed scan would start after a second.
+        await wait(1_500);
+        c(`restart ${epoch - 1} takes back both whole runs and leaves the other two parked`, await recorded() === want, await recorded());
+        const named = (runId: string, why: RegExp) => lines.filter((l) => l.includes(`run ${runId} stays parked, its journal cannot be read: `) && why.test(l)).length;
+        c(`restart ${epoch - 1} names each of the two once with its reason, and the scan does not fail`,
+          named(ids[1]!, /journal entry 9 where entry \d was expected/) === 1 && named(ids[2]!, /has version 2, expected 1/) === 1
+            && !lines.some((l) => l.includes("boot reconcile failed")) && lines.some((l) => l.includes("took back 2 run(s)")), lines);
+        if (epoch === 2) { await mgrB.stop({ withAgents: true }); mgrB = undefined; }
+      }
+    } finally {
+      Object.assign(console, real);
+      await reader.close();
+    }
+  }
+
   console.log("A9. the same manager resumes a hosted run after a broker outage");
   {
     const file = join(wsA, "outage.cotal.js");
@@ -1195,7 +1245,7 @@ try {
 
   await nc.drain().catch(() => undefined);
   nc = undefined;
-  await mgrB.stop({ withAgents: true });
+  await mgrB?.stop({ withAgents: true });
   mgrB = undefined;
 } catch (e) {
   fail++;
@@ -1380,7 +1430,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 122;
+const EXPECTED_CELLS = 126;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;
