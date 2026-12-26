@@ -26,7 +26,7 @@ import { drainAndClose } from "@cotal-ai/core";
  */
 import { Kvm } from "@nats-io/kv";
 import type { KV } from "@nats-io/kv";
-import type { NatsConnection } from "@nats-io/transport-node";
+import { RequestError, type NatsConnection } from "@nats-io/transport-node";
 import {
   assertSessionStateTransition,
   encodeSessionFrame,
@@ -161,7 +161,7 @@ export interface ManagerSessionPlaneDeps {
    * needs a per-caller dimension.
    */
   maxSessions?: number;
-  /** The pause between two looks for lost viewers. Default {@link VIEWER_CHECK_MS}. */
+  /** The pause between two looks for lost viewers, for tests. Default {@link VIEWER_CHECK_MS}. */
   viewerCheckMs?: number;
   now?(): number;
 }
@@ -195,7 +195,7 @@ async function hasNoViewer({ nc, out, bridge }: LiveSession): Promise<boolean> {
     await nc.request(out, encodeSessionFrame({ t: "credit", ack: bridge.stats().delivered }), { timeout: VIEWER_ANSWER_MS });
     return false;
   } catch (e) {
-    return (e as { isNoResponders?(): boolean }).isNoResponders?.() === true;
+    return e instanceof RequestError && e.isNoResponders();
   }
 }
 
@@ -210,6 +210,9 @@ export class ManagerSessionPlane {
   readonly #ledger: SessionLedger;
   readonly #maxSessions: number;
   #watching = false;
+  /** Each session the broker last reported without a viewer, and what its connection had received when that
+   *  question went out. Replaced whenever a slot comes free: then every session counts from the start. */
+  #absent = new Map<LiveSession, number>();
   /** In-flight establishments that have claimed a slot but are not yet live (see {@link claimSlot}). */
   #reserved = 0;
 
@@ -329,25 +332,24 @@ export class ManagerSessionPlane {
   /**
    * While every slot is taken, ends the sessions whose viewer is lost. A viewer whose link dies sends no
    * `close`, and while its terminal is quiet nothing on this side fails either, so its session would hold
-   * the slot for good. Lost means: the broker reported nobody there in two looks in a row, and the
-   * session's connection received nothing in between. With a free slot nobody is asked and nothing ends.
+   * the slot for good. Lost means: the broker reported nobody there in two looks in a row, no slot came
+   * free in between, and the session's connection received nothing but the broker's two answers. With a
+   * free slot nobody is asked and nothing ends.
    */
   async #endLostViewers(): Promise<void> {
     this.#watching = true;
-    /** Each session without a viewer at the last look, and what its connection had received by then. */
-    let absent = new Map<LiveSession, number>();
     while (this.#live.size >= this.#maxSessions) {
-      const found = new Map<LiveSession, number>();
+      const absent = this.#absent;
       await Promise.all([...this.#live.values()].map(async (live) => {
         // A connection that has closed for good never reaches a viewer again: nothing to ask.
         if (live.nc.isClosed()) return live.bridge.end("closed");
-        if (!await hasNoViewer(live)) return;
-        const received = live.nc.stats().inMsgs;
-        // One message more than at the last look is the broker's own answer.
-        if (received - 1 === absent.get(live)) live.bridge.end("closed");
-        else found.set(live, received);
+        const before = live.nc.stats().inMsgs;
+        const nobody = await hasNoViewer(live);
+        if (absent !== this.#absent) return; // a slot came free meanwhile
+        if (!nobody) absent.delete(live);
+        else if (absent.get(live) === live.nc.stats().inMsgs - 2) live.bridge.end("closed");
+        else absent.set(live, before);
       }));
-      absent = found;
       await new Promise<void>((resolve) => { setTimeout(resolve, this.#deps.viewerCheckMs ?? VIEWER_CHECK_MS).unref(); });
     }
     this.#watching = false;
@@ -362,7 +364,7 @@ export class ManagerSessionPlane {
    */
   async #teardown(sessionId: string, state: SessionTerminalState = "closed"): Promise<void> {
     const live = this.#live.get(sessionId);
-    this.#live.delete(sessionId);
+    if (this.#live.delete(sessionId)) this.#absent = new Map();
     this.#registry.remove(sessionId);
     if (live) {
       try { await drainAndClose(live.nc); } catch { /* already gone */ }
