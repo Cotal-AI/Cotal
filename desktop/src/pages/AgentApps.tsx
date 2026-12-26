@@ -91,7 +91,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
       case "replace": return void app.apps.install(item, true);
       case "download": return app.apps.openPage(name);
       case "sign-in": return void app.apps.signIn(item);
-      case "check": return void app.apps.check();
+      case "check": return void app.apps.check(name);
       case "chats": return void app.apps.setUpChats(item);
     }
   };

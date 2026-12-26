@@ -73,6 +73,12 @@ export class Spaces extends Store<SpacesState> {
 
   readonly label = (space: string): string => { const { catalog, names } = this.get(); return accountSpace(catalog.find(item => item.space === space), names[space] ?? space).label; };
 
+  /** What it means that no space is listed. Only lists that were read in full, after every account gave its own, say that there is none. */
+  empty(): "none" | "unread" | "reading" {
+    const { loaded, unread, partial, heard } = this.get();
+    return loaded && !partial && heard === true ? "none" : unread || partial || heard === false ? "unread" : "reading";
+  }
+
   /** Every space as it stands by this status, with what this window knows beside it. */
   rows(status: Status, now?: number): SpaceRow[] {
     const { catalog, names, loaded, partial, attempts, sharing } = this.get(), busy = Object.keys(this.app.operations.get().all).filter(key => key.startsWith("space:")).map(key => key.slice("space:".length));
@@ -146,7 +152,7 @@ export class Spaces extends Store<SpacesState> {
   private closeQuestions(): void {
     for (const [space, asked] of Object.entries(this.get().questions)) {
       const row = this.now(space);
-      if (!row || !(asked.kind === "remove" ? this.removable(row) : asked.kind === "move" ? row.custody : this.get().attempts[space] && same(this.target(row), asked.target))) this.question(space);
+      if (!row || !(asked.kind === "remove" ? this.removable(row) : asked.kind === "move" ? row.custody : row.tried && same(this.target(row), asked.target))) this.question(space);
     }
   }
 
@@ -178,8 +184,8 @@ export class Spaces extends Store<SpacesState> {
   }
 
   /** Whether the row offers to take the space off this computer now. One that is on its way out finishes by itself. */
-  private removable({ space, group, fix }: SpaceRow): boolean {
-    return group === "using" || fix?.action === "remove" || fix?.action === "check" && this.get().attempts[space]?.kind === "remove";
+  private removable({ space, group, word, fix }: SpaceRow): boolean {
+    return group === "using" || fix?.action === "remove" || word === "Needs you" && fix?.action === "check" && this.get().attempts[space]?.kind === "remove";
   }
 
   /** Ask the service about the registrations that its status leaves out, one after the other, whenever something changed about them. */
@@ -239,11 +245,12 @@ export class Spaces extends Store<SpacesState> {
 
   // Adding --------------------------------------------------------------------------------------------------------------------------
 
-  /** The person answered the question about an add whose end nobody saw. The yes is for the space that the question was about. */
+  /** The person answered the question about an add whose end nobody saw. The yes is for the space that the question was about, and only
+   *  while nothing says how that one stands. */
   addAgain(row: SpaceRow): Promise<void> {
     const asked = this.get().questions[row.space], now = this.now(row.space);
     this.question(row.space);
-    return asked?.kind === "add" && now && same(this.target(now), asked.target) ? this.add(now) : Promise.resolve();
+    return asked?.kind === "add" && now?.tried && same(this.target(now), asked.target) ? this.add(now) : Promise.resolve();
   }
 
   /** Let a space run agents on this computer. Cancel ends it. Where the space may have been added by then, the row says so. */

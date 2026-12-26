@@ -61,7 +61,8 @@ test("everything that only the person can do has a button of its own", () => {
     ["apply", "Start background service"], ["sign-in", "Sign in to one.example", "https://one.example/api/auth"], ["sign-in", "Sign in to two.example", "https://two.example/api/auth"], ["update", "Check for updates"], ["reinstall", "Download installer"]]);
   assert.deepEqual(shown(signedOut("https://one.example/api/auth")), [["sign-in", "Sign in", "https://one.example/api/auth"]], "one account needs no name");
   assert.deepEqual(shown(step({ outcome: "ok" })), []);
-  assert.deepEqual(shown(signedOut("https://one.example/api/auth"), signedOut("https://one.example/"), signedOut(), signedOut(CLOUD)), [["sign-in", "Sign in to one.example", "https://one.example/api/auth"], ["sign-in", "Sign in to Cotal Cloud"]], "each account once");
+  assert.deepEqual(shown(signedOut("https://one.example/api/auth"), signedOut("https://one.example/"), signedOut(), signedOut(CLOUD)), [["sign-in", "Sign in to one.example", "https://one.example/api/auth"], ["sign-in", "Sign in to Cotal Cloud", CLOUD]], "each account once");
+  assert.deepEqual(shown(signedOut()), [["sign-in", "Sign in", CLOUD]], "one that isn't named is Cotal Cloud's, whatever else the window asks for");
   assert.deepEqual(shown(step({ consent: "start-stopped" }), signedOut("one.example"), signedOut("https://two.example/api/auth")), [["apply", "Start background service"], ["sign-in", "Sign in", "https://two.example/api/auth"]], "nobody can sign in to something that is no address, and the rest of the plan still counts");
 });
 

@@ -176,10 +176,9 @@ function MoveOffer() {
 // Spaces --------------------------------------------------------------------------------------------------------------------------
 
 function SpaceList({ rows, led, show, signedIn, several }: { rows: readonly SpaceRow[]; /** What the one button at the top of the page does. */ led: HomeStep | undefined; /** The space the person asked to be led to. */ show?: { readonly space: string; readonly n: number }; signedIn: boolean; several: boolean }) {
-  const app = useApp(), { notice, loaded, unread, partial, heard } = useStore(app.spaces), operation = useOperation("spaces");
+  const app = useApp(), { notice, unread, partial } = useStore(app.spaces), operation = useOperation("spaces");
   if (!rows.length && !signedIn && !partial) return null;
-  // Only a list that was read in full, after every account gave its own, can say that there is nothing on it.
-  const none = loaded && !partial && heard === true, known = "url" in app.dashboard(), page = none && known && led !== "dashboard", missing = unread || partial || heard === false, note = notice || (unread && rows.length ? "Your saved spaces couldn't be read, so there may be more than these. Choose Refresh to try again." : "");
+  const empty = app.spaces.empty(), none = empty === "none", known = "url" in app.dashboard(), page = none && known && led !== "dashboard", missing = empty === "unread", note = notice || (unread && rows.length ? "Your saved spaces couldn't be read, so there may be more than these. Choose Refresh to try again." : "");
   return (
     <Group title="Spaces" id="spaces" note={note || undefined} action={<Refresh operation={operation} />}>
       {rows.length ? rows.map(row => <Space key={row.space} row={row} led={led} marked={app.linked(row.space)} shown={show?.space === row.space ? show.n : undefined} several={several} />)

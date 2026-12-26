@@ -7,7 +7,7 @@ The desktop app has a new window, built from the ground up. Nothing you start bl
 - Repair is gone. When something is wrong with the background service, the app looks for the cause by itself and offers one button that says what it changes.
 - You can connect a computer before any agent app is installed.
 - You can choose Stop, Restart and Remove for the background service also when Cotal can't read which agents are running. Stop doesn't depend on them, and a service that doesn't end by itself has its process ended.
-- If another run of the background service takes the place of the one you were asked about before Restart or Remove reaches it, nothing happens and the app asks again. The same goes for a run that Cotal can't tell apart any more.
+- If another run of the background service takes the place of the one you were asked about before Restart or Remove reaches it, nothing happens and the app asks again. The same goes for a run that Cotal can't tell apart any more. If the service gave no answer when you were asked, your yes counts for the one that is there when it arrives.
 - When a move of a space is asked about again because something changed, the question names the account the space goes to.
 - When the background service hangs or stops for good, Home notices it and offers one button to restart or start it. Before this, a service that hung looked connected.
 - On Windows, looking for your agent apps no longer holds up a start of the background service for as long as the search takes, which could be a minute.

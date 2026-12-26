@@ -234,8 +234,8 @@ function assertSameHolder(paths: DaemonPaths, known: Holder | undefined): void {
 }
 
 /** The yes to Restart or Remove is for the run of the service that the person was asked about. Another one that took its place is asked
- *  about first, also while it still starts or gives no answer. This is the last look before anything stops, while no other Cotal
- *  operation can change the service. */
+ *  about first, also while it still starts or gives no answer. Where none answered when the person was asked, {@link askedHolder} says
+ *  which one is meant. This is the last look before anything stops, while no other Cotal operation can change the service. */
 async function assertAsked(paths: DaemonPaths, asked: ServiceRun | "none" | undefined, known: Holder | undefined, held: { readonly running: boolean; readonly status?: StatusBody } | undefined, opts: Peer): Promise<void> {
   if (asked === undefined) return;
   const now = held?.running === false ? undefined : held?.status ?? await answering(paths, opts);
@@ -509,19 +509,21 @@ function assertOwn(paths: DaemonPaths, home: string | undefined): void {
 
 const HANG_MS = 5_000;
 
-/** The service holds its place and gives no answer. One that isn't there, that ends just now or that can't be verified doesn't count. */
+/** The service holds its place and gives no answer, or none that says how it is. One that isn't there, that ends just now or that can't be
+ *  verified doesn't count. */
 async function hangs(paths: DaemonPaths, opts: Peer): Promise<boolean> {
   const silent = (error: unknown) => !(error instanceof EndpointRefusal) && !daemonConnectionLost(error);
   try { await daemonAnswers({ paths, ...opts }, HANG_MS); return false; }
   catch (error) { if (!silent(error)) return false; }
-  // A watch stays silent where the service can't put its status together. A plain read says so in words, and that is an answer.
-  try { await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid, timeoutMs: HANG_MS }); return false; }
+  // A watch also stays silent where the service can't put its status together. A plain read then gets a refusal, and so would an ordinary
+  // restart, which reads the status before it stops anything.
+  try { return !(await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid, timeoutMs: HANG_MS })).ok; }
   catch (error) { return silent(error); }
 }
 
-/** Windows restarts a task with the help of the service in it. One that hangs can't help, so it is ended as the person's Stop ends it,
- *  with its agents, and started again as the person's Start starts it, also where its task was deleted. `hung` held the service's place
- *  while it gave no answer: another process there is not ended. The caller holds the service lock. */
+/** Windows restarts a task with the help of the service in it. One that hangs, or can't say how it is, is no help, so it is ended as the
+ *  person's Stop ends it, with its agents, and started again as the person's Start starts it, also where its task was deleted. `hung` held
+ *  the service's place meanwhile: another process there is not ended. The caller holds the service lock. */
 async function restartHung(paths: DaemonPaths, home: string | undefined, hung: Holder): Promise<{ state: "restarted"; unit: string }> {
   // What refuses the start refuses before anything ends.
   assertDesktopSetupComplete();

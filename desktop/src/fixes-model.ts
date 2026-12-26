@@ -107,14 +107,15 @@ function called(step: PlanStep): { label: string; doing: string } {
 
 const OTHERWISE = { update: "Check for updates", reinstall: "Download installer", move: "Move to Applications" } as const;
 
-/** The accounts that the person has to sign in to, each one once. */
-function accountsToSignIn(plan: Plan): (string | undefined)[] {
-  const all = new Map<string, string | undefined>();
+/** The accounts that the person has to sign in to, each one once. One that isn't named is Cotal Cloud's. */
+function accountsToSignIn(plan: Plan): string[] {
+  const all = new Map<string, string>();
   for (const { step, outcome, space } of plan.steps) if (step === "account" && outcome === "needs-you") {
+    const provider = space ?? COTAL_CLOUD_IDP;
     let key: string;
     // Nobody can sign in to something that is no address. The page still says what was found.
-    try { key = canonicalProvider(space ?? COTAL_CLOUD_IDP); } catch { continue; }
-    if (!all.has(key)) all.set(key, space);
+    try { key = canonicalProvider(provider); } catch { continue; }
+    if (!all.has(key)) all.set(key, provider);
   }
   return [...all.values()];
 }
@@ -126,7 +127,7 @@ export function planButtons(plan: Plan): PlanButton[] {
   const ways = new Set(plan.steps.flatMap(step => step.outcome === "cannot" && step.action ? [step.action] : []));
   return [
     ...first ? [others.every(other => other.label === first.label) ? { act: "apply" as const, ...first } : { act: "apply" as const, label: "Review changes", doing: "Making the changes…", confirm: "Make these changes" }] : [],
-    ...accounts.map(provider => ({ act: "sign-in" as const, label: accounts.length > 1 ? `Sign in to ${hostOf(provider ?? COTAL_CLOUD_IDP)}` : "Sign in", doing: "", ...(provider ? { provider } : {}) })),
+    ...accounts.map(provider => ({ act: "sign-in" as const, label: accounts.length > 1 ? `Sign in to ${hostOf(provider)}` : "Sign in", doing: "", provider })),
     ...[...ways].map(act => ({ act, label: OTHERWISE[act], doing: "" })),
   ];
 }

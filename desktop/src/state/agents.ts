@@ -45,15 +45,16 @@ export class Agents {
     return { ...read, agents, unreadable: read.unreadable.filter(stays), starting: read.starting.filter(stays), kept: [...kept.values()] };
   }
 
-  /** The service was asked just now and has the agent on no list any more, or as ended. */
-  private async gone(agent: LocalAgent): Promise<boolean> {
-    if (!await this.service.read()) return false;
-    const { status } = this.service.get();
+  /** Whether the service's own list has the agent running, or nothing where the list of its space can't be read. */
+  private listed(agent: LocalAgent): boolean | undefined {
     try {
-      const { available, unreadable, agents } = agentInventory(status ?? {});
-      return available && !unreadable.includes(agent.space) && !agents.some(item => agentKey(item) === agentKey(agent) && item.state === "running");
-    } catch { return false; }
+      const { available, unreadable, agents } = agentInventory(this.service.get().status ?? {});
+      return available && !unreadable.includes(agent.space) ? agents.some(item => agentKey(item) === agentKey(agent) && item.state === "running") : undefined;
+    } catch { return undefined; }
   }
+
+  /** The service was asked just now and has the agent on no list any more, or as ended. */
+  private async gone(agent: LocalAgent): Promise<boolean> { return await this.service.read() && this.listed(agent) === false; }
 
   /** The service says now that it runs, so there is something to do with it. */
   runs(agent: LocalAgent): boolean { return this.inventory()?.agents.some(item => agentKey(item) === agentKey(agent) && item.state === "running") === true; }
@@ -72,7 +73,10 @@ export class Agents {
   /** Where nobody saw the end, or nobody says that the agent runs, the list is read first. It says whether there is something to do. */
   private again(agent: LocalAgent, redo: () => Promise<void>): (error: unknown) => void { return error => void (uncertain(error) || !this.runs(agent) ? this.check(agent) : redo()); }
   check(agent: LocalAgent): Promise<void> {
-    return this.app.operations.run(agentKey(agent), { label: "Checking…", failure: `Cotal couldn't check ${shownAgentName(agent.name)}` }, ({ signal }) => this.service.fresh(signal));
+    return this.app.operations.run(agentKey(agent), { label: "Checking…", failure: `Cotal couldn't check ${shownAgentName(agent.name)}`, look: true }, async ({ signal }) => {
+      await this.service.fresh(signal);
+      if (this.listed(agent) === undefined) throw new DaemonRefusal("OPERATION_UNKNOWN", "The agents in its space can't be read now, so Cotal can't tell whether it still runs.");
+    });
   }
 
   terminal(agent: LocalAgent): Promise<void> {

@@ -73,6 +73,22 @@ test("a Cancel that came too late is not shown as one: the update is here", asyn
   assert.deepEqual([it.state("update"), row(it).button, it.called("app_update_cancel").length], [undefined, "Restart to update", 1]);
 });
 
+test("a download that failed by itself before Cancel reached it says so, and nobody hears that it was stopped", async context => {
+  const it = await offered(context), failed = { phase: "download-failed", version: NEXT, reason: "The download was interrupted." };
+  it.commands.app_update_cancel = () => false;
+  it.app.updateStep("update");
+  await settle();
+  it.app.operations.end("update");
+  await it.emit("desktop-update", failed);
+  await it.finish("app_update_download", failed);
+  assert.deepEqual([it.state("update"), row(it).summary, row(it).button, it.app.operations.get().said], [undefined, "The download was interrupted.", "Retry download", undefined]);
+  it.app.updateStep("update");
+  await settle();
+  it.app.operations.end("update");
+  await it.finish("app_update_download", available);
+  assert.equal(it.app.operations.get().said?.text, `Downloading Cotal ${NEXT} was stopped.`, "one that the stop did end is said");
+});
+
 test("a download that starts by itself has the same row and the same Cancel, and stays cancelled", async context => {
   let end!: (view: unknown) => void;
   const it = await started(context, undefined, it => {

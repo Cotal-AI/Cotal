@@ -238,10 +238,18 @@ test("a host without a page for the account opens the page of a space that works
   await it.say(working({ account: account([], { idpUrl: OWN, mode: "per-space", hostSupport: "unsupported" }), managers: [] }));
   it.app.openDashboard();
   assert.deepEqual([browsed(it).length, texts(it).at(-1)], [1, "Connect this computer to a space first, then open the dashboard."]);
+  it.replies.spaces = { spaces: [], failedProviders: [OWN], refresh: "failed" };
+  await it.app.spaces.refresh();
+  it.app.openDashboard();
+  assert.deepEqual([it.app.home.get().rows, texts(it).at(-1)], [[], "Your spaces couldn't be read. Choose Refresh, then open the dashboard."], "a list that nobody gave is no empty one");
   it.replies.spaces = { spaces: [] };
   await it.app.spaces.refresh();
   it.app.openDashboard();
   assert.deepEqual([it.app.spaces.get().heard, browsed(it).length, texts(it).at(-1)], [true, 1, "You have no spaces yet. Ask whoever runs cotal.example for one, then choose Refresh."], "nobody is sent to a page that isn't there");
+  context.mock.timers.reset();
+  const opening = await started(context, working({ account: account([], { idpUrl: OWN, mode: "per-space", hostSupport: "unsupported" }), managers: [] }), it => { it.replies.spaces = request => request.refresh ? undefined : { spaces: [] }; });
+  await opening.emit("desktop-open-dashboard");
+  assert.deepEqual([browsed(opening), texts(opening).at(-1)], [[], "Cotal is still reading your spaces. Open the dashboard once they are listed."]);
 });
 
 test("the tray opens the account's own page, and the window the space that was added just now", async context => {
@@ -407,15 +415,30 @@ test("agents stay on the page while nobody can say how they are, and nothing is 
   assert.equal(it.app.agents.inventory(), undefined, "a service that stopped runs none");
 });
 
-test("what failed on an agent that nobody can see any more is not done again before the list is read", async context => {
+test("what failed on an agent stays until the list of its space can be read, and is not done again before that", async context => {
   const it = await started(context, working({ agents: [seats("acme", agent("writer"))] })), { agents, operations } = it.app, [writer] = agents.inventory()!.agents;
   it.replies["agent-terminal"] = refused("OPERATION_FAILED", { message: "No terminal could be opened." });
   await agents.terminal(writer!);
   await it.say(working({ agents: [{ space: "acme", state: "unreadable" }] }));
   assert.deepEqual([agents.runs(writer!), it.state("agent:acme:uid-writer")], [false, "failed"]);
+  const reads = () => it.sent("status").length, before = reads();
+  for (const look of [() => operations.again("agent:acme:uid-writer"), () => void agents.check(writer!)]) {
+    look();
+    await settle();
+    assert.deepEqual([it.sent("agent-terminal").length, it.state("agent:acme:uid-writer"), agents.inventory()!.kept.map(item => item.name)], [1, "failed", ["writer"]], "a look that still can't read the list settles nothing");
+  }
+  assert.equal(reads(), before + 2);
+  it.replies.status = undefined;
   operations.again("agent:acme:uid-writer");
   await settle();
-  assert.deepEqual([it.sent("agent-terminal").length, it.state("agent:acme:uid-writer")], [1, undefined], "it only looks");
+  operations.end("agent:acme:uid-writer");
+  await settle();
+  assert.equal(it.state("agent:acme:uid-writer"), "failed", "and so does one that was cancelled");
+  delete it.replies.status;
+  it.status = working({ agents: [seats("acme")] });
+  operations.again("agent:acme:uid-writer");
+  await settle();
+  assert.deepEqual([it.sent("agent-terminal").length, it.state("agent:acme:uid-writer"), agents.inventory()!.kept], [1, undefined, []], "a list that was read says that it is gone");
   await it.say(working({ agents: [seats("acme", agent("writer"))] }));
   await agents.terminal(writer!);
   operations.again("agent:acme:uid-writer");
