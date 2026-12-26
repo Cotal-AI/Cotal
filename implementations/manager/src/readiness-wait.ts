@@ -19,6 +19,9 @@ const OPERATOR_READINESS_MS = 3_000;
 /** Room for a refusal paragraph that names a full filesystem path, while a runaway line stays bounded. */
 const TAIL_MAX = 4096;
 
+/** A sentence that comes before the rest of a failure, or nothing. */
+const lead = (sentence: string | undefined): string => (sentence === undefined ? "" : `${sentence} `);
+
 /** What {@link ReadinessWait} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface ReadinessWaitDeps {
@@ -26,6 +29,8 @@ export interface ReadinessWaitDeps {
   ep: () => Manager["ep"];
   managedPrincipal: (...args: Parameters<Manager["managedPrincipal"]>) => ReturnType<Manager["managedPrincipal"]>;
   onAgentExit: (...args: Parameters<Manager["onAgentExit"]>) => ReturnType<Manager["onAgentExit"]>;
+  /** The connector inventory's `replacedProgram`. */
+  replacedProgram: (connector: string) => string | undefined;
 }
 
 /** Builds the {@link ReadinessWaitDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -36,6 +41,7 @@ export function readinessWaitDeps(m: Manager): ReadinessWaitDeps {
     ep: () => m["ep"],
     managedPrincipal: (...args) => m["managedPrincipal"](...args),
     onAgentExit: (...args) => m["onAgentExit"](...args),
+    replacedProgram: (connector) => m["parts"].connectorInventory.replacedProgram(connector),
   };
 }
 
@@ -175,7 +181,7 @@ export class ReadinessWait {
           // A runtime's text can carry a lone surrogate, which is not I-JSON, and the failed terminal
           // this detail becomes is refused with it.
           exitDetail = exitDetail.replace(/\p{Cs}/gu, "\uFFFD");
-          finish({ ok: false, detail: `${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail}` });
+          finish({ ok: false, detail: `${lead(this.deps.replacedProgram(a.agent))}${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail}` });
         })();
       };
       // A process this runtime owns reports its own exit, so one still running here is running.

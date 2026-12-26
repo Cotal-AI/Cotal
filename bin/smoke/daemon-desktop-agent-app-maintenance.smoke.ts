@@ -126,6 +126,49 @@ async function removalRefusals(): Promise<void> {
   } finally { await target.stop(); }
 }
 
+/** Claude Code that comes with the Claude desktop app belongs to that app, so Cotal neither updates nor removes it. What Cotal
+ *  installed is updated and removed as if that copy weren't there. */
+async function desktopAppCopy(): Promise<void> {
+  const target = fixture("desktop-app"); await ready(target);
+  try {
+    const folder = join(target.env.XDG_CONFIG_HOME!, "Claude", "claude-code", "2.1.340", "0123456789ab"), touched = join(target.dir, "copy-updated"), broken = join(target.dir, "copy-broken");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    writeFileSync(join(folder, "claude"), `#!/bin/sh\n[ ! -e "${broken}" ] || exit 9\ncase "$1" in\n  --version) echo "2.1.340 (Claude Code)";;\n  update) touch "${touched}";;\n  auth) echo '{"loggedIn":false,"authMethod":"none"}'; exit 1;;\nesac\n`, { mode: 0o700 });
+    const receipt = agentAppReceiptFile(target.paths, "claude"), command = join(target.env.HOME!, ".local", "bin", "claude");
+    const recorded = () => existsSync(receipt) ? (JSON.parse(readFileSync(receipt, "utf8")) as { version: string }).version : undefined;
+    const update = last(await request(target, "agent-app-update"));
+    assert.deepEqual([update.error?.code, existsSync(touched)], ["DEPENDENCY_UNAVAILABLE", false], `an update of the desktop app's copy is refused, and runs nothing: ${JSON.stringify(update)}`); checks++;
+    const installed = last(await request(target, "agent-app-install"));
+    assert.deepEqual([installed.result?.app?.version, recorded()], ["1.0.0", "1.0.0"], "an installed copy comes first"); checks++;
+    // The installed command goes away between Cotal's look at it and the update. The desktop app's copy must not take its place.
+    const kept = readFileSync(command, "utf8");
+    writeFileSync(command, kept.replace('--version) cat "$HOME/.claude-version";;', '--version) cat "$HOME/.claude-version"; rm "$0";;'));
+    const vanished = last(await request(target, "agent-app-update"));
+    assert.deepEqual([vanished.ok, vanished.error?.code, existsSync(command), existsSync(touched)], [false, "OPERATION_FAILED", false, false], `an update of a command that went away runs nothing: ${JSON.stringify(vanished)}`); checks++;
+    // An update that ends well and leaves no command behind. The version of the desktop app's copy must not pass for the result.
+    writeFileSync(command, kept.replace(/^(\s*)update\) .*$/m, '$1update) rm "$0";;'), { mode: 0o700 });
+    const lost = last(await request(target, "agent-app-update"));
+    assert.deepEqual([lost.error?.code, existsSync(command), recorded()], ["OPERATION_UNKNOWN", false, "1.0.0"], `an update that left no command is not confirmed by the copy, and the receipt stays: ${JSON.stringify(lost)}`); checks++;
+    writeFileSync(command, kept, { mode: 0o700 });
+    writeFileSync(broken, "");
+    const removed = last(await request(target, "agent-app-remove"));
+    assert.deepEqual([removed.ok, removed.result?.app?.state, removed.result?.app?.version, recorded()], [true, "auth-unknown", undefined, undefined],
+      `a removal that worked clears the receipt, also where the desktop app's copy doesn't say its version: ${JSON.stringify(removed)}`); checks++;
+    rmSync(broken);
+    await request(target, "agent-app-install");
+    const again = last(await request(target, "agent-app-remove"));
+    assert.deepEqual([again.ok, again.result?.app?.version, recorded(), existsSync(join(folder, "claude"))], [true, "2.1.340", undefined, true], `removing the installed copy leaves the desktop app's: ${JSON.stringify(again)}`); checks++;
+    // A removal that leaves a command behind which nobody can read is not confirmed.
+    await request(target, "agent-app-install");
+    const second = join(target.env.HOME!, ".opencode", "bin", "claude");
+    mkdirSync(join(second, ".."), { recursive: true });
+    writeFileSync(second, "#!/bin/sh\nexit 9\n", { mode: 0o700 });
+    const unsure = last(await request(target, "agent-app-remove"));
+    assert.deepEqual([unsure.error?.code, recorded()], ["OPERATION_UNKNOWN", "1.0.0"], `a removal that can't be confirmed keeps the receipt: ${JSON.stringify(unsure)}`); checks++;
+  } finally { await target.stop(); }
+}
+
 function runningAgentGuard(): void {
   assert.equal(runningAgentCount([{ state: "read", agents: [{ state: "running", application: "claude" }] }], "claude"), 1,
     "a running Claude seat is counted before declared removal"); checks++;
@@ -275,6 +318,7 @@ esac
 try {
   await installedLifecycle();
   await removalRefusals();
+  await desktopAppCopy();
   runningAgentGuard();
   await unreadableAfterStart();
   await stoppedUpdate();

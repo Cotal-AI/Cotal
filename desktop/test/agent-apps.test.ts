@@ -77,6 +77,30 @@ test("a row says where each app stands and offers the one next step", () => {
   assert.equal(appStatus(app("pi", "missing", { install: { source: "pi.dev", needs: ["npm"] } }), "linux").note, "Install npm first.");
 });
 
+test("an app whose agents can't start on this system offers nothing, installed or not", () => {
+  const jcode = app("jcode", "missing", { title: "Jcode", unmanaged: "never" }), hermes = app("hermes", "missing", { title: "Hermes", unmanaged: "terminal" });
+  for (const [row, text] of [[jcode, "Cotal can't run Jcode agents on Windows."], [{ ...jcode, state: "installed", version: "1.11.7" }, "Cotal can't run Jcode agents on Windows."], [hermes, "On Windows, Hermes agents run only in a terminal."]] as [AgentApp, string][])
+    assert.deepEqual(appStatus(row, "win32"), { tone: "off", text });
+  assert.equal(appStatus({ ...jcode, unmanaged: undefined }, "win32").action?.kind, "install", "control");
+  assert.equal(suggestedApp([jcode, hermes]), undefined, "and it is never the one to begin with");
+});
+
+test("a row says when Cotal uses the desktop app's copy, and when it couldn't look for one", () => {
+  const unread = "Cotal can't tell whether the Claude app brings claude: /x/claude-code can't be read (EACCES)";
+  for (const [row, copy, action] of [
+    [app("claude", "signed-out", { version: "2.1.340", desktopApp: "Claude" }), "Cotal uses the copy inside the Claude desktop app.", "sign-in"],
+    [app("codex", "signed-in", { desktopApp: "ChatGPT" }), "Cotal uses the copy inside the ChatGPT desktop app.", undefined],
+    [app("claude", "missing", { unread }), `${unread}.`, "install"],
+    [app("claude", "missing", { unread, install: undefined }), `${unread}.`, "download"],
+    [app("claude", "missing", { unread, install: { source: "claude.ai", needs: ["curl"] } }), `${unread}.`, undefined],
+    [app("claude", "missing"), undefined, "install"],
+    [app("claude", "signed-in"), undefined, undefined],
+  ] as const) {
+    const shown = appStatus(row, "linux");
+    assert.deepEqual([shown.copy, shown.action?.kind], [copy, action], JSON.stringify(row));
+  }
+});
+
 test("only Cotal's own Hermes row speaks of uv", () => {
   const hermes = app("hermes", "installed", { title: "Hermes", version: "0.9.1", missing: ["uv"] });
   assert.equal(appStatus(hermes, "linux").text, "uv is installed, version 0.9.1");
