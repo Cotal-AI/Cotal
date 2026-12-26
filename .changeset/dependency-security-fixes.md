@@ -13,4 +13,4 @@
 "@cotal-ai/workspace": patch
 ---
 
-Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. When a `cotal_*` tool refuses wrong arguments in Claude Code or Codex, the agent now reads one line for each fault, such as `Unrecognized key: "owner"`, instead of a JSON list.
+Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.

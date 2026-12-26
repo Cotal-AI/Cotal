@@ -149,13 +149,13 @@ check(
 let refused = "";
 try {
   const result = await client.callTool({ name: "cotal_connection_status", arguments: { owner: "attacker" } });
-  refused = JSON.stringify(result);
+  if (result.isError) refused = (result.content as { text?: string }[])[0]?.text ?? "";
 } catch (error) {
   refused = String(error);
 }
 check(
   "unknown input is refused before the status route executes",
-  refused.includes("owner") && refused.includes("Unrecognized key"),
+  refused.endsWith(': Unrecognized key: "owner"'),
   refused,
 );
 
