@@ -263,7 +263,7 @@ attempts fail the step with L4026, six attempts affected by measured host starva
 L4025, and the two counters are separate. Other errors from that read are not retried. The read
 of the journal's records waits up to 20 seconds for each new record. After that it asks the broker what it
 has delivered, which can take 5 seconds more, and ends. If at least one record arrived and none is
-outstanding, the error says that records are missing, and names the first one where the others show it.
+outstanding, the error says that records are missing, and names the first one where it can tell.
 Otherwise the read ends with a client timeout, or as incomplete when the journal is known to have a hole.
 The other requests in the read keep their 5 second client timeout. A step
 that fails on the read after its binding fails with the work already submitted, so a spawn that fails

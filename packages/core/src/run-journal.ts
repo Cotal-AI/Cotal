@@ -544,11 +544,11 @@ async function readReplay(
   // appending does not keep a read alive.
   // Where the broker has nothing left and had made no delivery but those that had come here before it was
   // asked, a counted record that is not here is gone. The checks below say so, and which one where the records
-  // that came show it. A delivery to another reader, or one on its way, leaves it open.
+  // that were kept show it. A delivery to another reader, or one on its way, leaves it open.
   // Where a hole is proven all the same, the read says so. Which record is gone may not be known.
   const silent = async (): Promise<void> => {
     const had = stored.size, seen = [...deliveries.values()].reduce((sum, times) => sum + times, 0);
-    const info = had > 0 ? await consumer.info().catch(() => undefined) : undefined;
+    const info = seen > 0 ? await consumer.info().catch(() => undefined) : undefined;
     // A record that came meanwhile has started the time again.
     if (stored.size > had) return;
     if (info?.num_pending === 0 && info.delivered.consumer_seq === seen) return stopAll();
@@ -575,7 +575,7 @@ async function readReplay(
             // which, so the read goes on until every delivery before the proof has arrived. A delivery that
             // went to another reader comes again under a later number, and then the read has all it counted.
             // Where deliveries were repeated, the proof can come too late to be told from an append. Then the
-            // silence ends this read, and the next one decides.
+            // read goes on until the silence, and what the broker answers there decides.
             if (record.n < pending || delivery <= pending) {
               deadline.refresh();
               stored.set(m.seq, { seq: m.seq, record });

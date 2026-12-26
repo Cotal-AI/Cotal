@@ -253,11 +253,15 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
   // In the fourth, another reader took record 0 for good too, and the run appends while the broker is asked.
   const raced = await activateRun(js, jsm, startRun("r-asked", "d1", 1));
   for (let i = 0; i < 2; i++) await raced.append({ i }, 1);
+  // In the fifth, record 0 of two is gone before the count and record 1 comes twice, so no record is kept.
+  const headless = await activateRun(js, jsm, startRun("r-headless", "d1", 1));
+  await headless.append({ i: 0 }, 1);
+  await jsm.streams.deleteMessage(STREAM, (await replayRunJournal(js, jsm, SPACE, "r-headless", tid())).records[0]!.seq);
   const quiet = async (hook: (consumer: Consumer) => Promise<void>, run?: string) => {
     const from = Date.now(), read = await readWith(hook, run);
     return { ...read, ms: Date.now() - from };
   };
-  const [twice, late3, taken, asked] = await Promise.all([
+  const [twice, late3, taken, asked, none] = await Promise.all([
     // The flush puts the repeat ahead of the other records.
     quiet(async (consumer) => { (await consumer.next())!.nak(); await nc.flush(); }, "r-torn"),
     quiet(async () => { await jsm.streams.deleteMessage(STREAM, third); }, "r-lost"),
@@ -271,12 +275,15 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
         return answer;
       };
     }, "r-asked"),
+    quiet(async (consumer) => { (await consumer.next())!.nak(); await nc.flush(); }, "r-headless"),
   ]);
   const names3 = (e?: Error) => e instanceof RunJournalPrefixTruncated && e.expectedN === 3 && e.foundN === 4;
   const told = (r: typeof twice) => ({ counted: r.counted, read: r.read, message: r.error?.message, ms: r.ms });
   c("a journal without record 3 is refused for that record after 20 seconds, where record 0 came twice",
     twice.counted === 6 && names3(twice.error) && twice.ms > 19_000 && twice.ms < 30_000, told(twice));
   c("and where record 3 went after the count", late3.counted === 7 && names3(late3.error), told(late3));
+  c("and as incomplete where the one record that came cannot be told from an append", none.counted === 1
+    && none.error instanceof RunJournalReplayIncomplete && none.error.delivered === 0 && none.ms > 19_000, told(none));
   c("but a record that another reader took is not called missing", taken.read === "TimeoutError", told(taken));
   c("also where the run appends while the broker is asked", asked.counted === 3 && asked.read === "TimeoutError"
     && (await replayRunJournal(js, jsm, SPACE, "r-asked", tid())).records.length === 4, told(asked));

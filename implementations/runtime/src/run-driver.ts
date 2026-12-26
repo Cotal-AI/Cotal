@@ -620,6 +620,8 @@ async function drive(
       at: req.handler.now(),
       expect,
     }, {
+      // The broker refused the activation, so nothing was written and the journal is read again.
+      beforeRetry: () => { replayed = false; },
       // BETWEEN the replay and the activation, which is the only place this check is worth
       // anything: an activation appended over a rolled-back head is another record written into a
       // journal already known to be wrong, at an ordinal the deleted records already used.
@@ -632,8 +634,8 @@ async function drive(
     // Every one of these means "this driver does not hold this run", and none of them is a fact
     // about the program. A caller that treated them as a run result would be recording a conclusion
     // about work it never saw. A journal that did not arrive whole or in time is the same: nothing
-    // was sent. Once it has arrived, a timeout is an activation that may have landed, and is raised.
-    if (isNotOurs(e) || !replayed && (e instanceof RunJournalReplayIncomplete || e instanceof TimeoutError))
+    // was written. Once it has arrived, a timeout is an activation that may have landed, and is raised.
+    if (isNotOurs(e) || e instanceof RunJournalReplayIncomplete || !replayed && e instanceof TimeoutError)
       return { status: "released", reason: e as Error };
     throw e;
   }
