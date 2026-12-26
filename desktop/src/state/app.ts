@@ -106,9 +106,12 @@ export class App implements Context {
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
     this.service.subscribe(() => { this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); this.askForSpaces(); this.readPresence(); this.countAgents(); });
     this.operations.subscribe(() => this.lookIntoTrouble());
-    // A space's row stays while something runs for it, so it comes and goes with that.
+    // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts while it does.
     let busy = "";
-    this.operations.subscribe(() => { const now = Object.keys(this.operations.get().all).filter(key => key.startsWith("space:")).join(); if (now !== busy) { busy = now; draw(); } });
+    this.operations.subscribe(() => {
+      const now = [...Object.keys(this.operations.get().all).filter(key => key.startsWith("space:")), this.service.begins()].join();
+      if (now !== busy) { busy = now; draw(); }
+    });
     this.apps.subscribe(() => this.lookIntoTrouble());
     // What the tray says also depends on what the service keeps, and on which copy this is.
     for (const store of [this.updates, this.service, this.facts]) store.subscribe(() => this.showUpdate());

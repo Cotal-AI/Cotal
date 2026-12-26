@@ -85,7 +85,10 @@ export function playNative(scene) {
       const tell = () => send({ event: "status", result: status() });
       window.__status = change => { Object.assign(scene.status, change); tell(); };
       tell();
-      return never();
+      return new Promise(resolve => {
+        // The service ends, and this is what is said about it from then on.
+        window.__lose = error => { scene.refusals = { ...scene.refusals, status: error }; resolve({ v: 1, event: "result", ok: false, error }); };
+      });
     }
     for (const event of scene.events?.[op] ?? []) send(event);
     if (held.has(op)) return never();

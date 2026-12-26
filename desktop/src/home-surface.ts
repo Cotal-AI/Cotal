@@ -12,6 +12,8 @@ export interface HomeSurface extends SurfaceState { readonly action?: HomeAction
 
 export interface HomeInput {
   readonly service: ServiceState;
+  /** The person started the service, and it says nothing itself until it runs. */
+  readonly begins: boolean;
   readonly rows: readonly SpaceRow[];
   readonly accounts: readonly ComputerAccount[];
   readonly update: HomeUpdate;
@@ -80,9 +82,11 @@ function notSetUpSurface({ service, rows }: HomeInput): HomeSurface {
 const unheardSurface = (text: string, again: boolean): HomeSurface => ({ ...surfaceOf("update-failed"), title: "Cotal may not have finished updating", description: text, ...(again ? { action: { step: "result", label: "Check again" } } : {}) });
 
 export function homeSurface(input: HomeInput): HomeSurface {
-  const { service, update: { progress, finish, ended } } = input;
+  const { service, begins, rows, update: { progress, finish, ended } } = input;
   if (finish) return { ...surfaceOf("update-failed"), title: finish.title, description: finish.text, action: { step: finish.action.step === "reinstall" ? "reinstall" : "installer", label: finish.action.label } };
   if (progress) return progress.failed ? { ...surfaceOf("update-failed"), description: progress.text, action: progress.action?.step === "connectors" ? { step: "connectors", label: progress.action.label } : RESTART } : { ...surfaceOf("updating"), description: progress.text };
+  // Where nothing was ever connected, nothing connects again.
+  if (begins && service.phase !== "ready" && (rows.length || service.account)) return surfaceOf("service-starting");
   switch (service.phase) {
     case "checking": return surfaceOf("checking");
     case "ready": return readySurface(input);

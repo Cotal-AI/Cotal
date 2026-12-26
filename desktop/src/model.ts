@@ -111,7 +111,7 @@ export function hostView(host: Host, now: number): SpaceView {
   if (apps) return apps;
   if (state === "starting" || state === "restarting") {
     const failed = Number(host.exitsInARow) || 0, startup = host.startup as { step?: unknown; done?: unknown; total?: unknown; startedAt?: unknown } | undefined, repair = host.startupPhase as { startedAt?: unknown } | undefined;
-    if (retryAt !== undefined) return { word: "Reconnecting", text: failed >= 2 ? `Connecting stopped ${failed} times.` : startupFailure === "space-unavailable" ? "The space didn't answer." : "It didn't connect.", ...waits };
+    if (retryAt !== undefined) return { word: "Reconnecting", text: startupFailure === "space-unavailable" ? "The space didn't answer." : failed >= 2 ? `It didn't connect ${failed} times in a row.` : "It didn't connect.", ...waits };
     if (host.accessObservation === SPACE_ACCESS_UNCONFIRMED) return { word: "Reconnecting", text: ROW_COPY.spaceAccessUnconfirmed };
     const slow = time(host.unitUnconfirmedSince), quiet = time(host.observedAt);
     if (slow !== undefined && now - slow >= SLOW_SYSTEM_MS) return { word: "Reconnecting", text: ROW_COPY.slowSystem, since: slow };

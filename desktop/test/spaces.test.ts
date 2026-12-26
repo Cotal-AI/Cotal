@@ -795,7 +795,7 @@ test("a space that connects says how far it is and since when, and one that wait
   const at = (ms: number) => new Date(NOW + ms).toISOString(), one = (more: Record<string, unknown>) => working({ account: account([connected("acme", { observed: "starting" })]), managers: [host("acme", { state: "starting", hostingIntent: true, ...more })] });
   const it = await open(context, one({ startup: { progress: 3, elapsedSeconds: 20, startedAt: at(-20_000), step: "clearing", done: 15_434, total: 25_303 } })), { spaces } = it.app;
   const seen = () => { const { word, text, since, retryAt, fix } = row(it, "acme"); return [word, text, since === undefined ? undefined : since - NOW, retryAt === undefined ? undefined : retryAt - NOW, fix?.label]; };
-  assert.deepEqual(seen(), ["Reconnecting", "Connecting. Clearing this computer's old sign-ins (60%)…", -20_000, undefined, undefined]);
+  assert.deepEqual(seen(), ["Reconnecting", "Connecting. Tidying up after last time (60%)…", -20_000, undefined, undefined]);
   await it.say(one({ state: "restarting", exitsInARow: 1, nextTryAt: at(30_000) }));
   assert.deepEqual(seen(), ["Reconnecting", "It didn't connect.", undefined, 30_000, "Try now"]);
   it.replies["manager-start"] = () => { it.status = one({ exitsInARow: 1, startup: { progress: 1, elapsedSeconds: 0, startedAt: at(500), step: "asking" } }); return { space: "acme", state: "starting" }; };

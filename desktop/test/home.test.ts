@@ -172,6 +172,37 @@ test("a service that was just set up or started is starting, and a computer that
   });
 });
 
+test("while the service is stopped the spaces leave the one button to the top, and Start is seen there at once", async context => {
+  const it = await started(context, working(), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab")] }; });
+  const rows = () => it.app.home.get().rows.map(({ space, group, word, text, fix, unsaid }) => [space, group, word, text, fix?.label, unsaid]);
+  const all = (text: string) => ["acme", "lab"].map(space => [space, "other", undefined, text, undefined, true]);
+  it.status = stoppedByYou();
+  await it.app.service.read();
+  assert.deepEqual([top(it), rows()], [["Needs you", "The background service is stopped", "start", "Start background service"], all(ROW_COPY.serviceStopped)]);
+  it.replies.start = undefined;
+  void it.app.service.start();
+  await settle();
+  assert.deepEqual([top(it), rows()], [["Reconnecting", "The background service is starting", undefined, undefined], all(ROW_COPY.waitsForService)], "before the service has said anything");
+  it.last("start").answer(refused("OPERATION_FAILED", { message: "no" }));
+  await settle();
+  assert.deepEqual([it.state("service"), top(it)[1], rows()], ["failed", "The background service is stopped", all(ROW_COPY.serviceStopped)], "a start that failed is over");
+  it.replies.start = {};
+  it.status = working();
+  await it.app.service.start(true);
+  assert.deepEqual([top(it)[1], rows()[0]!.slice(0, 3)], ["This computer is connected", ["acme", "using", "Working"]]);
+  it.status = serviceRemoved();
+  await it.app.service.read();
+  assert.deepEqual([top(it)[1], rows()], ["The background service isn't set up", all(ROW_COPY.serviceNotSetUp)]);
+});
+
+test("a computer that was never connected keeps its sign-in while its service starts", async context => {
+  const it = await started(context, nothingSetUp());
+  it.replies.install = undefined;
+  void it.app.service.start();
+  await settle();
+  assert.deepEqual([it.state("service"), top(it)], ["running", ["Needs you", "Connect this computer", "sign-in", "Sign in"]]);
+});
+
 test("a service that isn't running is started, and one that runs and never answers is restarted after a question", async context => {
   const gone = refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true } });
   for (const [status, title, step] of [[gone, "The background service isn't running", "start"], [silent(), "Can't reach the background service", "restart"]] as const) {

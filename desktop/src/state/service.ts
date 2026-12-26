@@ -296,8 +296,11 @@ export class Service extends Store<ServiceState> {
     throw new DaemonRefusal("OPERATION_UNKNOWN", "The background service didn't say how this ended.");
   }
 
+  /** Whether it is being started because the person asked for it. */
+  begins(): boolean { const running = this.app.operations.of("service"); return running?.state === "running" && running.turns === "on"; }
+
   start(again = false): Promise<void> {
-    return this.app.operations.run("service", { label: "Starting the background service…", failure: "The background service didn't start", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Starting the background service…", failure: "The background service didn't start", turns: "on", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
       // The try before may have got there after all.
       if (again) await this.read({ signal });
       await this.up(signal);

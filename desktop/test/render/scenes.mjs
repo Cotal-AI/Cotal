@@ -48,6 +48,8 @@ const press = (role, name) => page => page.getByRole(role, { name }).first().cli
 const turn = label => press("switch", `Use ${label} on this computer`);
 const steps = (...all) => async page => { for (const step of all) { await step(page); await page.waitForTimeout(60); } };
 const apps_ = press("button", /^Agent apps/), settings = press("button", /^Settings/);
+/** The person stopped the service somewhere else, while the window was open. */
+const stopped = page => page.evaluate(() => window.__lose({ code: "NOT_RUNNING", message: "The background service did not answer.", detail: { installed: true, stopped: "by-you" } }));
 /** On the page itself: what is said to a screen reader only stands outside it. */
 const waitForText = text => page => page.locator("main").getByText(text).first().waitFor();
 
@@ -72,7 +74,7 @@ export const scenes = [
   { name: "connecting", get native() { return { ...working, status: { ...working.status, account: account([away("acme"), away("personal"), away("launch")]), agents: [], managers: [
     starting("acme", { startup: { progress: 9, elapsedSeconds: 95, startedAt: later(-95_000), step: "clearing", done: 15_434, total: 25_303 } }), starting("personal", { startup: { progress: 1, elapsedSeconds: 8, startedAt: later(-8_000), step: "asking" } }), starting("launch", { startup: { progress: 3, elapsedSeconds: 41, startedAt: later(-41_000), step: "joining" } })] } }; }, expect: async page => { await waitForText("(60%)")(page); await page.locator("#status-word").getByText("Connecting", { exact: true }).waitFor({ state: "attached" }); } },
   { name: "connecting-waits", get native() { return { ...working, status: { ...working.status, account: account([connected, away("personal"), away("launch")]), managers: [
-    host("acme"), waiting("personal", { exitsInARow: 3, nextTryAt: later(28_000) }), waiting("launch", { exitsInARow: 1, nextTryAt: later(9_000), connection: { state: "unreachable" } })] } }; }, expect: waitForText("Connecting stopped 3 times.") },
+    host("acme"), waiting("personal", { exitsInARow: 3, nextTryAt: later(28_000) }), waiting("launch", { exitsInARow: 1, nextTryAt: later(9_000), connection: { state: "unreachable" } })] } }; }, expect: waitForText("It didn't connect 3 times in a row.") },
   { name: "add-refused", native: { ...working, refusals: { setup: { code: "UNREACHABLE", message: "No answer." } } }, act: turn("Ada's space"), expect: waitForText("Can't reach your space") },
   { name: "removing-asks", native: { ...working, replies: { "service-disconnect-review": { kind: "service-disconnect-review", space: "acme", agents: [{ id: "a1", name: "reviewer", application: "claude-code" }] } } }, act: turn("Acme Research"), expect: waitForText("Turn off Acme Research on this computer?"), waits: true },
   { name: "removing", native: { ...working, hold: ["service-disconnect"] }, act: turn("Acme Research"), expect: waitForText("Turning it off") },
@@ -88,6 +90,8 @@ export const scenes = [
   { name: "space-needs-you", native: { ...working, status: { ...working.status, account: account([{ space: "acme", desired: true, observed: "refused", lastRefusal: OWNER_MUST_ALLOW }, { space: "launch", desired: true, observed: "refused" }]), managers: [starting("acme", { state: "refused", lastRefusal: OWNER_MUST_ALLOW }), starting("launch", { state: "refused" })] } }, expect: waitForText("The space owner needs to allow this computer") },
   { name: "sign-in-expired", native: { ...working, status: { ...working.status, account: account([connected], { mode: "sign-in-required" }) } }, expect: waitForText("to keep this computer connected") },
   { name: "service-stopped", native: silent("NOT_RUNNING", { installed: true, stopped: "by-you" }), expect: waitForText("The background service is") },
+  { name: "service-stopped-spaces", native: working, act: stopped, expect: waitForText("while the background service is stopped") },
+  { name: "service-starting", native: { ...working, hold: ["start"] }, act: steps(stopped, press("button", "Start background service")), expect: waitForText("Waiting for the background service") },
   { name: "service-not-running", native: { ...silent("NOT_RUNNING", { account: { idpUrl: CLOUD, label: "ada@example.com" } }), platform: "win32" }, expect: waitForText("The background service") },
   { name: "service-not-running-settings", native: { ...silent("NOT_RUNNING", { account: { idpUrl: CLOUD, label: "ada@example.com" } }), platform: "win32", replies: { service: { ...portrait, availability: "unknown", version: null, location: null, kind: null, own: false, identityKnown: false, agents: null, lines: null } } }, act: settings, expect: waitForText("ada@example.com") },
   { name: "service-disk-full", native: silent("DISK_FULL"), expect: waitForText("Your disk is full") },
