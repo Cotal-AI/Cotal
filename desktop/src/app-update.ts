@@ -325,23 +325,26 @@ export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boo
 const stoppedPartwaySentence = (target: string): string =>
   `Cotal ${target} stopped partway through installing, so its background service is off. Install again finishes the update.`;
 
-/** The interrupted-setup card after setup stopped partway: one in-app button, Install again, which
- *  checks for an update if the updater holds none, then downloads, verifies and applies the verified
- *  version it offers (the stopped one or a newer one). While that runs the card shows its progress with
- *  the same button, disabled. Two cases have no in-app path, so the card offers the installer download:
- *  a check that finished and offers no version for this build (the stopped release was withdrawn),
- *  named in its own sentence, and a build whose updater is not configured (undefined: the card keeps
- *  the general interrupted-setup view). A check that failed is not "nothing found" and keeps Install again. */
-export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, update: AppUpdate | undefined, running = false): { title: string; description: string; action: "reinstall" | "installer"; label: string; busy: boolean } | undefined {
-  if (!updateStoppedPartway(receipt) || update?.phase === "unconfigured") return undefined;
-  const title = "Cotal didn't finish updating";
-  if (update?.phase === "current" && !running) return { title, description: `Cotal ${receipt!.target} is no longer offered as an update. Download the installer to finish installing Cotal.`, action: "installer", label: "Download installer", busy: false };
+/** The card for a setup that ended before it was finished, however it ended: one in-app button, Install
+ *  again, which checks for an update if the updater holds none, then downloads, verifies and applies the
+ *  verified version it offers (the one setup was installing or a newer one). While that runs the card shows
+ *  its progress with the same button, disabled. `failed` is what the app knows of that setup. It knows
+ *  nothing of one the person ran by hand, which then was for this version. Where the last try met a Cotal
+ *  program that still ran, the card names that. Two cases have no in-app path, so the card offers the
+ *  installer download: a check that finished and offers no version for this build (the release was
+ *  withdrawn), named in its own sentence, and a build whose updater is not configured (undefined: the card
+ *  keeps the general interrupted-setup view). A check that failed is not "nothing found" and keeps Install again. */
+export function unfinishedSetup(failed: AppUpdateReceipt | undefined, appVersion: string | undefined, update: AppUpdate | undefined, running = false): { title: string; description: string; action: "reinstall" | "installer"; label: string; busy: boolean } | undefined {
+  if (update?.phase === "unconfigured") return undefined;
+  const title = "Cotal didn't finish updating", target = failed?.target ?? appVersion ?? "";
+  if (update?.phase === "current" && !running) return { title, description: `Cotal ${target} is no longer offered as an update. Download the installer to finish installing Cotal.`, action: "installer", label: "Download installer", busy: false };
   const working = running || ["checking", "downloading", "installing"].includes(update?.phase ?? "");
   const progress = update && ["checking", "downloading", "installing"].includes(update.phase) ? appUpdateSummary(update, true) : "Checking for the update…";
+  const closing = updateStillClosing(failed);
   return {
     title,
-    description: working ? progress : stoppedPartwaySentence(receipt!.target),
-    action: "reinstall", label: "Install again", busy: working,
+    description: working ? progress : closing ? appliedUpdateSummary(failed, appVersion, undefined)! : stoppedPartwaySentence(target),
+    action: "reinstall", label: closing ? "Try again" : "Install again", busy: working,
   };
 }
 

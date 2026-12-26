@@ -24,7 +24,7 @@ export interface UpdatesState {
   readonly release?: ReleaseCheck;
   /** How the last update ended, until the next one starts. */
   readonly receipt?: AppUpdateReceipt;
-  /** The update that stopped partway, for as long as this app runs: only installing again settles it. */
+  /** The update that failed, for as long as this app runs: where setup didn't finish, only installing again settles it. */
   readonly stopped?: AppUpdateReceipt;
   /** The installed update needs no more waiting: the new service was seen with everything back, or setup said that there is none. */
   readonly finished: boolean;
@@ -118,7 +118,7 @@ export class Updates extends Store<UpdatesState> {
     if (outcome) await this.present(outcome);
     await known;
     const { stopped } = this.get();
-    if (outcome?.taken === "startup" && stopped && this.service.get().phase === "setup-interrupted" && saved("localStorage", FINISHED) !== stopped.target) {
+    if (outcome?.taken === "startup" && stopped && updateStoppedPartway(stopped) && this.service.get().phase === "setup-interrupted" && saved("localStorage", FINISHED) !== stopped.target) {
       save("localStorage", FINISHED, stopped.target);
       void this.reinstall();
     } else void this.background();
@@ -175,7 +175,7 @@ export class Updates extends Store<UpdatesState> {
     if (attempt !== undefined) { this.shown = attempt; save("sessionStorage", SHOWN, attempt); }
     if (result && "unreadable" in result) return this.set({ result: "unreadable", receipt: undefined });
     const receipt = withServiceRecord(result ?? undefined, await this.app.native.invoke<ServiceRecord | null>("app_update_service_record").catch(() => null));
-    this.set({ receipt, result: undefined, finished: false, slow: false, ...(updateStoppedPartway(receipt) ? { stopped: receipt } : {}) });
+    this.set({ receipt, result: undefined, finished: false, slow: false, ...(receipt?.phase === "failed" ? { stopped: receipt } : {}) });
     if (receipt?.phase === "failed") this.nextApply = Date.now() + APPLY_MS;
     this.settle();
   }
@@ -476,7 +476,7 @@ export class Updates extends Store<UpdatesState> {
     finally { release?.(); this.applying = false; }
   }
 
-  /** Setup stopped partway, so the service is off until the same update, or a newer one, installs. */
+  /** Setup ended before it was finished, so the service is off until the same update, or a newer one, installs. */
   reinstall(): Promise<void> {
     return this.app.operations.run(KEY, { label: "Checking for the update…", failure: "Cotal didn't finish updating", way: "leave" }, async handle => {
       const failed = this.get().app?.phase === "failed";

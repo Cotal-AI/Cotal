@@ -26,9 +26,9 @@ on:
         type: boolean
         default: false
       updater_windows_install_again:
-        description: 'Verify Windows interrupted update automatic recovery and manual retry'
+        description: 'Verify Windows interrupted update automatic recovery and manual retry, or that the new app finishes a setup whose last step was ended'
         type: choice
-        options: ['off', 'automatic', 'manual']
+        options: ['off', 'automatic', 'manual', 'finish']
         default: 'off'
       updater_windows_idle_manager:
         description: 'Verify Windows setup preserves an idle hosted Manager through update'
@@ -1581,7 +1581,7 @@ jobs:
       mode: closed-window-preference
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
-    if: inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual'
+    if: inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual' || inputs.updater_windows_install_again == 'finish'
     runs-on: windows-2022
     timeout-minutes: 90
     steps:

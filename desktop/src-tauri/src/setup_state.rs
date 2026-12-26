@@ -80,9 +80,23 @@ pub fn interrupted(install: &Path) -> Result<bool, String> {
     }
 }
 
+/// Whether a release is an update for this app. A setup that ended before it was finished left the background service off, and the
+/// signed installer of the version it was putting in place is what finishes it, so until then the app's own version counts as one too.
+pub fn offers(current: &semver::Version, release: &semver::Version, unfinished: bool) -> bool {
+    release > current || unfinished && release == current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn its_own_version_is_an_update_only_until_the_setup_is_finished() {
+        let version = |text: &str| semver::Version::parse(text).unwrap();
+        let offered = |release: &str, unfinished: bool| offers(&version("0.234.0"), &version(release), unfinished);
+        assert_eq!(["0.233.0", "0.234.0", "0.235.0"].map(|release| offered(release, true)), [false, true, true]);
+        assert_eq!(["0.233.0", "0.234.0", "0.235.0"].map(|release| offered(release, false)), [false, false, true]);
+    }
 
     #[test]
     fn only_not_found_is_absent_and_every_other_open_error_is_unknown() {
