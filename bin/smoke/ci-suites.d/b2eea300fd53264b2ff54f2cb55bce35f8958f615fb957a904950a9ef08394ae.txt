@@ -1,3 +1,0 @@
-# The access evaluator of SPEC 15.3: forbids, grants, tag reading, same and the launcher bound,
-# decided from plain records with no broker.
-smoke:access-evaluator

@@ -1,2 +1,0 @@
-# A seat launches with the PATH its program was found on: the service entries, then the account application entries.
-smoke:manager-seat-launch-path

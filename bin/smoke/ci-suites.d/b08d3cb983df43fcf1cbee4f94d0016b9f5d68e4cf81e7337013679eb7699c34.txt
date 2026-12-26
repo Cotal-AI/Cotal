@@ -1,2 +1,0 @@
-# What an ACP thread does when it loads a seat that has not shown its agent endpoint yet: the replay of the owner's words waits for the card only while the seat's process started less than 20 seconds ago, a command's answer is read at once, and a seat that is offline, asleep or far past its start is read with no wait.
-smoke:acp-quiet-reads

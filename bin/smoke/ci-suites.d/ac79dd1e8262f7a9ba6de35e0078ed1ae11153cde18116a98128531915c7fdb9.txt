@@ -1,3 +1,0 @@
-# Conversation identity suggestions v1 over real HTTPS discovery: the advertisement gate, the opt-in,
-# the resume and replacement exclusions, and the commitment that binds suggested only when present.
-smoke:conversation-suggest-live

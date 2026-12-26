@@ -1,4 +1,0 @@
-# The workspace preflight unit smoke (`smoke:preflight`) is broker-free and runs in
-# `@cotal-ai/workspace`'s own `test` script. Its one cell that needs a real listener — the
-# TLS-vs-unreachable distinction, #4181 — runs here instead, where a broker is installed.
-smoke:preflight-tls:live

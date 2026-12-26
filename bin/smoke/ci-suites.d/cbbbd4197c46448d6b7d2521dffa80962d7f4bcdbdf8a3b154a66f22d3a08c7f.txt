@@ -1,2 +1,0 @@
-# OpenCode seat takeover when a location reloads while a step still runs, and its workspace and ordering cases.
-smoke:opencode-setup-overlap

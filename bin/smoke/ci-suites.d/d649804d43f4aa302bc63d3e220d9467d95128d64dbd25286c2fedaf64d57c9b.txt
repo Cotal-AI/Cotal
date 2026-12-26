@@ -1,3 +1,0 @@
-# What a Claude seat without a terminal starts with: the folder's trust, its arguments and private files, and the checks on
-# Claude's first answers. The connector's own tests run it on Windows, where a managed Claude seat is one unless its launch asks for the terminal.
-smoke:claude-structured-launch

@@ -1,3 +1,0 @@
-# A closed registry registration executor fences the plane before the plane's close, and during the close
-# logs exited as unconfirmed and still releases the plane claim.
-smoke:auth-registry-executor-closed

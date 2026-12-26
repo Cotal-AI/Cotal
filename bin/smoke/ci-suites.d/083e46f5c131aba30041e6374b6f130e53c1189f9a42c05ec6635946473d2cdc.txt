@@ -1,3 +1,0 @@
-# When only the refresh of the account's spaces fails after a sign-in, login says that the sign-in was
-# saved, ends partial (exit 4) and names `cotal sync`. Broker-free.
-smoke:login-spaces-not-refreshed

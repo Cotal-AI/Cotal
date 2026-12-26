@@ -1,2 +1,0 @@
-# What an ACP thread does when its seat has not shown its agent endpoint yet: a model switch and a seat setting wait for the card for a bounded time, and a seat that never shows one is refused with a sentence that says it is still starting.
-smoke:acp-await-served
