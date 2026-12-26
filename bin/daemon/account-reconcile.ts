@@ -363,7 +363,7 @@ function createHostingReport(saved: Saved, managers: Managers) {
   };
 }
 
-/** `session` is null where the sign-in can't be read, and the record then stands without it. */
+/** `session` is null where the sign-in can't be read: any sign-in's record of this binding then matches. */
 function withdrawn(home: string, space: string, owner: string, id: string, bindingRevision: number, session?: string | null): boolean {
   const row = readManagerWithdrawal(home, space);
   return !!(row?.local && row.completed && row.binding.owner === owner && row.binding.id === id &&
@@ -386,10 +386,11 @@ function locallyRemovedSpace(home: string, space: string, prior: ManagedSpace | 
   return (prior && withdrawn(home, space, prior.owner, prior.id, prior.revision, session)) || prior?.removedAt !== undefined;
 }
 
-/** For the space list, which goes on while the accounts saved here can't be read. */
-function listedAsRemoved(home: string, space: string, prior: ManagedSpace | undefined): boolean {
+/** For the space list, which goes on while the accounts saved here can't be read. `undefined` is a recorded
+ *  removal whose sign-in can't be checked. */
+function listedAsRemoved(home: string, space: string, prior: ManagedSpace | undefined): boolean | undefined {
   try { return locallyRemovedSpace(home, space, prior); }
-  catch { return prior !== undefined && (prior.removedAt !== undefined || withdrawn(home, space, prior.owner, prior.id, prior.revision, null)); }
+  catch { return prior?.removedAt !== undefined || (prior && withdrawn(home, space, prior.owner, prior.id, prior.revision, null) ? undefined : false); }
 }
 
 async function disconnectAccountSpace(services: ServiceConnections, managers: Managers, space: string): Promise<void> {
@@ -549,7 +550,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const hosted = removed ? undefined : managers.status(space), service = services.status(space).state;
     // An answering Manager lets the account launch here; one that lost its connection names why.
     const statusScopeRefused = isManagerStatusScopeRefused(hosted);
-    const observed = removed ? "removed on this computer" : statusScopeRefused ? "refused" : hosted?.connection?.state ?? hostedObserved(hosted?.state, service, managerOnlyHere);
+    const observed = removed ? "removed on this computer" : removed === undefined && !hosted?.hostingIntent ? "unknown" : statusScopeRefused ? "refused" : hosted?.connection?.state ?? hostedObserved(hosted?.state, service, managerOnlyHere);
     const deferred = desired && !conflicts.has(space) && hosted?.windowsActivationDeferred === true;
     const removal = !desired && !removed && hosted?.hostingIntent === false && prior?.removalAttempt;
     const progress = removal ? removing.has(space) ? { state: "running" as const } : { state: "failed" as const, reason: removal.failure ?? INTERRUPTED_REMOVAL } : undefined;

@@ -162,6 +162,11 @@ function accountScope(contexts: ReadonlyMap<string, AccountContext>, reconciler:
 function savedAccounts(home: string, log: (line: string) => void) {
   let unread: string | undefined;
   const thrown = new WeakSet<object>();
+  const note = (file: string | undefined) => {
+    const words = file ? `Cotal couldn't read ${file}, so it can't check the accounts saved on this computer.` : "Cotal couldn't read the accounts saved on this computer.";
+    if (words !== unread) log(`daemon: ${words}`);
+    unread = words;
+  };
   return {
     read(paused: ReadonlySet<string>) {
       try {
@@ -169,16 +174,16 @@ function savedAccounts(home: string, log: (line: string) => void) {
         unread = undefined;
         return accounts;
       } catch (error) {
-        const file = isCommandFailure(error) ? (error.target as { path?: string } | undefined)?.path : undefined;
-        const words = file ? `Cotal couldn't read ${file}, so it can't check the accounts saved on this computer.` : "Cotal couldn't read the accounts saved on this computer.";
-        if (words !== unread) log(`daemon: ${words}`);
-        unread = words;
+        note(isCommandFailure(error) ? (error.target as { path?: string } | undefined)?.path : undefined);
         thrown.add(error as object);
         throw error;
       }
     },
-    /** Whether this error came from reading a saved file, so no host gave it. */
-    threw: (error: unknown) => error instanceof SavedAccountsUnreadableError || thrown.has(error as object),
+    /** Whether this error came from reading a saved file, so no host gave it. One from inside a poll is noted here. */
+    threw(error: unknown) {
+      if (error instanceof SavedAccountsUnreadableError) note(error.path);
+      return error instanceof SavedAccountsUnreadableError || thrown.has(error as object);
+    },
     unread: () => unread,
   };
 }
@@ -279,7 +284,6 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
       const hooks = { beginRetry, finishRetry, requireSignIn, log };
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
-        // The next check of the saved accounts reports a file that can't be read.
         if (context.abort.signal.aborted || abort.signal.aborted || saved.threw(error)) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
         reconciler.accountHealth(account.ownerKey, false);

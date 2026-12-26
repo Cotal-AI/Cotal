@@ -2073,9 +2073,9 @@ The sign-in cache check includes provider keys and session records, not only the
 
 A running background service goes on while it can't read one of these files. It logs the file's name
 once and tries again every few seconds. Meanwhile each account keeps the state it last had, the status
-gives the reason in `account.unread`, and a space's `provider` is `null`. A service that was started
-like this shows the mode `unavailable`. `cotal daemon repair` then reports an `account` step that it
-`cannot` fix. An unreadable entry for an account that isn't signed in now only leaves `provider` `null`.
+gives the reason in `account.unread`, and a space's `provider` is `null`. A space that was removed on
+this computer reads `unknown` until its sign-in can be checked. A service that was started like this
+shows the mode `unavailable`. `cotal daemon repair` then reports an `account` step that it `cannot` fix.
 
 `connect-check` asks the running daemon whether it could register with a space as its own service.
 If the selected daemon is stopped, the refusal gives a foreground startup command that keeps the
