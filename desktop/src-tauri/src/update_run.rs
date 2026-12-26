@@ -53,8 +53,14 @@ fn seen(pid: u32) -> Result<Option<String>, ()> {
 #[cfg(target_os = "macos")]
 fn seen(pid: u32) -> Result<Option<String>, ()> {
     let output = std::process::Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().map_err(|_| ())?;
-    let text = String::from_utf8(output.stdout).map_err(|_| ())?.trim().to_string();
-    Ok((output.status.success() && !text.is_empty()).then_some(text))
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).map(|text| text.trim().to_string()).map_err(|_| ());
+    let (start, trouble) = (text(output.stdout)?, text(output.stderr)?);
+    match output.status.code() {
+        Some(0) if !start.is_empty() => Ok(Some(start)),
+        // `ps` ends with 1 and says nothing where no process has the number. Anything else is a `ps` that didn't tell.
+        Some(1) if start.is_empty() && trouble.is_empty() => Ok(None),
+        _ => Err(()),
+    }
 }
 
 #[cfg(all(windows, feature = "desktop"))]
@@ -78,7 +84,7 @@ fn seen(pid: u32) -> Result<Option<String>, ()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop"))))]
-fn seen(_pid: u32) -> Result<Option<String>, ()> { Ok(None) }
+fn seen(_pid: u32) -> Result<Option<String>, ()> { Err(()) }
 
 pub fn alive(run: &Run) -> bool {
     process_start(run.pid).as_deref() == Some(run.start.as_str())
@@ -144,12 +150,26 @@ pub fn write(path: &Path, run: &Run) -> Result<(), String> {
     rename(&temporary, path).map_err(|error| { let _ = fs::remove_file(&temporary); error.to_string() })
 }
 
+/// One caller at a time judges the record that is there and puts its own in place, so nobody moves aside one that they did not read.
+/// The system lets go of the lock when the file is closed, also when the process ends.
+fn alone(path: &Path) -> std::io::Result<fs::File> {
+    if let Some(directory) = path.parent() { fs::create_dir_all(directory)?; }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let file = options.open(path.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Starts this process's update, or joins the live one. A record that is finished, that makes no sense or whose process is gone is
 /// moved aside. A process is gone when no process has its number, or when the one that has it started at another time. The caller runs
 /// no update itself, so a record of its own process is one whose end could not be written.
 pub fn begin(path: &Path, pid: u32, start: String) -> Result<Begin, String> { begin_seeing(path, pid, start, seen) }
 
 fn begin_seeing(path: &Path, pid: u32, start: String, seen: impl Fn(u32) -> Result<Option<String>, ()>) -> Result<Begin, String> {
+    let _alone = alone(path).map_err(|error| format!("The record of the last update could not be locked: {error}"))?;
     for _ in 0..3 {
         let run = Run { schema: 1, id: unique(), pid, start: start.clone(), phase: "starting".into(), target: None, reason: None, code: None };
         match create(path, &run) {
@@ -187,6 +207,13 @@ mod tests {
         (std::process::id(), process_start(std::process::id()).unwrap_or_else(|| "unavailable".into()))
     }
     fn held(path: &Path) -> Run { read(path).unwrap().unwrap() }
+    /// The number of a process that has ended.
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop")))]
+    fn ended() -> u32 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(child.wait().unwrap().success());
+        child.id()
+    }
 
     #[test]
     fn the_first_caller_starts_and_the_record_is_complete() {
@@ -218,10 +245,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop")))]
     fn a_record_whose_process_is_gone_is_kept_aside_and_the_next_update_starts() {
         let path = scratch();
         for phase in ["starting", "downloading", "installing"] {
-            let gone = Run { schema: 1, id: format!("old-{phase}"), pid: u32::MAX - 1, start: "never".into(), phase: phase.into(), target: Some("9.9.9".into()), reason: None, code: None };
+            let gone = Run { schema: 1, id: format!("old-{phase}"), pid: ended(), start: "never".into(), phase: phase.into(), target: Some("9.9.9".into()), reason: None, code: None };
             write(&path, &gone).unwrap();
             let (pid, start) = own();
             let Begin::Started(run) = begin(&path, pid, start).unwrap() else { panic!("started") };
@@ -262,7 +290,33 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop")))]
     fn the_system_tells_a_running_process_from_a_number_that_none_has() {
         assert!(matches!(seen(std::process::id()), Ok(Some(_))));
-        assert_eq!(seen(u32::MAX - 1), Ok(None));
+        assert_eq!(seen(ended()), Ok(None));
+    }
+
+    #[test]
+    fn of_many_callers_that_find_an_old_record_one_starts_and_the_others_join_it() {
+        let dead = Run { schema: 1, id: "old".into(), pid: 7408, start: "8:59".into(), phase: "starting".into(), target: None, reason: None, code: None };
+        let done = Run { phase: "failed".into(), ..dead.clone() };
+        for old in [serde_json::to_vec(&dead).unwrap(), serde_json::to_vec(&done).unwrap(), b"{ not json".to_vec()] {
+            for _ in 0..20 {
+                let path = scratch();
+                fs::write(&path, &old).unwrap();
+                let ready = std::sync::Barrier::new(16);
+                let started: Vec<Run> = std::thread::scope(|scope| {
+                    let callers: Vec<_> = (1..=16).map(|pid: u32| {
+                        let (path, ready) = (&path, &ready);
+                        scope.spawn(move || {
+                            ready.wait();
+                            begin_seeing(path, pid, pid.to_string(), |other| Ok(Some(other.to_string()))).unwrap()
+                        })
+                    }).collect();
+                    callers.into_iter().filter_map(|caller| match caller.join().unwrap() { Begin::Started(run) => Some(run), Begin::Joined => None }).collect()
+                });
+                assert_eq!(started, [held(&path)]);
+                assert_eq!(fs::read(path.with_extension("previous")).unwrap(), old);
+                fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            }
+        }
     }
 
     #[test]
