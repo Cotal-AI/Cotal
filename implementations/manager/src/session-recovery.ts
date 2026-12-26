@@ -345,7 +345,7 @@ export class SessionRecovery {
 
   /** Restart one managed process in place. Identity, lifecycle, credentials, durables, children,
    *  and the manager row remain owned; only the process handle/control endpoint change. Budget
-   *  comes from `restart.policy` when spawn carried `supervise`; otherwise the Pi session-recovery
+   *  comes from `restart.policy` when spawn carried `supervise`; otherwise the session-recovery
    *  constants. Spending the budget falls through to normal retirement. */
   recoverManagedSession(a: ManagedAgent): void {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.deps.executionRefusal());

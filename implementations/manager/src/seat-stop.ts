@@ -484,7 +484,7 @@ export class SeatStop {
   }
 
   /** A managed agent's process exited: on its own (crash, /exit, finished), or after a stop this
-   *  manager started, whose recorded cause then frees the slot. Continuation-capable Pi seats
+   *  manager started, whose recorded cause then frees the slot. Continuation-capable seats
    *  restart in place after readiness; a spawn carrying `supervise` restarts any connector the same
    *  way, without classifying a session-state file. Every other exit follows the existing terminal
    *  path. */
@@ -513,7 +513,7 @@ export class SeatStop {
           return;
         }
       } catch (error) {
-        console.error(`! ${a.name}: cannot classify Pi process exit for recovery: ${rejectionText(error)} - retiring the seat`);
+        console.error(`! ${a.name}: cannot tell from its session state whether to recover it: ${rejectionText(error)} - retiring the seat`);
       }
     }
     this.freeSlot(a, true, a.stopCause ?? "process-exit");
