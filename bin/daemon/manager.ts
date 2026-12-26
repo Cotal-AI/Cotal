@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
+import { mayLaunch } from "./hosting.js";
 import { accessUnconfirmed, childIsLive, endHostedStart, hostedManagerStatus, ownStart, startWaitingHost } from "./manager-status.js";
 import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
@@ -165,6 +166,7 @@ export interface Live {
   accessObservation?: { child: ManagerChild; observedAt: string };
   timer?: ReturnType<typeof setTimeout>;
   retryAt?: number; // when `timer` starts this Manager again
+  asking?: AbortController; // while a start asks whether this is still the same space
   healthTimer?: ReturnType<typeof setTimeout>;
   healthTask?: Promise<void>;
   stopping: boolean;
@@ -764,8 +766,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         throw new Error("the hosted Manager changed or stopped while opening its control session");
       }
       const session: ProbeSession = { child, instanceId: selected, nc, caller, expiresAtMs };
-      l.exchangeFailedUntil = undefined;
-      l.lastExchangeError = undefined;
+      l.exchangeFailedUntil = l.lastExchangeError = undefined;
       l.probeSession = session;
       void nc.closed().then(() => { if (l.probeSession === session) l.probeSession = undefined; });
       return session;
@@ -996,9 +997,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       node = retained.node;
       argv[argv.length - 1] = retained.entry;
     }
+    if (!await mayLaunch(l, home, { ended: () => closed || generationPending || l.stopping, refuse, schedule })) return l.view;
     closeProbeSession(l);
-    l.exchangeFailedUntil = undefined;
-    l.lastExchangeError = undefined;
+    l.exchangeFailedUntil = l.lastExchangeError = undefined;
     l.view = { ...l.view, state: "starting", connection: undefined, reason: "waiting for the hosted Manager to initialize and register", next: undefined, observedAt: undefined };
     let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
     let authorityTerminal = false;

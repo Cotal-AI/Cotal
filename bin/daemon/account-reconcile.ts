@@ -8,7 +8,7 @@ import { isDaemonSpaceName, type HostedManager } from "./protocol.js";
 import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, isMeshRegistryError, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccounts } from "@cotal-ai/auth";
-import { checkHostingPrerequisite, ensureHostedManager, otherSpace } from "./hosting.js";
+import { checkHostingPrerequisite, ensureHostedManager, OTHER_SPACE_MESSAGE } from "./hosting.js";
 import { isManagerStatusScopeRefused, managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } from "./manager-withdrawal.js";
@@ -396,8 +396,11 @@ function listedAsRemoved(home: string, space: string, prior: ManagedSpace | unde
 async function disconnectAccountSpace(services: ServiceConnections, managers: Managers, space: string): Promise<void> {
   await managers.refresh(space);
   try { await managers.disconnect(space, { account: true }); }
-  // Also where nothing was asked of the space: what this computer knew of it would refuse the space when it is turned on again.
-  finally { await services.disconnect(space); }
+  finally {
+    // Also where nothing was asked of the space: what this computer knew of it would refuse the space when it is turned on again.
+    const { state } = await services.disconnect(space);
+    if (state === "local-state-error") throw new Error("local service records were not fully removed");
+  }
 }
 
 /** Reconcile through the same checked service and Manager operations as local setup. */
@@ -407,17 +410,10 @@ async function askForApprovalAgain(services: ServiceConnections, space: string, 
   return result;
 }
 
-/** Start the agent host for a button, a repair or an update. As when the account turns a space on, one that this computer knew as another
- *  space starts nothing, and its row says why. */
-async function startKnownSpace(home: string, managers: Managers, refusals: Map<string, string>, space: string): Promise<HostedManager> {
-  const other = await otherSpace(space, home);
-  if (!other) return managers.start(space);
-  refusals.set(space, other.outcome);
-  return { ...managers.status(space), reason: other.message };
-}
-
 function currentManagerRefusal(saved: string | undefined, hosted: HostedManager | undefined, deferred: boolean): string | undefined {
   if (isManagerStatusScopeRefused(hosted)) return hosted?.lastRefusal;
+  // The same as where the account's own check found it, so the row offers the same way out.
+  if (hosted?.state === "refused" && hosted.lastRefusal === OTHER_SPACE_MESSAGE) return "account-mismatch";
   if (saved === undefined && deferred) return hosted?.lastRefusal;
   if (saved !== SPACE_ACCESS_UNCONFIRMED) return saved;
   return hosted?.accessObservation ?? (hosted?.state === "starting" ? "Manager is not answering" : undefined);
@@ -569,7 +565,6 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
   return { apply, localRemoval, localAddition, serial, repairRemoval,
-    start: (space: string) => startKnownSpace(home, managers, refusals, space),
     askAgain: (space: string) => serial(() => askForApprovalAgain(services, space, refusals, holds)),
     attemptedRemoval: (space: string) => saved.spaces[space]?.removalAttempt !== undefined,
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },

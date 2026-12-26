@@ -435,9 +435,9 @@ for (const [name, space, before, after, text] of [
 });
 
 test("a start in a space that is another one now ends in Turn off, and not in a failure", async context => {
-  const ended = { state: "stopped", hostingIntent: true }, it = await open(context, working({ managers: [host("acme", ended)] }));
+  const ended = { state: "refused", hostingIntent: true }, it = await open(context, working({ managers: [host("acme", ended)] }));
   it.replies["manager-start"] = () => {
-    it.status = working({ account: account([connected("acme", { observed: "stopped", lastRefusal: "account-mismatch" })]), managers: [host("acme", ended)] });
+    it.status = working({ account: account([connected("acme", { observed: "refused", lastRefusal: "account-mismatch" })]), managers: [host("acme", ended)] });
     return { space: "acme", ...ended, reason: "This space isn't the one that this computer knew before." };
   };
   await it.app.spaces.start(row(it, "acme"));

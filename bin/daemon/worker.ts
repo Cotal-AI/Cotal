@@ -388,7 +388,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
         ? admitted(() => managers.startWaiting(req.space) ?? managers.status(req.space))
         : reconciler.serial(() => admitted(() => {
           clearCompletedLocalWithdrawal(machineHome, req.space);
-          return reconciler.start(req.space);
+          return managers.start(req.space);
         })) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
         : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
       return;

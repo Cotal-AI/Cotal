@@ -90,7 +90,7 @@ function notBegun({ lastRefusal = "" }: ComputerSpace): SpaceView | undefined {
   // A service from before this version doesn't connect a space while no agent app is installed.
   if (lastRefusal === "no available application") return needs("apps", "Set up agent apps", "No agent app is installed.");
   if (["", "Manager is not answering", SPACE_ACCESS_UNCONFIRMED, "proposal-expired", "proposal-refused"].includes(lastRefusal)) return undefined;
-  return needs("start", "Try again", lastRefusal === "local-state-error" ? "Cotal can't read what this computer saved about this space." : "Can't connect to this space.");
+  return needs("start", "Try again", lastRefusal === "local-state-error" ? ROW_COPY.savedUnusable : "Can't connect to this space.");
 }
 const TRY_NOW: SpaceRowRefusal = { action: "start", label: "Try now", text: "" };
 const time = (value: unknown): number | undefined => { const at = typeof value === "string" ? Date.parse(value) : typeof value === "number" ? value : Number.NaN; return Number.isFinite(at) ? at : undefined; };
@@ -127,6 +127,7 @@ export function hostView(host: Host, now: number): SpaceView {
     case "sign-in-required": return needs("sign-in", "Sign in", ROW_COPY.signIn);
     case "connector-setup-failed": case "connector-generation-mismatch": return needs("connectors", "Set up agent apps again", "Cotal couldn't set up the connections to your agent apps.");
     case "service-manager-silent": return needs("start", "Try again", ROW_COPY.systemSilent);
+    case "local-state-error": return needs("start", "Try again", ROW_COPY.savedUnusable);
   }
   return needs("start", "Try again", ROW_COPY.stopped);
 }

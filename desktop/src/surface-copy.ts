@@ -110,6 +110,7 @@ export const ROW_COPY = {
   systemSilent: "This computer took too long to start it.",
   silent: "This space hasn't answered for a while.",
   stopped: "Stopped. Choose Try again to connect it.",
+  savedUnusable: "Cotal can't use what this computer saved about this space.",
   signIn: "Sign in again to use this space.",
   spaceAccessUnconfirmed: "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.",
   spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.",

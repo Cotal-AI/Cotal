@@ -72,6 +72,7 @@ const HOSTS: HostCase[] = [
   { name: "its sign-in ended", host: ended({ startupFailure: "sign-in-required" }), word: "Needs you", text: "Sign in again to use this space.", label: "Sign in" },
   { name: "its connections to the agent apps failed", host: ended({ startupFailure: "connector-setup-failed" }), word: "Needs you", text: "Cotal couldn't set up the connections to your agent apps.", label: "Set up agent apps again" },
   { name: "the system never started it", host: ended({ startupFailure: "service-manager-silent" }), word: "Needs you", text: "This computer took too long to start it.", label: "Try again" },
+  { name: "what this computer saved about it can't be used", host: ended({ startupFailure: "local-state-error" }), word: "Needs you", text: "Cotal can't use what this computer saved about this space.", label: "Try again" },
   { name: "an old registration is in its way", host: ended({ startupFailure: "manager-cleanup-repair-required" }), word: "Needs you", text: "This space can't connect while an old registration of this computer is in the way.", label: "Remove old registration" },
   { name: "it stopped", host: ended({ lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }), word: "Needs you", text: "Stopped. Choose Try again to connect it.", label: "Try again" },
 ];
@@ -97,7 +98,7 @@ const REFUSALS: { name: string; row: ComputerSpace; host?: Host; word: Word; lab
   { name: "account space unavailable", row: seen("not-requested", { lastRefusal: "account space is currently unavailable" }), word: "Reconnecting" },
   { name: "unreachable", row: seen("not-requested", { lastRefusal: "unreachable" }), word: "Reconnecting" },
   { name: "space connection refused", row: seen("not-requested", { lastRefusal: "space connection refused; inspect daemon status" }), word: "Needs you", label: "Try again" },
-  { name: "what this computer saved can't be read", row: seen("not-requested", { lastRefusal: "local-state-error" }), word: "Needs you", label: "Try again" },
+  { name: "what this computer saved can't be used", row: seen("not-requested", { lastRefusal: "local-state-error" }), word: "Needs you", label: "Try again" },
   { name: "a refusal never seen", row: seen("not-requested", { lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }), word: "Needs you", label: "Try again" },
   { name: "Manager is not answering", row: seen("not-requested", { lastRefusal: "Manager is not answering" }), word: "Reconnecting" },
   { name: "nothing said", row: seen("not-requested"), word: "Reconnecting" },
@@ -109,7 +110,7 @@ test("every way an agent host can stand has its word, its sentence, its button a
     const { word: is, text: says, fix, since: from, retryAt: next } = view(seen("starting"), host);
     assert.deepEqual([is, says, fix?.label, from, next], [word, text, label, since === undefined ? undefined : NOW + since, retryAt === undefined ? undefined : NOW + retryAt], name);
   }
-  assert.equal(HOSTS.length, 32);
+  assert.equal(HOSTS.length, 33);
 });
 
 test("the agent host decides, and what the space's row says of its own registration changes nothing", () => {
@@ -133,7 +134,7 @@ test("a space that answers as another one than before is never offered a start, 
     assert.deepEqual(view(other({ windowsActivationDeferred: true }), host), expected, `an update waits, ${JSON.stringify(host)}`);
     assert.equal(view(other({ observed: "removed on this computer" }), host).fix, undefined, `it is off, ${JSON.stringify(host)}`);
   }
-  assert.equal(hosts.length, 39);
+  assert.equal(hosts.length, 40);
 });
 
 test("every part of a start that the service names has a sentence here", () => {
@@ -145,7 +146,7 @@ test("every part of a start that the service names has a sentence here", () => {
 test("a button on a row names what it does and never says only Repair", () => {
   const labels = EVERY.flatMap(({ name, fix }) => fix ? [[name, fix.label]] : []);
   for (const [name, label] of labels) assert.doesNotMatch(label!, /repair/i, name);
-  assert.equal(labels.length, 33);
+  assert.equal(labels.length, 34);
 });
 
 test("each saved refusal has its row word and its one button", () => {
