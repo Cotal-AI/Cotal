@@ -419,8 +419,9 @@ shows no dialog.
   patterns for the rest of the OpenCode session. On 2.x it saves an allow rule for the project. A
   note on Reject reaches the model as OpenCode's rejection message. Reject without a note sends
   `The user declined this tool call`, because OpenCode ends the turn on a rejection with no message.
-  Either way the agent can answer in the same turn. An ask whose input is too large to show leaves
-  the input out and offers only Reject. An ask whose text holds half an emoji opens no prompt.
+  Either way the agent can answer in the same turn. An ask that is too large to show leaves out the
+  input, what the call would touch or both, says how large that is, and offers only Reject. An ask
+  whose text holds half an emoji opens no prompt.
 - **A question** from OpenCode's question tool opens a form with one field per question. A
   question's listed choices are offered as a choice, and typing an answer of your own works only
   in OpenCode's dialog. Dismiss rejects the question. A 2.x form with a field the form profile has

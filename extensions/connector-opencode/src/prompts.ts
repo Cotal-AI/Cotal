@@ -112,8 +112,8 @@ const ONCE: PromptOption = { id: "once", label: "Allow once", effect: "proceed" 
 const REJECT: PromptOption = { id: "reject", label: "Reject", effect: "refuse", note: "optional" };
 
 /** The prompt for a permission ask. Its subject is the gated tool call; with no call seen, it is what
- *  the call would touch. A content over the desk's limit leaves the input out, or says how large the
- *  patterns are, and then offers only Reject: the desk lets nobody approve an input it cannot show. */
+ *  the call would touch. A content over the desk's limit leaves out the input, what the call would touch
+ *  or both, each with its size, and offers only Reject: nobody approves what they cannot see. */
 export function permissionContent(p: PermissionAsk): PromptContent {
   const options = [ONCE, ...(p.always ? [{ id: "always", label: "Allow always", effect: "proceed" as const, persists: p.always }] : []), REJECT];
   const content = (subject: PromptSubject, opts: PromptOption[], body?: string): PromptContent => ({
@@ -129,8 +129,12 @@ export function permissionContent(p: PermissionAsk): PromptContent {
   const tool = p.tool;
   const shown = content(tool ? { type: "tool", name: tool.name, input: { kind: "shown", value: tool.input } } : { type: "ai.cotal.opencode.permission", data: { action: p.action, patterns: p.patterns } }, options, body);
   if (fits(shown)) return shown;
-  const omitted = tool && content({ type: "tool", name: tool.name, input: { kind: "omitted", bytes: Buffer.byteLength(canonicalJson(tool.input)) } }, [REJECT], body);
-  if (omitted && fits(omitted)) return omitted;
+  if (tool) {
+    const omitted: PromptSubject = { type: "tool", name: tool.name, input: { kind: "omitted", bytes: Buffer.byteLength(canonicalJson(tool.input)) } };
+    const touches = `What this call would touch is too large to show here (${Buffer.byteLength(body)} bytes).`;
+    const smaller = [content(omitted, [REJECT], body), content(shown.subject!, [REJECT], touches), content(omitted, [REJECT], touches)].find(fits);
+    if (smaller) return smaller;
+  }
   return content({ type: "ai.cotal.opencode.permission", data: { action: p.action, omittedBytes: Buffer.byteLength(canonicalJson(p.patterns)) } }, [REJECT]);
 }
 
