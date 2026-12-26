@@ -98,6 +98,9 @@ check(`the set contains BOTH argument-bearing and zero-argument tools, so neithe
 // Identity-shaped on purpose: this is the confused-deputy case, not a generic typo. A tool that
 // accepted `owner` would be speaking for whoever the caller named.
 const IDENTITY_EXTRA = { owner: "u_attacker", actor: "someone-else" };
+/** The refusal in the words the agent reads. The sentence ends the text, so a serialized list of issues that holds it doesn't match. */
+const NAMES_THE_KEYS = `: Unrecognized keys: ${Object.keys(IDENTITY_EXTRA).map((k) => `"${k}"`).join(", ")}`;
+const textOf = (r: Record<string, unknown>) => (r.content as { text?: string }[])[0]?.text;
 const PROTOTYPE_EXTRA = JSON.parse('{"__proto__":true}') as Record<string, unknown>;
 const notClosed: string[] = [];
 const prototypeClosed: string[] = [];
@@ -162,14 +165,13 @@ let succeeded = false;
 try {
   const r = await client.callTool({ name: probeName, arguments: { ...IDENTITY_EXTRA } });
   succeeded = !r.isError;
-  if (r.isError) refusal = JSON.stringify(r.content);
+  if (r.isError) refusal = textOf(r);
 } catch (e) {
   refusal = (e as Error).message;
 }
 
 check("an MCP call carrying identity-shaped extras is REFUSED TO THE CALLER, naming the keys",
-  !succeeded && !!refusal && refusal.includes("unrecognized_keys") &&
-    Object.keys(IDENTITY_EXTRA).every((k) => refusal!.includes(k)),
+  !succeeded && !!refusal?.endsWith(NAMES_THE_KEYS),
   { refusal, succeeded });
 check("...and the tool's run never executed — the refusal precedes the effect, it does not report one",
   reached.length === 0, { reached });
@@ -182,13 +184,12 @@ const zeroName = zeroArg[0].name;
 try {
   const r = await client.callTool({ name: zeroName, arguments: { ...IDENTITY_EXTRA } });
   zeroSucceeded = !r.isError;
-  if (r.isError) zeroRefusal = JSON.stringify(r.content);
+  if (r.isError) zeroRefusal = textOf(r);
 } catch (e) {
   zeroRefusal = (e as Error).message;
 }
 check(`a ZERO-ARGUMENT tool (${zeroName}) also refuses identity-shaped extras rather than running without them`,
-  !zeroSucceeded && !!zeroRefusal && zeroRefusal.includes("unrecognized_keys") &&
-    Object.keys(IDENTITY_EXTRA).every((k) => zeroRefusal!.includes(k)) && reached.length === 0,
+  !zeroSucceeded && !!zeroRefusal?.endsWith(NAMES_THE_KEYS) && reached.length === 0,
   { zeroRefusal, zeroSucceeded, reached });
 
 // POSITIVE CONTROL, and the reason the two `reached.length === 0` assertions above mean anything:

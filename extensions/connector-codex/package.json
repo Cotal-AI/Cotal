@@ -33,14 +33,14 @@
     "@cotal-ai/connector-core": "workspace:*",
     "@cotal-ai/core": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@nats-io/transport-node": "3.5.0",
     "@types/ws": "^8.18.1",
     "esbuild": "^0.28.0",
     "jose": "^6.2.3",
     "tsx": "^4.22.4",
-    "ws": "^8.21.0",
-    "zod": "^4.4.3"
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
   },
   "files": [
     "dist"
