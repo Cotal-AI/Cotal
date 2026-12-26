@@ -1125,6 +1125,7 @@
     "smoke:live-conformance-install-guard": "tsx packages/workspace/smoke/live-conformance/install-guard.smoke.ts",
     "smoke:live-conformance-images": "tsx packages/workspace/smoke/live-conformance/images.smoke.ts",
     "smoke:live-conformance-steer-pending": "tsx packages/workspace/smoke/live-conformance-steer-pending.smoke.ts",
+    "smoke:parent-generation": "tsx implementations/manager/smoke/parent-generation.smoke.ts",
     "smoke:preserve-state": "tsx implementations/manager/smoke/preserve-state.smoke.ts",
     "smoke:manager-console-label": "tsx implementations/manager/smoke/console-blank-label.smoke.ts",
     "smoke:admission-whole-path": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/admission-whole-path.smoke.ts",
