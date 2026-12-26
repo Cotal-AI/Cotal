@@ -914,6 +914,12 @@ export class CotalEndpoint extends EventEmitter {
     return this.channelDiscovery.getChannelConfig(channel);
   }
 
+  /** Every channel's registry config from the local cache, by channel name: what {@link getChannelConfig}
+   *  answers for one. A copy, so it doesn't follow later changes. */
+  channelConfigs(): ReadonlyMap<string, ChannelConfig> {
+    return this.channelDiscovery.channelConfigs();
+  }
+
   /** Effective replay-on-join policy for a channel: per-channel override ?? space default ??
    *  true. Reads the live cache, so it reflects runtime registry edits. */
   channelReplay(channel: string): boolean {
