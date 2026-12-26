@@ -160,9 +160,9 @@ function spawnPrivate(executable: string, argv: readonly string[], path: string)
     windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments });
 }
 
-export async function signInCodexElsewhere(executable: string, argv: readonly string[], path: string, attempt: SignInAttempt,
+export async function signInCodexElsewhere(executable: string | undefined, argv: readonly string[], path: string, attempt: SignInAttempt,
   approval: (value: AgentAppApproval) => void): Promise<boolean> {
-  const resolved = resolveOnPath(executable, { ...process.env, PATH: path });
+  const resolved = executable && resolveOnPath(executable, { ...process.env, PATH: path });
   const version = !resolved || attempt.signal.aborted ? undefined : await installedVersion("codex", resolved, path);
   if (attempt.signal.aborted) return false;
   if (!resolved || !hasDeviceLogin(version)) throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", OLD_CODEX);

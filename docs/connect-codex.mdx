@@ -9,9 +9,9 @@ Start a Codex agent on your computer, connect it to a Cotal space, and choose wh
 
 ## Prepare the computer
 
-Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer that will run the agent. The connector needs `codex` on `PATH` and version `0.145.0` or later. Run `codex --version` to check.
+Install the [Codex CLI](https://developers.openai.com/codex/cli) or the ChatGPT desktop app on the computer that will run the agent. On Windows, install the Codex CLI. The connector needs Codex `0.145.0` or later. An installed `codex` command always comes first. Without one, Cotal runs the Codex inside the ChatGPT app on macOS and Linux. Run `codex --version` to check an installed one.
 
-Run `codex login` on that computer with [file-based sign-in storage](https://developers.openai.com/codex/auth/). To use an API key, save it with `printenv OPENAI_API_KEY | codex login --with-api-key`. Codex doesn't read `OPENAI_API_KEY` from the environment, so setting the variable alone doesn't sign it in. Cotal can't use credentials stored only in the system keychain.
+Run `codex login` on that computer with [file-based sign-in storage](https://developers.openai.com/codex/auth/). With only the ChatGPT app there is no `codex` command to run, so choose **Sign in** for Codex under **Agent apps** in the Cotal desktop app. To use an API key, save it with `printenv OPENAI_API_KEY | codex login --with-api-key`. Codex doesn't read `OPENAI_API_KEY` from the environment, so setting the variable alone doesn't sign it in. Cotal can't use credentials stored only in the system keychain.
 
 A managed agent gets your saved Codex sign-in through a symbolic link. Windows must allow the launch process to create symbolic links. For most accounts that requires [Developer Mode](https://learn.microsoft.com/windows/apps/get-started/enable-your-device-for-development). That setting applies to the whole computer, allows more than this link, and takes an administrator to change. When Windows doesn't allow the link, the agent doesn't start, and Cotal says why. The [Codex plugin](#personal) for your own conversations needs no link.
 

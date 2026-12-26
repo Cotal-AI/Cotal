@@ -25,7 +25,7 @@ const FULL = new Set(["opencode", "jcode", "hermes"]);
 const TONES: Record<string, Tone> = { ready: "ok", installed: "ok", warn: "problem", missing: "off", off: "off" };
 
 export function AgentApps() {
-  const app = useApp(), { apps, error, management } = useStore(app.apps), notice = app.apps.notice(), check = useOperation("apps"), fixing = useOperation("fix");
+  const app = useApp(), { platform } = useStore(app.facts), { apps, error, management } = useStore(app.apps), notice = app.apps.notice(), check = useOperation("apps"), fixing = useOperation("fix");
   const fix = useStore(app.fixes).all[""];
   // The one to begin with, while there is none.
   const first = apps?.every(item => item.state === "missing") ? suggestedApp(apps) : undefined;
@@ -38,7 +38,7 @@ export function AgentApps() {
         <h1 id="apps-title" tabIndex={-1} className="font-display text-title font-bold">Agent apps</h1>
         {check?.state === "failed" || !check ? <Button id="check-apps" size="sm" variant="outline" onClick={() => void app.apps.check()}>Check again</Button> : null}
       </header>
-      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these command-line apps. Cotal doesn't use the Claude and ChatGPT desktop apps yet.</p>
+      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these command-line apps. Where one isn't installed, Cotal uses the copy inside the {platform === "win32" ? "Claude" : "Claude or ChatGPT"} desktop app, if there is one.</p>
       {check && <Group label="Checking"><Row name="Agent apps" title="Looking at this computer" operation={check} /></Group>}
       {notice && (
         <div className="mt-5 rounded-xl border bg-card px-4 py-3">
