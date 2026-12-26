@@ -349,9 +349,9 @@ try {
         for (const [refusing, kept] of [["extension stage", false], ["connector retention path", true]] as const) {
           assert.equal(existsSync(join(config, "installs")), kept);
           const before = entries();
-          if (native) execFileSync("icacls", [config, "/grant", `${users}:(M)`]);
+          if (native) execFileSync("icacls", [config, "/grant", `${users}:(WD)`]);
           else writable = config;
-          assert.throws(stageExtensions, { message: `${refusing} is not private: ${config} lets another account ${native ? "write, delete" : "write"}. Take that right away from Users (S-1-5-32-545) there and on the folders above it, then try again` });
+          assert.throws(stageExtensions, { message: `${refusing} is not private: ${config} lets another account write. Take that right away from Users (S-1-5-32-545) there and on the folders above it, then try again` });
           if (kept) assert.deepEqual(entries(), before);
           else assert.deepEqual(readdirSync(config), ["installs"], "no scratch folder is left");
           if (native) execFileSync("icacls", [config, "/remove:g", users]);
