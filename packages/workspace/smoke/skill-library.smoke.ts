@@ -45,6 +45,13 @@ try {
   writeFileSync(changed, skillText("write-copy", "Changed after storage."));
   assert.equal(storedPackage(v2Pin), undefined);
   assert.throws(() => addPackage(input), /stored copy.*was changed/);
+  // A version keeps its text while its stored copy is damaged.
+  rmSync(storedPackageDir(v2Pin), { force: true, recursive: true });
+  addPackage(input);
+  writeFileSync(changed, skillText("write-copy", "Changed after storage."));
+  write("2.0.0", "Another text.");
+  assert.throws(() => addPackage(input), /another text.*new version/);
+  write("2.0.0", "Revised.");
   // A copy that is no longer a package hides itself only, and its entry can still be taken out.
   const names = () => libraryPackages().map(({ package: pkg }) => pkg.name);
   rmSync(storedPackageDir(v2Pin), { force: true, recursive: true });

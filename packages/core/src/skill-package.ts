@@ -101,8 +101,9 @@ const MANIFEST_KEYS = new Set(["$schema", "name", "displayName", "version", "des
 const CLAUDE_MANIFEST_KEYS = new Set(["$schema", "name", "displayName", "version", "description", "author", "homepage", "repository", "license", "keywords"]);
 /** Folders and files that programs read as something to run, wherever they are in a package. */
 const RUNNING_PATH = /(?:^|\/)(?:hooks|scripts|bin)\/|(?:^|\/)(?:hooks|\.?mcp|\.?lsp)\.json$/i;
-/** Frontmatter that would let a skill run something, or run it without asking. */
-const RUNNING_KEYS = ["allowed-tools", "hooks", "mcpServers", "mcp-servers"];
+/** Frontmatter that would let a skill run something, or run it without asking. A key is looked up in
+ *  lower case and without '-' and '_', so another spelling of a name is found too. */
+const RUNNING_KEYS = new Set(["allowedtools", "hooks", "mcpservers"]);
 /** Claude Code runs a command written this way before the model reads the skill. */
 const RUNS_A_COMMAND = /(?:^|[^`])!`[^`]|^\s*```!/m;
 
@@ -178,11 +179,14 @@ function readManifest(texts: Map<string, string>, problems: Problems): Pick<Skil
   if (!manifest) return undefined;
   const { $schema, name, version, description, keywords } = manifest;
   // Agent Plugins 1.0 has no field for a display name, so a package may carry it in Cotal's own block.
-  const own = record(record(manifest.extensions)?.[OPERATING_MODEL_DIR]) ?? {};
+  const extensions = manifest.extensions === undefined ? {} : record(manifest.extensions);
+  const block = extensions?.[OPERATING_MODEL_DIR];
+  const own = record(block) ?? {};
   const displayName = manifest.displayName ?? own.displayName;
   const { replaces } = own;
   const bad = problems.list.length;
   for (const key of Object.keys(manifest)) if (!MANIFEST_KEYS.has(key)) problems.add("plugin.json", `${JSON.stringify(key)} is not accepted`);
+  if (!extensions || (block !== undefined && !record(block))) problems.add("plugin.json", `"extensions" must be a JSON object, and so must ${JSON.stringify(OPERATING_MODEL_DIR)} in it`);
   if (own.operatingModel !== undefined && own.operatingModel !== `${OPERATING_MODEL_DIR}/operating-model.json`) problems.add("plugin.json", `"operatingModel" must be ${OPERATING_MODEL_DIR}/operating-model.json`);
   if (typeof $schema !== "string" || !/^https:\/\/agent-plugins\.org\/schemas\/1\.\d+\.\d+\/plugin\.schema\.json$/.test($schema))
     problems.add("plugin.json", "\"$schema\" must name an Agent Plugins 1.x plugin schema");
@@ -212,7 +216,7 @@ function readSkill(path: string, folder: string, source: string, problems: Probl
   if (name !== folder) problems.add(path, `"name" must be the folder's name, ${JSON.stringify(folder)}`);
   if (!NAME.test(folder) || folder.length > 64) problems.add(path, "a skill's folder name must be lower-case words joined by '-', at most 64 characters");
   if (!text(description, 1024)) problems.add(path, "\"description\" must say what the skill does and when to use it, in at most 1024 characters");
-  for (const key of RUNNING_KEYS) if (key in front) problems.add(path, `"${key}" is not accepted: a package may not let tools run by themselves`);
+  for (const key of Object.keys(front)) if (RUNNING_KEYS.has(key.toLowerCase().replace(/[-_]/g, ""))) problems.add(path, `"${key}" is not accepted: a package may not let tools run by themselves`);
   return problems.list.length === bad ? { name: folder, description: (description as string).trim(), path: path.slice(0, -"/SKILL.md".length) } : undefined;
 }
 
