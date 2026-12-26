@@ -1075,12 +1075,16 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
           file.accounts[key] = state;
           changed = true;
         }
+        // A saved record that lost one of these doesn't say which account it is. The failure names it by its sign-in, which writes a new
+        // record in the Cotal home it runs in.
+        const damaged = [state.idpUrl, state.issuer, state.sub, state.ownerKey].some((value) => typeof value !== "string" || value === "");
+        const message = e instanceof Error ? e.message : String(e);
         const result: AuthSpaceCatalogResult = {
-          account: accountView(state),
+          account: damaged ? { idpUrl, issuer: new URL(idpUrl).origin, sub, ownerKey: key } : accountView(state),
           state: "failed",
           ...(state.snapshot !== undefined ? { snapshot: state.snapshot } : {}),
           ...(state.fetchedAt ? { fetchedAt: state.fetchedAt } : {}),
-          error: e instanceof Error ? e.message : String(e),
+          error: damaged ? `the saved record of this account in ${join(opts.dir, CATALOG_FILE)} is damaged (${message}) - run \`${loginRecoveryCommand(idpUrl)}\` to sign in again, with COTAL_HOME set to the file's folder if that isn't your own Cotal folder` : message,
           ...(e instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
           ...(ongoing ? { ongoing: true } : {}),
         };
