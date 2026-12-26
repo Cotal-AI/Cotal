@@ -11,7 +11,11 @@ export function stopRunScanOnAbort(nc: NatsConnection, signal: AbortSignal, log:
 /** Whether a journal read failed over what the journal holds. Any other failure is about the way to it, and a
  *  later read may succeed. */
 export function journalDamaged(error: unknown): boolean {
-  return error instanceof RunJournalPrefixTruncated || error instanceof RunJournalReplayIncomplete || error instanceof RunJournalRecordMalformed;
+  try {
+    return error instanceof RunJournalPrefixTruncated || error instanceof RunJournalReplayIncomplete || error instanceof RunJournalRecordMalformed;
+  } catch {
+    return false; // An error that cannot be inspected is none of these, and the caller reports it as it came.
+  }
 }
 
 /** A validation problem without its rendered source frame (the caller holds the source). */
