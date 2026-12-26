@@ -145,7 +145,7 @@ const list = await agent.listChannels();
 assert.ok(list.some((c) => c.channel === "log" && c.config?.replay === true), "listChannels reads stream + registry under scoped creds");
 assert.deepEqual(errors, [], `still no permission errors after join/leave/list: ${errors.join("; ")}`);
 
-// every channel's settings at once, from memory: an endpoint that watches the registry follows it, one that reads on demand has the last read
+// every channel's settings at once, from the memory of an endpoint that watches the registry
 const until = async (ok: () => boolean) => { for (const end = Date.now() + 10_000; !ok() && Date.now() < end;) await sleep(50); return ok(); };
 const seeded = new Map<string, unknown>([["incident", { replay: true }], ["log", { replay: true }]]);
 const setUp = new Map<string, unknown>([...seeded, ["set-up", { description: "no post yet" }]]);
@@ -154,10 +154,8 @@ assert.ok(await until(() => holds(dlv, seeded)), `a watching endpoint answers th
 const copy = dlv.channelConfigs();
 await seedChannelRegistry({ servers: server, space, creds: mgrCreds, file: { channels: { "set-up": { description: "no post yet" } } } });
 assert.ok(await until(() => holds(dlv, setUp)), `a channel that is only set up is in the next answer: ${JSON.stringify([...dlv.channelConfigs()])}`);
-assert.deepEqual(copy, seeded, "an earlier answer doesn't change");
-assert.ok(holds(agent, seeded), "an endpoint that reads on demand answers its last read");
-await agent.readChannels();
-assert.ok(holds(agent, setUp), "and the new one after a read");
+assert.deepEqual(copy, seeded, `an earlier answer doesn't change: ${JSON.stringify([...copy])}`);
+assert.ok(await until(() => holds(agent, setUp)), `an agent with its own credential answers the same: ${JSON.stringify([...agent.channelConfigs()])}`);
 await deleteChannels({ servers: server, space, creds: mgrCreds, channels: ["set-up"] });
 assert.ok(await until(() => holds(dlv, seeded)), `a removed channel is gone from the next answer: ${JSON.stringify([...dlv.channelConfigs()])}`);
 
