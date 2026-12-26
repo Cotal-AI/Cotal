@@ -172,7 +172,7 @@ export const seatFrameFiles = {
     'endpoint-subscriptions.js', 'endpoint-supervisor.js', 'endpoint-traits.js', 'endpoint-verbs.js', 'endpoint-virtual.js',
     'endpoint-work.js', 'endpoint.js', 'environment-manager-grants.js', 'environment.js', 'event-channel.js',
     'event-payloads.js', 'event-state.js', 'evict.js', 'fixed-options.js', 'fs-safe.js', 'goal-result-fact.js', 'grant-bound.js',
-    'identity.js', 'index.js', 'issued-accepted.js', 'issued-authority.js', 'issued-store-recreate.js', 'issuer-session.js',
+    'identity.js', 'inbox-reader.js', 'index.js', 'issued-accepted.js', 'issued-authority.js', 'issued-store-recreate.js', 'issuer-session.js',
     'jetstream-missing.js', 'kv-read-view.js', 'kv-scan.js', 'launch-artifacts.js', 'launch-choice.js', 'launch-material.js',
     'launch.js', 'lease.js', 'lifecycle-saga.js', 'lifecycle-state.js', 'link.js', 'liveness.js', 'local-consumer-custody.js',
     'loopback.js', 'managed-handoff.js', 'manager-caller.js', 'manager-contract.js', 'members.js', 'membership-feed.js',

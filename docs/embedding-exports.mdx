@@ -359,8 +359,8 @@ missing from the broker while the connection is up, a durable leave
 it keeps retrying after the broker refuses a durable channel's live subscription, and a channel
 registry entry that does not decode to a valid config, such as a raw put of an unknown delivery
 class or of `null` on the defaults key. The endpoint drops that entry from its cache and applies the
-default policy until a valid entry is written. The DM inbox warning comes once, after the broker
-has reported the inbox missing twice. The endpoint does not recreate the inbox. It keeps checking
+default policy until a valid entry is written. The DM inbox warning comes once, when
+the broker reports the inbox deleted or has reported it missing twice. The endpoint does not recreate the inbox. It keeps checking
 and receives again if its provisioner creates the inbox again. A host may choose
 to ignore warnings for a one-shot endpoint whose awaited operation owns the verdict, but that choice
 should be explicit. An unhandled warning is nonfatal and silent.
