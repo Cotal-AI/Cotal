@@ -312,6 +312,28 @@ console.log("\nThe gated tool call as the subject");
       && isDeepStrictEqual(p.content.options.map((o) => o.id), ["reject"]) && p.content.body?.text === "big.txt", p.content);
 }
 {
+  // Two bytes a character, so a size in characters is a wrong one.
+  const long = `echo ${"é".repeat(AGENT_PROMPT_CONTENT_MAX_BYTES)}`, touches = `What this call would touch is too large to show here (${Buffer.byteLength(long)} bytes).`;
+  const omitted = (command: string) => ({ kind: "omitted", bytes: Buffer.byteLength(canonicalJson({ command })) });
+  const prompt = (line: 1 | 2, pattern: string, tool?: { name: string; command: string }) => {
+    const w = world(line);
+    if (tool) w.asks.toolStarted("call_1", { name: tool.name, input: () => ({ command: tool.command }) }, SESSION);
+    w.asks.event("permission.asked", line === 2 ? { ...permission2(), resources: [pattern] } : { id: "per_1", sessionID: SESSION, permission: "shell", patterns: [pattern], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } });
+    const { content } = read(w, only(w).id);
+    return { subject: content.subject, body: content.body?.text, options: content.options.map((o) => o.id) };
+  };
+  for (const line of [1, 2] as const) {
+    const p = prompt(line, long, { name: "shell", command: long });
+    check(`${line}.x: a command too long to show still names its tool and the size of its input`, isDeepStrictEqual(p, { subject: { type: "tool", name: "shell", input: omitted(long) }, body: touches, options: ["reject"] }), p);
+  }
+  const short = prompt(2, long, { name: "shell", command: "ls" });
+  check("a short input is shown when only what the call would touch is too long",
+    isDeepStrictEqual(short, { subject: { type: "tool", name: "shell", input: { kind: "shown", value: { command: "ls" } } }, body: touches, options: ["reject"] }), short);
+  const unnamed = { subject: { type: "ai.cotal.opencode.permission", data: { action: "shell", omittedBytes: Buffer.byteLength(canonicalJson([long])) } }, body: undefined, options: ["reject"] };
+  const name = prompt(2, long, { name: "x".repeat(AGENT_PROMPT_CONTENT_MAX_BYTES), command: "ls" }), unseen = prompt(2, long);
+  check("a tool whose name alone is too long, or a call that was not seen, is asked about by its action", isDeepStrictEqual([name, unseen], [unnamed, unnamed]), [name, unseen]);
+}
+{
   const w = world(2);
   w.asks.toolStarted("call_1", { name: "shell", input: () => ({ command: "echo perm-check" }) }, SESSION);
   w.asks.turnEnded();
