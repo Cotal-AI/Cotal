@@ -50,10 +50,11 @@ export interface ArtifactsCallOptions {
 
 /** The endpoint's describe drew no answer, so the command was never sent: said in words an agent can act on.
  *  It gives no advice to try again: `confirm-attach` runs after the post, and only the caller knows that.
- *  The code and the details stay, so a caller still tells silence from a refusal. Any other error is itself. */
+ *  The code and the details stay, so a caller still tells silence from a refusal. The outcome is `not-executed`,
+ *  as SPEC 13.3 has it for a request that was never published. Any other error is itself. */
 function describeSilence(e: unknown): unknown {
   if (!(e instanceof EpEnvelopeError) || !e.details?.some((d) => d.kind === EP_UNANSWERED && d.endpoint === ARTIFACTS_ENDPOINT && d.command === "describe")) return e;
-  return new EpEnvelopeError(e.code, "no file service answered in this space, so this request did not run. Files may be off here, or the service may be restarting. If it stays like this, ask whoever runs this space.", e.details, e.outcome);
+  return new EpEnvelopeError(e.code, "no file service answered in this space, so this request did not run. Files may be off here, or the service may be restarting. If it stays like this, ask whoever runs this space.", e.details, "not-executed");
 }
 
 async function call<T>(ep: ArtifactsCaller, command: string, args: Record<string, unknown>, fitArgs?: EpArgsFit, signal?: AbortSignal): Promise<T> {

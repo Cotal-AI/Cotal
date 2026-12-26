@@ -110,8 +110,8 @@ async function filesOff(agent: MeshAgent, workspace: string): Promise<void> {
   check("where files are off, a fetch says that no file service answered",
     fetched.isError === true && fetched.text.startsWith(`cotal_artifact_fetch: ${says}`), fetched.text);
   const list = await listArtifacts(agent.ep, { channel }).then(() => undefined, (e: unknown) => e);
-  check("the error keeps its code and its unanswered-describe detail",
-    list instanceof EpEnvelopeError && list.code === "deadline-exceeded" && list.message.startsWith(says) &&
+  check("the error keeps its code and its unanswered-describe detail, and its outcome is not-executed",
+    list instanceof EpEnvelopeError && list.code === "deadline-exceeded" && list.outcome === "not-executed" && list.message.startsWith(says) &&
     !!list.details?.some((d) => d.kind === EP_UNANSWERED && d.command === "describe"), list);
 }
 

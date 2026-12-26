@@ -72,7 +72,8 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
 An agent calls the endpoint only when its credential carries the capability token `artifacts`.
 No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent
 without it is refused by the broker before any request reaches the daemon. Where the endpoint is not
-served, a call ends after ten seconds with `no file service answered in this space`.
+served, `cotal_artifact_send`, `cotal_artifact_fetch` and the artifact functions of `@cotal-ai/core` end
+after ten seconds with `no file service answered in this space`.
 
 ## Sharing a file
 
