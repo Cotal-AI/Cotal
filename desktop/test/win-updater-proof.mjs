@@ -300,7 +300,9 @@ async function proveLastStepFinishes() {
     const window = await ui('describe');
     record(`${name}: finished`, { setup: readSetupResult(), service: await nativeService(), window });
     assert.deepEqual([readSetupResult()?.code, window.pid, window.visible], [0, app, shown], 'finished by the app that runs now, with its window as the update left it');
-    if (reopen) record(`${name}: main view`, await until(`${name}: result read`, () => ui('dump'), value => !existsSync(updateRecord) && !value.nodes.some(row => row.id === 'recover')));
+    // The app takes the update's record away once it has read it. One that stayed would decide for the next app whether its window opens.
+    if (reopen !== undefined) await until(`${name}: result read`, async () => existsSync(updateRecord), value => !value);
+    if (reopen) record(`${name}: main view`, await until(`${name}: nothing to recover`, () => ui('dump'), value => !value.nodes.some(row => row.id === 'recover')));
     await endApp(app);
   }
   const last = JSON.parse(readFileSync(join(runtime, 'desktop-runtime.json'), 'utf8')).files.at(-1).path;
