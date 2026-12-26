@@ -4,4 +4,4 @@
 "@cotal-ai/auth": patch
 ---
 
-On Windows, Cotal's background service and its app take less time to turn on a space, to sign in and to save a setting. They don't set the access rights of the whole Cotal folder again when those are already right.
+On Windows, your spaces are listed sooner after you sign in. Before each save, Cotal set the access rights of its whole folder again. It now does that only when they aren't right.
