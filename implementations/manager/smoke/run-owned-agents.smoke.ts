@@ -842,18 +842,19 @@ try {
   writeFileSync(controlPath, "answer-toolasklost");
   await until(() => !!askTrace("toolasklost", "tool-ask-answer"), "seat got the unavailable Manager refusal");
   const lostReply = askTrace("toolasklost", "tool-ask-answer")!;
-  // The ask's own record decides. The run ends later: it first tries to release its agent on the Manager that no longer answers.
-  let expired: { kind?: string; name?: string; state?: string; status?: string; error?: { code?: string; kind?: string } } | undefined;
-  await until(async () => {
-    const { records } = await journals.get(lostRun)!();
-    expired = records.flatMap(({ record }) => record.kind === "step" ? [record.entry as NonNullable<typeof expired>] : []).find((e) => e.kind === "ask" && e.name === "size" && e.state === "settled");
+  // The ask's own journal entry decides, or the end of the run where that came first. The run usually ends later: it first tries to
+  // release its agent on the Manager that no longer answers. Its connection closes with it, so a journal read can fail after that.
+  let expired: { kind?: string; name?: string; state?: string; status?: string; error?: { code?: string } } | undefined;
+  await Promise.race([drives.get(lostRun)!.done.then((end) => { expired ??= end; }), until(async () => {
+    const read = await journals.get(lostRun)!().catch(() => undefined);
+    expired ??= (read?.records ?? []).flatMap(({ record }) => record.kind === "step" ? [record.entry as NonNullable<typeof expired>] : []).find((e) => e.kind === "ask" && e.name === "size" && e.state === "settled");
     return expired !== undefined;
-  }, "the lost ask settled", 40_000).catch((e: unknown) => console.log(`    ${String(e)}`));
+  }, "the lost ask settled", 40_000)]).catch((e: unknown) => console.log(`    ${String(e)}`));
   cell("when the serving endpoint does not answer but the driver runs, the answer stays pinned and the ask expires as L4006",
     lostReply.isError === true && String(lostReply.text).includes("outcome not-executed") &&
     String(lostReply.text).includes(`TARGET_UNAVAILABLE: manager instance ${stateB.instanceId} did not answer manager.run-answer`) &&
     !receivedAnswers.some(({ instance, subject }) => instance === state.instanceId && subject.caller.actor === "toolasklost" && subject.caller.uid === lostReply.uid) &&
-    expired?.status === "failed" && expired.error?.code === "L4006" && expired.error.kind === "ask-deadline", { lostReply, expired });
+    expired?.status === "failed" && expired.error?.code === "L4006", { lostReply, expired });
   if (await Promise.race([drives.get(lostRun)!.done.then(() => false), wait(90_000).then(() => true)])) console.log("    the lost run was still releasing its agent after 90 s");
   await managerB.stop({ withAgents: true });
   managerB = undefined;
