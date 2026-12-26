@@ -20,7 +20,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager, jetstream, AckPolicy } from "@nats-io/jetstream";
+import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import type { KV } from "@nats-io/kv";
+import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import {
   CotalEndpoint,
   isReachable,
@@ -33,6 +35,9 @@ import {
   setupSpaceStreams,
   DEV_OWNER,
   chatSubject,
+  chatStream,
+  FANOUT_DURABLE,
+  INBOX_READER_DURABLE,
   inboxStream,
   parsePrincipalKey,
   dinboxSubject,
@@ -153,6 +158,14 @@ try {
   });
   dlv.on("error", (e: Error) => console.error("  ! dlv", e.message));
   dlv.on("error", (e: Error) => deliveryErrors.push(e.message));
+  // What each pull of the daemon's two loops asks for, as the broker passes it on.
+  const loops = [`${chatStream(space)}.${FANOUT_DURABLE}`, `${inboxStream(space)}.${INBOX_READER_DURABLE}`].map((name) => `$JS.API.CONSUMER.MSG.NEXT.${name}`);
+  const pulls = new Map<string, number[]>(loops.map((subject) => [subject, []]));
+  const watcherId = newIdentity(), key = (text: string) => fromSeed(new TextEncoder().encode(text));
+  const watchJwt = await encodeUser("pull-watch", fromPublic(watcherId.id), fromPublic(auth.account.pub), { sub: { allow: loops } }, { signer: key(auth.account.signingSeed) });
+  const watch = await connect({ servers: SERVERS, authenticator: credsAuthenticator(fmtCreds(watchJwt, key(watcherId.seed))) });
+  for (const subject of loops) watch.subscribe(subject, { callback: (e, m) => { pulls.get(subject)!.push(e ? Infinity : m.json<{ batch: number }>().batch); } });
+  await watch.flush();
   await dlv.start();
   await dlv.startPlane3(aclFor);
 
@@ -189,6 +202,14 @@ try {
   check("delivered on the right channel (review)", h?.ch === "review");
   check("kind=channel (path-derived from the DELIVER durable, not a header — SPEC §4)", h?.kind === "channel");
   check("durable:true (real JetStream backstop ack, coalesces with any live copy)", h?.durable === true);
+
+  // More than the loops hold at once.
+  const large = Array.from({ length: 12 }, (_, i) => `${i} ${"x".repeat(900_000)}`), arrived = () => got.filter((g) => large.includes(g.text));
+  for (const text of large) await poster.multicast(text, { channel: "review" });
+  const all = await until(() => arrived().length >= large.length, 20_000);
+  await wait(1_000);
+  check("twelve posts of 900 KB reach the member in order, and none a second time within a second after the last",
+    all && arrived().map((g) => g.text.split(" ")[0]).join() === large.map((_, i) => i).join(), arrived().map((g) => g.text.slice(0, 3)));
 
   const encode = new TextEncoder();
   const writer = await connect({ servers: SERVERS, authenticator: credsAuthenticator(encode.encode(dlvCreds)), inboxPrefix: `_INBOX_${dlvId.id}` });
@@ -441,6 +462,10 @@ try {
   );
   await bNc.close();
 
+  await watch.flush();
+  check("no pull of the fan-out or of the trusted reader seen in this whole run asks for more than four messages",
+    [...pulls.values()].every((asked) => asked.length > 12 && asked.every((batch) => batch <= 4)), [...pulls.values()].map((asked) => asked.join()));
+  await watch.close();
   await a.stop();
   await dlv.stop();
   await poster.stop();

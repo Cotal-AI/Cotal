@@ -73,6 +73,10 @@ export interface EndpointDeliveryPlaneDeps {
   emit: (event: string, ...args: unknown[]) => boolean;
 }
 
+/** How many messages a delivery loop holds at once. It handles them one after the other, so more would only
+ *  wait here, and the client's own 100 large ones are more than a broker lets one connection hold. */
+const READ_AHEAD = 4;
+
 /** The plane-3 delivery daemon's side of one endpoint: the fan-out writer, the trusted reader, the
  *  `ctl.delivery` and `ctl.delivery-admin` responders and the quiesce fence around them, plus the agent's
  *  own DELIVER durable pump. Internal: `CotalEndpoint` keeps the public methods and forwards to it. */
@@ -1056,7 +1060,7 @@ export class EndpointDeliveryPlane {
     await this.addPlane3Durable(stream, config);
     if (!lease() || this.lifecycle.stopped) return;
     const consumer = await js.consumers.get(stream, name);
-    const msgs = await consumer.consume();
+    const msgs = await consumer.consume({ max_messages: READ_AHEAD });
     if (!lease() || this.lifecycle.stopped) { msgs.stop(); return; }
     this.delivery.streamMsgs.push(msgs);
     void (async () => {
@@ -1208,7 +1212,7 @@ export class EndpointDeliveryPlane {
     const nc = this.conn.nc;
     await this.addPlane3Durable(inboxStream(this.identity.space), inboxReaderConfig(this.identity.space, { ackWaitMs: this.identity.ackWaitMs }));
     const consumer = await this.conn.js.consumers.get(inboxStream(this.identity.space), INBOX_READER_DURABLE);
-    const msgs = await consumer.consume();
+    const msgs = await consumer.consume({ max_messages: READ_AHEAD });
     this.delivery.streamMsgs.push(msgs);
     void (async () => {
       for await (const m of msgs) {
