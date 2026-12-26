@@ -8,6 +8,16 @@ import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { bearerEntryArgv } from "./preserved-resume.js";
 
+const SYSTEMS: Partial<Record<NodeJS.Platform, string>> = { darwin: "macOS", linux: "Linux", win32: "Windows" };
+
+/** Why no Manager on this system can start the type, or undefined when one can. The background service and the window know these two
+ *  sentences (`cannotRunHere` in bin/daemon/account-state.ts): there is nothing to install or to put right. */
+export function unmanagedReason(name: string, on: Connector["unmanagedOn"], platform: NodeJS.Platform = process.platform): string | undefined {
+  const limit = platform === "win32" || platform === "darwin" || platform === "linux" ? on?.[platform] : undefined;
+  if (!limit) return undefined;
+  return limit === "terminal" ? `on ${SYSTEMS[platform]}, ${name} agents run only in a terminal you start them in` : `Cotal can't run ${name} agents on ${SYSTEMS[platform]}`;
+}
+
 /** The hosted composition supplies only a PATH or a user-facing, host-owned diagnostic. */
 export type ApplicationPathRead = { path: string } | { unavailableReason: string };
 
@@ -21,6 +31,8 @@ export interface ConnectorInventorySettings {
   installedExtensions: boolean;
   machineSetupCommand?: string;
   expectedConnectorGeneration: string;
+  /** Whether this Manager starts its agents on another computer, which this one's system says nothing about. Absent: it starts them here. */
+  startsElsewhere?: () => boolean;
   /** Read only this OS account's application PATH. Once read, it is also the PATH a program found on it runs with; its other variables never are. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
 }
@@ -33,7 +45,7 @@ export class ConnectorInventory {
    *  stopping unrelated Manager work, and a once-available connector never silently switches to a
    *  different executable path across flaps. */
   connectorStatuses: ManagerConnectorStatus[] = [];
-  private connectorRequirements = new Map<string, { requires: readonly string[]; needsClaudeWake: boolean }>();
+  private connectorRequirements = new Map<string, { requires: readonly string[]; needsClaudeWake: boolean; unmanaged?: string }>();
   private pinnedBinaries = new Map<string, Readonly<Record<string, string>>>();
   /** The unavailable rows whose current reason is only programs not found on a PATH that was read. */
   private readonly notInstalled = new Set<string>();
@@ -61,7 +73,7 @@ export class ConnectorInventory {
     if (this.settings.execution === "none") { this.connectorStatuses = []; return; }
     await this.readApplicationPath();
     const rows: ManagerConnectorStatus[] = [];
-    let declared: Array<{ name: string; requires: readonly string[]; eventPlane: boolean; prompts?: boolean; askPermissions?: boolean; reasoningEvents?: boolean; pkg?: string }>;
+    let declared: Array<{ name: string; requires: readonly string[]; eventPlane: boolean; prompts?: boolean; askPermissions?: boolean; reasoningEvents?: boolean; unmanagedOn?: Connector["unmanagedOn"]; pkg?: string }>;
     if (this.settings.installedExtensions) {
       try {
         declared = loadExtensionsManifest().extensions.flatMap((ext) => extensionConnectors(ext).map((connector) => ({ ...connector, pkg: ext.pkg })));
@@ -80,10 +92,12 @@ export class ConnectorInventory {
         prompts: connector.prompts === true,
         askPermissions: connector.supportsAskPermissions === true,
         reasoningEvents: connector.supportsReasoningEvents === true,
+        unmanagedOn: connector.unmanagedOn,
       }));
     }
-    this.connectorRequirements = new Map(declared.map(({ name, requires, pkg }) => [name, {
-      requires, needsClaudeWake: !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude,
+    const elsewhere = this.settings.startsElsewhere?.() === true;
+    this.connectorRequirements = new Map(declared.map(({ name, requires, unmanagedOn, pkg }) => [name, {
+      requires, unmanaged: elsewhere ? undefined : unmanagedReason(name, unmanagedOn), needsClaudeWake: !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude,
     }]));
     for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
       const { binaries, reason: missing, notInstalled, selectedCodex } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
@@ -164,6 +178,11 @@ export class ConnectorInventory {
    *  after a read that failed, since the value an earlier read left is not current. */
   get launchPath(): string | undefined { return this.applicationPathFailure === undefined ? this.applicationPath : undefined; }
 
+  /** Whether `name`'s row is unavailable because of this computer's own system. A runtime that starts the agent on another one asks there. */
+  isUnmanaged(name: string): boolean {
+    return this.connectorRequirements.get(name)?.unmanaged !== undefined;
+  }
+
   /** Whether `name`'s row is unavailable only because its programs are not on a PATH that was read. */
   isNotInstalled(name: string): boolean {
     return this.notInstalled.has(name);
@@ -174,7 +193,9 @@ export class ConnectorInventory {
     else this.notInstalled.delete(name);
   }
 
-  private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv) {
+  private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv): ReturnType<typeof resolveHarness> {
+    const unmanaged = this.connectorRequirements.get(name)?.unmanaged;
+    if (unmanaged) return { binaries: {}, reason: unmanaged };
     const result = resolveHarness(name, requires, pinned, env);
     if (!result.reason || !this.applicationPathFailure) return result;
     // Setup and the terminal's hidden-app hint still read the original harness reason. A PATH that

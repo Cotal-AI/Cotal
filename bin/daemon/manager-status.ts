@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { agentAppFailure, SPACE_ACCESS_UNCONFIRMED } from "./account-state.js";
+import { agentAppFailure, cannotRunHere, SPACE_ACCESS_UNCONFIRMED } from "./account-state.js";
 import { hasDeferredWindowsManagerStart } from "./generation.js";
 import type { Live } from "./manager.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
@@ -23,6 +23,7 @@ const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Co
 /** The agent apps that an agent host can run here once they are installed, by the names people know them by. */
 export function installableApplications({ connectors = [] }: Pick<HostedManager, "connectors">): string[] {
   const named = [...new Set(connectors.flatMap(({ agent, reason }) => {
+    if (cannotRunHere(reason)) return [];
     if (APPLICATIONS[agent]) return [APPLICATIONS[agent]!];
     const missing = / harness needs (.+) on PATH/.exec(reason ?? "");
     return missing ? missing[1]!.split(", ") : agent === "(inventory)" ? [] : [agent];

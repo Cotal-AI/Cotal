@@ -15,6 +15,7 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { daemonAnswers, openVerified, readLine } from "../daemon/client.js";
 import { installableApplications, withoutAgentApp } from "../daemon/manager-status.js";
 import { agentAppFailure } from "../daemon/account-state.js";
+import { unmanagedReason } from "../../implementations/manager/src/connector-inventory.js";
 import { exchangeDesktopRequest, parseDesktopRequest, readDesktopRequest, runDesktopBridge } from "../daemon/desktop.js";
 import { holdLifetime } from "../daemon/lifetime.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
@@ -53,6 +54,10 @@ check("status admits only its closed shape", parseDesktopRequest({ op: "status" 
   const names = (...connectors: Record<string, unknown>[]) => installableApplications({ connectors } as unknown as Parameters<typeof installableApplications>[0]).join(", ");
   check("the apps to install go by their own names, and all of them are named where nothing says which", names(missing, { agent: "codex", state: "missing" }) === "Claude Code, Codex"
     && names({ agent: "aider", state: "missing", reason: "the aider harness needs aider, uv on PATH" }) === "aider, uv" && names({ agent: "(inventory)", state: "failed" }) === "Claude Code, Codex, Hermes, Jcode, OpenCode, pi");
+  const notHere = (["linux", "darwin", "win32"] as const).flatMap(system => (["never", "terminal"] as const).map(limit => down(unmanagedReason("jcode", { [system]: limit }, system)!, "jcode")));
+  check("an app whose agents this system can't run is no failure, and none to install", notHere.length === 6
+    && notHere.every(connector => withoutAgentApp(host({ connectors: [down(path), connector] })) && agentAppFailure([connector]) === undefined && names(down(path), connector) === "Claude Code")
+    && agentAppFailure([...notHere, down("the manifest is damaged", "(inventory)")]) === "the manifest is damaged");
 }
 {
   const run = { version: "0.231.0", pid: 7, startedAt: "2026-12-25T20:00:00.000Z" }, yes = { confirm: true, agents: ["host:s"] };

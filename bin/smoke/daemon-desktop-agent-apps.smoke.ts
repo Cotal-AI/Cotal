@@ -299,7 +299,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "touch", "rm",
 }
 
 interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
-interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
+interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; unmanaged?: string; install?: { source: string; needs?: string[] }; signIn?: true }
 
 function isolated(name: string) {
   const dir = join(root, name);
@@ -2321,6 +2321,17 @@ async function standardCells() {
     check(replace.ok === false && replace.error?.native?.code === "CODEX_REPLACE_FAILED", `replacement is refused on ${process.platform}: ${JSON.stringify(replace)}`);
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
+  }
+  // Cell 6b: a connector whose agents no Manager can start on this system says so in its row, installed or not. One that names another system doesn't.
+  {
+    const limited = isolated("limits"), manifest = join(limited.dir, "config", "cotal", "extensions", "extensions.json");
+    const limits = { never: { [process.platform]: "never" }, terminal: { [process.platform]: "terminal" }, elsewhere: { win32: "never" }, none: undefined };
+    mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "@elsewhere/limits", version: "1.0.0", spec: "file:/work/limits", commands: [], provides: Object.keys(limits).map(name => ({ kind: "connector", name })),
+      connectors: Object.entries(limits).map(([name, unmanagedOn]) => ({ name, requires: [name], eventPlane: false, ...(unmanagedOn ? { unmanagedOn } : {}) })) }] }), { mode: 0o600 });
+    writeFileSync(join(limited.dir, "native", "terminal"), "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
+    const rows = appsOf(await request(limited, { op: "agent-apps" }));
+    assert.deepEqual(rows.map(({ name, state, unmanaged }) => [name, state, unmanaged]).sort(), [["elsewhere", "missing", undefined], ["never", "missing", "never"], ["none", "missing", undefined], ["terminal", "installed", "terminal"]]); checks++;
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {

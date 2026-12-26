@@ -59,6 +59,20 @@ assert.deepEqual(official.map(connector => connector.name).sort(), ["claude", "c
 for (const connector of official) {
   const cached = cacheConnector(connector).install!;
   assert.ok(cached.installers.darwin && cached.installers.linux, `${connector.name} installs on macOS and Linux`); checks++;
-  assert.equal(Boolean(cached.installers.win32), connector.name !== "opencode", `${connector.name}: only OpenCode has no Windows installer`); checks++;
+  assert.equal(Boolean(cached.installers.win32), !["opencode", "jcode"].includes(connector.name), `${connector.name}: only OpenCode and Jcode have no Windows installer`); checks++;
+}
+
+// Where no Manager can start an agent of a type, the connector says so, the cache carries it, and the launch refuses by itself.
+const limits = Object.fromEntries(official.map(connector => [connector.name, cacheConnector(connector).unmanagedOn]));
+assert.deepEqual(limits, { claude: undefined, codex: undefined, hermes: { win32: "terminal" }, jcode: { win32: "never" }, opencode: undefined, pi: undefined }); checks++;
+assert.equal("unmanagedOn" in cacheConnector(base), false); checks++;
+const { platform } = process;
+for (const connector of official) {
+  if (!connector.unmanagedOn) continue;
+  for (const system of ["linux", "win32"] as const) {
+    Object.defineProperty(process, "platform", { value: system });
+    try { assert.equal(connector.launchUnavailable?.({ cwd: "/" }) !== undefined, system in connector.unmanagedOn, `${connector.name} on ${system}`); checks++; }
+    finally { Object.defineProperty(process, "platform", { value: platform }); }
+  }
 }
 console.log(`harness-install: ${checks} checks passed`);
