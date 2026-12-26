@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import net from "node:net";
-import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { awaitBrokerReady, SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import {
-  createSpaceAuth, serverConfig, mintCreds, newIdentity, isReachable,
+  createSpaceAuth, serverConfig, mintCreds, newIdentity,
   setupSpaceStreams, seedChannelRegistry, provisionAgent, CotalEndpoint,
   principalKey, DEV_OWNER, mintLifecycleUid,
   type CotalMessage, type Delivery,
@@ -23,11 +23,6 @@ const cells = counted.cells;
 // the connection as too slow and the join delivered 23 of them.
 // Every message has to arrive, and another request on the connection is answered meanwhile.
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-// An OS-assigned port, not the 4227 this suite used to hardcode. Two concurrent runs collided by
-// construction, and the collision did not report itself as one: the second broker died with
-// `bind: address already in use` in its own log, the suite then reached the FIRST run's broker,
-// whose trust chain rejected these creds, and the failure surfaced as `AuthorizationError:
-// Authorization Violation` from deep inside the test. Reproduced before this line changed.
 const port = await pickFreePort();
 const space = "slowlink", server = `nats://127.0.0.1:${port}`, storeDir = join(dir, "nats"), conf = join(dir, "slowlink.conf"), log = join(dir, "slowlink.log");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -44,16 +39,8 @@ const child = spawn("nats-server", ["-c", conf], { stdio: ["ignore", fd, fd] });
 const releaseBroker = teardownOnSignal(child, dir);
 
 const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
-let up = false;
-for (let i = 0; i < 50; i++) {
-  // OUR child, before reachability. `isReachable` answers true against a FOREIGN broker squatting
-  // the port, so waiting on reachability alone is what turned a bind failure into an authorization
-  // error above. Our server exits within ~100ms of a failed bind, so it is visible right here.
-  if (child.exitCode !== null) break;
-  if (await isReachable(server, { creds: mgrCreds })) { up = true; break; }
-  await sleep(200);
-}
-if (!up) throw new Error(`server not up (exit ${child.exitCode}):\n${readFileSync(log, "utf8")}`);
+// Our own broker's word, not that something answers on the port: another run may have taken it.
+await awaitBrokerReady(async () => readFileSync(log, "utf8").includes("Server is ready"), { servers: server, attempts: 100, delayMs: 100, output: () => readFileSync(log, "utf8") });
 
 await setupSpaceStreams({ servers: server, space, creds: mgrCreds });
 await seedChannelRegistry({ servers: server, space, creds: mgrCreds, file: { defaults: { replay: false }, channels: { log: { replay: true }, incident: { replay: true } } } });
@@ -127,10 +114,18 @@ assert.deepEqual(seen.log, order(250), "a history of small messages longer than 
 
 let joined = false;
 const joining = agent.joinChannel("incident").finally(() => { joined = true; });
+// Requests one after the other for as long as the join reads, with the number of posts at each answer.
+const answers: number[] = [];
+let slowest = 0;
 while (!joined && seen.incident.length === 0) await sleep(20);
-const had = seen.incident.length, asked = Date.now(); await agent.listChannels(); const answered = Date.now() - asked;
-assert.ok(had > 0 && !joined && seen.incident.length < POSTS, `control: history was arriving before and after the other request (${had}, then ${seen.incident.length} of ${POSTS})`);
-assert.ok(answered < 5_000, `another request on the connection is answered while the join reads (${answered} ms)`);
+while (!joined) {
+  const asked = Date.now();
+  await agent.listChannels();
+  slowest = Math.max(slowest, Date.now() - asked);
+  if (!joined && seen.incident.length < POSTS) answers.push(seen.incident.length);
+}
+assert.ok(new Set(answers).size >= 3, `control: the history went on between the answers (posts at each: ${answers.join(" ")})`);
+assert.ok(slowest < 5_000, `other requests on the connection are answered while the join reads (${slowest} ms at most)`);
 const result = await joining;
 assert.deepEqual(result, { joined: true, backfilled: POSTS, durable: true }, "the join replays every retained post");
 assert.deepEqual(seen.incident, order(POSTS), "every large post arrives once and in order");

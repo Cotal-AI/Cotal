@@ -82,7 +82,7 @@ export async function checkPluginJoinReplay(check: Check): Promise<void> {
     };
     try {
       const joined = await reader.joinChannel(channel);
-      check("plugin join re-counts pending after a short pull and delivers the remaining rows", shortened && joined.joined &&
+      check("plugin join goes on after a pull that brought one of three rows, and delivers the others", shortened && joined.joined &&
         joined.backfilled === 3 && received.length === 3 && received.every((row) => row.historical), received);
     } finally { api.get = get; }
     const live = await writer.multicast("live before a pressured recovery", { channel });

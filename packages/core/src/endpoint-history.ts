@@ -14,7 +14,7 @@ import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
-import { leftToRead, pullWindow } from "./pull-window.js";
+import { pullWindow } from "./pull-window.js";
 
 type ChatHistoryRead = { untilSeq?: number; limit?: number; visitPage?: (page: readonly JsMsg[]) => Promise<void>; active?: () => boolean };
 type ReplayFilter = { channel: string; subject: string; frontier: number; since: number };
@@ -1077,7 +1077,7 @@ export class EndpointHistory {
     if (!nc || !jsm || !js) throw new Error(this.deps.notLiveMsg());
     const name = chatHistDurable(this.identity.owner, this.identity.actor, this.deps.requireLifecycleUid("chat history reads"));
     const out: JsMsg[] = [];
-    let matched = 0, delivered = 0, done = false;
+    let matched = 0;
     // Clear any consumer leaked by a crashed prior read before re-creating it with THIS read's
     // single filter (the read ACL is enforced at create — see the doc above).
     const remove = async () => {
@@ -1100,15 +1100,14 @@ export class EndpointHistory {
     try {
       const consumer = await js.consumers.get(stream, name);
       let pending = (await consumer.info()).num_pending;
-      while (pending > 0 && !done && (opts.active?.() ?? true)) {
+      while (pending > 0 && (opts.active?.() ?? true)) {
         let got = 0, held = 0;
         const page: JsMsg[] = opts.visitPage ? [] : out;
         try {
-          for await (const m of pullWindow(nc, consumer, { pending, delivered, until: opts.untilSeq, expires: 5_000 })) {
+          for await (const m of pullWindow(nc, consumer, pending, 5_000)) {
             got++;
             held = m.info.pending;
             if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) return out;
-            done = m.seq === opts.untilSeq;
             // Recheck the subject even when the broker's filter holds the same boundary.
             if (!subjectMatches(subject, m.subject)) continue;
             page.push(m);
@@ -1118,17 +1117,23 @@ export class EndpointHistory {
           if (page.length && opts.visitPage) await opts.visitPage(page);
         }
         if (got === 0) {
-          if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-          // Retention can remove rows from the pending snapshot. An empty pull alone does not
-          // establish this, since a pull can also time out while the connection recovers.
-          const left = await leftToRead(consumer, delivered);
-          if (left >= pending) throw new Error(stream === chatStream(this.identity.space)
-            ? "channel history pull ended with pending messages"
-            : "plugin channel history read ended before the requested window was complete");
-          pending = left;
-          continue;
+          if (stream !== chatStream(this.identity.space)) {
+            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
+            const current = (await consumer.info()).num_pending;
+            if (current === 0) break;
+            if (current >= pending)
+              throw new Error("plugin channel history read ended before the requested window was complete");
+            pending = current;
+            continue;
+          }
+          if (opts.visitPage) {
+            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
+            // Retention can remove rows from the pending snapshot. An empty page alone does not
+            // establish this, since a pull can also time out while the connection recovers.
+            if ((await consumer.info()).num_pending > 0) throw new Error("channel history pull ended with pending messages");
+          }
+          break; // retention may have removed pending rows
         }
-        delivered += got;
         // The broker's own count with the last message leaves out rows retention removed meanwhile.
         pending = Math.min(pending - got, held);
       }
