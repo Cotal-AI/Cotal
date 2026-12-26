@@ -14,7 +14,7 @@ import {
   MAX_LINE_BYTES, MAX_REQUEST_BYTES, parseModFrame, type CommandAsk, type CommandRequest, type ModAnswer, type ModCompaction, type ModDelta, type ModHello, type StreamRequest,
 } from "./command-frames.js";
 import { CLAUDE_FLOOR_TEXT as FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
-import { socketFolder } from "./socket-folder.js";
+import { socketFolder, socketFolders } from "./socket-folder.js";
 
 const NO_READER =
   `the command mod is not running in this Claude Code session; it needs Claude Code ${FLOOR_TEXT} or later with mods on ` +
@@ -25,11 +25,9 @@ const NO_READER =
 export const WINDOWS_UNSUPPORTED =
   "agent commands do not run on Windows yet, because another account on this machine could pose as the session's command pipe";
 
-/** Where this user's command sockets live: a private directory. */
-function commandDir(): string {
-  // Only reached where the feed runs: Windows opens no socket (`openCommandFeed`), and its reader exits first.
+/** Only reached where the feed runs: Windows opens no socket (`openCommandFeed`), and its reader exits first. */
+function refuseWindows(): void {
   if (process.platform === "win32") throw new Error(WINDOWS_UNSUPPORTED);
-  return socketFolder("cmd");
 }
 
 const ENTRY = /^(\d+)-(\d+)\.sock$/;
@@ -45,21 +43,23 @@ function alive(pid: number): boolean {
 
 /** The command socket server `serverPid` opens for the Claude Code process `claudePid`. */
 export function commandSocketPath(claudePid: number, serverPid: number = process.pid): string {
-  return join(commandDir(), `${claudePid}-${serverPid}.sock`);
+  refuseWindows();
+  const name = `${claudePid}-${serverPid}.sock`;
+  return join(socketFolder("cmd", name), name);
 }
 
 /** The command sockets of the Claude Code process `claudePid` whose server is running. */
 export function commandSockets(claudePid: number): string[] {
-  return readdirSync(commandDir()).flatMap((name) => {
+  refuseWindows();
+  return socketFolders("cmd").flatMap((dir) => readdirSync(dir).flatMap((name) => {
     const m = ENTRY.exec(name);
-    return m?.[1] === String(claudePid) && alive(Number(m[2])) ? [commandSocketPath(claudePid, Number(m[2]))] : [];
-  });
+    return m?.[1] === String(claudePid) && alive(Number(m[2])) ? [join(dir, name)] : [];
+  }));
 }
 
 /** Remove the sockets that servers which exited without closing left behind. */
 function removeDeadSockets(): void {
-  const dir = commandDir();
-  for (const name of readdirSync(dir)) {
+  for (const dir of socketFolders("cmd")) for (const name of readdirSync(dir)) {
     const server = ENTRY.exec(name)?.[2];
     if (server && !alive(Number(server))) rmSync(join(dir, name), { force: true });
   }

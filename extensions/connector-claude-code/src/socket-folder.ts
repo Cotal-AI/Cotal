@@ -1,21 +1,40 @@
+import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SUN_PATH_MAX_BYTES } from "@cotal-ai/connector-core/relay";
 
-/** The longest socket name in these folders: two process ids and the ending of the native socket. */
-const LONGEST_NAME = "4194304-4194304.sock.native";
+type Kind = "wake" | "cmd";
 
-/** This user's private folder for one kind of session socket: in the temp folder, or in `/tmp` when the
- *  temp folder's path leaves too little room for a socket name. A server and its readers each work this
- *  out, so it does not depend on a process id. */
-export function socketFolder(kind: "wake" | "cmd"): string {
-  const uid = process.getuid!();
-  const name = `cotal-claude-${kind}-${uid}`;
-  const fits = Buffer.byteLength(join(tmpdir(), name, LONGEST_NAME)) <= SUN_PATH_MAX_BYTES;
-  const dir = join(fits ? tmpdir() : "/tmp", name);
+/** Where this user's sockets of one kind can be: a folder in the temp folder and, for a temp folder whose
+ *  path leaves no room for a socket, one in `/tmp`. That one is named after the temp folder, so sessions
+ *  with different temp folders never share it. */
+function candidates(kind: Kind): { own: string; short: string } {
+  const name = `cotal-claude-${kind}-${process.getuid!()}`;
+  const mark = createHash("sha256").update(tmpdir()).digest("hex").slice(0, 12);
+  return { own: join(tmpdir(), name), short: join("/tmp", `${name}-${mark}`) };
+}
+
+function isPrivate(dir: string): boolean {
+  const st = lstatSync(dir, { throwIfNoEntry: false });
+  return st !== undefined && st.isDirectory() && st.uid === process.getuid!() && (st.mode & 0o077) === 0;
+}
+
+function privateFolder(dir: string): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
-  if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0) throw new Error(`${dir} is not a private directory of this user's`);
+  if (!isPrivate(dir)) throw new Error(`${dir} is not a private directory of this user's`);
   return dir;
+}
+
+/** The private folder for a socket called `name`: in the temp folder, unless its path is too long there. */
+export function socketFolder(kind: Kind, name: string): string {
+  const { own, short } = candidates(kind);
+  return privateFolder(Buffer.byteLength(join(own, name)) <= SUN_PATH_MAX_BYTES ? own : short);
+}
+
+/** The folders a reader looks in. It can't work out which one a server took, because that depends on the
+ *  length of the server's process id. */
+export function socketFolders(kind: Kind): string[] {
+  const { own, short } = candidates(kind);
+  return isPrivate(short) ? [privateFolder(own), short] : [privateFolder(own)];
 }
