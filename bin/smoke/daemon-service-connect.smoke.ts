@@ -152,7 +152,7 @@ import { managerCleanupFile, STALE_MANAGER_CLEANUP, writeManagerCleanup } from "
 import { recordedManagerInvocation } from "../daemon/manager-unit.js";
 import { writeManagerWithdrawal } from "../daemon/manager-withdrawal.js";
 import { daemonManagerRoot } from "../daemon/manager-root.js";
-import { daemonConnectIntentFile, fromRegister } from "../daemon/service.js";
+import { daemonConnectIntentFile } from "../daemon/service.js";
 import { runSetup } from "../daemon/setup.js";
 import { serveDaemon } from "../daemon/server.js";
 import { personStopped, unitReceiptFile } from "../daemon/install.js";
@@ -301,17 +301,12 @@ await assert.rejects(assertHostedGenerationEmpty(175, "test-space", "test-manage
   console.log("  ✓ an exited hosted child does not refuse generation preparation");
 }
 let pass = 0, fail = 0, unreached = 0;
-/** A computer without an agent app: its agent host answers, and its registration in the space has its own outcome beside it. A
- *  registration that is through is connecting or connected, and any other names what it waits for. */
-const separate = (r: { state?: string; launchReady?: boolean; manager?: { state?: string }; registration?: Parameters<typeof fromRegister>[0]; steps?: { step: string; outcome: string }[] } | undefined): boolean =>
-  r?.launchReady === false && r.manager?.state === "answering" && r.registration !== undefined && r.steps?.find(({ step }) => step === "connect")?.outcome === r.state
-  && (r.registration.outcome === "registered" ? ["connecting", "connected"].includes(String(r.state)) : r.state === fromRegister(r.registration) && r.state !== "unavailable");
-/** The heading that `cotal daemon setup` prints for such a result, beside the state of the registration that the same run prints. Only a
- *  registration that connected is called connected, and there is one heading. */
-const separateHeading = (out: string): boolean => {
-  const state = /Machine service: ([a-z-]+)\./.exec(out)?.[1], connected = /^Connected$/m.test(out), hostOnly = /^Agent host connected$/m.test(out);
-  return state !== undefined && connected === (state === "connected") && hostOnly === !connected;
-};
+/** A computer without an agent app: its agent host is connected, and setup registered no service of this computer in the space. */
+const hostOnly = (r: { state?: string; launchReady?: boolean; instanceId?: string; manager?: { state?: string }; steps?: { step: string; outcome: string }[] } | undefined): boolean =>
+  r?.launchReady === false && r.manager?.state === "answering" && r.state === "connected" && r.instanceId === undefined
+  && r.steps?.find(({ step }) => step === "connect")?.outcome === "connected";
+/** The heading that `cotal daemon setup` prints for such a result. */
+const connectedHeading = (out: string): boolean => /^Connected$/m.test(out) && !out.includes("Machine service:");
 const check = (name: string, cond: boolean, extra?: unknown) => {
   if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, JSON.stringify(extra ?? "")?.slice(0, 600)); }
 };
@@ -3491,14 +3486,13 @@ process.stdin.once('data', () => {
               await sleep(500);
             }
             check("J6 the agent host runs and lists no agent application as available", unavailable.managers?.some((row: any) => row.space === ON && row.state === "answering" && Array.isArray(row.connectors) && !row.connectors.some((c: any) => c.state === "available")), unavailable);
-            if (!process.argv.includes("--account-hosted")) await approve(host, ON, fixture.owner);
             for (let i = 0; i < 120; i++) {
               const [service, status] = [(await cli("service-status", "--space", ON)).doc.result, (await cli("status")).doc.result ?? {}];
               unavailable = { service, row: status.account?.spaces?.find((row: any) => row.space === ON) };
-              if ((process.argv.includes("--account-hosted") || service?.state === "connected") && unavailable.row?.observed === "connected") break;
+              if (unavailable.row?.observed === "connected") break;
               await sleep(500);
             }
-            check(process.argv.includes("--account-hosted") ? "J6b the agent host is connected to its space without an agent application" : "J6b the computer is connected to its space without an agent application, and so is its machine service", unavailable.row?.observed === "connected" && unavailable.row.lastRefusal === undefined && (process.argv.includes("--account-hosted") || unavailable.service?.state === "connected"), unavailable);
+            check("J6b the computer is connected to its space without an agent application and without a machine service", unavailable.row?.observed === "connected" && unavailable.row.lastRefusal === undefined && unavailable.row.machineService === undefined && unavailable.service?.state === "not-requested", unavailable);
             const missing = await plainCommand("status");
             check("J6 no-application status provides install and setup Next", /Next:[\s\S]*Install an agent application/.test(missing.out) && missing.out.includes("cotal daemon setup"), missing);
             check("J6 the hint sets up the space itself", new RegExp(`cotal\\s+daemon\\s+setup\\s+--space\\s+${ON}`).test(missing.out), missing);
@@ -3890,7 +3884,6 @@ process.stdin.once('data', () => {
             const local = await cli("setup", "--space", ON, "--idp", idpUrl);
             check("I0 setup enables the consented space in the account desired set", accountDesired, local);
             check("I1 conflict retries once using a fresh revision", intentWrites >= 2 && intentConflicts === 0);
-            if (!process.argv.includes("--account-hosted")) await approve(host, ON, fixture.owner);
             const waitIntent = async (connected: boolean) => {
               let status: Record<string, any> = {};
               for (let i = 0; i < 120; i++) {
@@ -3901,7 +3894,7 @@ process.stdin.once('data', () => {
               throw new Error(`account connection did not become ${connected}`);
             };
             await waitIntent(true);
-            check("I1a enabled account intent connects approved real broker service", true);
+            check("I1a enabled account intent connects the space", true);
             const removed = resultOf(await ask(paths.socket, { op: "space-intent", space: ON, enabled: false }, 100_000));
             check("I2 native removal updates account desired set", !accountDesired && removed.account?.spaces?.every((row: any) => row.space !== ON || !row.desired), removed);
             await waitIntent(false);
@@ -3927,6 +3920,11 @@ process.stdin.once('data', () => {
             check(label, predicate(value), detail(value)); return value;
           };
           const hostedShape = process.argv.includes("--account-hosted");
+          /** A person registers this computer's own service in the space, its owner approves, and the person connects it. */
+          const connectMachineService = async () => {
+            await approve(host, ON, fixture.owner);
+            assert.equal((await cli("service-connect", "--space", ON)).code, 0, "approved machine service connects");
+          };
           if (process.argv.includes("--account-spawn-grant")) {
             const grant = (scope: string[]) => grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: cliLifecycle, scope, allowSubscribe: [], allowPublish: [] });
             grant(["supervise"]);
@@ -3940,8 +3938,12 @@ process.stdin.once('data', () => {
           const stopStatusPoll = retiredAppRuntime ? pollStartupStatus(paths.socket) : undefined;
           try {
             accountDesired = true;
-            const pending = await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.lastRefusal === undefined && r.machineService === (hostedShape ? undefined : "approval-pending")), "A0 desired space is launch-ready and reports an unapproved machine service apart");
+            const pending = await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.lastRefusal === undefined && r.machineService === undefined) && !regRecord(ON), "A0 desired space is launch-ready and asks for no machine service");
+            // What a person, or an earlier version, asks for in the space is theirs: the account neither repeats it nor closes it.
             if (closedProposal) {
+              assert.equal(accountRegisters.length, 0, "the account sends no registration");
+              assert.equal(resultOf(await ask(paths.socket, { op: "register", space: ON })).outcome, "approval-required");
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === "approval-pending" && !r.lastRefusal), "an unapproved machine service is shown beside the connected space");
               const { requestId, proposalId } = accountRegisters.at(-1)!;
               assert.ok(proposalId);
               const closedReason = declinedProposal ? "proposal-refused" : "proposal-expired";
@@ -3963,21 +3965,19 @@ process.stdin.once('data', () => {
                 await kv.update("svccap.space", JSON.stringify({ ...cap, pending: cap.pending.map(row => row.proposalId === proposalId ? { ...row, expiresAtMs } : row) }), capacity.revision);
               } finally { await writer.close(); }
               }
+              assert.equal(resultOf(await ask(paths.socket, { op: "register", space: ON })).reason, closedReason);
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "refused"), "closed proposal becomes refused");
               const firstDenial = accountRegisters.length, poll = accountPolls, started = Date.now();
               assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: closedReason });
-              while (Date.now() - started < 50_000 && (Date.now() - started < 35_000 || accountPolls < poll + 7)) await sleep(250);
-              assert.ok(accountPolls >= poll + 7, "account polls continued past the registration backoff");
+              while (Date.now() - started < 50_000 && accountPolls < poll + 3) await sleep(250);
+              assert.ok(accountPolls >= poll + 3, "account polls continued");
               const json = await cli("status");
               const service = await cli("service-status", "--space", ON);
               const row = json.doc.result?.account?.spaces?.find((r: any) => r.space === ON);
               console.log("  closed proposal observation", JSON.stringify({ firstDenial, accountPolls: accountPolls - poll, registers: accountRegisters, row, service: { state: service.doc.result?.state, reason: service.doc.result?.reason } }));
               assert.equal(accountRegisters.length, firstDenial, "later account polls must not replay the closed proposal");
-              check("account row preserves the authority reason without losing launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === closedReason, row);
+              check("a closed machine registration costs the account row neither its connection nor its launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === undefined, row);
               check("service status preserves the authority reason and keeps the same answering Manager", service.code === 0 && service.doc.result?.state === "refused" && service.doc.result.reason === closedReason && service.doc.result.manager?.state === "answering" && service.doc.result.manager.pid === pending.managers?.find((r: any) => r.space === ON)?.pid, service);
-              const reread = await observed();
-              assert.equal(reread.account?.spaces?.find((r: any) => r.space === ON)?.lastRefusal, closedReason);
-              assert.equal(accountRegisters.length, firstDenial, "Check again sends no fresh request");
               const replay = await ask(paths.socket, { op: "register", space: ON });
               assert.equal(resultOf(replay).reason, closedReason);
               assert.equal(accountRegisters.at(-1)?.requestId, requestId);
@@ -3991,7 +3991,8 @@ process.stdin.once('data', () => {
               assert.equal(repeated.proposalId, asked.proposalId);
               const approved = await approve(host, ON, fixture.owner);
               assert.equal(approved.pid, asked.proposalId);
-              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined && !r.lastRefusal), "fresh approval connects without stopping the agent host");
+              assert.equal((await cli("service-connect", "--space", ON)).code, 0, "a person connects the approved service, also in a space that the account turned on");
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === "connected" && !r.lastRefusal), "fresh approval connects without stopping the agent host");
               assert.equal((await observed()).managers?.find((r: any) => r.space === ON)?.pid, pending.managers?.find((r: any) => r.space === ON)?.pid);
               const removed = await removeReviewed(ON, request => ask(paths.socket, request, 100_000));
               assert.equal(removed.ok, true);
@@ -4008,13 +4009,15 @@ process.stdin.once('data', () => {
               const service = await cli("service-status", "--space", ON);
               check("A0b service status reports registering, not an approval wait", service.doc.result?.state === "registering", service);
               registeringHeld = false;
-              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A0b the registration completes and the row clears");
+              assert.equal((await cli("service-connect", "--space", ON)).code, 0, "the registration completes");
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === "connected"), "A0b the registered service is shown connected beside the space");
               const removed = await removeReviewed(ON, request => ask(paths.socket, request, 100_000));
               assert.equal(removed.ok, true);
               return;
             }
-            if (!hostedShape) await approve(host, ON, fixture.owner);
-            await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
+            // The rest runs with a machine service that a person connected, as on a computer that an earlier version set up.
+            if (!hostedShape) await connectMachineService();
+            await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === (hostedShape ? undefined : "connected")), hostedShape ? "A1 desired space stays connected" : "A1 a machine service that a person connects is shown beside the space");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
           if (process.argv.includes("--unbound-cleanup") || process.argv.some(arg => arg.startsWith("--unbound-signout="))) {
@@ -4691,9 +4694,8 @@ process.stdin.once('data', () => {
               const relogin = await publicCli("daemon", "login", "--idp", idpUrl, "--plain");
               check("L4 next sign-in succeeds and clears signed-out mode", relogin.code === 0 && loadIdpSession(home, idpUrl) !== undefined && !existsSync(signedOutAccountPath), relogin);
               if (!hostedShape) {
-                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "approval-pending"), "L4a re-signed-in space requests machine approval");
-                await approve(host, ON, fixture.owner);
-                assert.equal((await cli("service-connect", "--space", ON)).code, 0, "approved machine service connects");
+                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "L4a re-signed-in space connects and requests no machine approval");
+                await connectMachineService();
               }
               await waitAccount(s => s.account?.mode === "account" && s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected") && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "L4b enabled space returns automatically after next sign-in");
             } finally { recoverOnApproval = false; }
@@ -4731,10 +4733,10 @@ process.stdin.once('data', () => {
             assert.equal((await ask(paths.socket, { op: "space-intent", space: ON, enabled: false }, 100_000)).ok, true);
             assert.equal((await ask(paths.socket, { op: "space-intent", space: ON, enabled: true }, 100_000)).ok, true);
             if (!hostedShape) {
-              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "approval-pending"), "ON re-requests machine approval after L2");
-              await approve(host, ON, fixture.owner);
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "ON connects again after L2 and requests no machine approval");
+              await connectMachineService();
             }
-            await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined) && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "ON reconnects and Manager answers after L2");
+            await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === (hostedShape ? undefined : "connected")) && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "ON reconnects and Manager answers after L2");
             assert.equal((await cli("spaces", "--refresh")).code, 0);
             const instanceIdRestored = (await observed()).managers.find((r: any) => r.space === ON)?.instanceId as string;
             const seatName2 = "logout_disconnect_seat_2";
@@ -4778,9 +4780,8 @@ process.stdin.once('data', () => {
             try {
               assert.equal((await publicCli("daemon", "login", "--idp", idpUrl, "--plain")).code, 0);
               if (!hostedShape) {
-                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "approval-pending"), "L6a second re-sign-in requests machine approval");
-                await approve(host, ON, fixture.owner);
-                assert.equal((await cli("service-connect", "--space", ON)).code, 0);
+                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "L6a second re-sign-in connects the space and requests no machine approval");
+                await connectMachineService();
               }
               await waitAccount(s => s.account?.mode === "account" && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "L6b second re-sign-in restores answering Manager");
             } finally { recoverOnApproval = false; }
@@ -4826,9 +4827,8 @@ process.stdin.once('data', () => {
             try {
               assert.equal((await publicCli("daemon", "login", "--idp", idpUrl, "--plain")).code, 0);
               if (!hostedShape) {
-                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "approval-pending"), "L7a re-sign-in before stopped-service logout requests machine approval");
-                await approve(host, ON, fixture.owner);
-                assert.equal((await cli("service-connect", "--space", ON)).code, 0);
+                await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "L7a re-sign-in before stopped-service logout connects the space and requests no machine approval");
+                await connectMachineService();
               }
               await waitAccount(s => s.account?.mode === "account" && s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "L7b re-sign-in restores answering Manager before service stop");
             } finally { recoverOnApproval = false; }
@@ -4930,7 +4930,7 @@ process.stdin.once('data', () => {
           }
           const onCatalogId = (catalog as { spaces: { id: string; slug: string }[] }).spaces.find(row => row.slug === ON)!.id;
           await waitAccount(s => { const instanceId = s.managers?.find((r: any) => r.space === ON && r.state === "answering")?.instanceId; return typeof instanceId === "string" && accountRegistration?.managers?.some(row => row.spaceId === onCatalogId && row.instanceId === instanceId) === true; }, "A2r registration names the answering Manager by catalog space and instance");
-          if (!process.argv.includes("--account-restart-repro")) check("A2f unapproved sibling stays pending while approved space progresses", (await observed()).account?.spaces?.some((r: any) => r.space === DENY && r.observed === "connected" && r.lastRefusal === undefined && r.machineService === (hostedShape ? undefined : "approval-pending")));
+          if (!process.argv.includes("--account-restart-repro")) check("A2f the account's other space is connected as well and asks for no machine service", (await observed()).account?.spaces?.some((r: any) => r.space === DENY && r.observed === "connected" && r.lastRefusal === undefined && r.machineService === undefined));
           if (process.argv.includes("--account-restart-repro")) {
             const legacyStore = new MemoryStore({ kind: "injected", coordinate: `memory:delivery:${OFF}` });
             await legacyStore.put(deliveryCredsKey(OFF, composition), await mintCreds(ctx[1]!.auth, newIdentity(), "delivery"));
@@ -5379,7 +5379,7 @@ process.stdin.once('data', () => {
         if (pathRecovery) {
           const waiting = setup.doc.result?.steps?.find((step: { step: string }) => step.step === "applications");
           check("P1 initial setup starts the agent host without applications and says that agents wait", setup.code === 0 && setup.doc.result?.launchReady === false && setup.doc.result?.manager?.state === "answering" && waiting?.outcome === "unavailable", setup);
-          check("P1 setup reports the registration in the space apart from the agent host", separate(setup.doc.result), setup);
+          check("P1 setup connects the agent host and registers no machine service", hostOnly(setup.doc.result), setup);
           check("P1 the next step names applications in the setup terminal", waiting?.detail?.includes("terminal") && !waiting?.detail?.includes("daemon's PATH"), waiting);
           const daemonBefore = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })).pid : child.pid;
           const unitBeforePickup = readFileSync(pathUnit, "utf8");
@@ -5463,9 +5463,9 @@ process.stdin.once('data', () => {
         if (process.argv.includes("--setup-no-connectors-repro")) {
           const waiting = setup.doc.result?.steps?.find((step: { step: string }) => step.step === "applications");
           check("3A setup starts the agent host without an agent application", setup.code === 0 && setup.doc.result?.launchReady === false && setup.doc.result?.manager?.state === "answering", setup);
-          check("3A setup reports the registration in the space apart from the agent host", separate(setup.doc.result), setup);
+          check("3A setup connects the agent host and registers no machine service", hostOnly(setup.doc.result), setup);
           const printed = await plainCommand("setup", "--space", ON);
-          check("3A the command calls the computer connected only where its registration is", printed.code === 0 && separateHeading(printed.out) && printed.out.includes("Agents can't be launched on this computer yet"), printed);
+          check("3A the command calls the computer connected and says that no agent can be launched yet", printed.code === 0 && connectedHeading(printed.out) && printed.out.includes("Agents can't be launched on this computer yet"), printed);
           check("setup names the missing agent application and the next step", waiting?.outcome === "unavailable" && waiting.detail.includes("cotal-owned-missing-harness") && waiting.detail.includes("run the same setup command again"), setup);
           const before = (await cli("status", "--space", ON)).doc.result?.managers?.[0];
           writeFileSync(join(recoveryBin, "cotal-owned-missing-harness"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
@@ -5658,7 +5658,7 @@ process.stdin.once('data', () => {
           }
           const reason = view.connectors.find((row: any) => row.agent === "claude" && row.state === "unavailable")?.reason;
           check("Claude is unavailable when user MCP registration fails", reason?.includes("fixture registration blocked") && !existsSync(userConfig), { view });
-          check("setup starts the agent host all the same, reports the registration in the space apart from it, and says that no agent can be launched and why", setup.code === 0 && separate(setup.doc.result)
+          check("setup connects the agent host all the same, and says that no agent can be launched and why", setup.code === 0 && hostOnly(setup.doc.result)
             && setup.doc.result.steps?.some((step: { step: string; outcome: string; detail: string }) => step.step === "applications" && step.outcome === "unavailable" && step.detail.includes("fixture registration blocked")), setup);
           const first = await launch(view.instanceId);
           check("Claude spawn refusal names the daemon setup command", first.code !== 0 && first.out.includes(remedy), first);
@@ -6880,9 +6880,9 @@ process.exit(result.status ?? 93);
           const unsupported = await cli("setup", "--space", OFF);
           const human = await plainCommand("setup", "--space", OFF);
           console.log("3A unsupported setup", JSON.stringify({ unsupported, human }));
-          check("3A unsupported space reports unsupported machine service", unsupported.doc.result?.state === "unsupported" && human.out.includes("Machine service: unsupported."), { unsupported, human });
-          check("3A unsupported service preserves verified sign-in", unsupported.doc.result?.steps?.some((step: { step: string; outcome: string }) => step.step === "sign-in" && step.outcome === "already-signed-in"), unsupported);
-          check("3A each unsupported setup checks the service prerequisite only once", hits.filter(hit => hit.space === OFF && hit.path === "/service-endpoint-authority").length - before === 2);
+          check("3A a space without machine services is set up like any other", unsupported.code === 0 && unsupported.doc.result?.state === "connected" && unsupported.doc.result.manager?.state === "answering" && !human.out.includes("Machine service:"), { unsupported, human });
+          check("3A a space without machine services preserves verified sign-in", unsupported.doc.result?.steps?.some((step: { step: string; outcome: string }) => step.step === "sign-in" && step.outcome === "already-signed-in"), unsupported);
+          check("3A each setup asks such a space for its account only once", hits.filter(hit => hit.space === OFF && hit.path === "/service-endpoint-authority").length - before === 2);
           return;
         }
         if (daemonSeedRepro) {
@@ -7337,15 +7337,15 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           check("H0 failed catalog refresh is dependency refusal, not missing target or new sign-in", failedCatalog.code === 2 && failedCatalog.doc.error?.code === "DEPENDENCY_UNAVAILABLE" && deviceCodeRequests === deviceBeforeMissing, failedCatalog);
         } finally { catalogUnavailable = false; }
         if (process.argv.includes("--discovery-repro")) return;
-        check("H1 setup retains machine-service instanceId separately from Manager", setup.doc.result.instanceId === setup.doc.result.registration?.instanceId && setup.doc.result.instanceId !== manager.instanceId);
+        check("H1 setup names the Manager's instance and no machine service", setup.doc.result.manager?.instanceId === manager.instanceId && setup.doc.result.instanceId === undefined && setup.doc.result.state === "connected", setup.doc.result);
         const badWait = await cli("setup", "--space", ON, "--wait", "0");
         check("H1 wait without no-manager refuses usage", badWait.code === 1 && badWait.doc.error?.code === "USAGE_INVALID");
         const log = join(home, "daemon", spaceSegment(ON), "manager", "manager.log");
         check("H1 hosted Manager keeps a private bounded diagnostic log", existsSync(log) && (statSync(log).mode & 0o777) === 0o600 && statSync(log).size <= 1024 * 1024);
         const plain = await plainCommand("setup", "--space", ON);
         check("H1 human success names launch-ready computer, space and instance", plain.code === 0 && plain.out.includes(`Agents can now be launched on this computer from space ${ON} through Manager instance ${manager.instanceId}.`));
-        check("HM004 setup uses the same machine-service connection state as status", plain.out.includes(`Machine service: ${setup.doc.result.state}.`), plain.out);
-        check("H1 human fields distinguish Manager and machine-service instances", plain.out.includes(`Manager instance: ${manager.instanceId}`) && /Instance:\s+/.test(plain.out));
+        check("HM004 setup says that agents can start and nothing about a machine service", /^Ready to launch$/m.test(plain.out) && !plain.out.includes("Machine service"), plain.out);
+        check("H1 human fields name the Manager instance and no other", plain.out.includes(`Manager instance: ${manager.instanceId}`) && !/^\s*Instance:/m.test(plain.out), plain.out);
         const plainStatus = await plainCommand("service-status", "--space", ON);
         check("H1 service-status names independent machine service and answering Manager", plainStatus.code === 0 && plainStatus.out.includes("Machine service and Manager") && !plainStatus.out.includes("\nDisconnected\n") && plainStatus.out.includes(manager.instanceId));
         const daemonStatus = await cli("status", "--space", ON);
@@ -8089,8 +8089,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                 // A computer signed in to an account: the daemon asks the account service for its spaces every 5 s and, for every space it hosts, probes the
                 // Manager with a pinned status request that reads the login shell's PATH. Every other cell runs per-space, where there is no such poll.
                 // The Manager's PATH read runs "<login shell> -l -i -c" with HOME from the fixture, so a profile that sleeps a second makes each read take one.
-                // The machine service of the space is approved and connected first, as on a computer in use. Without it every pass of the poll ends at the
-                // approval step and waits 30 seconds, so the poll would probe the Manager only about every 35 seconds, not every pass.
+                // A machine service of the space is approved and connected first, as on a computer that an earlier version set up.
                 const { decided } = await approve(host, ON, fixture.owner);
                 assert.equal(decided.state, "approved");
                 const connected = await cli("service-connect", "--space", ON);
@@ -8906,7 +8905,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
           let managed = setupManaged.doc.result?.manager;
           const managedIntent = join(managedHome, "daemon", spaceSegment(ON), "manager-host.json");
           check("H7 explicit home signs in and hosts its own answering Manager", setupManaged.code === 0 && setupManaged.doc.result?.launchReady === true && managed?.state === "answering" && existsSync(managedIntent), setupManaged);
-          check("H7 never-approved machine registration does not delay readiness", setupManaged.code === 0 && setupManaged.doc.result?.state === "approval-pending" && ["approval-required", "pending"].includes(setupManaged.doc.result?.registration?.outcome), setupManaged);
+          check("H7 setup is through without a machine registration", setupManaged.code === 0 && setupManaged.doc.result?.state === "connected" && setupManaged.doc.result?.instanceId === undefined, setupManaged);
           const pendingManaged = await cli("setup", "--no-manager", "--space", ON, "--wait", "0", "--daemon-home", managedHome);
           check("H7 pending setup remedy keeps the selected daemon and service-only mode", pendingManaged.code === 4 && pendingManaged.doc.error?.remedy === `ask the space owner to approve this machine, then run \`cotal daemon setup --space ${ON} --no-manager --daemon-home ${managedHome}\` again`, pendingManaged);
           check("H7 explicit home does not host in the default daemon", resultOf(await ask(paths.socket, { op: "manager-status", space: ON })).state === "stopped" && !existsSync(intent));

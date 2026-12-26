@@ -14,7 +14,7 @@ import { validAccountComputerStatus } from "./account-state.js";
 import { randomUUID } from "node:crypto";
 import { connectPipe, windowsUserSid, type PipePeer } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSupportedPlatform, checkDir, checkSocket, defaultPeerPid, defaultPeerUid, type DaemonPaths, type PeerPid, type PeerUid } from "./endpoint.js";
-import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type RegisterResult, type ReviewedLogout, type ServiceConnectionResult } from "./protocol.js";
+import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type HostingCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type RegisterResult, type ReviewedLogout, type ServiceConnectionResult } from "./protocol.js";
 import { observeLifetimeRecord, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { runningTimer } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
@@ -107,17 +107,24 @@ export async function updateViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUi
   } finally { sock.destroy(); }
 }
 
+type SpaceQuery = Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string };
+type CheckReply<T> = { readonly ok: true; readonly result: T } | { readonly ok: false; readonly code: string; readonly message: string };
+
 /** Ask the daemon whether it could register with `space`. Nothing is registered either way. */
-export async function connectCheckViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string }): Promise<
-  { readonly ok: true; readonly result: ConnectCheckResult } | { readonly ok: false; readonly code: string; readonly message: string }> {
+export const connectCheckViaDaemon = (opts: SpaceQuery): Promise<CheckReply<ConnectCheckResult>> => askCheck(opts, {}) as Promise<CheckReply<ConnectCheckResult>>;
+
+/** Ask the daemon whether an agent host for `space` may run here. A daemon from before this question existed refuses it. */
+export const hostingCheckViaDaemon = (opts: SpaceQuery): Promise<CheckReply<HostingCheckResult>> => askCheck(opts, { hosting: true }) as Promise<CheckReply<HostingCheckResult>>;
+
+async function askCheck(opts: SpaceQuery, more: { hosting?: true }): Promise<CheckReply<ConnectCheckResult | HostingCheckResult>> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
-    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "connect-check", space: opts.space }));
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "connect-check", space: opts.space, ...more }));
     // A cold readiness check exchanges the IdP token, then reads authority metadata (30 s each).
     const reply = JSON.parse(await readLine(sock, 65_000)) as DaemonResponse;
     if (!reply.ok) return { ok: false, code: reply.error.code, message: reply.error.message };
     if ("event" in reply || !("outcome" in reply.result) || !("space" in reply.result)) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the connect check with something else" };
-    return { ok: true, result: reply.result as ConnectCheckResult };
+    return { ok: true, result: reply.result as ConnectCheckResult | HostingCheckResult };
   } finally {
     sock.destroy();
   }

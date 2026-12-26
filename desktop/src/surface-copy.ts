@@ -19,7 +19,7 @@ export const REMOVAL_QUESTION = {
 /** What the question before turning off every space of one account says. */
 export const ACCOUNT_SPACES_QUESTION = {
   title: (host: string): string => `Turn off your spaces at ${host} on this computer?`,
-  text: "They can't run agents here any more. You stay signed in, and the computer stays in your dashboard. If you turn a space on again later, its owner is asked to approve this computer again.",
+  text: "They can't run agents here any more. You stay signed in, and the computer stays in your dashboard. You can turn each of them on again at any time.",
   none: (host: string): string => `None of your spaces at ${host} is on for this computer.`,
   moved: "One of these spaces belongs to another account by now, so Cotal stopped there.",
 } as const;

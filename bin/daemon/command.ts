@@ -15,8 +15,8 @@
  * renewal source and reports it connected only once the broker and the space's ready both accept it. A
  * connection it reached records that intent, so a restarted daemon connects those spaces again.
  * `install` (`install.ts`) runs it as a systemd user service that starts at login, restarts on its
- * own and survives logout through linger. `setup` (`setup.ts`) is those steps plus sign-in,
- * registration and connection in one command, for a machine with no browser on it. A killed daemon comes back by itself: its lifetime lock
+ * own and survives logout through linger. `setup` (`setup.ts`) is that plus sign-in and the agent host
+ * in one command, for a machine with no browser on it. A killed daemon comes back by itself: its lifetime lock
  * is kernel-held, so the restart knows its predecessor is gone and removes the exact socket that
  * predecessor published (`lifetime.ts`). `state: "ready"` means the local control listener is bound
  * and verified; it says nothing about any mesh or Cloud connection.
@@ -793,7 +793,7 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
       { kind: "lines", lines: [
         ...r.steps.map((s) => ({ text: `${s.step}: ${s.outcome}`, tone: "hint" as const })),
         ...(r.manager ? [{ text: r.launchReady ? `Agents can now be launched on this computer from space ${r.space} through Manager instance ${r.manager.instanceId}.`
-          : `Agents can't be launched on this computer yet: ${r.steps.find(s => s.step === (r.manager!.connection ? "manager" : "applications"))?.detail ?? r.manager.reason ?? "no agent app is available"}.`, tone: "hint" as const }, { text: `Machine service: ${r.state}.`, tone: "hint" as const }] : []),
+          : `Agents can't be launched on this computer yet: ${r.steps.find(s => s.step === (r.manager!.connection ? "manager" : "applications"))?.detail ?? r.manager.reason ?? "no agent app is available"}.`, tone: "hint" as const }] : []),
         { text: `${warnings.length ? "" : "The daemon runs as a user service, restarts on its own and reconnects after a restart. "}Read it with ${codeSpan(daemonCommandCopy("service-status", home, [["--space", space]]))}, and close the connection with ${codeSpan(daemonCommandCopy("service-disconnect", home, [["--space", space]]))}.`, tone: "hint" as const },
       ] },
     ] },
