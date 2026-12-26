@@ -283,7 +283,8 @@ returns a closed `manager-retained-agent-refusal` answer with the echoed coordin
 set to `revoked`, `superseded`, `retired`, or `unknown-lifecycle`. Token mismatches at the target lifecycle,
 contradictions between the ledger and the registry, active or retiring heads with no ledger row,
 and registry read faults stay untyped refusals so a damaged local token or a registry fault never
-stops a live seat. If the entire actor ledger directory is lost, a seat that never activated has no
+stops a live seat. A host whose stores were restored from a backup withholds the closed answer until they
+are reconciled, because the manager stops the seat on it. If the entire actor ledger directory is lost, a seat that never activated has no
 lifecycle head and no tombstone, so retained validation reports `unknown-lifecycle` and stops the
 seat; a seat whose lifecycle head is still `active` or `retiring` stays untyped. The manager binds
 every result coordinate back to its inventory before it acts on the answer. Do not copy the provider's `issuer.json` or `callout.json` into the participant

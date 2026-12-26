@@ -3202,6 +3202,7 @@ try {
           return undefined;
         },
         logSeatReaped: () => {},
+        serveBound: () => true,
         deprovision: async () => {},
         validateRetainedAuthority: async (entry: { name: string }) => {
           if (entry.name === "seatB") {

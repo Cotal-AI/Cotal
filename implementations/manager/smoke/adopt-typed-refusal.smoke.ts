@@ -113,6 +113,7 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
       removeReleasedSeatReference(root, space, a.name, a.lifecycleUid);
     },
     logSeatReaped: () => {},
+    serveBound: () => true,
     dropInlineSnapshot: () => true,
     deprovision: async () => { deprovisions++; },
   } as unknown as PreservationDeps;

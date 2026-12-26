@@ -11,7 +11,7 @@ import { saveIdpSession } from "../../auth/src/login.js";
 import { pinManagerAuthorityRoute } from "../../auth/src/manager-authority-route.js";
 import { cotalAuthProvider } from "../../auth/src/provider.js";
 import { withIdpSessionDir } from "../../auth/src/session-context.js";
-import { Manager, type ManagerOptions } from "../src/manager.js";
+import { Manager, type ManagedAgent, type ManagerOptions } from "../src/manager.js";
 import { preservationOf } from "../src/preservation.js";
 import { remoteRetainedAgentValidationRequest, retainedAgentAuthority } from "../src/remote-authority.js";
 import { retainedRetry } from "../src/released-adoption-retry.js";
@@ -29,6 +29,13 @@ class ReleasedSeatManager extends Manager {
   useCurrentRegistration(instanceId: string): void {
     this.userMode = true;
     this.managerInstanceId = instanceId;
+    this.managerServeIdentity = newIdentity();
+  }
+  bindService(epoch: number): void {
+    this["servePlane"].serviceServe = { handle: {}, nc: { isClosed: () => false }, grant: { epoch } } as never;
+  }
+  listed(): Map<string, ManagedAgent> {
+    return this.agents;
   }
 }
 
@@ -91,7 +98,7 @@ function service(mode: Mode, during: { validation?: (actor: string) => Promise<v
     if (mode === "refused for good") {
       const { space, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target } = request;
       return Response.json({ v: 1, kind: "manager-retained-agent-refusal", space, owner, actor, instanceId, managerLifecycleUid,
-        requestId, registrationProof, serveEpoch, target, reason: actor === "one" ? "retired" : "superseded" });
+        requestId, registrationProof, serveEpoch, target, reason: target.actor === "one" ? "retired" : "superseded" });
     }
     if (mode === "no answer") throw new TypeError("fetch failed", { cause: { code: requests.length <= 2 ? "ECONNRESET" : "ECONNREFUSED" } });
     const { space, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target } = request;
@@ -112,7 +119,7 @@ async function measure(mode: Mode) {
   const state = { v: 1 as const, space, instanceId: mintLifecycleUid(), lifecycleUid: mintLifecycleUid(), identities: {
     supervisor: newIdentity(), executor: newIdentity(), serve: newIdentity(), goalWriter: newIdentity(), sessionLedger: newIdentity(),
   } };
-  const retired: string[] = [];
+  const prepared: string[] = [], asked: string[] = [];
   const remoteAuthority = {
     ...state, owner, agentBearerExchangeUrl: `${url}/exchange`,
     validateRetainedAgent: async ({ owner, actor, lifecycleUid, actorToken, sentinelCreds }) => {
@@ -121,11 +128,16 @@ async function measure(mode: Mode) {
       return retainedAgentAuthority(result, request);
     },
     prepareAgentRetirement: async ({ target }) => {
-      retired.push(`${target.actor} ${target.lifecycleUid}`);
-      throw new Error("the fixture's service ends here");
+      prepared.push(target.actor);
+      if (prepared.length === 1) throw new Error("the service is restarting");
     },
-  } satisfies Pick<NonNullable<ManagerOptions["remoteAuthority"]>, "owner" | "agentBearerExchangeUrl" | "validateRetainedAgent" | "prepareAgentRetirement"> & typeof state;
-  const manager = new ReleasedSeatManager({ space, servers: "nats://127.0.0.1:4222", runtime: "pty", workspaceRoot: root,
+    actors: { serve: "serve" } as NonNullable<ManagerOptions["remoteAuthority"]>["actors"],
+    mintRetirementRequester: async ({ target, serveEpoch }) => {
+      asked.push(`${target.actor} ${target.lifecycleUid} ${serveEpoch}`);
+      throw new Error("the fixture has no broker to ask on");
+    },
+  } satisfies Pick<NonNullable<ManagerOptions["remoteAuthority"]>, "owner" | "agentBearerExchangeUrl" | "validateRetainedAgent" | "prepareAgentRetirement" | "actors" | "mintRetirementRequester"> & typeof state;
+  const manager = new ReleasedSeatManager({ space, servers: "nats://127.0.0.1:4222", runtime: "pty", workspaceRoot: root, preserveStopTimeoutMs: 5_000,
     remoteAuthority: remoteAuthority as unknown as NonNullable<ManagerOptions["remoteAuthority"]> });
   manager.useCurrentRegistration(state.instanceId);
   const preservation = preservationOf(manager)!;
@@ -136,13 +148,20 @@ async function measure(mode: Mode) {
     scans.push(task);
     return task;
   };
-  let claims = 0, stops = 0;
+  let claims = 0;
+  const seats = { one: { stops: 0, releases: 0, running: true }, two: { stops: 0, releases: 0, running: true } };
+  /** The first stop of "one" fails, and "two" has not exited when its first stop's wait ends. */
   const adopt = (reference: { kind: "pty"; id: string }): AgentHandle => {
     claims++;
     if (mode !== "refused for good") throw new Error("fixture cannot prove the process is gone");
-    let running = true;
-    return { name: "held", kind: "pty", reference, status: () => running ? "running" : "exited", stop: () => { stops++; running = false; },
-      waitForExit: async () => {}, interrupt: () => {}, attach: () => { throw new Error("not attachable"); } };
+    const name = requests.at(-1)!.actor as "one" | "two", seat = seats[name];
+    return { name, kind: "pty", reference, status: () => seat.running ? "running" : "exited",
+      stop: () => {
+        if (++seat.stops > 1) seat.running = false;
+        else if (name === "one") throw new Error("the custodian refused the stop");
+      },
+      waitForExit: () => seat.running ? new Promise(() => {}) : Promise.resolve(),
+      release: () => { seat.releases++; }, interrupt: () => {}, attach: () => { throw new Error("not attachable"); } };
   };
   mock.method(manager as unknown as { runtimeFor(): unknown }, "runtimeFor", () => ({ kind: "pty", adopt }));
   const logs: string[] = [];
@@ -170,14 +189,38 @@ async function measure(mode: Mode) {
       return { counts: [requests.length, requests.length, requests.length], claims };
     }
     if (mode === "refused for good") {
-      const lifecycles = names.map((name) => `${name} ${readReleasedSeatReference(root, space, name)!.lifecycleUid}`);
+      const uid = Object.fromEntries(names.map((name) => [name, readReleasedSeatReference(root, space, name)!.lifecycleUid]));
+      const newer = { name: "two", lifecycleUid: mintLifecycleUid() } as ManagedAgent;
+      manager.listed().set("two", newer);
+      const seen = () => ({
+        stops: [seats.one.stops, seats.two.stops], releases: [seats.one.releases, seats.two.releases],
+        kept: names.filter((name) => readSeatRecord(root, space, name) && readReleasedSeatReference(root, space, name)),
+        prepared: [...prepared], asked: asked.map((line) => names.reduce((text, name) => text.replace(uid[name]!, "its lifecycle"), line)),
+      });
+      const next = async (ms: number, exitWait = 0) => {
+        mock.timers.tick(ms);
+        if (exitWait) {
+          for (let turn = 0; turn < 10_000 && !seats.two.stops; turn++) await new Promise((done) => setImmediate(done));
+          mock.timers.tick(exitWait);
+        }
+        await Promise.all(scans.splice(0));
+        return seen();
+      };
       await manager.reclaimReleasedSeats();
-      const kept = names.filter((name) => readSeatRecord(root, space, name) || readReleasedSeatReference(root, space, name));
-      const atStart = requests.length;
+      const unbound = seen(), atStart = requests.length;
+      manager.bindService(7);
+      const unproved = await next(1_000, 5_000), unprepared = await next(2_000), ended = await next(5_000);
+      const after = requests.length;
       for (let minute = 1; minute <= 60; minute++) { mock.timers.tick(60_000); await Promise.all(scans.splice(0)); }
-      console.log(`${mode}: ${atStart} at start, ${requests.length} after an hour; runtime claims=${claims} stops=${stops} kept=${kept.length}`);
-      assert.deepEqual({ stops, kept, retired }, { stops: 2, kept: [], retired: lifecycles }, "an agent the service refuses for good is stopped and retired, and its record is removed");
-      return { counts: [atStart, atStart, requests.length], claims };
+      console.log(`${mode}: ${atStart} at start, ${after} until both ended, ${requests.length} after another hour; runtime claims=${claims}`);
+      assert.deepEqual({ unbound, unproved, unprepared, ended, listed: [...manager.listed().values()] }, {
+        unbound: { stops: [0, 0], releases: [0, 0], kept: ["one", "two"], prepared: [], asked: [] },
+        unproved: { stops: [1, 1], releases: [1, 1], kept: ["one", "two"], prepared: [], asked: [] },
+        unprepared: { stops: [2, 2], releases: [2, 1], kept: ["one"], prepared: ["one", "two"], asked: ["two its lifecycle 7"] },
+        ended: { stops: [3, 2], releases: [2, 1], kept: [], prepared: ["one", "two", "one"], asked: ["two its lifecycle 7", "one its lifecycle 7"] },
+        listed: [newer],
+      }, "a refused agent keeps its record until its exit is proved and the service accepted its cleanup");
+      return { counts: [atStart, after, requests.length], claims };
     }
     const first = manager.reclaimReleasedSeats();
     if (mode === "overlapping valid 200") {
@@ -252,7 +295,7 @@ export async function releasedSeatRetries(): Promise<void> {
     ["no answer", 2, 12, 18, 0],
     ["sign-in 403", 2, 2, 4, 0],
     ["sign-in 429 until a date", 1, 1, 2, 0],
-    ["refused for good", 2, 2, 2, 2],
+    ["refused for good", 2, 7, 7, 5],
   ];
   for (const [retryAfterSeconds, limitedMs] of [[399.568, 399_568], [1e307, 0], [-1, 0], ["120", 0], [undefined, 0]])
     assert.deepEqual(retainedRetry(new Error("refused", { cause: { status: 429, retryAfterSeconds } }), space), { limitedMs });
