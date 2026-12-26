@@ -10,7 +10,7 @@
     {
       "name": "a lost journal crosses back as a plain error rather than the class the driver grades",
       "file": "implementations/runtime/src/engine-host.ts",
-      "find": "      return new JournalAppendRejected(journalEntryKeyString(refused.entry), refused.entry.state, refused.reason);",
+      "find": "      return new JournalAppendRejected(journalEntryKeyString(refused.entry), refused.entry.state, refused.reason, refused.entry.status);",
       "replace": "      return new Error(failed.message);",
       "expectRed": "the superseded driver is RELEASED, not completed and not thrown",
       "cell": "the superseded driver is RELEASED, not completed and not thrown",

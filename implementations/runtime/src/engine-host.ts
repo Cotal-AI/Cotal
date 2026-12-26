@@ -136,7 +136,7 @@ function rehydrate(failed: WorkerRunFailed, worker: WorkerRun): Error {
           `the engine thread reported L5010 (journal append rejected) but this host's store recorded no such failed append; the run cannot be graded: ${failed.message}`,
         );
       }
-      return new JournalAppendRejected(journalEntryKeyString(refused.entry), refused.entry.state, refused.reason);
+      return new JournalAppendRejected(journalEntryKeyString(refused.entry), refused.entry.state, refused.reason, refused.entry.status);
     }
     case "too-large":
       return new EffectResultTooLarge(failed.stepKey, failed.bytes, failed.bound);
