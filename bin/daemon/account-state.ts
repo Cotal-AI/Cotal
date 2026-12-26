@@ -34,6 +34,9 @@ export const SPACE_ACCESS_ACTION_REFUSAL = "Cotal couldn't confirm this computer
 /** Apps that are simply not installed: the agent host names the programs it looked for and found nowhere. The whole text is read as one,
  *  because a program's own path can hold any character that stands between two reasons. */
 const NOT_INSTALLED = /^(?!.* on PATH - found ).* harness needs .+ on PATH(?: - not found(?: \(no fallback to another copy on PATH\))?)?$/;
+/** Apps whose agents this system can't run, or only in a terminal, in the agent host's own words. Installing one would change nothing. */
+const NOT_HERE = /^(?:Cotal can't run \S+ agents on \w+|on \w+, \S+ agents run only in a terminal you start them in)$/;
+export const cannotRunHere = (reason: string | undefined): boolean => reason !== undefined && NOT_HERE.test(reason);
 /** Claude Code is here, and only its setup is missing. That says more than what is wrong with any other app. */
 const CLAUDE_SETUP = /^Claude (?:wake channel setup failed:|Code was found\.)/;
 
@@ -41,7 +44,7 @@ const CLAUDE_SETUP = /^Claude (?:wake channel setup failed:|Code was found\.)/;
  *  read, or an app that is installed couldn't be set up. */
 export function agentAppFailure(connectors: unknown): string | undefined {
   if (!Array.isArray(connectors) || connectors.some(connector => connector?.state === "available")) return undefined;
-  const failures = connectors.map(connector => connector?.reason).filter((reason): reason is string => typeof reason === "string" && !NOT_INSTALLED.test(reason));
+  const failures = connectors.map(connector => connector?.reason).filter((reason): reason is string => typeof reason === "string" && !NOT_INSTALLED.test(reason) && !cannotRunHere(reason));
   return failures.find(reason => CLAUDE_SETUP.test(reason)) ?? failures[0];
 }
 

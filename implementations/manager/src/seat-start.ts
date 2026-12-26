@@ -390,7 +390,7 @@ export class SeatStart {
 
     // Check the harness before reserving a slot or minting. A missing `claude` or `opencode`
     // binary is named here rather than discovered at process spawn. There is no fallback.
-    const harness = this.parts.harnessResolution.launchHarness(connector);
+    const harness = this.parts.harnessResolution.launchHarness(connector, runtime.spawnDelegated !== undefined);
     if ("refusal" in harness) return { ok: false, error: this.harnessUnavailableError(harness.refusal, opts.route) };
     const refusedResume = resumeRefusal(connector, agent, opts.resume);
     if (refusedResume) return refusedResume;

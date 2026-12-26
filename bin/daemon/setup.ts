@@ -23,7 +23,7 @@ import { CHOOSE_ACCOUNT, loginBeforeInstall, loginFailure, loginFromCli, refuseS
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
 import { reportWhileWaiting } from "./setup-wait.js";
-import { installableApplications } from "./manager-status.js";
+import { installableApplications, noAgentAppYet } from "./manager-status.js";
 import { agentAppFailure } from "./account-state.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
@@ -710,7 +710,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     // A computer without an agent app connects all the same. Only its agents wait for the app.
     const missing = available.length || isWorkflowUpdateWait(manager.reason) ? undefined
       : agentAppFailure(manager.connectors)
-        ?? `no agent app runs here yet; install ${known.join(" or ")} and make sure it runs in this terminal, then run the same setup command again`;
+        ?? noAgentAppYet(known);
     const inventory: SetupStep = { step: "applications", outcome: available.length ? "available" : "unavailable", detail: missing ?? `${available.length} available`, applications: known };
     if (missing) steps.push(inventory);
     opts.report(`connectors: ${missing ?? `${available.length} available`}`, inventory);

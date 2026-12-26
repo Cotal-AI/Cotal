@@ -260,7 +260,7 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { extensionsManifestPath, saveExtensionsManifest } from "@cotal-ai/workspace";
+import { extensionsManifestPath, isCommandFailure, saveExtensionsManifest } from "@cotal-ai/workspace";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { CLAUDE_PROVIDER_KEYS } from "../../extensions/connector-claude-code/src/provider-keys.js";
 import { daemonPaths } from "../daemon/endpoint.js";
@@ -299,7 +299,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "touch", "rm",
 }
 
 interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
-interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
+interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; unmanaged?: string; install?: { source: string; needs?: string[] }; signIn?: true }
 
 function isolated(name: string) {
   const dir = join(root, name);
@@ -2321,6 +2321,36 @@ async function standardCells() {
     check(replace.ok === false && replace.error?.native?.code === "CODEX_REPLACE_FAILED", `replacement is refused on ${process.platform}: ${JSON.stringify(replace)}`);
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
+  }
+  // Cell 6b: a connector whose agents no Manager can start on this system says so in its row, installed or not, and Cotal doesn't install its app.
+  // One that names another system, or a limit Cotal doesn't know, is like any other.
+  {
+    const limited = isolated("limits"), manifest = join(limited.dir, "config", "cotal", "extensions", "extensions.json");
+    const limits = { never: { [process.platform]: "never" }, terminal: { [process.platform]: "terminal" }, elsewhere: { win32: "never" }, odd: { [process.platform]: "false" }, none: undefined };
+    const from = { script: "https://limits.invalid/install", shell: "sh", binDir: "~/.local/bin" }, second = join(limited.dir, "second");
+    mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "@elsewhere/limits", version: "1.0.0", spec: "file:/work/limits", commands: [], provides: Object.keys(limits).map(name => ({ kind: "connector", name })),
+      connectors: Object.entries(limits).map(([name, unmanagedOn]) => ({ name, requires: [name], eventPlane: false, install: { title: name, maker: name, installers: { linux: from, darwin: from }, update: { linux: { kind: "installer" }, darwin: { kind: "installer" } } }, ...(unmanagedOn ? { unmanagedOn } : {}) })) }] }), { mode: 0o600 });
+    mkdirSync(second, { mode: 0o700 });
+    for (const program of [join(limited.dir, "native", "terminal"), join(second, "elsewhere")]) writeFileSync(program, "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
+    for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(limited.home, profile), `export PATH="${second}:${limited.env.PATH}"\n`, { mode: 0o600 });
+    const rows = appsOf(await request(limited, { op: "agent-apps" }));
+    assert.deepEqual(rows.map(({ name, state, unmanaged, install }) => [name, state, unmanaged, install?.source]).sort(), [["elsewhere", "installed", undefined, "limits.invalid"], ["never", "missing", "never", undefined],
+      ["none", "missing", undefined, "limits.invalid"], ["odd", "missing", undefined, "limits.invalid"], ["terminal", "installed", "terminal", undefined]]); checks++;
+    const refused = resultOf(await request(limited, { op: "agent-app-install", name: "never" }));
+    check(refused.ok === false && refused.error?.code === "UNSUPPORTED" && !existsSync(limited.env.CURL_CALLS!), `an app whose agents can't start here is not installed: ${JSON.stringify(refused)}`);
+    // The service's own PATH has neither program. Only the app whose agents can start here is a reason to start the service again.
+    const saved = Object.fromEntries(["HOME", "XDG_CONFIG_HOME", "PATH"].map(name => [name, process.env[name]]));
+    Object.assign(process.env, { HOME: limited.home, XDG_CONFIG_HOME: limited.env.XDG_CONFIG_HOME, PATH: sys });
+    try {
+      const looked = await agentAppRequest({ op: "agent-apps", refresh: true }, "service", () => {});
+      check("apps" in looked && looked.apps.find(app => app.name === "terminal")?.state === "installed" && JSON.stringify(looked.serviceAppDirs) === JSON.stringify([second]), `the service takes up only an app it can use: ${JSON.stringify(looked)}`);
+      // Both are installed, and both would be updated by the maker's installer.
+      const updated = (name: string) => agentAppRequest({ op: "agent-app-update", name }, "service", () => {}, { paths: daemonPaths(limited.env, limited.env.COTAL_HOME) }).then(() => undefined, (error: unknown) => isCommandFailure(error) ? [error.outcome, error.code, error.message] : error);
+      const [here, there] = [await updated("terminal"), await updated("elsewhere")];
+      check(JSON.stringify(here) === JSON.stringify(["refused", "UNSUPPORTED", "Cotal doesn't update terminal on this operating system"]) && JSON.stringify(there) === JSON.stringify(["failed", "OPERATION_FAILED", "elsewhere update could not finish."]),
+        `an app whose agents can't start here is not updated either, and the other one gets as far as its installer: ${JSON.stringify([here, there])}`);
+    } finally { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; }
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {
