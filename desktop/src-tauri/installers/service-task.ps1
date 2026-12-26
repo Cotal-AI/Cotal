@@ -16,7 +16,9 @@ Write-SetupStep 'start'
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $root = [IO.Path]::GetFullPath($env:COTAL_SETUP_ROOT).TrimEnd('\')
-$statePath = Join-Path $env:LOCALAPPDATA 'CotalSetup\service-update.json'
+# No command may run before its module is loaded below. PowerShell would look for it in every module of the computer first, which took
+# about 20 seconds with the few variables that the app passes on.
+$statePath = [IO.Path]::Combine($env:LOCALAPPDATA,'CotalSetup\service-update.json')
 Write-SetupStep 'identity-read'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $name = "cotal-daemon-$sid"

@@ -1,0 +1,14 @@
+name: probe setup step in a job
+on: { push: { branches: ["lane/probe-setup-step-fix"] } }
+permissions: { contents: read }
+jobs:
+  compare:
+    strategy: { fail-fast: false, matrix: { os: [windows-2022, windows-2025] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: { node-version: 24 }
+      - shell: pwsh
+        run: node probe-setup-step.mjs
