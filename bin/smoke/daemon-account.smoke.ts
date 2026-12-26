@@ -4,7 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createServer } from "node:http";
@@ -300,6 +301,22 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
       host.revision++;
       await waitFor(current, "the next check reads the account again");
     }
+    // Damaged between the two reads of one check of the saved accounts. The status looks at them too, and that look isn't the check.
+    const lines = logs.length, read = fs.readFileSync;
+    let last: unknown;
+    const restore = () => { fs.readFileSync = read; syncBuiltinESMExports(); };
+    fs.readFileSync = ((...args: Parameters<typeof read>) => {
+      const content = read(...args);
+      if (args[0] === catalogs && last === sessions && /at signedInMachineAccounts .*\n\s+at Object\.read /.test(new Error().stack!)) { restore(); writeFileSync(sessions, "{"); }
+      last = args[0];
+      return content;
+    }) as typeof read;
+    syncBuiltinESMExports();
+    try { await waitFor(() => account().unread !== undefined, "the second read fails"); } finally { restore(); }
+    assert.deepEqual([account().unread, logs.slice(lines)], [words(sessions), [`daemon: ${words(sessions)}`]], "the log names the file, in one line");
+    host.revision++;
+    writeFileSync(sessions, healthy);
+    await waitFor(current, "the account is read again");
     assert.deepEqual(logs.filter(line => line.includes("is retrying")), [], "a damaged file starts no retry of the host");
 
     // Only an account of an earlier sign-in can't be read. The one signed in now is still followed.

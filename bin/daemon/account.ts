@@ -174,7 +174,7 @@ function savedAccounts(home: string, log: (line: string) => void) {
         unread = undefined;
         return accounts;
       } catch (error) {
-        note(isCommandFailure(error) ? (error.target as { path?: string } | undefined)?.path : undefined);
+        note(error instanceof SavedAccountsUnreadableError ? error.path : isCommandFailure(error) ? (error.target as { path?: string } | undefined)?.path : undefined);
         thrown.add(error as object);
         throw error;
       }
