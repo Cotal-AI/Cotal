@@ -1,5 +1,13 @@
 # @cotal-ai/manager
 
+## 0.236.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.236.1
+  - @cotal-ai/seat@0.236.1
+  - @cotal-ai/workspace@0.236.1
+
 ## 0.236.0
 
 ### Minor Changes

@@ -1,5 +1,22 @@
 # cotal-ai
 
+## 0.236.1
+
+### Patch Changes
+
+- 260870c: The Cotal app for Windows is available in this version. 0.236.0 has no Windows installer, because its build stopped at a size limit that was set too low. An app on 0.235.0 or older updates straight to this version.
+- @cotal-ai/connector-core@0.236.1
+  - @cotal-ai/auth@0.236.1
+  - @cotal-ai/cli@0.236.1
+  - @cotal-ai/delivery@0.236.1
+  - @cotal-ai/manager@0.236.1
+  - @cotal-ai/registry@0.236.1
+  - @cotal-ai/runtime@0.236.1
+  - @cotal-ai/core@0.236.1
+  - @cotal-ai/owner-session@0.236.1
+  - @cotal-ai/seat@0.236.1
+  - @cotal-ai/workspace@0.236.1
+
 ## 0.236.0
 
 ### Minor Changes

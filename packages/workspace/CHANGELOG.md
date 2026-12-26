@@ -1,5 +1,12 @@
 # @cotal-ai/workspace
 
+## 0.236.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.236.1
+  - @cotal-ai/owner-session@0.236.1
+
 ## 0.236.0
 
 ### Minor Changes
