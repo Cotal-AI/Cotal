@@ -42,6 +42,12 @@ function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
  * `PATHEXT` extension is taken as-is.
  */
 export function resolveOnPath(bin: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  for (const executable of executablesOnPath(bin, env)) return executable;
+  return undefined;
+}
+
+/** Every executable that {@link resolveOnPath} would accept for `bin`, in its order. */
+export function* executablesOnPath(bin: string, env: NodeJS.ProcessEnv = process.env): Generator<string, void> {
   // Probe `.COM`/`.EXE` FIRST and ALWAYS — independent of what PATHEXT contains OR its order, because
   // they're always executable on Windows. Then the script extensions PATHEXT actually lists (or our
   // default), in their order. So a co-located `foo.exe` always wins over a `foo.cmd` shim, and a
@@ -71,30 +77,23 @@ export function resolveOnPath(bin: string, env: NodeJS.ProcessEnv = process.env)
     return exts.map((e) => base + e);
   };
 
-  const probe = (base: string): string | undefined => {
-    for (const cand of candidates(base)) {
-      try {
-        accessSync(cand, constants.X_OK);
-        // X_OK also holds for a searchable directory, which exec skips for the next PATH entry.
-        if (!statSync(cand).isFile()) continue;
-        // A relative PATH entry is resolved against this process's cwd during lookup. Return that
-        // exact ABSOLUTE executable: a managed launch may use a different cwd, where replaying the
-        // relative spelling would select another file or fail after boot had declared it available.
-        return resolve(cand);
-      } catch {
-        // not this candidate — keep trying
-      }
-    }
-    return undefined;
-  };
+  // A relative PATH entry is resolved against this process's cwd during lookup. Give that exact
+  // ABSOLUTE executable: a managed launch may use a different cwd, where replaying the relative
+  // spelling would select another file or fail after boot had declared it available.
+  const probe = (base: string): string[] => candidates(base).filter(runnable).map((cand) => resolve(cand));
 
   // An explicit path (absolute or with a separator) is checked as given, never PATH-scanned.
-  if (bin.includes("/") || bin.includes("\\")) return probe(resolve(bin));
+  if (bin.includes("/") || bin.includes("\\")) return yield* probe(resolve(bin));
 
-  for (const dir of (envGet(env, "PATH") ?? "").split(delimiter)) {
-    if (!dir) continue;
-    const hit = probe(join(dir, bin));
-    if (hit) return hit;
+  for (const dir of (envGet(env, "PATH") ?? "").split(delimiter)) if (dir) yield* probe(join(dir, bin));
+}
+
+/** X_OK also holds for a searchable directory, which exec skips for the next PATH entry. */
+function runnable(file: string): boolean {
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
   }
-  return undefined;
 }

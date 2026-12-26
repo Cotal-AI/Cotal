@@ -39,6 +39,8 @@ export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<Return
 export interface SeatCustodyDeps {
   /** The PATH a resolved program runs with: the connector inventory's `launchPath`. */
   launchPath: () => string | undefined;
+  /** The connector inventory's `replacedProgram`. */
+  replacedProgram: (connector: string) => string | undefined;
   staticAuth: () => boolean;
   endpoint: () => CotalEndpoint;
   runtimeFor: (kind: string) => ExecutionRuntime;
@@ -61,6 +63,7 @@ export interface SeatCustodyDeps {
 export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
   return {
     launchPath: () => m["parts"].connectorInventory.launchPath,
+    replacedProgram: (connector) => m["parts"].connectorInventory.replacedProgram(connector),
     staticAuth: () => !!m["auth"] && !m["userMode"],
     endpoint: () => m["ep"],
     runtimeFor: (kind) => m["runtimeFor"](kind),
@@ -162,7 +165,10 @@ export class SeatCustody {
       handle = inProcess && runtime instanceof HostedPtyRuntime ? runtime.spawnInProcess(name, spec, cwd, inProcess) : await runtime.spawn(name, spec, cwd, reserved);
     } catch (error) {
       if (error instanceof SpawnRefused) holder.ended();
-      throw error;
+      const replaced = connector === undefined ? undefined : this.deps.replacedProgram(connector);
+      if (replaced === undefined) throw error;
+      const text = `${replaced} ${rejectionText(error)}`;
+      throw error instanceof SpawnRefused ? new SpawnRefused(text) : new Error(text, { cause: error });
     }
     let got: RuntimeReference | undefined;
     try {

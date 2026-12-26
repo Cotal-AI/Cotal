@@ -1714,9 +1714,9 @@ cotal up         # brings up the mesh + delivery daemon + a detached manager
 this machine gets the `cotal_*` tools, in any project. That covers the terminal, the IDE extensions
 and the Desktop app's local Code sessions. Setup can use Desktop's bundled Code executable when no
 terminal `claude` command is installed. Desktop-only users should open a local Code session once so
-Desktop downloads that executable. Setup checks it through the connector's own readiness probe;
-managed `spawn` still requires the terminal `claude` command. On a mesh you run with `cotal up`,
-sessions join through `cotal spawn`. A session you open yourself can join only a remote signed-in
+Desktop downloads that executable. Setup checks it through the connector's own readiness probe.
+Agents that Cotal starts can run that executable too (see [Claude Desktop's own Claude Code](#desktop-copy)).
+On a mesh you run with `cotal up`, sessions join through `cotal spawn`. A session you open yourself can join only a remote signed-in
 mesh whose authority offers connection approval: run setup once, reopen Claude and ask it to
 connect (see [personal sessions](#personal-sessions)). No MCP
 configuration edits or special launch flags are needed for this native plugin path. It also shares your own MCP servers with spawned sessions on its first run (see
@@ -1782,6 +1782,24 @@ coordinating agent teams (today `team-topology`), from one canonical source, on 
 Cotal also generates an [Agent Skills discovery index](https://cotal.ai/.well-known/agent-skills/index.json)
 on cotal.ai, but that RFC is still a draft with no harness consuming it yet, so it is a forward bet,
 not a channel to rely on today.
+
+### Claude Desktop's own Claude Code [#desktop-copy]
+
+An installed `claude` command always comes first. Without one, agents that Cotal starts run the copy
+that Claude Desktop downloads when you first open its **Code** tab.
+
+- Cotal takes the newest complete copy. A copy is complete when Desktop has marked it as verified and it
+  holds a program that can run, so a download that hasn't finished is passed over.
+- If Cotal can't read Desktop's folder, it doesn't take an older copy instead. Claude Code then counts as
+  not installed, and **Agent apps** and `cotal status` give the reason.
+- Desktop replaces its copy when it updates, so a manager looks it up again for each start. If that
+  happens during a start, the start fails and says so. The next start runs the new copy.
+- A manager takes a `claude` command that you install later, and then keeps it until it restarts. If you
+  remove that command, the manager refuses to start Claude Code agents until it restarts. It doesn't
+  change to Desktop's copy by itself.
+- Desktop's folder goes into no agent's `PATH`, and Cotal never updates or removes the copy.
+- The plugin setup for your own sessions has a separate search. It runs the copy to check it, and on
+  Windows it looks only in `%APPDATA%\Claude`.
 
 ### Launch permissions
 

@@ -75,6 +75,11 @@ function brokerExecutable(m: StatusResult["machine"]): string {
   return natsServerLabel({ ...m.natsServer!, source: m.nats === "path" ? "path" : "bundled" });
 }
 
+/** The programs of an application that this computer lacks, and why its maker's desktop app could not be looked at for them. */
+function lacking({ missing, unread }: NonNullable<StatusResult["machine"]["connectors"]>[number]): string {
+  return `${missing.join(", ")} not on PATH${unread ? `. ${unread}` : ""}`;
+}
+
 function machineSection(m: StatusResult["machine"]): Section {
   const tone = { ok: "ok", warn: "waiting", error: "failed", off: "hint" } as const;
   const rows: [string, Cell][] = [
@@ -85,7 +90,7 @@ function machineSection(m: StatusResult["machine"]): Section {
   if (m.connectors === null) rows.push(["Connectors", cell("unreadable - see the warning below", "failed")]);
   else if (!m.connectors.length) rows.push(["Connectors", cell(`none installed · \`${displayCmd()} setup\``, "hint")]);
   for (const h of m.connectors ?? [])
-    rows.push([h.name, h.missing.length ? cell(`${h.missing.join(", ")} not on PATH`, "hint") : cell(h.requires.length ? `${h.requires.join(", ")} on PATH` : "in-process", "ok")]);
+    rows.push([h.name, h.missing.length ? cell(lacking(h), "hint") : cell(h.desktopApp ? `${h.name} from the ${h.desktopApp} app` : h.requires.length ? `${h.requires.join(", ")} on PATH` : "in-process", "ok")]);
   rows.push(["Skills (.agents)", skillsCell(m.skills)]);
   rows.push(["Web extension", m.web.installed === null ? cell(m.web.installedError ?? "unreadable", "failed") : m.web.installed ? cell("installed", "ok") : cell("not installed", "hint")]);
   // An install state that could not be read reads `down`, since only a known absence is `not installed`.
@@ -240,7 +245,7 @@ function stateCell(text: string, tone: Tone): Cell {
   return { text, tone, mark: tone === "hint" ? "○" : "●" };
 }
 
-/** The agent applications this machine has set up: those whose required executables are all on PATH,
+/** The agent applications this machine has set up: those whose required executables are all found,
  *  and the ones that run in this process. The rest are what `cotal setup` adds. */
 function setUpApplications(m: StatusResult["machine"]): string[] {
   return (m.connectors ?? []).filter((connector) => !connector.missing.length).map((connector) => connector.name);
@@ -248,15 +253,17 @@ function setUpApplications(m: StatusResult["machine"]): string[] {
 
 /** The applications line: the names that are set up, and how many more `cotal setup` would add.
  *  A name the background service's own cached report says it cannot see adds the command that
- *  refreshes this installation, and only while that command can. */
+ *  refreshes this installation, and only while that command can. A name that a desktop app's own copy
+ *  serves says so. */
 function applicationsCell(m: StatusResult["machine"], interactive: boolean, beyondService: readonly string[] = []): Cell {
   if (m.connectors === null) return stateCell("could not be read", "failed");
   const setUp = setUpApplications(m), others = m.connectors.length - setUp.length;
   const hidden = beyondService.filter(name => setUp.includes(name));
   const service = hidden.map(serviceHiddenApplicationSuffix).join("");
-  if (!interactive) return setUp.length ? stateCell(`${setUp.join(", ")}${others ? ` · ${others} not set up` : ""}${service}`, "ok") : stateCell("not set up", "hint");
+  const names = setUp.map(name => { const app = m.connectors!.find(connector => connector.name === name)!.desktopApp; return app ? `${name} (from the ${app} app)` : name; }).join(", ");
+  if (!interactive) return setUp.length ? stateCell(`${names}${others ? ` · ${others} not set up` : ""}${service}`, "ok") : stateCell("not set up", "hint");
   if (!setUp.length) return stateCell(`not set up · \`${displayCmd()} setup\` adds one`, "hint");
-  return stateCell(`${setUp.join(", ")}${others ? ` · ${others} more with \`${displayCmd()} setup\`` : ""}${service}`, "ok");
+  return stateCell(`${names}${others ? ` · ${others} more with \`${displayCmd()} setup\`` : ""}${service}`, "ok");
 }
 
 /** The extensions line: one count at the version they share, naming only those that differ from it.
@@ -301,8 +308,8 @@ function machineOverview(r: StatusResult, wide: boolean, interactive: boolean, s
   rows.unshift(["Agent applications", applicationsCell(m, interactive, beyondService)]);
   if (wide)
     for (const connector of m.connectors ?? []) {
-      if (m.integrations.some((item) => item.name.toLowerCase().includes(connector.name.toLowerCase()))) continue;
-      rows.push([connector.name, stateCell(connector.missing.length ? `${connector.missing.join(", ")} not on PATH` : connector.requires.length ? "available on PATH" : "in-process", connector.missing.length ? "waiting" : "ok")]);
+      if (!connector.desktopApp && m.integrations.some((item) => item.name.toLowerCase().includes(connector.name.toLowerCase()))) continue;
+      rows.push([connector.name, stateCell(connector.missing.length ? lacking(connector) : connector.desktopApp ? `from the ${connector.desktopApp} app` : connector.requires.length ? "available on PATH" : "in-process", connector.missing.length ? "waiting" : "ok")]);
     }
   // A remote registration uses the broker elsewhere. Keep executable readiness in the full
   // diagnostics, without making a hosted client repair a binary it does not need to run.

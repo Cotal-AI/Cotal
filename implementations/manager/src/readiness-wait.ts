@@ -26,6 +26,8 @@ export interface ReadinessWaitDeps {
   ep: () => Manager["ep"];
   managedPrincipal: (...args: Parameters<Manager["managedPrincipal"]>) => ReturnType<Manager["managedPrincipal"]>;
   onAgentExit: (...args: Parameters<Manager["onAgentExit"]>) => ReturnType<Manager["onAgentExit"]>;
+  /** The connector inventory's `replacedProgram`. */
+  replacedProgram: (connector: string) => string | undefined;
 }
 
 /** Builds the {@link ReadinessWaitDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -36,6 +38,7 @@ export function readinessWaitDeps(m: Manager): ReadinessWaitDeps {
     ep: () => m["ep"],
     managedPrincipal: (...args) => m["managedPrincipal"](...args),
     onAgentExit: (...args) => m["onAgentExit"](...args),
+    replacedProgram: (connector) => m["parts"].connectorInventory.replacedProgram(connector),
   };
 }
 
@@ -175,7 +178,8 @@ export class ReadinessWait {
           // A runtime's text can carry a lone surrogate, which is not I-JSON, and the failed terminal
           // this detail becomes is refused with it.
           exitDetail = exitDetail.replace(/\p{Cs}/gu, "\uFFFD");
-          finish({ ok: false, detail: `${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail}` });
+          const replaced = this.deps.replacedProgram(a.agent);
+          finish({ ok: false, detail: `${replaced ? `${replaced} ` : ""}${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail}` });
         })();
       };
       // A process this runtime owns reports its own exit, so one still running here is running.

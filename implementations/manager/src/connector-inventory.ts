@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
 import { delimiter, isAbsolute } from "node:path";
 import { globalConfigPath, oneLine, readCotalConfigFile, registry, rejectionText } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
-import { extensionConnectors, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
+import { extensionConnectors, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS, type AgentProgram } from "@cotal-ai/workspace";
 import { prepareExecutionConnector } from "./execution-connector.js";
 import { resolveHarness } from "./harness-resolution.js";
+
+type FoundPrograms = ReturnType<typeof resolveHarness>;
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { bearerEntryArgv } from "./preserved-resume.js";
@@ -31,10 +34,11 @@ export class ConnectorInventory {
   /** Connector harness inventory. Available paths stay pinned while they still exist and resolve on
    *  PATH. Missing or removed rows are rechecked when launch, model lookup or status asks, without
    *  stopping unrelated Manager work, and a once-available connector never silently switches to a
-   *  different executable path across flaps. */
+   *  different executable path across flaps. A program from its maker's desktop app is held to that
+   *  app instead of its path ({@link resolveHarness}). */
   connectorStatuses: ManagerConnectorStatus[] = [];
-  private connectorRequirements = new Map<string, { requires: readonly string[]; needsClaudeWake: boolean }>();
-  private pinnedBinaries = new Map<string, Readonly<Record<string, string>>>();
+  private connectorRequirements = new Map<string, { requires: readonly string[]; needsClaudeWake: boolean; pkg?: string }>();
+  private pinnedPrograms = new Map<string, Readonly<Record<string, AgentProgram>>>();
   /** The unavailable rows whose current reason is only programs not found on a PATH that was read. */
   private readonly notInstalled = new Set<string>();
   private claudeWakeRecheck?: Promise<void>;
@@ -56,7 +60,7 @@ export class ConnectorInventory {
    * boot continues, names it once start completes and records it on both manager status surfaces. */
   async inspectConnectorsAtBoot(): Promise<void> {
     this.bootNotes = [];
-    this.pinnedBinaries.clear();
+    this.pinnedPrograms.clear();
     this.notInstalled.clear();
     if (this.settings.execution === "none") { this.connectorStatuses = []; return; }
     await this.readApplicationPath();
@@ -80,23 +84,22 @@ export class ConnectorInventory {
         prompts: connector.prompts === true,
         askPermissions: connector.supportsAskPermissions === true,
         reasoningEvents: connector.supportsReasoningEvents === true,
+        pkg: installedProviderPackage(connector),
       }));
     }
     this.connectorRequirements = new Map(declared.map(({ name, requires, pkg }) => [name, {
-      requires, needsClaudeWake: !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude,
+      requires, needsClaudeWake: this.settings.installedExtensions && !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude, pkg,
     }]));
     for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
-      const { binaries, reason: missing, notInstalled, selectedCodex } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
-      const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(binaries) : undefined);
+      const found = this.resolveApplication(name, requires, undefined, this.applicationEnv()), { binaries, reason: missing, notInstalled } = found;
+      const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(found) : undefined);
       this.markNotInstalled(name, missing !== undefined && notInstalled);
       const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents };
       if (reason) {
         rows.push({ agent: name, state: "unavailable", ...facts, reason });
         this.bootNotes.push(`! manager boot: connector ${name} unavailable - ${reason}`);
       } else {
-        const pinned = { ...binaries };
-        if (selectedCodex) delete pinned.codex;
-        this.pinnedBinaries.set(name, pinned);
+        this.pin(name, found);
         rows.push({ agent: name, state: "available", ...facts });
       }
     }
@@ -141,17 +144,34 @@ export class ConnectorInventory {
     await close?.();
   }
 
-  /** Install and verify the hosted Claude wake channel, or report the cause and remedy. */
-  private async prepareClaudeWake(resolvedBinaries: Readonly<Record<string, string>>): Promise<string | undefined> {
+  /** Install and verify the hosted Claude wake channel, or report the cause and remedy. A setup proves only the program it ran.
+   *  When Claude's app replaced its copy meanwhile, the row stays unavailable and the next look sets up the current one. */
+  private async prepareClaudeWake({ programs, binaries }: FoundPrograms): Promise<string | undefined> {
     try {
       const cotal = bearerEntryArgv();
       cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
       const connector = await this.parts.harnessResolution.resolveConnector("claude");
-      await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries, this.launchPath);
+      await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, binaries, this.launchPath);
     } catch (error) {
       const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800)).replace(/[.!?]+$/, "");
       return `${CLAUDE_WAKE_FAILED} ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;
     }
+    if (programs.claude?.desktopApp && this.resolveApplication("claude", ["claude"], programs, this.applicationEnv()).binaries.claude !== binaries.claude)
+      return `${CLAUDE_WAKE_FAILED} the Claude app's Claude Code changed during the setup. Check again to set up the current one`;
+    return undefined;
+  }
+
+  /** Hold a connector to the programs just found. The Codex that Cotal recorded on Windows is read from its record each time. */
+  private pin(name: string, { programs, selectedCodex }: FoundPrograms): void {
+    const { codex, ...others } = programs;
+    this.pinnedPrograms.set(name, selectedCodex ? others : programs);
+  }
+
+  /** What the error of a failed start says when the desktop app took the program away meanwhile, as an update of the app does.
+   *  Nothing starts the agent a second time by itself. */
+  replacedProgram(name: string): string | undefined {
+    const gone = Object.values(this.pinnedPrograms.get(name) ?? {}).find(({ executable, desktopApp }) => desktopApp && !existsSync(executable));
+    return gone && `The ${gone.desktopApp} app replaced its program for ${name} agents during this start. The next start uses the new one.`;
   }
 
   private applicationEnv(): NodeJS.ProcessEnv {
@@ -174,8 +194,8 @@ export class ConnectorInventory {
     else this.notInstalled.delete(name);
   }
 
-  private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv) {
-    const result = resolveHarness(name, requires, pinned, env);
+  private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, AgentProgram>> | undefined, env: NodeJS.ProcessEnv) {
+    const result = resolveHarness(name, requires, pinned, env, this.connectorRequirements.get(name)?.pkg);
     if (!result.reason || !this.applicationPathFailure) return result;
     // Setup and the terminal's hidden-app hint still read the original harness reason. A PATH that
     // could not be read is no evidence the program is absent.
@@ -221,15 +241,11 @@ export class ConnectorInventory {
       if (name !== undefined && row.agent !== name) continue;
       const requirements = this.connectorRequirements.get(row.agent);
       if (row.state === "available") {
-        const pinned = this.pinnedBinaries.get(row.agent) ?? { ...row.binaries };
-        this.pinnedBinaries.set(row.agent, pinned);
+        const pinned = this.pinnedPrograms.get(row.agent) ?? Object.fromEntries(Object.entries(row.binaries).map(([bin, executable]) => [bin, { executable }]));
+        this.pinnedPrograms.set(row.agent, pinned);
         const requires = requirements?.requires ?? Object.keys(row.binaries);
-        const { binaries, reason, notInstalled, selectedCodex } = this.resolveApplication(row.agent, requires, pinned, env);
-        if (!reason && row.agent === "codex" && process.platform === "win32") {
-          const next = { ...binaries };
-          if (selectedCodex) delete next.codex;
-          this.pinnedBinaries.set(row.agent, next);
-        }
+        const found = this.resolveApplication(row.agent, requires, pinned, env), { binaries, reason, notInstalled } = found;
+        if (!reason) this.pin(row.agent, found);
         row.binaries = binaries;
         if (reason) {
           row.state = "unavailable";
@@ -244,8 +260,8 @@ export class ConnectorInventory {
         if (setupClaude) pending = this.claudeWakeRecheck;
         continue;
       }
-      const pinned = this.pinnedBinaries.get(row.agent);
-      const { binaries, reason, notInstalled, selectedCodex } = this.resolveApplication(row.agent, requirements.requires, pinned, env);
+      const pinned = this.pinnedPrograms.get(row.agent);
+      const found = this.resolveApplication(row.agent, requirements.requires, pinned, env), { binaries, reason, notInstalled } = found;
       this.markNotInstalled(row.agent, reason !== undefined && notInstalled);
       if (reason) {
         row.binaries = binaries;
@@ -256,8 +272,8 @@ export class ConnectorInventory {
         const progress = "Claude Code was found. Wake setup is running.";
         // Preserve the last actionable failure while retrying, rather than briefly hiding it.
         row.reason = row.reason?.startsWith(CLAUDE_WAKE_FAILED) ? `${row.reason}. Wake setup is retrying.` : progress;
-        pending = this.claudeWakeRecheck = this.prepareClaudeWake(binaries).then((failure) => {
-          const rechecked = this.resolveApplication(row.agent, requirements.requires, pinned ?? binaries, this.applicationEnv());
+        pending = this.claudeWakeRecheck = this.prepareClaudeWake(found).then((failure) => {
+          const rechecked = this.resolveApplication(row.agent, requirements.requires, pinned ?? found.programs, this.applicationEnv());
           row.binaries = rechecked.binaries;
           if (failure || rechecked.reason) {
             row.reason = failure ?? rechecked.reason;
@@ -265,16 +281,14 @@ export class ConnectorInventory {
             return;
           }
           const alreadyEnabled = this.parts.seatLaunch.classSpawnEnabled();
-          this.pinnedBinaries.set(row.agent, { ...rechecked.binaries });
+          this.pin(row.agent, rechecked);
           row.state = "available";
           delete row.reason;
           if (!alreadyEnabled) this.parts.servePlane.syncClassSpawn();
         }).finally(() => { this.claudeWakeRecheck = undefined; release(); });
         void pending.catch((error) => console.error(`! manager: Claude recheck failed: ${rejectionText(error)}`));
       } else {
-        const next = { ...binaries };
-        if (selectedCodex) delete next.codex;
-        this.pinnedBinaries.set(row.agent, next);
+        this.pin(row.agent, found);
         row.binaries = binaries;
         row.state = "available";
         delete row.reason;

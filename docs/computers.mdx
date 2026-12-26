@@ -117,5 +117,6 @@ For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
 - **Stop background service** is different from quitting the app. It stops the service and turns off its automatic start until you start it again.
 - The folder picker browses the agent's computer, not the one with your browser open.
 - **Installed** in **Agent apps** doesn't confirm an app is signed in or has a model configured.
+- If Claude Code isn't installed by itself, Cotal uses the one that the Claude desktop app downloads when you first open **Code** in it. On macOS and Linux, Cotal also uses the Codex that comes with the ChatGPT desktop app. A command you install yourself always comes first.
 - If Desktop couldn't check an app's sign-in, choose **Check again** on its row.
 - When the background service manages agent apps, Desktop shows **Signed in** until the service confirms it can use the app. If confirmation is pending, choose **Check again** when available.
