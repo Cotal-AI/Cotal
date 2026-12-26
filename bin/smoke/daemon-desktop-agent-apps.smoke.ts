@@ -251,6 +251,7 @@
  *  Cell 6c adds six about a computer that has only the Claude desktop app's own Claude Code: that copy is listed and signed in, not for
  *  another package's connector, its version stays unreported to a space, a folder of the app that can't be read gives its reason, and an
  *  installed Claude Code is used instead.
+ *  Cell 6d adds two about one that has only the ChatGPT desktop app's own Codex: the row is about that one, and says what can't be read.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
@@ -272,11 +273,12 @@ import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppChange, withServiceChange } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
 import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
-import { agentAppRequest, agentAppVersions, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
+import { agentAppRequest, agentApps, agentAppVersions, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "../daemon/worker-protocol.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
+import { CHATGPT, placed } from "../../packages/workspace/smoke/placed-app.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
 const shell = basename(userInfo().shell ?? "");
@@ -2387,7 +2389,7 @@ async function standardCells() {
     const unread = await listed();
     rmSync(store);
     renameSync(`${store}-aside`, store);
-    assert.deepEqual(seen(unread), { state: "missing", version: undefined, missing: ["claude"], desktopApp: undefined, unread: `${store} can't be read (ELOOP)` }, "an app's folder that can't be read is said, not passed over"); checks++;
+    assert.deepEqual(seen(unread), { state: "missing", version: undefined, missing: ["claude"], desktopApp: "Claude", unread: `${store} can't be read (ELOOP)` }, "an app's folder that can't be read is said, not passed over"); checks++;
     // Another package's connector may use the same name. The copy is not for it, so it runs only what PATH finds.
     const manifest = join(only.dir, "config", "cotal", "extensions", "extensions.json");
     mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
@@ -2401,6 +2403,28 @@ async function standardCells() {
     installer(only, "claude.ai", "claude", claudeStub);
     const own = resultOf(await request(only, { op: "agent-app-install", name: "claude" }));
     assert.deepEqual(seen(own.result?.app as App | undefined), { state: "signed-in", version: "9.8.7", missing: undefined, desktopApp: undefined, unread: undefined }, `an installed Claude Code is used instead: ${JSON.stringify(own)}`); checks++;
+  }
+  // Cell 6d: only the ChatGPT desktop app is on this computer. Its folder is the system's, so a stand-in answers for it and nothing in it runs.
+  {
+    const only = isolated("chatgpt-desktop-app"), app = join(realpathSync.native(only.dir), "ChatGPT"), codex = join(app, CHATGPT.codex.slice(CHATGPT.folder.length + 1));
+    mkdirSync(dirname(codex), { recursive: true });
+    writeFileSync(codex, "#!/bin/sh\n", { mode: 0o700 });
+    const before = Object.keys(only.env).map(name => [name, process.env[name]] as const);
+    const listed = async () => {
+      const row = (await agentApps()).find(item => item.name === "codex");
+      return { state: row?.state, missing: row?.missing, desktopApp: row?.desktopApp, unread: row?.unread, reported: (await agentAppVersions(() => {})).apps.find(item => item.name === "codex") };
+    };
+    try {
+      Object.assign(process.env, only.env);
+      await placed(CHATGPT.folder, app, async () => {
+        assert.deepEqual(await listed(), { state: "auth-unknown", missing: undefined, desktopApp: "ChatGPT", unread: undefined, reported: { name: "codex", state: "unreported" } }, "the row is about the ChatGPT app's Codex"); checks++;
+        rmSync(codex);
+        symlinkSync(codex, codex);
+        assert.deepEqual(await listed(), { state: "missing", missing: ["codex"], desktopApp: "ChatGPT", unread: `${CHATGPT.codex} can't be read (ELOOP)`, reported: { name: "codex", state: "unreported" } }, "a Codex that can't be looked at is said, not passed over"); checks++;
+      });
+    } finally {
+      for (const [name, value] of before) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    }
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {

@@ -25,7 +25,7 @@ const FULL = new Set(["opencode", "jcode", "hermes"]);
 const TONES: Record<string, Tone> = { ready: "ok", installed: "ok", warn: "problem", missing: "off", off: "off" };
 
 export function AgentApps() {
-  const app = useApp(), { apps, error, management } = useStore(app.apps), notice = app.apps.notice(), check = useOperation("apps"), fixing = useOperation("fix");
+  const app = useApp(), { apps, error, management } = useStore(app.apps), notice = app.apps.notice(), check = useOperation("apps"), fixing = useOperation("fix"), { platform } = useStore(app.facts);
   const fix = useStore(app.fixes).all[""];
   // The one to begin with, while there is none that the spaces could use.
   const first = apps?.every(item => item.state === "missing" || item.unmanaged) ? suggestedApp(apps) : undefined;
@@ -38,7 +38,9 @@ export function AgentApps() {
         <h1 id="apps-title" tabIndex={-1} className="font-display text-title font-bold">Agent apps</h1>
         {check?.state === "failed" || !check ? <Button id="check-apps" size="sm" variant="outline" onClick={() => void app.apps.check()}>Check again</Button> : null}
       </header>
-      <p className="mt-2 max-w-[60ch] text-muted-foreground">Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. It doesn't use the ChatGPT desktop app yet.</p>
+      <p className="mt-2 max-w-[60ch] text-muted-foreground">{platform === "win32"
+        ? "Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. On Windows it doesn't use the ChatGPT desktop app yet."
+        : "Your spaces run agents in these command-line apps. If Claude Code or Codex isn't installed, Cotal uses the one inside the Claude or ChatGPT desktop app."}</p>
       {check && <Group label="Checking"><Row name="Agent apps" title="Looking at this computer" operation={check} /></Group>}
       {notice && (
         <div className="mt-5 rounded-xl border bg-card px-4 py-3">

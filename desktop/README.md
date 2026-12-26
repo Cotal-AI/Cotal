@@ -64,7 +64,7 @@ A `cotal` you installed with npm or the shell installer keeps running. The app's
 
 ## Agent apps
 
-Agents run in an application on this computer, such as Claude Code or Codex. If Claude Code isn't installed, Cotal uses the copy inside the Claude desktop app, and the row says so. It doesn't use the ChatGPT desktop app yet. Each row shows the app's logo, status, version when known and at most one button. Any number of apps can install or sign in at the same time, and **Check again** answers meanwhile. Only one change of the same app runs at a time.
+Agents run in an application on this computer, such as Claude Code or Codex. If Claude Code isn't installed, Cotal uses the copy inside the Claude desktop app, and the row says so. The same holds for Codex and the ChatGPT desktop app on macOS and Linux. Each row shows the app's logo, status, version when known and at most one button. Any number of apps can install or sign in at the same time, and **Check again** answers meanwhile. Only one change of the same app runs at a time.
 
 This page works before you sign in to Cotal and in every state of the background service. When another copy of Cotal runs the service, the page says so and offers **Use this app**.
 

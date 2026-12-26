@@ -82,6 +82,9 @@ test("a row says when Cotal uses the desktop app's copy, and when it can't tell 
   const unread = "/x/claude-code can't be read (EACCES)", why = "The Claude desktop app may bring it, but /x/claude-code can't be read (EACCES).", unknown = "Cotal can't tell whether it's installed.";
   for (const [row, tone, text, copy, action] of [
     [app("claude", "signed-out", { version: "2.1.340", desktopApp: "Claude" }), "warn", "Installed, version 2.1.340, not signed in", "Cotal uses the copy inside the Claude desktop app.", "sign-in"],
+    [app("codex", "signed-in", { version: "0.180.0", desktopApp: "ChatGPT" }), "ready", "Signed in, version 0.180.0", "Cotal uses the copy inside the ChatGPT desktop app.", undefined],
+    [app("codex", "missing", { unread, desktopApp: "ChatGPT" }), "warn", unknown, why.replace("Claude", "ChatGPT"), "install"],
+    [app("claude", "missing", { unread, desktopApp: "Claude" }), "warn", unknown, why, "install"],
     [app("claude", "missing", { unread }), "warn", unknown, why, "install"],
     [app("claude", "missing", { unread, install: undefined }), "warn", unknown, why, "download"],
     [app("claude", "missing", { unread, install: { source: "claude.ai", needs: ["curl"] } }), "warn", unknown, why, undefined],
