@@ -517,7 +517,7 @@ try {
     // CONTROL for this arm: the run must have completed a real launch (the live probe ran, the
     // child was spawned and reaped), or the sentence cells below would pass on a refusal that
     // never printed anything.
-    check("CONTROL: the remote user-auth arm completes a real launch", r.opts?.userAuth?.owner === `u_${"a".repeat(26)}`, r.stderr.slice(0, 400));
+    check("CONTROL: the remote user-auth arm completes a real launch", r.opts?.userAuth?.owner === `u_${"a".repeat(26)}`, r.stderr);
     const sentence = r.stderr.split("\n").find((l) => l.includes("running as you")) ?? "";
     // THE CELL. On the remote arm the sentence must NOT promise automatic revocation: cleanup
     // there shreds only the local credential files, and the mesh-side grant stands until the mesh
