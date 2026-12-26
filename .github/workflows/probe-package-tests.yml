@@ -1,0 +1,28 @@
+name: Every package's own tests
+on:
+  push:
+    branches: ['lane/probe-package-tests']
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 build
+      - run: pnpm --filter @cotal-ai/seat build:native
+      - name: Tests of every package
+        run: |
+          umask 077; export TMPDIR=/tmp/p; mkdir /tmp/p
+          pnpm -r --no-bail --workspace-concurrency=2 test > tests.log 2>&1; rc=$?
+          grep -a -E "✗|not ok |ERR_PNPM|Failed$|Done$" tests.log | grep -v "leads with ✗" | tail -80; exit $rc
+        shell: bash
