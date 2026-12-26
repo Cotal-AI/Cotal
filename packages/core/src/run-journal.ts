@@ -62,7 +62,7 @@
  * fence that fails open when misconfigured is worse than one coordinate less addressable.
  */
 import { randomBytes } from "node:crypto";
-import { jetstream, jetstreamManager, type ConsumerInfo, type ConsumerMessages, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, type ConsumerInfo, type ConsumerMessages, type JetStreamClient, type JetStreamManager, type JsMsg } from "@nats-io/jetstream";
 import { headers as natsHeaders, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { wfjStreamName, wfjSubject, runJournalConsumerConfig } from "./endpoint-binding.js";
 import { isCasLoss } from "./endpoint-records.js";
@@ -347,6 +347,15 @@ function assertKeys(o: Record<string, unknown>, allowed: readonly string[], what
     if (!allowed.includes(k)) throw new RunJournalRecordMalformed(`${what} carries unknown key ${JSON.stringify(k)}`);
 }
 
+/** What a stored message holds, before anything about it is checked. */
+function recordJson(m: JsMsg, subject: string): unknown {
+  try {
+    return m.json();
+  } catch {
+    throw new RunJournalRecordMalformed(`run-journal record on ${subject} at stream sequence ${m.seq} is not JSON`);
+  }
+}
+
 /** Parse one stored record. The envelope is validated; the step's `entry` is passed through. */
 export function parseRunJournalRecord(raw: unknown, subject: string): RunJournalRecord {
   if (!isObj(raw)) throw new RunJournalRecordMalformed(`run-journal record on ${subject} is not an object`);
@@ -559,7 +568,7 @@ async function readReplay(
           if (delivery <= pending) arrived.add(delivery);
           while (arrived.delete(through + 1)) through++;
           if (!stored.has(m.seq)) {
-            const record = parseRunJournalRecord(m.json(), subject);
+            const record = parseRunJournalRecord(recordJson(m, subject), subject);
             // The records that were counted are the first ones the broker delivers, and in a whole journal they
             // are numbered below the count. One numbered higher that comes later was appended since. One that
             // comes among the first proves that a record before it is gone. The numbering check below says
