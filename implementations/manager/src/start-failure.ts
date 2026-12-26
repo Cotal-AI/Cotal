@@ -1,0 +1,28 @@
+import { contractDigest, type GoalResultFact } from "@cotal-ai/core";
+
+/** Why an accepted agent start ended `failed`, as far as the Manager saw it. */
+export type StartFailureCause =
+  /** An error ended the start, such as a program that isn't installed. */
+  | "launch-error"
+  /** The program ended, or never ran, before the Manager saw the agent join. */
+  | "ended-in-start"
+  /** No confirmed startup by the time the Manager stopped waiting. */
+  | "startup-not-confirmed"
+  /** Nothing proved that the agent is woken while it is idle. */
+  | "wake-not-proven"
+  /** The agent's session, or the record a Manager restart needs, could not be proved or written. */
+  | "session-not-proven";
+
+const START_FAILED_KIND = "ai.cotal.manager.start-failed";
+/** The most bytes a failed result may take with its cause. SPEC 13.12 has every broker carry four times as much. */
+const RESULT_WITH_CAUSE_MAX_BYTES = 64 * 1024;
+
+/** The data of a failed start's result `fact`: its sentence, `details` that came with the error, and one entry with the
+ *  Manager's cause. A result that would be too large with its cause goes without it. Data that comes without a cause stays as it is. */
+export function failedStartData(fact: Omit<GoalResultFact, "outcomeDigest" | "data">, data: { error: string; details?: unknown }, cause: StartFailureCause | undefined): { error: string; details?: unknown } {
+  if (cause === undefined) return data;
+  const others = (Array.isArray(data.details) ? data.details : []).filter((entry) => typeof entry?.kind === "string" && entry.kind !== START_FAILED_KIND);
+  const named = { error: data.error, details: [...others, { kind: START_FAILED_KIND, cause }] };
+  if (Buffer.byteLength(JSON.stringify({ ...fact, outcomeDigest: contractDigest(named), data: named })) <= RESULT_WITH_CAUSE_MAX_BYTES) return named;
+  return { error: data.error, ...(others.length ? { details: others } : {}) };
+}

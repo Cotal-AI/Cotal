@@ -2,6 +2,7 @@ import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef,
 import type { AgentHandle } from "./runtime/index.js";
 import type { ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
+import type { StartFailureCause } from "./start-failure.js";
 import type { OnceStopper } from "./turn-relay.js";
 
 /** A spawn request, typed. The control-plane `start` op parses one of these out of an
@@ -287,6 +288,11 @@ export interface ManagedAgent {
   staticCredentialRenewal?: Promise<void>;
 }
 
+/** How an accepted start ended. A failed one names its cause where one is known. */
+export type SpawnOutcome =
+  | { kind: "succeeded" | "uncertain"; data?: unknown }
+  | { kind: "failed"; cause?: StartFailureCause; data: { error: string; details?: unknown } };
+
 /** Runtime hooks the spawn-as-action serve path injects into {@link Manager.startAgent}.
  *  Roster boot and the blocking callers pass none (unchanged behavior). */
 export interface SpawnHooks {
@@ -309,7 +315,7 @@ export interface SpawnHooks {
    *  terminal + emits the final progress event here. Awaited, but the caller swallows its own errors
    *  so a terminal-commit failure never disrupts the (already-replied) spawn. Resolves true only
    *  when this call committed the terminal; a once task is served only after that. */
-  onOutcome?: (outcome: { kind: "succeeded" | "failed" | "uncertain"; data?: unknown }) => Promise<boolean | void> | boolean | void;
+  onOutcome?: (outcome: SpawnOutcome) => Promise<boolean | void> | boolean | void;
   /** Fires when this spawn ends with its goal's terminal owned by ANOTHER path — today only a
    *  despawn/stop that lands inside the readiness window, whose own handler commits `cancel`.
    *  It commits nothing; it only claims the terminal so the post-accept fallback does not
