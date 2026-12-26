@@ -905,7 +905,8 @@ export class Manager {
       opts.attachHost ?? "127.0.0.1",
     );
     this.connectorInventory = new ConnectorInventory(
-      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath },
+      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath,
+        startsElsewhere: () => this.execution === "runtime" && this.requiredRuntime.spawnDelegated !== undefined },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );

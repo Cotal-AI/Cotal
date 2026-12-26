@@ -11,6 +11,15 @@ import { bearerEntryArgv } from "./preserved-resume.js";
 
 type FoundPrograms = ReturnType<typeof resolveHarness>;
 
+const SYSTEMS: Partial<Record<NodeJS.Platform, string>> = { darwin: "macOS", linux: "Linux", win32: "Windows" };
+
+/** Why no Manager on this system can start the type, or undefined when one can. */
+function unmanagedReason(name: string, on: Connector["unmanagedOn"]): string | undefined {
+  const { platform } = process, limit = platform === "win32" || platform === "darwin" || platform === "linux" ? on?.[platform] : undefined;
+  if (!limit) return undefined;
+  return limit === "terminal" ? `on ${SYSTEMS[platform]}, ${name} agents run only in a terminal you start them in` : `Cotal can't run ${name} agents on ${SYSTEMS[platform]}`;
+}
+
 /** The hosted composition supplies only a PATH or a user-facing, host-owned diagnostic. */
 export type ApplicationPathRead = { path: string } | { unavailableReason: string };
 
@@ -24,6 +33,8 @@ export interface ConnectorInventorySettings {
   installedExtensions: boolean;
   machineSetupCommand?: string;
   expectedConnectorGeneration: string;
+  /** Whether this Manager starts its agents on another computer, which this one's system says nothing about. Absent: it starts them here. */
+  startsElsewhere?: () => boolean;
   /** Read only this OS account's application PATH. Once read, it is also the PATH a program found on it runs with; its other variables never are. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
 }
@@ -37,7 +48,7 @@ export class ConnectorInventory {
    *  different executable path across flaps. A program from its maker's desktop app is held to that
    *  app instead of its path ({@link resolveHarness}). */
   connectorStatuses: ManagerConnectorStatus[] = [];
-  private connectorRequirements = new Map<string, { requires: readonly string[]; needsClaudeWake: boolean; pkg?: string }>();
+  private connectorRequirements = new Map<string, { requires: readonly string[]; needsClaudeWake: boolean; unmanaged?: string; pkg?: string }>();
   private pinnedPrograms = new Map<string, Readonly<Record<string, AgentProgram>>>();
   /** The unavailable rows whose current reason is only programs not found on a PATH that was read. */
   private readonly notInstalled = new Set<string>();
@@ -65,7 +76,7 @@ export class ConnectorInventory {
     if (this.settings.execution === "none") { this.connectorStatuses = []; return; }
     await this.readApplicationPath();
     const rows: ManagerConnectorStatus[] = [];
-    let declared: Array<{ name: string; requires: readonly string[]; eventPlane: boolean; prompts?: boolean; askPermissions?: boolean; reasoningEvents?: boolean; pkg?: string }>;
+    let declared: Array<{ name: string; requires: readonly string[]; eventPlane: boolean; prompts?: boolean; askPermissions?: boolean; reasoningEvents?: boolean; unmanagedOn?: Connector["unmanagedOn"]; pkg?: string }>;
     if (this.settings.installedExtensions) {
       try {
         declared = loadExtensionsManifest().extensions.flatMap((ext) => extensionConnectors(ext).map((connector) => ({ ...connector, pkg: ext.pkg })));
@@ -84,11 +95,13 @@ export class ConnectorInventory {
         prompts: connector.prompts === true,
         askPermissions: connector.supportsAskPermissions === true,
         reasoningEvents: connector.supportsReasoningEvents === true,
+        unmanagedOn: connector.unmanagedOn,
         pkg: installedProviderPackage(connector),
       }));
     }
-    this.connectorRequirements = new Map(declared.map(({ name, requires, pkg }) => [name, {
-      requires, needsClaudeWake: this.settings.installedExtensions && !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude, pkg,
+    const elsewhere = this.settings.startsElsewhere?.() === true;
+    this.connectorRequirements = new Map(declared.map(({ name, requires, unmanagedOn, pkg }) => [name, {
+      requires, unmanaged: elsewhere ? undefined : unmanagedReason(name, unmanagedOn), needsClaudeWake: this.settings.installedExtensions && !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude, pkg,
     }]));
     for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
       const found = this.resolveApplication(name, requires, undefined, this.applicationEnv()), { binaries, reason: missing, notInstalled } = found;
@@ -184,6 +197,11 @@ export class ConnectorInventory {
    *  after a read that failed, since the value an earlier read left is not current. */
   get launchPath(): string | undefined { return this.applicationPathFailure === undefined ? this.applicationPath : undefined; }
 
+  /** Whether `name`'s row is unavailable because of this computer's own system. A runtime that starts the agent on another one asks there. */
+  isUnmanaged(name: string): boolean {
+    return this.connectorRequirements.get(name)?.unmanaged !== undefined;
+  }
+
   /** Whether `name`'s row is unavailable only because its programs are not on a PATH that was read. */
   isNotInstalled(name: string): boolean {
     return this.notInstalled.has(name);
@@ -194,8 +212,10 @@ export class ConnectorInventory {
     else this.notInstalled.delete(name);
   }
 
-  private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, AgentProgram>> | undefined, env: NodeJS.ProcessEnv) {
-    const result = resolveHarness(name, requires, pinned, env, this.connectorRequirements.get(name)?.pkg);
+  private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, AgentProgram>> | undefined, env: NodeJS.ProcessEnv): FoundPrograms {
+    const { unmanaged, pkg } = this.connectorRequirements.get(name) ?? {};
+    if (unmanaged) return { programs: {}, binaries: {}, reason: unmanaged };
+    const result = resolveHarness(name, requires, pinned, env, pkg);
     if (!result.reason || !this.applicationPathFailure) return result;
     // Setup and the terminal's hidden-app hint still read the original harness reason. A PATH that
     // could not be read is no evidence the program is absent.

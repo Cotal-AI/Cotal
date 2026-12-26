@@ -132,10 +132,11 @@ export class HarnessResolution {
   /** The harness binaries a managed launch runs, or the refusal naming what is missing. Spawn, resume,
    *  command listing and the model catalog refresh the named connector row first and read its outcome
    *  here, so each path checks once. A connector registered after boot has no inventory row, so its
-   *  programs are looked for now. */
-  launchHarness(connector: ExecutionConnector): { binaries?: Readonly<Record<string, string>>; path?: string } | { refusal: string; notInstalled?: true } {
+   *  programs are looked for now. So are those of one that can't run on this system, for a runtime that
+   *  starts the agent on another computer (`elsewhere`): that one's system is not known here. */
+  launchHarness(connector: ExecutionConnector, elsewhere = false): { binaries?: Readonly<Record<string, string>>; path?: string } | { refusal: string; notInstalled?: true } {
     const inventory = this.parts.connectorInventory;
-    const row = inventory.connectorStatuses.find((status) => status.agent === connector.name);
+    const row = elsewhere && inventory.isUnmanaged(connector.name) ? undefined : inventory.connectorStatuses.find((status) => status.agent === connector.name);
     if (row?.state === "unavailable")
       return { refusal: row.reason ?? `${connector.name} harness is unavailable`, ...(inventory.isNotInstalled(connector.name) ? { notInstalled: true as const } : {}) };
     // The PATH the row's programs were found on travels with them, from the same inventory read.

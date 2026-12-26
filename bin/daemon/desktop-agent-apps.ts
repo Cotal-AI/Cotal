@@ -9,7 +9,7 @@ import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
-import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
+import { registry, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
 import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findAgentProgram, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection, type AgentProgramSearch } from "@cotal-ai/workspace";
@@ -43,6 +43,8 @@ export interface AgentApp {
   readonly desktopApp?: string;
   /** Why the maker's desktop app could not be looked at for one of those. It may bring the command. */
   readonly unread?: string;
+  /** No agent of this kind can start in a space on this system: never, or only in a terminal that the person starts it in. */
+  readonly unmanaged?: "never" | "terminal";
   /** The maker's installer for this system: where it downloads from, and the executables it needs
    *  that PATH does not find yet. */
   readonly install?: { readonly source: string; readonly needs?: readonly string[] };
@@ -55,7 +57,7 @@ export interface AgentApp {
   readonly chats?: { readonly title: string; readonly explain?: string; readonly rows?: readonly ConnectorStatusRow[]; readonly setup?: true };
 }
 
-interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall; readonly setup?: ExtensionRef | null }
+interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall; readonly unmanagedOn?: Connector["unmanagedOn"]; readonly setup?: ExtensionRef | null }
 type Emit = (line: string) => void;
 type ApprovalOutput = { url: (line: string) => string | undefined; local: boolean };
 const installerTimeoutMs = 15 * 60_000;
@@ -104,7 +106,7 @@ function declaredApps(): readonly Declared[] {
 function recordedApps(): readonly Declared[] {
   return loadExtensionsManifest().extensions.flatMap(ext => extensionConnectors(ext).map(connector => ({ connector, pkg: ext.pkg })))
     .filter(({ connector }) => connector.requires.length > 0)
-    .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.setup ? { setup: connector.setup } : {}), ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
+    .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.setup ? { setup: connector.setup } : {}), ...(connector.unmanagedOn ? { unmanagedOn: connector.unmanagedOn } : {}), ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
 }
 
 function declared(name: string): Declared {
@@ -290,7 +292,9 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
   const pending = !selected?.updated && canReplaceCodex(app, installer) && win32.isAbsolute(process.env.LOCALAPPDATA ?? "")
     ? pendingCodexReplacement(folder(installer.binDir)) : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
+  const unmanaged = system && app.unmanagedOn?.[system];
   const base = {
+    ...(unmanaged ? { unmanaged } : {}),
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
     ...(selected?.updated ? { selectedByUpdate: true as const } : {}),
     ...(pending ? { pendingCodexUpdate: pending.folder } : {}),

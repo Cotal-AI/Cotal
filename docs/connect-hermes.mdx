@@ -65,7 +65,7 @@ cotal spawn --foreground --harness hermes --model <model>
 Replace `<model>` with your model name. Leave `COTAL_HERMES_ADOPT_HOME` unset to use a disposable profile.
 Press Ctrl+C or Ctrl+Break in the launch terminal to stop the gateway and remove the profile. Closing the console also requests a graceful stop.
 If you forcibly end the CLI or launcher, for example with Task Manager or `Stop-Process -Force`, it cannot clean up: after the gateway exits, delete that seat's `cotal-hermes-*` folder under `%TEMP%`, identified by `HERMES_HOME` in the launch output.
-Windows does not support detached Hermes launches, adopted profiles, or `--resume`.
+Windows does not support detached Hermes launches, adopted profiles, or `--resume`. Your spaces can't start a Hermes agent there by themselves, so **Agent apps** in the desktop app offers no install.
 
 ## Choose a model [#choose-a-model]
 

@@ -75,6 +75,9 @@ export interface CachedConnector {
   /** How a person installs what `requires` names, from its maker. Absent when the connector declares
    *  none, and in a manifest written before this was cached: no app offers an install on a guess. */
   readonly install?: HarnessInstall;
+  /** The systems on which a Manager can't start this type. Absent when there is none, and in a manifest written before this was cached:
+   *  the launch then refuses by itself. */
+  readonly unmanagedOn?: Connector["unmanagedOn"];
 }
 
 export interface InstalledExtension {
@@ -309,6 +312,7 @@ export function cacheConnector(connector: Connector): CachedConnector {
     reasoningEvents: connector.supportsReasoningEvents === true,
     setup: connector.setup ? { kind: connector.setup.kind, name: connector.setup.name } : null,
     ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires ?? [], connector.install) }),
+    ...(connector.unmanagedOn === undefined ? {} : { unmanagedOn: { ...connector.unmanagedOn } }),
   };
 }
 

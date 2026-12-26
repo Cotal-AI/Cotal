@@ -12,6 +12,8 @@ export interface AgentApp {
   /** Why that desktop app couldn't be looked at. It may bring the command. */
   unread?: string;
   pendingCodexUpdate?: string;
+  /** No agent of this kind can start in a space on this system: never, or only in a terminal that the person starts it in. */
+  unmanaged?: "never" | "terminal";
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
@@ -24,6 +26,7 @@ export const DOWNLOADS: Record<string, string> = {
   claude: "https://code.claude.com/docs/en/setup", codex: "https://developers.openai.com/codex/cli", opencode: "https://opencode.ai/docs/",
 };
 const SYSTEM_NAMES: Record<string, string> = { win32: "Windows", darwin: "macOS", linux: "Linux" };
+const systemName = (platform: string) => SYSTEM_NAMES[platform] ?? "this system";
 
 /** Claude Code first, then the other official apps, then any other connector by name. */
 export function orderedApps(apps: readonly AgentApp[]): AgentApp[] {
@@ -79,6 +82,8 @@ export interface AppStatus {
 
 /** What a row says when nothing runs on it. `replace` is the older Codex folder its installer would write over. */
 export function appStatus(app: AgentApp, platform: string, replace?: string): AppStatus {
+  // Installing it here would lead nowhere, so nothing is offered, also where it is installed.
+  if (app.unmanaged) return { tone: "off", text: app.unmanaged === "terminal" ? `On ${systemName(platform)}, ${app.title} agents run only in a terminal.` : `Cotal can't run ${app.title} agents on ${systemName(platform)}.` };
   const version = app.version ? `, version ${app.version}` : "";
   // The person already agreed to this one. Trying again only checks the new copy where the installer had put it in place.
   if (app.pendingCodexUpdate) return { tone: "warn", text: "The Codex update isn't finished.", note: app.pendingCodexUpdate, action: { kind: "replace", label: "Try again" } };
@@ -190,7 +195,7 @@ export function signInUrl(line: string): string | undefined {
 /** The app offered first when none is installed: Claude Code when it can be installed here. Only
  *  Cotal's own connectors are offered there; any other installs from its row, which names its package. */
 export function suggestedApp(apps: readonly AgentApp[]): AgentApp | undefined {
-  return orderedApps(apps).find(app => app.state === "missing" && app.install && !app.install.needs?.length && !app.package);
+  return orderedApps(apps).find(app => app.state === "missing" && !app.unmanaged && app.install && !app.install.needs?.length && !app.package);
 }
 
 /** The detail a refusal carries for the Details disclosure: the installer's last lines, by themselves or beside what else it says. */

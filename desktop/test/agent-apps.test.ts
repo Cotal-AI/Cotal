@@ -77,6 +77,14 @@ test("a row says where each app stands and offers the one next step", () => {
   assert.equal(appStatus(app("pi", "missing", { install: { source: "pi.dev", needs: ["npm"] } }), "linux").note, "Install npm first.");
 });
 
+test("an app whose agents can't start on this system offers nothing, installed or not", () => {
+  const jcode = app("jcode", "missing", { title: "Jcode", unmanaged: "never" }), hermes = app("hermes", "missing", { title: "Hermes", unmanaged: "terminal" });
+  for (const [row, text] of [[jcode, "Cotal can't run Jcode agents on Windows."], [{ ...jcode, state: "installed", version: "1.11.7" }, "Cotal can't run Jcode agents on Windows."], [hermes, "On Windows, Hermes agents run only in a terminal."]] as [AgentApp, string][])
+    assert.deepEqual(appStatus(row, "win32"), { tone: "off", text });
+  assert.equal(appStatus({ ...jcode, unmanaged: undefined }, "win32").action?.kind, "install", "control");
+  assert.equal(suggestedApp([jcode, hermes]), undefined, "and it is never the one to begin with");
+});
+
 test("a row says when Cotal uses the desktop app's copy, and when it couldn't look for one", () => {
   const unread = "Cotal can't tell whether the Claude app brings claude: /x/claude-code can't be read (EACCES)";
   for (const [row, copy, action] of [
