@@ -1037,11 +1037,12 @@ function throwIfStackExhausted(settled: readonly PromiseSettledResult<unknown>[]
 }
 
 /** A row the journal could not record ends the run ahead of a branch that was released or held
- *  (§7.6, §9.2, §10.5). The error names one row, a finished step's if there is one: its work is done
- *  and nothing else says so, while a step whose first row was refused never started. */
+ *  (§7.6, §9.2, §10.5). The error names one row: the end of a step that was attempted if there is
+ *  one, since nothing else says what it did, then the end of a step this host refused, then a
+ *  `pending` row. */
 function throwIfRowRefused(settled: readonly PromiseSettledResult<unknown>[]): void {
   const refused = settled.flatMap((r) => (r.status === "rejected" && r.reason instanceof JournalAppendRejected ? [r.reason] : []));
-  const row = refused.find((e) => e.state === "settled") ?? refused[0];
+  const row = refused.find((e) => e.state === "settled" && e.status !== "refused") ?? refused.find((e) => e.state === "settled") ?? refused[0];
   if (row !== undefined) throw row;
 }
 

@@ -4,4 +4,4 @@
 "@cotal-ai/runtime": patch
 ---
 
-A workflow run that can't record a finished step now says so, also when another branch of the same `parallel` or `fanOut` was released or held first. Before, the run ended as released or held, and the lost row was mentioned nowhere.
+When one branch of a `parallel` or a `fanOut` is released or held and a finished step in another branch can then not be recorded, the workflow run now ends with that journal error. Before, it ended as released or held, and the lost row was mentioned nowhere. A run that ends while it is being moved to another Manager stays recorded as `running`, so the next Manager takes it back.

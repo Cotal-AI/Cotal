@@ -113,9 +113,9 @@ const SCOPES = {
 type Closure = (...args: unknown[]) => Promise<unknown>;
 
 /** Runs one of those scopes on the engine in this process and answers how each branch rejected, in
- *  order, and what the run ended with. Once `a` has rejected, the store refuses the first row of `b1`,
- *  which then never starts, and the last row of `c0`, which is done. */
-async function rejections(scope: keyof typeof SCOPES, how: "released" | "held"): Promise<{ order: [string, Error][]; ended: unknown; slept: number }> {
+ *  order, and what the run ended with. Once `a` has rejected, the store refuses the last row of `c0`,
+ *  which is done, and a row of `b1`: the first, so it never starts, or the last, after its host refused it. */
+async function rejections(scope: keyof typeof SCOPES, how: "released" | "held", b1: "pending" | "refused"): Promise<{ order: [string, Error][]; ended: unknown; slept: number }> {
   const order: [string, Error][] = [];
   let release = (): void => {}, slept = 0;
   const aRejected = new Promise<void>((resolve) => { release = () => void setImmediate(resolve); });
@@ -124,14 +124,14 @@ async function rejections(scope: keyof typeof SCOPES, how: "released" | "held"):
     catch (e) { order.push([branch, e as Error]); if (branch === "a") release(); throw e; }
   };
   class Handler extends SimHandler {
-    override sleep(...args: Parameters<SimHandler["sleep"]>) { slept++; return super.sleep(...args); }
+    override sleep(...args: Parameters<SimHandler["sleep"]>) { slept++; return args[1].key.name === "b1" ? Promise.reject(new EffectRefused("L4006", "this host can't sleep")) : super.sleep(...args); }
     override spawn(...args: Parameters<SimHandler["spawn"]>) { return how === "held" ? Promise.reject(new EffectRefused("L4006", "this host has no such agent")) : super.spawn(...args); }
   }
-  const runId = `${scope}-${how}-order`;
+  const runId = `${scope}-${how}-${b1}-order`;
   // The two rows are on their way when `a` wakes, or the release would keep `b1` from being recorded at all.
   const source = SCOPES[scope].replace('"1s", { name: "a0" }', '"2s", { name: "a0" }');
   const store = { append: async (e: JournalEntry) => {
-    if (!(e.name === "b1" && e.state === "pending") && !(e.name === "c0" && e.state === "settled")) return;
+    if (!(e.name === "b1" && (e.status ?? e.state) === b1) && !(e.name === "c0" && e.state === "settled")) return;
     await aRejected;
     throw new Error(`the store refused the row of ${e.name}`);
   } };
@@ -196,19 +196,21 @@ for (const version of ["1", "2"] as const) {
       const d: Drive = { source: `try { ${program} } catch (e) { log("caught " + e.message); }`, runId: `${scope}-${how}-${version}`, ...(how === "released" ? { policy: (kind) => kind === "spawn" ? "budget spent" : undefined } : {}) };
       const refused = await drive(version, { ...d, refuse: { step: "c0", ends } });
       const row = (name: string) => refused.entries.find((x) => x.name === name)?.state;
-      check(`${v}: a finished step whose row the store refuses ends the run although another branch of the ${scope} was ${how} first, and the scope stays pending`,
-        refused.error?.name === "JournalAppendRejected" && refused.lost === "ok" && row("s") === "pending" && row("c0") === "pending" && refused.logged.length === 0, [refused.error, refused.lost, names(refused), refused.logged]);
+      check(`${v}: in a ${scope}, a finished step's row that the store refuses ${how === "released" ? "after the policy refused another branch's effect" : "after another branch's refused row was stored"} ends the run, and the scope stays pending`,
+        refused.error?.name === "JournalAppendRejected" && refused.dispatched.filter((x) => x === "spawn").length === (how === "held" ? 1 : 0) && refused.lost === "ok" && row("s") === "pending" && row("c0") === "pending" && refused.logged.length === 0, [refused.error, refused.lost, names(refused), refused.logged]);
     }
   }
   const empty = await drive(version, { source: GUARDED, runId: `empty-${version}`, policy: () => "" });
   check(`${v}: an empty reason is a reason too, and stays empty`, empty.error?.name === "RunReleased" && empty.error.message.endsWith("next effect: "), empty.error);
 }
 
-for (const scope of ["parallel", "fanOut"] as const) for (const how of ["released", "held"] as const) {
-  const { order, ended, slept } = await rejections(scope, how);
-  const seen = order.map(([branch, e]) => `${branch} ${e.name}${e instanceof JournalAppendRejected ? ` ${e.stepKey.split("/").at(-1)} ${e.state}` : ""}`);
-  check(`${scope}: with a branch ${how} first, a second effect that never started and a finished one, the run ends with the finished one's row`,
-    seen.join(", ") === `a ${how === "held" ? "RunHeld" : "RunReleased"}, b JournalAppendRejected sleep:b1#0 pending, c JournalAppendRejected sleep:c0#0 settled` && slept === 3 && ended === order[2]?.[1], [seen, slept, String(ended)]);
+for (const scope of ["parallel", "fanOut"] as const) for (const how of ["released", "held"] as const) for (const b1 of ["pending", "refused"] as const) {
+  const { order, ended, slept } = await rejections(scope, how, b1);
+  const seen = order.map(([branch, e]) => `${branch} ${e.name}${e instanceof JournalAppendRejected ? ` ${e.stepKey.split("/").at(-1)} ${e.state} ${e.status}` : ""}`);
+  const rows = ["b JournalAppendRejected sleep:b1#0 pending undefined", "c JournalAppendRejected sleep:c0#0 settled ok"];
+  if (b1 === "refused") rows.splice(0, 2, rows[1]!, "b JournalAppendRejected sleep:b1#0 settled refused");
+  check(`${scope}: with a branch ${how} first, a second effect ${b1 === "pending" ? "that never started" : "its host refused"} and a finished one, the run ends with the finished one's row`,
+    seen.join(", ") === [`a ${how === "held" ? "RunHeld" : "RunReleased"}`, ...rows].join(", ") && slept === (b1 === "pending" ? 3 : 4) && ended === order.find(([branch]) => branch === "c")?.[1], [seen, slept, String(ended)]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

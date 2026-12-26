@@ -222,7 +222,7 @@ try {
         const out = await fresh(version, { space, endpoint, kv, runId, source: parallelSource, handler, lease: lease(), pause: token, resultBytes: 16 });
         check(out.status === "released" && out.reason instanceof EffectResultTooLarge && out.reason.stepKey.includes("spawn:a"), `${runId}: the driver answers with the row it lost`);
         const recorded = (await readRunRecord(kv, endpoint, runId))?.status?.value.state;
-        check(recorded === (moving ? "running" : "released"), `${runId}: the run is recorded ${moving ? "running, so the next Manager takes it back" : "released"}, not ${recorded}`);
+        check(recorded === (moving ? "running" : "released"), `${runId}: the run record says ${moving ? "running" : "released"}, not ${recorded}`);
       }
     }
   } finally {
