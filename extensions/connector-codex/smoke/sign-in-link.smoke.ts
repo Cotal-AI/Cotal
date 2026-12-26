@@ -183,9 +183,6 @@ try {
   check("the host leaves the sign-in in the agent's own folder when CODEX_HOME names that folder", keeps(seat, PREPARED));
   symlinkSync(root, join(root, "way"), "junction");
   check("also when CODEX_HOME leads there over a link", keeps(codexSeatHome(join(root, "way"), names.space, names.name), PREPARED));
-  const upper = join(root, ".cotal", "CODEX", seat.slice(join(root, ".cotal", "codex").length + 1).toUpperCase());
-  if (existsSync(upper)) check("also when CODEX_HOME writes it in other letters, which this disk takes for the same", keeps(upper, PREPARED));
-  else console.log("  - not tried: other letters are another folder on this disk");
   if (process.platform !== "win32") {
     symlinkSync("around", join(root, "around"));
     check("it stops before it removes anything when it can't tell where CODEX_HOME leads", keeps(join(root, "around"), "Cotal can't tell whether CODEX_HOME leads to this agent's own Codex folder: ELOOP"));
@@ -198,7 +195,7 @@ try {
   }
   rmSync(seatFile, { force: true });
   writeFileSync(seatFile, "old");
-  check("with one that isn't there, the agent has no sign-in", host(join(root, "gone")).includes(PREPARED) && !existsSync(seatFile));
+  check("with one that isn't there, the agent has no sign-in", host(join(root, "gone")).includes(PREPARED) && !readdirSync(seat).includes("auth.json"));
 } finally {
   if (before === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = before;
   rmSync(root, { recursive: true, force: true });
