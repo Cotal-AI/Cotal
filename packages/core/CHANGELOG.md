@@ -1,5 +1,19 @@
 # @cotal-ai/core
 
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+### Patch Changes
+
+- ea3c496: On Windows, Cotal no longer offers to install agent apps that your spaces can't use there. **Agent apps** now says that Cotal can't run Jcode agents on Windows, and that Hermes agents run only in a terminal there. A Manager on Windows lists both as unavailable with that reason, also when they are installed, so nobody picks one for a new agent and sees it fail.
+- 120f035: `CotalEndpoint.channelConfigs()` returns the settings of every channel that the endpoint holds in memory, by channel name. It sends no request to the broker. Before, an embedder could only ask for one channel at a time, or list all channels with a read of the whole chat history's subjects.
+- 49349e7: An agent that can't start because its claim folder can't be used now says which folder it is, who owns it and what to do. On Linux the folder is `/tmp/cotal-consumers-<uid>`, and another user of the computer can create it first. Until now the message was only "local consumer custody directory is not private to this OS user".
+- 6b64741: The delivery service now reads channel posts in smaller batches, as agents do with their waiting messages. This helps keep its connection steady when many large posts arrive at once.
+- f4006bb: In a space that serves no files, `cotal_artifact_send` and `cotal_artifact_fetch` now say that no file service answered, that the request did not run, and whom to ask. Before, they said "no describe reply from artifacts within 10000ms on the ep rail". When a file was posted but its confirmation fails, `cotal_artifact_send` now says not to send the file again, because that would create another post.
+
 ## 0.234.0
 
 ### Patch Changes

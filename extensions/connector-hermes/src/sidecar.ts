@@ -32,6 +32,7 @@ import { startHermesEvents, type HermesEvents } from "./events.js";
 import { hermesForkSource } from "./fork-source.js";
 import { hermesNative } from "./native.js";
 import { hermesToolDescriptors } from "./tool-schema.js";
+import { hermesSeatSkills } from "./seat-skills.js";
 
 interface Sidecar {
   agent: MeshAgent;
@@ -50,13 +51,14 @@ function need(name: string): string {
  *  Reads `COTAL_CONTROL_SOCKET`, `COTAL_BRIDGE_SOCKET`, and `COTAL_TOOLS_FILE` from the env, and the
  *  control key and version from the launch material (see controlFromEnv). `managedProfile` is set by
  *  the launcher when the gateway runs the profile it wrote, which `set-model` may rewrite. */
-export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenBridgePipe }, opts: { managedProfile?: boolean; adoptedProfile?: boolean } = {}): Sidecar {
+export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenBridgePipe }, opts: { managedProfile?: boolean; adoptedProfile?: boolean; version?: string } = {}): Sidecar {
   const config = configFromEnv();
   config.connector = "hermes"; // advertise the host harness on our AgentCard (meta.connector)
   // The gateway posts every turn's output, and its own busy notices, back to the channel as a reply
   // to the message that started the turn. A peer's reply is therefore never a new task for us.
   config.channelRepliesPullOnly = true;
   let bridge: BridgeServer | undefined;
+  const skills = opts.version ? hermesSeatSkills(() => bridge, opts.version, !!opts.adoptedProfile) : undefined;
   const agent = new MeshAgent(config, undefined, {
     commands: { ...hermesCommands(() => bridge, opts), native: hermesNative(() => bridge, opts) },
   });
@@ -119,7 +121,15 @@ export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenB
   });
   const onClarify = (frame: Record<string, unknown>): void => (frame.t === "clarify" ? clarify.request(frame) : clarify.ended(frame));
   const onDelta = (key: string, text?: string): void => events?.delta(key, text);
-  bridge = startBridgeServer(agent, config, bridgeSock, control, { onSubscribe: startAgent, onIdle, onApproval, onClarify, onDelta }, windows?.listenPipe);
+  bridge = startBridgeServer(agent, config, bridgeSock, control,
+    { onSubscribe: startAgent, onIdle, onApproval, onClarify, onDelta,
+      ...(skills && {
+        skillsPending: () => skills.pending,
+        beforeTurn: () => skills.pending && bridge?.skillIdle() ? skills.settle() : undefined,
+      }),
+    }, windows?.listenPipe);
+  skills?.start();
+  if (opts.adoptedProfile) process.stderr.write("This Hermes profile manages its own skills.\n");
   // The launch's initial prompt is the gateway's first turn, in the user's own words. Read once and
   // dropped from the environment the gateway inherits.
   const prompt = process.env.COTAL_HERMES_PROMPT;
@@ -135,6 +145,7 @@ export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenB
     config,
     shutdownGateway() { bridge!.shutdownGateway(); },
     async stop(afterJournal) {
+      skills?.stop();
       // Both servers have closed, with every accepted connection ended, before stop resolves, so a
       // launcher that removes their directory next leaves nothing listening or connected in it. A
       // control connection ends on its own within the exchange's deadlines.

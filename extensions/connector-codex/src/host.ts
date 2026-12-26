@@ -29,6 +29,7 @@ import { codexHostTui } from "./host-tui.js";
 import { MCP_SERVER_NAME, MCP_TOKEN_ENV, startDelegatedCotalMcp, type DelegatedCotalMcpEndpoint } from "./mcp.js";
 import { claimMcpCredentials, dropMcpCredentials, MCP_FILE_STORE_OVERRIDE } from "./mcp-credentials.js";
 import { codexSeatHome, codexSessionCheckpoint, codexSessionTarget, persistCodexSession } from "./session.js";
+import { watchCodexSkills } from "./seat-skills.js";
 import { linkSignIn, operatorCodexHome } from "./sign-in-link.js";
 import { deriveOwnAnchor, loadInitialWorker, type LoadedCodexWorker } from "./worker-loader.js";
 
@@ -133,8 +134,10 @@ function createSupervisorDriver(o: {
   hold: (request: import("./app-server.js").ServerRequest) => boolean;
 }): AppServerDriver {
   const { config, persona, codexHome, codexBin, baseOverrides, mcp, log, hold } = o;
-  const driver = new AppServerDriver({
+  const skills = watchCodexSkills(codexHome, () => driver);
+  const driver: AppServerDriver = new AppServerDriver({
     hold,
+    skills,
     cwd: process.cwd(),
     codexHome,
     configOverrides: [...baseOverrides, ...mcpOverrides(mcp), MCP_FILE_STORE_OVERRIDE],
@@ -150,6 +153,7 @@ function createSupervisorDriver(o: {
   const policy = { fixed: config.fixedOptions, policed: config.modelPolicy };
   driver.startGuard = (settings) => startRefusal(policy, settings);
   guardWidening(driver, policy, log);
+  skills?.start();
   return driver;
 }
 

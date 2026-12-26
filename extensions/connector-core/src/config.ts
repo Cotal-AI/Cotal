@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, hasPinnedBaselineTurnPendingRoute, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
 import { readMaterial } from "./session-env.js";
+import { seatGuidance } from "./skill-sync.js";
 
 /** Keyed beta intake — used when a `COTAL_FEEDBACK_KEY` is configured. */
 export const FEEDBACK_URL = "https://broker.cotal.ai/v1/feedback";
@@ -66,6 +67,9 @@ export interface AgentConfig {
   role?: string;
   description?: string;
   tags?: string[];
+  /** The guidance of the agent's Operating Model for its role, and the owner's limits. Absent when the
+   *  owner chose neither, and then no text about how to work reaches the agent from its list. */
+  guidance?: string;
   /** Display-only metadata from unmodelled agent-file frontmatter keys (for example `theme`).
    *  Connector-owned keys such as `connector` and `model` are overlaid later and cannot be spoofed here. */
   meta?: Record<string, string>;
@@ -436,6 +440,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     role: env.COTAL_ROLE || def?.role || undefined,
     description: def?.description,
     tags: def?.tags,
+    guidance: seatGuidance(env),
     meta: def?.meta,
     capabilities: splitList(env.COTAL_CAPABILITIES).length ? splitList(env.COTAL_CAPABILITIES) : def?.capabilities,
     endpoints: env.COTAL_ENDPOINTS !== undefined ? endpointsEnv(env.COTAL_ENDPOINTS) : def?.endpoints,

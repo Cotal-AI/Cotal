@@ -1,7 +1,8 @@
+import { statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { openFolderWriterGap, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { claudeAppCopy, openFolderWriterGap, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -44,22 +45,28 @@ function recordedOnPath(bin: string, recorded: string | undefined, env: NodeJS.P
  *  whether another copy is now on PATH so the refusal can tell the operator to restart this manager
  *  instead of restoring a missing program. The refusal sentence is built only here, so boot, status
  *  and launch checks never word it apart. `notInstalled` is set when every reason is a program no
- *  copy of which is on PATH, so a reader can tell that case apart without matching the sentence. */
+ *  copy of which is on PATH, so a reader can tell that case apart without matching the sentence.
+ *
+ *  `pins` are the paths to record for the next look. Two programs are looked up each time instead: the
+ *  Codex that Cotal recorded on Windows, and the Claude Code inside the Claude desktop app, which moves
+ *  with each update of the app. That one serves only where no `claude` is on PATH and none was recorded,
+ *  and only the connector that comes from `pkg`, Cotal's own package ({@link claudeAppCopy}). */
 export function resolveHarness(
   name: string,
   requires: readonly string[],
   recorded?: Readonly<Record<string, string>>,
   env: NodeJS.ProcessEnv = process.env,
-): { binaries: Record<string, string>; reason?: string; notInstalled?: true; selectedCodex?: true } {
+  pkg?: string,
+): { binaries: Record<string, string>; pins: Record<string, string>; reason?: string; notInstalled?: true } {
   const binaries: Record<string, string> = {};
+  const pins: Record<string, string> = {};
   const missing: string[] = [];
   const unpinned: string[] = [];
   const moved: string[] = [];
-  let selectedCodex = false;
+  const unread: string[] = [];
   for (const bin of requires) {
     const codex = name === "codex" && bin === "codex" ? preferredWindowsCodex(env) : undefined;
     if (codex) {
-      selectedCodex = true;
       const selected = resolveOnPath(codex, env);
       if (selected) binaries[bin] = selected;
       else missing.push(codex);
@@ -68,7 +75,7 @@ export function resolveHarness(
     const pinned = recorded?.[bin];
     if (pinned !== undefined) {
       if (recordedOnPath(bin, pinned, env)) {
-        binaries[bin] = pinned;
+        binaries[bin] = pins[bin] = pinned;
       } else {
         const current = resolveOnPath(bin, env);
         if (current)
@@ -78,16 +85,32 @@ export function resolveHarness(
       continue;
     }
     const path = resolveOnPath(bin, env);
-    if (path) binaries[bin] = path;
+    if (path) {
+      binaries[bin] = pins[bin] = path;
+      continue;
+    }
+    const copy = claudeAppCopy({ name, pkg }, bin, env);
+    if (copy.executable) binaries[bin] = copy.executable;
     else missing.push(bin);
+    if (copy.unread) unread.push(`Cotal can't tell whether the Claude app brings Claude Code: ${copy.unread}`);
   }
   const reasons = [
     ...moved,
     ...(unpinned.length ? [`${name} harness needs pinned ${unpinned.join(", ")} on PATH - not found (no fallback to another copy on PATH)`] : []),
     ...(missing.length ? [`${name} harness needs ${missing.join(", ")} on PATH - not found`] : []),
+    ...unread,
   ];
-  if (!reasons.length) return { binaries, ...(selectedCodex ? { selectedCodex: true } : {}) };
-  return { binaries: {}, reason: reasons.join("; "), ...(moved.length ? {} : { notInstalled: true as const }) };
+  if (!reasons.length) return { binaries, pins };
+  return { binaries: {}, pins: {}, reason: reasons.join("; "), ...(moved.length || unread.length ? {} : { notInstalled: true as const }) };
+}
+
+/** What a failed start says first when `copy`, the program inside the Claude app that it ran, is gone by then. Only that much is
+ *  known, so it doesn't say that this is why the start failed. Nothing starts the agent a second time by itself. */
+export function goneAppCopy(copy: string | undefined): string {
+  if (copy === undefined) return "";
+  try { if (statSync(copy, { throwIfNoEntry: false })) return ""; }
+  catch { return ""; }
+  return "The copy of Claude Code that this start used is no longer there. Claude's app replaces its copy when it updates. Start the agent again. ";
 }
 
 /** What {@link HarnessResolution} reads from the Manager. Every entry is read at use, so a field the Manager
@@ -125,16 +148,22 @@ export class HarnessResolution {
   /** The harness binaries a managed launch runs, or the refusal naming what is missing. Spawn, resume,
    *  command listing and the model catalog refresh the named connector row first and read its outcome
    *  here, so each path checks once. A connector registered after boot has no inventory row and is
-   *  checked on PATH now. */
-  launchHarness(connector: ExecutionConnector): { binaries?: Readonly<Record<string, string>>; path?: string } | { refusal: string; notInstalled?: true } {
+   *  checked on PATH now. One that can't run on this system is looked for as its row would be, for a
+   *  runtime that starts the agent on another computer (`elsewhere`): that one's system is not known here.
+   *  `appCopy` is set when the program is the one inside the Claude app, for {@link goneAppCopy}. */
+  launchHarness(connector: ExecutionConnector, elsewhere = false): { binaries?: Readonly<Record<string, string>>; path?: string; appCopy?: string } | { refusal: string; notInstalled?: true } {
     const inventory = this.parts.connectorInventory;
-    const row = inventory.connectorStatuses.find((status) => status.agent === connector.name);
+    const delegated = elsewhere && inventory.isUnmanaged(connector.name);
+    const row = delegated ? undefined : inventory.connectorStatuses.find((status) => status.agent === connector.name);
     if (row?.state === "unavailable")
       return { refusal: row.reason ?? `${connector.name} harness is unavailable`, ...(inventory.isNotInstalled(connector.name) ? { notInstalled: true as const } : {}) };
     // The PATH the row's programs were found on travels with them, from the same inventory read.
-    if (row) return { binaries: row.binaries, ...(inventory.launchPath !== undefined ? { path: inventory.launchPath } : {}) };
-    const { reason, notInstalled } = resolveHarness(connector.name, connector.requires ?? []);
-    return reason ? { refusal: reason, ...(notInstalled ? { notInstalled } : {}) } : {};
+    const path = inventory.launchPath !== undefined ? { path: inventory.launchPath } : {};
+    if (row) return { binaries: row.binaries, appCopy: inventory.appCopy(row), ...path };
+    const requires = connector.requires ?? [];
+    const { binaries, reason, notInstalled } = delegated ? inventory.findPrograms(connector.name, requires) : resolveHarness(connector.name, requires);
+    if (reason) return { refusal: reason, ...(notInstalled ? { notInstalled } : {}) };
+    return delegated ? { binaries, ...path } : {};
   }
 
   /** Drop any kept model catalog for a connector whose harness became unavailable. */

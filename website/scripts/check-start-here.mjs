@@ -76,7 +76,7 @@ for (const slug of getStartedSlugs) {
   assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Get started', `home for ${slug}`);
 }
 assert.equal(pages.filter(p => p.section === 'docs').length, 96, '95 authored Docs pages + docs-for-agents published');
-assert.equal(pages.filter(p => p.section === 'api-reference').length, 40, '40 API Reference pages published');
+assert.equal(pages.filter(p => p.section === 'api-reference').length, 41, '41 API Reference pages published');
 console.log(
   `check-start-here: ${getStartedSlugs.length} Get started pages, ${pages.length} unique navigation homes verified`,
 );

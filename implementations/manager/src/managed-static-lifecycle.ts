@@ -1,4 +1,4 @@
-import { drainAndClose } from "@cotal-ai/core";
+import { drainAndClose, removeSeatStore } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
 import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows, epRequestGrantRows } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
@@ -143,6 +143,9 @@ export class ManagedStaticLifecycle {
     deprovision?: DeprovisionResourceAccounting;
   };
   private staticReconcileSweepsInFlight = 0;
+  /** While the startup sweep brings back the seats a crashed manager left. Resolves when each has had its turn, and
+   *  rejects when the sweep ends before that. */
+  startupRecovery: Promise<void> | undefined;
   private staticReconcileDrainWaiters: Array<() => void> = [];
   private staticReconcileStopping = false;
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ManagedStaticLifecycleDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "brokerTransport" | "seatLaunch">) {}
@@ -230,6 +233,7 @@ export class ManagedStaticLifecycle {
     // The process goes before its footprint: reap the orphan seat by reference, then tear down.
     const reapThenCleanup = async (): Promise<void> => {
       await this.deps.reapOrphanSeat(a);
+      removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
       await cleanup();
     };
     try {
@@ -871,11 +875,38 @@ export class ManagedStaticLifecycle {
     }
   }
 
+  /** Only the first call to `complete` or `cutShort` counts. Either takes the recovery away at once, but never one
+   *  that a later sweep began. */
+  private beginStartupRecovery(): { complete: () => void; cutShort: (reason: unknown) => void } {
+    let resolve!: () => void, reject!: (reason: unknown) => void;
+    const recovery = new Promise<void>((done, failed) => { resolve = done; reject = failed; });
+    // Often no stop waits for it, and then nobody hears the rejection.
+    void recovery.catch(() => {});
+    this.startupRecovery = recovery;
+    const end = () => { if (this.startupRecovery === recovery) this.startupRecovery = undefined; };
+    return { complete: () => { end(); resolve(); }, cutShort: (reason) => { end(); reject(reason); } };
+  }
+
+  /** Every static slot of the space, read with a credential minted for this one read. */
+  private async readSlotRows(): Promise<StaticManagedSlotRow[]> {
+    const creds = await mintCreds(this.auth!, newIdentity(), "provisioner");
+    const nc = await this.deps.dial({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
+    try {
+      const jsm = await jetstreamManager(nc);
+      const kvm = new Kvm(nc);
+      await ensureAuthorityStores(jsm, kvm, this.config.space);
+      return (await walkStaticSlots(await kvm.open(recordsBucket(this.config.space)), DEV_OWNER)).map((slot) => slot.row);
+    } finally {
+      await drainAndClose(nc);
+    }
+  }
+
   async reconcileStaticLifecycles(postAdoption = false): Promise<void> {
     if (!this.auth || this.staticReconcileStopping) return;
     // Admission is synchronous with the shutdown fence. Once this increments, stop() must drain the
     // whole accepted sweep even if it is still minting its short-lived provisioner credential.
     this.staticReconcileSweepsInFlight++;
+    const recovery = postAdoption ? undefined : this.beginStartupRecovery();
     try {
       // Recovered is a transition report, not permanent history. The next sweep clears it before
       // deriving a fresh plan; failed coordinates keep their per-process budget and are joined.
@@ -890,22 +921,11 @@ export class ManagedStaticLifecycle {
         failed: 0,
       };
       this.staticReconcileLastSweep = sweep;
-      const slotRows: StaticManagedSlotRow[] = [];
+      let slotRows: StaticManagedSlotRow[];
       // A sweep that stops before it plans any alias records why on the sweep itself: otherwise
       // `status` cannot tell it from a sweep that collected and found nothing.
       try {
-        const identity = newIdentity();
-        const creds = await mintCreds(this.auth!, identity, "provisioner");
-        const nc = await this.deps.dial({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
-        try {
-          const jsm = await jetstreamManager(nc);
-          const kvm = new Kvm(nc);
-          await ensureAuthorityStores(jsm, kvm, this.config.space);
-          const recordsKv = await kvm.open(recordsBucket(this.config.space));
-          for (const slot of await walkStaticSlots(recordsKv, DEV_OWNER)) slotRows.push(slot.row);
-        } finally {
-          await drainAndClose(nc);
-        }
+        slotRows = await this.readSlotRows();
       } catch (error) {
         sweep.completedAt = new Date().toISOString();
         sweep.error = rejectionText(error);
@@ -995,6 +1015,7 @@ export class ManagedStaticLifecycle {
           this.deps.dropSeatRecord({ name: row.alias, lifecycleUid: row.lifecycleUid });
           terminalRows.push(row);
         }
+        if (!this.staticReconcileStopping) recovery?.complete();
         const sweepDeprovision: DeprovisionResourceAccounting = {
           examined: 0,
           deleted: 0,
@@ -1061,7 +1082,11 @@ export class ManagedStaticLifecycle {
         for (const row of terminalRows) this.reconcilingAliases.delete(row.alias);
         for (const { row } of restartRows) this.reconcilingAliases.delete(row.alias);
       }
+    } catch (error) {
+      recovery?.cutShort(error);
+      throw error;
     } finally {
+      recovery?.cutShort(new Error("the manager is stopping"));
       this.releaseStaticReconcileSweep();
     }
   }

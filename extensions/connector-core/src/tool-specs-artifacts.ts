@@ -321,7 +321,7 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
       const receipt = { digest, channel, seq };
       try { await confirmAttach(endpoint, receipt); }
       catch (e) {
-        return { ...err(`Posted ${digest} to #${channel} at seq ${seq}, but attachment confirmation failed: ${(e as Error).message}`), structured: receipt };
+        return { ...err(`Posted ${digest} to #${channel} at seq ${seq}. Do not send it again, that would create another post. Attachment confirmation failed: ${(e as Error).message}`), structured: receipt };
       }
       return { text: `Attached ${digest} to #${channel} at seq ${seq}.`, structured: receipt };
     },

@@ -78,6 +78,29 @@ test("a row says where each app stands and offers the one next step", () => {
   assert.equal(appStatus(app("pi", "missing", { install: { source: "pi.dev", needs: ["npm"] } }), "linux").note, "Install npm first.");
 });
 
+test("a row says when Cotal uses the desktop app's copy, and when it can't tell whether there is one", () => {
+  const unread = "/x/claude-code can't be read (EACCES)", why = "The Claude desktop app may bring it, but /x/claude-code can't be read (EACCES).", unknown = "Cotal can't tell whether it's installed.";
+  for (const [row, tone, text, copy, action] of [
+    [app("claude", "signed-out", { version: "2.1.340", desktopApp: "Claude" }), "warn", "Installed, version 2.1.340, not signed in", "Cotal uses the copy inside the Claude desktop app.", "sign-in"],
+    [app("claude", "missing", { unread }), "warn", unknown, why, "install"],
+    [app("claude", "missing", { unread, install: undefined }), "warn", unknown, why, "download"],
+    [app("claude", "missing", { unread, install: { source: "claude.ai", needs: ["curl"] } }), "warn", unknown, why, undefined],
+    [app("claude", "missing"), "missing", "Not installed", undefined, "install"],
+    [app("claude", "signed-in"), "ready", "Signed in", undefined, undefined],
+  ] as const) {
+    const shown = appStatus(row, "linux");
+    assert.deepEqual([shown.tone, shown.text, shown.copy, shown.action?.kind], [tone, text, copy, action], JSON.stringify(row));
+  }
+});
+
+test("an app whose agents can't start on this system offers nothing, installed or not", () => {
+  const jcode = app("jcode", "missing", { title: "Jcode", unmanaged: "never" }), hermes = app("hermes", "missing", { title: "Hermes", unmanaged: "terminal" });
+  for (const [row, text] of [[jcode, "Cotal can't run Jcode agents on Windows."], [{ ...jcode, state: "installed", version: "1.11.7" }, "Cotal can't run Jcode agents on Windows."], [hermes, "On Windows, Hermes agents run only in a terminal."]] as [AgentApp, string][])
+    assert.deepEqual(appStatus(row, "win32"), { tone: "off", text });
+  assert.equal(appStatus({ ...jcode, unmanaged: undefined }, "win32").action?.kind, "install", "control");
+  assert.equal(suggestedApp([jcode, hermes]), undefined, "and it is never the one to begin with");
+});
+
 test("only Cotal's own Hermes row speaks of uv", () => {
   const hermes = app("hermes", "installed", { title: "Hermes", version: "0.9.1", missing: ["uv"] });
   assert.equal(appStatus(hermes, "linux").text, "uv is installed, version 0.9.1");
@@ -88,8 +111,8 @@ test("only Cotal's own Hermes row speaks of uv", () => {
 test("how the person's own chats stand is always said, and the setup is offered where it can run", () => {
   const chats = (states: readonly ("ok" | "warn" | "off")[], setup = true) => ({ title: "Your chats", ...(setup ? { setup: true as const } : {}), rows: states.map(state => ({ action: "connector" as const, label: "x", state, text: "" })) });
   for (const [states, note, action] of [
-    [["ok", "ok"], "Set up for the chats you open yourself.", undefined], [["off", "off"], "Not set up for the chats you open yourself.", "chats"], [["ok", "off"], "Its setup for your own chats needs attention.", "chats"],
-    [["warn"], "Its setup for your own chats needs attention.", "chats"], [[], "Cotal can't check its setup for your own chats.", "chats"],
+    [["ok", "ok"], "Cotal is set up in the chats you open yourself.", undefined], [["off", "off"], "Cotal isn't set up in the chats you open yourself.", "chats"], [["ok", "off"], "Cotal's setup in the chats you open yourself needs attention.", "chats"],
+    [["warn"], "Cotal's setup in the chats you open yourself needs attention.", "chats"], [[], "Cotal can't check its setup in the chats you open yourself.", "chats"],
   ] as const) {
     const shown = appStatus(app("claude", "signed-in", { chats: chats(states) }), "linux"), without = appStatus(app("claude", "signed-in", { chats: chats(states, false) }), "linux");
     assert.deepEqual([shown.note, shown.action?.kind, without.note, without.action], [note, action, note, undefined], states.join());

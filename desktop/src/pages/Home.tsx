@@ -7,7 +7,8 @@ import { FixCard, FixQuestion, standsOnHome } from "../components/FixCard";
 import { HostForm } from "../components/HostForm";
 import { Icon, Spinner } from "../components/Icon";
 import { Mark, toneOf } from "../components/Mark";
-import { Group, Row } from "../components/Row";
+import { Elapsed, Group, NextTry, Row } from "../components/Row";
+import { Switch } from "../components/Switch";
 import { failureOf } from "../failures";
 import type { HomeAction, HomeStep, HomeSurface } from "../home-surface";
 import { uncertain } from "../lib/bridge";
@@ -181,7 +182,7 @@ function SpaceList({ rows, led, show, signedIn, several }: { rows: readonly Spac
   if (!rows.length && !signedIn && !partial) return null;
   const empty = app.spaces.empty(), none = empty === "none", known = "url" in app.dashboard(), page = none && known && led !== "dashboard", missing = empty === "unread", note = notice || (unread && rows.length ? "Your saved spaces couldn't be read, so there may be more than these. Choose Refresh to try again." : "");
   return (
-    <Group title="Spaces" id="spaces" note={note || undefined} action={<Refresh operation={operation} />}>
+    <Group title="Spaces" id="spaces" note={note || rows.some(row => row.group !== "review") && "A space that is on can run agents on this computer." || undefined} action={<Refresh operation={operation} />}>
       {rows.length ? rows.map(row => <Space key={row.space} row={row} led={led} marked={app.linked(row.space)} shown={show?.space === row.space ? show.n : undefined} several={several} />)
         : <Row name="Spaces" title={none ? "You have no spaces yet" : missing ? "Your spaces couldn't be read" : "Reading your spaces…"} actions={page && <Button size="sm" onClick={() => app.openDashboard()}>Open dashboard<Icon icon={ArrowUpRight01Icon} /></Button>}>{none ? known ? "Make one in the dashboard, then choose Refresh." : app.whoGives() : missing && "Choose Refresh to try again."}</Row>}
     </Group>
@@ -205,26 +206,30 @@ function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeS
   // What puts the connections to the agent apps right is for the whole computer, and the row it was pressed on shows it as well.
   const own = useOperation(spaceKey(space)), computer = useOperation("fix"), operation = own ?? (fix?.action === "connectors" && progressing(computer) ? computer : undefined);
   const { questions: { [space]: question }, notes: { [space]: note } } = useStore(app.spaces), settle = useStore(app.fixes).all[space], approvals = useStore(app.approvals).all;
-  const provider = canonicalProvider(row.provider ?? COTAL_CLOUD_IDP), asks = question || settle?.asking;
+  const provider = canonicalProvider(row.provider ?? COTAL_CLOUD_IDP), asks = question || settle?.asking, running = progressing(operation);
   const act = () => {
     if (fix?.action === "sign-in") app.signIn(provider);
     else if (fix?.action === "apps") app.open("apps");
     else void app.spaces.fix(row);
   };
-  const actions = asks ? null : group === "other" && !fix ? <Button size="sm" variant="outline" aria-label={`Add ${label}`} onClick={() => void app.spaces.add(row)}>Add</Button> : (
-    <>
-      {fix && !(led === "apps" && fix.action === "apps") && <Button size="sm" variant={led || fix.action === "check" ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>}
-      {group === "using" && fix?.action !== "remove" && <Button size="sm" variant="ghost" aria-label={`Remove ${label}`} onClick={() => void app.spaces.askRemove(row)}>Remove</Button>}
-    </>
-  );
+  // The switch goes where the person put it, and back when that is stopped. A row that nobody can say on or off of has none, and neither has
+  // one with a question open: the question's own buttons answer that.
+  const turning = running ? operation!.turns : undefined, on = turning ? turning === "on" === (operation!.state === "running") : group === "using", switched = !asks && (turning !== undefined || group === "using" || group === "other" && !fix);
+  const busy = running && (operation!.state === "stopping" || turning === undefined || turning === "off" && operation!.way === "leave");
+  const actions = !asks && fix && !(switched && fix.action === "remove") && !(led === "apps" && fix.action === "apps")
+    && <Button size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;
+  // While the space connects, the service says how far it is, and that says more than that something runs.
+  const shownAs = running && turning === "on" && operation!.state === "running" && word === "Reconnecting" ? { ...operation!, label: text, line: undefined } : operation;
   const below = question?.kind === "move" ? <Ask lead={question.lead} confirm="Move to this account" harmless onConfirm={() => void app.spaces.move(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
-    : question?.kind === "add" ? <Ask lead={question.lead} confirm="Add" harmless onConfirm={() => void app.spaces.addAgain(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
-    : question ? <Ask lead={question.lead} confirm="Remove" onConfirm={() => void app.spaces.remove(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
+    : question?.kind === "add" ? <Ask lead={question.lead} confirm="Turn on" harmless onConfirm={() => void app.spaces.addAgain(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
+    : question ? <Ask lead={question.lead} confirm="Turn off" onConfirm={() => void app.spaces.remove(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
     : settle?.asking ? <FixQuestion fix={settle} space={space} />
-    : operation && operation.state !== "failed" && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined;
+    : running && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined;
   return (
-    <Row name={label} title={kind === "Space" ? label : <>{label} <span className="font-normal text-muted-foreground">{kind}</span></>} media={<Mark tone={group === "other" ? "off" : toneOf(word)} />} operation={operation} provider={provider} space={space} marked={marked} shown={shown} actions={actions} below={below}>
-      {text}{row.note && <span className="block">{row.note}</span>}{note && group !== "other" && <span className="block">{note}</span>}{several && row.provider && <span className="block text-xs">{hostOf(row.provider)}</span>}
+    <Row name={label} title={kind === "Space" ? label : <>{label} <span className="font-normal text-muted-foreground">{kind}</span></>} media={row.since !== undefined && !operation ? <Spinner className="text-waiting" /> : <Mark tone={turning ? "waiting" : group === "other" ? "off" : toneOf(word)} />} operation={shownAs} provider={provider} space={space} marked={marked} shown={shown} actions={actions} below={below}
+      control={switched && <Switch label={`Use ${label} on this computer`} on={on} busy={busy} onChange={next => app.spaces.turn(row, next)} />}>
+      {text}{row.since !== undefined && <> <Elapsed since={row.since} /></>}{row.retryAt !== undefined && <> <NextTry at={row.retryAt} /></>}
+      {row.note && <span className="block">{row.note}</span>}{note && group !== "other" && <span className="block">{note}</span>}{several && row.provider && <span className="block text-xs">{hostOf(row.provider)}</span>}
     </Row>
   );
 }

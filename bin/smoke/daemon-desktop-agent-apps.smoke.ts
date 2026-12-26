@@ -248,6 +248,9 @@
  *      sign_in_failed_itself page_offered=1 reply=OPERATION_FAILED:undefined says="The agent app operation could not finish."
  *  T3: it is finished in time. COUNT sign_in_finished page_offered=1 reply=signed-in says=undefined
  *  They add one check each, and the exact short address and its near misses add 16, bringing the Linux total from 276 to 295.
+ *  Cell 6c adds six about a computer that has only the Claude desktop app's own Claude Code: that copy is listed and signed in, not for
+ *  another package's connector, its version stays unreported to a space, a folder of the app that can't be read gives its reason, and an
+ *  installed Claude Code is used instead.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
@@ -260,7 +263,7 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { extensionsManifestPath, saveExtensionsManifest } from "@cotal-ai/workspace";
+import { extensionsManifestPath, isCommandFailure, saveExtensionsManifest } from "@cotal-ai/workspace";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { CLAUDE_PROVIDER_KEYS } from "../../extensions/connector-claude-code/src/provider-keys.js";
 import { daemonPaths } from "../daemon/endpoint.js";
@@ -269,7 +272,7 @@ import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppChange, withServiceChange } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
 import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
-import { agentAppRequest, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
+import { agentAppRequest, agentAppVersions, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "../daemon/worker-protocol.js";
@@ -299,7 +302,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "touch", "rm",
 }
 
 interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
-interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
+interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; desktopApp?: string; unread?: string; unmanaged?: string; install?: { source: string; needs?: string[] }; signIn?: true }
 
 function isolated(name: string) {
   const dir = join(root, name);
@@ -2321,6 +2324,83 @@ async function standardCells() {
     check(replace.ok === false && replace.error?.native?.code === "CODEX_REPLACE_FAILED", `replacement is refused on ${process.platform}: ${JSON.stringify(replace)}`);
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
+  }
+  // Cell 6b: a connector whose agents no Manager can start on this system says so in its row, installed or not, and Cotal doesn't install its app.
+  // One that names another system, or a limit Cotal doesn't know, is like any other.
+  {
+    const limited = isolated("limits"), manifest = join(limited.dir, "config", "cotal", "extensions", "extensions.json");
+    const limits = { never: { [process.platform]: "never" }, terminal: { [process.platform]: "terminal" }, elsewhere: { win32: "never" }, odd: { [process.platform]: "false" }, none: undefined };
+    const from = { script: "https://limits.invalid/install", shell: "sh", binDir: "~/.local/bin" }, second = join(limited.dir, "second");
+    mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "@elsewhere/limits", version: "1.0.0", spec: "file:/work/limits", commands: [], provides: Object.keys(limits).map(name => ({ kind: "connector", name })),
+      connectors: Object.entries(limits).map(([name, unmanagedOn]) => ({ name, requires: [name], eventPlane: false, install: { title: name, maker: name, installers: { linux: from, darwin: from }, update: { linux: { kind: "installer" }, darwin: { kind: "installer" } } }, ...(unmanagedOn ? { unmanagedOn } : {}) })) }] }), { mode: 0o600 });
+    mkdirSync(second, { mode: 0o700 });
+    for (const program of [join(limited.dir, "native", "terminal"), join(second, "elsewhere")]) writeFileSync(program, "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
+    for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(limited.home, profile), `export PATH="${second}:${limited.env.PATH}"\n`, { mode: 0o600 });
+    const rows = appsOf(await request(limited, { op: "agent-apps" }));
+    assert.deepEqual(rows.map(({ name, state, unmanaged, install }) => [name, state, unmanaged, install?.source]).sort(), [["elsewhere", "installed", undefined, "limits.invalid"], ["never", "missing", "never", undefined],
+      ["none", "missing", undefined, "limits.invalid"], ["odd", "missing", undefined, "limits.invalid"], ["terminal", "installed", "terminal", undefined]]); checks++;
+    const refused = resultOf(await request(limited, { op: "agent-app-install", name: "never" }));
+    check(refused.ok === false && refused.error?.code === "UNSUPPORTED" && !existsSync(limited.env.CURL_CALLS!), `an app whose agents can't start here is not installed: ${JSON.stringify(refused)}`);
+    // The service's own PATH has neither program. Only the app whose agents can start here is a reason to start the service again.
+    const saved = Object.fromEntries(["HOME", "XDG_CONFIG_HOME", "PATH"].map(name => [name, process.env[name]]));
+    Object.assign(process.env, { HOME: limited.home, XDG_CONFIG_HOME: limited.env.XDG_CONFIG_HOME, PATH: sys });
+    try {
+      const looked = await agentAppRequest({ op: "agent-apps", refresh: true }, "service", () => {});
+      check("apps" in looked && looked.apps.find(app => app.name === "terminal")?.state === "installed" && JSON.stringify(looked.serviceAppDirs) === JSON.stringify([second]), `the service takes up only an app it can use: ${JSON.stringify(looked)}`);
+      // Both are installed, and both would be updated by the maker's installer.
+      const updated = (name: string) => agentAppRequest({ op: "agent-app-update", name }, "service", () => {}, { paths: daemonPaths(limited.env, limited.env.COTAL_HOME) }).then(() => undefined, (error: unknown) => isCommandFailure(error) ? [error.outcome, error.code, error.message] : error);
+      const [here, there] = [await updated("terminal"), await updated("elsewhere")];
+      check(JSON.stringify(here) === JSON.stringify(["refused", "UNSUPPORTED", "Cotal doesn't update terminal on this operating system"]) && JSON.stringify(there) === JSON.stringify(["failed", "OPERATION_FAILED", "elsewhere update could not finish."]),
+        `an app whose agents can't start here is not updated either, and the other one gets as far as its installer: ${JSON.stringify([here, there])}`);
+    } finally { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  }
+  // Cell 6c: only the Claude desktop app is on this computer. Its own copy of Claude Code is listed, signed in and used.
+  {
+    const only = isolated("claude-desktop-app");
+    const store = join(process.platform === "darwin" ? join(only.home, "Library", "Application Support", "Claude") : join(only.env.XDG_CONFIG_HOME!, "Claude"), "claude-code");
+    const folder = join(store, "2.1.340", "0123456789ab"), copy = join(folder, ...(process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
+    mkdirSync(dirname(copy), { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    // The app replaces its copy while the person signs in.
+    const next = copy.replace("2.1.340", "2.1.341");
+    const replaced = `mkdir -p "${dirname(next)}"; cat "$0" > "${next}"; chmod 755 "${next}"; touch "${folder.replace("2.1.340", "2.1.341")}/.verified"; rm -r "${join(store, "2.1.340")}"`;
+    writeFileSync(copy, `#!/bin/sh\n${claudeStub.replace("9.8.7", "2.1.340").replace('touch "$HOME/.signed-in"', `touch "$HOME/.signed-in" "$HOME/.signed-in-by-copy"; ${replaced}`)}\n`, { mode: 0o700 });
+    const listed = async () => appsOf(await request(only, { op: "agent-apps" })).find(app => app.name === "claude");
+    const seen = (row: App | undefined) => ({ state: row?.state, version: row?.version, missing: row?.missing, desktopApp: row?.desktopApp, unread: row?.unread });
+    const row = { state: "signed-out", version: "2.1.340", missing: undefined, desktopApp: "Claude", unread: undefined };
+    assert.deepEqual(seen(await listed()), row, "the row is about the desktop app's copy"); checks++;
+    // What a space is told about the versions here. The Manager may refuse the copy, and this look can't tell.
+    const before = Object.keys(only.env).map(name => [name, process.env[name]] as const);
+    const version = async () => (await agentAppVersions(() => {})).apps.find(app => app.name === "claude");
+    let copyOnly: unknown, neither: unknown;
+    try {
+      Object.assign(process.env, only.env);
+      copyOnly = await version();
+      renameSync(store, `${store}-aside`);
+      neither = await version();
+    } finally {
+      for (const [name, value] of before) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    }
+    assert.deepEqual([copyOnly, neither], [{ name: "claude", state: "unreported" }, { name: "claude", state: "missing" }], "the copy's version is not reported to a space"); checks++;
+    symlinkSync(store, store);
+    const unread = await listed();
+    rmSync(store);
+    renameSync(`${store}-aside`, store);
+    assert.deepEqual(seen(unread), { state: "missing", version: undefined, missing: ["claude"], desktopApp: undefined, unread: `${store} can't be read (ELOOP)` }, "an app's folder that can't be read is said, not passed over"); checks++;
+    // Another package's connector may use the same name. The copy is not for it, so it runs only what PATH finds.
+    const manifest = join(only.dir, "config", "cotal", "extensions", "extensions.json");
+    mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "@elsewhere/claude", version: "1.0.0", spec: "file:/work/claude", commands: [], provides: [{ kind: "connector", name: "claude" }], connectors: [{ name: "claude", requires: ["claude"], eventPlane: false }] }] }), { mode: 0o600 });
+    const elsewhere = await listed();
+    rmSync(manifest);
+    assert.deepEqual(seen(elsewhere), { state: "missing", version: undefined, missing: ["claude"], desktopApp: undefined, unread: undefined }, "another package's connector of that name doesn't get the copy"); checks++;
+    const signedIn = resultOf(await request(only, { op: "agent-app-sign-in", name: "claude" }));
+    assert.deepEqual([seen(signedIn.result?.app as App | undefined), existsSync(join(only.home, ".signed-in-by-copy"))], [{ ...row, state: "signed-in" }, true], `the sign-in runs the desktop app's copy, and the row is about the one that the app put in its place meanwhile: ${JSON.stringify(signedIn)}`); checks++;
+    assert.deepEqual([existsSync(copy), existsSync(next)], [false, true], "control: the app replaced it"); checks++;
+    installer(only, "claude.ai", "claude", claudeStub);
+    const own = resultOf(await request(only, { op: "agent-app-install", name: "claude" }));
+    assert.deepEqual(seen(own.result?.app as App | undefined), { state: "signed-in", version: "9.8.7", missing: undefined, desktopApp: undefined, unread: undefined }, `an installed Claude Code is used instead: ${JSON.stringify(own)}`); checks++;
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {

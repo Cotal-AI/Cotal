@@ -3,14 +3,13 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, posix, win32 } from "node:path";
-import { CommandFailure, windowsAccountPath } from "@cotal-ai/workspace";
+import { CommandFailure, fullWindowsPath, windowsAccountPath } from "@cotal-ai/workspace";
 import { serviceAgentAppBinDirs } from "./desktop-agent-apps.js";
 
 type PathGrammar = Pick<typeof posix, "delimiter" | "isAbsolute">;
 
-/** Windows' PATH. Node calls `\\apps` absolute too, but it names a folder on whichever drive the process happens to run on.
- *  A full path starts with its drive or with a share. */
-export const WINDOWS_PATH: PathGrammar = { delimiter: win32.delimiter, isAbsolute: (entry) => /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/])/i.test(entry) };
+/** Windows' PATH. */
+export const WINDOWS_PATH: PathGrammar = { delimiter: win32.delimiter, isAbsolute: fullWindowsPath };
 
 /** The invocation's own `PATH`, pinned absolute. A relative or empty entry would resolve against
  *  whichever directory the unit happens to start in, so it refuses instead. */

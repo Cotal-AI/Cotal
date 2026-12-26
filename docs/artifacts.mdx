@@ -71,7 +71,9 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
 
 An agent calls the endpoint only when its credential carries the capability token `artifacts`.
 No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent
-without it is refused by the broker before any request reaches the daemon.
+without it is refused by the broker before any request reaches the daemon. Where the endpoint is not
+served, `cotal_artifact_send`, `cotal_artifact_fetch` and the artifact functions of `@cotal-ai/core` end
+after ten seconds with `no file service answered in this space`.
 
 ## Sharing a file
 
@@ -107,8 +109,8 @@ In `@cotal-ai/core`, `putArtifact`, `multicastWithAck` and `confirmAttach` are t
 
 If the upload fails, the tool stops before posting. If the upload succeeds and the post has no receipt,
 check the channel before sending again. If the broker stored the post but confirmation fails, the tool
-reports the sequence and the error. The tool never sends a second post on its own. An upload that stays
-unattached expires.
+reports the sequence and the error, and says not to send it again. The tool never sends a second post
+on its own. An upload that stays unattached expires.
 
 ## Reading
 

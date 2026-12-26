@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { isAbsolute, join, resolve } from "node:path";
 import { userJcodeHome } from "@1jehuang/jcode-sdk";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type OnceSeat } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv, materializeStackSkills } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv, linkSkills, skillsEnv } from "@cotal-ai/connector-core";
 import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
 import { assertJcodeNode } from "./node-floor.js";
 import { discardOnceReceipt, retireOnceTree } from "./private-lifecycle.js";
@@ -43,6 +43,8 @@ const HOST_ARGS = FROM_BUILD ? [HOST_ENTRY] : ["--import", import.meta.resolve("
 
 export { listJcodeModels } from "./model-catalog.js";
 
+const ON_WINDOWS = "jcode connector is not supported on Windows — Jcode's released Harness API bridge is a Unix-socket surface";
+
 /**
  * Jcode's stable Harness API is the supported integration seam: the host creates one private
  * `JcodeClient.launch()` instance and drives its one session. The managed JCODE_HOME also contains
@@ -60,9 +62,10 @@ export const jcodeConnector: Connector = {
     installers: {
       darwin: { script: "https://jcode.sh/install", shell: "bash", binDir: "~/.local/bin" },
       linux: { script: "https://jcode.sh/install", shell: "bash", binDir: "~/.local/bin" },
-      win32: { script: "https://jcode.sh/install.ps1", binDir: "%LOCALAPPDATA%\\jcode\\bin" },
     },
   },
+  unmanagedOn: { win32: "never" },
+  launchUnavailable: () => process.platform === "win32" ? ON_WINDOWS : undefined,
   // Jcode may download model material, bring up its MCP bridge, then run a provider-backed
   // cotal_orientation turn before it joins. A generic 30s presence window is therefore not a
   // verdict for this connector; keep the manager's wait bounded but long enough for that required
@@ -97,8 +100,7 @@ export const jcodeConnector: Connector = {
 
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
-    if (process.platform === "win32")
-      throw new Error("jcode connector is not supported on Windows — Jcode's released Harness API bridge is a Unix-socket surface");
+    if (process.platform === "win32") throw new Error(ON_WINDOWS);
     // buildLaunch spawns process.execPath on dist/host.js (lines 38-41, 204-205), which links node:sqlite.
     assertJcodeNode();
     if (opts.continueSession)
@@ -130,7 +132,7 @@ export const jcodeConnector: Connector = {
       ...launchEnv({ envAllow: opts.envAllow }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
-      ...nameEnv(opts),
+      ...nameEnv(opts), ...skillsEnv(opts.skills),
       COTAL_JCODE_HOME: opts.workspaceRoot ?? process.cwd(),
     };
     if (opts.resolvedBinaries?.jcode) env.COTAL_JCODE_BIN = opts.resolvedBinaries.jcode;
@@ -197,14 +199,13 @@ export const jcodeConnector: Connector = {
 
     // Jcode reads its skills from `<JCODE_HOME>/skills` and takes no flag or config key for another
     // folder. This seat's JCODE_HOME is the private home this connector derives (`jcodeSeatHome`,
-    // under the workspace's own `.cotal/jcode`), never the person's own, so the stack is
-    // materialized there as links to the shipped folders. The home is keyed by space and seat name
-    // and outlives one launch, so every launch goes through the call: a relaunch after an upgrade
-    // re-points the links it made and leaves no second entry, a launch that names no stack takes
-    // away the links an earlier launch left and makes no folder, and anything else already at one
+    // under the workspace's own `.cotal/jcode`), never the person's own, so the chosen
+    // skills are links there to Cotal's stored copies. The home is keyed by space and seat name
+    // and outlives one launch, so every launch with a skill list goes through the call: it takes away the links an
+    // earlier launch left for skills this agent does not have, and anything else already at one
     // of those names refuses the launch instead of being followed or replaced.
     if (opts.validateOnly) return { command: "", args: [] };
-    materializeStackSkills("jcode", join(seatHome, "skills"), opts.stacks ?? []);
+    if (opts.skills) linkSkills("jcode", join(seatHome, "skills"), opts.skills.view);
     // Creds, broker URL and the control token ride a 0600 file written after every refusal above.
     // Its directory is a launch artifact the launcher removes once the child has exited. The control
     // endpoint is minted here too, after every refusal, because minting makes its socket directory.

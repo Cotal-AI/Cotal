@@ -7,6 +7,7 @@ import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type S
 import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
+import { watchJcodeSkills } from "./seat-skills.js";
 import { jcodeForkSource } from "./fork-source.js";
 import { forkJcodeSession, markJcodeForkBriefed, type JcodeFork } from "./session-fork.js";
 import { activeModelRoute, describeRoute, effectiveProvider } from "./route-identity.js";
@@ -159,6 +160,7 @@ export async function runJcodeHost(): Promise<void> {
   // Jcode gets its home by real path: from 1.1 a shell command loads the project's saved environment
   // through JCODE_HOME and fails if any part of that path is a symlink. The alias names only sockets.
   const jcodeHome = realpathSync(home);
+  const skills = watchJcodeSkills(jcodeHome, hostState);
   /** Only after a verified stop: nothing of this lifecycle can read the seat's credential copies any
    *  more, and the next launch mirrors them afresh (#5641). The home itself stays for its resume record. */
   const removeCredentials = (): void => {
@@ -187,7 +189,7 @@ export async function runJcodeHost(): Promise<void> {
   let runOwnerTurn: ((turn: AgentTurn) => Promise<void>) | undefined;
   // Bound once drive exists: a model switch that released the session drives what waited for it.
   let switchReleased: (() => void) | undefined;
-  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.(), cwd) });
+  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.(), cwd, () => skills?.beforeTurn()) });
   const relayServer = await startRelay(agent, config, relay, { COTAL_WORKSPACE_ROOT, COTAL_SEAT_CWD });
   writeMcpConfig(home, relay, config);
 
@@ -558,6 +560,7 @@ export async function runJcodeHost(): Promise<void> {
   const shutdown = async (code = 0, signal?: "SIGINT" | "SIGTERM" | "SIGHUP"): Promise<void> => {
     if (hostState.stopping) return;
     hostState.stopping = true;
+    skills?.stop();
     // The private tree goes first for every seat, right after the TUI that would restart it. A
     // runtime stop SIGTERMs the seat and SIGKILLs it after a short grace, and the event drain or the
     // broker close can use that whole grace. What this misses, its manager's retireAfterExit finds.
@@ -728,6 +731,7 @@ export async function runJcodeHost(): Promise<void> {
     sessionBusy,
     publishInboundHealth,
     finishHostIdleTurn,
+    beforeTurn: skills && (() => skills.beforeTurn()),
   });
   runOwnerTurn = ownerTurn;
   switchReleased = () => {
@@ -1021,6 +1025,7 @@ export async function runJcodeHost(): Promise<void> {
       return turn;
     };
     const proveReadiness = async (): Promise<void> => {
+      if (skills) await skills.settle();
       // Prove on the orientation call itself; do not wait for this turn to end (#1440).
       const firstTurn = runReadinessTurn();
       await Promise.race([orientationObserved, firstTurn]);
@@ -1097,6 +1102,7 @@ export async function runJcodeHost(): Promise<void> {
     // proof turn must look idle, or the first mesh DM never drives.
     watchClient(hostState.client);
     hostState.turnActive = readinessTurnOpen;
+    skills?.start();
     await agent.start();
     // A readiness proof may join on tool_done while its native turn is still open. Binding there
     // would publish the pre-join orientation tool records and merge the next requested turn into the
@@ -1144,6 +1150,7 @@ export async function runJcodeHost(): Promise<void> {
     // this drain, or the replacement never observes it (#1440 / #910).
     if (hasDriveWork()) await drive();
   } catch (error) {
+    skills?.stop();
     // A shutdown requested mid-startup closes the client and rejects whatever startup step was in
     // flight. That is the shutdown completing, not a startup failure: let its teardown own the
     // process exit code instead of racing it to process.exit with a failure report.

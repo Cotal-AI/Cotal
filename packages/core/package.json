@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/core",
   "description": "The Cotal protocol: endpoint, subjects, message types, the NATS client layer, and the extension contracts.",
-  "version": "0.234.0",
+  "version": "0.235.0",
   "license": "Apache-2.0",
   "keywords": [
     "cotal",
@@ -71,6 +71,14 @@
     "./advisory-lock": {
       "types": "./dist/advisory-lock.d.ts",
       "import": "./dist/advisory-lock.js"
+    },
+    "./agent-selection": {
+      "types": "./dist/agent-selection.d.ts",
+      "import": "./dist/agent-selection.js"
+    },
+    "./skill-package": {
+      "types": "./dist/skill-package.d.ts",
+      "import": "./dist/skill-package.js"
     },
     "./seat-store": {
       "types": "./dist/seat-store.d.ts",

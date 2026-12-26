@@ -2,6 +2,7 @@ import { rejectionText } from "@cotal-ai/core";
 import type { AttachSession } from "@cotal-ai/core";
 import Headless from "@xterm/headless";
 import type { Manager } from "./manager.js";
+import { goneAppCopy } from "./harness-resolution.js";
 import { exitProof, pollProvedExit, watchProvedExit } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -68,8 +69,9 @@ export class ReadinessWait {
    *  exit either races presence-vs-backstop only.
    *  A launch that waits for the operator at `opts.operator`, a screen its connector names, is ready once a
    *  process this runtime owns has run for {@link OPERATOR_READINESS_MS} without exiting. An uncertain verdict
-   *  says whether a process this runtime owns is still running. */
-  async awaitReadiness(a: ManagedAgent, readinessTimeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number; operator?: string } = {}): Promise<{ ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string }> {
+   *  says whether a process this runtime owns is still running. `opts.appCopy` is the program inside the Claude
+   *  app that this launch runs, and an exit says when it is gone ({@link goneAppCopy}). */
+  async awaitReadiness(a: ManagedAgent, readinessTimeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number; operator?: string; appCopy?: string } = {}): Promise<{ ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string }> {
     let session: AttachSession | undefined;
     try {
       session = a.handle.attach();
@@ -175,7 +177,7 @@ export class ReadinessWait {
           // A runtime's text can carry a lone surrogate, which is not I-JSON, and the failed terminal
           // this detail becomes is refused with it.
           exitDetail = exitDetail.replace(/\p{Cs}/gu, "\uFFFD");
-          finish({ ok: false, detail: `${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail}` });
+          finish({ ok: false, detail: `${goneAppCopy(opts.appCopy)}${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail}` });
         })();
       };
       // A process this runtime owns reports its own exit, so one still running here is running.

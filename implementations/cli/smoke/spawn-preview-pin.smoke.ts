@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
@@ -37,7 +37,7 @@ const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 type Envelope = {
   outcome?: string;
   target?: { space?: string; path?: string };
-  result?: { kind?: string; persona?: { source?: string }; requested?: { instanceId?: string | null; source?: string; restarts?: number; restartWindowMs?: number }; cwd?: string; allocated?: boolean; launched?: boolean };
+  result?: { kind?: string; persona?: { source?: string }; requested?: { instanceId?: string | null; source?: string; restarts?: number; restartWindowMs?: number }; cwd?: string; allocated?: boolean; launched?: boolean; skills?: { package: string }[]; operatingModel?: { use: string; role: string } };
   error?: { code?: string; message?: string; remedy?: string };
 };
 
@@ -200,6 +200,14 @@ try {
   writeFileSync(policyFile, JSON.stringify({ modelPolicy: { reviewer: { models: ["allowed-model"] } } }));
   const allowedModel = preview([...file, "--model", "allowed-model"]);
   check.deepEqual([allowedModel.status, allowedModel.envelope.result?.kind, allowedModel.envelope.result?.launched], [0, "direct-launch-preview", false]);
+  const skillPersona = join(root, "project", "sample.md");
+  const definition = readFileSync(skillPersona, "utf8");
+  writeFileSync(skillPersona, definition.replace("role: reviewer", "role: reviewer\nstacks: [coding]\nskills: [general-skills]\noperatingModel: { use: alone-with-notes, role: agent, values: { person: Ada, notes: notes.md, goal: Review } }"));
+  const skillPreview = preview([...file, "--model", "allowed-model"]);
+  check.equal(skillPreview.status, 0, JSON.stringify(skillPreview.envelope));
+  check.equal(skillPreview.envelope.result?.skills?.filter((skill) => skill.package === "coding").length, 17);
+  check.deepEqual(skillPreview.envelope.result?.operatingModel, { use: "alone-with-notes", role: "agent" });
+  writeFileSync(skillPersona, definition);
 
   await killAndAwaitExit(broker);
   releaseBroker();

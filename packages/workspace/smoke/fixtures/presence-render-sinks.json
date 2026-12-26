@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1295,
+    "total": 1299,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 26,
-    "non-render/control": 1049
+    "non-render/control": 1053
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -9100,6 +9100,34 @@
       "anchor": "r.state = { status: \"unknown\", final: true }",
       "class": "non-render/control",
       "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
+    },
+    {
+      "path": "extensions/connector-core/src/skill-sync.ts",
+      "kind": "status-token",
+      "anchor": "(!this.harness.idle()) return this.report(view, \"waiting\", { skills: this.last });\n    try { await this.h",
+      "class": "non-render/control",
+      "rationale": "A state of the skill report a connector writes ('waiting': the change waits for the turn to end), not a presence state; nothing renders it as presence."
+    },
+    {
+      "path": "extensions/connector-core/src/skill-sync.ts",
+      "kind": "status-token",
+      "anchor": "instanceof SkillsBusy) return this.report(view, \"waiting\", { skills: this.last });\n      this.settledRevi",
+      "class": "non-render/control",
+      "rationale": "A state of the skill report a connector writes ('waiting': the change waits for the turn to end), not a presence state; nothing renders it as presence."
+    },
+    {
+      "path": "extensions/connector-core/src/skill-sync.ts",
+      "kind": "status-token",
+      "anchor": "tten.\n    if (state === \"waiting\" && this.written === JSO",
+      "class": "non-render/control",
+      "rationale": "A state of the skill report a connector writes ('waiting': the change waits for the turn to end), not a presence state; nothing renders it as presence."
+    },
+    {
+      "path": "implementations/cli/src/commands/agent-selection.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\"",
+      "class": "non-render/control",
+      "rationale": "A state of the skill report the selection command reads ('waiting': the change waits for the turn to end), not a presence state."
     },
     {
       "path": "implementations/cli/src/commands/update-linux-package.ts",

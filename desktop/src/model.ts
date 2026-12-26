@@ -1,5 +1,5 @@
-import { agentAppFailure, SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED } from "../../bin/daemon/account-state.js";
-import { ROW_COPY, ROW_STATE, sharingCopy, type SurfaceCause } from "./surface-copy.js";
+import { agentAppFailure, SPACE_ACCESS_UNCONFIRMED } from "../../bin/daemon/account-state.js";
+import { connectingCopy, ROW_COPY, type SurfaceCause } from "./surface-copy.js";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type LogoutMode = "ordinary" | "local" | "local-only";
@@ -51,139 +51,106 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; provider?: string | null; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string }; exitsInARow?: number; unitUnconfirmedSince?: number }
+export interface ComputerSpace { space: string; provider?: string | null; desired: boolean; observed: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
 export const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 export function networkState(observed: string): "offline" | "unreachable" | undefined {
   return observed === "offline" || observed === "unreachable" ? observed : undefined;
 }
-export interface SpaceRowRefusal { text: string; action: "ask-again" | "recover" | "sign-in" | "apps" | "check" | "remove" | "restart-service" | "fix" | "connectors" | "start"; label: string }
-const APPROVAL_EXPIRED = "The request to approve this computer's background service expired.";
-const APPROVAL_DECLINED = "The space owner declined the request to approve this computer's background service.";
-const ASK_AGAIN = "Ask again";
-const REGISTER_AGAIN = "Register again";
-const APPROVAL_FAILURES: Record<string, readonly [code: string, text: string]> = {
-  unconfirmed: ["OPERATION_UNKNOWN", "The space did not confirm the request."],
-  "not-signed-in": ["NOT_SIGNED_IN", "This computer is not signed in."],
-  "credential-expired": ["CREDENTIAL_EXPIRED", "Your saved sign-in has expired."],
-  "not-user-auth": ["CREDENTIAL_EXPIRED", "The space doesn't accept your saved sign-in."],
-  "not-registered": ["OPERATION_FAILED", "This space is not registered on this computer."],
-  "local-state-error": ["OPERATION_FAILED", "The background service could not save its request."],
-  "unsupported-by-space": ["OPERATION_FAILED", "This space does not support background service approval."],
-  conflict: ["OPERATION_FAILED", "This computer's registration in this space doesn't match this account."],
-  "account-mismatch": ["OPERATION_FAILED", "This computer's registration in this space doesn't match this account."],
-  "permission-denied": ["OPERATION_FAILED", "This account cannot request approval in this space."],
-  "rate-limited": ["OPERATION_FAILED", "The space takes no more requests for now. Try again in a few minutes."],
-};
-/** Why the space's owner couldn't be asked. */
-export function approvalFailure(reason: string): DaemonRefusal {
-  const [code, text] = Object.hasOwn(APPROVAL_FAILURES, reason) ? APPROVAL_FAILURES[reason]! : ["OPERATION_FAILED", ""];
-  return new DaemonRefusal(code, text);
-}
-export function closedApproval(row: ComputerSpace): boolean {
-  return row.lastRefusal === "proposal-expired" || row.lastRefusal === "proposal-refused";
-}
-/** A closed approval needs the person. The approval is optional, so beside a working agent host the row says the space is connected. */
-export function closedApprovalView(row: ComputerSpace, ready: boolean, fix: SpaceRowRefusal): { word: SurfaceWord; text: string; fix: SpaceRowRefusal } {
-  const works = ready && row.observed === "connected" && fix.action === "ask-again";
-  return { word: "Needs you", text: works ? `Connected. ${fix.text}` : fix.text, fix };
-}
-export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean {
-  return Boolean(row?.lastRefusal) && row !== undefined && !(row.observed === "connected" && closedApproval(row));
-}
-/** The service is already trying again, so this row offers nothing to check. A lost connection names itself instead. */
-function keepsStopping(row: ComputerSpace): boolean {
-  return (row.exitsInARow ?? 0) >= 2 && row.desired && row.observed !== "removed on this computer" && !networkState(row.observed);
-}
-function startupRetryCopy(row: ComputerSpace): string | undefined {
-  if (keepsStopping(row)) return ROW_COPY.keepsStopping;
-  if (row.desired && (row.observed === "starting" || row.observed === "restarting")
-    && row.unitUnconfirmedSince !== undefined && Date.now() - row.unitUnconfirmedSince >= 120_000) return ROW_COPY.cantStartYet;
-}
+export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove" | "restart-service" | "fix" | "connectors" | "start"; label: string }
+/** What the service says of the agent host of one space. An older one says less. */
+export type Host = Readonly<Record<string, unknown>>;
+/** How a space stands: its word, its sentence, the one thing that helps, and what a clock beside the sentence counts from or to. */
+export interface SpaceView { word?: SurfaceWord; text: string; fix?: SpaceRowRefusal; network?: "offline" | "unreachable"; /** When this attempt to connect began. */ since?: number; /** When the service tries again by itself. */ retryAt?: number }
 const REMOVAL_COPY = {
-  running: "Removing this space…",
-  failed: { text: "Removing this space from this computer didn't finish.", action: "fix", label: "Finish removing" },
+  running: "Turning this space off…",
+  failed: { text: "Turning this space off didn't finish.", action: "fix", label: "Finish turning it off" },
 } as const;
-export const OLD_REGISTRATION: SpaceRowRefusal = { text: "This space's agent host can't start while an old registration of this computer is in the way.", action: "fix", label: "Remove old registration" };
-/** What a space row says about the refusal the background service saved, and the one action for it.
- *  The service's own sentence is never shown: it can name a sign-in address or a command. */
+const TAKEN = "This space is set up under another sign-in on this computer.";
+/** What stands between this computer and the space, whatever its agent host does. The service's own sentence is never shown: it can name a
+ *  sign-in address or a command. */
 export function spaceRowRefusal(row: ComputerSpace): (SpaceRowRefusal & { retrying?: true }) | undefined {
   const saved = row.lastRefusal ?? "";
-  const retrying = (text: string) => ({ text, action: "check", label: "Check again", retrying: true } as const);
   if (row.removalNeedsRepair || row.removal?.state === "failed") return REMOVAL_COPY.failed;
-  if (row.withdrawalNeeded) return { text: WITHDRAWAL_NEEDED, action: "remove", label: "Remove" };
+  if (row.withdrawalNeeded) return { text: ROW_COPY.oldRegistration, action: "remove", label: "Turn off" };
   if (row.observed === "local-state-error" && !row.desired) return { ...REMOVAL_COPY.failed, action: "remove" };
-  if (saved === SPAWN_SCOPE_REFUSAL) return { text: ROW_COPY.spaceOwnerMustAllow, action: "start", label: "Check again" };
-  if (row.hostingNeedsRepair) return OLD_REGISTRATION;
-  if (row.serviceIdentityNeedsRepair) return { text: row.serviceIdentityNeedsRepair === "unconfirmed"
-    ? "The space couldn't confirm the old registration is closed, so nothing changed."
-    : row.serviceIdentityNeedsRepair === "damaged" ? "This computer's registration in this space is damaged."
-    : "This computer's registration in this space was lost.", action: "fix", label: REGISTER_AGAIN };
-  if (row.observed === "reconnect-not-saved") return { text: ROW_STATE["reconnect-not-saved"]!.text, action: "fix", label: "Try again" };
-  if (row.custodyRecovery) return { text: "This space is set up under another sign-in on this computer.", action: "recover", label: "Move to this account" };
+  if (row.observed === "reconnect-not-saved") return { text: ROW_COPY.notSaved, action: "fix", label: "Try again" };
+  if (row.custodyRecovery) return { text: TAKEN, action: "recover", label: "Move to this account" };
   if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
-  if (!saved) return;
-  if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
-  if (saved === SPACE_ACCESS_UNCONFIRMED) return retrying(ROW_COPY.spaceAccessUnconfirmed);
-  if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
-  if (saved === "Manager is not answering") {
-    const text = startupRetryCopy(row);
-    return text ? { text, action: "remove", label: "Remove", retrying: true } : retrying(ROW_COPY.starting);
-  }
-  if (["unreachable", "account space is currently unavailable"].includes(saved)) return retrying(ROW_COPY.unreachable);
-  // A service from before this version doesn't connect a space while no agent app is installed.
-  if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
-  if (saved.startsWith("disconnect refused")) return retrying(ROW_COPY.removeRefused);
+  if (saved.startsWith("The local space connection is held by ")) return { text: `${TAKEN} Turn it off to use it with this one.`, action: "remove", label: "Turn off" };
+  if (saved.startsWith("disconnect refused")) return { text: ROW_COPY.removeRefused, action: "check", label: "Check again", retrying: true };
   if (saved.startsWith("local removal could not stop")) return { text: ROW_COPY.removeStopFailed, action: "check", label: "Check again" };
-  if (closedApproval(row)) return { text: saved === "proposal-expired" ? APPROVAL_EXPIRED : APPROVAL_DECLINED, action: "ask-again", label: ASK_AGAIN };
-  return { text: "Can't connect this space.", action: "start", label: "Try again" };
 }
-/** A start that has lasted this long is a failure, not a start. The daemon stops the child after the same bound. */
+/** Why a space could not even begin to connect here. The approval that an older service asked the space's owner for says nothing about it. */
+function notBegun({ lastRefusal = "", serviceIdentityNeedsRepair }: ComputerSpace): SpaceView | undefined {
+  const needs = (action: SpaceRowRefusal["action"], label: string, text: string): SpaceView => ({ word: "Needs you", text, fix: { action, label, text } });
+  if (serviceIdentityNeedsRepair) return needs("fix", "Register again", serviceIdentityNeedsRepair === "unconfirmed" ? "The space couldn't confirm the old registration is closed, so nothing changed."
+    : serviceIdentityNeedsRepair === "damaged" ? "This computer's registration in this space is damaged." : "This computer's registration in this space was lost.");
+  if (["not-signed-in", "credential-expired", "not-user-auth"].includes(lastRefusal)) return needs("sign-in", "Sign in", ROW_COPY.signIn);
+  if (["unreachable", "account space is currently unavailable"].includes(lastRefusal)) return { word: "Reconnecting", text: ROW_COPY.unreachable };
+  // A service from before this version doesn't connect a space while no agent app is installed.
+  if (lastRefusal === "no available application") return needs("apps", "Set up agent apps", "No agent app is installed.");
+  if (["", "Manager is not answering", SPACE_ACCESS_UNCONFIRMED, "proposal-expired", "proposal-refused"].includes(lastRefusal)) return undefined;
+  return needs("start", "Try again", "Can't connect to this space.");
+}
+const TRY_NOW: SpaceRowRefusal = { action: "start", label: "Try now", text: "" };
+const time = (value: unknown): number | undefined => { const at = typeof value === "string" ? Date.parse(value) : typeof value === "number" ? value : Number.NaN; return Number.isFinite(at) ? at : undefined; };
+/** A start that says nothing for this long is a failure, not a start. The service ends one of its own after the same bound. */
 const START_BOUND_MS = 90_000;
-/** Whether a Manager has outlasted the bound its start gets, for any reason but the network. The only evidence of a network
- *  cause is the Manager's own `connection` field. */
-export function startStuck(manager: { state?: unknown; observedAt?: unknown; connection?: unknown; accessObservation?: unknown }, now: number): boolean {
-  if (manager.state !== "starting" || manager.connection !== undefined || manager.accessObservation === SPACE_ACCESS_UNCONFIRMED) return false;
-  const startedAt = typeof manager.observedAt === "string" ? Date.parse(manager.observedAt) : Number.NaN;
-  return Number.isFinite(startedAt) && now - startedAt >= START_BOUND_MS;
+/** How long the system may take to confirm a start before the row says so. */
+const SLOW_SYSTEM_MS = 120_000;
+/** How the agent host of a space stands. This alone says whether agents can run there. */
+export function hostView(host: Host, now: number): SpaceView {
+  const needs = (action: SpaceRowRefusal["action"], label: string, text: string): SpaceView => ({ word: "Needs you", text, fix: { action, label, text } });
+  if (launchReady(host)) return { word: "Working", text: ROW_COPY.connected };
+  if (host.startupFailure === "manager-cleanup-repair-required") return needs("fix", "Remove old registration", "This space can't connect while an old registration of this computer is in the way.");
+  const { state, startupFailure } = host, retryAt = state === "restarting" ? time(host.nextTryAt) : undefined, waits = retryAt === undefined ? {} : { retryAt, fix: TRY_NOW };
+  const lost = (host.connection as { state?: unknown } | undefined)?.state;
+  if (lost === "offline") return { word: "Reconnecting", text: retryAt === undefined ? ROW_COPY.offline : "No internet connection.", network: "offline", ...waits };
+  if (lost !== undefined) return { word: "Reconnecting", text: retryAt === undefined ? ROW_COPY.unreachable : "Can't reach this space.", network: "unreachable", ...waits };
+  const apps = appsNeeded(host);
+  if (apps) return apps;
+  if (state === "starting" || state === "restarting") {
+    const failed = Number(host.exitsInARow) || 0, startup = host.startup as { step?: unknown; done?: unknown; total?: unknown; startedAt?: unknown } | undefined, repair = host.startupPhase as { startedAt?: unknown } | undefined;
+    if (retryAt !== undefined) return { word: "Reconnecting", text: failed >= 2 ? `Connecting stopped ${failed} times.` : startupFailure === "space-unavailable" ? "The space didn't answer." : "It didn't connect.", ...waits };
+    if (host.accessObservation === SPACE_ACCESS_UNCONFIRMED) return { word: "Reconnecting", text: ROW_COPY.spaceAccessUnconfirmed };
+    const slow = time(host.unitUnconfirmedSince), quiet = time(host.observedAt);
+    if (slow !== undefined && now - slow >= SLOW_SYSTEM_MS) return { word: "Reconnecting", text: ROW_COPY.slowSystem, since: slow };
+    if (state === "starting" && startup === undefined && repair === undefined && quiet !== undefined && now - quiet >= START_BOUND_MS) return needs("start", "Try again", ROW_COPY.silent);
+    const since = time(repair?.startedAt) ?? time(startup?.startedAt);
+    return { word: "Reconnecting", text: connectingCopy(repair ? "apps" : startup?.step, startup?.done, startup?.total, failed > 0), ...(since === undefined ? {} : { since }) };
+  }
+  // It runs. What it leaves out only keeps this window from saying that agents can start.
+  if (state === "answering") { const text = Array.isArray(host.connectors) ? ROW_COPY.unnamedHost : ROW_COPY.unsaidApps; return { word: "Reconnecting", text, fix: { action: "check", label: "Check again", text } }; }
+  if (state === "stopping") return { word: "Reconnecting", text: ROW_COPY.stopping };
+  if (host.lastRefusal === SPAWN_SCOPE_REFUSAL) return needs("start", "Check again", ROW_COPY.spaceOwnerMustAllow);
+  switch (startupFailure) {
+    case "sign-in-required": return needs("sign-in", "Sign in", ROW_COPY.signIn);
+    case "connector-setup-failed": case "connector-generation-mismatch": return needs("connectors", "Set up agent apps again", "Cotal couldn't set up the connections to your agent apps.");
+    case "service-manager-silent": return needs("start", "Try again", ROW_COPY.systemSilent);
+  }
+  return needs("start", "Try again", ROW_COPY.stopped);
 }
 const SET_UP_APPS: SpaceRowRefusal = { action: "apps", label: "Set up agent apps", text: ROW_COPY.noApp };
 /** Starting the space's agent host again is what sets the apps up again. */
 export const APPS_FAILED: SpaceRowRefusal = { action: "start", label: "Try again", text: ROW_COPY.appsFailed };
-/** The space said no to this computer's own registration there, which leaves the agent host as it is. */
-const REGISTRATION_REFUSED = new Set(["refused", "account-mismatch", "conflict", "ended"]);
-/** Decide the word, sentence and optional remedy together. Only a launch-ready Manager can be Working. */
-export function spacePresentation(row: ComputerSpace, ready = false, apps?: ReturnType<typeof appsNeeded>): { word?: SurfaceWord; text: string; fix?: SpaceRowRefusal } {
+/** One decision for the word, the sentence and what helps. `host` is the space's agent host where the service names one. */
+export function spacePresentation(row: ComputerSpace, host: Host | undefined, now: number): SpaceView {
   if (row.removal?.state === "running") return { word: "Reconnecting", text: REMOVAL_COPY.running };
   const fix = spaceRowRefusal(row);
-  if (fix) {
-    // Restart belongs in Settings. A deferred update alone says nothing about readiness.
-    if (fix.action === "restart-service") return ready ? { word: "Working", text: ROW_COPY.updatingConnected }
-      : { word: "Reconnecting", text: ROW_COPY.updatingSpace };
-    if (fix.action === "ask-again") return closedApprovalView(row, ready, fix);
-    return fix.retrying ? { word: "Reconnecting", text: fix.text } : { word: "Needs you", text: fix.text, fix };
-  }
-  const retryCopy = startupRetryCopy(row);
-  if (retryCopy) return { word: "Reconnecting", text: retryCopy };
-  const pending = row.machineService === "approval-pending", missing = pending || REGISTRATION_REFUSED.has(row.machineService ?? "") ? sharingCopy(row.machineService!) : "";
-  if (row.observed === "removed on this computer") return { text: pending ? ROW_COPY.ownerWaiting : ROW_COPY.removed };
-  if (row.observed === "connected" && ready) return { word: "Working", text: missing ? `Connected. ${missing}` : ROW_COPY.connected };
-  if (row.observed === "connected" && apps) return { ...apps, text: missing ? `${apps.text} ${missing}` : apps.text };
-  if (pending) return { word: "Reconnecting", text: ROW_COPY.ownerWaiting };
-  return Object.hasOwn(ROW_STATE, row.observed) ? ROW_STATE[row.observed]! : { word: "Reconnecting", text: ROW_COPY.starting };
+  // A restart belongs in Settings. An update that waits for one says nothing about whether agents can run.
+  if (fix?.action === "restart-service") return launchReady(host) ? { word: "Working", text: ROW_COPY.updatingConnected } : { word: "Reconnecting", text: ROW_COPY.updatingSpace };
+  if (fix) return fix.retrying ? { word: "Reconnecting", text: fix.text } : { word: "Needs you", text: fix.text, fix };
+  if (row.observed === "removed on this computer") return { text: ROW_COPY.removed };
+  // A host that was never meant to run, or not yet, says nothing about why.
+  if (host && !(host.state === "stopped" && host.hostingIntent !== true)) return hostView(host, now);
+  if (row.observed === "offline") return { word: "Reconnecting", text: ROW_COPY.offline, network: "offline" };
+  if (row.observed === "unreachable") return { word: "Reconnecting", text: ROW_COPY.unreachable, network: "unreachable" };
+  return notBegun(row) ?? { word: "Reconnecting", text: connectingCopy() };
 }
 /** The three words the window, tray, tooltip and every space row share. The dot follows the word, so the two cannot disagree. */
 export type SurfaceWord = "Working" | "Reconnecting" | "Needs you";
 /** `cause` says which case the word is in. `openRow` is the space the one button opens, when the computer needs the person because of a space. */
 export interface SurfaceState { word: SurfaceWord; dot: "ok" | "waiting" | "problem"; title: string; description: string; cause: SurfaceCause; openRow?: string }
-/** Attach the optional startup evidence the service reports for this space's agent host. */
-export function withHostStartup(row: ComputerSpace, managers: readonly { space?: unknown; exitsInARow?: unknown; unitUnconfirmedSince?: unknown }[]): ComputerSpace {
-  const manager = managers.find(manager => manager.space === row.space);
-  const count = manager?.exitsInARow, since = manager?.unitUnconfirmedSince;
-  const exitsInARow = typeof count === "number" ? count : undefined;
-  const unitUnconfirmedSince = typeof since === "number" && Number.isFinite(since) && since >= 0 ? since : undefined;
-  if (exitsInARow === undefined && unitUnconfirmedSince === undefined) return row;
-  return { ...row, ...(exitsInARow !== undefined ? { exitsInARow } : {}), ...(unitUnconfirmedSince !== undefined ? { unitUnconfirmedSince } : {}) };
-}
 export function computerSpaces(account: { spaces: ComputerSpace[] }): ComputerSpace[] {
   return account.spaces.filter(row => row.desired || row.removal || row.removalNeedsRepair || row.observed === "connected" || row.observed === "removed on this computer");
 }

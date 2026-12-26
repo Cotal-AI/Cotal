@@ -9,10 +9,10 @@ import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
-import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
+import { registry, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
-import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, claudeAppCopy, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, inClaudeApp, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, unmanagedLimit, verifiedCodexReplacementVersion, windowsCodexSelection, type ClaudeAppCopy } from "@cotal-ai/workspace";
 import { installedVersion, statusReading } from "./agent-app-status.js";
 import { maintainAgentApp, recordAgentAppInstall } from "./agent-app-maintenance.js";
 import { withPathChange } from "./agent-app-admission.js";
@@ -39,6 +39,12 @@ export interface AgentApp {
   readonly pendingCodexUpdate?: string;
   /** Required executables this account's PATH does not find. */
   readonly missing?: readonly string[];
+  /** The desktop app whose own copy this row is about, where the command is not installed by itself. */
+  readonly desktopApp?: "Claude";
+  /** With `missing`: what could not be read of that desktop app, so that Cotal can't tell whether its copy is there. */
+  readonly unread?: string;
+  /** No agent of this kind can start in a space on this system: never, or only in a terminal that the person starts it in. */
+  readonly unmanaged?: "never" | "terminal";
   /** The maker's installer for this system: where it downloads from, and the executables it needs
    *  that PATH does not find yet. */
   readonly install?: { readonly source: string; readonly needs?: readonly string[] };
@@ -51,7 +57,7 @@ export interface AgentApp {
   readonly chats?: { readonly title: string; readonly explain?: string; readonly rows?: readonly ConnectorStatusRow[]; readonly setup?: true };
 }
 
-interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall; readonly setup?: ExtensionRef | null }
+interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall; readonly unmanagedOn?: Connector["unmanagedOn"]; readonly setup?: ExtensionRef | null }
 type Emit = (line: string) => void;
 type ApprovalOutput = { url: (line: string) => string | undefined; local: boolean };
 const installerTimeoutMs = 15 * 60_000;
@@ -65,6 +71,18 @@ function codexSelection(app: Pick<Declared, "name" | "pkg">, command: string) {
   if (app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex && command === "codex") return windowsCodexSelection();
 }
 
+/** The Claude Code inside the Claude desktop app, which a space's agents run where PATH finds no `claude`. Nothing here installs, updates
+ *  or removes it. */
+function appCopy(app: Declared, path: string): ClaudeAppCopy {
+  const env = { ...process.env, PATH: path };
+  return resolveOnPath("claude", env) ? {} : claudeAppCopy(app, "claude", env);
+}
+
+/** The program that one of the app's commands starts. */
+function programOf(app: Declared, command: string, copy: ClaudeAppCopy): string {
+  return command === "claude" && copy.executable || desktopAppBinary(app, command);
+}
+
 /** The Windows system directory, from which PowerShell and taskkill run. Never a PATH lookup. */
 function systemRoot(): string | undefined {
   const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
@@ -73,22 +91,28 @@ function systemRoot(): string | undefined {
 
 const system = process.platform === "darwin" || process.platform === "linux" || process.platform === "win32" ? process.platform : undefined;
 
+/** The maker's installer for this system, for an app whose agents can start in a space here. */
+const installerHere = (app: Declared): HarnessInstaller | undefined => system && !unmanagedLimit(app) ? app.install?.installers[system] : undefined;
+
 /** Every installed connector that runs an external harness, with its checked install declaration. The list on disk is renewed when
- *  a space connects. One written before it recorded installers has none, so Cotal's own connectors then take the installer that
- *  this version ships. */
+ *  a space connects. Until then an older version wrote it, so for Cotal's own connectors this version's list says where their agents
+ *  can't start, and gives the installer that is missing from the one on disk. */
 function declaredApps(): readonly Declared[] {
   if (!existsSync(extensionsManifestPath())) return shippedInstallers()?.apps ?? [];
   const apps = recordedApps();
-  const unrecorded = (app: Declared) => !app.install && Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg;
-  if (!apps.some(unrecorded)) return apps;
+  const official = (app: Declared) => Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg;
+  if (!apps.some(official)) return apps;
   const shipped = shippedInstallers()?.apps ?? [];
-  return apps.map(app => unrecorded(app) ? { ...app, install: shipped.find(({ name, pkg }) => name === app.name && pkg === app.pkg)?.install } : app);
+  return apps.map(app => {
+    const ours = official(app) ? shipped.find(({ name, pkg }) => name === app.name && pkg === app.pkg) : undefined;
+    return ours ? { ...app, install: app.install ?? ours.install, unmanagedOn: ours.unmanagedOn } : app;
+  });
 }
 
 function recordedApps(): readonly Declared[] {
   return loadExtensionsManifest().extensions.flatMap(ext => extensionConnectors(ext).map(connector => ({ connector, pkg: ext.pkg })))
     .filter(({ connector }) => connector.requires.length > 0)
-    .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.setup ? { setup: connector.setup } : {}), ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
+    .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.setup ? { setup: connector.setup } : {}), ...(connector.unmanagedOn ? { unmanagedOn: connector.unmanagedOn } : {}), ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
 }
 
 function declared(name: string): Declared {
@@ -235,11 +259,11 @@ async function versionOf(command: string, path: string, timeoutMs = 10_000): Pro
 
 /** Whether the harness says it is signed in: true, or false only on the signed-out reading its status command is known to give,
  *  and undefined for anything else, including a command that could not run or did not finish. */
-async function signedIn(app: Declared, path: string): Promise<boolean | undefined> {
+async function signedIn(app: Declared, path: string, copy: ClaudeAppCopy): Promise<boolean | undefined> {
   const status = app.install?.signIn?.status;
   if (!status) return undefined;
   try {
-    const { reading } = await statusReading(status, desktopAppBinary(app, status[0]!), path);
+    const { reading } = await statusReading(status, programOf(app, status[0]!, copy), path);
     return reading === "in" ? true : reading === "out" ? false : undefined;
   } catch { return undefined; }
 }
@@ -265,15 +289,18 @@ async function chatsOf(app: Declared, resolvedPath: string): Promise<AgentApp["c
   } catch { return { title: "Set up chats" }; }
 }
 
-async function row(app: Declared, path: string, verifiedCodexVersion?: string): Promise<AgentApp> {
+/** `copy` is looked for once, so the version and the sign-in are those of one program. A caller that must not count it passes none. */
+async function row(app: Declared, path: string, { verifiedCodexVersion, copy = appCopy(app, path) }: { verifiedCodexVersion?: string; copy?: ClaudeAppCopy } = {}): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
   const selected = codexSelection(app, app.requires[0]!);
-  const missing = app.requires.filter(command => !resolveOnPath(desktopAppBinary(app, command), env));
-  const installer = system ? app.install?.installers[system] : undefined;
+  const missing = app.requires.filter(command => !resolveOnPath(programOf(app, command, copy), env));
+  const installer = installerHere(app);
   const pending = !selected?.updated && canReplaceCodex(app, installer) && win32.isAbsolute(process.env.LOCALAPPDATA ?? "")
     ? pendingCodexReplacement(folder(installer.binDir)) : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
+  const unmanaged = unmanagedLimit(app);
   const base = {
+    ...(unmanaged ? { unmanaged } : {}),
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
     ...(selected?.updated ? { selectedByUpdate: true as const } : {}),
     ...(pending ? { pendingCodexUpdate: pending.folder } : {}),
@@ -281,13 +308,13 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
     ...(app.install?.signIn ? { signIn: true as const } : {}),
     ...(Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? {} : { package: app.pkg }),
   };
-  if (missing.length) return { ...base, state: "missing", missing };
+  if (missing.length) return { ...base, state: "missing", missing, ...(copy.unread ? { unread: copy.unread } : {}) };
   const [version, signed] = await Promise.all([
-    selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(desktopAppBinary(app, app.requires[0]!), path),
-    signedIn(app, path),
+    selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(programOf(app, app.requires[0]!, copy), path),
+    signedIn(app, path, copy),
   ]);
   const chats = await chatsOf(app, path);
-  return { ...base, ...(version ? { version } : {}), ...(chats ? { chats } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
+  return { ...base, ...(copy.executable ? { desktopApp: "Claude" as const } : {}), ...(version ? { version } : {}), ...(chats ? { chats } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
 }
 
 function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined): installer is HarnessInstaller {
@@ -315,7 +342,11 @@ export async function agentAppVersions(checkTarget: () => void): Promise<import(
     // Hermes is provisioned at launch. Its required binary is uv, whose version says nothing about Hermes.
     if (name === "hermes" || app.requires[0] !== name) return { name, state: "unreported" as const };
     const executable = resolveOnPath(desktopAppBinary(app, name), { ...process.env, PATH: path });
-    if (!executable) return { name, state: "missing" as const };
+    if (!executable) {
+      // The Manager runs the Claude app's copy, or refuses it because it remembers an installed command that is gone. This look can't tell.
+      const copy = appCopy(app, path);
+      return { name, state: copy.executable || copy.unread ? "unreported" as const : "missing" as const };
+    }
     const version = await installedVersion(name, executable, path);
     return version ? { name, state: "installed" as const, version } : { name, state: "unreported" as const };
   })) };
@@ -549,15 +580,15 @@ async function addToAccountPath(dir: string): Promise<string> {
 /** Install one application with its maker's installer, then make sure this account's PATH finds it. */
 async function installAgentApp(app: Declared, download: Emit, { emit, replace, signal, paths }: { emit?: Emit; replace?: true; signal?: AbortSignal; paths?: DaemonPaths } = {}) {
   const { name } = app;
-  const installer = system ? app.install?.installers[system] : undefined;
+  const installer = installerHere(app);
   const canReplace = canReplaceCodex(app, installer);
   if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex. Choose Check again.", "", "check-again");
-  if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
+  if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `Cotal doesn't install ${app.install?.title ?? name} on this operating system`);
   if (canReplace) {
     const dir = folder(installer.binDir);
     const alternate = ownedAlternateWindowsCodexFolder();
     const savedVersion = alternate && verifiedCodexReplacementVersion(alternate);
-    if (savedVersion) return { app: await row(app, await accountPath(), savedVersion) };
+    if (savedVersion) return { app: await row(app, await accountPath(), { verifiedCodexVersion: savedVersion }) };
     const resumed = pendingCodexReplacement(dir);
     if (resumed && (replace || resumed.folder === alternate)) return await finishCodexReplacement(app, resumed.folder, "", download, resumed.identity);
     if (alternate || mixedCodexFolder(dir)) return await installSeparateCodex(app, installer, download, signal);
@@ -565,7 +596,7 @@ async function installAgentApp(app: Declared, download: Emit, { emit, replace, s
   if (replace) {
     const dir = folder(installer.binDir);
     const savedVersion = verifiedCodexReplacementVersion(dir);
-    if (savedVersion) return { app: await row(app, await accountPath(), savedVersion) };
+    if (savedVersion) return { app: await row(app, await accountPath(), { verifiedCodexVersion: savedVersion }) };
     requireOlderCodexFolder(dir);
   }
   const before = await accountPath();
@@ -652,7 +683,7 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
     catch (error) {
       throw codexReplacementFailure("Codex was verified, but Cotal couldn’t save the update. Try again to finish saving it.", shownLine(String(error)));
     }
-    return { app: await row(app, path, version) };
+    return { app: await row(app, path, { verifiedCodexVersion: version }) };
   } catch (error) {
     if (error instanceof CommandFailure && error.native?.code === "CODEX_REPLACE_FAILED") throw error;
     throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);
@@ -690,8 +721,9 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean, attemp
   const app = declared(name);
   const login = app.install?.signIn?.login;
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
-  const path = await accountPath();
-  const ran = signal?.aborted ? undefined : await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path,
+  const path = await accountPath(), copy = appCopy(app, path);
+  if (copy.unread && !signal?.aborted) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `Cotal can't tell whether ${app.install!.title} is installed: ${copy.unread}`);
+  const ran = signal?.aborted ? undefined : await runFound(programOf(app, login[0]!, copy), login.slice(1), path,
     AGENT_APP_SIGN_IN_TIMEOUT_MS, emit, { url: line => daemonAppApproval(name, line), local: !service }, signal);
   if (!ran || ran.cancelled) {
     attempt?.stoppedByCancel();
@@ -699,6 +731,7 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean, attemp
   }
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", SIGN_IN_TIMED_OUT, { native: { code: "TIMED_OUT", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
+  // The app may have got a new copy, or a command was installed, while the person signed in.
   return await row(app, path);
 }
 
@@ -796,7 +829,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     const declared = declaredApps();
     const path = await accountPath();
     const apps = await Promise.all(declared.map(app => row(app, path)));
-    const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" ? [] : serviceAppDirs(app, path));
+    const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" || apps[i]!.unmanaged ? [] : serviceAppDirs(app, path));
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
   if (req.op === "agent-app-sign-in") return { app: req.elsewhere
@@ -807,7 +840,16 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
     if (!mutation) throw new CommandFailure("refused", "UNSUPPORTED", "This agent app operation requires the background service.");
     const app = declared(req.name);
+    // As with an install: nothing here can use the newer copy.
+    if (req.op === "agent-app-update" && unmanagedLimit(app)) throw new CommandFailure("refused", "UNSUPPORTED", `Cotal doesn't update ${app.install?.title ?? app.name} on this operating system`);
     const path = await accountPath();
+    for (const command of app.requires) {
+      const program = resolveOnPath(command, { ...process.env, PATH: path }), owned = program !== undefined && inClaudeApp(program), title = app.install?.title ?? app.name;
+      if (owned === true) throw new CommandFailure("refused", "UNSUPPORTED", `This copy of ${title} belongs to the Claude desktop app, which updates it itself. Cotal doesn't change it.`);
+      // The app has a `claude` and no other program for agents, so nothing else has to wait for its folder.
+      if (owned && command === "claude") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE",
+        `Cotal can't tell whether this copy of ${title} belongs to the Claude desktop app, because a folder can't be read. Nothing was changed.`);
+    }
     let started = false;
     const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
       paths: mutation.paths, path, signal: mutation.signal,
@@ -819,7 +861,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
         return runInstaller(installer, runPath, { ...(management === "local" ? { emit: progress } : {}), signal: mutation.signal });
       },
       fresh: async (_target, runPath) => {
-        const current = await row(app, runPath);
+        const current = await row(app, runPath, { copy: {} });
         if (current.state !== "missing" && !current.version) throw new Error(started ? "installed version unavailable after change" : "installed version unavailable");
         return current;
       },

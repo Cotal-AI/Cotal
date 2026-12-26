@@ -76,5 +76,6 @@ export function briefing(config: AgentConfig, harness: BriefingHarness, offered?
   return [
     `You are connected to the Cotal mesh as "${config.displayName ?? config.name}"${config.role ? ` (role: ${config.role})` : ""} in space "${config.space}".`,
     ...guidance,
+    ...(config.guidance ? [config.guidance] : []),
   ].join("\n\n");
 }

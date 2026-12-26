@@ -1,5 +1,56 @@
 # cotal-ai
 
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+- ea289f5: If Claude Code isn't installed, agents in your spaces now run the copy inside the Claude desktop app, on Windows, macOS and Linux. Open **Code** in the Claude app once so that it downloads Claude Code, then choose **Sign in** for Claude Code under **Agent apps** in the Cotal desktop app.
+  
+  - An installed `claude` command always comes first.
+  - `cotal spawn` without `--detach` or `--on`, `cotal up -f` and `cotal status` still look for the installed command only.
+  - The Claude app replaces its copy when it updates. If that happens in the moment a new agent's program starts, the error says so, and starting the agent again runs the new one.
+
+### Patch Changes
+
+- 96866ff: The list of running agents stays readable when the background service tries to move a Manager to a new version and gives up. Until now the desktop app could then miss the agents until the next check.
+- 3f97765: The desktop app's agent list keeps up with the background service in two more cases. When a manager has crashed and is starting again, the app shows that it is starting, and no longer its last agent list as the current one. When the move of a manager to a new version gives up, the app shows the agent list again at once, and no longer up to five seconds later.
+- ea3c496: On Windows, Cotal no longer offers to install agent apps that your spaces can't use there. **Agent apps** now says that Cotal can't run Jcode agents on Windows, and that Hermes agents run only in a terminal there. A Manager on Windows lists both as unavailable with that reason, also when they are installed, so nobody picks one for a new agent and sees it fail.
+- 6ba519b: When the sign-in service is busy, it can make room for a new request by ending the oldest request still arriving. Requests already received in full keep their place.
+- 6b64741: The delivery service now reads channel posts in smaller batches, as agents do with their waiting messages. This helps keep its connection steady when many large posts arrive at once.
+- 8752ba9: When all terminal sessions of a Manager are in use, it now ends sessions whose viewer has lost its connection and not come back, so the next attach finds a place. Before, such a session could hold its place until the agent or the Manager stopped. The agent keeps running, and a viewer that is connected keeps its session. A viewer that comes back in the moment its session ends can attach again.
+- e2f543d: When Cotal Cloud answers a change of a space with this computer's removal from the account, the background service keeps showing that. An older check that was still under way could clear the reason, show a retry, or set the account back to normal. After a list of spaces that could not be applied, it also takes over an earlier list that Cotal Cloud goes back to.
+- cb78eda: On Windows, setup and uninstall now ask to quit Cotal in plain words when it is running. Before, the question was "Cotal is running! Click OK to kill it".
+- 677cc19: Connecting a space in the desktop app now shows what is going on and leaves you in charge. Each space has a switch. While it connects, its row says what it is doing, how far that is and for how long. When it doesn't connect, the row says why and when Cotal tries again, and **Try now** starts it at once. You can turn a space off at any time, also while it connects, and Cotal asks only when agents may stop with it. Several spaces now connect at the same time instead of one after another. Messages about a second approval by the space's owner are gone from these rows, because agents run without it. **Agent apps** says in one plain sentence whether Cotal is set up in the chats you open yourself.
+- c97167a: While Cotal updates on Windows, the setup window now says what its last step does: "Checking the new files and the background service." It used to show a full bar with a line about sizes and folders for up to a minute, which looked as if it had stopped.
+  
+  If another program, such as a virus scanner, ends that last step partway, setup now runs it once more. Before, setup went on as if the step had succeeded. The background service then stayed off, and Cotal opened with "Setup was interrupted".
+- Updated dependencies [db33f59]
+- Updated dependencies [4d4a630]
+- Updated dependencies [ea3c496]
+- Updated dependencies [6ba519b]
+- Updated dependencies [120f035]
+- Updated dependencies [ea289f5]
+- Updated dependencies [dc3ce87]
+- Updated dependencies [058c398]
+- Updated dependencies [49349e7]
+- Updated dependencies [5453714]
+- Updated dependencies [6b64741]
+- Updated dependencies [8752ba9]
+- Updated dependencies [f4006bb]
+- Updated dependencies [ec420f5]
+  - @cotal-ai/core@0.235.0
+  - @cotal-ai/workspace@0.235.0
+  - @cotal-ai/cli@0.235.0
+  - @cotal-ai/manager@0.235.0
+  - @cotal-ai/connector-core@0.235.0
+  - @cotal-ai/auth@0.235.0
+  - @cotal-ai/delivery@0.235.0
+  - @cotal-ai/registry@0.235.0
+  - @cotal-ai/runtime@0.235.0
+  - @cotal-ai/owner-session@0.235.0
+  - @cotal-ai/seat@0.235.0
+
 ## 0.234.0
 
 ### Minor Changes

@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
+import { skillsEnv, aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
 import { codexProgram } from "./codex-program.js";
@@ -26,7 +26,7 @@ import { codexSkillEntries } from "./skills.js";
 import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
 import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
 import { signInLinkRefusal } from "./sign-in-link.js";
-import { materializeCodexStackSkills } from "./stack-skills.js";
+import { linkCodexSkills } from "./seat-skills.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -241,7 +241,7 @@ export const codexConnector: Connector = {
       ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
-      ...nameEnv(opts),
+      ...nameEnv(opts), ...skillsEnv(opts.skills),
       ...sessionEnv,
     };
     // The machine-wide COTAL_CODEX_BIN is an operator pin and already rides launchEnv. The boot
@@ -354,10 +354,7 @@ export const codexConnector: Connector = {
     if (hasOverrides) env.COTAL_CODEX_CONFIG = JSON.stringify(overrides);
 
     if (opts.validateOnly) return { command: "", args: [] };
-    // The launcher resolved the stack names before this call. Where the stack goes, what would
-    // confirm or refute it, and why a launch with no stack still calls this, is the subject of
-    // stack-skills.ts.
-    materializeCodexStackSkills(opts);
+    if (opts.skills) linkCodexSkills(opts, opts.skills.view);
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
     // signal-less runtime. Minted here, after every refusal, because minting makes its socket
     // directory; held in memory by the manager, served by the host. The key goes into the material.

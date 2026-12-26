@@ -174,13 +174,13 @@ export class StatusAndModels {
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
-    // An application whose programs are not on PATH has no catalog to list. Across all applications it
-    // reads as unavailable; a read of that one application keeps the refusal.
+    // An application whose programs are not on PATH, or whose agents can't run on this system, has no catalog
+    // to list. Across all applications it reads as unavailable; a read of that one application keeps the refusal.
     const one = async (connector: ExecutionConnector, all = false): Promise<ConnectorModelCatalog | { readError: string }> => {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
-      if ("refusal" in harness && all && harness.notInstalled) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
+      if ("refusal" in harness && all && (harness.notInstalled || this.parts.connectorInventory.isUnmanaged(connector.name))) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
       if ("refusal" in harness) return { agent: connector.name, supported: true, models: [], error: harness.refusal };
       try {
         const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh, held, harness.path);

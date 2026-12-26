@@ -97,6 +97,7 @@ export interface OpenCode2SessionCalls {
 /** The 2.x `setup(context)` argument, structurally, restricted to what plugin2.ts reads. */
 export interface OpenCode2Context {
   session: OpenCode2SessionHooks & Partial<OpenCode2SessionCalls>;
+  skill?: { reload?(): Promise<void> };
   /** The options the person's config gives this plugin's entry. */
   options?: unknown;
   tool: OpenCode2ToolHooks;
