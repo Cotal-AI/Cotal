@@ -305,7 +305,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import {
   CotalEndpoint, createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, isReachable, remoteManagerActors, remoteManagerRegistrationProof,
-  eventChannel, loadAgentFile, readRunAdmission, runDriverCaller,
+  eventChannel, loadAgentFile, readRunAdmission, replayRunJournal, runDriverCaller,
   openRecordsBucket, createRunSpec, readRunRecord, writeRunStatus, newTakeoverId, turnNoticeSubject, type RunListPage,
   RUN_HOST_KIND, COTAL_LANG_RUN_HOST, type RunHost, type RunHostDrive,
   issuedUserCaller, resolveService, invokeCommand, parseEpSubject, type AgentHandle, type EpCaller, type Connector, type EpAttributedReply, type EpServeContext, type RuntimeProvider, registry,
@@ -380,11 +380,14 @@ class AnsweredAskObservationComplete extends Error {}
 let connectorResolutions = 0, enrollments = 0;
 const drives = new Map<string, RunHostDrive>();
 const admissions = new Map<string, ReturnType<typeof readRunAdmission>>();
+/** Each run's journal, read over the connection and the replay name its driver was given. */
+const journals = new Map<string, () => ReturnType<typeof replayRunJournal>>();
 const nativeRunHost = registry.resolve<RunHost>(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 registry.unregister(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 const observingRunHost: RunHost = { ...nativeRunHost, drive: (planes, request, mediator) => {
   const drive = nativeRunHost.drive(planes, request, mediator);
   drives.set(request.runId, drive); admissions.set(request.runId, readRunAdmission(mediator!.jsm, space, "manager", request.runId));
+  journals.set(request.runId, () => replayRunJournal(planes.js, planes.jsm, space, request.runId, request.lease.takeoverId));
   return drive;
 } };
 registry.register(observingRunHost);
@@ -840,18 +843,17 @@ try {
   await until(() => !!askTrace("toolasklost", "tool-ask-answer"), "seat got the unavailable Manager refusal");
   const lostReply = askTrace("toolasklost", "tool-ask-answer")!;
   // The ask's own record decides. The run ends later: it first tries to release its agent on the Manager that no longer answers.
-  let expired: { step?: string; state?: string; status?: string; errorCode?: string; errorMessage?: string } | undefined;
-  let unread: unknown;
+  let expired: { kind?: string; name?: string; state?: string; status?: string; error?: { code?: string; kind?: string } } | undefined;
   await until(async () => {
-    try { expired = ((await status(lostRun)).journal as Array<NonNullable<typeof expired>>).find((e) => e.step === "/ask:size#0" && e.state === "settled"); }
-    catch (e) { unread = String(e); }
+    const { records } = await journals.get(lostRun)!();
+    expired = records.flatMap(({ record }) => record.kind === "step" ? [record.entry as NonNullable<typeof expired>] : []).find((e) => e.kind === "ask" && e.name === "size" && e.state === "settled");
     return expired !== undefined;
-  }, "the lost ask settled", 40_000).catch(() => {});
+  }, "the lost ask settled", 40_000).catch((e: unknown) => console.log(`    ${String(e)}`));
   cell("when the serving endpoint does not answer but the driver runs, the answer stays pinned and the ask expires as L4006",
     lostReply.isError === true && String(lostReply.text).includes("outcome not-executed") &&
     String(lostReply.text).includes(`TARGET_UNAVAILABLE: manager instance ${stateB.instanceId} did not answer manager.run-answer`) &&
     !receivedAnswers.some(({ instance, subject }) => instance === state.instanceId && subject.caller.actor === "toolasklost" && subject.caller.uid === lostReply.uid) &&
-    expired?.status === "failed" && expired.errorCode === "L4006" && String(expired.errorMessage).includes("before its recorded deadline"), { lostReply, expired, unread });
+    expired?.status === "failed" && expired.error?.code === "L4006" && expired.error.kind === "ask-deadline", { lostReply, expired });
   if (await Promise.race([drives.get(lostRun)!.done.then(() => false), wait(90_000).then(() => true)])) console.log("    the lost run was still releasing its agent after 90 s");
   await managerB.stop({ withAgents: true });
   managerB = undefined;
