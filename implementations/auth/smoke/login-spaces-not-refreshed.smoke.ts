@@ -2,15 +2,16 @@
  * `cotal login` saves the sign-in before it refreshes the account's spaces. When only that refresh
  * fails, login says that the sign-in was saved, gives the refresh's own reason and remedy and ends
  * partial (exit 4). `cotal sync` then finishes the work without another device approval. A sign-in
- * that was rejected or signed out meanwhile fails with that reason. Runs the real command against a
- * loopback provider; broker-free.
+ * that was rejected or signed out meanwhile fails with that reason. Files of a previous account that
+ * login could not delete are named also when the refresh fails, and a sync goes on past an account
+ * that is signed out while it runs. Runs the real command against a loopback provider; broker-free.
  *
  * Run: pnpm smoke:login-spaces-not-refreshed
  */
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLock } from "@cotal-ai/core";
@@ -19,11 +20,11 @@ import { deleteIdpSession, loadIdpSession } from "../src/index.js";
 
 const { check, finish } = createSuite();
 const root = mkdtempSync(join(tmpdir(), "cotal-login-spaces-"));
-const jwt = `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify({ iss: "http://127.0.0.1", sub: "spaces-user", email: "human@example.test" })).toString("base64url")}.`;
+const jwtOf = (sub: string) => `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify({ iss: "http://127.0.0.1", sub, email: "human@example.test" })).toString("base64url")}.`;
 
-/** A provider that approves every sign-in at once. `spaces` is the status its space catalog answers. */
+/** A provider that approves every sign-in at once, as `sub`. `spaces` is the status its space catalog answers, and `onSpaces` runs before that answer. */
 async function provider(spaces: number) {
-  const state = { spaces, approvals: 0, origin: "" };
+  const state = { spaces, approvals: 0, origin: "", sub: "spaces-user", onSpaces: undefined as (() => void) | undefined };
   const server = createServer((req, res) => {
     const answer = (body: unknown, headers: Record<string, string> = {}) => res.writeHead(200, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
     if (req.url === "/api/auth/device/code") {
@@ -31,20 +32,22 @@ async function provider(spaces: number) {
       return void answer({ device_code: "device", user_code: "CODE", verification_uri: `${state.origin}/device`, verification_uri_complete: `${state.origin}/device?code=CODE`, expires_in: 60, interval: 1 });
     }
     if (req.url === "/api/auth/device/token") return void answer({ access_token: "opaque-session", expires_in: 3600 });
-    if (req.url === "/api/auth/token") return void answer({ token: jwt }, { link: `<${state.origin}/spaces>; rel="https://cotal.ai/relations/space-catalog"` });
+    if (req.url === "/api/auth/token") return void answer({ token: jwtOf(state.sub) }, { link: `<${state.origin}/spaces>; rel="https://cotal.ai/relations/space-catalog"` });
+    if (req.url === "/spaces") state.onSpaces?.();
     if (req.url !== "/spaces" || state.spaces !== 200) return void res.writeHead(req.url === "/spaces" ? state.spaces : 404).end();
     const idp = { url: `${state.origin}/api/auth`, issuer: "http://127.0.0.1", audience: "catalog" };
     const spaces = ["alpha", "beta"].map((space) => ({ id: space, slug: space, name: space, kind: "team", role: "owner",
       registration: { space, server: "nats://127.0.0.1:1", tlsRequired: false, userAuth: { provider: "cotal", idp, endpoints: { url: `${state.origin}/exchange` } }, sentinelCreds: `sentinel-${space}` } }));
-    answer({ v: 1, account: { idpUrl: idp.url, issuer: idp.issuer, sub: "spaces-user" }, spaces });
+    answer({ v: 1, account: { idpUrl: idp.url, issuer: idp.issuer, sub: state.sub }, spaces });
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   state.origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return { state, idp: `${state.origin}/api/auth`, close: () => { server.closeAllConnections(); server.close(); } };
 }
 
-/** The spaces registered in `home`, read from its files. */
-const loadedSpaces = (home: string) => readdirSync(join(home, "meshes")).filter((file) => file.endsWith(".json")).map((file) => (JSON.parse(readFileSync(join(home, "meshes", file), "utf8")) as { space: string }).space).sort();
+/** The registrations in `home`, read from their files. */
+const registrations = (home: string) => readdirSync(join(home, "meshes")).filter((file) => file.endsWith(".json")).map((file) => JSON.parse(readFileSync(join(home, "meshes", file), "utf8")) as { space: string; userAuth: { idp: { url: string }; sentinelCredsPath: string } });
+const loadedSpaces = (home: string) => registrations(home).map(({ space }) => space).sort();
 const homeOf = (name: string) => { const home = join(root, name); mkdirSync(home, { mode: 0o700 }); return home; };
 
 /** The real CLI in its own home. `onErr` gets everything it has written to stderr so far. */
@@ -113,7 +116,33 @@ try {
     check("a refresh refused for a damaged file keeps the words that name the file and its remedy", broken.waited && broken.status === 4
       && broken.err.includes(`${saved}: the local space catalog cache (space-catalogs.json) could not be read`) && broken.err.includes("inspect and restore the catalog cache") && !broken.err.includes("cotal sync"), broken);
   };
-  await Promise.all([failing(), rejected(), held(), changed()]);
+  const switched = async () => {
+    const at = await provider(200), home = homeOf("switched");
+    try {
+      await signIn(home, at.idp);
+      // Cotal deletes no credential through a symbolic link.
+      const link = registrations(home)[0]!.userAuth.sentinelCredsPath;
+      renameSync(link, `${link}.moved`); symlinkSync(`${link}.moved`, link);
+      Object.assign(at.state, { sub: "other-user", spaces: 503 });
+      const login = await signIn(home, at.idp);
+      check("a switch of accounts whose refresh fails still names the previous account's file that login could not delete",
+        existsSync(link) && login.status === 4 && login.err.includes(saved) && login.err.includes(link) && login.err.includes("delete each file named"), login);
+    } finally { at.close(); }
+  };
+  const signedOutDuringSync = async () => {
+    const both = [await provider(200), await provider(200)].sort((a, b) => a.idp < b.idp ? -1 : 1), home = homeOf("two-accounts");
+    const [first, second] = both as [typeof both[0], typeof both[0]];
+    try {
+      for (const { state } of both) state.spaces = 503;
+      for (const { idp } of both) await signIn(home, idp);
+      first.state.spaces = 200;
+      first.state.onSpaces = () => { deleteIdpSession(home, second.idp); };
+      const sync = await cotal(home, ["sync", "--plain"]);
+      check("a sync of two accounts refreshes the first one when the second is signed out meanwhile",
+        sync.status === 0 && !loadIdpSession(home, second.idp) && loadedSpaces(home).join() === "alpha,beta" && !sync.err.includes("undefined"), sync);
+    } finally { for (const at of both) at.close(); }
+  };
+  await Promise.all([failing(), rejected(), held(), changed(), switched(), signedOutDuringSync()]);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

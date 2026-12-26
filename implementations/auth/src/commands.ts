@@ -310,6 +310,11 @@ async function runLogin(args: ParsedArgs): Promise<void> {
     if (provider.hasSpaceCatalog?.({ dir: homeCotalDir(), idpUrl: idp, sub })) {
       const consumer = resolveSpaceCatalogConsumer();
       const results = await provider.syncSpaceCatalogAfterLogin?.({ dir: homeCotalDir(), idpUrl: idp, validate: consumer.validate, apply: consumer.apply }).catch((error: unknown) => {
+        // This failure ends the login, so the previous account's files that stayed are named beside it.
+        if (credentialsKept.length) {
+          const { message, remedy } = keptCatalogCredentials(credentialsKept);
+          recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: oneLine(`${message}; ${remedy}`) });
+        }
         // A session the provider rejects, or one that was signed out meanwhile, needs another sign-in.
         if (error instanceof IdpSessionRejectedError || (isCommandFailure(error) && error.code === "AUTH_REQUIRED")) throw error;
         throw refreshFailed(error, idp);

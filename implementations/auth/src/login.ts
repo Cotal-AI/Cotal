@@ -972,7 +972,9 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
     const results: AuthSpaceCatalogResult[] = [];
     let changed = false;
     for (const idpUrl of idps) {
-      let session = loadIdpSession(opts.dir, idpUrl)!;
+      let session = loadIdpSession(opts.dir, idpUrl);
+      // Signed out by another process since the lock was taken, for example while an account before this one was refreshed.
+      if (!session) { if (requested) throw signedOut(); continue; }
       if (!session.sub) {
         const tokenResult = await fetchIdpJwtResponse(idpUrl, session.token);
         const claims = decodeJwt(tokenResult.jwt);
