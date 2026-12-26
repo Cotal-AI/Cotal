@@ -93,13 +93,11 @@ const REFUSALS: { name: string; row: ComputerSpace; host?: Host; word: Word; lab
   { name: "credential expired", row: seen("not-requested", { lastRefusal: "credential-expired" }), word: "Needs you", label: "Sign in" },
   { name: "not a user sign-in", row: seen("not-requested", { lastRefusal: "not-user-auth" }), word: "Needs you", label: "Sign in" },
   { name: "no agent app for an older service", row: seen("not-requested", { lastRefusal: "no available application" }), word: "Needs you", label: "Set up agent apps" },
+  { name: "a space that answers as another one than before", row: seen("not-requested", { lastRefusal: "account-mismatch" }), word: "Needs you", label: "Turn off" },
   { name: "account space unavailable", row: seen("not-requested", { lastRefusal: "account space is currently unavailable" }), word: "Reconnecting" },
   { name: "unreachable", row: seen("not-requested", { lastRefusal: "unreachable" }), word: "Reconnecting" },
   { name: "space connection refused", row: seen("not-requested", { lastRefusal: "space connection refused; inspect daemon status" }), word: "Needs you", label: "Try again" },
   { name: "a refusal never seen", row: seen("not-requested", { lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }), word: "Needs you", label: "Try again" },
-  { name: "a lost registration", row: seen("not-requested", { serviceIdentityNeedsRepair: "lost" }), word: "Needs you", label: "Register again" },
-  { name: "a damaged registration", row: seen("not-requested", { serviceIdentityNeedsRepair: "damaged" }), word: "Needs you", label: "Register again" },
-  { name: "a registration the space could not confirm closed", row: seen("not-requested", { serviceIdentityNeedsRepair: "unconfirmed" }), word: "Needs you", label: "Register again" },
   { name: "Manager is not answering", row: seen("not-requested", { lastRefusal: "Manager is not answering" }), word: "Reconnecting" },
   { name: "nothing said", row: seen("not-requested"), word: "Reconnecting" },
 ];
@@ -116,7 +114,7 @@ test("every way an agent host can stand has its word, its sentence, its button a
 test("the agent host decides, and what the space's row says of its own registration changes nothing", () => {
   for (const { name, host } of HOSTS) {
     const expected = view(seen("starting"), host);
-    for (const row of [team, seen("not-registered"), seen("starting", { lastRefusal: "proposal-expired" }), seen("starting", { lastRefusal: "proposal-refused" }), seen("not-requested", { serviceIdentityNeedsRepair: "lost" }), seen("starting", { machineService: "approval-pending" } as Partial<ComputerSpace>)])
+    for (const row of [team, seen("not-registered"), seen("starting", { lastRefusal: "proposal-expired" }), seen("starting", { lastRefusal: "proposal-refused" }), seen("not-requested"), seen("starting", { machineService: "approval-pending" } as Partial<ComputerSpace>)])
       assert.deepEqual(view(row, host), expected, `${name}, ${JSON.stringify(row)}`);
   }
   // One that was never meant to run, or not yet, says nothing about why.
@@ -132,12 +130,12 @@ test("every part of a start that the service names has a sentence here", () => {
 test("a button on a row names what it does and never says only Repair", () => {
   const labels = EVERY.flatMap(({ name, fix }) => fix ? [[name, fix.label]] : []);
   for (const [name, label] of labels) assert.doesNotMatch(label!, /repair/i, name);
-  assert.equal(labels.length, 34);
+  assert.equal(labels.length, 32);
 });
 
 test("each saved refusal has its row word and its one button", () => {
   for (const { name, row, host, word, label } of REFUSALS) assert.deepEqual([view(row, host).word, view(row, host).fix?.label], [word, label], name);
-  assert.equal(REFUSALS.length, 23);
+  assert.equal(REFUSALS.length, 21);
 });
 
 test("a space whose removal is running is Reconnecting and a space that is off has no word", () => {

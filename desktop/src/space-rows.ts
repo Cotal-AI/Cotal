@@ -92,22 +92,16 @@ export function accountsHere({ status, account }: { readonly status?: Status; re
   return accounts.length || !account ? accounts : [{ ...account, mode: "account", hostSupport: "", spaces: [] }];
 }
 
-/** The spaces in which this computer's own registration was lost or damaged. */
-const lostIdentities = (status: Status) => new Map((Array.isArray(status.serviceIdentityRepair) ? status.serviceIdentityRepair : []).map(row => [row?.space as unknown, row?.unconfirmed ? "unconfirmed" as const : row?.damaged ? "damaged" as const : "lost" as const]));
-
-/** The service's rows for one account, with what its Managers and registrations add to them. */
+/** The service's rows for one account, with what its Managers add to them. */
 export function computerRows(account: ComputerAccount, status: Status): ComputerSpace[] {
   const managers = managersOf(status);
   const unsaved = new Set(Array.isArray(status.reconnectNotSaved) ? status.reconnectNotSaved : []);
-  const identity = lostIdentities(status);
   const stale = new Map(managers.filter(manager => manager.startupFailure === "manager-cleanup-repair-required" || manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => [manager.space, manager]));
   const rows = account.spaces.map((row): ComputerSpace => {
     if (unsaved.has(row.space)) return { space: row.space, desired: true, observed: "reconnect-not-saved" };
     const manager = stale.get(row.space);
     if (manager?.hostingIntent === false && (row.observed === "removed on this computer" || (!row.desired && row.lastRefusal === "disconnect refused; inspect daemon status before retrying"))) return { ...row, removalNeedsRepair: true };
-    if (row.desired && manager?.hostingIntent === false) return { ...row, withdrawalNeeded: true };
-    const lost = identity.get(row.space);
-    return row.desired && row.observed !== "removed on this computer" && lost ? { ...row, serviceIdentityNeedsRepair: lost } : row;
+    return row.desired && manager?.hostingIntent === false ? { ...row, withdrawalNeeded: true } : row;
   });
   const listed = new Set(computerSpaces({ spaces: rows }));
   return rows.filter(row => listed.has(row) || row.observed === "local-state-error");

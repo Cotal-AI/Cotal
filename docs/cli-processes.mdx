@@ -1103,9 +1103,8 @@ separate from the daemon's `uptimeMs`. Human status shows capacity in GiB with o
 and the used percentage, and system uptime in days and hours. JSON retains exact numbers.
 A personal home-volume mount is labelled `~`, without disclosing its path. A measurement failure adds `vitalsError`; any retained
 sample keeps its original timestamp and no stale sample is sent as a fresh measurement.
-Desired spaces start or inspect the Manager through the same hosting sequence as setup. Each space's
-connection check decides whether machine-service registration and owner approval are needed.
-Spaces without service endpoints still run their Manager and report its state. Removing a space
+Desired spaces start or inspect the Manager through the same hosting sequence as setup. That is all an
+account's space needs here: the daemon asks for no machine-service registration and no owner approval. Removing a space
 stops its Manager and disconnects its machine service when one exists. The Manager stops and
 retires its running agents before exiting. A clean stop has no last-exit diagnostic. The stopped
 Manager's next step points to enabling the space for this computer in the dashboard.
@@ -1204,17 +1203,12 @@ applies share one run, and each account gets its own ack.
 state, with computer identity, host support, last registration, desired revision and refusals.
 A desired space reads `connected` once its hosted Manager answers, because that is what lets the
 account launch agent applications on this computer. While the service is starting or restarting that
-Manager, the space reads `starting`, whatever the machine status service's registration says. A space
-with no Manager being started keeps reading that registration's state. On a space that also hosts service endpoints,
-the daemon's machine status service needs the space owner's approval. Until then the row carries
-`machineService: approval-pending` and status adds that it waits for the owner. Once the owner has
-approved and the space is still registering the machine, the row carries `machineService: registering`
-instead and status does not mention the owner. A reader that does not know `registering` should treat
-it as a passing state. The wait refuses
-nothing and the daemon asks again every 30 seconds. If the space reports that the proposal expired
-or the owner refused it, the daemon stops replaying it on account polls during that run. The row
-keeps `machineService: refused` and reports `proposal-expired` or `proposal-refused` in `lastRefusal`.
-The Manager can still accept agent launches.
+Manager, the space reads `starting`, and with no Manager it reads that Manager's own state, such as
+`stopped` or `refused`. A machine service that a person or an earlier version registered in the space is
+reported beside it in `machineService`, for example `connected`, `disconnected`, `approval-pending`,
+`registering` or `refused`. The daemon connects it again after a restart where it was connected before. It never
+changes how the space reads, and the account neither asks for its approval again nor removes it. `service-connect`
+connects it, and `service-disconnect` or turning the space off closes it.
 A host without the route reports account computers unsupported and keeps per-space behavior.
 A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud refused this computer." A rate limit says "Cotal Cloud asked this computer to wait." Each adds " Running agents keep running." while a space on this computer is connected, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.
@@ -1421,13 +1415,13 @@ by enabling and starting it, then requiring a fresh kernel lifetime to answer. R
 the old-process wait (up to 130 seconds) and replacement wait (up to 60 seconds), with periodic updates.
 When no new application is found, setup keeps the service running. A Manager with no available
 connector still refreshes its inventory by restarting its idle child.
-The separate `ai.cotal.machine` registration and connection are reported even while owner approval
-is pending. That approval never holds up agent launches. With an agent app installed, JSON reports `launchReady: true`, the
-registered Manager at `manager.instanceId`, its `manager` status and the separate machine
-`registration`. The top-level `instanceId`, when present, identifies the machine-service registration.
-The human report prints `Manager instance: <id>` and the machine-service connection state using
-the same words as `service-status`. A space without machine-service endpoints reports `unsupported`
-while the sign-in step retains the session check's result.
+Setup asks for no `ai.cotal.machine` registration, because no agent needs one. With an agent app installed, JSON reports
+`launchReady: true`, the registered Manager at `manager.instanceId` and its `manager` status. `state` is `connected`, or
+`connecting` while the Manager has lost its connection to the space. The human report prints `Manager instance: <id>`.
+If the space answers with another account than an earlier registration of this computer names, setup refuses with `CONFLICT`
+(`ACCOUNT_MISMATCH`) before it turns the space on or starts a Manager. If that registration's file can't be read, setup
+refuses the same way (`SAVED_SERVICE_REQUEST`), because it can't tell. A file that is lost or damaged names no account and
+stops nothing.
 With `--no-manager`, a failed connection prerequisite stops setup before sign-in or registration.
 An unregistered space must be added first, and a space without service endpoints refuses as unsupported.
 Setup reports that check's refusal without repeating it through registration.
@@ -2188,7 +2182,9 @@ when the human sign-in expired or was removed locally. Explicit `service-connect
 manual connection also uses that proof without changing account intent. Manual spaces without a
 connection use the service registration flow too. Their refusals name the selected daemon and the
 space's concrete registration command, and `service-status` retains that recovery step.
-Catalog-managed spaces still require human sign-in to change the account's desired connections. Missing or expired renewal
+Catalog-managed spaces still require human sign-in to change the account's desired connections. There
+`service-connect` turns the space on for this computer first and then connects a registration that was made with
+`register`. Without one it answers `NOT_REQUESTED`, while the space's Manager runs all the same. Missing or expired renewal
 material requires sign-in to register or reactivate. Revoked service authority still refuses.
 
 A damaged `daemon-ready/*.json` or `auth/<space segment>/service-renewal/*.json` record in that
@@ -2262,7 +2258,7 @@ registration that the space is still processing reports `registering` in the sam
 alone never claims a connection and does not replace a live connection's state. `service-disconnect`
 drains the responder and closes the connection, then removes that space's resume intent, renewal
 credentials, ready records, registration request and service identity. It lists the removed records
-without their contents. A later connection needs a new registration and approval. Stopping the
+without their contents. A later service connection needs a new registration and approval. Stopping the
 daemon alone closes its connections without removing these records. The lifetime lock remains;
 its empty file is not a credential. Local cleanup does not revoke remote authority: remove the
 computer in the dashboard for that, since its remote record may remain. For a registered open or
