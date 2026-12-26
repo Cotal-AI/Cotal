@@ -258,9 +258,20 @@ export interface RunLease {
  */
 export class PauseToken {
   private why: string | undefined;
+  private moving = false;
 
   pause(reason: string): void {
     this.why ??= reason;
+  }
+
+  /** Pause for a move to another Manager, which takes back the runs it finds recorded `running`. */
+  handOver(reason: string): void {
+    this.moving = true;
+    this.pause(reason);
+  }
+
+  get handover(): boolean {
+    return this.moving;
   }
 
   get reason(): string | undefined {
@@ -788,8 +799,9 @@ async function drive(
     if (e instanceof JournalAppendRejected) {
       // Recorded on a BEST-EFFORT basis and never allowed to mask the real answer: the record is a
       // projection, and a driver that could not append to the journal may not be able to write here
-      // either. What it must not do is turn a lost run into a different-looking failure.
-      const recorded = await noteFinal(req, "released", appender.journalHigh, specRevision, statusRevision);
+      // either. What it must not do is turn a lost run into a different-looking failure. A run that
+      // is being handed over keeps its `running` record, or the next Manager would not take it back.
+      const recorded = req.pause?.handover !== true && await noteFinal(req, "released", appender.journalHigh, specRevision, statusRevision);
       const cause = e.reason instanceof RunJournalUnavailable ? e.reason.cause : e.reason;
       const brokerInterrupted = recorded && req.statusConnection !== undefined && shouldStop() === undefined
         && req.cancellation?.reason === undefined && req.cancellationObserved?.() === undefined

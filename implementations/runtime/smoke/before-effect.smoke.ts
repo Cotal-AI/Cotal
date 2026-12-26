@@ -1,5 +1,6 @@
-/** Kind-aware release through the shipped driver, on both recorded language versions. The language half runs
- *  without a broker in packages/lang/smoke/before-effect.smoke.ts. */
+/** Kind-aware release through the shipped driver, on both recorded language versions, and what the run's
+ *  record says when a release for a move and a lost result meet. The language half runs without a broker in
+ *  packages/lang/smoke/before-effect.smoke.ts. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
@@ -12,7 +13,7 @@ import {
   activateRun, createEndpointStreams, createRunSpec, isReachable, openRecordsBucket, readRunRecord, replayRunJournal,
 } from "@cotal-ai/core";
 import {
-  ENGINE_LANGUAGE_VERSION, WALKER_LANGUAGE_VERSION, RunReleased, SimHandler, resolvePins,
+  EffectResultTooLarge, ENGINE_LANGUAGE_VERSION, WALKER_LANGUAGE_VERSION, RunReleased, SimHandler, resolvePins,
   type EffectKind,
 } from "@cotal-ai/lang";
 import { startRun, driveRun, PauseToken, type DriveRequest } from "../dist/index.js";
@@ -194,6 +195,35 @@ try {
         beforeEffect: (kind) => { kinds.push(kind); return undefined; },
       });
       check(completed.status === "completed" && kinds.join(",") === "spawn,sleep" && resumed.calls.join(",") === "spawn,sleep:1s", `${runId}: a resume does the work of the pending scope`);
+
+      // The branch `b` is released while the spawn of `a` is under way, whose result is then too large to record.
+      for (const moving of [true, false]) {
+        const runId = `v${version}-lost-row-${moving ? "move" : "pause"}`;
+        const token = new PauseToken();
+        let started = (): void => {}, released = (): void => {};
+        const spawnStarted = new Promise<void>((resolve) => { started = resolve; });
+        const branchReleased = new Promise<void>((resolve) => { released = resolve; });
+        class Leaving extends Counting {
+          override async sleep(): Promise<never> {
+            await spawnStarted;
+            if (moving) token.handOver("the Manager moves");
+            else token.pause("paused");
+            setImmediate(released);
+            throw new RunReleased(token.reason!, true, moving);
+          }
+          override async spawn(...args: Parameters<SimHandler["spawn"]>) {
+            started();
+            const seat = await super.spawn(...args);
+            await branchReleased;
+            return seat;
+          }
+        }
+        const handler = new Leaving({});
+        const out = await fresh(version, { space, endpoint, kv, runId, source: parallelSource, handler, lease: lease(), pause: token, resultBytes: 16 });
+        check(out.status === "released" && out.reason instanceof EffectResultTooLarge && out.reason.stepKey.includes("spawn:a"), `${runId}: the driver answers with the row it lost`);
+        const recorded = (await readRunRecord(kv, endpoint, runId))?.status?.value.state;
+        check(recorded === (moving ? "running" : "released"), `${runId}: the run is recorded ${moving ? "running, so the next Manager takes it back" : "released"}, not ${recorded}`);
+      }
     }
   } finally {
     await nc.close();

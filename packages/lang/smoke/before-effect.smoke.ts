@@ -2,17 +2,20 @@
  * `beforeEffect`: a host policy that sees the kind of the next live effect and can release the run
  * before it. The same table runs on the walker (language version 1) and in the engine's worker
  * thread (version 2), where the question crosses the bridge to the host. It also checks that a branch
- * that was released or held hides no row the store refused in another. The shipped driver over
- * a broker is covered by implementations/runtime/smoke/before-effect.smoke.ts.
+ * that was released or held hides no row that could not be recorded in another; the order in which the
+ * branches reject is witnessed on the engine in this process. The shipped driver over a broker is
+ * covered by implementations/runtime/smoke/before-effect.smoke.ts.
  * Broker-free. Build @cotal-ai/lang first. Run: pnpm smoke:lang-before-effect
  */
-import { runInNewContext } from "node:vm";
+import { runInNewContext, runInThisContext } from "node:vm";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { EffectRefused } from "../src/effects.js";
+import type { EngineCtx } from "../src/engine/ctx.js";
+import { runOnEngine } from "../src/engine/host.js";
 import { runInWorker } from "../src/engine/worker.js";
 import { run } from "../src/interpret.js";
 import type { RunOptions } from "../src/interpret.js";
-import { Journal, type JournalEntry } from "../src/journal.js";
+import { Journal, JournalAppendRejected, type JournalEntry } from "../src/journal.js";
 import { resolvePins, type RunPins } from "../src/pins.js";
 import type { EffectKind } from "../src/primitives.js";
 import { SimHandler } from "../src/sim.js";
@@ -39,7 +42,8 @@ interface Outcome {
   readonly lost?: string | undefined;
 }
 interface Drive { readonly source: string; readonly runId: string; readonly policy?: Policy; readonly pins?: RunPins; readonly entries?: readonly JournalEntry[]; readonly effectCeiling?: number;
-  /** The store refuses this step's settled row, but only once another branch has reached `ends`. */
+  /** The store refuses this step's settled row, but only once another branch has reached `ends`. A row
+   *  that never gets there is accepted after a while, so the run ends and its cell is red. */
   readonly refuse?: { readonly step: string; readonly ends: "policy" | "held row" } }
 
 const rowOf = (e: JournalEntry) => `${e.scope}/${e.kind}/${e.name}/${e.occurrence}`;
@@ -56,9 +60,10 @@ async function drive(version: "1" | "2", d: Drive): Promise<Outcome> {
   const durable = new Map((d.entries ?? []).map((e) => [rowOf(e), e]));
   const store = { append: async (e: JournalEntry) => {
     if (e.state === "settled" && e.name === d.refuse?.step) {
-      await otherEnded;
-      lost = e.status;
-      throw new Error("the store refused the row");
+      if (await Promise.race([otherEnded.then(() => true), new Promise((r) => setTimeout(r, 5000, false).unref())])) {
+        lost = e.status;
+        throw new Error("the store refused the row");
+      }
     }
     appends.push(e);
     durable.set(rowOf(e), e);
@@ -98,12 +103,50 @@ try { await spawn("ops", { name: "worker" }); } catch (e) { log("caught"); await
 const names = (o: Outcome) => o.appends.map((e) => `${e.kind}:${e.name}:${e.state}`).join(" ");
 const PREFIX = "sleep:rest:pending sleep:rest:settled";
 
-/** One scope named `s`: a spawn after a sleep in the branch `a`, and the same sleep in the branch `b`. */
-const A = 'await sleep("1s", { name: "a0" }); await spawn("ops", { name: "a1" });', B = 'await sleep("1s", { name: "b0" });';
-const SCOPES: Record<string, string> = {
-  parallel: `await parallel({ a: async () => { ${A} }, b: async () => { ${B} } }, { name: "s" });`,
-  fanOut: `await fanOut(["a", "b"], async (x) => { if (x === "a") { ${A} } else { ${B} } }, { name: "s", key: (x) => x });`,
+/** One scope named `s` with three branches: `a` spawns after a sleep, `b` sleeps twice and `c` once. */
+const A = 'await sleep("1s", { name: "a0" }); await spawn("ops", { name: "a1" });', C = 'await sleep("1s", { name: "c0" });';
+const B = 'await sleep("1s", { name: "b0" }); await sleep("1s", { name: "b1" });';
+const SCOPES = {
+  parallel: `await parallel({ a: async () => { ${A} }, b: async () => { ${B} }, c: async () => { ${C} } }, { name: "s" });`,
+  fanOut: `await fanOut(["a", "b", "c"], async (x) => { if (x === "a") { ${A} } else if (x === "b") { ${B} } else { ${C} } }, { name: "s", key: (x) => x });`,
 };
+type Closure = (...args: unknown[]) => Promise<unknown>;
+
+/** Runs one of those scopes on the engine in this process and answers how each branch rejected, in
+ *  order, and what the run ended with. Once `a` has rejected, the store refuses the first row of `b1`,
+ *  which then never starts, and the last row of `c0`, which is done. */
+async function rejections(scope: keyof typeof SCOPES, how: "released" | "held"): Promise<{ order: [string, Error][]; ended: unknown; slept: number }> {
+  const order: [string, Error][] = [];
+  let release = (): void => {}, slept = 0;
+  const aRejected = new Promise<void>((resolve) => { release = () => void setImmediate(resolve); });
+  const watch = (branch: string, body: Closure): Closure => async (...args) => {
+    try { return await body(...args); }
+    catch (e) { order.push([branch, e as Error]); if (branch === "a") release(); throw e; }
+  };
+  class Handler extends SimHandler {
+    override sleep(...args: Parameters<SimHandler["sleep"]>) { slept++; return super.sleep(...args); }
+    override spawn(...args: Parameters<SimHandler["spawn"]>) { return how === "held" ? Promise.reject(new EffectRefused("L4006", "this host has no such agent")) : super.spawn(...args); }
+  }
+  const runId = `${scope}-${how}-order`;
+  // The two rows are on their way when `a` wakes, or the release would keep `b1` from being recorded at all.
+  const source = SCOPES[scope].replace('"1s", { name: "a0" }', '"2s", { name: "a0" }');
+  const store = { append: async (e: JournalEntry) => {
+    if (!(e.name === "b1" && e.state === "pending") && !(e.name === "c0" && e.state === "settled")) return;
+    await aRejected;
+    throw new Error(`the store refused the row of ${e.name}`);
+  } };
+  const evaluate = (module: string) => (ctx: EngineCtx) => (runInThisContext(module) as (ctx: EngineCtx) => () => Promise<unknown>)({ ...ctx,
+    effect: (name, args, site) => {
+      if (name === "parallel") for (const [k, body] of Object.entries(args[0] as Record<string, Closure>)) (args[0] as Record<string, Closure>)[k] = watch(k, body);
+      if (name !== "fanOut") return ctx.effect(name, args, site);
+      const body = args[1] as () => Promise<Closure>;
+      return ctx.effect(name, [args[0], async () => { const each = await body(); return (x: unknown, i: unknown) => watch(String(x), each)(x, i); }, ...args.slice(2)], site);
+    } });
+  try {
+    await runOnEngine(source, transform(source).module, { runId, handler: new Handler({}), evaluate, journal: new Journal({ run: runId, entries: [], store }), ...(how === "released" ? { beforeEffect: (kind: EffectKind) => kind === "spawn" ? "budget spent" : undefined } : {}) });
+    return { order, ended: undefined, slept };
+  } catch (e) { return { order, ended: e, slept }; }
+}
 
 for (const version of ["1", "2"] as const) {
   const v = `version ${version}`;
@@ -148,17 +191,24 @@ for (const version of ["1", "2"] as const) {
   check(`${v}: a refusal in one branch leaves an effect another branch was already allowed`,
     both.error?.name === "RunReleased" && names(both) === "parallel:p:pending sleep:a:pending sleep:a:settled" && both.appends.at(-1)?.status === "ok" && both.dispatched.join() === "sleep", [both.error, names(both), both.appends.at(-1)?.status, both.dispatched]);
   for (const [scope, program] of Object.entries(SCOPES)) {
-    // The sleep of b is done and its row is on the way to the store when a ends.
+    // The store refuses the row of c's finished sleep, but not before a was released or held.
     for (const [how, ends] of [["released", "policy"], ["held", "held row"]] as const) {
       const d: Drive = { source: `try { ${program} } catch (e) { log("caught " + e.message); }`, runId: `${scope}-${how}-${version}`, ...(how === "released" ? { policy: (kind) => kind === "spawn" ? "budget spent" : undefined } : {}) };
-      const refused = await drive(version, { ...d, refuse: { step: "b0", ends } });
+      const refused = await drive(version, { ...d, refuse: { step: "c0", ends } });
       const row = (name: string) => refused.entries.find((x) => x.name === name)?.state;
       check(`${v}: a finished step whose row the store refuses ends the run although another branch of the ${scope} was ${how} first, and the scope stays pending`,
-        refused.error?.name === "JournalAppendRejected" && refused.lost === "ok" && row("s") === "pending" && row("b0") === "pending" && refused.logged.length === 0, [refused.error, refused.lost, names(refused), refused.logged]);
+        refused.error?.name === "JournalAppendRejected" && refused.lost === "ok" && row("s") === "pending" && row("c0") === "pending" && refused.logged.length === 0, [refused.error, refused.lost, names(refused), refused.logged]);
     }
   }
   const empty = await drive(version, { source: GUARDED, runId: `empty-${version}`, policy: () => "" });
   check(`${v}: an empty reason is a reason too, and stays empty`, empty.error?.name === "RunReleased" && empty.error.message.endsWith("next effect: "), empty.error);
+}
+
+for (const scope of ["parallel", "fanOut"] as const) for (const how of ["released", "held"] as const) {
+  const { order, ended, slept } = await rejections(scope, how);
+  const seen = order.map(([branch, e]) => `${branch} ${e.name}${e instanceof JournalAppendRejected ? ` ${e.stepKey.split("/").at(-1)} ${e.state}` : ""}`);
+  check(`${scope}: with a branch ${how} first, a second effect that never started and a finished one, the run ends with the finished one's row`,
+    seen.join(", ") === `a ${how === "held" ? "RunHeld" : "RunReleased"}, b JournalAppendRejected sleep:b1#0 pending, c JournalAppendRejected sleep:c0#0 settled` && slept === 3 && ended === order[2]?.[1], [seen, slept, String(ended)]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

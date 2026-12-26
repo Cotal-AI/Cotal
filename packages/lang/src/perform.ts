@@ -1036,11 +1036,13 @@ function throwIfStackExhausted(settled: readonly PromiseSettledResult<unknown>[]
   if (exhausted !== undefined) throw exhausted.reason as Error;
 }
 
-/** A row the store refused ends the run ahead of a branch that was released or held: that step
- *  is done and the journal cannot say so (§7.6, §9.2, §10.5). */
+/** A row the journal could not record ends the run ahead of a branch that was released or held
+ *  (§7.6, §9.2, §10.5). The error names one row, a finished step's if there is one: its work is done
+ *  and nothing else says so, while a step whose first row was refused never started. */
 function throwIfRowRefused(settled: readonly PromiseSettledResult<unknown>[]): void {
-  const refused = settled.find((r): r is PromiseRejectedResult => r.status === "rejected" && r.reason instanceof JournalAppendRejected);
-  if (refused !== undefined) throw refused.reason as Error;
+  const refused = settled.flatMap((r) => (r.status === "rejected" && r.reason instanceof JournalAppendRejected ? [r.reason] : []));
+  const row = refused.find((e) => e.state === "settled") ?? refused[0];
+  if (row !== undefined) throw row;
 }
 
 export async function runScope(
