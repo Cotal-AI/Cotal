@@ -70,7 +70,7 @@ import {
   type EpServeHandle,
   type SpaceAuth,
 } from "@cotal-ai/core";
-import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, emitSentinel, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import {
   authDir,
   createManagerInstanceIdentity,
@@ -350,10 +350,13 @@ async function openControllerStack(
   const cotalHome = join(root, label, "home");
   mkdirSync(ws, { recursive: true, mode: 0o700 });
   mkdirSync(cotalHome, { recursive: true, mode: 0o700 });
+  const sandbox = recordSmokeSandbox({ root: ws, cotalHome, xdgConfigHome: sharedXdgHome });
   const server = `nats://127.0.0.1:${await freePort()}`;
   const env = sandboxedCliEnv(cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" });
-  const cli = async (args: string[], timeoutMs = 180_000) =>
-    await runCliAsync([distCli, ...args], { cwd: ws, env, timeoutMs });
+  const cli = async (args: string[], timeoutMs = 180_000) => {
+    assertSmokeSandboxDown(sandbox, args, { cwd: ws, env });
+    return await runCliAsync([distCli, ...args], { cwd: ws, env, timeoutMs });
+  };
   const tail = (r: { stdout: string; stderr: string }) => `${r.stdout}\n${r.stderr}`.trim().replace(/\s+/g, " ").slice(-220);
 
   let nc: NatsConnection | undefined;
@@ -391,8 +394,9 @@ async function openControllerStack(
 
     let down: { status: number | null; stdout: string; stderr: string } | undefined;
     let threw: string | undefined;
-    try { down = await cli(["down", "--yes", "--space", space], 120_000); }
-    catch (error) { threw = error instanceof Error ? error.message : String(error); }
+    try {
+      down = await cli(["down", "--yes", "--space", space], 120_000);
+    } catch (error) { threw = error instanceof Error ? error.message : String(error); }
 
     const left: string[] = [];
     for (const [pid, role] of recorded) {
