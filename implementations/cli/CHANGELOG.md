@@ -1,5 +1,18 @@
 # @cotal-ai/cli
 
+## 0.232.1
+
+### Patch Changes
+
+- a31418d: On Linux, a background service that Cotal starts from an SSH or console login, such as the broker or the Manager after `cotal up --detach`, now keeps running after you log out when lingering is off for the account and systemd leaves a login's processes alone, as it does by default on Debian and Ubuntu. Since 0.180.0 such a service could end about ten seconds after the last logout. On a computer that ends a login's processes (`KillUserProcesses` or `KillOnlyUsers`) you still need lingering. A service that already runs keeps its place until it is started again.
+- ca3528d: On Windows, Cotal refuses to stage or keep connector files in a folder that another account can write or replace. When the reason is a right in the folder's access list, the refusal now names the account that has it and says to take that right away. For a folder with no access list, it says to give the folder one. A link and a folder that another account owns are refused as before.
+- Updated dependencies [882eac8]
+- Updated dependencies [ca3528d]
+  - @cotal-ai/core@0.232.1
+  - @cotal-ai/workspace@0.232.1
+  - @cotal-ai/owner-session@0.232.1
+  - @cotal-ai/seat@0.232.1
+
 ## 0.232.0
 
 ### Patch Changes
