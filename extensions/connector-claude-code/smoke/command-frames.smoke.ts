@@ -6,7 +6,7 @@
  * Run: pnpm smoke:claude-command-frames
  * Graded: node scripts/mutation-proof.mjs --config extensions/connector-claude-code/smoke/mutations/command-frames.json
  */
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -245,13 +245,17 @@ check("a skill left by an unconfirmed reload is not reported as the person's",
   reloads === 2 && unsure.report.state === "failed" && unsure.report.skills.length === 1 && unsure.report.skills[0].name === "beta" && unsure.report.skills[0].from !== "other", unsure.report);
 
 // Windows does not remove a folder that is in use. Here a folder that may not be written stands in for one.
-const held = await reported((dir) => {
-  mkdirSync(join(dir, "plugins", "pkg-a"));
-  writeFileSync(join(dir, "plugins", "pkg-a", "open"), "");
-  chmodSync(join(dir, "plugins", "pkg-a"), 0o500);
-}, () => LISTED);
-const kept = readdirSync(held.dir).filter((name) => name.startsWith(".plugins-")).map((name) => join(held.dir, name, "previous", "pkg-a"));
-for (const path of kept) chmodSync(path, 0o700);
-rmSync(held.root, { force: true, recursive: true });
-check("a confirmed change stands when the earlier folder cannot be removed", held.report.state === "listed" && held.report.applied === 1, held.report);
+if (process.platform === "win32" || process.getuid?.() === 0) console.log("SKIP  the folder that cannot be removed: Windows and root remove a folder without write permission");
+else {
+  const held = await reported((dir) => {
+    mkdirSync(join(dir, "plugins", "pkg-a"));
+    writeFileSync(join(dir, "plugins", "pkg-a", "open"), "");
+    chmodSync(join(dir, "plugins", "pkg-a"), 0o500);
+  }, () => LISTED);
+  const kept = readdirSync(held.dir).filter((name) => name.startsWith(".plugins-")).map((name) => join(held.dir, name, "previous", "pkg-a")).filter((path) => existsSync(path));
+  for (const path of kept) chmodSync(path, 0o700);
+  rmSync(held.root, { force: true, recursive: true });
+  check("a confirmed change stands when the earlier folder cannot be removed",
+    kept.length === 1 && held.report.state === "listed" && held.report.applied === 1, { kept: kept.length, ...held.report });
+}
 finish();
