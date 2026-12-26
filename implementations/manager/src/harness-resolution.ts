@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { desktopAppCopy, openFolderWriterGap, preferredWindowsCodex, resolveOnPath, type DesktopApp } from "@cotal-ai/workspace";
+import { desktopAppCopy, openFolderWriterGap, preferredWindowsCodex, resolveOnPath, unreadDesktopApp, type DesktopApp } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -98,7 +98,7 @@ export function resolveHarness(
     const { desktop, executable, unread: why } = desktopAppCopy({ name, pkg }, bin, env);
     if (executable) binaries[bin] = executable;
     else missing.push(bin);
-    if (desktop && why) unread.push(`Cotal can't tell whether the ${desktop.app} app brings ${desktop.brings}: ${why}`);
+    if (desktop && why) unread.push(unreadDesktopApp(desktop, why));
   }
   const reasons = [
     ...moved,

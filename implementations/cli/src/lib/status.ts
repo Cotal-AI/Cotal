@@ -4,7 +4,7 @@ import { extensionNames, materializeExtension } from "../ext-loader.js";
 import { findNatsServer, natsServerProblem } from "./nats-bin.js";
 import { displayCmd } from "./self-exec.js";
 import { serviceInstanceStore, serviceInstances } from "./service-instances.js";
-import { missingHarnessExecutables } from "./spawn-defaults.js";
+import { harnessPrograms } from "./spawn-defaults.js";
 import { resolvedWindowsCodex } from "@cotal-ai/workspace";
 import { cliVersion } from "./version.js";
 
@@ -83,8 +83,8 @@ export interface MachineStatus {
 }
 
 /** One installed connector's harness readiness: the executables it declares (`requires`), the ones
- *  of those not on PATH, and its declared setup provider (`undefined` when a manifest cached before
- *  setup refs were cannot say). */
+ *  of those that no program is there for, and its declared setup provider (`undefined` when a manifest
+ *  cached before setup refs were cannot say). */
 export interface HarnessStatus {
   name: string;
   requires: readonly string[];
@@ -113,7 +113,7 @@ export function connectorHarnesses(): HarnessStatus[] {
     declared.set(connector.name, { requires: connector.requires ?? [], setup: connector.setup ?? null });
   return [...declared]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([name, { requires, setup }]) => ({ name, requires, missing: missingHarnessExecutables(requires), setup }));
+    .map(([name, { requires, setup }]) => ({ name, requires, missing: harnessPrograms(name, requires).missing, setup }));
 }
 
 /** The local prerequisite that blocks a bare spawn, for human Next sections. */

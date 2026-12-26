@@ -14,6 +14,7 @@ import type { PreparedManifest } from "./preflight.js";
 import type { PreparedAgent } from "./prepare.js";
 import type { ResolvedChannel } from "./model.js";
 import { seedBeforeLaunch } from "../../seed/launch.js";
+import { programsFromDesktopApps } from "../spawn-defaults.js";
 
 /** A path-safe run id naming the transient `.cotal/run/<runId>/` dir and tying to the ledger. */
 export function genRunId(): string {
@@ -126,8 +127,8 @@ export function manifestToChannels(prepared: PreparedManifest): ChannelRegistryF
 }
 
 /** Preflight the connectors: MATERIALIZE every distinct connector type from the manifest (seeded or
- *  `ext add`ed — nothing static-imports them on the published binary) and require its binaries on
- *  PATH. Fail before any mutation (no fallback). Returns an error sentence, or "". */
+ *  `ext add`ed — nothing static-imports them on the published binary) and require the programs that the
+ *  Manager will look for: on PATH, or inside the maker's desktop app. Fail before any mutation (no fallback). Returns an error sentence, or "". */
 export async function preflightConnectors(prepared: PreparedManifest): Promise<string> {
   const types = [...new Set(prepared.agents.map((a) => a.agentType))];
   // The connectors it reads are the ones `up` seeds, so an `up` that deferred its seed runs it here.
@@ -142,8 +143,8 @@ export async function preflightConnectors(prepared: PreparedManifest): Promise<s
       continue;
     }
     const codex = connector.name === "codex" ? preferredWindowsCodex() : undefined;
-    const missing = (connector.requires ?? []).filter((bin) => !resolveOnPath(bin === "codex" && codex ? codex : bin));
-    if (missing.length) problems.push(`${type} needs ${missing.join(", ")} on PATH`);
+    const { missing, unread } = programsFromDesktopApps(connector.name, (connector.requires ?? []).filter((bin) => !resolveOnPath(bin === "codex" && codex ? codex : bin)));
+    if (missing.length) problems.push(`${type} needs ${missing.join(", ")} on PATH`, ...unread);
     const variantUsers = prepared.agents.filter((a) => a.agentType === type && a.variant);
     if (variantUsers.length && !connector.supportsModelVariant)
       problems.push(`${type} does not support model variants (used by ${variantUsers.map((a) => a.name).join(", ")})`);

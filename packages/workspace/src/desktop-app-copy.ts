@@ -27,6 +27,20 @@ export function desktopAppCopy(connector: { readonly name: string; readonly pkg?
   return copy.executable || copy.unread ? { desktop: DESKTOP_APPS[command], ...copy } : {};
 }
 
+/** What to say where a desktop app's folder can't be read, so that nobody knows whether it brings the program. */
+export const unreadDesktopApp = ({ app, brings }: DesktopApp, why: string): string => `Cotal can't tell whether the ${app} app brings ${brings}: ${why}`;
+
+/** The desktop apps' programs for the `commands` of a connector that no installed program is there for. */
+export function desktopAppPrograms(connector: { readonly name: string; readonly pkg?: string }, commands: readonly string[], env: NodeJS.ProcessEnv = process.env):
+{ readonly binaries: Readonly<Record<string, string>>; /** The commands that nothing is there for. */ readonly missing: string[]; /** What kept Cotal from telling, in whole sentences. */ readonly unread: string[] } {
+  const looked = commands.map(command => ({ command, ...desktopAppCopy(connector, command, env) }));
+  return {
+    binaries: Object.fromEntries(looked.flatMap(({ command, executable }) => executable ? [[command, executable]] : [])),
+    missing: looked.filter(({ executable }) => !executable).map(({ command }) => command),
+    unread: looked.flatMap(({ desktop, unread }) => desktop && unread ? [unreadDesktopApp(desktop, unread)] : []),
+  };
+}
+
 /** The desktop app that `program`, which PATH found for `command`, belongs to. Agents run it like any installed command. Only the app
  *  changes it. With `unread`, which is what kept Cotal from telling, the program may be the app's. That counts for the app that brings
  *  `command` only, so nothing else has to wait for its folder. */
