@@ -90,5 +90,6 @@ export function failureOf(error: unknown, title: string): Failure {
   const known = code && Object.hasOwn(KNOWN, code) ? KNOWN[code]!() : undefined;
   if (known) return known;
   const outer = error instanceof DaemonRefusal && Object.hasOwn(KNOWN, error.code) ? KNOWN[error.code]!() : undefined;
-  return outer ?? again(title, `${ownWords(error) || "The background service refused the request. Nothing is assumed to have changed."}${remedyOf(error)}`);
+  const silent = error instanceof DaemonRefusal ? "The background service refused the request." : "Something went wrong in the app.";
+  return outer ?? again(title, `${ownWords(error) || `${silent} Nothing is assumed to have changed.`}${remedyOf(error)}`);
 }
