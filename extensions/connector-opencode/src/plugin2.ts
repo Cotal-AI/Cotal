@@ -800,7 +800,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
 
     // Surface the running tool as presence activity — parity with 1.x's `tool.execute.before`.
     await target.tool.hook("execute.before", (e) => {
-      asks.toolStarted(e.id, { name: e.tool, input: () => e.input }); // a subagent's call too: its asks are served
+      asks.toolStarted(e.id, { name: e.tool, input: () => e.input }, e.sessionID); // a subagent's call too: its asks are served
       if (sessionID && e.sessionID !== sessionID) return;
       agent.noteActivity();
       void safeStatus("working", e.tool);

@@ -36,18 +36,19 @@ export interface OpenCodePrompts {
   asked(ask: OpenCodeAsk): void;
   /** OpenCode announced the reply to an ask, with what the reply did. */
   replied(id: string, effect: PromptEffect): void;
-  /** The turn ended, so OpenCode waits on no ask of it any more. */
-  turnEnded(): void;
+  /** A turn ended, so OpenCode waits on no ask of it any more. `scope` names the subagent session
+   *  whose turn it was; a subagent in the background goes on after the agent's own turn. */
+  turnEnded(scope?: string): void;
 }
 
 export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; warn(msg: string): void }): OpenCodePrompts {
-  const live = new Map<string, { hold: PromptHold; answered: boolean }>();
+  const live = new Map<string, { hold: PromptHold; answered: boolean; scope: string | undefined }>();
   return {
     serves: (id) => live.has(id),
     asked(ask) {
       const desk = opts.desk();
       if (!desk) return;
-      const entry = { answered: false } as { hold: PromptHold; answered: boolean };
+      const entry = { answered: false, scope: ask.content.source?.scope } as { hold: PromptHold; answered: boolean; scope: string | undefined };
       try {
         entry.hold = desk.open({ content: ask.content, openMs: OPEN_MS, settleMs: SETTLE_MS }, {
           deliver: async (verdict) => {
@@ -69,8 +70,8 @@ export function createOpenCodePrompts(opts: { desk(): PromptDesk | undefined; wa
       // The reply to an answer given here is reported by `deliver`, from OpenCode's own answer.
       if (entry && !entry.answered) entry.hold.settle({ kind: "local", seen: { tie: "prompt", effect } });
     },
-    turnEnded() {
-      for (const entry of live.values()) if (!entry.answered) entry.hold.settle({ kind: "withdrawn" });
+    turnEnded(scope) {
+      for (const entry of live.values()) if (!entry.answered && entry.scope === scope) entry.hold.settle({ kind: "withdrawn" });
     },
   };
 }
@@ -96,8 +97,9 @@ const ONCE: PromptOption = { id: "once", label: "Allow once", effect: "proceed" 
 const REJECT: PromptOption = { id: "reject", label: "Reject", effect: "refuse", note: "optional" };
 
 /** The prompt for a permission ask. Its subject is the gated tool call; with no call seen, it is what
- *  the call would touch. A content over the desk's limit leaves the input out, or says how large the
- *  patterns are, and then offers only Reject: the desk lets nobody approve an input it cannot show. */
+ *  the call would touch. A content over the desk's limit leaves the input out, then the patterns too,
+ *  and says how large they are. It then offers only Reject: the desk lets nobody approve an input it
+ *  cannot show. */
 export function permissionContent(p: PermissionAsk): PromptContent {
   const options = [ONCE, ...(p.always ? [{ id: "always", label: "Allow always", effect: "proceed" as const, persists: p.always }] : []), REJECT];
   const content = (subject: PromptSubject, opts: PromptOption[], body?: string): PromptContent => ({
@@ -113,8 +115,11 @@ export function permissionContent(p: PermissionAsk): PromptContent {
   const tool = p.tool;
   const shown = content(tool ? { type: "tool", name: tool.name, input: { kind: "shown", value: tool.input } } : { type: "ai.cotal.opencode.permission", data: { action: p.action, patterns: p.patterns } }, options, body);
   if (fits(shown)) return shown;
-  const omitted = tool && content({ type: "tool", name: tool.name, input: { kind: "omitted", bytes: Buffer.byteLength(canonicalJson(tool.input)) } }, [REJECT], body);
-  if (omitted && fits(omitted)) return omitted;
+  if (tool) {
+    const omitted: PromptSubject = { type: "tool", name: tool.name, input: { kind: "omitted", bytes: Buffer.byteLength(canonicalJson(tool.input)) } };
+    const beside = content(omitted, [REJECT], body);
+    return fits(beside) ? beside : content(omitted, [REJECT], `What the call would touch is left out too: ${Buffer.byteLength(body)} bytes`);
+  }
   return content({ type: "ai.cotal.opencode.permission", data: { action: p.action, omittedBytes: Buffer.byteLength(canonicalJson(p.patterns)) } }, [REJECT]);
 }
 

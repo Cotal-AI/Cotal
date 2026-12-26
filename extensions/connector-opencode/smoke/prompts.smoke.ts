@@ -147,13 +147,43 @@ console.log("\nOpenCode 2.x: a permission ask");
   check("a subagent session's ask opens a prompt scoped to that session",
     isDeepStrictEqual(p.content.source, { harness: "opencode", scope: "ses_child", toolCallId: "call_1" }), p.content.source);
 }
+for (const line of [1, 2] as const) {
+  // A subagent in the background goes on after the agent's own turn, and its ask waits for an answer.
+  const w = world(line), ends = (session: string) => w.asks.event(line === 1 ? "session.idle" : "session.execution.succeeded", { sessionID: session });
+  const ask = (id: string, session: string) => w.asks.event("permission.asked", line === 1
+    ? { id, sessionID: session, permission: "bash", patterns: ["git push"], always: [], tool: { messageID: "msg_1", callID: `call_${id}` } }
+    : { ...permission2(id, session), source: { type: "tool", messageID: "msg_1", id: `call_${id}` } });
+  const id = (toolCallId: string) => list(w).open.find((s) => read(w, s.id).content.source?.toolCallId === toolCallId)?.id ?? "none";
+  w.asks.event("session.created", line === 1 ? { info: { id: "ses_child", parentID: SESSION } } : { sessionID: "ses_child", parentID: SESSION });
+  w.asks.toolStarted("call_per_later", { name: "bash", input: () => ({ command: "git push" }) }, "ses_child");
+  ask("per_own", SESSION);
+  ask("per_child", "ses_child");
+  const own = id("call_per_own"), child = id("call_per_child");
+  w.asks.turnEnded();
+  ends(SESSION);
+  await flush();
+  check(`${line}.x: the end of the agent's own turn withdraws its own ask and leaves a subagent's open`,
+    closedAs(stateOf(w, own), { kind: "withdrawn" }) && stateOf(w, child)?.kind === "open", [stateOf(w, own), stateOf(w, child)]);
+  await answer(w, child, "once");
+  check(`${line}.x: the subagent's ask can still be answered`, closedAs(stateOf(w, child), { kind: "answered" }) && w.sent.length === 1, [stateOf(w, child), w.sent]);
+  ask("per_later", "ses_child");
+  ask("per_next", SESSION);
+  const later = id("call_per_later"), next = id("call_per_next");
+  check(`${line}.x: a call the subagent started before that is still shown with its input`,
+    isDeepStrictEqual(read(w, later).content.subject, { type: "tool", name: "bash", input: { kind: "shown", value: { command: "git push" } } }), read(w, later).content.subject);
+  ends("ses_other");
+  ends("ses_child");
+  await flush();
+  check(`${line}.x: the end of the subagent's turn withdraws its ask and leaves the agent's own open`,
+    closedAs(stateOf(w, later), { kind: "withdrawn" }) && stateOf(w, next)?.kind === "open", [stateOf(w, later), stateOf(w, next)]);
+}
 
 console.log("\nThe gated tool call as the subject");
 {
   const w = world(2);
   // The hook's event as 2.x hands it over; a later hook may replace its input before the tool runs.
   const started = { tool: "shell", id: "call_1", input: { command: "echo perm-check" } as Record<string, unknown> };
-  w.asks.toolStarted(started.id, { name: started.tool, input: () => started.input });
+  w.asks.toolStarted(started.id, { name: started.tool, input: () => started.input }, SESSION);
   started.input = { command: "echo perm-check", timeout: 120 };
   w.asks.event("permission.asked", permission2());
   const p = read(w, only(w).id);
@@ -164,7 +194,7 @@ console.log("\nThe gated tool call as the subject");
 {
   const w = world(2);
   const input = { path: "big.txt", content: "x".repeat(AGENT_PROMPT_CONTENT_MAX_BYTES) };
-  w.asks.toolStarted("call_1", { name: "write", input: () => input });
+  w.asks.toolStarted("call_1", { name: "write", input: () => input }, SESSION);
   w.asks.event("permission.asked", { ...permission2(), action: "edit", resources: ["big.txt"], save: [] });
   const p = read(w, only(w).id);
   check("an input over the content limit is left out with its size, and only Reject is offered, since nobody may approve an input they cannot see",
@@ -172,8 +202,17 @@ console.log("\nThe gated tool call as the subject");
       && isDeepStrictEqual(p.content.options.map((o) => o.id), ["reject"]) && p.content.body?.text === "big.txt", p.content);
 }
 {
+  const w = world(2), command = `echo ${"x".repeat(AGENT_PROMPT_CONTENT_MAX_BYTES)}`;
+  w.asks.toolStarted("call_1", { name: "shell", input: () => ({ command }) }, SESSION);
+  w.asks.event("permission.asked", { ...permission2(), resources: [command] });
+  const p = read(w, only(w).id);
+  check("a command too long for the input and for the text keeps the tool's name and the size of its input, and only Reject is offered",
+    isDeepStrictEqual(p.content.subject, { type: "tool", name: "shell", input: { kind: "omitted", bytes: Buffer.byteLength(canonicalJson({ command })) } })
+      && p.content.body?.text === `What the call would touch is left out too: ${command.length} bytes` && isDeepStrictEqual(p.content.options.map((o) => o.id), ["reject"]), { ...p.content, body: p.content.body?.text.slice(0, 200) });
+}
+{
   const w = world(2);
-  w.asks.toolStarted("call_1", { name: "shell", input: () => ({ command: "echo perm-check" }) });
+  w.asks.toolStarted("call_1", { name: "shell", input: () => ({ command: "echo perm-check" }) }, SESSION);
   w.asks.turnEnded();
   w.asks.event("permission.asked", permission2());
   const p = read(w, only(w).id);
@@ -183,7 +222,7 @@ console.log("\nThe gated tool call as the subject");
 {
   const w = world(1);
   const output = { args: { command: "git push" } };
-  w.asks.toolStarted("call_1", { name: "bash", input: () => output.args });
+  w.asks.toolStarted("call_1", { name: "bash", input: () => output.args }, SESSION);
   w.asks.event("permission.asked", { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["git push"], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } });
   check("on 1.x the subject is the call `tool.execute.before` saw, its arguments shown",
     isDeepStrictEqual(read(w, only(w).id).content.subject, { type: "tool", name: "bash", input: { kind: "shown", value: { command: "git push" } } }), read(w, only(w).id).content);
@@ -198,7 +237,7 @@ const UNBUILT: [string, () => unknown, string][] = [
 const permissionOn = (line: 1 | 2) => line === 2 ? permission2() : { id: "per_1", sessionID: SESSION, permission: "bash", patterns: ["echo"], metadata: {}, always: [], tool: { messageID: "msg_1", callID: "call_1" } };
 for (const line of [1, 2] as const) for (const [what, input, reason] of UNBUILT) {
   const w = world(line);
-  w.asks.toolStarted("call_1", { name: "shell", input });
+  w.asks.toolStarted("call_1", { name: "shell", input }, SESSION);
   w.asks.event("permission.asked", permissionOn(line));
   await flush();
   check(`on ${line}.x an ask whose input ${what} opens no prompt and sends OpenCode no reply, and the log says why`,
@@ -207,7 +246,7 @@ for (const line of [1, 2] as const) for (const [what, input, reason] of UNBUILT)
 for (const line of [1, 2] as const) {
   const w = world(line);
   let broken = false;
-  w.asks.toolStarted("call_1", { name: "shell", input: () => { if (broken) throw new Error("no input"); return { command: "echo" }; } });
+  w.asks.toolStarted("call_1", { name: "shell", input: () => { if (broken) throw new Error("no input"); return { command: "echo" }; } }, SESSION);
   w.asks.event("permission.asked", permissionOn(line));
   const { id } = only(w);
   broken = true;

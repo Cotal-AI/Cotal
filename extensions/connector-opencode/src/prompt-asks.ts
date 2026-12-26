@@ -122,9 +122,10 @@ function form2Ask(form: Form2, send: Send, scope?: string): OpenCodeAsk | string
 export interface OpenCodeAsks {
   /** Every event the plugin sees, by its type and payload. */
   event(type: string, data: Record<string, unknown>): void;
-  /** A tool call started, from the plugin's `execute.before` hook. */
-  toolStarted(callID: string, call: ToolCallSeen): void;
-  /** The session's turn ended, so OpenCode waits on no ask of it any more. */
+  /** A tool call of this session started, from the plugin's `execute.before` hook. */
+  toolStarted(callID: string, call: ToolCallSeen, session: string): void;
+  /** The driven session's turn ended, so OpenCode waits on no ask of it any more. A subagent's asks
+   *  end with that session's own turn, which `event` sees. */
   turnEnded(): void;
 }
 
@@ -135,11 +136,11 @@ export interface ToolCallSeen {
   input(): unknown;
 }
 
-/** The turn's started tool calls, by call id, for the permission asks that name them. */
+/** The started tool calls of each running turn, by call id, for the permission asks that name them. */
 function toolCalls(warn: (msg: string) => void) {
-  const calls = new Map<string, ToolCallSeen>();
+  const calls = new Map<string, ToolCallSeen & { session: string }>();
   return {
-    started: (id: string, call: ToolCallSeen) => void calls.set(id, call),
+    started: (id: string, call: ToolCallSeen, session: string) => void calls.set(id, { ...call, session }),
     gated(id: string | undefined): PermissionAsk["tool"] {
       if (id === undefined) return undefined;
       const call = calls.get(id);
@@ -148,7 +149,8 @@ function toolCalls(warn: (msg: string) => void) {
       warn(`OpenCode asked permission for tool call ${id}, whose input this plugin did not see; the prompt shows what the call would touch`);
       return undefined;
     },
-    clear: () => calls.clear(),
+    /** Forget the calls of every session `over` says yes to. */
+    forget: (over: (session: string) => boolean) => { for (const [id, call] of calls) if (over(call.session)) calls.delete(id); },
   };
 }
 
@@ -166,6 +168,17 @@ function scopes(session: () => string | undefined) {
   const of = (id: unknown): { scope?: string } | undefined =>
     typeof id !== "string" ? undefined : id === session() ? {} : children.has(id) ? { scope: id } : undefined;
   return { of, child: (id: unknown, parent: unknown) => { if (typeof id === "string" && of(parent)) children.add(id); } };
+}
+
+/** Ends the turn of the session an event names when that is a subagent's, or of the driven session
+ *  when none is named. What another session's calls left goes with the driven session's. */
+function turnEnds(prompts: OpenCodePrompts, calls: ReturnType<typeof toolCalls>, scope: ReturnType<typeof scopes>) {
+  return (child?: unknown): void => {
+    const ended = scope.of(child)?.scope;
+    if (child !== undefined && ended === undefined) return;
+    prompts.turnEnded(ended);
+    calls.forget((session) => scope.of(session)?.scope === ended);
+  };
 }
 
 /** Open an ask, or leave it with OpenCode when the form profile cannot carry it or it cannot be
@@ -188,6 +201,7 @@ export function opencode1Asks(opts: AsksOptions): OpenCodeAsks {
   const prompts = createOpenCodePrompts(opts);
   const scope = scopes(opts.session);
   const calls = toolCalls(opts.warn);
+  const turnEnded = turnEnds(prompts, calls, scope);
   return {
     event(type, p) {
       const info = p.info as { id?: unknown; parentID?: unknown } | undefined;
@@ -202,19 +216,20 @@ export function opencode1Asks(opts: AsksOptions): OpenCodeAsks {
       } else if (type === "permission.replied") prompts.replied(String(p.requestID), p.reply === "reject" ? "refuse" : "proceed");
       else if (type === "question.replied") prompts.replied(String(p.requestID), "proceed");
       else if (type === "question.rejected") prompts.replied(String(p.requestID), "cancel");
+      else if ((type === "session.idle" || type === "session.error") && p.sessionID !== undefined) turnEnded(p.sessionID);
     },
     toolStarted: calls.started,
-    turnEnded: () => {
-      prompts.turnEnded();
-      calls.clear();
-    },
+    turnEnded: () => turnEnded(),
   };
 }
+
+const EXECUTION_ENDS = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]);
 
 export function opencode2Asks(opts: AsksOptions): OpenCodeAsks {
   const prompts = createOpenCodePrompts(opts);
   const scope = scopes(opts.session);
   const calls = toolCalls(opts.warn);
+  const turnEnded = turnEnds(prompts, calls, scope);
   return {
     event(type, d) {
       const form = d.form as Form2 | undefined;
@@ -229,11 +244,9 @@ export function opencode2Asks(opts: AsksOptions): OpenCodeAsks {
       } else if (type === "permission.replied") prompts.replied(String(d.requestID), d.reply === "reject" ? "refuse" : "proceed");
       else if (type === "form.replied") prompts.replied(String(d.id), "proceed");
       else if (type === "form.cancelled") prompts.replied(String(d.id), "cancel");
+      else if (EXECUTION_ENDS.has(type) && d.sessionID !== undefined) turnEnded(d.sessionID);
     },
     toolStarted: calls.started,
-    turnEnded: () => {
-      prompts.turnEnded();
-      calls.clear();
-    },
+    turnEnded: () => turnEnded(),
   };
 }
