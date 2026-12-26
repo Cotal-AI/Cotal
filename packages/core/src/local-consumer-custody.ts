@@ -18,7 +18,7 @@ export function localConsumerClaimPath(servers: string, space: string, owner: st
   const st = lstatSync(root);
   if (process.platform !== "win32" && st.uid !== user.uid)
     throw new Error(`${root} belongs to another user of this computer (uid ${st.uid}), so Cotal can't keep the claim on this agent's inbox there; ` +
-      "ask that user or an administrator to remove the folder, then start the agent again");
+      "ask that user or an administrator to check that no agent uses the folder and to remove it, then start the agent again");
   if (!st.isDirectory() || st.isSymbolicLink() || (process.platform !== "win32" && (st.mode & 0o077) !== 0))
     throw new Error(`${root} must be a folder that only you can open${process.platform === "win32" ? "" : " (mode 700)"}, because Cotal keeps the claim on this agent's inbox there; correct it, then start the agent again`);
   const targets = [...new Set(servers.split(",").map((s) => {

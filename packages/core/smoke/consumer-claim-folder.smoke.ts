@@ -29,7 +29,7 @@ if (process.platform !== "linux") {
     assert.ok(claim().startsWith(`${folder}/`));
     found = { uid: uid + 1, mode: 0o700 };
     assert.throws(claim, { message: `${folder} belongs to another user of this computer (uid ${uid + 1}), so Cotal can't keep the claim on this agent's inbox there; ` +
-      "ask that user or an administrator to remove the folder, then start the agent again" });
+      "ask that user or an administrator to check that no agent uses the folder and to remove it, then start the agent again" });
     console.log("PASS another user's folder: the refusal names the folder, its owner and the way out");
     found = { uid, mode: 0o755 };
     assert.throws(claim, { message: `${folder} must be a folder that only you can open (mode 700), because Cotal keeps the claim on this agent's inbox there; correct it, then start the agent again` });
