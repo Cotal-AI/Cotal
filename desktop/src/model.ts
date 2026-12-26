@@ -51,7 +51,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; provider?: string | null; desired: boolean; observed: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; provider?: string | null; desired: boolean; observed: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
 export const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 export function networkState(observed: string): "offline" | "unreachable" | undefined {
   return observed === "offline" || observed === "unreachable" ? observed : undefined;
@@ -75,16 +75,16 @@ export function spaceRowRefusal(row: ComputerSpace): (SpaceRowRefusal & { retryi
   if (row.observed === "local-state-error" && !row.desired) return { ...REMOVAL_COPY.failed, action: "remove" };
   if (row.observed === "reconnect-not-saved") return { text: ROW_COPY.notSaved, action: "fix", label: "Try again" };
   if (row.custodyRecovery) return { text: TAKEN, action: "recover", label: "Move to this account" };
+  // It stands however the agent host does. A start would only run agents in that other space.
+  if (saved === "account-mismatch" && row.observed !== "removed on this computer") return { text: ROW_COPY.otherSpace, action: "remove", label: "Turn off" };
   if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
   if (saved.startsWith("The local space connection is held by ")) return { text: `${TAKEN} Turn it off to use it with this one.`, action: "remove", label: "Turn off" };
   if (saved.startsWith("disconnect refused")) return { text: ROW_COPY.removeRefused, action: "check", label: "Check again", retrying: true };
   if (saved.startsWith("local removal could not stop")) return { text: ROW_COPY.removeStopFailed, action: "check", label: "Check again" };
 }
 /** Why a space could not even begin to connect here. The approval that an older service asked the space's owner for says nothing about it. */
-function notBegun({ lastRefusal = "", serviceIdentityNeedsRepair }: ComputerSpace): SpaceView | undefined {
+function notBegun({ lastRefusal = "" }: ComputerSpace): SpaceView | undefined {
   const needs = (action: SpaceRowRefusal["action"], label: string, text: string): SpaceView => ({ word: "Needs you", text, fix: { action, label, text } });
-  if (serviceIdentityNeedsRepair) return needs("fix", "Register again", serviceIdentityNeedsRepair === "unconfirmed" ? "The space couldn't confirm the old registration is closed, so nothing changed."
-    : serviceIdentityNeedsRepair === "damaged" ? "This computer's registration in this space is damaged." : "This computer's registration in this space was lost.");
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(lastRefusal)) return needs("sign-in", "Sign in", ROW_COPY.signIn);
   if (["unreachable", "account space is currently unavailable"].includes(lastRefusal)) return { word: "Reconnecting", text: ROW_COPY.unreachable };
   // A service from before this version doesn't connect a space while no agent app is installed.

@@ -14,12 +14,14 @@
  *  C3  a user-auth space with no stock sign-in for its IdP: not-signed-in, 0 fixture requests;
  *  C4  the auth service answers the authority route with 404 (serviceEndpoints off):
  *      unsupported-by-space, exactly 1 GET, 0 POST, no identity written;
+ *  C4b the same check for an agent host only: ready-to-host, carrying that account, 1 GET, 0 POST, and
+ *      no identity written;
  *  C5  the auth service answers with its DATA account: ready-to-register, carrying that account,
  *      the daemon's endpoint and a lifecycle-shaped instance id, the identity record is 0600 in a
  *      0700 dir, and 0 POST reached the fixture;
  *  C6  a second check reuses the same instance id and account (no re-mint), 1 more GET, 0 POST;
  *  C7  the service later answers a different account: account-mismatch, the pinned account is
- *      unchanged on disk (no repin), 0 POST;
+ *      unchanged on disk (no repin), 0 POST. The check for an agent host answers the same;
  *  C8  the authority answers a redirect, or garbage: refused, 0 POST, nothing pinned;
  *  C9  the authority is unreachable: unreachable, nothing pinned;
  *  C10 the daemon writes nothing under the Manager's identity path or the mesh root;
@@ -254,6 +256,14 @@ try {
       check("C4 no identity written", identityFiles().length === 0, identityFiles());
     });
 
+    await cell("C4b ready to host", async () => {
+      resetHits();
+      answer = { status: 200, body: { v: 1, kind: "service-endpoint-authority-info", space: "ready", accountPublicKey: ACCOUNT_A } };
+      const r = await ask(paths.socket, { op: "connect-check", space: "ready", hosting: true });
+      check("C4b ready-to-host with the space's account and no instance", resultOf(r).outcome === "ready-to-host" && resultOf(r).accountPublicKey === ACCOUNT_A && resultOf(r).instanceId === undefined, r);
+      check("C4b no identity written; 1 GET, 0 POST", identityFiles().length === 0 && gets() === 1 && posts() === 0, { ids: identityFiles(), hits });
+    });
+
     firstInstance = undefined;
     await cell("C5 ready to register", async () => {
       resetHits();
@@ -284,6 +294,8 @@ try {
       const r = await ask(paths.socket, { op: "connect-check", space: "ready" });
       check("C7 account-mismatch naming both accounts", resultOf(r).outcome === "account-mismatch" && resultOf(r).pinnedAccountPublicKey === ACCOUNT_A && resultOf(r).observedAccountPublicKey === ACCOUNT_B, r);
       const rec = JSON.parse(readFileSync(join(daemonStateDir, identityFiles()[0]!), "utf8")) as Record<string, unknown>;
+      const host = await ask(paths.socket, { op: "connect-check", space: "ready", hosting: true });
+      check("C7 the check for an agent host names the same mismatch", JSON.stringify(resultOf(host)) === JSON.stringify(resultOf(r)), host);
       check("C7 the pinned account is unchanged on disk; 0 POST", rec.accountPublicKey === ACCOUNT_A && posts() === 0, { rec, hits });
     });
 
@@ -319,6 +331,7 @@ try {
       const cases: Array<[string, Frame, string]> = [
         ["without space", { op: "connect-check" }, "BAD_FIELD"],
         ["with an unknown field", { op: "connect-check", space: "ready", register: true }, "UNKNOWN_FIELD"],
+        ["with a hosting that is not true", { op: "connect-check", space: "ready", hosting: false }, "BAD_FIELD"],
         ["with a malformed space", { op: "connect-check", space: "bad space/../x" }, "BAD_FIELD"],
       ];
       let ok = 0;

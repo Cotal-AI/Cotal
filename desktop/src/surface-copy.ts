@@ -19,7 +19,7 @@ export const REMOVAL_QUESTION = {
 /** What the question before turning off every space of one account says. */
 export const ACCOUNT_SPACES_QUESTION = {
   title: (host: string): string => `Turn off your spaces at ${host} on this computer?`,
-  text: "They can't run agents here any more. You stay signed in, and the computer stays in your dashboard. If you turn a space on again later, its owner is asked to approve this computer again.",
+  text: "They can't run agents here any more. You stay signed in, and the computer stays in your dashboard. You can turn each of them on again at any time.",
   none: (host: string): string => `None of your spaces at ${host} is on for this computer.`,
   moved: "One of these spaces belongs to another account by now, so Cotal stopped there.",
 } as const;
@@ -116,6 +116,7 @@ export const ROW_COPY = {
   removeRefused: `Couldn't turn this space off. ${KEEPS_TRYING}`,
   removeStopFailed: "Couldn't turn this space off.",
   oldRegistration: "An old registration of this computer is still in this space. Turn the space off to clear it.",
+  otherSpace: "This space isn't the one that this computer knew before. If its owner set it up again, turn it off, then on again.",
   notSaved: "This space won't connect by itself after a restart, because Cotal couldn't save that.",
   updatingConnected: "Cotal is updating. This space is connected.",
   updatingSpace: "Cotal is updating this space. It connects again by itself.",
