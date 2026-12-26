@@ -1,6 +1,6 @@
-import { accessSync, constants, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, sep } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { inAny, isFile, names, runnable, searched, within } from "./app-files.js";
 import { envGet } from "./bin-path.js";
 import { OFFICIAL_CONNECTORS } from "./official-connectors.js";
 
@@ -10,30 +10,6 @@ export interface ClaudeAppCopy {
   readonly executable?: string;
   /** What could not be read, so that Cotal can't tell whether there is a copy: `<path> can't be read (<code>)`. */
   readonly unread?: string;
-}
-
-/** Something in the app's folder that could not be read. It ends the search. */
-class Unread extends Error {}
-
-/** `read(path)`, or `otherwise` where nothing is there or the read fails with `also`. */
-function reading<T>(path: string, read: (path: string) => T, otherwise: T, also?: string): T {
-  try { return read(path); }
-  catch (error) {
-    const { code } = error as NodeJS.ErrnoException;
-    if (code === "ENOENT" || code === "ENOTDIR" || code !== undefined && code === also) return otherwise;
-    throw new Unread(`${path} can't be read (${code ?? "unknown error"})`);
-  }
-}
-const names = (folder: string): string[] => reading<string[]>(folder, path => readdirSync(path), []);
-const isFile = (path: string): boolean => reading(path, file => statSync(file).isFile(), false);
-/** EACCES on a file that could be looked at says that this account may not run it. */
-const runnable = (path: string): boolean => isFile(path) && reading(path, file => { accessSync(file, constants.X_OK); return true; }, false, "EACCES");
-
-/** Whether `file` is in `folder`, whatever links lead to either of them. */
-function within(file: string, folder: string): boolean {
-  const [program, store] = [file, folder].map(path => reading<string | undefined>(path, found => realpathSync.native(found), undefined))
-    .map(path => process.platform === "win32" ? path?.toLowerCase() : path);
-  return program !== undefined && store !== undefined && program.startsWith(store + sep);
 }
 
 /** The packages the app is published as on Windows. */
@@ -81,11 +57,7 @@ function newestCopy(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string |
 /** Whether `program`, which PATH found, is a copy of the Claude app's, as where a person linked to it. Agents run it like any installed
  *  command. Only the app changes it. */
 export function inClaudeApp(program: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
-  return stores(env, platform).some(store => {
-    try { return within(program, store); }
-    // Nothing that PATH finds is in a folder that can't be read.
-    catch (error) { if (error instanceof Unread) return false; throw error; }
-  });
+  return inAny(program, stores(env, platform));
 }
 
 /** The Claude Code inside the Claude desktop app, for `command` of a connector whose PATH finds none: an installed command always comes
@@ -93,11 +65,5 @@ export function inClaudeApp(program: string, env: NodeJS.ProcessEnv = process.en
  *  runs what PATH finds. The app's folder goes into no PATH, neither an agent's nor the service's. */
 export function claudeAppCopy(connector: { readonly name: string; readonly pkg?: string }, command: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): ClaudeAppCopy {
   if (command !== "claude" || connector.name !== "claude" || connector.pkg !== OFFICIAL_CONNECTORS.claude) return {};
-  try {
-    const executable = newestCopy(env, platform);
-    return executable ? { executable } : {};
-  } catch (error) {
-    if (!(error instanceof Unread)) throw error;
-    return { unread: error.message };
-  }
+  return searched(() => newestCopy(env, platform));
 }

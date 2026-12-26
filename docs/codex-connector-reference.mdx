@@ -12,7 +12,18 @@ The `codex` connector runs a host process that owns one mesh endpoint and drives
 
 `cotal setup` uses `codex` on PATH first. If it is absent, setup looks for the ChatGPT desktop app's Codex at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` on macOS or `/usr/lib/chatgpt/resources/codex` on Linux. Setup reports which executable it used. Install the Codex CLI or, on macOS and Linux, the ChatGPT desktop app if setup cannot find either.
 
-This search applies to the personal plugin. Managed Codex agents still require `codex` on PATH, and the Codex harness row in `cotal status` reports that requirement separately from the plugin's status.
+This search applies to the personal plugin. The next section says which Codex your agents run. The Codex harness row in `cotal status` looks for the installed command only, and is separate from the plugin's status.
+
+## The Codex inside the ChatGPT app [#chatgpt-app]
+
+An installed `codex` command always comes first. Without one, agents that a Manager starts, such as the one in Cotal's background service, run the Codex inside the ChatGPT desktop app on macOS and Linux. `cotal spawn` without `--detach` or `--on` and `cotal up -f` look for the installed command only.
+
+- The app must be installed for all users, at the place that setup looks at too. An app in a person's own `Applications` folder isn't used, and neither is the one on Windows.
+- With `COTAL_CODEX_BIN` every start runs the Codex that it names, so the app's doesn't count.
+- An update of the app replaces its Codex, so the Manager looks it up again for each start. If it is gone when the start of a new agent fails, the error says so. Start the agent again.
+- The Manager takes a `codex` command that you install later, and then keeps it until it restarts. If you remove that command, the Manager refuses to start Codex agents until it restarts. It doesn't change to the app's Codex by itself.
+- The app's folder goes into no agent's `PATH`. The app updates its Codex itself, so Cotal refuses to update or remove it, also when a link on your `PATH` leads to it.
+- An agent needs your sign-in in Codex's own file, as with an installed Codex ([Connect Codex](connect-codex.mdx)). **Agent apps** in the Cotal desktop app says whether Codex is signed in, and signs you in with the app's Codex.
 
 ## Tool connection
 
