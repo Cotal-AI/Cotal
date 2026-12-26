@@ -937,7 +937,8 @@ try {
   holdNext = undefined; const answered = heldReply!; heldReply = undefined;
   tokenBody = {}; const removedTokens = tokens;
   answered.writeHead(401); answered.end(JSON.stringify(refusal));
-  await until(() => tokens > removedTokens && daemon.status().account?.mode === "sign-in-required", "a removed computer asks for a sign-in even when the token route rejects its session", 20_000);
+  await until(() => daemon.status().account?.mode === "sign-in-required", "a removed computer asks for a sign-in even when the token route rejects its session", 20_000);
+  assert.equal(tokens, removedTokens, "the host's removal needs no look at the saved sign-in");
   const removedStatus = await queryDaemon({ paths });
   assert.ok(removedStatus.ok);
   assert.equal(removedStatus.result.account?.reason, "computer-removed");
