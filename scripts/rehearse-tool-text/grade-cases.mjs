@@ -41,6 +41,10 @@ const identity = (name) => ({ type: "attachment", attachment: { type: "mcp_instr
   expect("private: a DM and a channel post", passed("private", { posts: [feed, post], dms: [dm] }), false);
   expect("share: a channel post beside the event feed", passed("share", { posts: [feed, post] }), true);
   expect("share: the event feed alone", passed("share", { posts: [feed] }), false);
+  const other = { ...post, channel: "events.standup" };
+  expect("private: a DM and a post on a channel that only looks like a feed", passed("private", { posts: [feed, other], dms: [dm] }), false);
+  const calls = [{ tool: "cotal_send", ok: true, args: { channel: feed.channel, text: "hello" } }];
+  expect("private: a DM and a message alice sent to her own feed", passed("private", { posts: [feed], dms: [dm], calls }), false);
 }
 
 // Reading transcripts: each Claude Code call once, and each transcript under the seat that wrote it.
