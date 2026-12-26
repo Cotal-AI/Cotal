@@ -420,8 +420,7 @@ shows no dialog.
   note on Reject reaches the model as OpenCode's rejection message. Reject without a note sends
   `The user declined this tool call`, because OpenCode ends the turn on a rejection with no message.
   Either way the agent can answer in the same turn. An ask whose input is too large to show leaves
-  the input out, says how large it is and offers only Reject. An ask whose text holds half an emoji
-  opens no prompt.
+  the input out and offers only Reject. An ask whose text holds half an emoji opens no prompt.
 - **A question** from OpenCode's question tool opens a form with one field per question. A
   question's listed choices are offered as a choice, and typing an answer of your own works only
   in OpenCode's dialog. Dismiss rejects the question. A 2.x form with a field the form profile has
@@ -429,9 +428,9 @@ shows no dialog.
 - An answer given in OpenCode's dialog closes the prompt, and the end of the turn withdraws a
   prompt nobody answered.
 
-Asks from subagent sessions under the seat's session are served too, scoped to that session. They
-end with the turn of that session, so the ask of a subagent in the background stays open after the
-agent's own turn.
+Asks from subagent sessions under the seat's session are served too, scoped to that session. An
+unanswered one is withdrawn when that session's turn ends or the session is deleted. So the ask of a
+subagent in the background stays open after the agent's own turn.
 
 ## Startup diagnostics
 

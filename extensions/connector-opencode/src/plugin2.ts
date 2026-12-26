@@ -1037,7 +1037,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
   idleGate?: Pick<IdleGate, "executionStarted">;
   unboundDeletions?: Pick<UnboundDeletions, "seen">;
   plane?: { stream: { event(ev: OpenCode2Event): void }; compaction: { event(ev: OpenCode2Event): void } };
-  asks: { event(type: string, data: Record<string, unknown>, at: OpenCode2Event["durable"]): void };
+  asks: { event(type: string, data: Record<string, unknown>, at: number | undefined): void };
   events?: { path?: string; flush(id: string): void };
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
   completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
@@ -1061,7 +1061,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
       seat.sessionSteer.event(ev);
       seat.plane?.stream.event(ev);
       seat.plane?.compaction.event(ev);
-      seat.asks.event(ev.type, data, ev.durable);
+      seat.asks.event(ev.type, data, ev.created);
       await dispatchOpencode2Event(ev, data, seat, state);
     }
   } catch (e) {
