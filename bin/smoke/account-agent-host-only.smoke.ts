@@ -24,11 +24,13 @@ const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("
 const FIRST = `A${"B".repeat(55)}`, OTHER = `A${"C".repeat(55)}`, answers: Record<string, string> = {};
 /** The spaces that were asked for a registration, one entry for each request. */
 const asked: string[] = [];
+/** The spaces that were asked which account they are, and the ones that don't say. */
+const looked: string[] = [], silent = new Set<string>();
 const server = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/api/auth/token") { res.end(JSON.stringify({ token: `${encode({ alg: "EdDSA", typ: "JWT" })}.${encode({ sub: "person", exp: Math.floor(Date.now() / 1000) + 3600 })}.${encode("signature")}` })); return; }
   const space = /^\/exchange\/([a-z-]+)\/service-endpoint-authority$/.exec(req.url ?? "")?.[1];
-  if (space && req.method === "GET") { res.end(JSON.stringify({ v: 1, kind: "service-endpoint-authority-info", space, accountPublicKey: answers[space] ?? FIRST })); return; }
+  if (space && req.method === "GET") { looked.push(space); if (silent.has(space)) { res.writeHead(503); res.end("{}"); return; } res.end(JSON.stringify({ v: 1, kind: "service-endpoint-authority-info", space, accountPublicKey: answers[space] ?? FIRST })); return; }
   // It takes the request and doesn't say how it stands, as while its owner has not decided.
   if (space && req.method === "POST") { asked.push(space); req.resume(); res.writeHead(503); res.end("{}"); return; }
   res.writeHead(404); res.end("{}");
@@ -42,11 +44,12 @@ const row = (slug: string) => ({ id: `id-${slug}`, slug, name: slug, kind: "team
 } });
 const answering = new Set<string>(), started: string[] = [], stopped: string[] = [];
 const host = (space: string) => ({ space, state: answering.has(space) ? "answering" : "stopped", restarts: 0, ...(answering.has(space) ? { instanceId: "fixture", hostingIntent: true } : {}) });
-const managers = {
+const hosts = {
   agents: async () => [], status: host, serviceStatus: async (space: string) => host(space), refresh: async (space: string) => host(space), startupFailure: () => undefined, hasLiveChild: (space: string) => answering.has(space), endStart: async () => {},
   start: async (space: string) => { started.push(space); answering.add(space); return host(space); },
   disconnect: async (space: string) => { stopped.push(space); answering.delete(space); return {}; },
-} as never;
+};
+const managers = hosts as never;
 
 let checks = 0;
 const ok = (name: string) => { checks++; console.log(`ok   ${name}`); };
@@ -55,6 +58,11 @@ const { createServiceConnections } = await import("../daemon/service.js");
 const { connectCheck, hostingCheck } = await import("../daemon/connect.js");
 const { daemonIdentityFile, daemonRegisterFile } = await import("../daemon/service-records.js");
 const { serviceDisconnectReview, serviceRequest } = await import("../daemon/service-request.js");
+const { createDiskFullState } = await import("../daemon/disk-state.js");
+const { DAEMON_PROTOCOL_VERSION } = await import("../daemon/endpoint.js");
+const { createHostedManagers } = await import("../daemon/manager.js");
+const { createDaemonWorker } = await import("../daemon/worker.js");
+const { DAEMON_OWNER_PROTOCOLS } = await import("../daemon/worker-protocol.js");
 /** The records of a registration, by name and content. */
 const records = (space: string): Record<string, string> => {
   const folder = join(daemonIdentityFile(space, home), "..");
@@ -71,6 +79,21 @@ const apply = (reconciler: Reconciler, ...slugs: string[]) => {
   return reconciler.apply(account as never, { v: 1, account, spaces } as never, revision, Object.fromEntries(spaces.map(item => [item.id, revision])));
 };
 const seen = (reconciler: Reconciler, space: string) => { const found = reconciler.view().find(item => item.space === space); return [found?.observed, found?.machineService, found?.lastRefusal]; };
+/** The start that Try again, a repair and an update ask the service for, sent to the service's own worker. */
+const directStart = async (space: string): Promise<{ state?: string; reason?: string }> => {
+  const services = createServiceConnections(home), nothing = () => {};
+  running.push(services);
+  const counters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0,
+    connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
+  const worker = await createDaemonWorker(DAEMON_OWNER_PROTOCOLS, { machineHome: home, services, counters, diskFull: createDiskFullState(nothing), notifyStatusWatchers: nothing,
+    opts: { paths: { socket: join(home, "daemon.sock"), lock: join(home, "daemon.lock"), state: home }, sessionDir: home, version: "1.0.0" },
+    createManagers: (...args) => ({ ...createHostedManagers(...args), ...hosts }) as never });
+  try {
+    return await new Promise<{ state?: string; reason?: string }>((done, failed) => worker.handle({ v: DAEMON_PROTOCOL_VERSION, id: "start", op: "manager-start", space }, {
+      write: async frame => { if (frame.ok && "result" in frame) done(frame.result as unknown as { state?: string; reason?: string }); else failed(new Error(JSON.stringify(frame))); },
+      replyTask: nothing, loginStarted: nothing, loginFinished: nothing, restartOwner: () => "" }));
+  } finally { await worker.close(() => false); }
+};
 try {
   saveIdpSession(home, idpUrl, { token: "fixture-session", sub: "person", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
   const first = start();
@@ -110,6 +133,17 @@ try {
   assert.deepEqual([started.length, seen(fourth.reconciler, "fresh").slice(1)], [before, ["not-requested" === fourth.services.status("fresh").state ? undefined : "disconnected", "account-mismatch"]]);
   ok("a space that answers with another account than this computer knew gets no agent host");
 
+  const refused = await directStart("fresh");
+  assert.deepEqual([started.length, refused.state], [before, "stopped"]);
+  assert.match(refused.reason ?? "", /^This space isn't the one that this computer knew before\./);
+  silent.add("fresh");
+  assert.equal((await directStart("fresh")).state, "answering", "a space that doesn't say which one it is shows that in the start, as before");
+  silent.delete("fresh"); answering.delete("fresh"); started.pop();
+  const count = looked.length;
+  assert.deepEqual([(await directStart("never-registered")).state, looked.length], ["answering", count], "where this computer knew nothing, nothing is asked");
+  assert.equal(started.pop(), "never-registered");
+  ok("a start that a person, a repair or an update asks for doesn't start agents in that other space either");
+
   // What the window and setup say to do when the owner set the space up again.
   const { agents } = await serviceDisconnectReview("fresh", managers, fourth.reconciler);
   const off = await serviceRequest({ v: 1, id: "ask", op: "service-disconnect", space: "fresh", reviewed: { agents: agents && agents.map(agent => agent.id) } } as never,
@@ -119,6 +153,19 @@ try {
   await apply(fourth.reconciler, "fresh", "waits");
   assert.deepEqual([started.slice(before), seen(fourth.reconciler, "fresh")[0]], [["fresh"], "connected"]);
   ok("turning that space off and on again connects it as the one it is now");
+
+  // The same in the dashboard. This computer made its identity for the space there, and never asked for a registration.
+  await apply(fourth.reconciler, "fresh", "waits", "again");
+  assert.equal((await connectCheck("again", home)).outcome, "ready-to-register");
+  answers.again = OTHER; answering.delete("again");
+  await apply(fourth.reconciler, "fresh", "waits", "again");
+  assert.deepEqual([seen(fourth.reconciler, "again")[2], fourth.services.status("again").state], ["account-mismatch", "not-requested"]);
+  await apply(fourth.reconciler, "fresh", "waits");
+  assert.deepEqual(records("again"), {}, "off leaves nothing of what this computer knew of it");
+  await apply(fourth.reconciler, "fresh", "waits", "again");
+  assert.deepEqual([answering.has("again"), seen(fourth.reconciler, "again")[2]], [true, undefined]);
+  await apply(fourth.reconciler, "fresh", "waits");
+  ok("turning it off and on again in the dashboard does the same");
 
   // The file is there and can't be read, so it may name any account.
   answers.fresh = FIRST;
@@ -137,6 +184,9 @@ try {
       const unread = start();
       await apply(unread.reconciler, "fresh", "waits");
       assert.deepEqual([started.length, seen(unread.reconciler, "fresh")[2]], [untold, "local-state-error"], code);
+      const again = await directStart("fresh");
+      assert.deepEqual([started.length, again.state], [untold, "stopped"], code);
+      assert.match(again.reason ?? "", /can't tell whether this is still the same space/, code);
     }
     unreadable("ENOENT");
     assert.equal((await hostingCheck("fresh", home)).outcome, "ready-to-host", "a file that went away in the meantime names no account");
@@ -160,7 +210,7 @@ try {
 
   const turnedOff = await request("service-disconnect", { reviewed: { agents: null } });
   assert.equal(turnedOff.state, "disconnected", JSON.stringify(turnedOff));
-  assert.deepEqual([stopped, records("waits")["service-connect.json"], records("waits")["register-request.json"], seen(fifth.reconciler, "waits")[0]], [["fresh", "waits"], undefined, undefined, "removed on this computer"]);
+  assert.deepEqual([stopped, records("waits")["service-connect.json"], records("waits")["register-request.json"], seen(fifth.reconciler, "waits")[0]], [["fresh", "again", "again", "waits"], undefined, undefined, "removed on this computer"]);
   ok("turning the space off closes the registration that was left there too");
 
   // The one that a person connected by hand, in a space that no account has turned on here.

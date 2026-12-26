@@ -434,6 +434,16 @@ for (const [name, space, before, after, text] of [
   assert.deepEqual([it.sent("manager-start").length, it.state(`space:${space}`), it.app.home.get().rows.find(item => item.space === space)?.text], [1, undefined, text]);
 });
 
+test("a start in a space that is another one now ends in Turn off, and not in a failure", async context => {
+  const ended = { state: "stopped", hostingIntent: true }, it = await open(context, working({ managers: [host("acme", ended)] }));
+  it.replies["manager-start"] = () => {
+    it.status = working({ account: account([connected("acme", { observed: "stopped", lastRefusal: "account-mismatch" })]), managers: [host("acme", ended)] });
+    return { space: "acme", ...ended, reason: "This space isn't the one that this computer knew before." };
+  };
+  await it.app.spaces.start(row(it, "acme"));
+  assert.deepEqual([it.sent("manager-start").length, it.state("space:acme"), row(it, "acme").fix?.label], [1, undefined, "Turn off"]);
+});
+
 test("a start that was refused keeps its reason when the service doesn't answer afterwards", async context => {
   const waits = unlisted({ state: "refused", hostingIntent: true });
   for (const [name, space, before, last, then] of [

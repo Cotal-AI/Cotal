@@ -97,6 +97,7 @@ const REFUSALS: { name: string; row: ComputerSpace; host?: Host; word: Word; lab
   { name: "account space unavailable", row: seen("not-requested", { lastRefusal: "account space is currently unavailable" }), word: "Reconnecting" },
   { name: "unreachable", row: seen("not-requested", { lastRefusal: "unreachable" }), word: "Reconnecting" },
   { name: "space connection refused", row: seen("not-requested", { lastRefusal: "space connection refused; inspect daemon status" }), word: "Needs you", label: "Try again" },
+  { name: "what this computer saved can't be read", row: seen("not-requested", { lastRefusal: "local-state-error" }), word: "Needs you", label: "Try again" },
   { name: "a refusal never seen", row: seen("not-requested", { lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }), word: "Needs you", label: "Try again" },
   { name: "Manager is not answering", row: seen("not-requested", { lastRefusal: "Manager is not answering" }), word: "Reconnecting" },
   { name: "nothing said", row: seen("not-requested"), word: "Reconnecting" },
@@ -144,12 +145,12 @@ test("every part of a start that the service names has a sentence here", () => {
 test("a button on a row names what it does and never says only Repair", () => {
   const labels = EVERY.flatMap(({ name, fix }) => fix ? [[name, fix.label]] : []);
   for (const [name, label] of labels) assert.doesNotMatch(label!, /repair/i, name);
-  assert.equal(labels.length, 32);
+  assert.equal(labels.length, 33);
 });
 
 test("each saved refusal has its row word and its one button", () => {
   for (const { name, row, host, word, label } of REFUSALS) assert.deepEqual([view(row, host).word, view(row, host).fix?.label], [word, label], name);
-  assert.equal(REFUSALS.length, 21);
+  assert.equal(REFUSALS.length, 22);
 });
 
 test("a space whose removal is running is Reconnecting and a space that is off has no word", () => {

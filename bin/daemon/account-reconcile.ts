@@ -8,7 +8,7 @@ import { isDaemonSpaceName, type HostedManager } from "./protocol.js";
 import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, isMeshRegistryError, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccounts } from "@cotal-ai/auth";
-import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
+import { checkHostingPrerequisite, ensureHostedManager, otherSpace } from "./hosting.js";
 import { isManagerStatusScopeRefused, managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } from "./manager-withdrawal.js";
@@ -226,6 +226,8 @@ interface Holds {
   set(space: string, failedWith?: string): void;
   clear(space: string): void;
   active(space: string): boolean;
+  /** Whether a removal that failed holds the space. A start that failed holds up no removal. */
+  removing(space: string): boolean;
   /** Whether the list now carries a held space as served in a row that differs from the one it failed with. The same row again, or a
    *  row that still marks it unavailable, keeps the hold. */
   endedBy(row: { slug: string }, signature: string): boolean;
@@ -235,6 +237,13 @@ type HeldRow = { id: string; slug: string; registration?: unknown };
 
 function createHolds(): Holds {
   const held = new Map<string, { until: number; failedWith?: string }>();
+  const active = (space: string) => {
+    const hold = held.get(space);
+    if (!hold) return false;
+    if (Date.now() < hold.until) return true;
+    held.delete(space);
+    return false;
+  };
   return {
     set: (space, failedWith) => {
       const now = Date.now();
@@ -242,13 +251,8 @@ function createHolds(): Holds {
       held.set(space, { until: now + 30_000, ...(failedWith !== undefined ? { failedWith } : {}) });
     },
     clear: space => { held.delete(space); },
-    active: space => {
-      const hold = held.get(space);
-      if (!hold) return false;
-      if (Date.now() < hold.until) return true;
-      held.delete(space);
-      return false;
-    },
+    active,
+    removing: space => active(space) && held.get(space)?.failedWith === undefined,
     endedBy: (row, signature) => {
       const failedWith = held.get(row.slug)?.failedWith;
       return failedWith !== undefined && !("unavailable" in row) && failedWith !== signature;
@@ -392,7 +396,8 @@ function listedAsRemoved(home: string, space: string, prior: ManagedSpace | unde
 async function disconnectAccountSpace(services: ServiceConnections, managers: Managers, space: string): Promise<void> {
   await managers.refresh(space);
   try { await managers.disconnect(space, { account: true }); }
-  finally { if (services.status(space).state !== "not-requested") await services.disconnect(space); }
+  // Also where nothing was asked of the space: what this computer knew of it would refuse the space when it is turned on again.
+  finally { await services.disconnect(space); }
 }
 
 /** Reconcile through the same checked service and Manager operations as local setup. */
@@ -400,6 +405,15 @@ async function askForApprovalAgain(services: ServiceConnections, space: string, 
   const result = await services.register(space, undefined, true);
   if (result.outcome === "approval-required" || result.outcome === "pending") { refusals.delete(space); holds.clear(space); }
   return result;
+}
+
+/** Start the agent host for a button, a repair or an update. As when the account turns a space on, one that this computer knew as another
+ *  space starts nothing, and its row says why. */
+async function startKnownSpace(home: string, managers: Managers, refusals: Map<string, string>, space: string): Promise<HostedManager> {
+  const other = await otherSpace(space, home);
+  if (!other) return managers.start(space);
+  refusals.set(space, other.outcome);
+  return { ...managers.status(space), reason: other.message };
 }
 
 function currentManagerRefusal(saved: string | undefined, hosted: HostedManager | undefined, deferred: boolean): string | undefined {
@@ -511,7 +525,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const login = loadIdpSession(home, account.idpUrl);
     const session = login?.sub ? managerLogin(account.idpUrl, login.sub, login.token).session : undefined;
     for (const [space, state] of Object.entries(saved.spaces)) {
-      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(home, space, state.owner, state.id, state.revision, session) || holds.active(space)) continue;
+      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(home, space, state.owner, state.id, state.revision, session) || holds.removing(space)) continue;
       if (state.removedAt !== undefined) { if (fresh) { delete saved.spaces[space]; persist(); } continue; }
       await removeUndesired(space, state, signal);
     }
@@ -555,6 +569,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
   return { apply, localRemoval, localAddition, serial, repairRemoval,
+    start: (space: string) => startKnownSpace(home, managers, refusals, space),
     askAgain: (space: string) => serial(() => askForApprovalAgain(services, space, refusals, holds)),
     attemptedRemoval: (space: string) => saved.spaces[space]?.removalAttempt !== undefined,
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
