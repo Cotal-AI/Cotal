@@ -216,7 +216,13 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
     const writes = new Set<Promise<void>>();
     const send = (frame: WorkerToOwner) => { channel.send(frame); };
     const timer = setTimeout(() => socket.destroy(new Error("Daemon owner handshake timed out")), 10_000);
-    const notify = () => { if (worker && chosen && token) send({ kind: "status", version: chosen, status: worker.status() }); };
+    // Timers and file watches call this. A status that can't be built now isn't sent, and a request for it gets the reason.
+    const notify = () => {
+      if (!worker || !chosen || !token) return;
+      let status: ReturnType<Worker["status"]>;
+      try { status = worker.status(); } catch { return; }
+      send({ kind: "status", version: chosen, status });
+    };
     const setup = async (message: Extract<OwnerToWorker, { kind: "welcome" }>) => {
       if (!offered || message.version !== chosen || calls) throw new Error("Invalid daemon owner protocol selection");
       clearTimeout(timer);
