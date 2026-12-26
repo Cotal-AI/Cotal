@@ -1,5 +1,23 @@
 # @cotal-ai/manager
 
+## 0.233.0
+
+### Minor Changes
+
+- cafb738: Claude Code agents without a terminal, which is how they run on Windows, can now start with Full access. Allow it once on each computer with `cotal host full-access allow`: it shows Claude Code's whole warning and what your answer covers, and takes a yes that you type. Until you decide, agents and workflow runs of that computer can start such agents, and a start by a person is refused with that command. `cotal host full-access never` refuses everybody, and `reset` goes back.
+  
+  Such an agent doesn't start in a folder whose own Claude Code settings limit what an agent may do, unless you accepted that folder in Claude Code.
+
+### Patch Changes
+
+- bc82ae3: `cotal down --preserve-state` no longer refuses with "unmanaged endpoints are live" because of an agent the manager holds asleep.
+- 7ffc212: When the Manager cannot recover an agent after a crash, its log and the recorded reason no longer say "Pi" for a Codex, OpenCode or other agent. They speak of the agent's session recovery or crash loop without naming a program.
+- Updated dependencies [cafb738]
+- Updated dependencies [5ad5d54]
+  - @cotal-ai/core@0.233.0
+  - @cotal-ai/workspace@0.233.0
+  - @cotal-ai/seat@0.233.0
+
 ## 0.232.1
 
 ### Patch Changes

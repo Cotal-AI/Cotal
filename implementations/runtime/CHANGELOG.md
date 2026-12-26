@@ -1,5 +1,21 @@
 # @cotal-ai/runtime
 
+## 0.233.0
+
+### Patch Changes
+
+- e596b76: When the journal refuses more than one row before a workflow run under a Manager ends, the error now names the row that ended the run and carries that refusal's own cause. On language version 2 it could name another one.
+- 6bb91d2: When one branch of a `parallel` or a `fanOut` is released or held and a finished step in another branch can then not be recorded, the workflow run now ends with that journal error. Before, it ended as released or held, and the lost row was mentioned nowhere. A run that would be recorded as `released` while it is being moved to another Manager stays `running`, so the next Manager takes it back.
+- Updated dependencies [cafb738]
+- Updated dependencies [e596b76]
+- Updated dependencies [5ad5d54]
+- Updated dependencies [28d3db6]
+- Updated dependencies [272aa68]
+- Updated dependencies [6bb91d2]
+  - @cotal-ai/core@0.233.0
+  - @cotal-ai/workspace@0.233.0
+  - @cotal-ai/lang@0.233.0
+
 ## 0.232.1
 
 ### Patch Changes
