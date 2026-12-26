@@ -5,6 +5,7 @@ import { account, CLOUD, connected, host, listed, nothingSetUp, refused, service
 
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const row = (space: string, lastRefusal: string, observed = "not-requested") => connected(space, { observed, lastRefusal });
+const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
 const offline = (space: string) => connected(space, { observed: "offline" });
 /** The word, the sentence and the button at the top of Home. */
 const top = (it: Stage) => { const { word, title, action } = it.app.home.get().surface; return [word, title, action?.step, action?.label]; };
@@ -24,6 +25,9 @@ test("each state of this computer has one word, one sentence and at most one but
     ["the disk is full, says the refusal", refused("DISK_FULL"), ["Needs you", "Your disk is full", "retry", "Try again"]],
     ["the disk is full, says the service", working({ diskFull: true }), ["Needs you", "Your disk is full", undefined, undefined]],
     ["the sign-in ended", working({ account: account([connected("acme")], { mode: "sign-in-required" }) }), ["Needs you", "Sign in to keep this computer connected", "sign-in", "Sign in"]],
+    ["the saved accounts can't be read", working({ account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [] }), ["Needs you", "Cotal can't read your saved accounts", undefined, undefined]],
+    ["they can't be read, and the account from before asks for a sign-in", working({ account: account([connected("acme", { observed: "unreachable" })], { mode: "sign-in-required", unread: UNREAD }) }), ["Needs you", "Cotal can't read your saved accounts", undefined, undefined]],
+    ["they can't be read, and the space from before works", working({ account: account([connected("acme")], { mode: "sign-in-required", unread: UNREAD }) }), ["Working", "This computer is connected", "dashboard", "Open dashboard"]],
     ["something to put right", working({ recovery: { state: "needed" } }), ["Needs you", "The background service needs you", undefined, undefined]],
     ["no internet", spaces(offline("acme")), ["Reconnecting", "No internet connection", undefined, undefined]],
     ["the space can't be reached", spaces(connected("acme", { observed: "unreachable" })), ["Reconnecting", "Can't reach your space", "dashboard", "Open dashboard"]],
@@ -46,6 +50,13 @@ test("each state of this computer has one word, one sentence and at most one but
   for (const [name, status, expected] of cases) {
     await context.test(name, async each => { assert.deepEqual(top(await started(each, status)), expected); });
   }
+});
+
+test("Home names the file with the saved accounts that can't be read", async context => {
+  const it = await started(context, working({ account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [] }));
+  assert.equal(it.app.home.get().surface.description, UNREAD);
+  await it.say(working());
+  assert.deepEqual(top(it).slice(0, 2), ["Working", "This computer is connected"], "it is said for as long as it is true");
 });
 
 test("the headline calls the spaces connected only where all of them are", async context => {

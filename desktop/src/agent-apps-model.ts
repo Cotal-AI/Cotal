@@ -73,12 +73,13 @@ export interface AppStatus {
   action?: { kind: "install" | "replace" | "download" | "sign-in" | "check" | "chats"; label: string };
 }
 
-/** What a row says when nothing runs on it. `replace` is the older Codex folder its installer would write over. */
-export function appStatus(app: AgentApp, platform: string, replace?: string): AppStatus {
+/** What a row says when nothing runs on it. `replace` is the older Codex folder its installer would write over. Another Codex that turns up
+ *  makes that question needless, unless the person had already said yes to it (`agreed`) and it didn't work. */
+export function appStatus(app: AgentApp, platform: string, replace?: string, agreed = false): AppStatus {
   const version = app.version ? `, version ${app.version}` : "";
   // The person already agreed to this one. Trying again only checks the new copy where the installer had put it in place.
   if (app.pendingCodexUpdate) return { tone: "warn", text: "The Codex update isn't finished.", note: app.pendingCodexUpdate, action: { kind: "replace", label: "Try again" } };
-  if (replace !== undefined && app.state === "missing") return { tone: "warn", text: "OpenAI’s installer replaces your older Codex installation.", note: replace, action: { kind: "replace", label: "Update Codex" } };
+  if (replace !== undefined && (app.state === "missing" || agreed)) return { tone: "warn", text: "OpenAI’s installer replaces your older Codex installation.", note: replace, action: { kind: "replace", label: "Update Codex" } };
   const copy = app.selectedByUpdate === true ? { copy: "Cotal uses the standalone copy in the location chosen by Update Codex." } : {};
   // How the person's own chats stand is said for every app that has such a setup. The button is there only where the setup can run.
   const chats = chatsState(app), own = chats ? { note: OWN_CHATS[chats] } : {};
@@ -143,7 +144,7 @@ export interface Done {
   readonly pathAdded?: string;
   /** The space that the person's chats were set up for. */
   readonly space?: string;
-  /** The service said that it can use the app that was just installed. */
+  /** The service said that it can use the app, after the install or later. */
   readonly found?: boolean;
 }
 
@@ -158,8 +159,8 @@ export function finishedMessage(app: AgentApp, { did, pathAdded, space, found }:
   if (waits === "agents-running") return `${said} ${uv ? "The background service can’t pick it up while agents are running." : "Your spaces can use it once the running agents finish."}${path}`;
   if (waits === "apps-changing") return `${said} Your spaces can use it once Cotal is done with the other agent apps.${path}`;
   if (waits) return `${said} Cotal couldn't confirm that the background service can use it. Choose Check again.${path}`;
-  // A sign-in shows the account and not the service, so under a service only the install before it can say that the app is ready.
-  return `${did === "signed in" && (management === "local" || found) ? `${title} is ready.` : said}${path}`;
+  // A sign-in shows the account and not the service, so only what this app's own service said of the app can add that it is ready.
+  return `${did === "signed in" && (management === "local" || management === "service" && found) ? `${title} is ready.` : said}${path}`;
 }
 
 /** Where Install downloads from, said before the click: the executables when they are not the app's

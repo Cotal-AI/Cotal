@@ -45,12 +45,17 @@ function Button({
   asChild = false,
   // The browser's own default sends the form that a button stands in.
   type = "button",
+  onClick,
+  onKeyDown,
   ...props
 }: React.ComponentProps<"button"> &
   VariantProps<typeof buttonVariants> & {
     asChild?: boolean
   }) {
   const Comp = asChild ? Slot.Root : "button"
+  // A button often takes the place of the one that was just pressed, as Cancel does for Install. The rest of that press isn't for it:
+  // the second click of a double click, and a key that is still held down.
+  const began = React.useRef(false)
 
   return (
     <Comp
@@ -60,6 +65,16 @@ function Button({
       className={cn(buttonVariants({ variant, size, className }))}
       {...(asChild ? {} : { type })}
       {...props}
+      onClick={event => {
+        if (event.detail === 1) began.current = true
+        // The browser would still send the form that the button stands in, or follow its link.
+        if (event.detail > 1 && !began.current) return event.preventDefault()
+        onClick?.(event)
+      }}
+      onKeyDown={event => {
+        if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault()
+        onKeyDown?.(event)
+      }}
     />
   )
 }
