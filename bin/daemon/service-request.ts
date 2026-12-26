@@ -61,7 +61,8 @@ export async function serviceRequest(request: Request, { home, services, manager
       const entry = findMesh(space);
       if (!entry) return notRegistered;
       if (entry.mode !== "user") return { space, state: "unsupported", message: NON_USER_AUTH_MESSAGE, remedy: NON_USER_AUTH_REMEDY };
-      if (await account.intent(space, true)) return services.status(space);
+      // Where an account manages the space, it is turned on there first. The account connects the agent host only; the registration is connected below.
+      await account.intent(space, true);
     }
     // Disconnect retires local authority even when sign-in or the account host is gone.
     // The local removal revision fences account reconciliation until a fresh enable.

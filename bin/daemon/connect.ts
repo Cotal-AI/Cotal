@@ -21,7 +21,7 @@ import { base64url, decodeJwt, decodeProtectedHeader } from "jose";
 import { mintLifecycleUid, resolveAuthProvider } from "@cotal-ai/core";
 import { claimIdentityRecord, codeSpan, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isDiskFull, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { fetchIdpJwt, IdpRateLimitedError, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession } from "@cotal-ai/auth";
-import type { ConnectCheckResult } from "./protocol.js";
+import type { ConnectCheckResult, HostingCheckResult } from "./protocol.js";
 import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
 import { DAEMON_ENDPOINT, daemonIdentityFile, hasDaemonServiceRegistrationRecords, parseDaemonServiceIdentity, serviceIdentityRepairState, SERVICE_IDENTITY_KIND, type DaemonServiceIdentity } from "./service-records.js";
@@ -51,9 +51,11 @@ const SENTENCE = {
   refused: "the space's auth service gave an answer the daemon cannot use",
 } as const;
 
-/** Check readiness for `space`. `home` is the machine home where the stock session and the daemon's
- *  own state live. */
-export async function connectCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observeRefusal?: (cause: "sign-in-required" | "permission-denied") => void, observe?: ObserveWrite): Promise<ConnectCheckResult> {
+type ObserveRefusal = (cause: "sign-in-required" | "permission-denied") => void;
+
+/** The account the space answers with, once its sign-in provider has accepted this machine's session, or what stands in the way.
+ *  It writes nothing. */
+async function answeringAccount(space: string, home: string, signal?: AbortSignal, observeRefusal?: ObserveRefusal): Promise<{ accountPublicKey: string } | Exclude<ConnectCheckResult, { outcome: "ready-to-register" }>> {
   signal?.throwIfAborted();
   const entry = findMesh(space);
   if (!entry) {
@@ -93,12 +95,11 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
     return { outcome: "refused", space, message: "the space's sign-in provider gave an answer the daemon cannot use" };
   }
 
-  let accountPublicKey: string;
   try {
     const provider = resolveAuthProvider();
     if (!provider.serviceEndpointInfo) return { outcome: "unsupported-by-space", space, message: SENTENCE["unsupported-by-space"] };
     const info = await provider.serviceEndpointInfo({ store: workspaceSecretStore(entry.root), dir: userAuthStateDir(entry.root, space, { readOnly: true }), space, signal });
-    accountPublicKey = info.accountPublicKey;
+    return { accountPublicKey: info.accountPublicKey };
   } catch (e) {
     const status = (e as { httpStatus?: number }).httpStatus;
     if (status === 404) return { outcome: "unsupported-by-space", space, message: SENTENCE["unsupported-by-space"] };
@@ -107,7 +108,30 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
       return { outcome: "unreachable", space, message: SENTENCE.unreachable };
     return { outcome: "refused", space, message: SENTENCE.refused };
   }
+}
 
+/** Whether this machine may run an agent host in `space`. An agent host needs no identity from here, so none is made. One that an
+ *  earlier registration left still names the account that the space must answer with. One that is lost or damaged names none, and
+ *  that holds up no agent. */
+export async function hostingCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observeRefusal?: ObserveRefusal): Promise<HostingCheckResult> {
+  const answer = await answeringAccount(space, home, signal, observeRefusal);
+  if ("outcome" in answer) return answer;
+  const { accountPublicKey } = answer;
+  let pinned: string | undefined;
+  try { pinned = readDaemonServiceIdentity(space, home).accountPublicKey; } catch { /* None that can be read. */ }
+  if (pinned !== undefined && pinned !== accountPublicKey) return mismatch(space, pinned, accountPublicKey);
+  return { outcome: "ready-to-host", space, accountPublicKey, message: "this machine can run agents for the space" };
+}
+
+const mismatch = (space: string, pinnedAccountPublicKey: string, observedAccountPublicKey: string) =>
+  ({ outcome: "account-mismatch" as const, space, pinnedAccountPublicKey, observedAccountPublicKey, message: ACCOUNT_MISMATCH_MESSAGE });
+
+/** Check whether this daemon could register with `space`. `home` is the machine home where the stock session and the daemon's
+ *  own state live. */
+export async function connectCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observeRefusal?: ObserveRefusal, observe?: ObserveWrite): Promise<ConnectCheckResult> {
+  const answer = await answeringAccount(space, home, signal, observeRefusal);
+  if ("outcome" in answer) return answer;
+  const { accountPublicKey } = answer;
   signal?.throwIfAborted();
   let identity: DaemonServiceIdentity;
   try {
@@ -118,7 +142,7 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
   } catch (error) {
     if (error instanceof MissingRegisteredServiceIdentity) return { outcome: "local-state-error", space,
       message: "This computer's registration in this space was lost. Cotal can register it again.",
-      remedy: `Choose Register again on this space in the app, or run ${codeSpan(daemonCommandCopy("repair", home))}.` };
+      remedy: `run ${codeSpan(daemonCommandCopy("repair", home))}` };
     observe?.(error, join(daemonIdentityFile(space, home), ".."));
     if (isDiskFull(error)) return { outcome: "local-state-error", space, message: diskFullRefusal("connect-check").message };
     try {
@@ -128,9 +152,7 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
     return { outcome: "local-state-error", space, reason: "saved-service-request",
       message: "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one." };
   }
-  if (identity.accountPublicKey !== accountPublicKey)
-    return { outcome: "account-mismatch", space, pinnedAccountPublicKey: identity.accountPublicKey, observedAccountPublicKey: accountPublicKey,
-      message: ACCOUNT_MISMATCH_MESSAGE };
+  if (identity.accountPublicKey !== accountPublicKey) return mismatch(space, identity.accountPublicKey, accountPublicKey);
   return { outcome: "ready-to-register", space, endpoint: DAEMON_ENDPOINT, instanceId: identity.instanceId, accountPublicKey,
     message: "this daemon can ask the space to register it; the space owner must still approve it, and nothing has been registered" };
 }
