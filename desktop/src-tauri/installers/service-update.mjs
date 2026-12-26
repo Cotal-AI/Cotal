@@ -330,6 +330,8 @@ async function finish(rollback = false, quiet = false) {
   const version = JSON.parse(readFileSync(join(root, 'runtime', 'package.json'), 'utf8')).version;
   if (version !== (rollback ? state.oldVersion : targetVersion)) throw new Error('The installed version does not match the setup handover. Run the installer again.');
   if (!rollback) {
+    // An earlier run may have got as far as `ready`. The files are checked again, and until then nothing may start from them.
+    if (state.phase === 'ready') { state.phase = 'copying'; write(stateFile, state); }
     const manifest = JSON.parse(readFileSync(join(root, 'runtime', 'desktop-runtime.json'), 'utf8'));
     if (manifest.version !== targetVersion || !Array.isArray(manifest.files) || manifest.files.length === 0) throw new Error('The replacement runtime inventory is invalid. Run the installer again.');
     const hashDeadline = Date.now() + 120_000;

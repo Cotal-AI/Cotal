@@ -273,8 +273,9 @@ async function recoverInterruptedCopy() {
   }
 }
 
-/** Setup's last step is ended before it checked a file, then after the check with the service still off, then again with a file damaged.
- *  Cotal starts each time as at sign-in. It finishes the first two by itself. In the third it starts nothing and says what to do. */
+/** Setup's last step is ended before it checked a file or after the check, with the service still off. Then the app starts: as at sign-in, or as
+ *  setup starts it again after an update, where the update's record says whether its window opens. It finishes setup by itself.
+ *  Last, a file is damaged after the check. Then it starts nothing and says what to do. */
 async function proveLastStepFinishes() {
   const target = join(root, 'N1-setup.exe');
   const preload = new URL('win-updater-interrupt-finish.mjs', import.meta.url).href;
@@ -288,16 +289,19 @@ async function proveLastStepFinishes() {
   };
   const endApp = async pid => { process.kill(pid); await until('app ended', async () => alive(pid), value => !value, 30_000); };
   mode = 'valid';
-  for (const [name, before] of [['no file checked', 'inspect'], ['service still off', 'enable']]) {
+  const updateRecord = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-apply.json');
+  for (const [name, before, args, reopen] of [['no file checked', 'inspect', ['--background']], ['service still off', 'enable', ['--background'], true], ['quiet update', 'inspect', [], false]]) {
     await endLastStep(name, before);
-    const app = launchApp(['--background']);
+    if (reopen !== undefined) writeFileSync(updateRecord, JSON.stringify({ schema: 1, from: '0.164.8', target: '0.164.9', phase: 'installing', reopen, relaunchPending: true, reason: null }));
+    const app = launchApp(args);
     await until(`${name}: service runs again`, () => call('daemon', 'status'), value => value.ok && value.result.version === '0.164.9' && value.result.state === 'ready' && readHandover() === null);
     const window = await ui('describe');
     record(`${name}: finished`, { setup: readSetupResult(), service: await nativeService(), window });
-    assert.deepEqual([readSetupResult()?.code, window.pid, window.visible], [0, app, false], 'finished by the app that runs now, with its window still closed');
+    assert.deepEqual([readSetupResult()?.code, window.pid, window.visible], [0, app, reopen === true], 'finished by the app that runs now, with its window as the update left it');
+    if (reopen) record(`${name}: main view`, await until(`${name}: result read`, () => ui('dump'), value => !existsSync(updateRecord) && !value.nodes.some(row => row.id === 'recover')));
     await endApp(app);
   }
-  await endLastStep('damaged file', 'inspect');
+  await endLastStep('damaged file', 'enable');
   const file = JSON.parse(readFileSync(join(runtime, 'desktop-runtime.json'), 'utf8')).files.at(-1).path;
   writeFileSync(join(runtime, file), 'damaged');
   const app = launchApp(['--background']);

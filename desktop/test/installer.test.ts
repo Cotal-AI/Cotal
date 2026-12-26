@@ -115,11 +115,13 @@ test('the installed app carries the last step of setup, and gives it as long as 
   assert.equal(resources['installers/service-task.ps1'], 'setup/service-task.ps1', 'the helper looks for it beside itself');
   const finish = readText('../src/setup_finish.rs');
   assert.match(finish, /directory\.join\("setup"\)\.join\("service-update\.mjs"\)\)\n\s*\.args\(\["finish", folder, version\]\)/);
-  const seconds = Number(/const LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish)?.[1]);
-  assert.equal(seconds * 1000, Number(/TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" finish/.exec(readText('hooks.nsh'))?.[1]));
+  const limit = /const LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish);
+  const setups = /TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" finish/.exec(readText('hooks.nsh'));
+  assert.ok(limit && setups, 'both limits are found');
+  assert.equal(Number(limit[1]) * 1000, Number(setups[1]));
   assert.ok(finish.includes('w!("Local\\\\CotalDesktopSetup")') && readText('hooks.nsh').includes('w "Local\\CotalDesktopSetup"'), 'both hold the same mutex');
-  const app = readText('../src/app.rs'), setup = app.indexOf('.setup(|app| {');
-  assert.ok(setup > 0 && app.indexOf('crate::setup_finish::begin(', setup) < app.indexOf('crate::updater::load(', setup), 'before the updater reads the result');
+  const app = readText('../src/app.rs'), setup = app.indexOf('.setup(|app| {'), begin = app.indexOf('crate::setup_finish::begin(', setup);
+  assert.ok(setup > 0 && begin > setup && begin < app.indexOf('crate::updater::load(', setup), 'before the updater reads the result');
 });
 test('setup owns task suppression without task termination and persists caller-readable results', () => {
   const hooks = readText('hooks.nsh');

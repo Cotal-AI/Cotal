@@ -332,7 +332,7 @@ mod configured {
     struct Watch { target: String, until: Option<u64> }
     pub struct Updates {
         gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>>, watch: Mutex<Option<Watch>>, service: Mutex<Option<ServiceRecord>>,
-        /// The result as windows receive it; `receipt` above stays the start-up take that `reopen` reads.
+        /// The result as windows receive it; `receipt` above stays what `reopen` reads: the start-up take, or what `read_ahead` found.
         delivery: Mutex<Delivery<Receipt>>,
         /// The update this process runs for every caller, while it holds the record in `desktop-update-run.json`.
         run: Mutex<Option<Run>>,
@@ -421,6 +421,14 @@ mod configured {
         *state.delivery.lock().expect("new update delivery mutex") = Delivery::open(nonce(), (!setup_running).then(|| found(&saved)));
         *state.receipt.lock().expect("new update receipt mutex") = saved;
         state
+    }
+    /// The app itself finishes the setup of an update, so the result is still owed and `load` left the record alone. Whether the window
+    /// opens is in it already, so `reopen` gets it now, without taking it.
+    #[cfg(windows)]
+    pub fn read_ahead(app: &AppHandle) {
+        let state = app.state::<Updates>();
+        let mut receipt = state.receipt.lock().expect("new update receipt mutex");
+        if receipt.is_none() { *receipt = receipt_path(app).and_then(|path| crate::update_receipt::read(&path)).ok().flatten().map(Ok); }
     }
     /// Takes the record from disk once and reconciles it with the setup result, as the start-up take always has.
     fn take_record(app: &AppHandle, state: &Updates) -> Option<Result<Receipt, String>> {
@@ -1124,6 +1132,8 @@ pub async fn app_update_apply(app: tauri::AppHandle, state: tauri::State<'_, con
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 pub use configured::watch_service;
+#[cfg(all(cotal_updater, windows))]
+pub use configured::read_ahead;
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]

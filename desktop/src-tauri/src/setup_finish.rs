@@ -8,6 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use crate::app_activity::ReadJob;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -31,18 +32,18 @@ impl SetupMutex {
     }
 }
 
-/// Runs setup's last step in the background if only that is missing. Call it before anything reads setup's result.
-pub fn begin(app: &tauri::AppHandle) {
+/// Runs setup's last step in the background if only that is missing, and says whether it does. Call it before anything reads setup's result.
+pub fn begin(app: &tauri::AppHandle) -> bool {
     let version = app.package_info().version.to_string();
-    let Some(directory) = std::env::current_exe().ok().and_then(|executable| executable.parent().map(Path::to_path_buf)) else { return };
+    let Some(directory) = std::env::current_exe().ok().and_then(|executable| executable.parent().map(Path::to_path_buf)) else { return false };
     let folder = || match crate::setup_state::handover(&directory) {
         Ok(Some(handover)) if handover.target.as_deref() == Some(version.as_str()) => Some(handover.folder),
         _ => None,
     };
-    if folder().is_none() { return }
-    let Some(mutex) = SetupMutex::take() else { return };
+    if folder().is_none() { return false }
+    let Some(mutex) = SetupMutex::take() else { return false };
     // Read it again: a setup may have finished between the two.
-    let Some(folder) = folder() else { return };
+    let Some(folder) = folder() else { return false };
     let app = app.clone();
     std::thread::spawn(move || {
         let finished = run(&directory, &folder, &version);
@@ -51,8 +52,11 @@ pub fn begin(app: &tauri::AppHandle) {
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || crate::app::show(&handle));
     });
+    true
 }
 
+/// True when the step got to its end. Its exit code doesn't tell: what ends a program can give it a 0. The step removes the handover once
+/// the service is back, and then writes its result.
 fn run(directory: &Path, folder: &str, version: &str) -> bool {
     let child = Command::new(directory.join(format!("{}.exe", crate::NODE_SIDECAR)))
         .arg(directory.join("setup").join("service-update.mjs"))
@@ -65,14 +69,13 @@ fn run(directory: &Path, folder: &str, version: &str) -> bool {
         .stderr(Stdio::null())
         .spawn();
     let Ok(mut child) = child else { return false };
-    crate::app::bridge_job::adopt(child.id());
+    // The step starts Windows PowerShell, so both are in one job, which ends with the app. The caller gives the mutex back afterwards, so
+    // neither may still run then. The service is no part of it, because Task Scheduler starts it.
+    let Some(job) = crate::app::bridge_job::installer(child.id()) else { let _ = child.kill(); let _ = child.wait(); return false };
     let end = Instant::now() + LIMIT;
-    loop {
-        match child.try_wait() {
-            // 23: the service was started and has not answered yet.
-            Ok(Some(status)) => return matches!(status.code(), Some(0 | 23)),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
-            _ => { let _ = child.kill(); let _ = child.wait(); return false }
-        }
-    }
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < end { std::thread::sleep(Duration::from_millis(200)); }
+    let _ = job.terminate();
+    while !job.empty() { std::thread::sleep(Duration::from_millis(25)); }
+    let result = std::env::var_os("LOCALAPPDATA").is_some_and(|local| Path::new(&local).join("CotalSetup").join("result.json").is_file());
+    result && matches!(crate::setup_state::handover(directory), Ok(None))
 }
