@@ -396,8 +396,8 @@ socket.
 A login over SSH or on a console runs in a scope outside the user manager. After an account's last
 logout systemd stops the user manager and every scope in it, unless lingering is on for the
 account. It leaves the login's scope alone while a process runs in it, unless `KillUserProcesses`
-is set in `logind.conf`. So a service started from such a login stays in the login's scope when
-`loginctl` reports that both are off, and it keeps running after the logout. In every other case it
+or `KillOnlyUsers` is set in `logind.conf`. So a service started from such a login stays in the
+login's scope when `loginctl` reports that all three are off, and it keeps running after the logout. In every other case it
 gets the user scope described above and lasts as long as the user manager. A program that runs under
 the user manager, as terminals do on many desktops, always starts a service that way.
 `loginctl enable-linger` keeps the user manager running after the last logout.

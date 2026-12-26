@@ -23,9 +23,12 @@ const program = (name: string, body: string) => {
   writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${asked}"\n${body}\n`);
   chmodSync(join(bin, name), 0o755);
 };
-/** What logind answers for each property; an empty answer is a query that fails. */
-const logind = (linger: string, kill: string) =>
-  program("loginctl", `case "$*" in *Linger*) a="${linger}";; *KillUserProcesses*) a="${kill}";; esac\n[ -n "$a" ] && echo "$a"`);
+/** What logind answers to the question about the user and to the one about its own settings; an empty
+ *  answer is a question that fails. */
+const logind = (linger: string, kill: string, only = "") => program("loginctl", `case "$*" in
+*Linger*) [ -n "${linger}" ] && echo "Linger=${linger}";;
+*) [ -n "${kill}" ] && echo "KillOnlyUsers=${only}" && echo "KillUserProcesses=${kill}";;
+esac`);
 const env = { PATH: bin, XDG_RUNTIME_DIR: bin, DBUS_SESSION_BUS_ADDRESS: "unix:path=/nowhere" };
 const plan = (cgroup: string) => {
   rmSync(asked, { force: true });
@@ -38,7 +41,7 @@ const plan = (cgroup: string) => {
   };
 };
 const PRECHECK = "systemctl --user show --property=Version --value";
-const LINGER = `loginctl show-user ${process.getuid?.()} --property=Linger --value`, KILL = "loginctl show-user --property=KillUserProcesses --value";
+const LINGER = `loginctl show-user ${process.getuid?.()} --property=Linger`, KILL = "loginctl show-user --property=KillUserProcesses --property=KillOnlyUsers";
 /** The plan is the one named, and exactly these questions led to it. */
 const expect = (what: string, cgroup: string, as: "stays" | "scoped", ...questions: string[]) => {
   const seen = plan(cgroup);
@@ -58,6 +61,8 @@ try {
     expect("an app's scope gives the launch a scope of its own, and logind is not asked", `0::${APP}\n`, "scoped");
     expect("  also when another cgroup v1 hierarchy names a login", `7:memory:/user.slice/user-1000.slice/session-7.scope\n1:name=systemd:${APP}\n`, "scoped");
     expect("  also when the app's scope is named like a login's", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/session-7.scope\n", "scoped");
+    expect("  also when the user manager holds a slice and scope named like a login's", "0::/user.slice/user-1000.slice/user@1000.service/user.slice/user-1000.slice/session-7.scope\n", "scoped");
+    expect("  also when only one of systemd's two lines names a login", `1:name=systemd:${APP}\n${LOGIN}`, "scoped");
     expect("so does a system service", "0::/system.slice/build.service\n", "scoped");
     expect("so does a place that proc does not tell", "", "scoped");
     expect("  or tells only from inside a cgroup namespace", "0::/\n", "scoped");
@@ -65,6 +70,8 @@ try {
     expect("a login of a user who lingers gives a scope of its own", LOGIN, "scoped", LINGER);
     logind("no", "yes");
     expect("so does a login whose processes logind kills", LOGIN, "scoped", LINGER, KILL);
+    logind("no", "no", "someone");
+    expect("  or kills them for the users it lists", LOGIN, "scoped", LINGER, KILL);
     logind("", "no");
     expect("so does a login when logind does not say whether the user lingers", LOGIN, "scoped", LINGER);
     logind("no", "");

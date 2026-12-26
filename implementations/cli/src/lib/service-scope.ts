@@ -52,16 +52,21 @@ function ownCgroup(): string {
 
 /** Whether `cgroup` puts the caller in a login session's scope that outlives the user manager. After
  *  the last logout systemd-logind stops the user manager, with every scope in it, unless the user
- *  lingers. It leaves a login's scope alone while a process runs in it, unless KillUserProcesses is
- *  set. Any other answer, or none, is no: only what logind confirms keeps a launch in the login. */
+ *  lingers. It leaves a login's scope alone while a process runs in it, unless its settings say to
+ *  kill a login's processes. Any other answer, or none, is no: only what logind confirms keeps a
+ *  launch in the login. */
 function loginScopeOutlivesUserManager(env: NodeJS.ProcessEnv, cgroup: string): boolean {
-  if (!/^(?:0::|\d+:name=systemd:)\/(?:.*\/)?user-\d+\.slice\/session-[^/\n]+\.scope(?:\/|$)/m.test(cgroup)) return false;
+  // The lines systemd itself keeps: the one of cgroup v2, and the named hierarchy of v1.
+  const own = cgroup.split("\n").filter((line) => /^(?:0::|\d+:name=systemd:)/.test(line));
+  if (own.length === 0 || !own.every((line) => /:\/user\.slice\/user-\d+\.slice\/session-[^/]+\.scope(?:\/|$)/.test(line))) return false;
   const loginctl = resolveOnPath("loginctl", env);
   if (!loginctl) return false;
-  const off = (...of: string[]) => {
-    const answer = spawnSync(loginctl, ["show-user", ...of, "--value"], { env, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 5000 });
-    return answer.status === 0 && answer.stdout.trim() === "no";
+  const says = (of: string[], ...want: string[]) => {
+    const answer = spawnSync(loginctl, ["show-user", ...of], { env, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 5000, windowsHide: true });
+    return answer.status === 0 && answer.stdout.trim().split("\n").sort().join() === want.join();
   };
-  // With no user named, loginctl shows the settings of logind itself.
-  return off(String(process.getuid!()), "--property=Linger") && off("--property=KillUserProcesses");
+  // With no user named, loginctl shows the settings of logind itself. A user on KillOnlyUsers has
+  // their login's processes killed also when KillUserProcesses is off.
+  return says([String(process.getuid!()), "--property=Linger"], "Linger=no")
+    && says(["--property=KillUserProcesses", "--property=KillOnlyUsers"], "KillOnlyUsers=", "KillUserProcesses=no");
 }
