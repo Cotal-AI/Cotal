@@ -1,0 +1,29 @@
+name: Probe checks of probe-docs-only
+on:
+  push:
+    branches: ['lane/probe-docs-only']
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Whole-repository checks
+        run: |
+          set -uo pipefail
+          umask 077; export TMPDIR=/tmp/g; mkdir /tmp/g; bad=0
+          for f in check:docs-site smoke:docs check:doc-comments; do
+            log="$RUNNER_TEMP/${f/:/-}.log"
+            if pnpm --silent run "$f" > "$log" 2>&1; then echo "ok   $f: $(tail -1 "$log")"; else echo "BAD  $f"; tail -60 "$log"; bad=1; fi
+          done
+          exit $bad
