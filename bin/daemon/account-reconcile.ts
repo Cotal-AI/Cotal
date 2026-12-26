@@ -63,20 +63,22 @@ function spaceProviders(home: string) {
 }
 
 /** The account each space belongs to, for the space list and for a removal scoped to one account. */
-function spaceAccounts(home: string, saved: Saved) {
-  const { entries, unusable } = readMeshRegistry(), registered = new Map(entries.map(entry => [entry.space, entry]));
-  // Only a space to list, or a registration that can't be read, needs the accounts saved here.
-  let providerFor = unusable.length > 0 ? spaceProviders(home) : undefined;
+function spaceAccounts(home: string, saved: Saved, { entries, unusable } = readMeshRegistry()) {
+  const registered = new Map(entries.map(entry => [entry.space, entry]));
+  const providerFor = spaceProviders(home);
   return { registered, provider: (space: string): string | null => {
     const entry = registered.get(space);
     // A file that can't be read may be this space's own registration, and may name another account than the saved record.
-    return !entry && unusable.length > 0 ? null : (providerFor ??= spaceProviders(home))(saved.spaces[space], entry);
+    return !entry && unusable.length > 0 ? null : providerFor(saved.spaces[space], entry);
   } };
 }
 
 function reconciledSpaceRows(home: string, saved: Saved, desired: Set<string>, connectedHere: (space: string) => boolean,
   spaceView: (space: string, desired: boolean) => AccountComputerStatus["spaces"][number]): AccountComputerStatus["spaces"] {
-  const { registered, provider } = spaceAccounts(home, saved);
+  const registry = readMeshRegistry();
+  // Only a space to list, or a registration that can't be read, needs the accounts saved here.
+  if (!desired.size && !Object.keys(saved.spaces).length && !registry.unusable.length && !registry.entries.some(entry => connectedHere(entry.space))) return [];
+  const { registered, provider } = spaceAccounts(home, saved, registry);
   const spaces = new Set([...desired, ...Object.keys(saved.spaces), ...[...registered.keys()].filter(connectedHere)]);
   return [...spaces].map(space => ({ ...spaceView(space, desired.has(space)), provider: provider(space) }));
 }

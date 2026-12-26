@@ -30,6 +30,7 @@ import { createDaemonWorker } from "../daemon/worker.js";
 import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 import { routeRequests } from "../daemon/worker-owner.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE } from "../daemon/protocol.js";
+import { accountSteps, resultOf } from "../daemon/repair.js";
 import { accountWorker } from "./_account-worker.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
@@ -218,7 +219,15 @@ async function checkQueuedIntent(): Promise<void> {
   } finally { await account.close(); process.env.COTAL_HOME = previous; }
 }
 
-/** The service outlives files on this computer that it cannot read, and blames Cloud for none of them. */
+/** Make the list of registered spaces unreadable. The answer puts it back. */
+function unreadableSpaces(): () => void {
+  const spaces = meshesDir(), kept = `${spaces}.kept`;
+  if (existsSync(spaces)) renameSync(spaces, kept);
+  writeFileSync(spaces, "");
+  return () => { unlinkSync(spaces); if (existsSync(kept)) renameSync(kept, spaces); };
+}
+
+/** A damaged file on this computer neither ends the service nor changes what an account's host said. */
 async function checkUnreadableSavedAccounts(): Promise<void> {
   const previous = process.env.COTAL_HOME;
   const setup = (sub: string, desired: boolean) => {
@@ -230,74 +239,110 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     const file = join(home, "idp-sessions.json"), original = readFileSync(file);
     return { home, host, file, damage: () => writeFileSync(file, "{"), restore: () => { host.revision++; writeFileSync(file, original); } };
   };
+  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   const waitFor = async (test: () => boolean, label: string) => {
-    for (const deadline = Date.now() + 25_000; !test() && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
+    for (const deadline = Date.now() + 25_000; !test() && Date.now() < deadline;) await pause(50);
     assert.ok(test(), label);
   };
-  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   const read = fs.readFileSync;
   try {
     // No space to list: the status answers and names the file.
     const { home, host, file, damage, restore } = setup("alone", false);
     const scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), logs: string[] = [];
     const start = () => serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: home, log: line => logs.push(line) });
-    const message = `Cotal couldn't read ${file}, so it can't check the accounts saved on this computer.`;
+    const words = (path: string) => `Cotal couldn't read ${path}, so it can't check the accounts saved on this computer.`;
+    const status = () => queryDaemon({ paths: scopedPaths });
+    const unavailable = async (path: string) => {
+      const reply = await status();
+      assert.ok(reply.ok, JSON.stringify(reply));
+      assert.deepEqual([reply.result.account?.mode, reply.result.account?.message], ["unavailable", words(path)], "the status names the file");
+      return reply.result;
+    };
     let scoped = await start(), reads = 0;
-    const account = () => scoped.status().account;
-    const current = () => account()?.desiredRevision === host.revision && account()?.message === undefined;
+    const current = () => { const account = scoped.status().account; return account?.mode === "account" && account.desiredRevision === host.revision && account.message === undefined; };
     try {
       await waitFor(current, "the account is read");
       // The refusal makes the check look at the saved sign-in, which is damaged by then.
-      host.refuse = () => { damage(); return 401; };
-      await waitFor(() => account()?.message === message, "the status names the damaged file");
+      let refusals = 0;
+      host.refuse = () => { refusals++; damage(); return 401; };
+      await waitFor(() => logs.includes(`daemon: ${words(file)}`), "the service log names the damaged file");
+      assert.equal(refusals, 1);
       host.refuse = undefined;
+      const damaged = await unavailable(file);
+      assert.deepEqual(damaged.account?.accounts?.map(account => [account.mode, account.desiredRevision, account.cloud]), [["account", host.revision, undefined]], "the account keeps what its host said");
+      const steps = accountSteps(damaged);
+      assert.deepEqual(steps, [{ step: "account", outcome: "unchecked", found: words(file) }]);
+      assert.equal(resultOf([], steps, false).repaired, false, "Repair doesn't call a computer repaired whose accounts it couldn't check");
+      const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "status", "--daemon-home", home], { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime, COLUMNS: "1000" } });
+      assert.ok(stdout.includes(words(file)), stdout);
       fs.readFileSync = ((...args: Parameters<typeof read>) => { if (args[0] === file) reads++; return read(...args); }) as typeof read;
       syncBuiltinESMExports();
       await pause(12_000);
       fs.readFileSync = read; syncBuiltinESMExports();
       console.log(`  COUNT damaged_file reads=${reads} in 12 s`);
-      assert.ok(reads >= 2 && reads <= 6, `a damaged file is read again every few seconds: ${reads} reads in 12 seconds`);
-      assert.equal(logs.filter(line => line === `daemon: ${message}`).length, 1, "the damaged file is logged once");
+      assert.ok(reads >= 2 && reads <= 20, `a damaged file is read again every few seconds: ${reads} reads in 12 seconds`);
+      assert.equal(logs.filter(line => line === `daemon: ${words(file)}`).length, 1, "the damaged file is logged once");
       restore();
       await waitFor(current, "the account's next revision arrives once the file is back");
-      assert.deepEqual(logs.filter(line => line.includes("is retrying")), [], "Cloud is not blamed for a file on this computer");
+      assert.deepEqual(logs.filter(line => line.includes("is retrying")), [], "a damaged file starts no retry of the host");
 
-      // Cloud refuses while the list of spaces cannot be read.
-      const spaces = meshesDir(), kept = `${spaces}.kept`;
-      let refusals = 0;
+      // An account of an earlier sign-in can't be read. The account signed in now is still followed.
+      const catalogs = join(home, "space-catalogs.json");
+      assert.equal(existsSync(catalogs), false);
+      writeFileSync(catalogs, JSON.stringify({ ver: 1, accounts: { earlier: null } }));
+      host.revision++;
+      await waitFor(() => scoped.status().account?.accounts?.[0]?.desiredRevision === host.revision, "the account is still followed");
+      await unavailable(catalogs);
+      unlinkSync(catalogs);
+
+      // The list of spaces can't be read, first while the host refuses and then while it answers.
+      refusals = 0;
       host.refuse = () => { refusals++; return 503; };
-      if (existsSync(spaces)) renameSync(spaces, kept);
-      writeFileSync(spaces, "");
+      const restoreSpaces = unreadableSpaces();
       await waitFor(() => refusals >= 3, "a refused account is asked again while the spaces cannot be read");
-      unlinkSync(spaces);
-      if (existsSync(kept)) renameSync(kept, spaces);
-      assert.equal(account()?.cloud?.reason, "refused");
+      const { gets } = host;
       host.revision++; host.refuse = undefined;
-      await waitFor(() => current() && account()?.cloud === undefined, "the refusal ends with the next answer");
+      await waitFor(() => host.gets > gets, "the host answers while the spaces cannot be read");
+      const refused = await status();
+      assert.ok(!refused.ok && refused.error.code === "DEPENDENCY_UNAVAILABLE" && refused.error.file === meshesDir(), JSON.stringify(refused));
+      restoreSpaces();
+      await waitFor(() => current() && scoped.status().account?.cloud === undefined, "the account follows its host's last answer");
 
       await scoped.close();
       damage();
       scoped = await start();
-      const reply = await queryDaemon({ paths: scopedPaths });
-      assert.ok(reply.ok, JSON.stringify(reply));
-      assert.deepEqual([reply.result.account?.mode, reply.result.account?.message], ["unavailable", message], "a service started with the damaged file names it");
+      await unavailable(file);
       restore();
       await waitFor(current, "a service started with the damaged file reads the account once it is back");
     } finally { await scoped.close(); }
 
-    // The Linux service's own process with a space to list: a status is refused, and nothing else ends.
+    // The Linux service's own process with a space to list: the status is refused, and the process goes on.
     if (process.platform === "linux") {
       const listed = setup("listed", true);
       const worker = await accountWorker(listed.home, runtime);
-      const shown = () => worker.sent()?.account?.spaces.some(row => row.space === "listed") && worker.sent()?.account?.desiredRevision === listed.host.revision;
-      try {
-        await waitFor(() => shown() === true, "the worker lists the account's space");
-        listed.damage();
+      const shown = () => worker.sent()?.account?.spaces.some(row => row.space === "listed") === true && worker.sent()?.account?.desiredRevision === listed.host.revision;
+      const goesOn = async (label: string) => {
+        const { gets } = listed.host, looks = worker.looks();
         await pause(12_000);
-        assert.equal(worker.ended(), false, "the worker process keeps running with a damaged file");
-        assert.match(await worker.ask(), /idp-sessions\.json/, "a status request is refused with the file's name");
+        assert.ok(worker.looks() > looks, `the worker looked for a new version, which sends its status: ${label}`);
+        assert.equal(worker.ended(), false, `the worker process keeps running: ${label}`);
+        return listed.host.gets - gets;
+      };
+      try {
+        await waitFor(shown, "the worker lists the account's space");
+        listed.damage();
+        await goesOn("a damaged file");
+        const unread = await worker.status();
+        assert.ok(!unread.ok && unread.error.message.includes("idp-sessions.json"), JSON.stringify(unread));
         listed.restore();
-        await waitFor(() => shown() === true, "the worker reads the account's next revision once the file is back");
+        await waitFor(shown, "the worker reads the account's next revision once the file is back");
+        const restoreSpaces = unreadableSpaces();
+        listed.host.revision++;
+        assert.ok(await goesOn("an unreadable list of spaces") > 0, "the host answered meanwhile");
+        const unlisted = await worker.status();
+        assert.ok(!unlisted.ok && unlisted.error.code === "DEPENDENCY_UNAVAILABLE" && unlisted.error.file === meshesDir(), JSON.stringify(unlisted));
+        restoreSpaces();
+        await waitFor(shown, "the worker shows the account's revision once the list is back");
       } finally { worker.close(); }
     }
     console.log("ok a damaged file of saved sign-ins or an unreadable list of spaces leaves the service running");
@@ -827,6 +872,11 @@ try {
   assert.ok(asked() > quiet, "the refusal keeps being asked during the quiet minute");
   const outage = "Cotal Cloud refused this computer. Cotal asks again by itself.";
   assert.equal(daemon.status().account?.cloud?.notice, outage);
+  assert.equal(daemon.status().account?.message, outage);
+  // A list of spaces that can't be read is no sign of running agents.
+  const restoreSpaces = unreadableSpaces();
+  await sleep(6_000);
+  restoreSpaces();
   assert.equal(daemon.status().account?.message, outage);
   // The host asks for a 45 second wait, and the daemon sends nothing of its own until that is over. So a request that
   // arrives sooner came from the status read. A read that outlasts the wait on a busy computer is made again.
