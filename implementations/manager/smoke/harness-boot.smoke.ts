@@ -30,6 +30,8 @@ const check = (name: string, condition: boolean, actual?: unknown): void => {
 };
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+// Windows finds a program with the ending as PATHEXT spells it, and the fixtures below end in lower case.
+if (process.platform === "win32") process.env.PATHEXT = ".com;.exe;.bat;.cmd";
 const root = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const workspaceRoot = join(root, "ws");
 const binDir = join(root, "bin");
