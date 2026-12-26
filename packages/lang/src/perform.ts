@@ -1253,17 +1253,17 @@ export async function runScope(
     // decision this driver may keep (its own cell). A HELD run rides the same hoist: the refused
     // step is settled `refused` and heals only when a resume REACHES it, and a resume
     // short-circuits a settled scope, so a race that completed over a held arm would bury the
-    // heal forever. A DIVERGENCE rides it too, and for the run's own sake rather than a step's:
+    // heal forever. It comes after the refused append, whose step is done and has no row to heal
+    // from. A DIVERGENCE rides it too, and for the run's own sake rather than a step's:
     // an arm whose journal lookup refused the program must not be discarded by the tie-break,
     // because the winner scan's `find` below would otherwise drop the losing arm's rejection on
     // the floor and hand the program a value recorded by a run this source no longer is. Measured
     // before this line: a losing arm's divergence, a pure sibling winning, and the run COMPLETED.
-    const refusedAppend = settled.find(
-      (r): r is PromiseRejectedResult =>
-        r.status === "rejected" &&
-        (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected || r.reason instanceof RunDivergence),
+    throwIfRowRefused(settled);
+    const heldOrDiverged = settled.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected" && (r.reason instanceof RunHeld || r.reason instanceof RunDivergence),
     );
-    if (refusedAppend !== undefined) throw refusedAppend.reason as Error;
+    if (heldOrDiverged !== undefined) throw heldOrDiverged.reason as Error;
 
     let winnerAt = -1;
     let winnerIndex = -1;

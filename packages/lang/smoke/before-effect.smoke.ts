@@ -108,6 +108,7 @@ const A = 'await sleep("1s", { name: "a0" }); await spawn("ops", { name: "a1" })
 const B = 'await sleep("1s", { name: "b0" }); await sleep("1s", { name: "b1" });';
 const SCOPES = {
   parallel: `await parallel({ a: async () => { ${A} }, b: async () => { ${B} }, c: async () => { ${C} } }, { name: "s" });`,
+  race: `await race({ a: async () => { ${A} }, b: async () => { ${B} }, c: async () => { ${C} } }, { name: "s" });`,
   fanOut: `await fanOut(["a", "b", "c"], async (x) => { if (x === "a") { ${A} } else if (x === "b") { ${B} } else { ${C} } }, { name: "s", key: (x) => x });`,
 };
 type Closure = (...args: unknown[]) => Promise<unknown>;
@@ -137,7 +138,7 @@ async function rejections(scope: keyof typeof SCOPES, how: "released" | "held", 
   } };
   const evaluate = (module: string) => (ctx: EngineCtx) => (runInThisContext(module) as (ctx: EngineCtx) => () => Promise<unknown>)({ ...ctx,
     effect: (name, args, site) => {
-      if (name === "parallel") for (const [k, body] of Object.entries(args[0] as Record<string, Closure>)) (args[0] as Record<string, Closure>)[k] = watch(k, body);
+      if (name === "parallel" || name === "race") for (const [k, body] of Object.entries(args[0] as Record<string, Closure>)) (args[0] as Record<string, Closure>)[k] = watch(k, body);
       if (name !== "fanOut") return ctx.effect(name, args, site);
       const body = args[1] as () => Promise<Closure>;
       return ctx.effect(name, [args[0], async () => { const each = await body(); return (x: unknown, i: unknown) => watch(String(x), each)(x, i); }, ...args.slice(2)], site);
@@ -204,7 +205,7 @@ for (const version of ["1", "2"] as const) {
   check(`${v}: an empty reason is a reason too, and stays empty`, empty.error?.name === "RunReleased" && empty.error.message.endsWith("next effect: "), empty.error);
 }
 
-for (const scope of ["parallel", "fanOut"] as const) for (const how of ["released", "held"] as const) for (const b1 of ["pending", "refused"] as const) {
+for (const scope of ["parallel", "race", "fanOut"] as const) for (const how of ["released", "held"] as const) for (const b1 of ["pending", "refused"] as const) {
   const { order, ended, slept } = await rejections(scope, how, b1);
   const seen = order.map(([branch, e]) => `${branch} ${e.name}${e instanceof JournalAppendRejected ? ` ${e.stepKey.split("/").at(-1)} ${e.state} ${e.status}` : ""}`);
   const rows = ["b JournalAppendRejected sleep:b1#0 pending undefined", "c JournalAppendRejected sleep:c0#0 settled ok"];

@@ -39,8 +39,8 @@
     {
       "name": "a losing race arm's divergence is discarded by the winner scan (the defect)",
       "file": "packages/lang/src/perform.ts",
-      "find": "        (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected || r.reason instanceof RunDivergence),",
-      "replace": "        (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected),",
+      "find": "      (r): r is PromiseRejectedResult => r.status === \"rejected\" && (r.reason instanceof RunHeld || r.reason instanceof RunDivergence),",
+      "replace": "      (r): r is PromiseRejectedResult => r.status === \"rejected\" && r.reason instanceof RunHeld,",
       "expectRed": "(4) a divergence in a losing race arm surfaces as RunDivergence",
       "completionMarker": "ok (3) and no effect after the catch runs against the journal it diverged from",
       "cell": "(4) a divergence in a losing race arm surfaces as RunDivergence",
