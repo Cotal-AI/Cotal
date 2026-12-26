@@ -1,0 +1,23 @@
+name: Forms of the window
+on:
+  push:
+    branches: ['lane/probe-spaces-forms']
+permissions:
+  contents: read
+jobs:
+  forms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - run: pnpm --dir desktop build
+      - run: cd desktop && CHROMIUM_PATH=$(command -v google-chrome || command -v chromium) node test/render/forms.mjs
