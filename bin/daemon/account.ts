@@ -261,15 +261,14 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (next.logged) noteCloud(context, next.logged);
   };
   const requireSignIn = (context: AccountContext, reason?: "computer-removed") => {
-    const next = accountSignInRequired(reason);
-    context.state.mode = next.mode;
-    context.state.message = next.message;
-    if (next.reason) context.state.reason = next.reason;
-    else delete context.state.reason;
+    const { logged, ...shown } = accountSignInRequired(reason);
+    delete context.state.reason;
+    delete context.state.cloud;
+    Object.assign(context.state, shown);
     context.cloud = undefined;
     context.failures = 0;
     context.retryAt = 0;
-    noteCloud(context, next.logged);
+    noteCloud(context, logged);
   };
   const tick = async (scheduled = false) => {
     if (paused || stopped) return;

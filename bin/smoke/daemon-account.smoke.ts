@@ -100,7 +100,6 @@ function isolationReply(req: import("node:http").IncomingMessage, res: import("n
   const intent = req.url?.match(/^\/api\/machines\/([0-9a-f-]+)\/spaces\/fixture-space$/);
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
   if (host.refuse) { const status = host.refuse(); req.resume(); res.writeHead(status); res.end(JSON.stringify(host.refusal)); return; }
-  if (intent && host.held) { req.resume(); host.held(res); return; }
   if (intent && req.method === "PUT") {
     let body = "";
     req.on("data", chunk => { body += String(chunk); });
@@ -108,6 +107,7 @@ function isolationReply(req: import("node:http").IncomingMessage, res: import("n
       const { enabled, expectedRevision } = JSON.parse(body);
       assert.equal(expectedRevision, host.revision);
       assert.equal(typeof enabled, "boolean");
+      if (host.held) { host.held(res); return; }
       host.writes.push(enabled);
       host.desired = enabled;
       res.end(JSON.stringify({ v: 1, machineId: intent[1], revision: ++host.revision }));
@@ -231,23 +231,28 @@ async function checkQueuedIntent(): Promise<void> {
         else assert.equal(counts.intentPut, 1);
       } finally { release(); await intent; writeFileSync(file, original); }
     }
-    // An older read that brought nothing new waits behind a write, and the host answers the write with this computer's removal.
+    // While the status shows a retry, an older read that brought nothing new waits behind a write, and the host answers the write with this computer's removal.
     // The read then fails on a damaged registration, and the removal stays in the status.
     const waitFor = async (test: () => boolean, label: string) => {
       for (const deadline = Date.now() + 25_000; !test() && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
       assert.ok(test(), `${label}: ${JSON.stringify(logs)}`);
     };
     host.tagged = true;
+    await waitFor(() => host.unchanged > 0, "the service holds the list's tag");
+    host.refuse = () => 503;
+    await waitFor(() => account.status().cloud?.state === "retrying", "the status shows a retry");
+    host.refuse = undefined;
     let held: import("node:http").ServerResponse | undefined, unchanged = 0;
     host.held = res => { held = res; ({ unchanged } = host); };
     const refused = account.intent(host.sub, true).then(() => undefined, (error: Error) => error.message);
     await waitFor(() => held !== undefined && host.unchanged > unchanged, "a read is answered during the write");
+    assert.equal(account.status().cloud?.state, "retrying", "the retry still shows");
     writeFileSync(join(meshesDir(), "stray.json"), "{");
     held!.writeHead(401).end(JSON.stringify({ code: "computer-removed" }));
     assert.equal(await refused, "Sign in again or ask the space owner to allow this computer, then try again.");
     await waitFor(() => logs.some(line => line.includes("can't apply its spaces")), "the read fails on the damaged file");
-    const { mode, reason, message } = account.status();
-    assert.deepEqual([mode, reason, message], ["sign-in-required", "computer-removed", "This computer was removed from your account. Sign in to add it back."]);
+    const { mode, reason, message, cloud } = account.status();
+    assert.deepEqual([mode, reason, message, cloud], ["sign-in-required", "computer-removed", "This computer was removed from your account. Sign in to add it back.", undefined]);
     console.log("ok a removal the host states stays in the status when an older read then can't be applied");
   } finally { await account.close(); process.env.COTAL_HOME = previous; }
 }
@@ -376,7 +381,7 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     assert.equal(retries(), before, "its answer is no refusal");
     assert.equal(logs.filter(line => line.includes("can't apply its spaces") && line.includes(folder)).length, 1, "the log names the folder once");
     unlinkSync(folder); renameSync(aside, folder);
-    await waitFor(() => host.unchanged > 0, "once the folder is back, an answer goes through and its tag is sent");
+    await waitFor(() => host.unchanged > 0, "once the folder is back, the tag of an answer is sent");
     assert.ok(current());
     // One damaged file in the folder. An answer that brings nothing new still ends the notice about the refusals before it.
     const stray = join(folder, "stray.json");
