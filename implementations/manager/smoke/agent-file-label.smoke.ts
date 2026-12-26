@@ -3,7 +3,7 @@
  * only records the enrollment it is sent and refuses it. Run with: pnpm smoke:agent-file-label
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentEnrollmentLabel, EpEnvelopeError, mintLifecycleUid, principalKey, registry, type Connector } from "@cotal-ai/core";
@@ -47,6 +47,21 @@ try {
   // The foreground start reads the same two sources: a file, and a catalog entry.
   check("a file and a catalog entry of one name are told apart", agentEnrollmentLabel(root, join(root, "review.md"), "grace") === "grace"
     && agentEnrollmentLabel(root, join(agents, "review.md.md"), "grace") === "review.md", root);
+  // The same catalog folder, written another way or reached through a link.
+  const cwd = process.cwd(), linked = join(root, "linked");
+  symlinkSync(root, linked, "junction");
+  process.chdir(root);
+  const spellings = { "a dot": [root, `${agents}/./critic.md`], "two slashes": [root, `${root}//.cotal/agents/critic.md`], "a way back": [root, `${agents}/../agents/critic.md`],
+    "a relative root": [".", join(".cotal", "agents", "critic.md")], "a relative root and a full path": [".", join(agents, "critic.md")],
+    "a linked root": [linked, join(agents, "critic.md")], "a link in the path": [root, join(linked, ".cotal", "agents", "critic.md")] };
+  const read = Object.fromEntries(Object.entries(spellings).map(([name, [from, path]]) => [name, agentEnrollmentLabel(from!, path!, "socrates")]));
+  const outsiders = [join(outside, "critic.md"), join("elsewhere", "critic.md"), join(linked, "elsewhere", "critic.md")].flatMap((path) => [root, ".", linked].map((from) => agentEnrollmentLabel(from, path, "ada")));
+  process.chdir(cwd);
+  check("a catalog persona is found however its path is written", Object.values(read).every((label) => label === "critic"), read);
+  check("a file of the same name outside the catalog never is", outsiders.every((label) => label === "ada"), outsiders);
+  symlinkSync(join(outside, "notes.md"), join(agents, "pointer.md"));
+  check("a link in the catalog is an entry of it, wherever it points", await labelled("pointer") === "ada pointer", sent[0]);
+  check("a catalog persona given by a path with a dot is enrolled as socrates critic", await labelled("helper", `${agents}/./critic.md`) === "socrates critic", sent[0]);
   const others = [join(agents, "sub", "critic.md"), join(root, ".cotal", "critic.md"), join(agents, "critic"), join(agents, ".md"), join(agents, "   .md")].map((path) => agentEnrollmentLabel(root, path, "ada"));
   check("a file that is no catalog entry never names the agent", others.every((label) => label === "ada"), others);
 } finally { rmSync(root, { recursive: true, force: true }); }

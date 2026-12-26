@@ -586,8 +586,10 @@ export function agentFilePath(root: string, nameOrPath: string): string {
 /** The label an agent is enrolled with and listed by: the catalog name when `path`, the file its persona was read
  *  from, is an entry of the catalog, and otherwise the agent's own name. */
 export function agentEnrollmentLabel(root: string, path: string, agentName: string): string {
+  // One folder can be written in several ways. A link in the catalog is an entry, so the file itself is not resolved.
+  const real = (dir: string) => { try { return realpathSync.native(dir); } catch { return resolve(dir); } };
   const { dir, name, ext } = parse(path);
-  return dir === personaDir(root) && ext === ".md" && name.trim() ? name : agentName;
+  return ext === ".md" && name.trim() && real(dir) === real(personaDir(root)) ? name : agentName;
 }
 
 /** One local persona catalog entry. A malformed file is an error row, not a throw. */
