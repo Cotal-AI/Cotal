@@ -14,6 +14,9 @@ const PULL_BYTES_MOST = 32 * 1024 * 1024;
 /** The message count the client puts on a pull that is bounded by bytes. */
 const PULL_MESSAGES = 100;
 
+/** How often one read of stored messages goes on after a pull that lost messages or brought none. */
+const READ_TRIES = 3;
+
 /** The message did not fit into the bytes its pull asked for. */
 const tooLarge = (error: unknown): boolean =>
   error instanceof JetStreamError && /^message size exceeds maxbytes$/i.test(error.message);
@@ -68,4 +71,47 @@ export async function* pullWindow(
   } finally {
     alone.stop();
   }
+}
+
+/** Reads stored messages in order and each once, over consumers without acknowledgements.
+ *
+ *  The broker sends a message of such a consumer once and numbers what it sends, so a message lost with
+ *  its connection shows as a hole in those numbers. The read then goes on with a new consumer after the
+ *  last message that arrived. `open` makes one after the stream position it gets, or at the read's own
+ *  start while nothing has arrived. A pull that brings nothing may only have found the connection away,
+ *  so the broker's count decides whether anything is left. The read throws when it still isn't whole
+ *  after a few more tries, so a caller never takes a part for all of it.
+ *
+ *  `active` is asked before each pull and ends the read when it returns false. `pulled` runs after each
+ *  pull that brought messages. */
+export async function* readStored(
+  nc: Pick<NatsConnection, "info">, open: (after?: number) => Promise<Consumer>,
+  active: () => boolean = () => true, pulled: () => Promise<void> = async () => {},
+): AsyncGenerator<JsMsg, void, void> {
+  let after: number | undefined, tries = 0, whole: boolean;
+  do {
+    const consumer = await open(after);
+    let sent = 0, pending = (await consumer.info()).num_pending;
+    whole = true;
+    while (whole && pending > 0) {
+      if (!active()) return;
+      let got = 0, held = 0;
+      for await (const m of pullWindow(nc, consumer, pending, 5_000)) {
+        if (m.info.deliverySequence !== sent + 1) { whole = false; break; }
+        sent++; got++; held = m.info.pending; after = m.seq;
+        yield m;
+      }
+      if (got > 0) await pulled();
+      // The broker's own count with the last message leaves out messages retention removed meanwhile.
+      if (whole && got > 0) { pending = Math.min(pending - got, held); continue; }
+      if (whole) {
+        if (!active()) return;
+        const info = await consumer.info();
+        whole = info.delivered.consumer_seq === sent;
+        pending = info.num_pending;
+        if (whole && pending === 0) return;
+      }
+      if (++tries > READ_TRIES) throw new Error("some stored messages did not arrive, also when they were read again");
+    }
+  } while (!whole);
 }

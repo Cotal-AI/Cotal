@@ -16,7 +16,7 @@ import { membershipInAllow, isChannelFamily, parsePrincipalKey, lifecycleNameKey
 import type { CotalMessage } from "./types.js";
 import { AckPolicy, DeliverPolicy, type JsMsg } from "@nats-io/jetstream";
 import { nanos } from "@nats-io/transport-node";
-import { pullWindow } from "./pull-window.js";
+import { readStored } from "./pull-window.js";
 
 /** What the durable-membership component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time, so a member a caller replaced on
@@ -85,11 +85,15 @@ export class EndpointDurable {
     const cuP = parsePrincipalKey(owner);
     const name = `cu_${cuP ? lifecycleNameKey(cuP.owner, cuP.actor, lifecycleUid) : `${token(owner)}-${lifecycleUid}`}_${generation}`;
     // A failed read throws, leaving the pending row to retry over the same window.
-    await this.parts.consumers.deleteConsumerIfPresent(route.stream, name);
-    await this.conn.jsm.consumers.add(route.stream, {
-      name, filter_subject: subject, ack_policy: AckPolicy.None, mem_storage: true,
-      inactive_threshold: nanos(30_000), deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: fromSeqExcl + 1,
-    });
+    const js = this.conn.js, jsm = this.conn.jsm;
+    const open = async (after = fromSeqExcl) => {
+      await this.parts.consumers.deleteConsumerIfPresent(route.stream, name);
+      await jsm.consumers.add(route.stream, {
+        name, filter_subject: subject, ack_policy: AckPolicy.None, mem_storage: true,
+        inactive_threshold: nanos(30_000), deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: after + 1,
+      });
+      return js.consumers.get(route.stream, name);
+    };
     let copied = 0;
     const copy = async (m: JsMsg): Promise<void> => {
       if (hasStoredOrigin(m.headers)) return;
@@ -106,21 +110,11 @@ export class EndpointDurable {
       copied++;
     };
     try {
-      const consumer = await this.conn.js.consumers.get(route.stream, name);
-      let pending = (await consumer.info()).num_pending;
-      while (pending > 0) {
-        let got = 0, held = 0;
-        for await (const m of pullWindow(nc, consumer, pending, 5_000)) {
-          got++;
-          held = m.info.pending;
-          if (m.seq > toSeqIncl) return copied;
-          await copy(m);
-          // Nothing after this one belongs to the copy, so another pull could only fail it.
-          if (m.seq === toSeqIncl) return copied;
-        }
-        if (got === 0) break;
-        // The broker's own count with the last message leaves out posts retention removed meanwhile.
-        pending = Math.min(pending - got, held);
+      for await (const m of readStored(nc, open)) {
+        if (m.seq > toSeqIncl) break;
+        await copy(m);
+        // Nothing after this one belongs to the copy, so another pull could only fail it.
+        if (m.seq === toSeqIncl) break;
       }
     } finally {
       await this.parts.consumers.deleteConsumerIfPresent(route.stream, name);

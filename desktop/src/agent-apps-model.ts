@@ -10,7 +10,7 @@ export interface AgentApp {
   pendingCodexUpdate?: string;
   /** No agent of this kind can start in a space on this system: never, or only in a terminal that the person starts it in. */
   unmanaged?: "never" | "terminal";
-  /** The desktop app whose own copy Cotal uses, where this one isn't installed by itself. */
+  /** The desktop app whose own copy Cotal uses, where this one isn't installed by itself. With `unread`, the one that may have it. */
   desktopApp?: string;
   /** Why Cotal can't tell whether that copy is there: what of the desktop app's folder can't be read. */
   unread?: string;
@@ -101,7 +101,7 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
     case "signed-out": return { tone: "warn", text: `Installed${version}, not signed in`, ...copy, ...own, action: { kind: "sign-in", label: "Sign in" } };
   }
   // It may be there, so the row doesn't say that it isn't. Installing it helps all the same: an installed one is used first.
-  const unread = app.unread ? { tone: "warn" as const, text: "Cotal can't tell whether it's installed.", copy: `The Claude desktop app may bring it, but ${app.unread}.` } : {};
+  const unread = app.unread ? { tone: "warn" as const, text: "Cotal can't tell whether it's installed.", copy: `The ${app.desktopApp ?? "Claude"} desktop app may bring it, but ${app.unread}.` } : {};
   if (!app.install) {
     const system = SYSTEM_NAMES[platform], page = !app.package && DOWNLOADS[app.name];
     return { tone: "off", text: "Not installed", ...unread, ...(system ? { note: `Cotal can’t install it on ${system}. Install it yourself, then check again.` } : {}), ...(page ? { action: { kind: "download", label: "Open download page" } } : {}) };

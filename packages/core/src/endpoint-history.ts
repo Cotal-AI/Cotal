@@ -14,7 +14,7 @@ import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
-import { pullWindow } from "./pull-window.js";
+import { readStored } from "./pull-window.js";
 
 type ChatHistoryRead = { untilSeq?: number; limit?: number; visitPage?: (page: readonly JsMsg[]) => Promise<void>; active?: () => boolean };
 type ReplayFilter = { channel: string; subject: string; frontier: number; since: number };
@@ -1084,61 +1084,47 @@ export class EndpointHistory {
       try { await jsm.consumers.delete(stream, name); }
       catch (error) { if (!isConsumerNotFound(error) && !isStreamNotFound(error)) throw error; }
     };
-    await remove();
-    await jsm.consumers.add(stream, {
-      name,
-      filter_subject: subject,
-      ack_policy: AckPolicy.None,
-      mem_storage: true,
-      inactive_threshold: nanos(30_000),
-      ...("time" in start
-        ? { deliver_policy: DeliverPolicy.StartTime, opt_start_time: start.time.toISOString() }
-        : "seq" in start
-          ? { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: start.seq }
-          : { deliver_policy: DeliverPolicy.Last }),
-    });
+    const open = async (after?: number) => {
+      await remove();
+      await jsm.consumers.add(stream, {
+        name,
+        filter_subject: subject,
+        ack_policy: AckPolicy.None,
+        mem_storage: true,
+        inactive_threshold: nanos(30_000),
+        ...(after !== undefined || "seq" in start
+          ? { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: after !== undefined ? after + 1 : (start as { seq: number }).seq }
+          : "time" in start
+            ? { deliver_policy: DeliverPolicy.StartTime, opt_start_time: start.time.toISOString() }
+            : { deliver_policy: DeliverPolicy.Last }),
+      });
+      return js.consumers.get(stream, name);
+    };
+    const active = () => {
+      if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
+      return opts.active?.() ?? true;
+    };
+    let page: JsMsg[] = opts.visitPage ? [] : out;
+    const visit = async () => {
+      if (!opts.visitPage || page.length === 0) return;
+      const visited = page;
+      page = [];
+      await opts.visitPage(visited);
+    };
     try {
-      const consumer = await js.consumers.get(stream, name);
-      let pending = (await consumer.info()).num_pending;
-      while (pending > 0 && (opts.active?.() ?? true)) {
-        let got = 0, held = 0;
-        const page: JsMsg[] = opts.visitPage ? [] : out;
-        try {
-          for await (const m of pullWindow(nc, consumer, pending, 5_000)) {
-            got++;
-            held = m.info.pending;
-            if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) return out;
-            // Recheck the subject even when the broker's filter holds the same boundary.
-            if (subjectMatches(subject, m.subject)) {
-              page.push(m);
-              if (opts.limit !== undefined && ++matched >= opts.limit) return out;
-            }
-            // Nothing after this one belongs to the read, so another pull could only fail it.
-            if (m.seq === opts.untilSeq) return out;
+      try {
+        for await (const m of readStored(nc, open, active, visit)) {
+          if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) break;
+          // Recheck the subject even when the broker's filter holds the same boundary.
+          if (subjectMatches(subject, m.subject)) {
+            page.push(m);
+            if (opts.limit !== undefined && ++matched >= opts.limit) break;
           }
-        } finally {
-          if (page.length && opts.visitPage) await opts.visitPage(page);
+          // Nothing after this one belongs to the read, so another pull could only fail it.
+          if (m.seq === opts.untilSeq) break;
         }
-        if (got === 0) {
-          if (stream !== chatStream(this.identity.space)) {
-            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-            const current = (await consumer.info()).num_pending;
-            if (current === 0) break;
-            if (current >= pending)
-              throw new Error("plugin channel history read ended before the requested window was complete");
-            pending = current;
-            continue;
-          }
-          if (opts.visitPage) {
-            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-            // Retention can remove rows from the pending snapshot. An empty page alone does not
-            // establish this, since a pull can also time out while the connection recovers.
-            if ((await consumer.info()).num_pending > 0) throw new Error("channel history pull ended with pending messages");
-          }
-          break; // retention may have removed pending rows
-        }
-        // The broker's own count with the last message leaves out rows retention removed meanwhile.
-        pending = Math.min(pending - got, held);
+      } finally {
+        await visit();
       }
     } finally {
       if (!nc.isClosed() && this.conn.nc === nc) await remove();
@@ -1311,7 +1297,7 @@ export class EndpointHistory {
     try {
       raw = await this.collectHistory(subject, { seq: sinceSeq + 1 }, {}, route.stream);
     } catch (e) {
-      this.deps.emit("error", e as Error);
+      this.deps.emitReplayError(e as Error);
       if (isPermissionDenied(e)) throw e;
       return { messages: [], seqs: [], dropped: true, unanswered: true };
     }
@@ -1379,7 +1365,7 @@ export class EndpointHistory {
         : raw.some((sm, i) => !Number.isSafeInteger(sm.seq) || sm.seq !== sinceSeq + 1 + i);
     } catch (e) {
       // Completeness could not be read, so the read is reported as unanswered: nothing settles on it.
-      this.deps.emit("error", e as Error);
+      this.deps.emitReplayError(e as Error);
       if (isPermissionDenied(e)) throw e;
       return { messages: [], seqs: [], dropped: true, unanswered: true };
     }

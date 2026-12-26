@@ -15,6 +15,12 @@ test("a current phase without a check time claims no latest version, whatever th
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unknown"), "You are up to date.", "a lost choice is told beside its own button");
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, true), "You are up to date.", "a dated check keeps its claim");
 });
+test("every reason that the record of an update gives is one that the window shows", () => {
+  const code = readFileSync(new URL("../src-tauri/src/update_run.rs", import.meta.url), "utf8").split("mod tests {")[0]!;
+  const said = code.split(/\r?\n/).filter(line => !/^\s*\/\//.test(line)).flatMap(line => [...line.matchAll(/"([A-Z][^"]+ [^"]+)"/g)].map(found => found[1]!));
+  assert.equal(said.length, 7);
+  for (const sentence of said) assert.equal(forTerminal(sentence), false, sentence);
+});
 test("publication gaps cannot turn a registry-only version into a main-view notice", () => {
   assert.equal(appUpdateNotice({ phase: "preparing" }), undefined);
   assert.equal(appUpdateNotice({ phase: "preparing", version: "0.165.0" }), "0.165.0");

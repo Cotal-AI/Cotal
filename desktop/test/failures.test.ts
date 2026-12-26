@@ -64,6 +64,7 @@ test("a failure Cotal has no words of its own for says what was tried and what t
   assert.deepEqual(failureOf(new DaemonRefusal("OPERATION_FAILED", "the space did not answer"), TRIED), { title: TRIED, text: "The space did not answer.", next: "retry", label: "Try again" });
   assert.deepEqual(failureOf(new Error("the space did not answer!\nstack"), TRIED).text, "The space did not answer!");
   for (const terminal of ["Run `cotal daemon status`.", "", "  "]) assert.equal(failureOf(new DaemonRefusal("OPERATION_FAILED", terminal), TRIED).text, "The background service refused the request. Nothing is assumed to have changed.", terminal);
+  assert.equal(failureOf(new Error("Run `cotal update --self`."), TRIED).text, "Something went wrong in the app. Nothing is assumed to have changed.", "the app's own trouble is not the service's");
 });
 
 test("what the service says to do is added in words for a person, and a command for a terminal is not", () => {

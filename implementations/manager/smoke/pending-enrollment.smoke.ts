@@ -57,6 +57,13 @@ for (const invalid of [null, { ...authority, target: null }, { ...authority, tar
   await assert.rejects(pendingEnrollment({ ...args, actor: "beta", authority: invalid as never }));
   assert.equal(await store.get(first.key.replace("alpha", "beta")), undefined);
 }
+// So is a request that is no canonical JSON, here with half of a surrogate pair.
+await assert.rejects(pendingEnrollment({ ...args, actor: "beta", input: { target, spawn: { served: "\ud800" } } }));
+assert.equal(await store.get(first.key.replace("alpha", "beta")), undefined);
+// The checked request is the saved one, also when a value reads differently the second time.
+let reads = 0;
+const shifting = await pendingEnrollment({ ...args, actor: "gamma", input: { target, spawn: { get served() { return ++reads === 1 ? "first" : "\ud800"; } } } });
+assert.equal(shifting.record.input.spawn.served, "first");
 assert.equal((await pendingEnrollment({ ...args, actor: "beta" })).created, true);
 for (const damaged of [null, undefined, 123, true, "ab", [], ["a"]]) assert.throws(() => unlabelled(damaged as never), /not an object/);
 

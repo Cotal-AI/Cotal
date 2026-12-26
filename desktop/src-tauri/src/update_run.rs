@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{Read, Write}, path::Path, sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
+use std::{fs, io::{Read, Write}, path::Path, sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 pub const FILE: &str = "desktop-update-run.json";
 
@@ -37,43 +37,60 @@ fn unique() -> String {
 }
 
 /// The same token `recoveryProcessStartToken` reads in the CLI, so either side can tell that a pid was reused.
+pub fn process_start(pid: u32) -> Option<String> { seen(pid).ok().flatten() }
+
+/// The start token of the process that has this number, or None where no process has it. An error where the system doesn't tell.
 #[cfg(target_os = "linux")]
-pub fn process_start(pid: u32) -> Option<String> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = stat.rfind(") ")?;
-    stat[after + 2..].split_whitespace().nth(19).map(str::to_string)
+fn seen(pid: u32) -> Result<Option<String>, ()> {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat.rfind(") ").and_then(|after| stat[after + 2..].split_whitespace().nth(19)).map(|start| Some(start.to_string())).ok_or(()),
+        // A process that ends between the open and the read answers ESRCH.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub fn process_start(pid: u32) -> Option<String> {
-    let output = std::process::Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().ok()?;
-    let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (output.status.success() && !text.is_empty()).then_some(text)
+fn seen(pid: u32) -> Result<Option<String>, ()> {
+    let output = std::process::Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().map_err(|_| ())?;
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).map(|text| text.trim().to_string()).map_err(|_| ());
+    let (start, trouble) = (text(output.stdout)?, text(output.stderr)?);
+    match output.status.code() {
+        Some(0) if !start.is_empty() => Ok(Some(start)),
+        // `ps` ends with 1 and says nothing where no process has the number. Anything else is a `ps` that didn't tell.
+        Some(1) if start.is_empty() && trouble.is_empty() => Ok(None),
+        _ => Err(()),
+    }
 }
 
 #[cfg(all(windows, feature = "desktop"))]
-pub fn process_start(pid: u32) -> Option<String> {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+fn seen(pid: u32) -> Result<Option<String>, ()> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME};
     use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let process = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(process) => process,
+            // Windows answers this for a number that no process has.
+            Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(None),
+            Err(_) => return Err(()),
+        };
         let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         let read = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
         let _ = CloseHandle(process);
-        read.ok()?;
-        if exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0 { return None; }
-        Some(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)).to_string())
+        read.map_err(|_| ())?;
+        if exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0 { return Ok(None); }
+        Ok(Some(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)).to_string()))
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop"))))]
-pub fn process_start(_pid: u32) -> Option<String> { None }
+fn seen(_pid: u32) -> Result<Option<String>, ()> { Err(()) }
 
 pub fn alive(run: &Run) -> bool {
     process_start(run.pid).as_deref() == Some(run.start.as_str())
 }
 
-pub fn read(path: &Path) -> Result<Option<Run>, String> {
+fn saved(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -81,10 +98,18 @@ pub fn read(path: &Path) -> Result<Option<Run>, String> {
     };
     let mut bytes = Vec::new();
     file.take(8193).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    Ok(Some(bytes))
+}
+
+fn parse(bytes: &[u8]) -> Result<Run, String> {
     if bytes.len() > 8192 { return Err("The desktop update record is too large.".into()); }
-    let run: Run = serde_json::from_slice(&bytes).map_err(|_| "The desktop update record is invalid.")?;
+    let run: Run = serde_json::from_slice(bytes).map_err(|_| "The desktop update record is invalid.")?;
     if run.schema != 1 { return Err("The desktop update record is unsupported.".into()); }
-    Ok(Some(run))
+    Ok(run)
+}
+
+pub fn read(path: &Path) -> Result<Option<Run>, String> {
+    saved(path)?.map(|bytes| parse(&bytes)).transpose()
 }
 
 fn stage(path: &Path, run: &Run) -> std::io::Result<std::path::PathBuf> {
@@ -108,15 +133,43 @@ fn create(path: &Path, run: &Run) -> std::io::Result<()> {
     linked
 }
 
+/// Windows refuses to rename a file while another program has it open, as a virus scanner does for a moment with a new file.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let limit = Instant::now() + Duration::from_secs(3);
+    loop {
+        match fs::rename(from, to) {
+            Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32)) && Instant::now() < limit => std::thread::sleep(Duration::from_millis(20)),
+            result => return result,
+        }
+    }
+}
+
 /// Rewrites the record. Only the process that created it calls this.
 pub fn write(path: &Path, run: &Run) -> Result<(), String> {
     let temporary = stage(path, run).map_err(|error| error.to_string())?;
-    fs::rename(temporary, path).map_err(|error| error.to_string())
+    rename(&temporary, path).map_err(|error| { let _ = fs::remove_file(&temporary); error.to_string() })
 }
 
-/// Starts this process's update, or joins the live one. A finished record is moved aside. A record whose owner is gone before a
-/// terminal phase is never taken over: it is an unconfirmed outcome that the next `cotal update --self` reports and sets aside.
-pub fn begin(path: &Path, pid: u32, start: String) -> Result<Begin, String> {
+/// One caller at a time judges the record that is there and puts its own in place, so nobody moves aside one that they did not read.
+/// The system lets go of the lock when the file is closed, also when the process ends.
+fn alone(path: &Path) -> std::io::Result<fs::File> {
+    if let Some(directory) = path.parent() { fs::create_dir_all(directory)?; }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let file = options.open(path.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Starts this process's update, or joins the live one. A record that is finished, that makes no sense or whose process is gone is
+/// moved aside. A process is gone when no process has its number, or when the one that has it started at another time. The caller runs
+/// no update itself, so a record of its own process is one whose end could not be written.
+pub fn begin(path: &Path, pid: u32, start: String) -> Result<Begin, String> { begin_seeing(path, pid, start, seen) }
+
+fn begin_seeing(path: &Path, pid: u32, start: String, seen: impl Fn(u32) -> Result<Option<String>, ()>) -> Result<Begin, String> {
+    let _alone = alone(path).map_err(|error| format!("The record of the last update could not be locked: {error}"))?;
     for _ in 0..3 {
         let run = Run { schema: 1, id: unique(), pid, start: start.clone(), phase: "starting".into(), target: None, reason: None, code: None };
         match create(path, &run) {
@@ -124,11 +177,18 @@ pub fn begin(path: &Path, pid: u32, start: String) -> Result<Begin, String> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.to_string()),
         }
-        match read(path)? {
-            None => {}
-            Some(held) if is_terminal(&held.phase) => { let _ = fs::rename(path, path.with_extension("previous")); }
-            Some(held) if alive(&held) => return Ok(Begin::Joined),
-            Some(_) => return Err("An earlier update stopped before it finished. Run `cotal update --self` to see its result.".into()),
+        let Some(bytes) = saved(path)? else { continue };
+        if let Some(held) = parse(&bytes).ok().filter(|held| !is_terminal(&held.phase)) {
+            match seen(held.pid) {
+                _ if held.pid == pid && held.start == start => {}
+                Ok(now) if now.as_ref() == Some(&held.start) => return Ok(Begin::Joined),
+                Ok(_) => {}
+                Err(()) => return Err("An earlier update may still be running, so no new one was started. Restart this computer, then try again.".into()),
+            }
+        }
+        match rename(path, &path.with_extension("previous")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(format!("The record of the last update could not be moved aside: {error}")),
+            _ => {}
         }
     }
     Err("The desktop update record kept changing.".into())
@@ -147,6 +207,13 @@ mod tests {
         (std::process::id(), process_start(std::process::id()).unwrap_or_else(|| "unavailable".into()))
     }
     fn held(path: &Path) -> Run { read(path).unwrap().unwrap() }
+    /// The number of a process that has ended.
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop")))]
+    fn ended() -> u32 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(child.wait().unwrap().success());
+        child.id()
+    }
 
     #[test]
     fn the_first_caller_starts_and_the_record_is_complete() {
@@ -162,19 +229,34 @@ mod tests {
     fn a_second_caller_joins_a_live_owner_and_changes_nothing() {
         let path = scratch();
         let (pid, start) = own();
-        let Begin::Started(first) = begin(&path, pid, start.clone()).unwrap() else { panic!("started") };
-        assert!(matches!(begin(&path, pid, start).unwrap(), Begin::Joined));
+        let Begin::Started(first) = begin(&path, pid, start).unwrap() else { panic!("started") };
+        assert!(matches!(begin(&path, 1, "another".into()).unwrap(), Begin::Joined));
         assert_eq!(held(&path), first);
     }
 
     #[test]
-    fn an_owner_that_is_gone_before_a_terminal_phase_is_never_taken_over() {
+    fn an_update_of_this_process_whose_end_could_not_be_written_is_not_waited_for() {
         let path = scratch();
-        let gone = Run { schema: 1, id: "old".into(), pid: u32::MAX - 1, start: "never".into(), phase: "downloading".into(), target: Some("9.9.9".into()), reason: None, code: None };
-        write(&path, &gone).unwrap();
         let (pid, start) = own();
-        assert!(begin(&path, pid, start).is_err());
-        assert_eq!(held(&path), gone);
+        let Begin::Started(first) = begin(&path, pid, start.clone()).unwrap() else { panic!("started") };
+        let Begin::Started(second) = begin(&path, pid, start).unwrap() else { panic!("started") };
+        assert_ne!(first.id, second.id);
+        assert_eq!((held(&path), held(&path.with_extension("previous"))), (second, first));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop")))]
+    fn a_record_whose_process_is_gone_is_kept_aside_and_the_next_update_starts() {
+        let path = scratch();
+        for phase in ["starting", "downloading", "installing"] {
+            let gone = Run { schema: 1, id: format!("old-{phase}"), pid: ended(), start: "never".into(), phase: phase.into(), target: Some("9.9.9".into()), reason: None, code: None };
+            write(&path, &gone).unwrap();
+            let (pid, start) = own();
+            let Begin::Started(run) = begin(&path, pid, start).unwrap() else { panic!("started") };
+            assert_eq!(held(&path), run);
+            assert_eq!(held(&path.with_extension("previous")), gone);
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
@@ -192,12 +274,84 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_record_is_refused_and_left_alone() {
+    fn a_number_that_another_process_has_now_is_not_the_update_and_one_the_system_hides_may_be() {
+        let path = scratch();
+        let old = Run { schema: 1, id: "old".into(), pid: 7408, start: "8:59".into(), phase: "starting".into(), target: None, reason: None, code: None };
+        write(&path, &old).unwrap();
+        assert!(matches!(begin_seeing(&path, 9, "now".into(), |_| Ok(Some("8:59".into()))).unwrap(), Begin::Joined));
+        let refused = begin_seeing(&path, 9, "now".into(), |_| Err(())).err().unwrap();
+        assert_eq!(refused, "An earlier update may still be running, so no new one was started. Restart this computer, then try again.");
+        assert_eq!(held(&path), old);
+        let Begin::Started(run) = begin_seeing(&path, 9, "now".into(), |pid| { assert_eq!(pid, 7408); Ok(Some("12:00".into())) }).unwrap() else { panic!("started") };
+        assert_eq!((held(&path), held(&path.with_extension("previous"))), (run, old));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop")))]
+    fn the_system_tells_a_running_process_from_a_number_that_none_has() {
+        assert!(matches!(seen(std::process::id()), Ok(Some(_))));
+        assert_eq!(seen(ended()), Ok(None));
+    }
+
+    #[test]
+    fn of_many_callers_that_find_an_old_record_one_starts_and_the_others_join_it() {
+        let dead = Run { schema: 1, id: "old".into(), pid: 7408, start: "8:59".into(), phase: "starting".into(), target: None, reason: None, code: None };
+        let done = Run { phase: "failed".into(), ..dead.clone() };
+        for old in [serde_json::to_vec(&dead).unwrap(), serde_json::to_vec(&done).unwrap(), b"{ not json".to_vec()] {
+            for _ in 0..20 {
+                let path = scratch();
+                fs::write(&path, &old).unwrap();
+                let ready = std::sync::Barrier::new(16);
+                let started: Vec<Run> = std::thread::scope(|scope| {
+                    let callers: Vec<_> = (1..=16).map(|pid: u32| {
+                        let (path, ready) = (&path, &ready);
+                        scope.spawn(move || {
+                            ready.wait();
+                            begin_seeing(path, pid, pid.to_string(), |other| Ok(Some(other.to_string()))).unwrap()
+                        })
+                    }).collect();
+                    callers.into_iter().filter_map(|caller| match caller.join().unwrap() { Begin::Started(run) => Some(run), Begin::Joined => None }).collect()
+                });
+                assert_eq!(started, [held(&path)]);
+                assert_eq!(fs::read(path.with_extension("previous")).unwrap(), old);
+                fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_record_is_kept_aside_and_the_next_update_starts() {
         let path = scratch();
         fs::write(&path, b"{ not json").unwrap();
         let (pid, start) = own();
-        assert!(begin(&path, pid, start).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"{ not json");
+        assert!(matches!(begin(&path, pid, start).unwrap(), Begin::Started(_)));
+        assert_eq!(fs::read(path.with_extension("previous")).unwrap(), b"{ not json");
+    }
+
+    /// Another program that reads the record without letting it be replaced meanwhile, as PowerShell's Get-Content does.
+    #[cfg(windows)]
+    fn held_open(path: &Path, time: Duration) -> std::thread::JoinHandle<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new().read(true).share_mode(1 | 2).open(path).unwrap();
+        assert!(fs::rename(path, path.with_extension("control")).is_err(), "the file is held");
+        std::thread::spawn(move || { std::thread::sleep(time); drop(file); })
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_record_another_program_has_open_for_a_moment_is_still_written_and_set_aside() {
+        let path = scratch();
+        let mut run = Run { schema: 1, id: "a".into(), pid: u32::MAX - 1, start: "never".into(), phase: "starting".into(), target: None, reason: None, code: None };
+        write(&path, &run).unwrap();
+        run.phase = "handed-off".into();
+        let reader = held_open(&path, Duration::from_millis(400));
+        write(&path, &run).unwrap();
+        reader.join().unwrap();
+        assert_eq!(held(&path), run);
+        let reader = held_open(&path, Duration::from_millis(400));
+        assert!(matches!(begin(&path, std::process::id(), "now".into()).unwrap(), Begin::Started(_)));
+        reader.join().unwrap();
+        assert_eq!(held(&path.with_extension("previous")), run);
     }
 
     #[test]
