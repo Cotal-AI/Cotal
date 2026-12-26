@@ -1577,6 +1577,7 @@
     "smoke:backup-kv-consumer": "tsx implementations/cli/smoke/backup-kv-consumer.smoke.ts",
     "smoke:advisory-lock-link": "pnpm --filter @cotal-ai/core build && tsx packages/core/smoke/advisory-lock-link.smoke.ts",
     "smoke:advisory-lock-stat": "pnpm --filter @cotal-ai/core build && tsx packages/core/smoke/advisory-lock-stat.smoke.ts",
+    "smoke:consumer-claim-folder": "pnpm --filter @cotal-ai/core build && tsx packages/core/smoke/consumer-claim-folder.smoke.ts",
     "smoke:advisory-lock-reclaim-deadline": "pnpm --filter @cotal-ai/core build && tsx packages/core/smoke/advisory-lock-reclaim-deadline.smoke.ts",
     "smoke:advisory-lock-wake": "pnpm --filter @cotal-ai/core build && tsx packages/core/smoke/advisory-lock-wake.smoke.ts",
     "smoke:running-timer": "pnpm --filter @cotal-ai/core build && tsx packages/core/smoke/running-timer.smoke.ts",
