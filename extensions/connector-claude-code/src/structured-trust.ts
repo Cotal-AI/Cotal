@@ -100,6 +100,32 @@ function inAcceptedRepository(folder: string, accepted: (path: string) => boolea
   } catch { return false; }
 }
 
+/** Whether one settings file forbids something or has Claude Code ask first. One that cannot be read may do either. */
+function restricts(file: string): boolean {
+  try {
+    if (statSync(file).size > MAX_CONFIG_BYTES) return true;
+    const settings = record(JSON.parse(readFileSync(file, "utf8"))), rules = record(settings?.permissions);
+    if (!settings || (settings.permissions !== undefined && !rules)) return true;
+    return rules?.disableBypassPermissionsMode !== undefined || [rules?.deny, rules?.ask].some((list) => list !== undefined && !(Array.isArray(list) && list.length === 0));
+  } catch (error) { return !["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException).code)); }
+}
+
+/** The one place a path names on disk, through links and in the letter case the disk has. A path that isn't there names itself. */
+function onDisk(path: string): string {
+  try { return realpathSync.native(path); } catch { return resolve(path); }
+}
+
+/** Whether the folder brings limits of its own for what an agent may do, there or higher up in its checkout. A seat that starts without
+ *  the folder's settings leaves them out. The person's own settings file is never among them, because every seat has that one. A
+ *  `settings.local.json` beside it is no such file: Claude Code reads it only for that folder. */
+export function folderRestricts(cwd: string, env: Record<string, string>): boolean {
+  const own = onDisk(join(variable(env, "CLAUDE_CONFIG_DIR") || join(variable(env, process.platform === "win32" ? "USERPROFILE" : "HOME") ?? homedir(), ".claude"), "settings.json"));
+  const upward = (dir: string): string[] => dirname(dir) === dir ? [dir] : [dir, ...upward(dirname(dir))];
+  const folders = upward(realpathSync.native(cwd)), top = folders.findIndex((dir) => existsSync(join(dir, ".git")));
+  return folders.slice(0, Math.max(top, 0) + 1).flatMap((dir) => ["settings.json", "settings.local.json"].map((name) => join(dir, ".claude", name)))
+    .some((file) => onDisk(file) !== own && restricts(file));
+}
+
 export function folderTrust(cwd: string, env: Record<string, string>): FolderTrust {
   const folder = realpathSync.native(cwd), paths = acceptedPaths(env);
   if (!paths) return "unreadable";

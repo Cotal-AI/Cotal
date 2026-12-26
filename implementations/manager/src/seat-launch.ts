@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } 
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import { decideFullAccess, type LaunchCaller } from "./full-access.js";
 import type { ChannelMode } from "./plugin-channel-mode.js";
 import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
@@ -187,6 +188,8 @@ export interface SeatLaunchDeps {
   endOnceBeforeServe: (...args: Parameters<Manager["endOnceBeforeServe"]>) => ReturnType<Manager["endOnceBeforeServe"]>;
   eventsRefusal: (...args: Parameters<Manager["eventsRefusal"]>) => ReturnType<Manager["eventsRefusal"]>;
   fileDigest: (...args: Parameters<Manager["fileDigest"]>) => ReturnType<Manager["fileDigest"]>;
+  /** {@link decideFullAccess}. */
+  fullAccess: (connector: ExecutionConnector, launch: Parameters<typeof decideFullAccess>[2], asked: LaunchCaller) => Promise<true | undefined>;
   hostLaunchFields: (...args: Parameters<Manager["hostLaunchFields"]>) => ReturnType<Manager["hostLaunchFields"]>;
   launchOwner: (...args: Parameters<Manager["launchOwner"]>) => ReturnType<Manager["launchOwner"]>;
   leaseStopping: () => Manager["leaseStopping"];
@@ -238,6 +241,7 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
     endOnceBeforeServe: (...args) => m["endOnceBeforeServe"](...args),
     eventsRefusal: (...args) => m["eventsRefusal"](...args),
     fileDigest: (...args) => m["fileDigest"](...args),
+    fullAccess: (connector, launch, asked) => decideFullAccess(m, connector, launch, asked),
     hostLaunchFields: (...args) => m["hostLaunchFields"](...args),
     launchOwner: (...args) => m["launchOwner"](...args),
     leaseStopping: () => m["leaseStopping"],

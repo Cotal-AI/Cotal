@@ -8159,6 +8159,13 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
+      "anchor": "refusedCommit(lock, target, attemptId, restartDelivery || (existing !== undefined && mesh.mode !== \"open\"), commit.error ?? \"manager preservation commit was incomplete\")",
+      "class": "non-render/control",
+      "rationale": "Preserve control flow: gives back a cut whose commit the manager refused and returns the failure to report; local operational state, not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/commands/down-preserve.ts",
+      "kind": "derived-output",
       "anchor": ": \"preserved\" });\n      clearPreservationCommitIntent(lock);\n      if (process.env.",
       "class": "non-render/control",
       "rationale": "Preserve control flow: clears the commit intent through the maintenance lock handle; a local lock, not presence, and no rendering."

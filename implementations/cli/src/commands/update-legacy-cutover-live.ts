@@ -380,7 +380,11 @@ export function buildLiveCutoverDeps(
     },
     commitPreservation: async (attemptId) => {
       const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "commitPreservation", { attemptId }, controlTarget.auth, "owner", 120_000, pin);
-      if (!res.ok) return { ok: false, reason: "commit-preservation-refused" };
+      if (!res.ok) {
+        // A manager that stopped nothing goes back to work. One that began refuses this and stays fenced.
+        await askManager(cliControl, controlTarget.space, controlTarget.server, "abortPreservation", { attemptId }, controlTarget.auth, "owner", 10_000, pin).catch(() => {});
+        return { ok: false, reason: "commit-preservation-refused" };
+      }
       const body = res.data as { state?: unknown; failures?: unknown[] } | undefined;
       if (body?.state !== "preserved" || (body.failures?.length ?? 0) !== 0) {
         return { ok: false, reason: "commit-preservation-incomplete" };
