@@ -534,7 +534,7 @@ async function readReplay(
   // connection is down, so a pull that began on a link that then dropped would wait for as long as the
   // outage lasts. The time starts again with every new record of this read, so a slow link that delivers may
   // take longer, and a run that goes on appending does not keep a read alive.
-  // Where a hole is proven by then, the read says so. Which record is gone is not known.
+  // Where a hole is proven by then, the read says so. Which record is gone may not be known.
   const deadline = setTimeout(
     () => stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError()),
     REPLAY_SILENCE_MS,

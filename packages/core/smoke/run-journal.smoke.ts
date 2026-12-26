@@ -241,8 +241,8 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
   const heldAt = Date.now(), held = await readWith(async (consumer) => { kept = (await consumer.next())?.json<{ n: number }>().n; }, "r-torn");
   const short = held.error as RunJournalReplayIncomplete, heldMs = Date.now() - heldAt;
   c("and after 20 seconds as incomplete, without naming a record, where another reader keeps record 0",
-    kept === 0 && short instanceof RunJournalReplayIncomplete && short.expected === 6 && short.delivered === 5 && heldMs > 19_000 && heldMs < 30_000,
-    { kept, read: held.read, expected: short?.expected, delivered: short?.delivered, heldMs });
+    kept === 0 && short instanceof RunJournalReplayIncomplete && short.expected === 6 && short.delivered === 5 && short.message.includes("5 of 6 records") && heldMs > 19_000 && heldMs < 30_000,
+    { kept, read: held.read, expected: short?.expected, delivered: short?.delivered, message: short?.message, heldMs });
 
   // One record is taken back for 17 seconds. Its next delivery has a number above the count, and it comes
   // after every pull that was open at the start has expired without it.
