@@ -2,12 +2,13 @@
  *  the hold, a list that has not changed does not, and each failed attempt leaves one line in the service log. Every cell that says a hold was kept also shows, in the same run, that an attempt is counted when the hold
  *  ends, so a run that reads nothing cannot pass. A cell that cannot reach its step prints NOT REACHED with a fixed reason. */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { meshesDir, removeMesh } from "@cotal-ai/workspace";
 import type { createAccountReconciler } from "../daemon/account-reconcile.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { managerStatusScopeRefusal } from "../daemon/manager-start-failure.js";
@@ -57,8 +58,9 @@ const changed = (row: ReturnType<typeof ready>, change?: "registration") =>
 
 type Reconciler = ReturnType<typeof createAccountReconciler>;
 /** One wanted list: how it shows the space ("none" leaves it out), what it changes in a ready row, the binding revision it carries,
- *  whether a second signed-in account sends it, and what happens just before it is applied. */
-type Step = { row: "ready" | "unavailable" | "none"; revision: number; change?: "registration"; as?: "other";
+ *  whether a second signed-in account sends it, whether the account's host had nothing new, so that it is the last list again or, for "other list", one
+ *  the reconciler has not seen, and what happens just before it is applied. */
+type Step = { row: "ready" | "unavailable" | "none"; revision: number; change?: "registration"; as?: "other"; cached?: true | "other list";
   before?: (reconciler: Reconciler, ownerKey: string, otherKey: string) => void };
 /** After each list: how many Manager starts were asked for, and how many log lines were written; and every line. */
 type Run = { starts: number[]; logged: number[]; lines: string[] };
@@ -69,7 +71,7 @@ type Run = { starts: number[]; logged: number[]; lines: string[] };
 async function reconcile(steps: Step[], slug = "alpha", scopeRefused = false): Promise<Run | undefined> {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "cotal-hold-list-"));
   const previous = process.env.COTAL_HOME;
-  const home = join(root, "cotal");
+  const home = join(root, "cotal"), clock = Date.now;
   mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
   process.env.COTAL_HOME = home;
   const { server, origin } = await listen((req, res) => {
@@ -98,18 +100,21 @@ async function reconcile(steps: Step[], slug = "alpha", scopeRefused = false): P
     const { createAccountReconciler: create } = await import("../daemon/account-reconcile.js");
     const reconciler = create(home, services as never, managers as never, undefined, undefined, line => { lines.push(line); });
     const run: Run = { starts: [], logged: [], lines };
+    let last: unknown;
     for (const step of steps) {
       step.before?.(reconciler, account.ownerKey, other.ownerKey);
       const sender = step.as === "other" ? other : account;
       const row = step.row === "unavailable" ? unavailable(slug) : changed(ready(origin, slug), step.change);
       const listed = step.row === "none" ? [] : [row];
-      await reconciler.apply(sender as never, { v: 1, account: sender, spaces: listed } as never, step.revision, step.row === "none" ? {} : { [row.id]: step.revision });
+      if (step.cached !== true) last = { v: 1, account: sender, spaces: listed };
+      await reconciler.apply(sender as never, last as never, step.revision, step.row === "none" ? {} : { [row.id]: step.revision }, !step.cached);
       run.starts.push(starts.length);
       run.logged.push(lines.length);
     }
     return run;
   } catch { return undefined; }
   finally {
+    Date.now = clock;
     await stop(server);
     if (previous === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previous;
     rmSync(root, { recursive: true, force: true });
@@ -238,6 +243,29 @@ const registrationChanged = await reconcile([{ row: "ready", revision: 1 }, { ro
 cell("a list that gives the held space another registration at the same revision ends the hold", registrationChanged, run => run.logged[0] === 1,
   run => run.logged[1] === 2 ? { pass: "the space was tried at the list with the other registration" }
     : { fail: `${run.logged[1]} attempts after the registration changed, expected 2` });
+
+// A space removed on this computer and turned on again in the account's list, while the folder of registered spaces can't be written.
+const removedHere = (reconciler: Reconciler) => reconciler.localRemoval("alpha");
+const turnedOnAgain: Step = { row: "ready", revision: 2, before: reconciler => { removedHere(reconciler); renameSync(meshesDir(), `${meshesDir()}.aside`); writeFileSync(meshesDir(), ""); } };
+const afterTheHold = () => { rmSync(meshesDir()); renameSync(`${meshesDir()}.aside`, meshesDir()); const now = Date.now; Date.now = () => now() + 31_000; };
+const failedOnce = (run: Run) => run.starts[0] === 1 && run.starts[1] === 1 && run.logged[1] === 2;
+const retried = await reconcile([{ row: "ready", revision: 1 }, turnedOnAgain, { row: "ready", revision: 2, cached: true, before: afterTheHold }]);
+cell("a space turned on again whose registration failed is tried again when the account's host has nothing new", retried, failedOnce,
+  run => run.starts[2] === 2 ? { pass: "one more start after the hold, from the same list" } : { fail: `${run.starts[2]} starts after the hold, expected 2` });
+const removedAgain = await reconcile([{ row: "ready", revision: 1 }, turnedOnAgain, { row: "ready", revision: 2, cached: true, before: reconciler => { removedHere(reconciler); afterTheHold(); } }]);
+cell("guard: a space removed here after that failure stays removed when the account's host has nothing new", removedAgain, failedOnce,
+  run => run.starts[2] === 1 ? { pass: "no start from the same list" } : { fail: `${run.starts[2]} starts from the same list, expected 1` });
+const otherList = await reconcile([{ row: "ready", revision: 1 }, turnedOnAgain, { row: "ready", revision: 2, cached: "other list", before: afterTheHold }]);
+cell("guard: another list with the same revision doesn't bring the space back after that failure", otherList, failedOnce,
+  run => run.starts[2] === 1 ? { pass: "no start from the other list" } : { fail: `${run.starts[2]} starts from the other list, expected 1` });
+// The space is turned on here, and before the next list its registration is deleted by hand, which counts as a removal here.
+const deletedByHand = await reconcile([{ row: "ready", revision: 1 }, turnedOnAgain,
+  { row: "ready", revision: 2, cached: true, before: (reconciler, owner) => { afterTheHold(); reconciler.localAddition("alpha", owner); removeMesh("alpha"); } }, { row: "ready", revision: 2, cached: true }]);
+cell("guard: a space whose registration is deleted here after that failure stays removed when the account's host has nothing new", deletedByHand, failedOnce,
+  run => run.starts[3] === 1 ? { pass: "no start from the same list" } : { fail: `${run.starts[3]} starts from the same list, expected 1` });
+const cachedOnly = await reconcile([{ row: "ready", revision: 1 }, { row: "ready", revision: 2, cached: true, before: removedHere }, { row: "ready", revision: 2 }]);
+cell("guard: a list from before the removal doesn't bring the space back, and a new one does", cachedOnly, run => run.starts[2] === 2,
+  run => run.starts[1] === 1 ? { pass: "no start from the earlier list, one from the new one" } : { fail: `${run.starts[1]} starts from the earlier list, expected 1` });
 
 const scoped = await reconcile([{ row: "ready", revision: 1 }], "alpha", true);
 cell("log: a start the broker refuses for the spawn scope leaves exactly one line, with the fixed text", scoped, run => run.starts[0] === 1,
