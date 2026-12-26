@@ -1,0 +1,2 @@
+# An update that gives up on a preserving stop takes its attempt back, also while an agent is starting.
+smoke:update-gives-up-preserving
