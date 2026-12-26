@@ -624,6 +624,10 @@ export interface Connector extends Extension {
     binaries: Readonly<Record<string, string>>;
     settings: Readonly<Record<string, unknown>>;
   }): Promise<() => Promise<void>>;
+  /** The systems on which a Manager can't start this agent type, whatever is installed there. `terminal`: it still runs in a terminal
+   *  that the person starts it in. A Manager lists the type as unavailable there and an app offers no install for it.
+   *  {@link launchUnavailable} must refuse such a launch itself. Absent: a Manager can start it on every system. */
+  readonly unmanagedOn?: Readonly<Partial<Record<"darwin" | "linux" | "win32", "never" | "terminal">>>;
   /** Return a host-specific refusal without taking action or writing anything. A defined `cwd`
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;
