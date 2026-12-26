@@ -51,6 +51,7 @@ test("nobody is told of a new version before it is known that they want to be", 
 test("only a version that has an installer is offered to a copy that can't update itself", () => {
   const app = { phase: "unconfigured" } as const, npm = ready({ update: { channel: "npm", current: VERSION, latest: NEXT, lastCheck: "2026-12-24T09:00:00.000Z", lastResult: "current", automatic: true } });
   for (const facts of [windows, mac]) {
+    assert.equal(view({ app }, facts, npm).lastCheck, "Not checked yet", "the service's check isn't this copy's");
     const at = (release?: UpdatesState["release"]) => { const { offer, action, summary } = view({ app, notify: true, ...(release ? { release } : {}) }, facts, npm); return [offer?.version, action?.label, summary]; };
     assert.deepEqual(at(), [undefined, undefined, `Version ${VERSION}`], "the service knows of a newer one, and this copy hasn't looked yet");
     assert.deepEqual(at({ version: VERSION, checkedAt: 1 }), [undefined, undefined, "You are up to date."], "its installer isn't out yet");
@@ -107,6 +108,13 @@ test("Windows: Settings says how the last install failed, also before the first 
   assert.match(before!, blocked);
   assert.doesNotMatch(now!, blocked, "once a check is back, what it found comes first");
   assert.match(says(agent, { phase: "failed", reason: "The network is down." })[0]!, blocked, "a check that couldn't run doesn't say why the install failed");
+  // The updater keeps the version it found before, so each of these comes with one.
+  const later = [[{ phase: "preparing", version: NEXT }, /still being prepared/], [{ phase: "failed", version: NEXT, reason: "The network is down." }, /The network is down\./], [{ phase: "download-failed", version: NEXT, reason: "The download was interrupted." }, /The download was interrupted\./]] as const;
+  for (const [app, found] of later) {
+    const [earlier, row] = says(agent, app);
+    assert.match(row!, found, app.phase);
+    assert.match(earlier!, blocked, `${app.phase}: and why the install before it failed`);
+  }
   assert.equal(says(other, { phase: "failed", version: NEXT, reason: "The file didn't match." })[0], undefined, "the updater itself says what went wrong");
   assert.deepEqual([undefined, { phase: "idle" } as const].map(app => view({ app, receipt: other }, windows).detail), [other.reason, other.reason], "the installer's own words stand under Details");
   assert.equal(says(other, { phase: "available", version: NEXT }, mac)[0], undefined, "there the updater itself says what went wrong");

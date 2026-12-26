@@ -22,8 +22,8 @@ export class Presence extends Store<PresenceState> {
   /** Every read gets a number. A slower one that was asked for earlier doesn't take back what a later one said. */
   private asked = 0;
   private answered = 0;
-  /** The first read that knows what became of the offers since the person answered one of them. */
-  private decided = 0;
+  /** For each offer, the first read that knows what became of it since the person answered it. */
+  private readonly decided = { pin: 0, relocation: 0 };
   /** Looks for an update again, for a move that turned out not to be needed for one. */
   recheck: () => void = () => {};
   constructor(private readonly app: Context) { super({ loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "", loaded: false, forUpdate: false }); }
@@ -34,7 +34,7 @@ export class Presence extends Store<PresenceState> {
     if (mine > this.answered) {
       this.answered = mine;
       const { pinOffer, relocationOffer } = this.get();
-      this.set({ ...now, loginError, loaded: true, ...(mine < this.decided ? { pinOffer, relocationOffer } : {}) });
+      this.set({ ...now, loginError, loaded: true, ...(mine < this.decided.pin ? { pinOffer } : {}), ...(mine < this.decided.relocation ? { relocationOffer } : {}) });
     }
     if (preferenceNotice && !this.told) { this.told = true; this.app.tell(preferenceNotice, true); }
   }
@@ -58,9 +58,9 @@ export class Presence extends Store<PresenceState> {
 
   async dismiss(offer: "relocation" | "pin"): Promise<void> {
     this.set(offer === "pin" ? { pinOffer: false } : { relocationOffer: false });
-    this.decided = Infinity;
+    this.decided[offer] = Infinity;
     await this.app.native.invoke("dismiss_presence_offer", { offer }).catch(error => this.app.tell(String(error), true));
-    this.decided = this.asked + 1;
+    this.decided[offer] = this.asked + 1;
   }
 
   /** Move this copy to Applications. The app reopens from there. */

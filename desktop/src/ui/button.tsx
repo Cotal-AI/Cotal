@@ -67,7 +67,8 @@ function Button({
       {...props}
       onClick={event => {
         if (event.detail === 1) began.current = true
-        if (event.detail > 1 && !began.current) return
+        // The browser would still send the form that the button stands in, or follow its link.
+        if (event.detail > 1 && !began.current) return event.preventDefault()
         onClick?.(event)
       }}
       onKeyDown={event => {

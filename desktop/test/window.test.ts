@@ -373,6 +373,25 @@ test("an offer that Windows never asked about stays, and one that was answered d
   assert.deepEqual([presence.get().pinOffer, presence.get().loginEnabled], [true, false], "control: what is read after it was saved counts");
 });
 
+test("the answer to one offer says nothing about the other one", async context => {
+  const offers = { loginEnabled: true, relocationOffer: true, pinOffer: true, pinMessage: "" }, it = await started(context, undefined, it => { it.commands.desktop_presence = () => offers; }), { presence } = it.app;
+  const saved: Record<string, (answer: unknown) => void> = {}, shown = () => [presence.get().pinOffer, presence.get().relocationOffer];
+  it.commands.dismiss_presence_offer = ({ offer }) => new Promise(resolve => { saved[String(offer)] = resolve; });
+  void presence.dismiss("pin");
+  await presence.read();
+  assert.deepEqual(shown(), [false, true], "only the one that was answered goes");
+  void presence.dismiss("relocation");
+  await settle();
+  saved.relocation!(null);
+  await settle();
+  await presence.read();
+  assert.deepEqual(shown(), [false, true], "the first answer still isn't saved, and the second one is");
+  saved.pin!(null);
+  await settle();
+  await presence.read();
+  assert.deepEqual(shown(), [true, true], "control: what is read after both were saved counts");
+});
+
 test("what the app changed by itself once this computer was connected shows without a restart", async context => {
   const it = await started(context, working({ account: account() })), reads = () => it.called("desktop_presence").length, before = reads();
   await it.say(working({ account: account() }));

@@ -91,7 +91,7 @@ function Accounts() {
   // How something ended is said also where the account is gone by then.
   const others = [...new Set([...Object.keys(all).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length)), ...Object.keys(questions), ...Object.keys(outcomes)])].filter(provider => !known.has(provider));
   return (
-    <Group title="Accounts" action={!adding && <Button size="sm" variant="ghost" onClick={() => setAdding(true)}>Add account</Button>}>
+    <Group title="Accounts" action={!adding && !unread && <Button size="sm" variant="ghost" onClick={() => setAdding(true)}>Add account</Button>}>
       {unread && !accounts.some(({ message }) => message === unread) && <Row name="Saved accounts" title={surfaceOf("accounts-unread").title} media={<Mark tone="problem" />}>{unread}</Row>}
       {accounts.map(account => <Account key={account.idpUrl} account={account} />)}
       {others.map(provider => <Account key={provider} account={{ idpUrl: provider, mode: "none", hostSupport: "", spaces: [] }} />)}
@@ -107,9 +107,10 @@ const SIGN_IN = new Set(["signed-out", "none", "sign-in-required", "account-sele
 function Account({ account }: { account: ComputerAccount }) {
   const app = useApp(), provider = account.idpUrl!, key = canonicalProvider(provider), operation = useOperation(accountKey(provider));
   const state = useStore(app.accounts), approval = useStore(app.approvals).all[key], question = state.questions[key], outcome = state.outcomes[key], host = hostOf(provider);
-  useStore(app.service);
   useStore(app.spaces);
-  const signedIn = holdsSignIn(account), label = shownAccountLabel(account.label, account.sub), signIn = SIGN_IN.has(account.mode), here = signedIn && app.spaces.of(provider).length > 0;
+  // A sign-in would be saved in the file that can't be read.
+  const unread = accountsUnread(useStore(app.service).status);
+  const signedIn = holdsSignIn(account), label = shownAccountLabel(account.label, account.sub), signIn = !unread && SIGN_IN.has(account.mode), here = signedIn && app.spaces.of(provider).length > 0;
   const actions = question ? null : <>
     {signIn && <Button size="sm" aria-label={`Sign in to ${host}`} onClick={() => app.signIn(provider)}>Sign in</Button>}
     {here && <Button size="sm" variant="ghost" aria-label={`Remove spaces at ${host} from this computer`} onClick={() => void app.accounts.askSpaces(provider)}>Remove spaces</Button>}
@@ -132,7 +133,7 @@ function Account({ account }: { account: ComputerAccount }) {
     ) : undefined;
   return (
     <Row name={host} title={label ?? host} operation={operation} provider={provider} actions={actions} below={below}>
-      {signedIn ? label ? host : "Signed in" : account.mode === "none" ? "Not signed in" : account.message ?? "Sign in again to use its spaces."}
+      {signedIn ? label ? host : "Signed in" : unread ? account.message ?? "Cotal can't check this account right now." : account.mode === "none" ? "Not signed in" : account.message ?? "Sign in again to use its spaces."}
       {signedIn && account.message && <span className="block">{account.message}</span>}
     </Row>
   );

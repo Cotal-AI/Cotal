@@ -118,7 +118,11 @@ export const scenes = [
   } },
   { name: "settings-accounts-unread", native: accountsUnread, act: settings, expect: async page => {
     await waitForText("Cotal can't read your saved accounts")(page);
-    if (await page.getByRole("button", { name: /^Sign in/ }).count()) throw new Error("a sign-in is offered that can't be saved");
+    if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
+  } },
+  { name: "settings-accounts-unread-remembered", native: { ...accountsUnread, status: { ...working.status, account: account([connected], { mode: "sign-in-required", unread: UNREAD }) } }, act: settings, expect: async page => {
+    await waitForText("Cotal can't check this account right now.")(page);
+    if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
   } },
   { name: "settings-login-error", native: { ...working, platform: "win32", presence: { loginError: "An older entry still opens Cotal for everyone on this computer. Remove it as an administrator." } }, act: settings, expect: async page => {
     await waitForText("Remove it as an administrator.")(page);
