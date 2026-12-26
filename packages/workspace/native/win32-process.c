@@ -354,11 +354,11 @@ static HANDLE job = NULL;
 static HANDLE root = NULL;
 static int draining = 0;
 
-static wchar_t *string_property(napi_env env, napi_value object, const char *name, int block) {
-  napi_value value;
+// Copy one Win32 string or environment block, with no truncation at embedded NULs.
+wchar_t *cotal_win32_string(napi_env env, napi_value value, int block) {
   napi_valuetype type;
   size_t length, copied;
-  if (napi_get_named_property(env, object, name, &value) != napi_ok || napi_typeof(env, value, &type) != napi_ok ||
+  if (napi_typeof(env, value, &type) != napi_ok ||
       type != napi_string || napi_get_value_string_utf16(env, value, NULL, 0, &length) != napi_ok || length == 0 || length > (block ? 1048576u : 32767u)) return NULL;
   wchar_t *buffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (length + 1) * sizeof(wchar_t));
   if (buffer == NULL) return NULL;
@@ -376,6 +376,11 @@ static wchar_t *string_property(napi_env env, napi_value object, const char *nam
     return NULL;
   }
   return buffer;
+}
+
+static wchar_t *string_property(napi_env env, napi_value object, const char *name, int block) {
+  napi_value value;
+  return napi_get_named_property(env, object, name, &value) == napi_ok ? cotal_win32_string(env, value, block) : NULL;
 }
 
 static void free_strings(wchar_t **strings, int count) {
@@ -560,16 +565,16 @@ static napi_value terminate(napi_env env, napi_callback_info info) {
 }
 
 // Query the same retained job, including nested members. No PID snapshot supplies authority.
-static int job_empty(DWORD *active, DWORD *assigned, DWORD *count) {
+int cotal_job_counts(HANDLE job_handle, DWORD *active, DWORD *assigned, DWORD *count) {
   JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
-  if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL)) return 0;
+  if (!QueryInformationJobObject(job_handle, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL)) return 0;
   *active = accounting.ActiveProcesses;
   DWORD capacity = 64;
   for (int attempt = 0; attempt < 8; attempt++) {
     DWORD bytes = (DWORD)(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + (capacity - 1) * sizeof(ULONG_PTR));
     JOBOBJECT_BASIC_PROCESS_ID_LIST *list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes);
     if (list == NULL) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    BOOL ok = QueryInformationJobObject(job, JobObjectBasicProcessIdList, list, bytes, NULL);
+    BOOL ok = QueryInformationJobObject(job_handle, JobObjectBasicProcessIdList, list, bytes, NULL);
     DWORD error = GetLastError();
     if ((ok || error == ERROR_MORE_DATA) && list->NumberOfProcessIdsInList < list->NumberOfAssignedProcesses) {
       capacity = list->NumberOfAssignedProcesses + 16;
@@ -590,7 +595,7 @@ static napi_value accounting(napi_env env, napi_callback_info info) {
   (void)info;
   if (!launched(env)) return NULL;
   DWORD active, assigned, count;
-  if (!job_empty(&active, &assigned, &count)) return fail(env, "job accounting");
+  if (!cotal_job_counts(job, &active, &assigned, &count)) return fail(env, "job accounting");
   napi_value result, a, b, c;
   if (napi_create_object(env, &result) != napi_ok || napi_create_uint32(env, active, &a) != napi_ok ||
       napi_create_uint32(env, assigned, &b) != napi_ok || napi_create_uint32(env, count, &c) != napi_ok ||
@@ -616,7 +621,7 @@ static napi_value drain(napi_env env, napi_callback_info info) {
   DWORD active = 0, assigned = 0, count = 0;
   const char *state;
   for (;;) {
-    if (!job_empty(&active, &assigned, &count)) return fail(env, "job drain accounting");
+    if (!cotal_job_counts(job, &active, &assigned, &count)) return fail(env, "job drain accounting");
     if (active == 0 && assigned == 0 && count == 0) { state = "drained"; break; }
     if (GetTickCount64() >= deadline) { state = "timeout"; break; }
     SwitchToThread();
@@ -742,6 +747,8 @@ static napi_value account_path(napi_env env, napi_callback_info info) {
   return result;
 }
 
+napi_value cotal_work_job_init(napi_env env, napi_value exports);
+
 NAPI_MODULE_INIT() {
   napi_property_descriptor properties[] = {
     { "creationToken", NULL, creation_token, NULL, NULL, NULL, napi_enumerable, NULL },
@@ -761,5 +768,5 @@ NAPI_MODULE_INIT() {
     { "terminate", NULL, terminate, NULL, NULL, NULL, napi_enumerable, NULL },
   };
   if (napi_define_properties(env, exports, sizeof(properties) / sizeof(properties[0]), properties) != napi_ok) return NULL;
-  return exports;
+  return cotal_work_job_init(env, exports);
 }

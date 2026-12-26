@@ -26,6 +26,8 @@
     "smoke:login-service-stores": "tsx implementations/auth/smoke/login-private-group.smoke.ts && tsx packages/workspace/smoke/service-login-stores.smoke.ts && tsx implementations/auth/smoke/service-session-isolation.smoke.ts && tsx implementations/auth/smoke/logout-session-race.smoke.ts && tsx implementations/auth/smoke/login-service-stores.smoke.ts",
     "smoke:cloud-login": "tsx packages/workspace/smoke/cloud-login.smoke.ts && tsx implementations/auth/smoke/cloud-login.smoke.ts && tsx bin/smoke/fresh-cloud-guidance.smoke.ts",
     "smoke:daemon-desktop-account": "tsx bin/smoke/daemon-desktop-account.smoke.ts",
+    "smoke:win32-work-job-facts": "tsx packages/workspace/smoke/win32-work-job-facts.smoke.ts",
+    "smoke:win32-work-closure": "tsx packages/workspace/smoke/win32-work-closure.smoke.ts",
     "smoke:desktop-command-line-windows": "tsx bin/smoke/desktop-command-line-windows.smoke.ts",
     "smoke:daemon-manager-agent-apps": "tsx bin/smoke/daemon-manager-agent-apps.smoke.ts",
     "smoke:daemon-desktop-agent-apps": "tsx packages/workspace/smoke/harness-install.smoke.ts && tsx bin/smoke/daemon-desktop-agent-apps.smoke.ts && tsx bin/smoke/daemon-agent-app-cancel.smoke.ts && tsx bin/smoke/daemon-desktop-agent-app-maintenance.smoke.ts && tsx bin/smoke/daemon-desktop-agent-app-setup.smoke.ts",

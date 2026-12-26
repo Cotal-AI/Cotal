@@ -28,6 +28,10 @@
       "types": "./dist/manager-seat-limit.d.ts",
       "import": "./dist/manager-seat-limit.js"
     },
+    "./win32-work-closure": {
+      "types": "./dist/win32-work-closure.d.ts",
+      "import": "./dist/win32-work-closure.js"
+    },
     "./conversation-resume": {
       "types": "./dist/conversation-resume.d.ts",
       "import": "./dist/conversation-resume.js"
