@@ -343,8 +343,9 @@ export class Preservation {
   }
 
   /** The fence refuses every start, and the startup sweep retires a seat it could not start. So the fence
-   * waits until the sweep has brought back the seats a crashed manager left. A sweep that ends before that
-   * leaves seats this manager cannot name, so the attempt is refused with the fence still open. */
+   * waits until the sweep has brought back the seats a crashed manager left. If the sweep ends before that,
+   * the waiting attempt is refused with the fence still open: its plan would miss seats without a word. A
+   * later attempt does not wait and saves the seats this manager has. */
   private prepareAfterRecovery(recovery: Promise<void>, attemptId: string, acceptsWideResume: boolean): Promise<ManagerPreservationPlan> {
     const earlier = this.waitingForRecovery.get(attemptId);
     if (earlier) return earlier;

@@ -448,7 +448,8 @@ When no manager holds the space's lease, as on a stack started with `--no-manage
 manager with `cotal up`, then run `cotal down --preserve-state` again.
 A manager that starts after a crash first brings its agents back, and the preserving stop waits for
 that. If it takes longer than a minute, the stop gives up and the agents keep running. Run it again later.
-If the manager cannot finish bringing them back, it refuses the stop and names the reason.
+If the manager cannot finish bringing them back, it refuses the waiting stop and names the reason.
+A stop you run after that saves only the agents this manager has.
 After a preserved stop, `cotal up --no-manager` refuses with `LIFECYCLE_BLOCKED`, exit 2, and
 leaves the preserved inventory in place. Run `cotal up` in the project folder to resume it.
 The cut stops the delivery daemon before it takes the manager's inventory, so no durable join or

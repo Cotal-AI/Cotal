@@ -874,18 +874,15 @@ export class ManagedStaticLifecycle {
     }
   }
 
-  /** The returned call ends the recovery: complete, or cut short by the error it is given. Only the first call counts. */
-  private beginStartupRecovery(): (cutShort?: unknown) => void {
-    let end!: (cutShort?: unknown) => void;
-    const recovery = new Promise<void>((resolve, reject) => {
-      end = (cutShort) => {
-        if (this.startupRecovery === recovery) this.startupRecovery = undefined;
-        if (cutShort === undefined) resolve(); else reject(cutShort);
-      };
-    });
-    recovery.catch(() => {}); // A stop that waits for it reports it.
+  /** Only the first call to `complete` or `cutShort` counts. */
+  private beginStartupRecovery(): { complete: () => void; cutShort: (reason: unknown) => void } {
+    let complete!: () => void, cutShort!: (reason: unknown) => void;
+    const recovery = new Promise<void>((resolve, reject) => { complete = resolve; cutShort = reject; });
+    // First in line, so a stop that waited for the recovery finds it gone.
+    const ended = () => { this.startupRecovery = undefined; };
+    void recovery.then(ended, ended);
     this.startupRecovery = recovery;
-    return end;
+    return { complete, cutShort };
   }
 
   /** Every static slot of the space, read with a credential minted for this one read. */
@@ -907,7 +904,7 @@ export class ManagedStaticLifecycle {
     // Admission is synchronous with the shutdown fence. Once this increments, stop() must drain the
     // whole accepted sweep even if it is still minting its short-lived provisioner credential.
     this.staticReconcileSweepsInFlight++;
-    const recovered = postAdoption ? undefined : this.beginStartupRecovery();
+    const recovery = postAdoption ? undefined : this.beginStartupRecovery();
     try {
       // Recovered is a transition report, not permanent history. The next sweep clears it before
       // deriving a fresh plan; failed coordinates keep their per-process budget and are joined.
@@ -1016,7 +1013,7 @@ export class ManagedStaticLifecycle {
           this.deps.dropSeatRecord({ name: row.alias, lifecycleUid: row.lifecycleUid });
           terminalRows.push(row);
         }
-        if (!this.staticReconcileStopping) recovered?.();
+        if (!this.staticReconcileStopping) recovery?.complete();
         const sweepDeprovision: DeprovisionResourceAccounting = {
           examined: 0,
           deleted: 0,
@@ -1084,10 +1081,10 @@ export class ManagedStaticLifecycle {
         for (const { row } of restartRows) this.reconcilingAliases.delete(row.alias);
       }
     } catch (error) {
-      recovered?.(error);
+      recovery?.cutShort(error);
       throw error;
     } finally {
-      recovered?.(new Error("the manager is stopping"));
+      recovery?.cutShort(new Error("the manager is stopping"));
       this.releaseStaticReconcileSweep();
     }
   }
