@@ -35,8 +35,9 @@ export async function pendingEnrollment<T>(args: {
 }): Promise<{ key: string; record: PendingEnrollment<T>; created: boolean }> {
   const key = `manager/enrollments/${spaceKey(args.space)}/${args.instanceId}/${args.actor}.json`;
   const authority = canonicalJson(JSON.parse(JSON.stringify(args.authority)));
-  // Before anything is stored: a record that no launch can match would hold the name for good.
+  // Before anything is stored: a record that no launch can match or send would hold the name for good.
   const wanted = authorityText(JSON.parse(authority));
+  canonicalJson(JSON.parse(JSON.stringify(args.input)));
   const candidate = {
     v: 1 as const,
     requestId: `enroll${mintLifecycleUid()}`,
