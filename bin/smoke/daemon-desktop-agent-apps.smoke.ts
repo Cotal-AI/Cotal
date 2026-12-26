@@ -2404,23 +2404,25 @@ async function standardCells() {
     const own = resultOf(await request(only, { op: "agent-app-install", name: "claude" }));
     assert.deepEqual(seen(own.result?.app as App | undefined), { state: "signed-in", version: "9.8.7", missing: undefined, desktopApp: undefined, unread: undefined }, `an installed Claude Code is used instead: ${JSON.stringify(own)}`); checks++;
   }
-  // Cell 6d: only the ChatGPT desktop app is on this computer. Its folder is the system's, so a stand-in answers for it and nothing in it runs.
+  // Cell 6d: only the ChatGPT desktop app is on this computer. Its folder is the system's, so a stand-in answers for it, and its Codex runs.
   {
     const only = isolated("chatgpt-desktop-app"), app = join(realpathSync.native(only.dir), "ChatGPT"), codex = join(app, CHATGPT.codex.slice(CHATGPT.folder.length + 1));
     mkdirSync(dirname(codex), { recursive: true });
-    writeFileSync(codex, "#!/bin/sh\n", { mode: 0o700 });
-    const before = Object.keys(only.env).map(name => [name, process.env[name]] as const);
+    writeFileSync(codex, `#!/bin/sh\ncase "$1 $2" in\n  "--version ") echo "codex-cli 0.180.0";;\n  "login status") echo "Not logged in" >&2; exit 1;;\n  *) exit 1;;\nesac\n`, { mode: 0o700 });
+    // The caller's own choice of a Codex and of its folder is not this computer's.
+    const chosen = ["COTAL_CODEX_BIN", "CODEX_HOME"], before = [...Object.keys(only.env), ...chosen].map(name => [name, process.env[name]] as const);
     const listed = async () => {
       const row = (await agentApps()).find(item => item.name === "codex");
-      return { state: row?.state, missing: row?.missing, desktopApp: row?.desktopApp, unread: row?.unread, reported: (await agentAppVersions(() => {})).apps.find(item => item.name === "codex") };
+      return { state: row?.state, version: row?.version, missing: row?.missing, desktopApp: row?.desktopApp, unread: row?.unread, reported: (await agentAppVersions(() => {})).apps.find(item => item.name === "codex") };
     };
     try {
       Object.assign(process.env, only.env);
+      for (const name of chosen) delete process.env[name];
       await placed(CHATGPT.folder, app, async () => {
-        assert.deepEqual(await listed(), { state: "auth-unknown", missing: undefined, desktopApp: "ChatGPT", unread: undefined, reported: { name: "codex", state: "unreported" } }, "the row is about the ChatGPT app's Codex"); checks++;
+        assert.deepEqual(await listed(), { state: "signed-out", version: "0.180.0", missing: undefined, desktopApp: "ChatGPT", unread: undefined, reported: { name: "codex", state: "unreported" } }, "the row is about the ChatGPT app's Codex"); checks++;
         rmSync(codex);
         symlinkSync(codex, codex);
-        assert.deepEqual(await listed(), { state: "missing", missing: ["codex"], desktopApp: "ChatGPT", unread: `${CHATGPT.codex} can't be read (ELOOP)`, reported: { name: "codex", state: "unreported" } }, "a Codex that can't be looked at is said, not passed over"); checks++;
+        assert.deepEqual(await listed(), { state: "missing", version: undefined, missing: ["codex"], desktopApp: "ChatGPT", unread: `${CHATGPT.codex} can't be read (ELOOP)`, reported: { name: "codex", state: "unreported" } }, "a Codex that can't be looked at is said, not passed over"); checks++;
       });
     } finally {
       for (const [name, value] of before) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }

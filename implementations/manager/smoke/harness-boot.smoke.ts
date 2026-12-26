@@ -483,6 +483,9 @@ registry.register({
     const manifest = loadExtensionsManifest();
     const pkg = OFFICIAL_CONNECTORS.codex!, pkgDir = join(extensionsDir(), "node_modules", ...pkg.split("/"));
     const app = join(fs.realpathSync.native(root), "chatgpt-app"), inside = join(app, CHATGPT.codex.slice(CHATGPT.folder.length + 1)), ownBin = join(root, "codex-own-bin");
+    // The caller's own choice of a Codex is not this computer's.
+    const chosen = ["COTAL_CODEX_BIN", "CODEX_HOME"].map(name => [name, process.env[name]] as const);
+    for (const [name] of chosen) delete process.env[name];
     const asked = { models: ["first"], listed: [] as string[] };
     (globalThis as unknown as { codexFixture?: typeof asked }).codexFixture = asked;
     mkdirSync(pkgDir, { recursive: true });
@@ -549,6 +552,7 @@ registry.register({
       });
     } finally {
       await chatgpt.stop({ withAgents: true });
+      for (const [name, value] of chosen) if (value !== undefined) process.env[name] = value;
       registry.unregister("connector", "codex");
       rmSync(pkgDir, { recursive: true, force: true });
       saveExtensionsManifest(manifest);
