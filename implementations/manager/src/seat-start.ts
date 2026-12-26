@@ -20,7 +20,7 @@ import { checkSeatRecordLaunch, HeldSeatRecordError, reportHeldSeatRecord, super
 import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { watchConnectorHolder } from "./seat-custody.js";
-import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
+import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readChannelMode } from "./plugin-channel-mode.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
@@ -1243,7 +1243,7 @@ export class SeatStart {
       // launched", except for a launch whose options make the harness wait for the operator first: that
       // one is ready once its process runs, and its reply names the screen it waits at.
       const operator = await connector.waitsForOperator?.(launchOptions);
-      const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, operator === undefined ? {} : { operator });
+      const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, { operator, appCopy: harness.appCopy });
       // Deliberately stopped mid-launch: reaped by onExit, and the despawn/stop path owns the
       // goal terminal. Return BEFORE the failed/uncertain arms so this emits no competing
       // outcome and does not re-arm an exit watcher on an agent already gone.
@@ -1359,7 +1359,7 @@ export class SeatStart {
       // any value, and an envelope's `message` is only typed as a string, so the refusal text always
       // comes from rejectionText; telling an envelope apart is guarded because a thrown Proxy can
       // throw from `instanceof` or from its own fields.
-      const error = rejectionText(e);
+      const error = goneAppCopy(harness.appCopy) + rejectionText(e);
       try {
         if (e instanceof EpEnvelopeError)
           return controlReplyFromThrown(e, error);

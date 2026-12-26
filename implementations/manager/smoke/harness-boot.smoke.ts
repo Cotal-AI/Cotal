@@ -9,14 +9,14 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { DEV_OWNER, epCall, isReachable, mintLifecycleUid, newIdentity, registry, type Connector, type ConnectorSetupProvider, type LaunchOpts } from "@cotal-ai/core";
 import { connect } from "@nats-io/transport-node";
 import { MANAGER_CONTRACTS, type ManagerStatus } from "../src/manager-service-contract.js";
-import { connectorMetadataStale, extensionsDir, saveExtensionsManifest, trustProject } from "@cotal-ai/workspace";
+import { connectorMetadataStale, extensionsDir, loadExtensionsManifest, OFFICIAL_CONNECTORS, saveExtensionsManifest, trustProject } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { armManagerServiceObserver } from "../src/service-child.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -279,7 +279,7 @@ try {
   };
   const instrumentManager = (target: Manager, expectedCommand: string) => {
     const view = target as unknown as TrackedManager;
-    const stats = { spawnCalls: 0, reserveCalls: 0, uniqueNameCalls: 0, lastCommand: "", lastError: "" };
+    const stats = { spawnCalls: 0, reserveCalls: 0, uniqueNameCalls: 0, lastCommand: "", lastError: "", lastStatus: null as number | null };
     const origReserve = view.namesCapacity.reserve.bind(view.namesCapacity);
     const origUniqueName = view.namesCapacity.uniqueName.bind(view.namesCapacity);
     view.namesCapacity.reserve = (name: string, owner: string) => { stats.reserveCalls++; origReserve(name, owner); };
@@ -291,6 +291,7 @@ try {
         stats.lastCommand = spec.command;
         const exec = spawnSync(spec.command, spec.args, { cwd, env: spec.env, encoding: "utf8" });
         stats.lastError = exec.error?.message ?? "";
+        stats.lastStatus = exec.status;
         let state = spec.command === expectedCommand && exec.status === 0 ? "exited" : "running";
         return { name, kind: "fake", status: () => state, stop: () => { state = "exited"; }, waitForExit: async () => state === "exited", interrupt: () => {}, attach: () => fakeSession };
       },
@@ -302,6 +303,160 @@ try {
     unavailable: rows.filter((r) => r.state === "unavailable").length,
   });
 
+  {
+    // Claude Code that only the Claude desktop app brings. The app replaces its copy when it updates, so no path of it may be kept.
+    const manifest = loadExtensionsManifest();
+    const kept = { HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+    const home = join(root, "claude-app-home"), ownBin = join(root, "claude-own-bin");
+    const data = process.platform === "win32" ? join(home, "Claude-Data")
+      : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(configHome, "Claude");
+    const program = (path: string) => {
+      mkdirSync(join(path, ".."), { recursive: true });
+      if (process.platform === "win32") copyFileSync(process.execPath, path);
+      else writeFileSync(path, script, { mode: 0o700 });
+      return path;
+    };
+    const copy = (version: string) => {
+      const folder = join(data, "claude-code", version, "0123456789ab");
+      const path = program(join(folder, ...(process.platform === "win32" ? ["claude.exe"] : process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"])));
+      writeFileSync(join(folder, ".verified"), "");
+      return path;
+    };
+    // An installed package that says it is Cotal's own Claude connector. The stand-in program never joins, so what a launch ran is
+    // read here and not its reply.
+    const pkg = OFFICIAL_CONNECTORS.claude!, pkgDir = join(extensionsDir(), "node_modules", ...pkg.split("/"));
+    const asked = { setUp: [] } as { listed?: string; setUp: string[]; meanwhile?: () => void };
+    (globalThis as unknown as { claudeFixture?: typeof asked }).claudeFixture = asked;
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: pkg, version: "0.179.0", type: "module", main: "index.mjs", peerDependencies: { "@cotal-ai/core": "*" } }));
+    writeFileSync(join(pkgDir, "index.mjs"), `import { registry } from "@cotal-ai/core";
+registry.register({
+  kind: "connector", name: "claude", requires: ["claude"], readinessTimeoutMs: 200, setup: { kind: "connector-setup", name: "claude-app-wake" },
+  listModels: (opts) => { globalThis.claudeFixture.listed = opts?.resolvedBinaries?.claude; return { models: [] }; },
+  buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.claude ?? "claude", args: [] }),
+});
+registry.register({
+  kind: "connector-setup", name: "claude-app-wake",
+  connector: { name: "claude-app-wake", title: "Fixture wake setup", explain: "Notes the program it is given",
+    run: async ({ resolvedBinaries }) => { globalThis.claudeFixture.setUp.push(resolvedBinaries.claude); globalThis.claudeFixture.meanwhile?.(); return "set up"; } },
+});
+`);
+    mkdirSync(ownBin);
+    writeFileSync(join(workspaceRoot, ".cotal", "agents", "claude-probe.md"), "---\nname: claude-probe\nagent: claude\n---\n");
+    const declare = (from: string) => saveExtensionsManifest({ extensions: [{
+      pkg: from, version: "0.179.0", spec: "./claude", provides: [{ kind: "connector", name: "claude" }, { kind: "connector-setup", name: "claude-app-wake" }], commands: [],
+      connectors: [{ name: "claude", requires: ["claude"], eventPlane: false }],
+    }] });
+    process.env.HOME = process.env.LOCALAPPDATA = home;
+    process.env.PATH = ownBin;
+    // This Manager is up before the connector is installed, so it has no row for it.
+    const earlier = new Manager({ space: "desktop-app-earlier", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    const E = instrumentManager(earlier, "none: each agent stays up");
+    await earlier.start();
+    const first = copy("2.1.340");
+    declare("@elsewhere/claude");
+    const elsewhere = new Manager({ space: "desktop-app-elsewhere", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    try {
+      await elsewhere.start();
+      const row = (elsewhere as unknown as TrackedManager).managerStatusData().connectors.find((r) => r.agent === "claude");
+      check("another package's connector of that name doesn't get the desktop app's copy", row?.state === "unavailable" && row.reason === "claude harness needs claude on PATH - not found", row);
+    } finally {
+      await elsewhere.stop({ withAgents: true });
+    }
+    declare(pkg);
+    const desktop = new Manager({ space: "desktop-app-program", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    const D = instrumentManager(desktop, "none: each agent stays up");
+    const run = async (on = desktop, { stats } = D) => {
+      stats.lastCommand = ""; stats.lastStatus = null;
+      const result = await on.startAgent({ name: "claude-probe", agent: "claude", events: false });
+      return { ok: result.ok, error: result.error, command: stats.lastCommand, ended: stats.lastStatus };
+    };
+    const claudeRow = ({ view }: typeof D) => view.managerStatusData().connectors.find((r) => r.agent === "claude");
+    const status = () => claudeRow(D);
+    /** The app puts `next` in the place of `version` after Cotal chose that one for a start: `spawn` is what the runtime does then. */
+    const losing = async (version: string, next: string, spawn: () => unknown) => {
+      const runtime = D.view.runtime as { spawn: unknown }, before = runtime.spawn;
+      let spawned = 0;
+      runtime.spawn = () => {
+        if (!spawned++) { rmSync(join(data, "claude-code", version), { recursive: true }); copy(next); }
+        return spawn();
+      };
+      try { return { ...await run(), spawned }; } finally { runtime.spawn = before; }
+    };
+    const gone = "The copy of Claude Code that this start used is no longer there. Claude's app replaces its copy when it updates. Start the agent again.";
+    try {
+      await desktop.start();
+      check("Claude Code that only the desktop app brings is available at boot", status()?.state === "available" && status()?.binaries.claude === first, status());
+      const started = await run();
+      check("a launch runs the copy inside the desktop app", started.command === first && started.ended === 0, started);
+      const late = await run(earlier, E);
+      check("a connector that was installed after the Manager started looks on PATH only", late.ok === false && late.command === "" && late.error?.includes("claude harness needs claude on PATH - not found") === true, late);
+      await (desktop as unknown as { opModels(args: Record<string, unknown>): Promise<unknown> }).opModels({ agent: "claude" });
+      check("the connector is asked for the models of that same copy", asked.listed === first, asked);
+      rmSync(join(data, "claude-code", "2.1.340"), { recursive: true });
+      const second = copy("2.1.341");
+      const updated = await run();
+      check("after the desktop app replaced its copy, the next launch runs the new one without a restart", updated.command === second && updated.ended === 0 && status()?.binaries.claude === second, updated);
+      const refused = await losing("2.1.341", "2.1.342", () => { throw new Error("spawn claude ENOENT"); });
+      check("a start whose program the desktop app took away says so, and is not tried again by itself",
+        refused.ok === false && refused.error === `${gone} spawn claude ENOENT` && refused.spawned === 1, refused);
+      const ended = { name: "claude-probe", kind: "fake", status: () => "exited", stop: () => {}, waitForExit: async () => true, interrupt: () => {},
+        attach: () => ({ ...fakeSession, onExit: (done: () => void) => { setImmediate(done); return () => {}; } }) };
+      const exited = await losing("2.1.342", "2.1.343", () => ended);
+      check("so does one that had started and ended on it", exited.ok === false && exited.error?.startsWith(`${gone} claude-probe`) === true && exited.error.endsWith(" exited on launch") && exited.spawned === 1, exited);
+      const third = copy("2.1.343"), next = await run();
+      check("the next start runs the new copy", next.command === third && next.ended === 0, next);
+      // A library's Manager declares no packages, so it can't tell whose connector it was given.
+      const library = new Manager({ space: "desktop-app-library", servers, runtime: "pty", workspaceRoot });
+      const L = instrumentManager(library, "none: each agent stays up");
+      try {
+        await library.start();
+        check("a Manager that takes its connectors from the registry looks on PATH only", claudeRow(L)?.state === "unavailable" && claudeRow(L)?.reason === "claude harness needs claude on PATH - not found", claudeRow(L));
+      } finally { await library.stop({ withAgents: true }); }
+      // The wake setup writes one entry that every copy reads, so a copy that comes during it needs none of its own.
+      let fourth = "";
+      asked.meanwhile = () => { rmSync(join(data, "claude-code", "2.1.343"), { recursive: true }); fourth = copy("2.1.344"); delete asked.meanwhile; };
+      const waking = new Manager({ space: "desktop-app-wake", servers, runtime: "pty", workspaceRoot, installedExtensions: true, machineSetupCommand: "cotal daemon setup" });
+      const W = instrumentManager(waking, "none: each agent stays up");
+      try {
+        await waking.start();
+        const after = await run(waking, W);
+        check("a copy that the app replaced during the wake setup is not run, and the new one needs no second setup", asked.setUp.join() === third && after.command === fourth && after.ended === 0
+          && claudeRow(W)?.state === "available", { setUp: asked.setUp, after, row: claudeRow(W) });
+      } finally { await waking.stop({ withAgents: true }); }
+      if (process.platform !== "win32") {
+        // A folder that links to itself can't be read by anyone, root included.
+        const store = join(data, "claude-code");
+        fs.renameSync(store, `${store}-aside`);
+        symlinkSync(store, store);
+        const unread = await run(), shown = status();
+        rmSync(store);
+        fs.renameSync(`${store}-aside`, store);
+        check("a desktop app whose folder can't be read is refused with that reason", unread.ok === false && unread.command === ""
+          && shown?.reason === `claude harness needs claude on PATH - not found; Cotal can't tell whether the Claude app brings Claude Code: ${store} can't be read (ELOOP)`, { unread, shown });
+      }
+      const own = program(join(ownBin, process.platform === "win32" ? "claude.exe" : "claude"));
+      const installedLater = await run();
+      check("a command that is installed later is what the next start runs", installedLater.command === own, installedLater);
+      rmSync(own);
+      const removed = await run();
+      check("an installed command that is gone is refused, not swapped for the desktop app's copy", removed.ok === false && removed.command === ""
+        && removed.error === `claude harness needs pinned claude (${own}) on PATH - not found (no fallback to another copy on PATH)`, removed);
+      if (process.platform !== "win32") {
+        symlinkSync(fourth, own);
+        const linked = await run();
+        check("a link to the desktop app's copy that a person put on PATH is an installed command", linked.command === own && linked.ended === 0, linked);
+      }
+    } finally {
+      await desktop.stop({ withAgents: true });
+      await earlier.stop({ withAgents: true });
+      registry.unregister("connector", "claude");
+      registry.unregister("connector-setup", "claude-app-wake");
+      rmSync(pkgDir, { recursive: true, force: true });
+      saveExtensionsManifest(manifest);
+      for (const [key, value] of Object.entries(kept)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
   {
     const space = "uninstall-recheck";
     process.env.PATH = uninstallBin;
@@ -1406,5 +1561,6 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-if (pass !== 60) throw new Error(`expected 60 checks, ran ${pass}`);
+const expected = process.platform === "win32" ? 73 : 75;
+if (pass !== expected) throw new Error(`expected ${expected} checks, ran ${pass}`);
 console.log(`\n${pass} checks passed`);
