@@ -468,6 +468,7 @@ try {
   console.log("\n14. a connector that needs a confirmed startup: its task is served only after the prompt and its notice");
   const errorOf = (t: { data?: unknown } | undefined) => String((t?.data as { error?: string } | undefined)?.error);
   const reasonOf = (t: { data?: unknown } | undefined) => (t?.data as { reason?: string } | undefined)?.reason;
+  const causesOf = (t: { data?: unknown } | undefined) => (((t?.data as { details?: { kind: string; cause?: string }[] } | undefined)?.details) ?? []).filter((d) => d.kind === "ai.cotal.manager.start-failed").map((d) => d.cause).join();
   const opened: string[] = [];
   const O = manager as unknown as { openOnceDelivery(ref: { goalId: string }): void };
   const realOpen = O.openOnceDelivery.bind(manager);
@@ -503,6 +504,7 @@ try {
   const r2 = await resultOf(taskOf(c2.id), 20_000);
   check("a startup that opened its input screen without the prompt fails, saying why",
     c2.terminal?.state === "failed" && errorOf(c2.terminal) === `${c2.name} joined, but its startup did not show the channel: its startup watch opened its input screen without the prompt, so it cannot take a once task`, c2.terminal);
+  check("...and names one cause, that the startup was not confirmed", causesOf(c2.terminal) === "startup-not-confirmed", c2.terminal?.data);
   check("...its task, never served, is cancelled `launch-failed`, and its seat is gone with its debt cleared",
     r2?.state === "cancelled" && reasonOf(r2) === "launch-failed" && !opened.includes(taskOf(c2.id))
       && c2.seat !== undefined && await gone(c2.name!, c2.seat.handle) && await debtCleared(taskOf(c2.id)), r2);
@@ -532,6 +534,7 @@ try {
   const rSilent = await resultOf(taskOf(silentId), 10_000);
   check("a prompt answered with no notice after it fails the spawn at the notice's bound, saying why",
     silentTerm?.state === "failed" && errorOf(silentTerm) === `${silentName} joined, but its startup did not show the channel: its startup watch failed, so it cannot take a once task`, silentTerm);
+  check("...and names one cause, that the startup was not confirmed", causesOf(silentTerm) === "startup-not-confirmed", silentTerm?.data);
   check("...its task, never served, is cancelled `launch-failed` though its seat's exit landed first, and its seat is gone",
     rSilent?.state === "cancelled" && reasonOf(rSilent) === "launch-failed" && !opened.includes(taskOf(silentId))
       && silentSeat !== undefined && await gone(silentName!, silentSeat.handle), rSilent);
@@ -584,6 +587,7 @@ try {
     plainUnmatched.terminal?.state === "failed" && errorOf(plainUnmatched.terminal)?.startsWith(
       `${plainUnmatched.name}: Cotal startup confirmation failed: prompt "LOAD THE CHANNEL" did not appear within 15000ms. Last visible lines: app banner | STUB_JOINED ${plainUnmatched.name} `) === true,
     plainUnmatched.terminal);
+  check("...and names one cause, that the startup was not confirmed", causesOf(plainUnmatched.terminal) === "startup-not-confirmed", plainUnmatched.terminal?.data);
   check("the failed startup is absent from ps", plainUnmatched.name !== undefined && plainUnmatched.ps.ok === true && plainUnmatched.row === undefined, plainUnmatched.ps);
 } finally {
   for (const nc of seatConns) await nc.drain().catch(() => nc.close());
@@ -595,7 +599,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 75;
+const EXPECTED_CELLS = 78;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "SPAWN ONCE SMOKE OK ✅" : "SPAWN ONCE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

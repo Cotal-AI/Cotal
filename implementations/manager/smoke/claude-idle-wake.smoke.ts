@@ -21,6 +21,8 @@ import "../../../extensions/connector-claude-code/dist/index.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { controlWakeStatus, reconcileControlWakeChannel } from "../src/control-wake-status.js";
+import { SeatStart } from "../src/seat-start.js";
+import type { SpawnHooks, SpawnOutcome } from "../src/seat-types.js";
 
 const observe = process.argv.includes("--observe");
 if (process.platform !== "linux") throw new Error("the scripted Claude observation needs the Linux pty runtime");
@@ -67,6 +69,14 @@ function wakeControlStandIn(root: string, name: string, mode: "refused" | "lost"
   }));
   server.listen(endpoint.path);
   return { endpoint, server, dropReader: () => { reader = false; } };
+}
+
+/** How a start ends whose idle wake is checked against this stand-in after its startup drew the input screen. */
+async function wakeOutcome(control: ControlEndpoint): Promise<SpawnOutcome | undefined> {
+  let outcome: SpawnOutcome | undefined;
+  const seat = Object.assign(Object.create(SeatStart.prototype), { watchExit() {}, stopAndTrack() {} }) as { recordIdleWake(managed: unknown, startup: "ready", launchedAt: number, readinessTimeoutMs: number, hooks: SpawnHooks): Promise<unknown> };
+  await seat.recordIdleWake({ name: "stand-in", control }, "ready", 0, 0, { onOutcome: (o) => { outcome = o; } });
+  return outcome;
 }
 
 try {
@@ -122,13 +132,19 @@ try {
       try {
         if (mode === "refused") {
           await assert.rejects(reconcileControlWakeChannel(standIn.endpoint, false), /unconfirmed.*forced refusal.*still reports active/i);
+          const refusedWake = await wakeOutcome(standIn.endpoint);
+          assert.equal(refusedWake?.kind, "failed", "a refused update fails the start");
+          assert.equal("cause" in refusedWake!, false, "a start whose reader is attached is not called unproven");
           standIn.dropReader();
           const after = await controlWakeStatus(standIn.endpoint);
           assert.equal(after.channelActive, true);
           assert.equal(after.commandReaderAttached, false, "a refused update leaves the false-healthy state visible after the reader leaves");
         } else {
           assert.equal((await reconcileControlWakeChannel(standIn.endpoint, false)).channelActive, false, "a lost update reply is proved by status read-back");
+          assert.equal(await wakeOutcome(standIn.endpoint), undefined, "an attached reader proves the wake");
           standIn.dropReader();
+          const unproven = await wakeOutcome(standIn.endpoint);
+          assert.equal(unproven?.kind === "failed" ? unproven.cause : unproven?.kind, "wake-not-proven", "with the Channel off and no reader nothing proves the wake");
           const after = await controlWakeStatus(standIn.endpoint);
           assert.equal(after.channelActive, false);
           assert.equal(after.commandReaderAttached, false, "an applied update remains proved after the reader leaves");

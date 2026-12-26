@@ -211,7 +211,9 @@ export class SeatStart {
     const error = `${managed.name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
     this.watchExit(managed);
     this.stopAndTrack(managed, "idle-wake-unavailable");
-    await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+    // A reader that is attached, or an active Channel, can wake the agent. The failed check then has no cause of its own.
+    const wakes = wake?.commandReaderAttached || wake?.channelActive;
+    await hooks?.onOutcome?.({ kind: "failed", ...(wakes ? {} : { cause: "wake-not-proven" }), data: { error } });
     return { ok: false, error };
   }
 
@@ -1253,7 +1255,7 @@ export class SeatStart {
           : `${readiness.detail} (continuity: exact was reopening recorded session ${reopenSession}; if the harness no longer has it, ` +
             `remove ${join(this.config.workspaceRoot, ".cotal", "continuity", `${name}.json`)} to start a new session)`;
         if (managed.once) managed.once.stopReason ??= "launch-failed";
-        await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+        await hooks?.onOutcome?.({ kind: "failed", cause: "ended-in-start", data: { error } });
         return { ok: false, error };
       }
       // Started OR uncertain: the agent stays managed, so wire the ongoing exit reaper (it reaps a later
@@ -1282,7 +1284,7 @@ export class SeatStart {
           const error = `${name} joined, but ${connector.onceNeedsConfirmed}: its startup watch ${watch}, so it cannot take a once task`;
           this.watchExit(managed);
           this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
-          await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+          await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });
           return { ok: false, error };
         }
       }
@@ -1293,7 +1295,7 @@ export class SeatStart {
           const error = await startupFailureDetail(managed, startup);
           if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error }; }
           this.watchExit(managed);
-          await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+          await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });
           return { ok: false, error };
         }
         const wakeRefusal = await this.applyIdleWakeRequirement(connector, managed, startup, launchedAt, readinessTimeoutMs, hooks);
@@ -1304,7 +1306,7 @@ export class SeatStart {
         if (refused !== undefined && managed.terminalizing) { hooks?.onTerminalDeferred?.(); return { ok: false, error: refused }; }
         if (refused !== undefined) {
           this.stopAndTrack(managed, "carried-fork-refused");
-          await hooks?.onOutcome?.({ kind: "failed", data: { error: refused } });
+          await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: refused } });
           return { ok: false, error: refused };
         }
       }
@@ -1312,7 +1314,7 @@ export class SeatStart {
         const unbound = await this.armSpawnedSeat(managed, connector, exact, reopenSession, cwd);
         if (unbound !== undefined) {
           this.stopAndTrack(managed, "session-bind-failed");
-          await hooks?.onOutcome?.({ kind: "failed", data: { error: unbound } });
+          await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: unbound } });
           return { ok: false, error: unbound };
         }
         if (managed.restart.policy) {
@@ -1396,7 +1398,7 @@ export class SeatStart {
   private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {
     const detail = `${managed.name} joined, but supervise cannot cover a manager restart for it: ${rejectionText(error)}`;
     this.stopAndTrack(managed, "supervise-record-failed");
-    await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
+    await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: detail } });
     return { ok: false, error: detail };
   }
 }
