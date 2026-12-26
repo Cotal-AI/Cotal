@@ -23,8 +23,9 @@ export interface WindowsSecurity {
   readonly reparse: boolean;
 }
 
-/** A path another account could write or replace, and why. `wayOut` is set when this account can take the
- *  access away: the rest of the sentence, naming whose right it is. */
+/** A path another account could write or replace, and why. `wayOut` is the rest of the sentence when the cause
+ *  is the access list: whose right to take away, or that there is no list. Whether this account may change the
+ *  list is not checked. */
 export interface WindowsWriterGap { path: string; reason: string; wayOut?: string }
 
 const ALLOWED = 0;
@@ -54,12 +55,13 @@ const TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2
 const CREATOR_OWNER = "S-1-3-0";
 
 /** Groups a folder is most often open to. Windows shows them in its own language, so the SID goes with the name. */
-const GROUPS: Readonly<Record<string, string>> = { "S-1-1-0": "Everyone", "S-1-5-11": "Authenticated Users", "S-1-5-32-545": "Users" };
+const GROUPS: ReadonlyMap<string, string> = new Map([["S-1-1-0", "Everyone"], ["S-1-5-11", "Authenticated Users"], ["S-1-5-32-545", "Users"]]);
 
 /** How to close an entry that grants `sid` a right, or that has no access list and so grants everyone every right. */
 function closing(security: WindowsSecurity, sid: string): string {
   if (security.dacl === null) return ". It has no access list: give it one that lets only your account change it, then try again";
-  return `. Take that right away from ${GROUPS[sid] ? `${GROUPS[sid]} (${sid})` : sid} there and on the folders above it, then try again`;
+  const group = GROUPS.get(sid);
+  return `. Take that right away from ${group ? `${group} (${sid})` : sid} there and on the folders above it, then try again`;
 }
 
 /** Generic and maximum bits mapped through the file generic mapping, as the access check would. */
@@ -155,7 +157,8 @@ export function windowsWriterGap(chain: readonly { path: string; security: Windo
     if (above) {
       const child = untrustedRights(above.security, self, FILE_DELETE_CHILD);
       if (child?.unknown) return { path: above.path, reason: "has an access entry this check does not understand" };
-      if (child) return { path: above.path, reason: "lets another account delete its contents", wayOut: closing(above.security, child.sid) };
+      const refusedAnyway = above.security.reparse || !trusted(above.security.owner, self);
+      if (child) return { path: above.path, reason: "lets another account delete its contents", ...(refusedAnyway ? {} : { wayOut: closing(above.security, child.sid) }) };
     }
   }
   return undefined;

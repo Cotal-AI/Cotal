@@ -878,9 +878,11 @@ On Windows, your account must own the connector retention directory, or Administ
 system must: a first run from an administrator session leaves a folder owned by Administrators,
 and that is accepted for Cotal's private folders and files. TrustedInstaller is not accepted as
 their owner. Other ordinary accounts must be unable to write it, delete its contents, or replace
-its parent directories. When another account has such a right, the refusal names the folder and the
-account. Take that right away there and on the folders above it, then run the command again. The
-path check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
+its parent directories. When an access entry gives another account such a right, the refusal names
+the folder and the account. Take that right away there and on the folders above it, then run the
+command again. When the folder has no access list, the refusal says so. Give it one that lets only
+your account change it. A link and a folder that another account owns are refused without this
+advice. The path check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
 npm updater attempts to restore the previous version.
 The CLI checks Windows extension staging and rollback scratch paths under the global config
 folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
