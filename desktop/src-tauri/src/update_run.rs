@@ -52,6 +52,8 @@ fn seen(pid: u32) -> Result<Option<String>, ()> {
 
 #[cfg(target_os = "macos")]
 fn seen(pid: u32) -> Result<Option<String>, ()> {
+    // `ps` refuses a number that no process can have, so it is not asked for one.
+    if i32::try_from(pid).is_err() { return Ok(None); }
     let output = std::process::Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().map_err(|_| ())?;
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).map(|text| text.trim().to_string()).map_err(|_| ());
     let (start, trouble) = (text(output.stdout)?, text(output.stderr)?);
@@ -290,7 +292,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", all(windows, feature = "desktop")))]
     fn the_system_tells_a_running_process_from_a_number_that_none_has() {
         assert!(matches!(seen(std::process::id()), Ok(Some(_))));
-        assert_eq!(seen(ended()), Ok(None));
+        assert_eq!([seen(ended()), seen(u32::MAX - 1)], [Ok(None), Ok(None)]);
     }
 
     #[test]
