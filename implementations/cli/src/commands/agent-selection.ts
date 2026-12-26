@@ -191,6 +191,6 @@ async function run(args: ParsedArgs): Promise<void> {
 export const agentSelectionCommand: Command = {
   kind: "command", name: "agent", group: "Agents", summary: "Read or change an agent's skill selection",
   prepareMeshTarget: false, reads: true, outputs: ["json", "plain"], flags, positionals: "selection <agent>",
-  subcommands: [{ name: "selection", summary: "Read or change a local agent's selection", usage: "cotal agent selection <agent> [options]", reads: true, outputs: ["json", "plain"] }],
+  subcommands: [{ name: "selection", flagNames: flags.map(({ name }) => name), summary: "Read or change a local agent's selection", usage: "cotal agent selection <agent> [options]", reads: true, outputs: ["json", "plain"] }],
   run,
 };
