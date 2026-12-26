@@ -150,7 +150,7 @@ export async function drainLiteralConsumer(jsm: JetStreamManager, js: JetStreamC
     // re-appears as pending and is fetched in a later round, so the result is one CURRENT row per
     // subject. The completeness fence is num_pending===0 — NOT a per-fetch `got===want` assertion,
     // which a concurrent eviction (a@1 replaced by a@4 between the info read and the fetch) would
-    // trip falsely. The broker counts a row as sent, and no longer as pending, once it is on the wire, and
+    // trip falsely. Once a row is on the wire the broker counts it as sent, not as pending, and
     // sends it once. So a row lost with its connection leaves a zero as well, and only the broker's own numbers
     // show it: the rows that arrived are counted against them.
     // Last-write-wins by concrete subject, keeping the HIGHEST safe sequence.
