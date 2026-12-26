@@ -1,0 +1,108 @@
+name: A Codex agent on Windows is refused in time (trial)
+on:
+  push:
+    branches: ['lane/probe-codex-windows-refusal']
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  live:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+          call pnpm build
+          if errorlevel 1 exit /b 1
+          call pnpm --filter cotal-ai seeded-connectors
+          if errorlevel 1 exit /b 1
+      - name: Build on Linux
+        if: runner.os == 'Linux'
+        run: |
+          pnpm --filter @cotal-ai/seat build:native
+          pnpm build
+          pnpm --filter cotal-ai seeded-connectors
+      - name: nats-server (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $Name = "nats-server-v2.12.12-windows-amd64"; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest -Uri "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
+          if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne "66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e") { throw "checksum" }
+          Expand-Archive -Path $Zip -DestinationPath $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\$Name" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: nats-server (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://github.com/nats-io/nats-server/releases/download/v2.12.12/nats-server-v2.12.12-linux-amd64.tar.gz -o "$RUNNER_TEMP/n.tgz"
+          echo "0ade8c59f966a37b9898e5f9ae408ad47f64e529423d3d07330848f4c3bb9300  $RUNNER_TEMP/n.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/n.tgz" -C "$RUNNER_TEMP"; echo "$RUNNER_TEMP/nats-server-v2.12.12-linux-amd64" >> "$GITHUB_PATH"
+      - name: Codex
+        shell: bash
+        run: npm install -g @openai/codex@0.180.0 && codex --version
+      - name: The trial as an ordinary account
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'; $name = 'AllowDevelopmentWithoutDevLicense'
+          Set-ItemProperty -Path $key -Name $name -Value 0
+          New-Item -ItemType Directory C:\trial, C:\ProgramData\OpenAI\Codex -Force | Out-Null
+          Copy-Item (Get-Command node).Source C:\trial\node.exe
+          icacls C:\trial /grant '*S-1-5-32-545:(OI)(CI)M' /T /Q | Out-Null
+          icacls C:\ProgramData\OpenAI\Codex /grant '*S-1-5-32-545:(OI)(CI)M' /T /Q | Out-Null
+          $npm = (npm prefix -g).Trim(); $nats = Split-Path (Get-Command nats-server).Source; $node = Split-Path (Get-Command node).Source
+          foreach ($d in $npm, $nats, $node) { icacls $d /grant '*S-1-5-32-545:(OI)(CI)RX' /Q /C | Out-Null }
+          icacls $PWD.Path; "npm $npm, node $node"
+          $pw = 'Aa1!' + (-join ((1..24) | ForEach-Object { [char](Get-Random -Minimum 97 -Maximum 123) }))
+          Write-Output "::add-mask::$pw"
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name cotaltrial -Password $secure | Out-Null
+          Add-LocalGroupMember -SID S-1-5-32-545 -Member cotaltrial
+          $cred = New-Object pscredential("$env:COMPUTERNAME\cotaltrial", $secure)
+          $env:CODEX_SYSTEM = 'C:\ProgramData\OpenAI\Codex\config.toml'
+          $env:PATH = "C:\trial;$node;$npm;$nats;C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0"
+          $env:TRIAL_ASK = 'C:\trial\mode'
+          $p = Start-Process C:\trial\node.exe -Credential $cred -LoadUserProfile -WorkingDirectory $PWD.Path -ArgumentList @('codex-refusal.mjs') -RedirectStandardOutput C:\trial\out -RedirectStandardError C:\trial\err -PassThru
+          $end = (Get-Date).AddMinutes(25)
+          while (-not $p.HasExited -and (Get-Date) -lt $end) {
+            if (Test-Path $env:TRIAL_ASK) { Start-Sleep -Milliseconds 300; $ask = Get-Content $env:TRIAL_ASK; if ($ask -eq 'reg') { takeown /f C:\Windows\System32\reg.exe /a | Out-Null; icacls C:\Windows\System32\reg.exe /grant '*S-1-5-32-544:F' /deny "${env:COMPUTERNAME}\cotaltrial:(X)" | Out-Null } elseif ($ask -eq 'empty') { (Get-Item $key).Property | ForEach-Object { Remove-ItemProperty -Path $key -Name $_ } } else { Set-ItemProperty -Path $key -Name $name -Value ([int]$ask) }; Remove-Item $env:TRIAL_ASK }
+            Start-Sleep -Milliseconds 300
+          }
+          if (-not $p.HasExited) { 'still running after 25 minutes'; Stop-Process -Id $p.Id -Force }
+          Get-Content C:\trial\out; Get-Content C:\trial\err | Select-Object -Last 20
+          "exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - name: The check beside a real try, as an administrator and as an ordinary account
+        if: '!cancelled()'
+        shell: pwsh
+        run: |
+          pnpm exec tsx extensions/connector-codex/smoke/sign-in-link.smoke.ts
+          if ($LASTEXITCODE -ne 0) { exit 1 }
