@@ -1,13 +1,13 @@
 /**
- * Where a background service starts on Linux. Under the systemd user manager, as an app's agent or
- * a desktop terminal is, it gets a user scope of its own. From a login's own scope, as over SSH, it
- * stays there unless lingering keeps the user manager running after the last logout: systemd ends
- * every user scope with the user manager, and leaves a login's scope while a process runs in it.
- * The systemd programs are stand-ins on PATH, so no user manager is needed.
+ * Where `inOwnScope` puts a background launch on Linux. Under the systemd user manager, as an app's
+ * agent is, it gets a user scope of its own. In a login's own scope, as over SSH, it stays there when
+ * logind confirms that the user does not linger and that a login's processes are left alone. Each
+ * other answer gives the scope of its own. The systemd programs are stand-ins on PATH that write down
+ * what they are asked; no logout happens here.
  *
  * Run: pnpm smoke:service-scope
  */
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -17,33 +17,62 @@ const { check, finish } = createSuite();
 const launch = { program: "/bin/sleep", args: ["600"], cwd: "/" };
 const unit = { space: "scope", instanceId: "instance", launchRequestId: "request" };
 const LOGIN = "0::/user.slice/user-1000.slice/session-7.scope\n";
-const APP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code-42.scope\n";
-
-if (process.platform !== "linux") {
-  check("off Linux the launch is unchanged", inOwnScope(launch, process.env, unit) === launch);
-} else {
-  const bin = mkdtempSync(join(tmpdir(), "cotal-service-scope-"));
-  const program = (name: string, body: string) => {
-    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
-    chmodSync(join(bin, name), 0o755);
+const APP = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code-42.scope";
+const bin = mkdtempSync(join(tmpdir(), "cotal-service-scope-")), asked = join(bin, "asked");
+const program = (name: string, body: string) => {
+  writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${asked}"\n${body}\n`);
+  chmodSync(join(bin, name), 0o755);
+};
+/** What logind answers for each property; an empty answer is a query that fails. */
+const logind = (linger: string, kill: string) =>
+  program("loginctl", `case "$*" in *Linger*) a="${linger}";; *KillUserProcesses*) a="${kill}";; esac\n[ -n "$a" ] && echo "$a"`);
+const env = { PATH: bin, XDG_RUNTIME_DIR: bin, DBUS_SESSION_BUS_ADDRESS: "unix:path=/nowhere" };
+const plan = (cgroup: string) => {
+  rmSync(asked, { force: true });
+  const made = inOwnScope(launch, env, unit, cgroup), calls = existsSync(asked) ? readFileSync(asked, "utf8").trim().split("\n") : [];
+  const [user, scope, quiet, collect, name, end, ...rest] = made.args;
+  return {
+    made, calls, stays: made === launch,
+    scoped: made.program === join(bin, "systemd-run") && made.cwd === "/" && [user, scope, quiet, collect, end, ...rest].join(" ") === "--user --scope --quiet --collect -- /bin/sleep 600"
+      && /^--unit=cotal-[0-9a-f]{12}-instance-request-[0-9a-f]{8}\.scope$/.test(name ?? ""),
   };
-  try {
-    program("systemd-run", "exit 0");
-    program("systemctl", "echo 257");
-    const env = { PATH: bin, XDG_RUNTIME_DIR: bin, DBUS_SESSION_BUS_ADDRESS: "unix:path=/nowhere" };
-    const scoped = (cgroup: string) => inOwnScope(launch, env, unit, cgroup).args.includes("--scope");
-    const same = (cgroup: string) => inOwnScope(launch, env, unit, cgroup) === launch;
-    check("from a login's scope with no answer about lingering it stays in that scope", same(LOGIN));
-    program("loginctl", 'test "$1 $2 $3 $4" = "show-user $(/usr/bin/id -u) --property=Linger --value" && echo no');
-    check("from a login's scope without lingering it stays in that scope", same(LOGIN));
-    check("  and so it does from the named hierarchy of cgroup v1", same("2:cpu:/\n1:name=systemd:/user.slice/user-1000.slice/session-c3.scope\n"));
-    check("from an app's scope without lingering it gets a scope of its own", scoped(APP));
-    check("  and so it does outside every login, as from a system service", scoped("0::/system.slice/build.service\n"));
-    check("  and from an app's scope that is named like a login's", scoped("0::/user.slice/user-1000.slice/user@1000.service/app.slice/session-7.scope\n"));
-    program("loginctl", 'test "$1 $2 $3 $4" = "show-user $(/usr/bin/id -u) --property=Linger --value" && echo yes');
-    check("from a login's scope with lingering it gets a scope of its own", scoped(LOGIN));
-  } finally {
-    rmSync(bin, { recursive: true, force: true });
+};
+const PRECHECK = "systemctl --user show --property=Version --value";
+const LINGER = `loginctl show-user ${process.getuid?.()} --property=Linger --value`, KILL = "loginctl show-user --property=KillUserProcesses --value";
+/** The plan is the one named, and exactly these questions led to it. */
+const expect = (what: string, cgroup: string, as: "stays" | "scoped", ...questions: string[]) => {
+  const seen = plan(cgroup);
+  check(what, seen[as] && seen.calls.join("|") === [PRECHECK, ...questions].join("|"), seen);
+};
+
+try {
+  program("systemd-run", "exit 0");
+  program("systemctl", "echo 257");
+  logind("no", "no");
+  if (process.platform !== "linux") {
+    const seen = plan(LOGIN.concat(APP));
+    check("off Linux the launch is unchanged and no systemd program is asked", seen.stays && seen.calls.length === 0, seen);
+  } else {
+    expect("a login's scope that outlives the user manager keeps the launch", LOGIN, "stays", LINGER, KILL);
+    expect("  also on cgroup v1, by its systemd hierarchy", "7:memory:/\n1:name=systemd:/user.slice/user-1000.slice/session-c3.scope\n", "stays", LINGER, KILL);
+    expect("an app's scope gives the launch a scope of its own, and logind is not asked", `0::${APP}\n`, "scoped");
+    expect("  also when another cgroup v1 hierarchy names a login", `7:memory:/user.slice/user-1000.slice/session-7.scope\n1:name=systemd:${APP}\n`, "scoped");
+    expect("  also when the app's scope is named like a login's", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/session-7.scope\n", "scoped");
+    expect("so does a system service", "0::/system.slice/build.service\n", "scoped");
+    expect("so does a place that proc does not tell", "", "scoped");
+    expect("  or tells only from inside a cgroup namespace", "0::/\n", "scoped");
+    logind("yes", "no");
+    expect("a login of a user who lingers gives a scope of its own", LOGIN, "scoped", LINGER);
+    logind("no", "yes");
+    expect("so does a login whose processes logind kills", LOGIN, "scoped", LINGER, KILL);
+    logind("", "no");
+    expect("so does a login when logind does not say whether the user lingers", LOGIN, "scoped", LINGER);
+    logind("no", "");
+    expect("  or whether it kills a login's processes", LOGIN, "scoped", LINGER, KILL);
+    rmSync(join(bin, "loginctl"));
+    expect("  or when there is no loginctl", LOGIN, "scoped");
   }
+} finally {
+  rmSync(bin, { recursive: true, force: true });
 }
 finish();

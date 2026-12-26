@@ -18,12 +18,12 @@ type Launch = { program: string; args: readonly string[]; cwd: string };
  *  and systemd collects it once its last process exits.
  *
  *  Off Linux, or with no XDG_RUNTIME_DIR, no systemd-run or no user bus, there is no user manager,
- *  and so no scope of the caller to leave: `launch` is returned as it is. So it is for a caller in a
- *  login's own scope, as over SSH, when the user manager ends with the last login: the launch then
- *  stays in the login's scope, which outlives the login. `cgroup` is the caller's, as proc prints it. */
-export function inOwnScope(launch: Launch, env: NodeJS.ProcessEnv, unit: { space: string; instanceId: string; launchRequestId: string }, cgroup?: string): Launch {
+ *  and so no scope of the caller to leave: `launch` is returned as it is. So it is from a login's own
+ *  scope, as over SSH, when that scope outlives the login and the user manager does not. `cgroup` is
+ *  the caller's, as proc prints it. */
+export function inOwnScope(launch: Launch, env: NodeJS.ProcessEnv, unit: { space: string; instanceId: string; launchRequestId: string }, cgroup = ownCgroup()): Launch {
   const runner = userScopeRunner(env);
-  if (!runner || loginOutlivesUserManager(env, cgroup ?? readFileSync("/proc/self/cgroup", "utf8"))) return launch;
+  if (!runner || loginScopeOutlivesUserManager(env, cgroup)) return launch;
   // A retry can carry the journaled instance and launch IDs of an attempt whose descendant still holds
   // that attempt's scope, so each launch adds a nonce of its own and no two launches share a unit.
   const name = `cotal-${createHash("sha256").update(unit.space).digest("hex").slice(0, 12)}-${unit.instanceId}-${unit.launchRequestId}-${randomBytes(4).toString("hex")}.scope`;
@@ -44,13 +44,24 @@ function userScopeRunner(env: NodeJS.ProcessEnv): string | undefined {
   return answer.status === 0 && answer.stdout.trim() ? runner : undefined;
 }
 
-/** Whether `cgroup` is a login session's scope, which systemd-logind keeps after the logout while a
- *  process runs in it, and the user manager stops after the last logout, with every scope in it.
- *  Lingering keeps the user manager running. */
-function loginOutlivesUserManager(env: NodeJS.ProcessEnv, cgroup: string): boolean {
-  if (!/\/user-\d+\.slice\/session-[^/\n]+\.scope(?:\/|$)/m.test(cgroup)) return false;
+/** This process's cgroup lines. Empty where proc has none to read: the caller's place is then unknown. */
+function ownCgroup(): string {
+  try { return readFileSync("/proc/self/cgroup", "utf8"); }
+  catch { return ""; }
+}
+
+/** Whether `cgroup` puts the caller in a login session's scope that outlives the user manager. After
+ *  the last logout systemd-logind stops the user manager, with every scope in it, unless the user
+ *  lingers. It leaves a login's scope alone while a process runs in it, unless KillUserProcesses is
+ *  set. Any other answer, or none, is no: only what logind confirms keeps a launch in the login. */
+function loginScopeOutlivesUserManager(env: NodeJS.ProcessEnv, cgroup: string): boolean {
+  if (!/^(?:0::|\d+:name=systemd:)\/(?:.*\/)?user-\d+\.slice\/session-[^/\n]+\.scope(?:\/|$)/m.test(cgroup)) return false;
   const loginctl = resolveOnPath("loginctl", env);
-  if (!loginctl) return true;
-  const linger = spawnSync(loginctl, ["show-user", String(process.getuid!()), "--property=Linger", "--value"], { env, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 5000 });
-  return linger.status !== 0 || linger.stdout.trim() !== "yes";
+  if (!loginctl) return false;
+  const off = (...of: string[]) => {
+    const answer = spawnSync(loginctl, ["show-user", ...of, "--value"], { env, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 5000 });
+    return answer.status === 0 && answer.stdout.trim() === "no";
+  };
+  // With no user named, loginctl shows the settings of logind itself.
+  return off(String(process.getuid!()), "--property=Linger") && off("--property=KillUserProcesses");
 }
