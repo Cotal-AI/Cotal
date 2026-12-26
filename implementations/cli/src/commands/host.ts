@@ -1,5 +1,5 @@
 import type { FlagSpec, FlagValues, ParsedArgs } from "@cotal-ai/core";
-import { CommandFailure, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, jsonFlag, mcpConsent, mcpConsentPath, plainFlag, presentationOf, readFullAccess, setFullAccess, setMcpConsent, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
+import { CommandFailure, FULL_ACCESS_RESET_TEXT, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, jsonFlag, mcpConsent, mcpConsentPath, plainFlag, presentationOf, readFullAccess, setFullAccess, setMcpConsent, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
 import { canPrompt } from "./meshes-wizard.js";
 
@@ -60,7 +60,7 @@ async function fullAccess(presentation: Presentation, word: "allow" | "never" | 
   else if (wanted !== before.choice && wanted !== "unreadable") {
     if (wanted === "allowed") answered = await yes("host full-access allow", presentation, FULL_ACCESS_TEXT, "Allow Full access for Claude Code on this computer?");
     else if (before.choice !== "allowed") answered = await yes("host full-access reset", presentation,
-      ["Agents and workflow runs of this computer can then start Claude Code with Full access again, without asking you."], "Let them?");
+      [FULL_ACCESS_RESET_TEXT], "Let them?");
     if (answered && !setFullAccess(wanted, undefined, before))
       throw new CommandFailure("refused", "CONFLICT", "This computer's choice changed while the command ran, so the newer one stays.", { remedy: "read it with `cotal host full-access`, then run this command again" });
   }

@@ -1,12 +1,14 @@
 //! The requests the person can stop. The window numbers each request, and stopping one names its number.
 use serde_json::{json, Value};
 use std::{collections::HashMap, future::Future, pin::{pin, Pin}, sync::{Arc, Mutex}, task::Poll, time::Duration};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// What the bridge reads as "stop" on its input, after its one request.
 pub(crate) const CANCEL_LINE: &[u8] = b"{\"cancel\":true}\n";
 /// How long a bridge has to end its installer or sign-in and answer. After that the app ends the bridge.
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long a program that was told to end gets for that.
+const END_GRACE: Duration = Duration::from_secs(5);
 
 /// A stop on its way to its request, with the line on which the request says that it read it.
 type Asked = oneshot::Sender<oneshot::Sender<()>>;
@@ -70,6 +72,13 @@ pub(crate) fn unconfirmed() -> Value {
     json!({"v":1,"event":"result","ok":false,"error":{"code":"OPERATION_UNKNOWN","message":"Cotal stopped waiting, and can’t tell whether this finished. Check where it stands before you try again."}})
 }
 
+/// The same where the program that was told to end hasn't: what it was doing may still happen.
+pub(crate) fn unfinished() -> Value {
+    let mut frame = unconfirmed();
+    frame["error"]["detail"] = json!({"stillRunning":true});
+    frame
+}
+
 /// What the app says when it lost sight of a request before the end: it took too long, or its bridge died. A request that could change
 /// something is marked, so the window looks how things stand before anybody does it again.
 pub(crate) fn unseen(changes_nothing: bool, error: String) -> String {
@@ -95,6 +104,10 @@ pub(crate) async fn until_stopped(answer: impl Future<Output = Result<Value, Str
     }
     Ok(given_up())
 }
+
+/// Waits until a program has ended: only then do its events stop. Telling it to end says nothing yet about what it still writes. One that
+/// can't end, because a file system it waits for is gone, is given up on: `false`.
+pub(crate) async fn ended<T>(events: &mut mpsc::Receiver<T>) -> bool { tokio::time::timeout(END_GRACE, async { while events.recv().await.is_some() {} }).await.is_ok() }
 
 #[cfg(test)]
 mod tests {
@@ -225,6 +238,22 @@ mod tests {
                 assert_eq!(code(&frame.unwrap()), Some(expected));
                 assert_eq!(began.elapsed().as_secs(), 0);
             }
+        });
+    }
+
+    #[test]
+    fn a_program_has_ended_only_once_its_events_stop() {
+        runtime().block_on(async {
+            let (events, mut program) = mpsc::channel(1);
+            events.send("its last word").await.unwrap();
+            let began = tokio::time::Instant::now();
+            assert!(!ended(&mut program).await);
+            assert_eq!(began.elapsed().as_secs(), END_GRACE.as_secs(), "it was told to end and still runs, so it is waited for, and not for ever");
+            drop(events);
+            let began = tokio::time::Instant::now();
+            assert!(ended(&mut program).await);
+            assert_eq!(began.elapsed().as_secs(), 0, "control: now it has ended");
+            assert_eq!((code(&unfinished()), &unfinished()["error"]["detail"]["stillRunning"]), (code(&unconfirmed()), &json!(true)));
         });
     }
 

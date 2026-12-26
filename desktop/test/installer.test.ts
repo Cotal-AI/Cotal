@@ -372,6 +372,8 @@ test('nothing from the installation runs when setup replaces files, and a copy e
 });
 test('the app ends its bridges with it on Windows', () => {
   const app = readText('../src/app.rs');
+  // The program behind the question about Full access is given to the same job. This holds the order in the source, not that Windows takes it.
+  assert.match(readText('../src/full_access.rs'), /\.spawn\(\)[^\n]*\n[^\n]*map_err[^\n]*\n *#\[cfg\(windows\)\]\n *app::bridge_job::adopt\(program\.pid\(\)\);\n[\s\S]*frame\(&mut says\)/);
   const spawn = app.indexOf('.args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])');
   const adopt = app.indexOf('bridge_job::adopt(watch_pid);', spawn);
   const contained = app.indexOf('let (read, cancelled)', spawn);
@@ -387,7 +389,7 @@ test('the app ends its bridges with it on Windows', () => {
   assert.match(app.slice(installer, input), /if read\.is_none\(\) \{ bridge_job::adopt\(watch_pid\)/);
   assert.match(app.slice(installer, input + 19), /read\.while_live\(\|\| child\.write\(&input\)/);
   assert.match(app.slice(installer, adopt), /child\.kill\(\)[\s\S]*return Ok\(serde_json::json!\([\s\S]*"ok":false[\s\S]*"message":"Cotal couldn’t start a Windows process group for the Codex installer\. Choose Check again\."[\s\S]*"native":\{"code":"CODEX_REPLACE_FAILED","detail":\{"recovery":"check-again"\}\}[\s\S]*Some\(job\)/);
-  const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn stop_watch'));
+  const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn end_own_programs'));
   assert.match(job, /LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/);
   assert.match(job, /if allow_breakaway \{[^}]*JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK/);
   assert.match(job, /BRIDGE_JOB\.get_or_init\(\|\| new_job\(true\)\)/);

@@ -9,6 +9,7 @@
     {"op": "agent-apps"},
     {"op": "log"},
     {"op": "repair-plan"},
+    {"op": "full-access"},
     {"op": "log", "space": "acme"},
     {"op": "spaces", "refresh": false},
     {"op": "logout-review", "idp": "https://cotal.cloud/api/auth"},

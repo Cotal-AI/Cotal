@@ -49,6 +49,17 @@ test("a stop that comes before the app has the request is asked again until it i
   assert.equal(tries, 3, "nothing is asked once the request has ended");
 });
 
+test("a command of the app itself has a number too, and stopping it leaves the requests alone", async context => {
+  const it = stage(context), { bridge } = it.app, stop = new AbortController();
+  it.commands.open_full_access_review = () => new Promise(() => {});
+  it.replies["agent-app-install"] = undefined;
+  void bridge.request({ op: "agent-app-install", name: "claude" });
+  const asked = bridge.command("open_full_access_review", { choice: "allowed", record: "a" }, stop.signal);
+  stop.abort();
+  await assert.rejects(asked, error => error instanceof DaemonRefusal && error.native === "CANCELLED");
+  assert.deepEqual([it.called("open_full_access_review"), it.asked.map(item => item.stopped)], [[{ choice: "allowed", record: "a" }], [false]]);
+});
+
 test("a request that was stopped before it was sent is never sent", async context => {
   const it = stage(context), stop = new AbortController();
   stop.abort();

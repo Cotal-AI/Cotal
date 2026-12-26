@@ -1,5 +1,10 @@
 /** The window in every state a person meets, as data for `playNative`. A scene may press what it is about before it is drawn. One that
  *  `waits` asks before a change that stops something or takes something away, so nothing of that may have been sent. */
+import { readFileSync } from "node:fs";
+
+/** The words that the program behind the question about Full access brings along. */
+const fullAccess = readFileSync(new URL("../../../packages/workspace/src/full-access.ts", import.meta.url), "utf8");
+const texts = { allowed: JSON.parse(`[${/FULL_ACCESS_TEXT: readonly string\[\] = \[([\s\S]*?),?\s*\];/.exec(fullAccess)[1]}]`), undecided: [JSON.parse(/FULL_ACCESS_RESET_TEXT = (".*");/.exec(fullAccess)[1])] };
 const CLOUD = "https://cotal.cloud/api/auth", SELF = "https://cloud.example.com/api/auth";
 const connected = { space: "acme", desired: true, observed: "connected" };
 const account = (spaces = [], more = {}) => ({ idpUrl: CLOUD, label: "ada@example.com", mode: "account", hostSupport: "supported", spaces, ...more });
@@ -147,6 +152,30 @@ export const scenes = [
   { name: "settings-login-error", native: { ...working, platform: "win32", presence: { loginError: "An older entry still opens Cotal for everyone on this computer. Remove it as an administrator." } }, act: settings, expect: async page => {
     await waitForText("Remove it as an administrator.")(page);
     if (!await page.getByRole("switch", { name: "Open Cotal at login" }).isEnabled()) throw new Error("the switch can't be used beside the error");
+  } },
+  { name: "full-access-asks", native: { ...working, texts }, act: steps(settings, press("button", "Review and allow")), expect: async page => { for (const part of texts.allowed) await waitForText(part)(page); } },
+  { name: "full-access-allowed", native: { ...working, access: { choice: "allowed", record: "3".repeat(64) } }, act: settings, expect: waitForText("Everyone who may start agents on this computer") },
+  { name: "full-access-reset-asks", native: { ...working, texts, access: { choice: "never", record: "3".repeat(64) } }, act: steps(settings, press("button", "Reset to Not decided")), expect: waitForText(texts.undecided[0]) },
+  { name: "full-access-damaged", native: { ...working, access: { choice: "unreadable", record: "3".repeat(64) } }, act: settings, expect: waitForText("until you choose again") },
+  { name: "full-access-closed", native: { ...working, access: { choice: "unreadable" } }, act: settings, expect: async page => {
+    await waitForText("once the file can be opened")(page);
+    if (await page.getByRole("button", { name: "Review and allow" }).count()) throw new Error("a file that can't be opened is offered a question");
+  } },
+  { name: "full-access-changed", native: { ...working, overtaken: { choice: "never", record: "4".repeat(64) } }, act: steps(settings, press("button", "Review and allow")), expect: waitForText("Another choice was saved in the meantime") },
+  { name: "full-access-never", native: { ...working, access: { choice: "never", record: "3".repeat(64) } }, act: settings, expect: async page => { await waitForText("Nobody can start Claude Code with Full access.")(page); await page.getByRole("button", { name: "Keep Never: Full access" }).waitFor(); } },
+  { name: "full-access-unseen", native: { ...working, texts, replies: { answer_full_access_review: { v: 1, event: "result", ok: false, error: { code: "OPERATION_UNKNOWN", message: "Cotal couldn't confirm that this choice was saved." } } } }, act: steps(settings, press("button", "Review and allow"), press("button", "Allow Full access")), expect: async page => {
+    await waitForText("Cotal couldn't confirm this choice")(page);
+    for (const name of ["Check again", "Never allow: Full access"]) await page.getByRole("listitem").filter({ hasText: "This may not have finished" }).getByRole("button", { name }).waitFor();
+  } },
+  { name: "full-access-over", native: { ...working, texts }, act: steps(settings, press("button", "Review and allow"), page => page.evaluate(() => window.__timeUp())), expect: async page => {
+    await waitForText("This question was open for too long. Nothing was saved.")(page);
+    await page.getByRole("button", { name: "Review and allow" }).waitFor();
+    if (await page.getByRole("group", { name: /Full access for Claude Code/ }).count()) throw new Error("the question is still open");
+  } },
+  { name: "full-access-late", native: { ...working, texts, replies: { answer_full_access_review: { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "This question was open for too long. Nothing was saved.", detail: { recovery: "check-again" } } } } }, act: steps(settings, press("button", "Review and allow"), press("button", "Allow Full access")), expect: waitForText("open for too long") },
+  { name: "full-access-saving", native: { ...working, texts, hold: ["answer_full_access_review"] }, act: steps(settings, press("button", "Review and allow"), press("button", "Allow Full access")), expect: async page => {
+    await waitForText("Saving your choice…")(page);
+    for (const name of ["Cancel: Full access", "Never allow: Full access"]) await page.getByRole("button", { name }).waitFor();
   } },
   { name: "settings-log", native: working, act: steps(settings, press("button", "Show log")), expect: waitForText("agent host answered") },
   // Updates

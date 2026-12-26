@@ -1071,7 +1071,7 @@ async function run(args: ParsedArgs): Promise<void> {
   }
   if (mode !== "desktop") presentationOf(args.values);
   if (mode === "desktop") {
-    const stopped = await runDesktopBridge({ resolveTarget: () => target(args), version: binVersion(), peerUid, peerPid });
+    const stopped = await runDesktopBridge({ resolveTarget: () => target(args), daemonHome: (args.values as { "daemon-home"?: string })["daemon-home"], version: binVersion(), peerUid, peerPid });
     // The answer to a stopped request is out. A read it gave up may still run, and the app waits for this process to end.
     if (stopped) process.stdout.write("", () => process.exit());
     return;

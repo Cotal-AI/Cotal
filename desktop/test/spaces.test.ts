@@ -737,7 +737,8 @@ test("each fix button on a row asks for its own change", async context => {
   assert.deepEqual(await press("recover", { custody: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }), [], "it asks first");
   assert.deepEqual(await press("check"), []);
   assert.deepEqual(await press("remove"), ["service-disconnect-review"]);
-  assert.deepEqual(await press("restart-service"), ["service", "update-policy", "repair-plan"], "Settings opens and only reads");
+  assert.deepEqual(await press("restart-service"), ["service", "update-policy", "full-access", "repair-plan"], "Settings opens and only reads");
+  assert.deepEqual([it.sent("update-policy").at(-1), it.sent("full-access").at(-1)], [{ op: "update-policy" }, { op: "full-access" }], "these two could also change something");
   assert.equal(it.app.window.get().ask, "restart");
   assert.deepEqual(await press("fix"), ["repair-plan"]);
   assert.deepEqual(it.sent("repair-plan").at(-1)?.space, "acme");

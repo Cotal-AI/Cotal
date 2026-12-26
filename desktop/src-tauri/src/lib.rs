@@ -11,6 +11,8 @@ mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
 #[cfg(any(test, feature = "desktop"))]
+mod full_access;
+#[cfg(any(test, feature = "desktop"))]
 mod read_limit;
 #[cfg(any(test, feature = "desktop"))]
 mod request_slots;
@@ -220,6 +222,15 @@ pub enum DesktopRequest {
         space: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handover: Option<Handover>,
+    },
+    /// The choice about Full access for Claude Code: a look, Never, or the end of the Allowed decision that `record` names. A form that would
+    /// allow anything doesn't exist here. The window's own question does that (`full_access.rs`).
+    #[serde(rename = "full-access")]
+    FullAccess {
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        record: Option<String>,
     },
     #[serde(rename = "repair-apply")]
     RepairApply {
@@ -432,6 +443,7 @@ impl DesktopRequest {
             Self::AgentAppSetup { .. } => "agent-app-setup",
             Self::RepairPlan { .. } => "repair-plan",
             Self::RepairApply { .. } => "repair-apply",
+            Self::FullAccess { .. } => "full-access",
         }
     }
 
@@ -451,6 +463,11 @@ impl DesktopRequest {
             Self::RemoveService { confirm, agents, run } => match (confirm, agents, run) {
                 (Some(true), Some(names), Some(run)) if run.valid() && names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
                 _ => return Err("Invalid background service removal confirmation.".into()),
+            },
+            Self::FullAccess { choice, record } => match (choice.as_deref(), record) {
+                (None | Some("never"), None) => {},
+                (Some("undecided"), Some(record)) if record.len() == 64 && record.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) => {},
+                _ => return Err("Invalid Full access choice.".into()),
             },
             Self::SpaceRecover { space, candidate, holder } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
@@ -586,7 +603,7 @@ impl DesktopRequest {
     pub(crate) fn is_read(&self) -> bool {
         matches!(self, Self::UpdatePolicy { .. } | Self::UpdateRelease { .. } | Self::UpdateLatest {} | Self::UpdateSettings { .. } | Self::About { .. }
             | Self::CommandLine {} | Self::Status {} | Self::StatusWatch {} | Self::Log { .. } | Self::Service {} | Self::Name { .. } | Self::Spaces { .. }
-            | Self::LogoutReview { .. } | Self::ConnectCheck { .. } | Self::DisconnectReview { .. } | Self::ServiceStatus { .. } | Self::AgentApps { .. } | Self::RepairPlan { .. })
+            | Self::FullAccess { choice: None, .. } | Self::LogoutReview { .. } | Self::ConnectCheck { .. } | Self::DisconnectReview { .. } | Self::ServiceStatus { .. } | Self::AgentApps { .. } | Self::RepairPlan { .. })
     }
 
     /// Reads that leave everything as it was, so one that is given up is as good as never sent.
@@ -760,6 +777,14 @@ mod tests {
             request.validate().unwrap_or_else(|error| panic!("{body}: {error}"));
             assert_eq!((request.changes_nothing(), request.stops_itself()), (listed("reads", &body), listed("stopsItself", &body)), "{body}");
             assert_eq!(serde_json::to_value(request).unwrap(), body);
+        }
+        let record = "a".repeat(64);
+        for allows in [r#"{"op":"full-access","choice":"allowed"}"#.to_string(), format!(r#"{{"op":"full-access","choice":"allowed","record":"{record}"}}"#), r#"{"op":"full-access","choice":"undecided"}"#.into(), format!(r#"{{"op":"full-access","choice":"never","record":"{record}"}}"#), format!(r#"{{"op":"full-access","record":"{record}"}}"#)] {
+            assert!(serde_json::from_str::<DesktopRequest>(&allows).unwrap().validate().is_err(), "{allows}");
+        }
+        assert!(serde_json::from_str::<DesktopRequest>(&format!(r#"{{"op":"full-access","choice":"undecided","record":"{record}","ticket":"any"}}"#)).is_err());
+        for nothing in [r#"{"op":"full-access","choice":null}"#, r#"{"op":"full-access","choice":"never","record":null}"#] {
+            assert!(serde_json::from_str::<DesktopRequest>(nothing).is_err(), "{nothing}: a field that is there says something");
         }
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"install","acceptsPending":false}"#).unwrap().validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"install","acceptsPending":null}"#).is_err());

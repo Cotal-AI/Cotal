@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, fullAccessRefusal, readFullAccess, setFullAccess } from "../src/index.js";
+import { FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, fullAccessRefusal, readFullAccess, setFullAccess, userCotalDir } from "../src/index.js";
 
 const { check, finish } = createSuite();
 const home = mkdtempSync(join(tmpdir(), "cotal-full-access-")), path = fullAccessPath(home);
@@ -70,5 +70,10 @@ try {
     ["people in your spaces who have that right, their agents, workflow runs and schedules", "every later start, restart and wake", "Claude Code in a terminal is not part of it", "Cotal doesn't isolate these agents"].every((part) => text.includes(part)), text);
   for (const choice of ["undecided", "never"] as const) check(`a refusal while it is ${choice} names the command that changes it`, fullAccessRefusal(choice).includes("cotal host full-access allow"), fullAccessRefusal(choice));
   check("a refusal over an unreadable file names the command that shows it", fullAccessRefusal("unreadable").includes("cotal host full-access"), fullAccessRefusal("unreadable"));
+  // The app keeps its choice in the usual folder, so its Settings change nothing for a Manager that uses another one.
+  for (const choice of ["undecided", "never", "unreadable"] as const) {
+    const usual = fullAccessRefusal(choice, userCotalDir()), another = fullAccessRefusal(choice, home);
+    check(`a refusal while it is ${choice} names the app's Settings only for the folder that the app uses`, /the Cotal app's Settings/i.test(usual) && !usual.includes("COTAL_HOME") && !another.includes("Settings") && another.includes("COTAL_HOME"), { usual, another });
+  }
 } finally { rmSync(home, { recursive: true, force: true }); }
 finish();
