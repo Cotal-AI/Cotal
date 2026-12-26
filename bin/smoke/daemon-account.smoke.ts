@@ -91,8 +91,12 @@ const isolatedHosts = new Map<string, ReturnType<typeof recordIsolationHost>>();
 const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
 function recordIsolationHost() {
   return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "", refuse: undefined as ((req: import("node:http").IncomingMessage) => number | undefined) | undefined, refusal: {}, tagged: false, unchanged: 0,
-    held: undefined as ((res: import("node:http").ServerResponse) => void) | undefined };
+    held: undefined as ((res: import("node:http").ServerResponse) => void) | undefined, heldRead: undefined as ((res: import("node:http").ServerResponse) => void) | undefined };
 }
+/** The list this host answers a read with. */
+const isolationList = (host: ReturnType<typeof recordIsolationHost>, machineId: string) => ({ v: 1, machineId, revision: host.revision,
+  account: { idpUrl: host.idpUrl, issuer: host.issuer, sub: host.sub }, bindingRevisions: host.desired ? { "fixture-space": host.revision } : {},
+  spaces: host.desired ? [{ id: "fixture-space", slug: host.sub, name: host.sub, kind: "team", role: "owner", unavailable: "fixture: no broker needed" }] : [] });
 function isolationReply(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse): void {
   const host = isolatedHosts.get(String(req.headers.authorization));
   assert.ok(host, "an isolation request carries a known account's credentials");
@@ -118,14 +122,13 @@ function isolationReply(req: import("node:http").IncomingMessage, res: import("n
     res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision: host.revision } }));
   } else if (machine && req.method === "GET") {
     host.gets++;
+    if (host.heldRead && req.headers["if-none-match"]) { host.heldRead(res); return; }
     if (host.tagged) {
       const tag = `"${host.revision}"`;
       if (req.headers["if-none-match"] === tag) { host.unchanged++; res.writeHead(304).end(); return; }
       res.setHeader("etag", tag);
     }
-    res.end(JSON.stringify({ v: 1, machineId: machine[1], revision: host.revision,
-      account: { idpUrl: host.idpUrl, issuer: host.issuer, sub: host.sub }, bindingRevisions: host.desired ? { "fixture-space": host.revision } : {},
-      spaces: host.desired ? [{ id: "fixture-space", slug: host.sub, name: host.sub, kind: "team", role: "owner", unavailable: "fixture: no broker needed" }] : [] }));
+    res.end(JSON.stringify(isolationList(host, machine[1]!)));
   } else {
     assert.fail(`unexpected ${req.method} isolation request: ${req.url}`);
   }
@@ -255,6 +258,50 @@ async function checkQueuedIntent(): Promise<void> {
     const { mode, reason, message, cloud } = account.status();
     assert.deepEqual([mode, reason, message, cloud], ["sign-in-required", "computer-removed", "This computer was removed from your account. Sign in to add it back.", undefined]);
     console.log("ok a removal the host states stays in the status when an older read then can't be applied");
+    rmSync(join(meshesDir(), "stray.json"));
+    host.held = undefined;
+    // The same with a healthy registration: the older read is answered only after the removal.
+    const kept: Record<string, unknown> = {};
+    for (const [answer, give] of Object.entries<(res: import("node:http").ServerResponse) => void>({
+      "the same list": res => { res.writeHead(304).end(); },
+      "a list": res => { res.end(JSON.stringify(isolationList(host, machineId))); },
+      "a list for another computer": res => { res.end(JSON.stringify(isolationList(host, randomUUID()))); },
+      "a refusal": res => { res.writeHead(503).end("{}"); },
+      "nothing": res => { res.destroy(); },
+    })) {
+      let write: import("node:http").ServerResponse | undefined, read: import("node:http").ServerResponse | undefined;
+      ({ unchanged } = host);
+      account.signedIn();
+      account.resume();
+      await waitFor(() => host.unchanged > unchanged, "the service holds the list's tag after signing in again");
+      host.held = res => { write = res; host.held = undefined; host.heldRead = older => { read = older; host.heldRead = undefined; }; };
+      const change = account.intent(host.sub, true).then(() => undefined, (error: Error) => error.message);
+      await waitFor(() => write !== undefined && read !== undefined, "a read waits at the host during the write");
+      write!.writeHead(401).end(JSON.stringify({ code: "computer-removed" }));
+      await change;
+      give(read!);
+      await account.pause();
+      const { mode, reason, message, cloud } = account.status();
+      kept[answer] = [mode, reason, message, cloud?.state ?? null];
+    }
+    const removed = ["sign-in-required", "computer-removed", "This computer was removed from your account. Sign in to add it back.", null];
+    assert.deepEqual(kept, Object.fromEntries(Object.keys(kept).map(answer => [answer, removed])));
+    console.log("ok a removal the host states stays in the status whatever an older read is then answered with");
+    // A new list arrives while it can't be applied, and then the host has the earlier list again, with the earlier tag.
+    ({ unchanged } = host);
+    account.signedIn();
+    account.resume();
+    await waitFor(() => host.unchanged > unchanged, "the service holds the list's tag after signing in again");
+    const earlier = host.revision, refusals = logs.filter(line => line.includes("can't apply its spaces")).length;
+    writeFileSync(join(meshesDir(), "stray.json"), "{");
+    host.revision++;
+    await waitFor(() => account.status().desiredRevision === host.revision && logs.filter(line => line.includes("can't apply its spaces")).length > refusals, "the new list can't be applied");
+    host.revision = earlier;
+    rmSync(join(meshesDir(), "stray.json"));
+    const { gets } = host;
+    await waitFor(() => host.gets > gets + 1, "the service reads the list again");
+    assert.equal(account.status().desiredRevision, earlier);
+    console.log("ok a list that couldn't be applied gives way to the earlier list when the host has that again");
   } finally { await account.close(); process.env.COTAL_HOME = previous; }
 }
 

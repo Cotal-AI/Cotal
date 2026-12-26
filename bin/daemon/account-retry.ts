@@ -155,6 +155,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
   const sampled = vitals;
+  // While this poll runs, a change of one space can learn that this computer must sign in again. An older answer then says nothing any more.
+  const overtaken = () => state.mode === "sign-in-required";
   const call = async (method: "PUT" | "GET") => {
     const reading: AccountRead = { method };
     context.reading = reading;
@@ -166,6 +168,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const settle = async (method: "PUT" | "GET", result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
     const bareRefusal = (result.status === 401 || result.status === 403) && !accountRemoval(result.body);
     const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
+    if (overtaken()) return { kind: "sign-in" };
     const outcome = classifyAccountRead(result.status, result.body, rejected, result.retryAfterMs);
     if (outcome.kind === "sign-in") { hooks.requireSignIn(context, outcome.reason); return outcome; }
     if (outcome.kind === "transient") hooks.beginRetry(context, outcome.reason, outcome.retryAfterMs, { method, status: result.status });
@@ -189,11 +192,11 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const current = () => context.intentGeneration === generation;
   const result = await call("GET");
   context.abort.signal.throwIfAborted();
-  if (!current()) return { transient: false };
+  if (!current() || overtaken()) return { transient: false };
   if (result.status === 304) {
     repair?.offer(repairAccount, undefined, false);
     if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal, current));
-    if (!current()) return { transient: false };
+    if (!current() || overtaken()) return { transient: false };
     // The host answered with the same snapshot, so this read is finished and its notice is cleared.
     hooks.finishRetry(context);
     delete state.message;
@@ -208,6 +211,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   context.bindingRevisions = snapshot.bindingRevisions;
   hooks.finishRetry(context);
   state.mode = "account"; delete state.message; state.desiredRevision = Number(snapshot.revision);
+  // The earlier list's tag goes with it. The new list gets its own only once it is applied.
+  delete context.etag;
   context.snapshot = snapshot as unknown as SpaceCatalogSnapshot;
   context.revision = Number(snapshot.revision);
   await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, true, context.abort.signal, current));
