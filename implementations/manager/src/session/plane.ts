@@ -29,6 +29,7 @@ import type { KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
   assertSessionStateTransition,
+  encodeSessionFrame,
   EpEnvelopeError,
   isCasLoss,
   principalKey,
@@ -160,8 +161,16 @@ export interface ManagerSessionPlaneDeps {
    * needs a per-caller dimension.
    */
   maxSessions?: number;
+  /** The pause between two looks for lost viewers. Default {@link VIEWER_CHECK_MS}. */
+  viewerCheckMs?: number;
   now?(): number;
 }
+
+/** While every slot is taken, the pause between two looks at who still has a viewer. It is also the
+ *  least time a viewer has to connect at first, or to come back after its link was down. */
+const VIEWER_CHECK_MS = 30_000;
+/** How long the broker's answer about one session is waited for. */
+const VIEWER_ANSWER_MS = 2_000;
 
 /** A target incarnation's key in {@link ManagerSessionPlane.expectEnd}'s map. A name alone would
  *  carry an expectation across a respawn that reuses it; the lifecycleUid never repeats. NUL cannot
@@ -174,6 +183,20 @@ interface LiveSession {
   bridge: SessionBridge;
   nc: NatsConnection;
   credentialId: string;
+  /** The subject its viewer listens on. */
+  out: string;
+}
+
+/** True only when the broker itself reports that nobody listens to the session. Silence, a refusal or a
+ *  link that is down is no such report. The question is a repeated credit frame, which a viewer accepts
+ *  and never answers. */
+async function hasNoViewer({ nc, out, bridge }: LiveSession): Promise<boolean> {
+  try {
+    await nc.request(out, encodeSessionFrame({ t: "credit", ack: bridge.stats().delivered }), { timeout: VIEWER_ANSWER_MS });
+    return false;
+  } catch (e) {
+    return (e as { isNoResponders?(): boolean }).isNoResponders?.() === true;
+  }
 }
 
 export class ManagerSessionPlane {
@@ -186,6 +209,7 @@ export class ManagerSessionPlane {
   readonly #expectedEnd = new Map<string, AttachEndReason>();
   readonly #ledger: SessionLedger;
   readonly #maxSessions: number;
+  #watching = false;
   /** In-flight establishments that have claimed a slot but are not yet live (see {@link claimSlot}). */
   #reserved = 0;
 
@@ -296,9 +320,37 @@ export class ManagerSessionPlane {
     });
     // Occupancy transfers from the reservation to the live map with no `await` between, so the slot
     // is counted exactly once throughout and a concurrent claim can never see it free twice.
-    this.#live.set(sessionId, { bridge, nc, credentialId: cred.id });
+    this.#live.set(sessionId, { bridge, nc, credentialId: cred.id, out: offer.grant.subjects.out });
     slot.release();
+    if (!this.#watching) void this.#endLostViewers();
     return { grant: offer.grant };
+  }
+
+  /**
+   * While every slot is taken, ends the sessions whose viewer is lost. A viewer whose link dies sends no
+   * `close`, and while its terminal is quiet nothing on this side fails either, so its session would hold
+   * the slot for good. Lost means: the broker reported nobody there in two looks in a row, and the
+   * session's connection received nothing in between. With a free slot nobody is asked and nothing ends.
+   */
+  async #endLostViewers(): Promise<void> {
+    this.#watching = true;
+    /** Each session without a viewer at the last look, and what its connection had received by then. */
+    let absent = new Map<LiveSession, number>();
+    while (this.#live.size >= this.#maxSessions) {
+      const found = new Map<LiveSession, number>();
+      await Promise.all([...this.#live.values()].map(async (live) => {
+        // A connection that has closed for good never reaches a viewer again: nothing to ask.
+        if (live.nc.isClosed()) return live.bridge.end("closed");
+        if (!await hasNoViewer(live)) return;
+        const received = live.nc.stats().inMsgs;
+        // One message more than at the last look is the broker's own answer.
+        if (received - 1 === absent.get(live)) live.bridge.end("closed");
+        else found.set(live, received);
+      }));
+      absent = found;
+      await new Promise<void>((resolve) => { setTimeout(resolve, this.#deps.viewerCheckMs ?? VIEWER_CHECK_MS).unref(); });
+    }
+    this.#watching = false;
   }
 
   /**
@@ -403,7 +455,7 @@ export class ManagerSessionPlane {
     if (this.#live.size + this.#reserved >= this.#maxSessions)
       throw new EpEnvelopeError(
         "resource-exhausted",
-        `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise --max-sessions); no session was established and no credential was minted (SPEC 13.6)`,
+        `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise --max-sessions, or try again in a minute: a session that has lost its viewer ends by then); no session was established and no credential was minted (SPEC 13.6)`,
       );
     this.#reserved++;
     let released = false;

@@ -16,7 +16,8 @@
  * Proven: establishAttach mints+redeems+serves atomically; the ledger row lands `active` (the
  * one-use durable record); a foreign presenter is refused; the ready→backlog reconstruction
  * handshake replays the pty screen; duplex byte flow through the echo child; endForTarget surfaces a
- * DISTINCT end reason to the client; a re-establish after target-despawn is a fresh session.
+ * DISTINCT end reason to the client; a re-establish after target-despawn is a fresh session; while
+ * every slot is taken, a session whose viewer is lost ends, and no other.
  */
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -35,7 +36,9 @@ import {
   sessionLedgerKey,
   sessionLedgerKeyAt,
   SESSION_GRANT_MAX_TTL_MS,
+  encodeSessionFrame,
   type AnchorResolver,
+  type SessionGrant,
   type SignerAnchor,
 } from "@cotal-ai/core";
 import { createRuntime } from "../src/index.js";
@@ -334,6 +337,121 @@ const rowStates = await Promise.all(sessionIds.map(async (id) => {
 c("EVERY session ledger row reached a terminal state", rowStates.every((st) => ["closed", "expired", "superseded", "retired"].includes(st)), rowStates);
 
 h2.stop({ graceful: false });
+
+// ---------------------------------------------------------------------------------------------
+// A viewer that is lost sends no `close`, and a quiet terminal gives neither side anything to fail on.
+console.log("K. while every slot is taken, a session whose viewer is lost ends");
+const CHECK_MS = 500;
+const planeK = new ManagerSessionPlane({
+  space: SPACE, serving: SERVING, signer: { keyId: "sk1", keyPair: signer }, resolveAnchor,
+  ledgerKv, ttlMs: 60_000, window: 16, maxSessions: 2, viewerCheckMs: CHECK_MS,
+  servingCredential: openMeshServing,
+});
+// It prints nothing until something is typed, so the terminal is quiet.
+const quiet = createRuntime("pty", "mesh-plane-quiet").spawn("quiet", ECHO_CHILD, process.cwd());
+const QUIET = { name: "quiet", lifecycleUid: "q".repeat(26) };
+/** One session, its serving connection, and how often the broker was asked about its viewer. */
+const opens = async () => {
+  const { grant } = await planeK.establishAttach({ ...CALLER, uid: "k".repeat(26) }, QUIET, quiet.attach());
+  const serving = opened.at(-1)!, request = serving.request.bind(serving);
+  const s = { grant, serving, asked: 0, answered: 0 };
+  serving.request = async (...args) => { s.asked++; try { return await request(...args); } finally { s.answered++; } };
+  return s;
+};
+type Opened = Awaited<ReturnType<typeof opens>>;
+const stateOf = async ({ grant }: Opened): Promise<string> => {
+  const e = await ledgerKv.get(sessionLedgerKeyAt(SERVING.instanceId, grant.sessionId));
+  return e && e.operation === "PUT" ? (JSON.parse(new TextDecoder().decode(e.value)) as { state: string }).state : "missing";
+};
+const within = async (ms: number, cond: () => boolean | Promise<boolean>): Promise<boolean> => {
+  for (const end = performance.now() + ms; performance.now() < end; await wait(20)) if (await cond()) return true;
+  return false;
+};
+const closes = (s: Opened): Promise<boolean> => within(20_000, async () => await stateOf(s) === "closed");
+/** A viewer that only listens, until it is told to type. */
+const view = async (grant: SessionGrant) => {
+  const nc = await connect({ servers: `nats://127.0.0.1:${PORT}` });
+  const seen: { end?: string; output: string } = { output: "" };
+  const rail = openSessionRail({ nc, grant, role: "caller", idleCreditMs: 0, onData: (data) => {
+    const p = decodeTerminalFrame(data);
+    if (p.k === "end") seen.end = p.reason;
+    if (p.k === "data") seen.output += Buffer.from(p.b, "base64").toString("utf8");
+  } });
+  await nc.flush();
+  const echoes = (line: string): Promise<boolean> => {
+    rail.send({ k: "ready" } satisfies TerminalFrame);
+    rail.send(encodeTerminalData(Buffer.from(`${line}\n`, "utf8")));
+    return until(() => seen.output.includes(line));
+  };
+  return { seen, echoes, lose: () => nc.close() };
+};
+
+{
+  const a = await opens();
+  await wait(4 * CHECK_MS);
+  c("with a free slot nobody is asked, and a session without a viewer stays", a.asked === 0 && await stateOf(a) === "active", { asked: a.asked, state: await stateOf(a) });
+  const b = await opens(), full = performance.now();
+  const refusal = await planeK.establishAttach({ ...CALLER, uid: "k".repeat(26) }, QUIET, quiet.attach()).catch((e: Error & { code?: string }) => e);
+  c("an attach on a full plane is refused at once, and says when to try again", (refusal as { code?: string }).code === "resource-exhausted" && /try again in a minute/.test((refusal as Error).message) && performance.now() - full < CHECK_MS, refusal);
+  c("one look that finds nobody ends no session", await within(5_000, () => a.answered === 1) && (await wait(CHECK_MS / 2), await stateOf(a) === "active" && await stateOf(b) === "active"), a.answered);
+  const ended = await within(10_000, () => planeK.liveSessions === 0), after = performance.now() - full;
+  c("the second one in a row ends both", ended && after >= CHECK_MS && a.answered >= 2, { ended, after, looks: a.answered });
+  c("their rows say `closed`, their connections close, and the agent keeps running", await closes(a) && await closes(b) && await until(() => a.serving.isClosed() && b.serving.isClosed()) && quiet.status() === "running", quiet.status());
+}
+{
+  // Two sessions, so the plane is full; the first viewer types nothing for the whole time.
+  const a = await opens(), viewer = await view(a.grant);
+  const b = await opens();
+  c("the session without a viewer ends", await closes(b));
+  const next = await opens();
+  c("…and its slot goes to the next attach, whose lost viewer is found as well", await closes(next));
+  c("a viewer that is there and quiet was asked about each time and keeps its session, which still works in both directions",
+    a.asked >= 4 && await stateOf(a) === "active" && await viewer.echoes("STILL-HERE") && viewer.seen.end === undefined, { asked: a.asked, a: await stateOf(a), end: viewer.seen.end });
+  await viewer.lose();
+  await planeK.drain("closed");
+}
+{
+  const other = await opens(), stays = await view(other.grant);
+  const a = await opens();
+  c("fixture: the broker has reported nobody once", await within(5_000, () => a.answered === 1));
+  const back = await view(a.grant), seenBefore = a.asked;
+  c("fixture: the viewer is back for a look", await within(10_000, () => a.answered > seenBefore));
+  await back.lose();
+  const left = performance.now(), before = a.asked;
+  c("after a viewer was back, its next loss is counted from the start", await closes(a) && performance.now() - left >= CHECK_MS && a.asked - before >= 2 && back.seen.end === undefined, { ms: performance.now() - left, asked: a.asked - before });
+  await stays.lose();
+  await planeK.drain("closed");
+}
+{
+  // It listens to nothing here, so only what it sends can show that it is alive.
+  const other = await opens(), stays = await view(other.grant);
+  const a = await opens(), sender = await connect({ servers: `nats://127.0.0.1:${PORT}` });
+  const beat = setInterval(() => sender.publish(a.grant.subjects.in, encodeSessionFrame({ t: "credit", ack: 0 })), CHECK_MS / 5);
+  c("fixture: the broker reported nobody in four looks", await within(20_000, () => a.answered >= 4));
+  c("a single credit frame between two looks keeps a session", await stateOf(a) === "active" && planeK.liveSessions === 2, await stateOf(a));
+  clearInterval(beat);
+  c("…and without one it ends", await closes(a));
+  await sender.close();
+  await stays.lose();
+  await planeK.drain("closed");
+}
+{
+  const a = await opens(), b = await opens();
+  a.serving.request = async () => { a.asked++; throw new Error("no answer"); };
+  c("a session about which the broker says nothing stays", await closes(b) && await within(5_000, () => a.asked >= 2) && await stateOf(a) === "active", { asked: a.asked, a: await stateOf(a) });
+  await a.serving.close();
+  const next = await opens(), viewer = await view(next.grant);
+  c("a session whose own connection has closed for good ends", await closes(a) && await stateOf(next) === "active", await stateOf(a));
+  await viewer.lose();
+  await planeK.drain("closed");
+}
+{
+  const a = await opens(), b = await opens();
+  c("fixture: both sessions were found lost and are ending", await within(5_000, () => a.answered >= 2) && (await wait(100), planeK.liveSessions === 2), planeK.liveSessions);
+  await planeK.drain("manager-restart");
+  c("a stop waits for sessions that are ending", await stateOf(a) === "closed" && await stateOf(b) === "closed" && a.serving.isClosed() && b.serving.isClosed(), [await stateOf(a), await stateOf(b)]);
+}
+quiet.stop({ graceful: false });
 await ncPlane.close();
 
 console.log(`\nmesh-attach-plane 6b: ${ok} passed, ${fail} failed`);
