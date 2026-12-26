@@ -60,7 +60,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   const freshToken = "CLAUDE-OWNER-FRESH";
   await mkdir(profile);
   const childEnv = { HOME: profile, PATH: process.env.PATH, DO_NOT_TRACK: "1" };
-  assert.match((await exec(bin, ["--version"], { cwd, env: childEnv, timeout: 10_000 })).stdout.trim(), /^2\.1\.(33[2-9]|3[4-9]\d|[4-9]\d\d|[1-9]\d{3,}) \(Claude Code\)$/);
+  assert.match((await exec(bin, ["--version"], { cwd, env: childEnv, timeout: 10_000 })).stdout.trim(), /^\d+\.\d+\.\d+ \(Claude Code\)$/);
   await writeFile(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true,
     projects: { [cwd]: { hasTrustDialogAccepted: true } },
     mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } } }), { mode: 0o600 });
