@@ -22,6 +22,7 @@ commands.allow = [
   "move_to_applications",
   "open_browser",
   "open_codex_recovery",
+  "open_developer_settings",
   "open_installed_app",
   "pin_to_taskbar",
   "prepare_command_line",

@@ -25,11 +25,12 @@ import { discardLaunchArtifacts, type LaunchOpts } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { codexConnector } from "../src/index.js";
 import { codexSeatHome } from "../src/session.js";
-import { linkSignIn, operatorCodexHome, signInLinkRefusal } from "../src/sign-in-link.js";
+import { linkSignIn, operatorCodexHome, signInLinkObstacle, signInLinkRefusal } from "../src/sign-in-link.js";
 
 const { check, finish } = createSuite();
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-sign-in-link-")));
 const REFUSAL = "Codex agents can't run on this computer yet. Windows doesn't let this account make the link they need for the sign-in. It allows that when Developer Mode is on, a setting for the whole computer that an administrator can change in Windows Settings.";
+const UNCLEAR = "Cotal couldn't check whether Windows lets Codex agents use your sign-in. The next agent you start shows it.";
 const FULL = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
 
 type Answer = string | undefined;
@@ -81,30 +82,33 @@ process.env.CODEX_HOME = signedIn;
 const launch: LaunchOpts = { space: "s", name: "n", workspaceRoot: workspace, events: false };
 
 try {
-  const cases: [string, Says, boolean][] = [
-    ["Developer Mode on", { ...REFUSES, key: ON }, false],
-    ["Developer Mode off", REFUSES, true],
-    ["Developer Mode off, an account that holds the right", { ...REFUSES, rights: HOLDS }, false],
-    ["a key with other values only", { ...REFUSES, key: mode("AllowAllTrustedApps    REG_DWORD    0x1") }, true],
-    ["a key without any value, which Windows answers with an empty line", { ...REFUSES, key: "\r\n" }, true],
-    ["an empty answer for a key that isn't listed", { key: "\r\n", parent: NO_KEY, rights: ORDINARY }, false],
-    ["an empty answer, and none about the key above it", { key: "\r\n", rights: ORDINARY }, false],
-    ["an answer that doesn't name the key", { ...REFUSES, key: "\r\n    AllowDevelopmentWithoutDevLicense    REG_DWORD    0x0\r\n" }, false],
-    ["a computer that never had the key", { parent: NO_KEY, rights: ORDINARY }, true],
-    ["a value above that ends like the key", { parent: NO_KEY.replace("C:\\Program Files", "C:\\x\\AppModelUnlock"), rights: ORDINARY }, true],
-    ["an empty answer about the key above it", { parent: "\r\n", rights: ORDINARY }, false],
-    ["a key that is there and can't be read", { parent: WITH_KEY, rights: ORDINARY }, false],
-    ["no answer about the setting at all", { rights: ORDINARY }, false],
-    ["a setting of another kind", { ...REFUSES, key: mode("AllowDevelopmentWithoutDevLicense    REG_SZ    no") }, false],
-    ["no answer about the rights", { ...REFUSES, rights: undefined }, false],
-    ["an empty list of rights", { ...REFUSES, rights: "\r\n" }, false],
-    ["a list of rights that stops within a line", { ...REFUSES, rights: `"SeChangeNotifyPrivilege",` }, false],
-    ["a list of rights with a line that is none", { ...REFUSES, rights: `${ORDINARY}"SeCreateSymb` }, false],
-    ["the right's name in another right's description", { ...REFUSES, rights: `${ORDINARY}"SeShutdownPrivilege","not SeCreateSymbolicLinkPrivilege","Disabled"\r\n` }, true],
+  const cases: [string, Says, "refused" | "allowed" | "unclear"][] = [
+    ["Developer Mode on", { ...REFUSES, key: ON }, "allowed"],
+    ["Developer Mode off", REFUSES, "refused"],
+    ["Developer Mode off, an account that holds the right", { ...REFUSES, rights: HOLDS }, "allowed"],
+    ["a key with other values only", { ...REFUSES, key: mode("AllowAllTrustedApps    REG_DWORD    0x1") }, "refused"],
+    ["a key without any value, which Windows answers with an empty line", { ...REFUSES, key: "\r\n" }, "refused"],
+    ["an empty answer for a key that isn't listed", { key: "\r\n", parent: NO_KEY, rights: ORDINARY }, "unclear"],
+    ["an empty answer, and none about the key above it", { key: "\r\n", rights: ORDINARY }, "unclear"],
+    ["an answer that doesn't name the key", { ...REFUSES, key: "\r\n    AllowDevelopmentWithoutDevLicense    REG_DWORD    0x0\r\n" }, "unclear"],
+    ["a computer that never had the key", { parent: NO_KEY, rights: ORDINARY }, "refused"],
+    ["a value above that ends like the key", { parent: NO_KEY.replace("C:\\Program Files", "C:\\x\\AppModelUnlock"), rights: ORDINARY }, "refused"],
+    ["an empty answer about the key above it", { parent: "\r\n", rights: ORDINARY }, "unclear"],
+    ["a key that is there and can't be read", { parent: WITH_KEY, rights: ORDINARY }, "unclear"],
+    ["no answer about the setting at all", { rights: ORDINARY }, "unclear"],
+    ["a setting of another kind", { ...REFUSES, key: mode("AllowDevelopmentWithoutDevLicense    REG_SZ    no") }, "unclear"],
+    ["no answer about the rights", { ...REFUSES, rights: undefined }, "unclear"],
+    ["an empty list of rights", { ...REFUSES, rights: "\r\n" }, "unclear"],
+    ["a list of rights that stops within a line", { ...REFUSES, rights: `"SeChangeNotifyPrivilege",` }, "unclear"],
+    ["a list of rights with a line that is none", { ...REFUSES, rights: `${ORDINARY}"SeCreateSymb` }, "unclear"],
+    ["the right's name in another right's description", { ...REFUSES, rights: `${ORDINARY}"SeShutdownPrivilege","not SeCreateSymbolicLinkPrivilege","Disabled"\r\n` }, "refused"],
+    ["no answer about the setting, and an account that holds the right", { rights: HOLDS }, "allowed"],
   ];
-  for (const [name, says, refused] of cases) {
-    const got = onWindows(says, signInLinkRefusal);
-    check(`${name}: ${refused ? "refused" : "not refused"}`, got === (refused ? REFUSAL : undefined), got);
+  const OBSTACLES = { refused: { reason: REFUSAL, setting: "windows-developer-mode" }, allowed: undefined, unclear: { reason: UNCLEAR } };
+  for (const [name, says, meant] of cases) {
+    const got = onWindows(says, signInLinkRefusal), shown = onWindows(says, () => codexConnector.launchObstacle!());
+    check(`${name}: ${meant === "refused" ? "refused" : "not refused"}`, got === (meant === "refused" ? REFUSAL : undefined), got);
+    check(`${name}: an app shows ${meant === "refused" ? "the setting" : meant === "allowed" ? "nothing" : "that it isn't clear"}`, JSON.stringify(shown) === JSON.stringify(OBSTACLES[meant]), shown);
   }
   onWindows({ parent: NO_KEY, rights: ORDINARY }, signInLinkRefusal);
   check("it only reads, with Windows' own programs", asked.join("\n") === [`C:\\Windows\\System32\\reg.exe query ${FULL}\\AppModelUnlock`, `C:\\Windows\\System32\\reg.exe query ${FULL}`, "C:\\Windows\\System32\\whoami.exe /priv /fo csv /nh"].join("\n"), asked);
@@ -119,6 +123,7 @@ try {
 
   const signedOut = process.env.CODEX_HOME = folder("signed-out");
   check("without a sign-in there is no link to refuse, and nothing is asked", onWindows(REFUSES, signInLinkRefusal) === undefined && asked.length === 0);
+  check("and nothing to show", onWindows(REFUSES, signInLinkObstacle) === undefined && asked.length === 0);
   const built = codexConnector.buildLaunch(launch);
   check("the launch passes that folder on as it is written", built.env?.CODEX_HOME === signedOut && operatorCodexHome() === signedOut);
   discardLaunchArtifacts(built.artifacts);
@@ -129,6 +134,7 @@ try {
     for (const [name, home] of [["a relative CODEX_HOME", "signed-in"], ["a CODEX_HOME that is an agent's own folder", agentsOwn], ...(process.platform === "win32" ? [["a CODEX_HOME that names no drive", signedIn.slice(2)]] : [])] as [string, string][]) {
       process.env.CODEX_HOME = home;
       check(`${name} is left to the launch, and nothing is asked`, existsSync(join(operatorCodexHome(), "auth.json")) && onWindows(REFUSES, signInLinkRefusal) === undefined && asked.length === 0);
+      check(`${name} is shown as unclear, unless Windows allows every link`, onWindows(REFUSES, signInLinkObstacle)?.reason === UNCLEAR && onWindows({ ...REFUSES, key: ON }, signInLinkObstacle) === undefined);
     }
   } finally { process.chdir(cwd); process.env.CODEX_HOME = signedOut; }
   const empty = folder("agent-signed-out");
@@ -143,6 +149,7 @@ try {
     symlinkSync("auth.json", join(loop, "auth.json"));
     const unread = thrown(() => linkSignIn(operatorCodexHome(), empty));
     check("a sign-in that can't be looked at is not called missing", onWindows(REFUSES, signInLinkRefusal) === undefined && asked.length === 0 && !!unread?.message.startsWith("Cotal can't tell whether you are signed in to Codex: ELOOP"), unread?.message);
+    check("and an app shows that it isn't clear", onWindows(REFUSES, signInLinkObstacle)?.reason === UNCLEAR && asked.length === 0);
   }
   process.env.CODEX_HOME = signedIn;
 
@@ -159,6 +166,7 @@ try {
   const tried = thrown(() => symlinkSync(join(signedIn, "auth.json"), join(root, "try"))) as NodeJS.ErrnoException | undefined;
   const denied = process.platform === "win32" && tried?.code === "EPERM";
   check(`the check agrees with this computer, where a link ${tried ? `fails with ${tried.code}` : "works"}`, signInLinkRefusal() === (denied ? REFUSAL : undefined));
+  if (!tried || denied) check("and so does what an app shows", signInLinkObstacle()?.setting === (denied ? "windows-developer-mode" : undefined));
   const linked = thrown(() => linkSignIn(signedIn, agent));
   if (!tried) check("the agent's folder has a link to the sign-in", !linked && readlinkSync(join(agent, "auth.json")) === join(signedIn, "auth.json") && existsSync(join(agent, "auth.json")));
   else check("the agent's link fails for the same reason", denied ? linked?.message === REFUSAL : !!linked?.message.includes(`own Codex folder: ${tried.code}:`), linked?.message);

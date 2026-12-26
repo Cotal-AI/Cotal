@@ -50,6 +50,13 @@ test("what finished is worked out from what is known now", () => {
     [[codex, { did: "signed in", found: true }, { management: "other-copy", owner: { kind: "cli" } }], "Codex is signed in."],
     [[codex, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in. Your spaces can use it once the running agents finish."],
     [[codex, { did: "signed in" }, { management: "other-copy", owner: { kind: "cli" } }], "Codex is signed in."],
+    // Something is in the way of its agents, for sure or maybe, so nothing is promised.
+    ...[{ reason: "x", setting: "windows-developer-mode" as const }, { reason: "x" }].flatMap(obstacle => [
+      [[{ ...codex, obstacle }, { did: "signed in" }, { management: "local" }], "Codex is signed in."],
+      [[{ ...codex, obstacle }, { did: "signed in", found: true, pathAdded: "your user PATH" }, service], "Codex is signed in. Cotal added its folder to PATH in your user PATH."],
+      [[{ ...codex, obstacle }, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in."],
+      [[{ ...codex, obstacle }, { did: "chats" }, service], "Codex is set up for your chats."],
+    ] as [Parameters<typeof finishedMessage>, string][]),
     [[codex, { did: "chats" }, service], "Codex is set up for your chats."],
     [[codex, { did: "chats", space: "Acme" }, service], "Codex is set up for your chats. Open a new chat to see whether it reaches Acme."],
   ];
@@ -99,6 +106,20 @@ test("an app whose agents can't start on this system offers nothing, installed o
     assert.deepEqual(appStatus(row, "win32"), { tone: "off", text });
   assert.equal(appStatus({ ...jcode, unmanaged: undefined }, "win32").action?.kind, "install", "control");
   assert.equal(suggestedApp([jcode, hermes]), undefined, "and it is never the one to begin with");
+});
+
+test("a sign-in that its agents can't use isn't ready, and neither is one that nobody could check", () => {
+  const certain = { reason: "Windows doesn't let this account make the link.", setting: "windows-developer-mode" } as const, unclear = { reason: "Cotal couldn't check it." };
+  for (const [state, obstacle, tone, action] of [
+    ["signed-in", certain, "warn", undefined], ["signed-in", unclear, "installed", undefined], ["signed-in", undefined, "ready", undefined],
+    ["installed", certain, "warn", undefined], ["installed", unclear, "installed", undefined],
+    ["signed-out", certain, "warn", "sign-in"], ["auth-unknown", unclear, "warn", "check"],
+  ] as const) {
+    const shown = appStatus(app("codex", state, obstacle ? { obstacle } : {}), "win32");
+    assert.deepEqual([shown.tone, shown.obstacle, shown.action?.kind], [tone, obstacle, action], `${state} ${JSON.stringify(obstacle)}`);
+  }
+  // Another step comes first there, and it says nothing about starting agents.
+  assert.equal(appStatus(app("codex", "signed-in", { obstacle: certain, pendingCodexUpdate: "C:\\Codex" }), "win32").obstacle, undefined);
 });
 
 test("only Cotal's own Hermes row speaks of uv", () => {

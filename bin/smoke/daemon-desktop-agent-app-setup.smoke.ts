@@ -50,12 +50,12 @@ import { registry } from "@cotal-ai/core";
 const ref = { kind: "connector-setup", name: "fakechat" };
 const offRef = { kind: "connector-setup", name: "offchat" };
 registry.register(
-  { kind: "connector", name: "offchat", requires: ["fakechat-bin"], setup: offRef, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector", name: "offchat", requires: ["fakechat-bin"], setup: offRef, launchObstacle() { throw Error("no answer"); }, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "offchat", requires: ["fakechat-bin"], available: () => false,
     connector: { name: "chats", title: "Set up chats", explain: "Not offered here.", run() { appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ offchat: true }) + "\\n"); return "ran"; } },
     status: () => [{ action: "connector", label: "Chats", state: "off", text: "not supported on this platform" }] });
 registry.register(
-  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, launchObstacle: () => JSON.parse(process.env.CHAT_OBSTACLE ?? "null") ?? undefined, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "fakechat", requires: ["fakechat-bin"],
     // The window between the handler's one resolution and building the run's input: the daemon asks available() there, so removing the
     // space's record here is what a second lookup would see. Only the fixture's own variable and an existing file trigger it.
@@ -127,6 +127,15 @@ try {
   check(rows.find(item => item.name === "fakechat")?.install === undefined, "another connector recorded without an installer offers none");
   await request({ op: "agent-apps", refresh: true });
   check(ran().length === 0, "a refreshed list never runs the provider");
+  // What the connector says is in the way of its agents here. Only a setting that the app knows makes it certain.
+  const said = "A setting is in the way.", standsIn = (apps: unknown) => Object.fromEntries((apps as Array<{ name: string; obstacle?: unknown }>).map(({ name, obstacle }) => [name, obstacle]));
+  check(standsIn(rows).fakechat === undefined && standsIn(rows).offchat === undefined, `an app whose connector knows of nothing, or can't say, lists nothing: ${JSON.stringify(standsIn(rows))}`);
+  for (const [given, shown] of [[{ reason: said, setting: "windows-developer-mode" }, { reason: said, setting: "windows-developer-mode" }], [{ reason: said }, { reason: said }], [{ reason: said, setting: "another", url: "https://x.example" }, { reason: said }], [{ setting: "windows-developer-mode" }, undefined]]) {
+    env = { ...baseEnvWithService(), CHAT_OBSTACLE: JSON.stringify(given) };
+    const obstacle = standsIn(last(await request({ op: "agent-apps" })).result?.apps).fakechat;
+    check(JSON.stringify(obstacle) === JSON.stringify(shown), `the list carries what the connector says is in the way (${Object.keys(given!).join(", ")}): ${JSON.stringify(obstacle)}`);
+  }
+  env = baseEnvWithService();
 
   const setup = last(await request({ op: "agent-app-setup", name: "fakechat" }));
   check(setup.ok, `agent-app-setup answers ok: ${JSON.stringify(setup)}`);
