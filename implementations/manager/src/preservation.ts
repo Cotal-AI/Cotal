@@ -133,6 +133,8 @@ export interface PreservationDeps {
   /** {@link resumesRefusedFullAccess}. */
   resumesRefusedFullAccess: (entries: readonly ManagerResumeAgent[]) => Promise<ReadonlyMap<string, string>>;
   runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
+  /** {@link ManagedStaticLifecycle.startupRecovery}. */
+  startupRecovery: () => Promise<void> | undefined;
   stopHandle: (...args: Parameters<Manager["stopHandle"]>) => ReturnType<Manager["stopHandle"]>;
   validateRetainedAuthority: (...args: Parameters<Manager["validateRetainedAuthority"]>) => ReturnType<Manager["validateRetainedAuthority"]>;
   watchExit: (...args: Parameters<Manager["watchExit"]>) => ReturnType<Manager["watchExit"]>;
@@ -176,6 +178,7 @@ export function preservationDeps(m: Manager): PreservationDeps {
     resumeEntryOf: (...args) => m["resumeEntryOf"](...args),
     resumesRefusedFullAccess: (entries) => resumesRefusedFullAccess(m, entries),
     runtimeFor: (...args) => m["runtimeFor"](...args),
+    startupRecovery: () => m["staticLifecycle"].startupRecovery,
     stopHandle: (...args) => m["stopHandle"](...args),
     validateRetainedAuthority: (...args) => m["validateRetainedAuthority"](...args),
     watchExit: (...args) => m["watchExit"](...args),
@@ -213,6 +216,8 @@ export class Preservation {
   /** The last normal stop's release report. Read it in the same tick as the awaited releaseManagedAgents
    *  call, since the next release replaces it. */
   lastRelease: ReleaseReport | undefined;
+  /** The attempts whose fence waits for the startup sweep. An aborted one is taken out. */
+  private readonly waitingForRecovery = new Map<string, Promise<ManagerPreservationPlan>>();
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PreservationDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "seatStop">) {
     if (deps.owner) managerPreservation.set(deps.owner, this);
@@ -314,6 +319,8 @@ export class Preservation {
     if (this.maintenanceState === "preserved" && this.preservationInventory)
       return Promise.resolve({ ok: true, attemptId, state: "preserved", inventory: this.preservationInventory, failures: [] });
     if (this.preparationTask) return this.preparationTask;
+    const recovery = this.deps.startupRecovery();
+    if (recovery && this.maintenanceState === "active") return this.prepareAfterRecovery(recovery, attemptId, acceptsWideResume);
     if (this.maintenanceState === "active") {
       // The fence lands before any await. Accepted work has already incremented lifecycleInFlight.
       this.maintenanceState = "preserving";
@@ -333,6 +340,25 @@ export class Preservation {
     });
     this.preparationTask = wrapped;
     return wrapped;
+  }
+
+  /** The fence refuses every start, and the startup sweep retires a seat it could not start. So the fence
+   * waits until the sweep has brought back the seats a crashed manager left. If the sweep ends before that,
+   * the waiting attempt is refused with the fence still open: its plan would miss seats without a word. A
+   * later attempt does not wait and saves the seats this manager has. */
+  private prepareAfterRecovery(recovery: Promise<void>, attemptId: string, acceptsWideResume: boolean): Promise<ManagerPreservationPlan> {
+    const earlier = this.waitingForRecovery.get(attemptId);
+    if (earlier) return earlier;
+    const waiting: Promise<ManagerPreservationPlan> = recovery.then(() => {
+      if (this.waitingForRecovery.get(attemptId) !== waiting) throw new Error(`preservation attempt ${attemptId} was abandoned before preparation completed`);
+      this.waitingForRecovery.delete(attemptId);
+      return this.preparePreservation(attemptId, acceptsWideResume);
+    }, (error) => {
+      if (this.waitingForRecovery.get(attemptId) === waiting) this.waitingForRecovery.delete(attemptId);
+      throw new Error(`this manager did not bring back every agent the previous one left (${rejectionText(error)}), so it cannot save them all. It stopped none of them.`);
+    });
+    this.waitingForRecovery.set(attemptId, waiting);
+    return waiting;
   }
 
   private assertPreservationGeneration(attemptId: string, generation: number): void {
@@ -449,6 +475,7 @@ export class Preservation {
    * irreversible and remains fenced until the coordinator records failure/recourse. */
   abortPreservation(attemptId: string): void {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
+    if (this.waitingForRecovery.delete(attemptId)) return;
     if (this.preservationAttemptId !== attemptId)
       throw new Error(`preservation attempt ${attemptId} is not the active manager attempt`);
     if (this.preparationTask || this.lifecycleInFlight > 0)

@@ -34,7 +34,7 @@ import { restoreSeatCheckpoints } from "../../cli/src/lib/seat-restore.js";
 import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js";
 import { resolveUpMaxAgents } from "../../cli/src/commands/up-args.js";
 import { Manager, type ManagerResumeIdentity, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
-import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatReference, seatRecordPath } from "../src/resume.js";
+import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatReference, seatRecordPath, writeSeatRecord } from "../src/resume.js";
 
 let failures = 0;
 function check(label: string, condition: boolean, extra?: unknown): void {
@@ -201,6 +201,7 @@ function managerWith(
       card: { id: a.userOwner ? a.id : principalKey(DEV_OWNER, a.id).key, name: a.displayName ?? a.name },
       lifecycleUid: a.lifecycleUid,
       status: "idle",
+      ts: Date.now(),
     })),
     waitForPresenceSnapshot: async () => {},
     // The CHAT stream frontier this fake mesh has reached, for the preservation cut to record as
@@ -1681,6 +1682,132 @@ let openInventory: ManagerResumeAgent;
   }];
   const commit = await control(manager, "admin", "commitResume", { attemptId: "commit_wrong_uid" });
   check("commit refuses a wrong-incarnation presence under the reused alias", !commit.ok && /is not exactly present/.test(commit.error ?? ""), commit.error);
+}
+
+// The startup sweep brings back the seats a crashed manager left, one after another. A cut asked for during
+// it waits for every one of them before it closes the fence, so none is retired for the cut.
+{
+  const auth = await createSpaceAuth("preserve-smoke");
+  const instanceId = "m".repeat(26), credsDir = agentCredsDir(root, "preserve-smoke");
+  mkdirSync(credsDir, { recursive: true });
+  const seats = await Promise.all(["crashed-one", "crashed-two"].map(async (name) => {
+    const identity = newIdentity(), lifecycleUid = uidFor(identity.id), path = join(credsDir, `${name}.creds`);
+    writeFileSync(path, await mintCreds(auth, identity, "agent", { lifecycleUid }), { mode: 0o600 });
+    const [base] = retainedSeatInventory("preserve-smoke", root, lifecycleUid, { configPath: personaPath, configSha256: digest(personaPath) }).agents;
+    const agent: ManagerResumeAgent = { ...base!, name, dependencies: [personaPath], identity: { mode: "static", id: identity.id, lifecycleUid, credential: { kind: "file", path, sha256: digest(path) } } };
+    return { name, agent, row: { owner: DEV_OWNER, alias: name, actor: identity.id, lifecycleUid, phase: "active", credentialIds: [], managerInstance: "crashed", ownerInstanceId: instanceId, runtime: { kind: "fake", id: name } } };
+  }));
+  /** A manager whose sweep finds both seats. `pause` runs where a test wants the sweep to wait, and the
+   *  process of `dead` ends as soon as it starts. */
+  const recovering = (pause: { read?: () => Promise<void>; reap?: () => Promise<void>; spawn?: () => Promise<void> }, dead?: string) => {
+    const handles = new Map<string, FakeHandle>(), retired: string[] = [];
+    for (const { agent } of seats) writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [], agent, supervise: { restarts: 3, windowMs: 60_000 } });
+    const manager = managerWith((async (name: string) => {
+      await pause.spawn?.();
+      const handle = fakeHandle(name);
+      handles.set(name, handle);
+      if (name === dead) handle.stop();
+      return handle;
+    }) as unknown as () => AgentHandle);
+    const inner = manager as unknown as {
+      auth: unknown; managerInstanceId: string; runtime: { reapWork?: () => Promise<void> };
+      withProvisioner: (read: (prov: { chatFrontier: () => Promise<number> }) => Promise<unknown>) => Promise<unknown>;
+      staticLifecycle: { readSlotRows: () => Promise<unknown[]>; attemptStaticReconcile: (key: string, item: unknown, row: { alias: string }) => Promise<{ succeeded: boolean }>; reconcileStaticLifecycles: () => Promise<void> };
+    };
+    inner.auth = auth;
+    inner.managerInstanceId = instanceId;
+    inner.runtime.reapWork = async () => { await pause.reap?.(); };
+    inner.withProvisioner = (read) => read({ chatFrontier: async () => 4242 });
+    inner.staticLifecycle.readSlotRows = async () => { await pause.read?.(); return seats.map(({ row }) => row); };
+    inner.staticLifecycle.attemptStaticReconcile = async (_key, _item, row) => { retired.push(row.alias); return { succeeded: true }; };
+    return { manager, handles, retired, sweep: () => inner.staticLifecycle.reconcileStaticLifecycles() };
+  };
+  const gate = () => {
+    let open!: () => void, arrived!: () => void;
+    const opened = new Promise<void>((resolve) => { open = resolve; }), reached = new Promise<void>((resolve) => { arrived = resolve; });
+    return { open, reached, wait: () => { arrived(); return opened; } };
+  };
+  const recordKept = (name: string) => existsSync(seatRecordPath(root, "preserve-smoke", name));
+
+  for (const [where, at] of [["the seats are being looked up", "read"], ["the first seat's old work is being ended", "reap"], ["the first seat's process is starting", "spawn"]] as const) {
+    const held = gate(), { manager, handles, retired, sweep } = recovering({ [at]: held.wait });
+    const sweeping = sweep();
+    await held.reached;
+    const preserving = manager.preserveState({ attemptId: `recovering-${at}`, persistInventory: async () => {} });
+    let settled = false;
+    void preserving.then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    check(`a cut waits for the startup recovery while ${where}`, !settled);
+    held.open();
+    await sweeping;
+    const result = await preserving, recorded = result.inventory.agents.map((agent) => agent.name);
+    check("...then records and stops both seats, and retires neither", result.ok && retired.length === 0 && isDeepStrictEqual(recorded, seats.map(({ name }) => name)) &&
+      seats.every(({ name }) => handles.get(name)?.stops === 1 && recordKept(name)), { state: result.state, recorded, retired, stops: seats.map(({ name }) => handles.get(name)?.stops), kept: seats.map(({ name }) => recordKept(name)) });
+  }
+
+  {
+    const held = gate(), { manager, retired, sweep } = recovering({ spawn: held.wait }, "crashed-one");
+    const sweeping = sweep();
+    await held.reached;
+    const preserving = manager.preserveState({ attemptId: "recovering-dead", persistInventory: async () => {} });
+    held.open();
+    await sweeping;
+    const result = await preserving, recorded = result.inventory.agents.map((agent) => agent.name);
+    check("a seat that ends while it starts is retired as without a cut, and the cut records the other one", result.ok && isDeepStrictEqual(retired, ["crashed-one"]) && isDeepStrictEqual(recorded, ["crashed-two"]), { state: result.state, recorded, retired });
+  }
+  {
+    const held = gate(), { manager, handles, retired, sweep } = recovering({ reap: held.wait });
+    const sweeping = sweep();
+    await held.reached;
+    const preparing = manager.preparePreservation("recovering-given-up").then(() => "prepared", (error: Error) => error.message);
+    manager.abortPreservation("recovering-given-up");
+    held.open();
+    await sweeping;
+    const outcome = await preparing, admitted = (manager as unknown as { beginLifecycle: () => (() => void) | undefined }).beginLifecycle();
+    check("a cut given up while it waits never closes the fence, and both seats run on", /was abandoned/.test(outcome) && admitted !== undefined && retired.length === 0 && seats.every(({ name }) => handles.get(name)?.status() === "running"), { outcome, admitted: admitted !== undefined, retired });
+    admitted?.();
+  }
+  for (const [how, reason] of [["its lookup of the seats fails", "no answer"], ["the manager is stopped", "the manager is stopping"]] as const) {
+    const held = gate(), stops = reason !== "no answer";
+    const { manager, sweep } = recovering(stops ? { spawn: held.wait } : { read: async () => { await held.wait(); throw new Error(reason); } });
+    const sweeping = sweep().catch(() => {});
+    await held.reached;
+    const preparing = manager.preparePreservation("recovering-cut-short").then(() => "prepared", (error: Error) => error.message);
+    const stopping = stops ? manager.stop().catch(() => {}) : undefined;
+    held.open();
+    const outcome = await preparing, state = (manager as unknown as { maintenanceState: string }).maintenanceState;
+    check(`a cut is refused, with the fence open, when the startup recovery ends early because ${how}`, outcome.includes(`did not bring back every agent the previous one left (${reason})`) && state === "active", { outcome, state });
+    await Promise.all([sweeping, stopping]);
+  }
+  {
+    const first = gate(), second = gate();
+    let reads = 0;
+    const { manager, sweep } = recovering({ read: async () => { if (++reads > 1) return second.wait(); await first.wait(); throw new Error("no answer"); } });
+    const failing = sweep().catch(() => {});
+    await first.reached;
+    const sweeping = sweep();
+    await second.reached;
+    first.open();
+    await failing;
+    const preserving = manager.preserveState({ attemptId: "recovering-again", persistInventory: async () => {} });
+    let settled = false;
+    void preserving.then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const waited = !settled;
+    second.open();
+    await sweeping;
+    const recorded = (await preserving).inventory.agents.map((agent) => agent.name);
+    check("a cut waits for the later of two recoveries, also after the earlier one failed", waited && isDeepStrictEqual(recorded, seats.map(({ name }) => name)), { waited, recorded });
+  }
+  for (const end of ["complete", "cutShort"] as const) {
+    const { manager } = recovering({});
+    const inner = manager as unknown as { maintenanceState: string; staticLifecycle: { beginStartupRecovery: () => Record<typeof end, (reason?: unknown) => void> } };
+    inner.staticLifecycle.beginStartupRecovery()[end](new Error("no answer"));
+    const preparing = manager.preparePreservation(`recovered-${end}`), state = inner.maintenanceState;
+    check(`a cut right after the recovery ended (${end}) closes the fence at once`, state === "preserving", state);
+    await preparing;
+  }
+  for (const { name } of seats) rmSync(seatRecordPath(root, "preserve-smoke", name), { force: true });
 }
 
 // Static resume validates the credential's embedded nkey against inventory and never mints another.
