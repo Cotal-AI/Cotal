@@ -277,20 +277,19 @@ export class Spaces extends Store<SpacesState> {
   async askRemove(row: Named, failed = false): Promise<void> {
     const { space, label } = row, again = failed || this.get().attempts[space]?.kind === "remove";
     let idle: DisconnectReview | undefined;
-    await this.app.operations.run(spaceKey(space), { label: REMOVAL_QUESTION.checking, failure: `${label} wasn't turned off`, turns: "off" }, async ({ signal }) => {
+    await this.app.operations.run(spaceKey(space), { label: REMOVAL_QUESTION.checking, failure: `${label} wasn't turned off`, turns: "off", again: () => void this.askRemove(row, failed) }, async ({ signal }) => {
       if (again) { const now = await this.reread(space, signal); if (!now || !this.removable(now)) return; }
       const review = await this.disconnectReview(space, signal);
-      // The answer can come after the person took it back.
-      signal.throwIfAborted();
       if (!again && review.agents?.length === 0) idle = review; else this.review(row, review);
     });
     if (idle) await this.takeOff(row, idle);
   }
 
-  /** Which agents stop when this space goes. */
+  /** Which agents stop when this space goes. The answer can come after the person took it back, and then nobody is asked about it. */
   async disconnectReview(space: string, signal?: AbortSignal): Promise<DisconnectReview> {
-    try { return readDisconnectReview(await this.app.bridge.request({ op: "service-disconnect-review", space }, { signal }), space); }
-    catch (error) { throw unknownToService(error) ? new DaemonRefusal("VERSION_MISMATCH", REMOVAL_QUESTION.older) : error; }
+    const answer = await this.app.bridge.request({ op: "service-disconnect-review", space }, { signal }).catch(error => { throw unknownToService(error) ? new DaemonRefusal("VERSION_MISMATCH", REMOVAL_QUESTION.older) : error; });
+    signal?.throwIfAborted();
+    return readDisconnectReview(answer, space);
   }
 
   private review({ space, label }: Named, review: DisconnectReview, lead = REMOVAL_QUESTION.title(label)): void {

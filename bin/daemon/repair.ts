@@ -301,7 +301,7 @@ function agentsUnknown(probe: RepairProbe): boolean {
 
 function runningAgents(rows: readonly HostedAgents[] | null | undefined): NonNullable<RepairStep["agents"]> {
   return (rows ?? []).flatMap(row => row.state === "read"
-    ? row.agents.filter(agent => agent.state === "running").map(agent => ({ space: row.space, name: agent.name, application: APPLICATIONS[agent.application] ?? agent.application }))
+    ? row.agents.filter(agent => agent.state === "running").map(agent => ({ space: row.space, name: agent.name, application: Object.hasOwn(APPLICATIONS, agent.application) ? APPLICATIONS[agent.application]! : agent.application }))
     : []);
 }
 

@@ -73,8 +73,11 @@ export class Accounts extends Store<AccountsState> {
   askSignOut(provider: string, file?: LogoutFile, opened = false): Promise<void> {
     this.clear(provider);
     return this.app.operations.run(accountKey(provider), { label: "Checking what signing out stops…", failure: "Cotal couldn't check what signing out stops" }, async ({ signal }) => {
-      try { this.ask(provider, reviewFor(await this.app.bridge.request(logoutReviewRequest({ provider, localFile: file }), { signal }), { provider, localFile: file }), file, opened ? accessRestored : undefined); }
-      catch (error) {
+      try {
+        const answer = await this.app.bridge.request(logoutReviewRequest({ provider, localFile: file }), { signal });
+        signal.throwIfAborted();
+        this.ask(provider, reviewFor(answer, { provider, localFile: file }), file, opened ? accessRestored : undefined);
+      } catch (error) {
         if (signal.aborted) throw error;
         this.refused(provider, error, file, true, opened ? accessMore : undefined);
       }

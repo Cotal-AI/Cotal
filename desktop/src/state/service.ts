@@ -150,9 +150,11 @@ export class Service extends Store<ServiceState> {
     return this.get().phase === "ready";
   }
 
-  /** Read how things stand now, or refuse while the service doesn't say, so that nothing is done for what was true before. */
+  /** Read how things stand now, or refuse while the service doesn't say, so that nothing is done for what was true before. After Cancel it
+   *  ends there, also when the answer came first. */
   async fresh(signal?: AbortSignal): Promise<void> {
     if (!await this.read({ signal })) throw this.get().error ?? new DaemonRefusal("NOT_RUNNING", "The background service doesn't answer.");
+    signal?.throwIfAborted();
   }
 
   /** A service of another version refuses, and sends its status along. */
@@ -268,7 +270,7 @@ export class Service extends Store<ServiceState> {
 
   /** Look how it is, and who runs it. The page says it. While the service says neither, nobody knows more than before. */
   private check(): Promise<void> {
-    return this.app.operations.run("service", { label: "Checking the background service…", failure: "Cotal couldn't check the background service" }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Checking the background service…", failure: "Cotal couldn't check the background service", look: true }, async ({ signal }) => {
       const ready = await this.read({ signal });
       if (this.looks) await this.look();
       if (!ready && !notRunning(this.get().error)) throw unheard("how this ended");
@@ -310,9 +312,10 @@ export class Service extends Store<ServiceState> {
   /** The button on a stop that didn't finish. It looks whether the service stopped after all, and asks about the agents that run now
    *  where it did not. Only what the service says now counts: while nobody can say, the button looks again. */
   private stopAgain(): Promise<void> {
-    return this.app.operations.run("service", { label: "Checking whether it stopped…", failure: "The background service is still running", again: error => void (uncertain(error) ? this.stopAgain() : this.app.ask("stop")) }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Checking whether it stopped…", failure: "The background service is still running", again: error => void (uncertain(error) ? this.stopAgain() : this.app.ask("stop")), look: true }, async ({ signal }) => {
       const before = this.applied;
       await within(CHECK_MS, this.read({ signal }));
+      signal.throwIfAborted();
       const { phase, error } = this.get();
       if (this.applied === before || phase !== "ready" && !notRunning(error)) throw unheard("whether it stopped");
       if (phase === "ready") this.app.ask("stop");
