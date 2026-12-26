@@ -57,6 +57,7 @@ check("status admits only its closed shape", parseDesktopRequest({ op: "status" 
   const notHere = (["linux", "darwin", "win32"] as const).flatMap(system => (["never", "terminal"] as const).map(limit => down(unmanagedReason("jcode", { [system]: limit }, system)!, "jcode")));
   check("an app whose agents this system can't run is no failure, and none to install", notHere.length === 6
     && notHere.every(connector => withoutAgentApp(host({ connectors: [down(path), connector] })) && agentAppFailure([connector]) === undefined && names(down(path), connector) === "Claude Code")
+    && names(...["jcode", "hermes"].map(agent => down(unmanagedReason(agent, { win32: "never" }, "win32")!, agent))) === "Claude Code, Codex, OpenCode, pi"
     && agentAppFailure([...notHere, down("the manifest is damaged", "(inventory)")]) === "the manifest is damaged");
 }
 {

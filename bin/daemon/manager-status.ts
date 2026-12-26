@@ -28,7 +28,8 @@ export function installableApplications({ connectors = [] }: Pick<HostedManager,
     const missing = / harness needs (.+) on PATH/.exec(reason ?? "");
     return missing ? missing[1]!.split(", ") : agent === "(inventory)" ? [] : [agent];
   }))];
-  return named.length ? named : Object.values(APPLICATIONS);
+  const notHere = connectors.filter(({ reason }) => cannotRunHere(reason)).map(({ agent }) => APPLICATIONS[agent]);
+  return named.length ? named : Object.values(APPLICATIONS).filter(name => !notHere.includes(name));
 }
 
 export function accessUnconfirmed(local: Live | undefined): boolean {

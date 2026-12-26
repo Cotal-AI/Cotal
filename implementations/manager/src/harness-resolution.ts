@@ -125,17 +125,20 @@ export class HarnessResolution {
   /** The harness binaries a managed launch runs, or the refusal naming what is missing. Spawn, resume,
    *  command listing and the model catalog refresh the named connector row first and read its outcome
    *  here, so each path checks once. A connector registered after boot has no inventory row and is
-   *  checked on PATH now. So is one that can't run on this system, for a runtime that starts the agent
-   *  on another computer (`elsewhere`): that one's system is not known here. */
+   *  checked on PATH now. One that can't run on this system is looked for as its row would be, for a
+   *  runtime that starts the agent on another computer (`elsewhere`): that one's system is not known here. */
   launchHarness(connector: ExecutionConnector, elsewhere = false): { binaries?: Readonly<Record<string, string>>; path?: string } | { refusal: string; notInstalled?: true } {
     const inventory = this.parts.connectorInventory;
-    const row = elsewhere && inventory.isUnmanaged(connector.name) ? undefined : inventory.connectorStatuses.find((status) => status.agent === connector.name);
+    const delegated = elsewhere && inventory.isUnmanaged(connector.name);
+    const row = delegated ? undefined : inventory.connectorStatuses.find((status) => status.agent === connector.name);
     if (row?.state === "unavailable")
       return { refusal: row.reason ?? `${connector.name} harness is unavailable`, ...(inventory.isNotInstalled(connector.name) ? { notInstalled: true as const } : {}) };
     // The PATH the row's programs were found on travels with them, from the same inventory read.
-    if (row) return { binaries: row.binaries, ...(inventory.launchPath !== undefined ? { path: inventory.launchPath } : {}) };
-    const { reason, notInstalled } = resolveHarness(connector.name, connector.requires ?? []);
-    return reason ? { refusal: reason, ...(notInstalled ? { notInstalled } : {}) } : {};
+    const path = inventory.launchPath !== undefined ? { path: inventory.launchPath } : {};
+    if (row) return { binaries: row.binaries, ...path };
+    const { binaries, reason, notInstalled } = resolveHarness(connector.name, connector.requires ?? [], undefined, delegated ? inventory.applicationEnv() : process.env);
+    if (reason) return { refusal: reason, ...(notInstalled ? { notInstalled } : {}) };
+    return delegated ? { binaries, ...path } : {};
   }
 
   /** Drop any kept model catalog for a connector whose harness became unavailable. */

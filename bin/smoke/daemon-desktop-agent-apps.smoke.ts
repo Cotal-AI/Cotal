@@ -2322,16 +2322,30 @@ async function standardCells() {
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
   }
-  // Cell 6b: a connector whose agents no Manager can start on this system says so in its row, installed or not. One that names another system doesn't.
+  // Cell 6b: a connector whose agents no Manager can start on this system says so in its row, installed or not, and Cotal doesn't install its app.
+  // One that names another system, or a limit Cotal doesn't know, is like any other.
   {
     const limited = isolated("limits"), manifest = join(limited.dir, "config", "cotal", "extensions", "extensions.json");
-    const limits = { never: { [process.platform]: "never" }, terminal: { [process.platform]: "terminal" }, elsewhere: { win32: "never" }, none: undefined };
+    const limits = { never: { [process.platform]: "never" }, terminal: { [process.platform]: "terminal" }, elsewhere: { win32: "never" }, odd: { [process.platform]: "false" }, none: undefined };
+    const from = { script: "https://limits.invalid/install", shell: "sh", binDir: "~/.local/bin" }, second = join(limited.dir, "second");
     mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
     writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "@elsewhere/limits", version: "1.0.0", spec: "file:/work/limits", commands: [], provides: Object.keys(limits).map(name => ({ kind: "connector", name })),
-      connectors: Object.entries(limits).map(([name, unmanagedOn]) => ({ name, requires: [name], eventPlane: false, ...(unmanagedOn ? { unmanagedOn } : {}) })) }] }), { mode: 0o600 });
-    writeFileSync(join(limited.dir, "native", "terminal"), "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
+      connectors: Object.entries(limits).map(([name, unmanagedOn]) => ({ name, requires: [name], eventPlane: false, install: { title: name, maker: name, installers: { linux: from, darwin: from } }, ...(unmanagedOn ? { unmanagedOn } : {}) })) }] }), { mode: 0o600 });
+    mkdirSync(second, { mode: 0o700 });
+    for (const program of [join(limited.dir, "native", "terminal"), join(second, "elsewhere")]) writeFileSync(program, "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
+    for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(limited.home, profile), `export PATH="${second}:${limited.env.PATH}"\n`, { mode: 0o600 });
     const rows = appsOf(await request(limited, { op: "agent-apps" }));
-    assert.deepEqual(rows.map(({ name, state, unmanaged }) => [name, state, unmanaged]).sort(), [["elsewhere", "missing", undefined], ["never", "missing", "never"], ["none", "missing", undefined], ["terminal", "installed", "terminal"]]); checks++;
+    assert.deepEqual(rows.map(({ name, state, unmanaged, install }) => [name, state, unmanaged, install?.source]).sort(), [["elsewhere", "installed", undefined, "limits.invalid"], ["never", "missing", "never", undefined],
+      ["none", "missing", undefined, "limits.invalid"], ["odd", "missing", undefined, "limits.invalid"], ["terminal", "installed", "terminal", undefined]]); checks++;
+    const refused = resultOf(await request(limited, { op: "agent-app-install", name: "never" }));
+    check(refused.ok === false && refused.error?.code === "UNSUPPORTED" && !existsSync(limited.env.CURL_CALLS!), `an app whose agents can't start here is not installed: ${JSON.stringify(refused)}`);
+    // The service's own PATH has neither program. Only the app whose agents can start here is a reason to start the service again.
+    const saved = Object.fromEntries(["HOME", "XDG_CONFIG_HOME", "PATH"].map(name => [name, process.env[name]]));
+    Object.assign(process.env, { HOME: limited.home, XDG_CONFIG_HOME: limited.env.XDG_CONFIG_HOME, PATH: sys });
+    try {
+      const looked = await agentAppRequest({ op: "agent-apps", refresh: true }, "service", () => {});
+      check("apps" in looked && looked.apps.find(app => app.name === "terminal")?.state === "installed" && JSON.stringify(looked.serviceAppDirs) === JSON.stringify([second]), `the service takes up only an app it can use: ${JSON.stringify(looked)}`);
+    } finally { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; }
   }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {

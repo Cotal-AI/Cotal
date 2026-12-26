@@ -1,7 +1,7 @@
 import { delimiter, isAbsolute } from "node:path";
 import { globalConfigPath, oneLine, readCotalConfigFile, registry, rejectionText } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
-import { extensionConnectors, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
+import { extensionConnectors, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS, unmanagedLimit } from "@cotal-ai/workspace";
 import { prepareExecutionConnector } from "./execution-connector.js";
 import { resolveHarness } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
@@ -13,7 +13,7 @@ const SYSTEMS: Partial<Record<NodeJS.Platform, string>> = { darwin: "macOS", lin
 /** Why no Manager on this system can start the type, or undefined when one can. The background service and the window know these two
  *  sentences (`cannotRunHere` in bin/daemon/account-state.ts): there is nothing to install or to put right. */
 export function unmanagedReason(name: string, on: Connector["unmanagedOn"], platform: NodeJS.Platform = process.platform): string | undefined {
-  const limit = platform === "win32" || platform === "darwin" || platform === "linux" ? on?.[platform] : undefined;
+  const limit = unmanagedLimit({ unmanagedOn: on }, platform);
   if (!limit) return undefined;
   return limit === "terminal" ? `on ${SYSTEMS[platform]}, ${name} agents run only in a terminal you start them in` : `Cotal can't run ${name} agents on ${SYSTEMS[platform]}`;
 }
@@ -168,7 +168,7 @@ export class ConnectorInventory {
     }
   }
 
-  private applicationEnv(): NodeJS.ProcessEnv {
+  applicationEnv(): NodeJS.ProcessEnv {
     return this.applicationPath === undefined ? process.env : { ...process.env, PATH: this.applicationPath };
   }
 
