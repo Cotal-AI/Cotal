@@ -57,7 +57,8 @@ runs and this computer doesn't allow Full access. The choice can still change af
 - **Before the agents come back:** the stop goes on. When you start the space again, none of the kept
   agents starts, also those that don't need Full access, until you choose **Allowed** and start the
   space again.
-- **While they come back:** the agents that already started keep running, and the others don't start.
+- **While they come back:** the agents that already started keep running. The next agent that needs
+  Full access is refused, and the remaining agents are not started.
 
 If the Manager restarts between the plan and the stop, it reads the choice again.
 
