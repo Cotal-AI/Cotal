@@ -89,7 +89,7 @@ import { askSpawnPlace, managerRosterHint } from "../lib/manager-choice.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { listDeclaredChannels, listDeclaredRoles, listPersonaNames } from "../lib/personas.js";
 import { personaCatalog, unreadablePersona } from "../lib/persona-files.js";
-import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, missingConnector, missingHarnessExecutables, missingPersona, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
+import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, harnessPrograms, missingConnector, missingPersona, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
 import { writeDefaultPersonaForLaunch } from "../lib/default-persona.js";
 import { spawnLaunchPreview } from "./spawn-preview.js";
 import { protectedCredentialReference, readLocalRecordSource } from "../lib/protected-records.js";
@@ -641,11 +641,11 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   }
   const unavailable = connector.launchUnavailable?.({ resume: values.resume });
   if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { space, path } });
-  const missing = missingHarnessExecutables(connector.requires ?? []);
+  const { binaries: desktopPrograms, missing, unread } = harnessPrograms(connector.name, connector.requires ?? []);
   if (missing.length) {
     const binaries = missing.join(", ");
     const guide = ["claude", "codex", "opencode", "jcode", "hermes", "pi"].includes(agentType) ? `https://docs.cotal.ai/docs/connect-${agentType}/` : "https://docs.cotal.ai/docs/connectors/";
-    const message = `${agentType} needs ${binaries} on PATH; nothing was launched`;
+    const message = `${[`${agentType} needs ${binaries} on PATH`, ...unread].join("; ")}; nothing was launched`;
     const install = `Follow ${guide} to install ${binaries}`;
     if (agentType === "hermes") {
       if (process.env.COTAL_HERMES_ADOPT_HOME?.trim()) {
@@ -731,6 +731,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   }
   const launchOpts: LaunchOpts = {
     ...(connector.name === "codex" ? resolvedWindowsCodex() : {}),
+    ...(Object.keys(desktopPrograms).length ? { resolvedBinaries: desktopPrograms } : {}),
     space, name, role, servers: server, configPath: path,
     model, variant, modes, skills: previewSeatSkills(name, personaSkillChoice(def)), launchOptions, subscribe, allowSubscribe, allowPublish,
     endpoints: copyPersonaEndpoints(def.endpoints) ?? [], prompt: values.prompt,

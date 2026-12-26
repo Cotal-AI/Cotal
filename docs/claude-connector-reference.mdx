@@ -1792,10 +1792,10 @@ not a channel to rely on today.
 
 ### Claude Desktop's own Claude Code [#desktop-copy]
 
-An installed `claude` command always comes first. Without one, agents that a Manager starts, such as the
-one in Cotal's background service, run the copy that Claude Desktop downloads when you first open its
-**Code** tab. `cotal spawn` without `--detach` or `--on`, `cotal up -f` and the harness row in
-`cotal status` look for the installed command only.
+An installed `claude` command always comes first. Without one, agents run the copy that Claude Desktop
+downloads when you first open its **Code** tab. That holds for agents that a Manager starts, such as the one
+in Cotal's background service, and for `cotal spawn` in your terminal. `cotal status` and `cotal up -f` count
+that copy too.
 
 - Cotal takes the newest complete copy. A copy is complete when Desktop has marked it as verified and it
   holds a program that can run, so a download that hasn't finished is passed over.

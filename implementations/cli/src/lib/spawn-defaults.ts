@@ -1,7 +1,7 @@
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { agentFilePath, oneLine, personaDir, personaLinkTarget } from "@cotal-ai/core";
-import { cachedPreferences, canonicalRoot, codeSpan, CommandFailure, describeLayer, isWorkspaceTargetError, loadLaunchPersonaFile, OFFICIAL_CONNECTORS, preparedNeverStarted, pruneStaleMeshes, resolveMeshTarget, resolveOnPath, resolvePreference, resolveReadsLiveness, shellPath, type MeshTarget, type PreferenceContext, type Presentation } from "@cotal-ai/workspace";
+import { cachedPreferences, canonicalRoot, codeSpan, CommandFailure, describeLayer, desktopAppPrograms, extensionConnectors, isWorkspaceTargetError, loadExtensionsManifest, loadLaunchPersonaFile, OFFICIAL_CONNECTORS, preparedNeverStarted, pruneStaleMeshes, resolveMeshTarget, resolveOnPath, resolvePreference, resolveReadsLiveness, shellPath, type MeshTarget, type PreferenceContext, type Presentation } from "@cotal-ai/workspace";
 import { preferredWindowsCodex } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
 import { defaultPersonaFix } from "./default-persona.js";
@@ -58,9 +58,19 @@ export function defaultPersonaPin(path: string, implicit: boolean): string | und
   }
 }
 
-export function missingHarnessExecutables(requires: readonly string[]): string[] {
+/** The desktop apps' programs for the commands of an installed connector that no installed program is there for. Only Cotal's own
+ *  connector may run one, so this looks up which package the connector comes from. */
+export function programsFromDesktopApps(connector: string, absent: readonly string[]): ReturnType<typeof desktopAppPrograms> {
+  const pkg = absent.length ? loadExtensionsManifest().extensions.find((ext) => extensionConnectors(ext).some(({ name }) => name === connector))?.pkg : undefined;
+  return desktopAppPrograms({ name: connector, pkg }, absent);
+}
+
+/** The programs that a launch of this connector from this terminal needs. An installed command always comes first. Where there is
+ *  none, it is the one inside its maker's desktop app, as for an agent that a Manager starts. The app replaces that one when it
+ *  updates, so `binaries` holds for this launch only. `missing` are the commands that nothing is there for. */
+export function harnessPrograms(connector: string, requires: readonly string[]): ReturnType<typeof desktopAppPrograms> {
   const pins: Record<string, string | undefined> = { opencode: process.env.COTAL_OPENCODE_BIN, codex: requires.includes("codex") ? preferredWindowsCodex() ?? process.env.COTAL_CODEX_BIN : undefined };
-  return requires.filter((bin) => !resolveOnPath(pins[bin]?.trim() || bin));
+  return programsFromDesktopApps(connector, requires.filter((bin) => !resolveOnPath(pins[bin]?.trim() || bin)));
 }
 
 /** The harness a launch falls back to when neither `--agent` nor the persona names one, as this
