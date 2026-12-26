@@ -1,5 +1,24 @@
 # @cotal-ai/cli
 
+## 0.233.0
+
+### Minor Changes
+
+- cafb738: Claude Code agents without a terminal, which is how they run on Windows, can now start with Full access. Allow it once on each computer with `cotal host full-access allow`: it shows Claude Code's whole warning and what your answer covers, and takes a yes that you type. Until you decide, agents and workflow runs of that computer can start such agents, and a start by a person is refused with that command. `cotal host full-access never` refuses everybody, and `reset` goes back.
+  
+  Such an agent doesn't start in a folder whose own Claude Code settings limit what an agent may do, unless you accepted that folder in Claude Code.
+
+### Patch Changes
+
+- bc82ae3: `cotal down --preserve-state` no longer refuses with "unmanaged endpoints are live" because of an agent the manager holds asleep.
+- 5abe23f: When `cotal auth mint --replace` replaces an agent credential with another one of the same space's account, its receipt now also names each deny row the old credential has and the new one does not have. The replacement is made as before.
+- Updated dependencies [cafb738]
+- Updated dependencies [5ad5d54]
+  - @cotal-ai/core@0.233.0
+  - @cotal-ai/workspace@0.233.0
+  - @cotal-ai/owner-session@0.233.0
+  - @cotal-ai/seat@0.233.0
+
 ## 0.232.1
 
 ### Patch Changes

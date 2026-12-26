@@ -1,5 +1,11 @@
 # @cotal-ai/connector-core
 
+## 0.233.0
+
+### Patch Changes
+
+- 20295c8: `cotal_artifact_fetch` saves an attachment whose long name is in a script such as Chinese or Japanese. Before, it downloaded the file and then failed with `ENAMETOOLONG`.
+
 ## 0.232.1
 
 ### Patch Changes

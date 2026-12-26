@@ -1,5 +1,11 @@
 # @cotal-ai/connector-opencode
 
+## 0.233.0
+
+### Patch Changes
+
+- ddf6795: When OpenCode asks permission for a command that is too long to show, the prompt now names the tool and says how large its input is. Before, it named only the action. It still offers only Reject.
+
 ## 0.232.1
 
 ### Patch Changes
