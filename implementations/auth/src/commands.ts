@@ -23,6 +23,7 @@ import {
   IdpDeviceApprovalDeniedError,
   IdpDeviceAuthorizationRefusedError,
   IdpDeviceCodeExpiredError,
+  IdpSessionRejectedError,
   IdpUnreachableError,
   listIdpAccounts,
   normalizeIdpUrl,
@@ -251,6 +252,14 @@ async function runNativeMigration(args: ParsedArgs, from: string): Promise<void>
   console.log(`Migrated ${entries.length} registered spaces to ${idp}. Legacy sessions and authority records were retained. No manager service sessions were refreshed.`);
 }
 
+/** A refresh of the account's spaces that failed after the sign-in was saved, with its own reason and remedy.
+ *  An unclassified reason can name processes and files, so it is a detail, which telemetry doesn't send. */
+function refreshFailed(error: unknown, idp: string): CommandFailure {
+  const saved = "the sign-in was saved, and then the refresh of your spaces failed";
+  if (isCommandFailure(error)) return new CommandFailure("partial", "OPERATION_PARTIAL", `${saved}: ${error.message}`, { target: error.target ?? { idp }, remedy: error.remedy, native: error.native });
+  return new CommandFailure("partial", "OPERATION_PARTIAL", saved, { target: { idp }, remedy: `run ${codeSpan("cotal sync")} to try the refresh again`, native: { detail: error instanceof Error ? error.message : String(error) } });
+}
+
 async function runLogin(args: ParsedArgs): Promise<void> {
   const values = args.values as { idp?: string; "client-id"?: string };
   validateAccountArguments(args, "login");
@@ -300,7 +309,11 @@ async function runLogin(args: ParsedArgs): Promise<void> {
     let discovered: MeshEntry[] = [];
     if (provider.hasSpaceCatalog?.({ dir: homeCotalDir(), idpUrl: idp, sub })) {
       const consumer = resolveSpaceCatalogConsumer();
-      const results = await provider.syncSpaceCatalogAfterLogin?.({ dir: homeCotalDir(), idpUrl: idp, validate: consumer.validate, apply: consumer.apply }) ?? [];
+      const results = await provider.syncSpaceCatalogAfterLogin?.({ dir: homeCotalDir(), idpUrl: idp, validate: consumer.validate, apply: consumer.apply }).catch((error: unknown) => {
+        // A session the provider rejects, or one that was signed out meanwhile, needs another sign-in.
+        if (error instanceof IdpSessionRejectedError || (isCommandFailure(error) && error.code === "AUTH_REQUIRED")) throw error;
+        throw refreshFailed(error, idp);
+      }) ?? [];
       const owners = new Set(results.map((r) => r.account.ownerKey));
       discovered = loadMeshes().filter((m) => m.origin === "catalog" && owners.has(m.catalogOwner ?? "")).sort((a, b) => a.space.localeCompare(b.space));
     }
