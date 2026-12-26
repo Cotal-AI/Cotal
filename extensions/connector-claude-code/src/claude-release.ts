@@ -20,8 +20,8 @@ export function claudeReleaseRefusal(version: string, floor: readonly [number, n
   const release = RELEASE.exec(version);
   if (!release) return `Claude Code reported version ${version}, which is not an exact release`;
   for (const [i, least] of floor.entries()) {
-    const part = Number(release[i + 1]);
-    if (part !== least) return part < least ? `Claude Code ${version} is older than ${floor.join(".")}` : undefined;
+    const part = BigInt(release[i + 1]!);
+    if (part !== BigInt(least)) return part < least ? `Claude Code ${version} is older than ${floor.join(".")}` : undefined;
   }
   return undefined;
 }

@@ -11,8 +11,9 @@ import { listClaudeSavedSessions } from "./saved-sessions.js";
 const exec = promisify(execFile);
 const READ_TIMEOUT_MS = 10_000;
 const MAX_READER_BYTES = 512 * 1024;
-/** The oldest Claude Code whose local store and session rows this reader was run against. A later release that
- *  stores them in another way gives no rows or a refusal, because every row and transcript is checked. */
+/** The oldest Claude Code whose local store and session rows this reader was run against. A later release is
+ *  taken to keep its store where this one does and in the same form; nothing here notices when one does not.
+ *  A row it cannot match to a transcript is left out, and a fork reads the whole transcript before it starts. */
 const SAVED_SESSIONS_FLOOR = [2, 1, 332] as const;
 const REPORTED = /^(\S+) \(Claude Code\)$/;
 
