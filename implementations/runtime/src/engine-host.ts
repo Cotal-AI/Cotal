@@ -123,11 +123,11 @@ export function resolveWorkerEntry(): URL {
 }
 
 /**
- * A store wrapper that remembers the failure it threw, so the class the thread reports back as
+ * A store wrapper that remembers the failures it threw, so the class the thread reports back as
  * L5010 can be rebuilt from the facts THIS process witnessed rather than parsed out of a message.
  */
 class WitnessedStore implements JournalStore {
-  failure?: { entry: JournalEntry; reason: Error };
+  readonly failures: { readonly entry: JournalEntry; readonly reason: Error }[] = [];
 
   /** `beforeAppend` is the stop check riding the append: every effect begins with a pending append
    *  and ends with a settled one, so asking here is the walker's own between-effects granularity. */
@@ -141,7 +141,7 @@ class WitnessedStore implements JournalStore {
     try {
       await this.inner.append(entry);
     } catch (e) {
-      this.failure = { entry, reason: e as Error };
+      this.failures.push({ entry, reason: e as Error });
       throw e;
     }
   }
@@ -149,16 +149,19 @@ class WitnessedStore implements JournalStore {
 
 function rehydrate(failed: WorkerRunFailed, store: WitnessedStore): Error {
   switch (failed.class) {
-    case "rejected":
-      // The append that failed happened in this process; the thread's L5010 is its reflection. A
-      // reflection with no witnessed failure behind it means the two sides disagree about what
-      // happened, and that is said rather than papered over with a parsed message.
-      if (store.failure === undefined) {
+    case "rejected": {
+      // The append that failed happened in this process; the thread's L5010 is its reflection. Several
+      // branches can lose a row, and the thread says which one ended the run. A reflection with no
+      // witnessed failure behind it means the two sides disagree about what happened, and that is
+      // said rather than papered over with a parsed message.
+      const witnessed = store.failures.find(({ entry }) => journalEntryKeyString(entry) === failed.stepKey && entry.state === failed.state);
+      if (witnessed === undefined) {
         return new Error(
-          `the engine thread reported L5010 (journal append rejected) but this host's store recorded no failed append; the run cannot be graded: ${failed.message}`,
+          `the engine thread reported L5010 (journal append rejected) but this host's store recorded no such failed append; the run cannot be graded: ${failed.message}`,
         );
       }
-      return new JournalAppendRejected(journalEntryKeyString(store.failure.entry), store.failure.entry.state, store.failure.reason);
+      return new JournalAppendRejected(failed.stepKey, failed.state, witnessed.reason);
+    }
     case "too-large":
       return new EffectResultTooLarge(failed.stepKey, failed.bytes, failed.bound);
     case "cancelled":

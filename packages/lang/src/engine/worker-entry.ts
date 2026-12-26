@@ -230,7 +230,7 @@ function failureOf(e: unknown): WorkerFailure {
   if (e instanceof EffectError) return { class: "effect", code: e.code, kind: e.kind, ...(e.detail !== undefined ? { detail: e.detail } : {}) };
   // Ahead of `JournalAppendRejected`, which it extends.
   if (e instanceof EffectResultTooLarge) return { class: "too-large", stepKey: e.stepKey, bytes: e.bytes, bound: e.bound };
-  if (e instanceof JournalAppendRejected) return { class: "rejected" };
+  if (e instanceof JournalAppendRejected) return { class: "rejected", stepKey: e.stepKey, state: e.state };
   const code = (e as { code?: unknown })?.code;
   return { class: "error", ...(typeof code === "string" ? { code } : {}) };
 }

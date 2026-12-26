@@ -30,7 +30,7 @@
 
 import { MessageChannel, Worker, type MessagePort } from "node:worker_threads";
 import type { EffectHandler } from "../effects.js";
-import type { JournalEntry, JournalStore } from "./../journal.js";
+import type { EntryState, JournalEntry, JournalStore } from "./../journal.js";
 import type { RunPins, EffectCeilings } from "../pins.js";
 import type { RunOptions } from "../interpret.js";
 import { serviceBridge } from "./bridge.js";
@@ -121,8 +121,8 @@ export type WorkerFailure =
   // `kind` is what failure handling branches on; `detail` is a recorded value, fenced at its throw site.
   | { readonly class: "effect"; readonly code: string; readonly kind: string; readonly detail?: Readonly<Record<string, unknown>> }
   | { readonly class: "too-large"; readonly stepKey: string; readonly bytes: number; readonly bound: number }
-  // L5010: the host rebuilds it from the append it witnessed, so nothing else crosses.
-  | { readonly class: "rejected" }
+  // L5010: the host rebuilds it from the append of this row that it witnessed.
+  | { readonly class: "rejected"; readonly stepKey: string; readonly state: EntryState }
   // The language code where there is one (`L4013`, `L5011`), so a caller can branch as it always has.
   | { readonly class: "error"; readonly code?: string };
 
