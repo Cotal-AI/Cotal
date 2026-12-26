@@ -1484,6 +1484,7 @@ async function checkAgainAfterSeat() {
   let seatRunning = true;
   void seatExited.then(() => { seatRunning = false; });
   const requests: string[] = [];
+  const signIns: (() => void)[] = [];
   const daemon = createServer(peer => {
     peer.setEncoding("utf8");
     let buffer = "";
@@ -1494,6 +1495,10 @@ async function checkAgainAfterSeat() {
       const { id, v, op, refresh } = JSON.parse(buffer.slice(0, newline));
       buffer = buffer.slice(newline + 1);
       requests.push(op);
+      if (op === "agent-app-sign-in") {
+        signIns.push(() => { peer.write(`${JSON.stringify({ id, v, ok: true, result: { app: { name: "codex", title: "Codex", state: "signed-in" } } })}\n`); });
+        return;
+      }
       const result = op === "agent-apps" ? { apps: [], management: "service", serviceAppPickup: true,
         ...(refresh && existsSync(join(bin, "claude")) ? { serviceRefreshNeeded: true, serviceAppDirs: [bin] } : {}) }
         : { state: "ready", protocol: 1, version: JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 0 };
@@ -1519,6 +1524,16 @@ async function checkAgainAfterSeat() {
       assert.deepEqual(during.result?.serviceRefresh, { state: "pending", reason: "apps-changing" }, JSON.stringify(during)); checks++;
     });
     check(!requests.slice(asked).includes("managers-prepare-restart") && native.actions().length === 0, "a pickup during another app change asks for no restart");
+    // The service holds no lock for a sign-in until it has taken the request. A restart at that moment would end it all the same.
+    const signIn = request(target, { op: "agent-app-sign-in", name: "codex" });
+    await waitFor(() => signIns[0], "the sign-in at the service");
+    const beforeLook = requests.length;
+    const meanwhile = resultOf(await request(target, { op: "agent-apps", refresh: true }));
+    signIns[0]!();
+    const signedIn = resultOf(await signIn);
+    check(JSON.stringify(meanwhile.result?.serviceRefresh) === JSON.stringify({ state: "pending", reason: "apps-changing" }) && !requests.slice(beforeLook).includes("managers-prepare-restart"),
+      `a pickup during a sign-in that the service has not taken yet asks for no restart: ${JSON.stringify(meanwhile)}`);
+    check(signedIn.ok, "that sign-in ends as the service says");
     seat.kill("SIGTERM");
     await seatExited;
     // The renderer's status-driven retry emits the same refresh request as Check again.

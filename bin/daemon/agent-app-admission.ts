@@ -14,7 +14,7 @@ export class AppChangeRunning extends CommandFailure {
 }
 
 const SERVICE_CHANGE = "agent-app.lock";
-const APP_CHANGE = /^agent-app-[a-z0-9][a-z0-9-]{0,63}\.lock$/;
+const APP_CHANGE = /^agent-app-[a-z0-9][a-z0-9-]{0,69}\.lock$/;
 /** A service change takes up to a minute: the service restarts and answers again. */
 const SERVICE_CHANGE_WAIT_MS = 60_000;
 /** The end of a stopped change of the same app, whose installer is still going away. */
@@ -66,6 +66,12 @@ export async function withAppChange<T>(paths: DaemonPaths, app: string, run: () 
     (await takeLock(join(paths.state, SERVICE_CHANGE), SERVICE_CHANGE_WAIT_MS, signal))();
     return await run();
   } finally { release(); }
+}
+
+/** Hand a change of one app to the service. The service takes the app's lock itself, once the request has reached it. A service change that
+ *  begins before that would end the request, so it counts as a running change from here on, under a lock of its own. */
+export function withAppRequest<T>(paths: DaemonPaths, app: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return withAppChange(paths, `${app}-asked`, run, signal);
 }
 
 /** Change the account's PATH: read it, then write it, with no other change of Cotal's in between. */
