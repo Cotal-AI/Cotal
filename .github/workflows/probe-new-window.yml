@@ -1,0 +1,81 @@
+name: New window build
+on:
+  push:
+    branches: ['lane/probe-new-window']
+permissions:
+  contents: read
+jobs:
+  window:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --lockfile-only --no-frozen-lockfile
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lockfile
+          path: pnpm-lock.yaml
+      - run: git diff --stat; pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: Types of the window
+        if: '!cancelled()'
+        run: |
+          cd desktop
+          printf '{"extends":"./tsconfig.json","include":["src/**/*.ts","src/**/*.tsx","vite.config.ts"]}' > tsconfig.window.json
+          pnpm exec tsc --noEmit -p tsconfig.window.json
+      - name: Build the window
+        if: '!cancelled()'
+        run: cd desktop && pnpm exec vite build && ls -la dist dist/assets
+      - name: Draw it
+        if: '!cancelled()'
+        run: |
+          cd desktop
+          if [ -f test/render/run.mjs ] && [ -d dist ]; then CHROMIUM_PATH=$(command -v google-chrome || command -v chromium) node test/render/run.mjs; fi
+      - name: Press everything
+        if: '!cancelled()'
+        run: |
+          cd desktop
+          CHROMIUM_PATH=$(command -v google-chrome || command -v chromium) node test/render/clicks.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: '!cancelled()'
+        with:
+          name: pictures
+          path: desktop/test/render/artifacts
+          if-no-files-found: ignore
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
+      # The build script copies the runtime and the sidecar that the bundle names. Empty ones are enough to compile.
+      - name: Compile the app, with the updater on Windows
+        if: '!cancelled()'
+        shell: bash
+        env:
+          UPDATER_KEY: ${{ runner.os == 'Windows' && 'type-check-only-not-a-real-key' || '' }}
+        run: |
+          cd desktop
+          mkdir -p dist src-tauri/runtime src-tauri/binaries
+          echo '<!doctype html>' > dist/index.html
+          echo stub > src-tauri/runtime/stub
+          HOST=$(rustc -vV | sed -n 's/^host: //p')
+          touch src-tauri/binaries/{cotal-,}node-"$HOST"{,.exe}
+          if [ -n "$UPDATER_KEY" ]; then export COTAL_UPDATER_PUBLIC_KEY="$UPDATER_KEY"; fi
+          cargo check --locked --manifest-path src-tauri/Cargo.toml --lib
