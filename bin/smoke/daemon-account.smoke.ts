@@ -223,20 +223,23 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
   const previous = process.env.COTAL_HOME;
   const home = mkdtempSync(join(root, "unread-"));
   process.env.COTAL_HOME = home;
-  const sub = "unread", idpUrl = `${issuer}/${sub}/auth`;
+  const sub = "unread", idpUrl = `${issuer}/${sub}/auth`, owner = createHash("sha256").update(`${issuer}\0${sub}`).digest("hex");
   const host = Object.assign(recordIsolationHost(), { issuer, idpUrl, sub });
   isolatedHosts.set(`Bearer fixture-${sub}`, host);
   saveIdpSession(home, idpUrl, { token: `fixture-${sub}`, sub, expiresAt: Date.now() / 1000 + 3600 });
   recordMesh({ space: sub, server: "nats://127.0.0.1:4222", root: home, mode: "user", origin: "catalog", ts: new Date().toISOString(), catalogId: "fixture-space",
-    catalogRoot: home, catalogOwner: createHash("sha256").update(`${issuer}\0${sub}`).digest("hex"),
+    catalogRoot: home, catalogOwner: owner,
     userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "fixture" } } });
   const sessions = join(home, "idp-sessions.json"), catalogs = join(home, "space-catalogs.json");
   writeFileSync(catalogs, JSON.stringify({ ver: 1, accounts: {} }));
+  // This computer already holds the space for the account.
+  mkdirSync(join(home, "daemon"), { mode: 0o700 });
+  writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [sub]: { owner, id: "fixture-space", revision: 1 } } }));
   const scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), logs: string[] = [];
   const start = () => serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: home, log: line => logs.push(line) });
   const waitFor = async (test: () => boolean, label: string) => {
     for (const deadline = Date.now() + 25_000; !test() && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
-    assert.ok(test(), `${label}: ${JSON.stringify([logs, scoped.status().account])}`);
+    assert.ok(test(), `${label}: ${JSON.stringify(logs)}`);
   };
   const words = (file: string) => `Cotal couldn't read ${file}, so it can't check the accounts saved on this computer.`;
   const status = async () => {

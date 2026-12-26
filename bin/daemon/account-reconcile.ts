@@ -363,10 +363,11 @@ function createHostingReport(saved: Saved, managers: Managers) {
   };
 }
 
-function withdrawn(home: string, space: string, owner: string, id: string, bindingRevision: number, session?: string): boolean {
+/** `session` is null where the sign-in can't be read, and the record then stands without it. */
+function withdrawn(home: string, space: string, owner: string, id: string, bindingRevision: number, session?: string | null): boolean {
   const row = readManagerWithdrawal(home, space);
   return !!(row?.local && row.completed && row.binding.owner === owner && row.binding.id === id &&
-    bindingRevision === row.binding.revision && row.binding.session === session);
+    bindingRevision === row.binding.revision && (session === null || row.binding.session === session));
 }
 
 /** What a space reads while its connection is not reported lost: connected once its agent host answers, starting while the
@@ -383,6 +384,12 @@ function locallyRemovedSpace(home: string, space: string, prior: ManagedSpace | 
   const login = owner && loadIdpSession(home, owner.idpUrl);
   const session = owner && login?.sub ? managerLogin(owner.idpUrl, login.sub, login.token).session : undefined;
   return (prior && withdrawn(home, space, prior.owner, prior.id, prior.revision, session)) || prior?.removedAt !== undefined;
+}
+
+/** For the space list, which goes on while the accounts saved here can't be read. */
+function listedAsRemoved(home: string, space: string, prior: ManagedSpace | undefined): boolean {
+  try { return locallyRemovedSpace(home, space, prior); }
+  catch { return prior !== undefined && (prior.removedAt !== undefined || withdrawn(home, space, prior.owner, prior.id, prior.revision, null)); }
 }
 
 async function disconnectAccountSpace(services: ServiceConnections, managers: Managers, space: string): Promise<void> {
@@ -538,7 +545,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   };
   const spaceView = (space: string, desired: boolean) => {
     const prior = saved.spaces[space];
-    const removed = locallyRemovedSpace(home, space, prior), managerOnlyHere = managerOnly.has(space);
+    const removed = listedAsRemoved(home, space, prior), managerOnlyHere = managerOnly.has(space);
     const hosted = removed ? undefined : managers.status(space), service = services.status(space).state;
     // An answering Manager lets the account launch here; one that lost its connection names why.
     const statusScopeRefused = isManagerStatusScopeRefused(hosted);
