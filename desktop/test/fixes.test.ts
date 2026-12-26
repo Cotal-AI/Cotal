@@ -368,11 +368,11 @@ test("a plan that no longer fits is read again and nothing was changed", async c
 
 /** Only how the window shows them. The service itself makes such changes one after the other. */
 test("two spaces have a fix on its way at the same time, and each row says only its own progress", async context => {
-  const lost = (space: string) => connected(space, { observed: "not-requested" });
-  const it = await started(context, working({ account: account([lost("acme"), lost("lab")]), managers: [], serviceIdentityRepair: [{ space: "acme" }, { space: "lab" }] }));
-  it.replies["repair-plan"] = plan(step({ step: "space", consent: "replace-service-registration" }));
+  const old = (space: string) => ({ space, state: "refused", hostingIntent: true, startupFailure: "manager-cleanup-repair-required" });
+  const it = await started(context, working({ account: account([connected("acme", { observed: "refused" }), connected("lab", { observed: "refused" })]), managers: [old("acme"), old("lab")] }));
+  it.replies["repair-plan"] = plan(step({ step: "space", consent: "remove-old-registration" }));
   it.replies["repair-apply"] = undefined;
-  for (const row of it.app.home.get().rows) { assert.equal(row.fix?.label, "Register again"); void it.app.spaces.fix(row); }
+  for (const row of it.app.home.get().rows) { assert.equal(row.fix?.label, "Remove old registration"); void it.app.spaces.fix(row); }
   await settle();
   assert.deepEqual([it.app.fixes.of("acme")?.asking, it.app.fixes.of("lab")?.asking, it.sent("repair-apply")], [true, true, []]);
   for (const space of ["acme", "lab"]) void it.app.fixes.choose(space);

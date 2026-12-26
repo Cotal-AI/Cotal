@@ -29,6 +29,7 @@ export function Settings() {
       <ThisComputer />
       <Accounts />
       <AppUpdates />
+      <FullAccess />
       <BackgroundService />
       <Logs />
       <About />
@@ -163,6 +164,42 @@ function AppUpdates() {
         actions={policy.lost ? <Button id="update-preference-on" size="sm" variant="outline" onClick={() => void app.updates.setPolicy(true)}>Turn on automatic updates</Button>
           : policy.known && <Switch id="update-preference" label={policy.label} on={policy.on} onChange={on => void app.updates.setPolicy(on)} />}>
         <span id="update-policy">{policy.description}</span>
+      </Row>
+    </Group>
+  );
+}
+
+// Full access ---------------------------------------------------------------------------------------------------------------------
+
+/** What each choice means here. A file that can't be opened has no record, so nobody can be asked about it. */
+const FULL_ACCESS = {
+  undecided: ["Not decided", "Only agents and workflow runs that this computer's Manager can verify as its own can start Claude Code with Full access. Starts by people and by callers it can't verify are refused."],
+  allowed: ["Allowed", "Everyone who may start agents on this computer can start Claude Code with Full access. After a reset, agents and workflow runs of this computer still can."],
+  never: ["Never", "Nobody can start Claude Code with Full access."],
+  unreadable: ["The saved choice can't be read", "Nobody can start Claude Code with Full access until you choose again."],
+  closed: ["The file with this choice can't be opened", "Nobody can start Claude Code with Full access. You can allow it again once the file can be opened."],
+} as const;
+const FULL_ACCESS_ASK = { allowed: ["Allow Full access for Claude Code on this computer?", "Allow Full access"], undecided: ["Let agents start Claude Code with Full access again?", "Reset to Not decided"] } as const;
+
+function FullAccess() {
+  const app = useApp(), { choice, record, lost, late, question, note } = useStore(app.fullAccess), operation = useOperation("full-access");
+  const [title, text] = choice ? FULL_ACCESS[choice === "unreadable" && !record ? "closed" : choice] : lost ? ["Cotal couldn't confirm this choice", operation ? "" : "Check again to see what applies now."] : ["Reading your choice…", ""];
+  const button = (label: string, press: () => void, variant: "outline" | "ghost" = "outline") => <Button size="sm" variant={variant} aria-label={`${label}: Full access`} onClick={press}>{label}</Button>;
+  return (
+    <Group title="Full access" note="With Full access, Claude Code runs commands without asking you. This choice is for agents without a terminal window, and for your account on this computer. Claude Code in a terminal asks by itself.">
+      <Row name="Full access" title={<span id="full-access" role="status">{title}</span>} operation={operation}
+        actions={!question && <>
+          {record && choice !== "allowed" && button("Review and allow", () => void app.fullAccess.ask("allowed"))}
+          {record && choice === "allowed" && button("Reset to Not decided", () => void app.fullAccess.reset())}
+          {record && (choice === "never" || choice === "unreadable") && button("Reset to Not decided", () => void app.fullAccess.ask("undecided"), "ghost")}
+          {(lost || choice && !record) && button("Check again", () => void app.fullAccess.check())}
+        </>}
+        control={button(choice === "never" ? "Keep Never" : "Never allow", () => void app.fullAccess.never(), "ghost")}
+        below={question && <Ask key={question.choice} lead={FULL_ACCESS_ASK[question.choice][0]} parts={question.text.map(part => ({ text: part }))} confirm={FULL_ACCESS_ASK[question.choice][1]} onConfirm={() => void app.fullAccess.answer()} onCancel={() => app.fullAccess.close()} />}>
+        {note && <span className="block text-foreground">{note}</span>}
+        {late && <span className="block text-foreground">An earlier save may still finish and change this.</span>}
+        {text}
+        <span className="block">{choice !== "never" && "Never allow refuses every start that hasn't passed its last check yet. "}Agents that run already keep going until you stop them.</span>
       </Row>
     </Group>
   );

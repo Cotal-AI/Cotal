@@ -28,16 +28,18 @@ function watch(el) {
     native.invoke = (command, args) => {
       if (command === "cancel_request") ended.push(args.id);
       const op = command === "daemon_request" ? args.request.op : command;
-      // Opening Settings reads the update choice again by itself. Changing it sends the new choice along. A refresh is work: it asks the
+      // Opening Settings reads these two choices again by itself. Changing one sends the new choice along. A refresh is work: it asks the
       // accounts, or lets the service find new apps, which may restart it.
-      const read = quiet.includes(op) && args.request?.refresh !== true || op === "update-policy" && Object.keys(args.request).length === 1;
+      const read = quiet.includes(op) && args.request?.refresh !== true || ["update-policy", "full-access"].includes(op) && Object.keys(args.request).length === 1;
       // A real read takes longer than the frame it was asked in.
       if (read && command === "daemon_request") return new Promise(done => setTimeout(done, 50)).then(() => invoke.call(native, command, args));
       if (read || command.startsWith("plugin:") || ["cancel_request", "desktop_presence", "set_connection_state", "set_update_notice", "say_to_screen_reader"].includes(command)) return invoke.call(native, command, args);
       calls.push(op);
+      // Leaving a question has to reach the one that is open.
+      if (op === "close_full_access_review") return invoke.call(native, command, args);
       // What the press itself started. Anything that follows by itself, such as looking for new apps, is not what its Cancel is for.
-      window.__first ??= { op, id: command === "daemon_request" ? args.id : undefined };
-      return new Promise(() => {});
+      window.__first ??= { op, id: args.id };
+      return new Promise(done => { if (op === "open_full_access_review") window.__late = () => done(invoke.call(native, command, args)); });
     };
     // The frame that is drawn next has to look different: the control's own ring, or what stands in its place.
     requestAnimationFrame(() => { window.__frame = { answered: el.isConnected && getComputedStyle(el).boxShadow !== ring || look() !== before }; });
@@ -73,7 +75,20 @@ async function pressOne(scene, name, position) {
       else await page.locator("#connection-title").waitFor();
     }
     // Opening a page in the browser, a dismissal and a Cancel itself are over at once. The rest is work, and work has a way out.
-    if (calls.every(op => ["open_browser", "dismiss_presence_offer", "app_update_cancel"].includes(op))) return;
+    if (calls.every(op => ["open_browser", "dismiss_presence_offer", "app_update_cancel", "close_full_access_review"].includes(op))) return;
+    // The question about Full access is over once it is out of sight, so leaving its page was the way out.
+    if (calls.includes("open_full_access_review")) {
+      assert.ok(await page.evaluate(() => window.__ended.includes(window.__first.id)), "leaving the page stops the question while it opens");
+      // It opened all the same, because the stop came too late. Then the program behind it has to be told as well.
+      await page.evaluate(() => window.__late());
+      await page.locator("#view-settings").click();
+      await page.waitForTimeout(150);
+      const { open, last, closed } = await page.evaluate(() => ({ ...window.__question(), closed: window.__asked.filter(({ command }) => command === "close_full_access_review").map(({ ticket }) => ticket) }));
+      assert.deepEqual([open, closed.at(-1)], [undefined, last], "and that question is closed by its own ticket");
+      assert.deepEqual([await page.getByRole("group", { name: /Full access for Claude Code/ }).count(), await page.locator('main [data-operation="full-access"]').count()], [0, 0], "a question that opens after that is not shown, and nothing of it still runs");
+      left++;
+      return;
+    }
     // It has to be the way out of what this press began, and of nothing else that runs in the window.
     for (const to of ["view-connection", "view-apps", "view-settings"]) {
       await page.locator(`#${to}`).click();

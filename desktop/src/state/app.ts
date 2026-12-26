@@ -15,6 +15,7 @@ import { Approvals } from "./approvals";
 import { Apps } from "./apps";
 import type { Context, Facts } from "./context";
 import { Fixes } from "./fixes";
+import { FullAccess } from "./full-access";
 import { Home } from "./home";
 import { Logs } from "./logs";
 import { Presence } from "./presence";
@@ -57,6 +58,7 @@ export class App implements Context {
   readonly apps: Apps;
   readonly agents: Agents;
   readonly presence: Presence;
+  readonly fullAccess: FullAccess;
   readonly logs: Logs;
   readonly updates: Updates;
   readonly home: Home;
@@ -89,6 +91,7 @@ export class App implements Context {
     this.apps = new Apps(this);
     this.agents = new Agents(this, this.service);
     this.presence = new Presence(this);
+    this.fullAccess = new FullAccess(this);
     this.logs = new Logs(this);
     this.updates = new Updates(this, this.service);
     this.home = new Home(this, this.service, this.spaces, () => this.update());
@@ -109,6 +112,9 @@ export class App implements Context {
     this.apps.subscribe(() => this.lookIntoTrouble());
     // What the tray says also depends on what the service keeps, and on which copy this is.
     for (const store of [this.updates, this.service, this.facts]) store.subscribe(() => this.showUpdate());
+    // Nobody can answer what they don't see, so the question about Full access is over once it is out of sight.
+    this.window.subscribe(() => { if (this.window.get().page !== "settings") this.fullAccess.close(); });
+    this.facts.subscribe(() => { if (this.facts.get().hidden) this.fullAccess.close(); });
     // A setup that ran meanwhile kept the service and this app's own facts from this window.
     this.updates.ended = () => { void this.service.read({ background: true }); if (!this.facts.get().details) void this.readFacts(); };
     this.presence.recheck = () => void this.updates.check();
@@ -142,6 +148,7 @@ export class App implements Context {
     void this.service.look();
     void this.presence.read().catch(() => undefined);
     void this.updates.reread();
+    void this.fullAccess.look();
     // A service that isn't running only needs its start, which stands right here.
     const { phase, overdue, error } = this.service.get();
     if (phase === "ready" || phase === "problem" || overdue && !notRunning(error)) void this.fixes.watch();
@@ -255,7 +262,12 @@ export class App implements Context {
   }
 
   /** The person came back to the window. */
-  focused(): void { this.apps.refocus(this.window.get().page === "apps"); }
+  focused(): void {
+    const { page } = this.window.get();
+    this.apps.refocus(page === "apps");
+    // It may have been decided in a terminal meanwhile.
+    if (page === "settings") void this.fullAccess.look();
+  }
 
   /** The app turns Open at login on, and may offer its taskbar pin, once this computer is connected. It does so before the window hears of it. */
   private readPresence(): void {

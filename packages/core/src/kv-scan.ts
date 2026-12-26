@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { Bucket, KvWatchInclude } from "@nats-io/kv/internal";
 import type { KV, KvEntry, KvWatchEntry } from "@nats-io/kv";
-import { DeliverPolicy, JetStreamApiError, type ConsumerAPI, type ConsumerInfo, type MsgRequest, type NextMsgRequest } from "@nats-io/jetstream";
+import { AckPolicy, DeliverPolicy, JetStreamApiError, type ConsumerAPI, type ConsumerInfo, type MsgRequest, type NextMsgRequest } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { isPublishPermissionDenied, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { isConsumerNotFound } from "./jetstream-missing.js";
@@ -165,6 +166,19 @@ export async function liveKvEntries(
 const QUIET_SCAN_MS = 2_000;
 /** How long a scan hears nothing before it gives up, once the broker has refused that question. */
 const REFUSED_SCAN_MS = 10_000;
+
+/** A family count or stream head from a consumer bind, without delivering any messages. */
+export async function kvScanPosition(kv: Bucket, filter: string, policy: DeliverPolicy, start?: number): Promise<number> {
+  const { name, num_pending, delivered } = await kv.jsm.consumers.add(kv.stream, {
+    name: `kv_scan_${randomUUID()}`,
+    filter_subject: `${kv.prefix}.${filter}`, deliver_policy: policy, ack_policy: AckPolicy.None,
+    inactive_threshold: 5_000_000_000, mem_storage: true,
+    ...(start === undefined ? {} : { opt_start_seq: start }),
+  });
+  await kv.jsm.consumers.delete(kv.stream, name);
+  if (delivered.consumer_seq !== 0) throw new Error("family scan metadata consumer delivered messages");
+  return policy === DeliverPolicy.New ? delivered.stream_seq : num_pending;
+}
 
 /** Complete ordered KV pass including deletion markers, optionally starting at a stream revision. */
 export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: LiveKvEntriesOptions, from?: number): Promise<{ entries: KvEntry[]; lastDelivered: number }> {

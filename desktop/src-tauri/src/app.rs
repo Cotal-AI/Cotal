@@ -1,6 +1,7 @@
 use crate::{browser_url, daemon_env_key, request_slots::{admit, RequestSlots}, running_requests::{self, RunningRequests, Stop}, DesktopRequest, NODE_SIDECAR};
 use crate::native_presence;
 use crate::first_paint::{FirstPaint, ShowAction};
+use crate::full_access::review;
 use serde_json::Value;
 use std::time::Duration;
 use tauri::{
@@ -85,7 +86,7 @@ pub(crate) mod bridge_job {
 
     /// A bridge that cannot join still answers its request. Setup then waits for it to exit before it
     /// replaces any file, so a failure here costs time, never a half-replaced installation.
-    pub(super) fn adopt(pid: u32) {
+    pub(crate) fn adopt(pid: u32) {
         static BRIDGE_JOB: OnceLock<Option<Job>> = OnceLock::new();
         if let Some(job) = BRIDGE_JOB.get_or_init(|| new_job(true)) { assign(job, pid); }
     }
@@ -117,12 +118,44 @@ fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
-pub(crate) fn stop_watch(app: &AppHandle) {
+/// The app is about to end or to be replaced. What runs only for its window ends first.
+pub(crate) fn end_own_programs(app: &AppHandle) {
+    review::close(app);
     if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
         if let Some((_, prev)) = active.take() {
             let _ = prev.kill();
         }
     }
+}
+
+/// The runtime this app brings, or what to answer while its setup isn't finished.
+pub(crate) fn packaged_runtime(app: &AppHandle) -> Result<Result<std::path::PathBuf, Value>, String> {
+    let runtime = app
+        .path()
+        .resource_dir()
+        .map_err(|_| "The packaged runtime is unavailable.")?
+        .join("runtime");
+    let install = runtime.parent().ok_or("The packaged installation is unavailable.")?;
+    // Whether one runs is looked up first: a setup that ends in between has taken its handover away by then.
+    let Some(code) = crate::setup_state::closed(crate::setup_state::running(), crate::setup_state::handover(install)) else { return Ok(Ok(runtime)) };
+    let message = if code == "SETUP_RUNNING" { "Cotal is being updated. This window updates when it finishes." } else { "Run the installer again to finish updating Cotal." };
+    Ok(Err(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":code,"message":message}})))
+}
+
+/// The app's own Node, with the few variables of this session that Cotal's programs may see. It ends when the app lets go of it.
+pub(crate) fn packaged_node(app: &AppHandle) -> Result<tauri_plugin_shell::process::Command, String> {
+    let env = std::env::vars().filter(|(key, value)| {
+        daemon_env_key(key) && (!key.eq_ignore_ascii_case("CODEX_HOME") || std::path::Path::new(value.trim()).is_absolute())
+    });
+    Ok(app
+        .shell()
+        .sidecar(NODE_SIDECAR)
+        .map_err(|_| "The packaged Node runtime is unavailable.")?
+        .env_clear()
+        .envs(env)
+        .env("DO_NOT_TRACK", "1")
+        .kill_on_drop(true)
+        .set_process_group(false))
 }
 
 /// `id` is the window's own number for this request, which `cancel_request` names.
@@ -181,17 +214,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
     };
     let seconds = request.timeout_seconds();
     let stops_itself = request.stops_itself();
-    let runtime = app
-        .path()
-        .resource_dir()
-        .map_err(|_| "The packaged runtime is unavailable.")?
-        .join("runtime");
-    let install = runtime.parent().ok_or("The packaged installation is unavailable.")?;
-    // Whether one runs is looked up first: a setup that ends in between has taken its handover away by then.
-    if let Some(code) = crate::setup_state::closed(crate::setup_state::running(), crate::setup_state::handover(install)) {
-        let message = if code == "SETUP_RUNNING" { "Cotal is being updated. This window updates when it finishes." } else { "Run the installer again to finish updating Cotal." };
-        return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":code,"message":message}}));
-    }
+    let runtime = match packaged_runtime(app)? { Ok(runtime) => runtime, Err(refusal) => return Ok(refusal) };
     let entry = runtime.join("dist").join("cotal.js");
     if !entry.is_file() {
         return Err(
@@ -199,9 +222,6 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
                 .into(),
         );
     }
-    let env = std::env::vars().filter(|(key, value)| {
-        daemon_env_key(key) && (!key.eq_ignore_ascii_case("CODEX_HOME") || std::path::Path::new(value.trim()).is_absolute())
-    });
     #[cfg(all(windows, feature = "updater-e2e"))]
     let hold_listing = if matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) }) {
         app.path().app_config_dir().ok().filter(|dir| {
@@ -214,21 +234,13 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
             std::fs::rename(dir.join("desktop-hold-service"), dir.join("desktop-service-armed")).is_ok()
         })
     } else { None };
-    let command = app
-        .shell()
-        .sidecar(NODE_SIDECAR)
-        .map_err(|_| "The packaged Node runtime is unavailable.")?
-        .env_clear()
-        .envs(env)
-        .env("DO_NOT_TRACK", "1");
+    let command = packaged_node(app)?;
     #[cfg(all(windows, feature = "updater-e2e"))]
     let command = if hold_listing.is_some() {
         command.args(["--import", "data:text/javascript,setTimeout(()%3D%3E%7B%7D%2C150000)"])
     } else { command };
     let command = command
-        .args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])
-        .kill_on_drop(true)
-        .set_process_group(false);
+        .args([entry.to_string_lossy().as_ref(), "daemon", "desktop"]);
     let (mut events, mut child) = command
         .spawn()
         .map_err(|_| "The packaged daemon client could not start.")?;
@@ -427,6 +439,8 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
     let frame = running_requests::until_stopped(receive, &mut stop, stops_itself, given_up, |line| child.as_mut().is_some_and(|child| child.write(line).is_ok())).await;
     if let Some(c) = child.take() {
         let _ = c.kill();
+        // The window reads this choice next, and until its bridge has ended it may still be saved.
+        if matches!(request, DesktopRequest::FullAccess { choice: Some(_), .. }) && !running_requests::ended(&mut events).await { return Ok(running_requests::unfinished()); }
     } else if is_watch {
         if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
             if active.as_ref().is_some_and(|(p, _)| *p == watch_pid) {
@@ -613,6 +627,7 @@ pub fn run() {
         }))
         .manage(RequestSlots::new(4))
         .manage(RunningRequests::default())
+        .manage(review::Review::default())
         .manage(PaintState(std::sync::Mutex::new(FirstPaint::default())))
         .manage(ActiveWatch(std::sync::Mutex::new(None)))
         .manage(crate::app_activity::Activity::default())
@@ -623,6 +638,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             daemon_request,
             cancel_request,
+            review::open_full_access_review,
+            review::answer_full_access_review,
+            review::close_full_access_review,
             app_platform,
             app_version,
             open_browser,
@@ -710,7 +728,7 @@ pub fn run() {
                     "settings" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
                     "stop-service" => { show(app); let _ = app.emit("desktop-stop-service", ()); }
                     "dashboard" => { show(app); let _ = app.emit("desktop-open-dashboard", ()); }
-                    "quit" => { if app.state::<crate::app_activity::Activity>().request_exit() { stop_watch(app); app.exit(0); } },
+                    "quit" => { if app.state::<crate::app_activity::Activity>().request_exit() { end_own_programs(app); app.exit(0); } },
                     _ => {}
                 })
                 .build(app)?;
@@ -728,6 +746,8 @@ pub fn run() {
             if crate::updater::headless() { crate::updater::run_headless(app.handle().clone()); }
             Ok(())
         })
+        // A page that loads again knows nothing of the question that was open.
+        .on_page_load(|webview, load| if load.event() == tauri::webview::PageLoadEvent::Started { review::close(webview.app_handle()); })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -746,6 +766,7 @@ pub fn run() {
                 }
                 let result = (|| -> tauri::Result<()> {
                     window.hide()?;
+                    review::close(window.app_handle());
                     let _ = window.emit("desktop-hidden", ());
                     #[cfg(target_os = "macos")]
                     window.app_handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
@@ -761,7 +782,7 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, .. } = &event {
                 if !app.state::<crate::app_activity::Activity>().request_exit() { api.prevent_exit(); }
-                else { stop_watch(app); }
+                else { end_own_programs(app); }
             }
             #[cfg(target_os = "macos")]
             match event {

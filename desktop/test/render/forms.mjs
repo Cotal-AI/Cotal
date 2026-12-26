@@ -1,5 +1,6 @@
 /** Fills each form of the window with another valid value and leaves it again. Its own button sends the value once and changes nothing else.
- *  Cancel and Escape change nothing at all, however they are pressed. And a press that starts something never stops it too. */
+ *  Cancel and Escape change nothing at all, however they are pressed. A press that starts something never stops it too, and the press that
+ *  opens the question about Full access never answers it. */
 import assert from "node:assert/strict";
 import { openRenderer } from "./browser.mjs";
 import { openScene } from "./open.mjs";
@@ -29,11 +30,15 @@ const hold = key => async (page, button) => {
   for (let i = 0; i < 40; i++) { await page.keyboard.down(key); await page.waitForTimeout(15); }
   await page.keyboard.up(key);
 };
-/** Presses that go on after the button they are for has made way for Cancel. */
+/** Presses that go on after the button they are for has made way for another. */
 const PRESSES = { "one click": (_, button) => button.click(), "a double click": (_, button) => button.dblclick(), "three clicks": (_, button) => button.click({ clickCount: 3 }), "Enter, held down": hold("Enter"), "Space, held down": hold("Space") };
+/** The ways to open the question about Full access: five clicks also reach what stands there while it opens. */
+const OPENINGS = { ...PRESSES, "five clicks in one place": async (page, button) => { const { x, y } = await button.boundingBox(); for (let i = 0; i < 5; i++) await page.mouse.click(x + 5, y + 5); } };
+/** And the presses that are meant for the question, from its text on. */
+const ANSWERS = { "Tab, then Enter": { keys: ["Tab", "Enter"], sent: 1 }, "Tab, then Space": { keys: ["Tab", "Space"], sent: 1 }, "Enter on the text": { keys: ["Enter"], sent: 0 }, Escape: { keys: ["Escape"], sent: 0 } };
 
 const { browser, address, close } = await openRenderer(), failed = [];
-let left = 0, kept = 0;
+let left = 0, kept = 0, asked = 0;
 try {
   for (const [form, { from, act, value, send, op, carries }] of Object.entries(FORMS)) for (const [way, { leave, sent, stays }] of Object.entries(WAYS)) try {
     const scene = scenes.find(item => item.name === from), { page, context } = await openScene(browser, address, { ...scene, native: structuredClone(scene.native) });
@@ -69,7 +74,42 @@ try {
     console.log(`ok   Install pressed with ${way}: started once, and stopped only by Cancel`);
     await context.close();
   } catch (error) { failed.push(`Install, ${way}`); console.log(`BAD  Install, ${way}: ${error.message}`); }
+  for (const [way, open] of Object.entries(OPENINGS)) for (const [answer, { keys, sent }] of Object.entries(ANSWERS)) try {
+    const { native, act } = scenes.find(item => item.name === "settings"), { texts } = scenes.find(item => item.name === "full-access-asks").native;
+    const { page, context } = await openScene(browser, address, { native: { ...structuredClone(native), texts }, act });
+    const button = page.getByRole("button", { name: /^Review and allow/ }), question = page.getByRole("group", { name: /Full access for Claude Code on this computer/ });
+    const answers = () => page.evaluate(() => window.__asked.filter(({ command }) => command === "answer_full_access_review").map(({ ticket }) => ticket));
+    await open(page, button);
+    await page.waitForTimeout(300);
+    assert.deepEqual(await answers(), [], "the press that opened it answered it");
+    // A second click may have been the Cancel that stood there while it opened. Then no question is there, and the next press opens one.
+    const stayed = await question.count() === 1;
+    if (!stayed) await button.click();
+    await question.waitFor();
+    const opened = await page.evaluate(() => window.__asked.filter(({ command }) => command === "open_full_access_review").length);
+    if (way.endsWith("held down")) assert.ok(stayed && opened === 1, "holding the key opened one question, and that one stayed");
+    const onText = () => question.evaluate(el => document.activeElement === el);
+    if (/double|three|five/.test(way) && !await onText()) {
+      // The clicks that went on landed beside the question, and a browser takes the focus away then. It is on no button. A click on the
+      // text brings it back.
+      assert.ok(await page.evaluate(() => document.activeElement === document.body), "the focus is on nothing");
+      await question.getByText(texts.allowed[0]).first().click();
+    }
+    assert.ok(await onText(), "the focus is on the text");
+    for (const key of keys) await page.keyboard.press(key);
+    await page.waitForTimeout(300);
+    const given = await answers();
+    assert.equal(given.length, sent, "how often it was answered");
+    assert.deepEqual(given, Array(sent).fill(`ticket-${opened}`), "with the ticket of the question that was open");
+    assert.deepEqual(await page.evaluate(() => window.__asked.filter(({ op, choice }) => op === "full-access" && choice !== undefined)), [], "no press reached the button for Never beside it");
+    if (sent) await page.locator("main").getByText("Everyone who may start agents on this computer").first().waitFor();
+    assert.equal(await question.count(), answer === "Enter on the text" ? 1 : 0, "whether it is still open");
+    asked++;
+    console.log(`ok   Full access opened with ${way}, then ${answer}: answered ${given.length} times`);
+    await context.close();
+  } catch (error) { failed.push(`Full access, ${way}, ${answer}`); console.log(`BAD  Full access, ${way}, ${answer}: ${error.message}`); }
 } finally { await close(); }
 assert.deepEqual(failed, [], "these forms failed");
 assert.equal(kept, Object.keys(PRESSES).length);
 assert.equal(left, Object.keys(FORMS).length * Object.keys(WAYS).length);
+assert.equal(asked, Object.keys(OPENINGS).length * Object.keys(ANSWERS).length);

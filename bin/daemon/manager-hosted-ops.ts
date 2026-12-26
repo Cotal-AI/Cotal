@@ -119,7 +119,8 @@ export async function hostedAgentInventory(home: string, cachedOnly: boolean, at
       l.agents = row;
       return row;
     } catch {
-      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const, message: "Could not read agents for this space.", ...(notRunning ? { starting: true as const } : {}) };
+      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const,
+        ...(notRunning ? { message: "The Manager of this space is starting. Its agents are listed once it answers.", starting: true as const } : { message: "Could not read agents for this space." }) };
       // Kept only while it says something about this child. A move that gives up leaves the child and its last list in place.
       if (l.child === child && !l.stopping) l.agents = row;
       return row;

@@ -71,7 +71,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "logout-repair": { required: ["idp", "targets"], optional: [] },
   logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "cleanupProgress", "reviewed"] },
   "login-cancel": { required: ["attempt"], optional: [] },
-  "connect-check": { required: ["space"], optional: [] },
+  "connect-check": { required: ["space"], optional: ["hosting"] },
   register: { required: ["space"], optional: ["repair"] },
   "register-again": { required: ["space"], optional: [] },
   "service-connect": { required: ["space"], optional: [] },
@@ -207,7 +207,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "status-watch" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "login-start"; readonly idp: string; readonly clientId?: string; readonly discoveryPins?: { url: string; issuer: string; audience: string } }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "login-cancel"; readonly attempt: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connect-check"; readonly space: string }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connect-check"; readonly space: string; readonly hosting?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register"; readonly space: string; readonly repair?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register-again"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-connect"; readonly space: string }
@@ -388,6 +388,11 @@ export type ConnectCheckResult =
   | { readonly outcome: "account-mismatch"; readonly space: string; readonly pinnedAccountPublicKey: string; readonly observedAccountPublicKey: string; readonly message: string }
   | { readonly outcome: "ready-to-register"; readonly space: string; readonly endpoint: string; readonly instanceId: string; readonly accountPublicKey: string; readonly message: string };
 
+/** The answer to `connect-check` with `hosting`: whether this machine may run an agent host in the space. It never writes anything. */
+export type HostingCheckResult =
+  | Exclude<ConnectCheckResult, { outcome: "ready-to-register" }>
+  | { readonly outcome: "ready-to-host"; readonly space: string; readonly accountPublicKey: string; readonly message: string };
+
 /** The answer to `register`: the stock registration answer for the daemon's own service. None of these
  *  means connected; `registered` is not activated or serving. A readiness outcome other than
  *  ready-to-register is passed through unchanged, with no request sent. */
@@ -440,7 +445,7 @@ export type AgentAppVersions = { apps: Array<{ name: string } & (
 )> };
 export type AgentAppApproval = { readonly kind: "device-code"; readonly url: string; readonly userCode: string };
 export type DaemonResponse =
-  | (Envelope & { readonly ok: true; readonly result: AgentAppVersions | AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | LogoutReview | FileAccessResult | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | ServiceDisconnectReview | { readonly argv: readonly string[] } })
+  | (Envelope & { readonly ok: true; readonly result: AgentAppVersions | AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | LogoutReview | FileAccessResult | CancelResult | ConnectCheckResult | HostingCheckResult | RegisterResult | ServiceConnectionResult | ServiceDisconnectReview | { readonly argv: readonly string[] } })
   | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown>; readonly review?: LogoutReview | ServiceDisconnectReview; readonly repair?: { readonly targets: readonly FileAccessTarget[] } } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
@@ -612,6 +617,10 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     if (op === "manager-repair-cleanup" && obj.withdrawnOnly !== undefined) {
       if (obj.withdrawnOnly !== true) return bad(id, "withdrawnOnly must be true when present");
       return { ok: true, request: { v, id, op, space: obj.space, withdrawnOnly: true } };
+    }
+    if (op === "connect-check" && obj.hosting !== undefined) {
+      if (obj.hosting !== true) return bad(id, "hosting must be true when present");
+      return { ok: true, request: { v, id, op, space: obj.space, hosting: true } };
     }
     if (op === "register" && obj.repair !== undefined) {
       if (obj.repair !== true) return bad(id, "repair must be true when present");

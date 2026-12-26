@@ -161,7 +161,7 @@ try {
     const reply = await start(), up = reply.ok === true && await running(name);
     check(label, up && launches.find((l) => l.name === name)?.fullAccess === true, { reply, launches });
   };
-  const nobody = /Nobody has allowed Full access for Claude Code on this computer yet\. Run `cotal host full-access allow` there once/;
+  const nobody = /Nobody has allowed Full access for Claude Code on this computer yet\. Run `cotal host full-access allow` there once, then start the agent again\. Use the COTAL_HOME of this Manager/;
 
   check("this computer starts undecided", fullAccessChoice() === "undecided");
   await refused("a person's start is refused with the command to run", nobody, "one", () => byPerson("one"));

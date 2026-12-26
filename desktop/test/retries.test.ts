@@ -22,7 +22,7 @@ const running = working({ agents: [seats("acme", agent("writer"))] });
 const plan = { digest: "a".repeat(64), steps: [{ step: "service-running", outcome: "fix", found: "The background service is stopped." }] };
 const signOut = { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] };
 
-interface Case { readonly status?: Parameters<typeof started>[1]; readonly op: string; readonly key: string; /** What the button reads. */ readonly looks: string; readonly given?: (it: Stage) => void; readonly press: (it: Stage) => unknown }
+interface Case { readonly status?: Parameters<typeof started>[1]; readonly op: string; readonly key: string; /** What the button reads. */ readonly looks: string; readonly given?: (it: Stage) => void; readonly press: (it: Stage) => unknown; /** The whole request, where the same `op` could also be another change. */ readonly sends?: Request }
 const answered = (what: "stop" | "restart" | "remove") => (it: Stage) => { it.app.ask(what); it.app.answer(); };
 const CASES: Readonly<Record<string, Case>> = {
   "start the service": { status: stoppedByYou(), op: "start", key: "service", looks: "status", press: it => it.app.service.start() },
@@ -44,10 +44,12 @@ const CASES: Readonly<Record<string, Case>> = {
   "set up an app's chats": { op: "agent-app-setup", key: "app:claude", looks: "agent-apps", given: it => { it.replies["agent-apps"] = { management: "service", apps: [CHATS] }; }, press: it => it.app.apps.setUpChats(CHATS as never) },
   "name this computer": { op: "name", key: "name", looks: "status", press: it => it.app.rename("studio") },
   "choose how updates install": { op: "update-policy", key: "update-policy", looks: "update-policy", given: it => { it.replies["update-policy"] = body => "notify" in body || "auto" in body ? UNSEEN : { auto: true, notify: true }; }, press: it => it.app.updates.setPolicy(false) },
+  "never allow Full access": { op: "full-access", key: "full-access", looks: "full-access", given: it => { it.replies["full-access"] = body => "choice" in body ? UNSEEN : { choice: "undecided", record: "a".repeat(64) }; }, press: it => it.app.fullAccess.never(), sends: { op: "full-access", choice: "never" } },
+  "take back an Allowed": { op: "full-access", key: "full-access", looks: "full-access", given: it => { it.replies["full-access"] = body => "choice" in body ? UNSEEN : { choice: "allowed", record: "b".repeat(64) }; }, press: async it => { await it.app.fullAccess.look(); await it.app.fullAccess.reset(); }, sends: { op: "full-access", choice: "undecided", record: "b".repeat(64) } },
   "choose to hear of new versions": { status: working({ update: { channel: "desktop", current: "0.230.0", lastResult: "current", automatic: true, notify: true } }), op: "update-settings", key: "update-policy", looks: "status", given: it => { it.replies.about = { version: "0.230.0", machine: "studio", platform: "linux", arch: "x64", memoryBytes: 16 * 1024 ** 3 }; it.commands.app_platform = () => "linux"; it.commands.app_update_check = () => ({ phase: "unconfigured" }); }, press: it => it.app.updates.setPolicy(false) },
 };
 
-for (const [name, { status, op, key, looks, given, press }] of Object.entries(CASES)) test(`${name}: Check again looks and sends no second change`, async context => {
+for (const [name, { status, op, key, looks, given, press, sends }] of Object.entries(CASES)) test(`${name}: Check again looks and sends no second change`, async context => {
   const it = await started(context, status, it => {
     it.replies.spaces = { spaces: [listed("acme"), listed("launch")] };
     it.replies["agent-apps"] = { management: "service", apps: [app("missing")] };
@@ -58,6 +60,7 @@ for (const [name, { status, op, key, looks, given, press }] of Object.entries(CA
   await settle();
   const sent = changes(it), { state, error, failure } = it.app.operations.of(key) ?? {};
   assert.deepEqual([state, sent.map(body => body.op)], ["failed", [op]]);
+  if (sends) assert.deepEqual(sent, [sends]);
   assert.deepEqual([failureOf(error, failure!).next, failureOf(error, failure!).label], ["check", "Check again"]);
   const before = it.asked.length;
   assert.equal(it.app.window.get().ask, undefined, "no question is open yet");
@@ -87,5 +90,5 @@ test("every change the window can send is one of these, but for letting the serv
   covered.add("logout-repair");
   // No row's button sends the one that is left: the window does it by itself, or after a plain look.
   assert.deepEqual(TAKEN.filter(body => !reads(body) && !covered.has(body.op)), [{ op: "agent-apps", refresh: true }]);
-  assert.equal(Object.keys(CASES).length, 20);
+  assert.equal(Object.keys(CASES).length, 22);
 });

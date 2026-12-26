@@ -77,6 +77,7 @@ export class Stage implements Native {
     "update-release": { assets: [] },
     service: { availability: "running", version: VERSION, kind: "app", own: true, identityKnown: true, agents: [], lines: [] },
     "repair-plan": { digest: "0".repeat(64), steps: [] },
+    "full-access": { choice: "undecided", record: "0".repeat(64) },
   };
   /** What the app itself answers, by command. An `Error` refuses. */
   readonly commands: Record<string, (args: Record<string, unknown>) => unknown> = {
@@ -94,6 +95,8 @@ export class Stage implements Native {
   /** The links that opened the app. */
   opened: string[] = [];
   private readonly listeners = new Map<string, (payload: never) => void>();
+  /** The app's own commands that have a number, while they have no answer, with what stopping each of them does. */
+  private readonly numbered = new Map<number, () => void>();
   private link: (urls: string[]) => void = () => {};
   readonly app: App;
 
@@ -106,12 +109,20 @@ export class Stage implements Native {
   // The native side -----------------------------------------------------------------------------------------------------------------
 
   async invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+    // Like the real app (running_requests.rs): a number belongs to one request until that has ended.
+    if (command !== "cancel_request" && typeof args.id === "number" && (this.numbered.has(args.id) || this.asked.some(item => item.id === args.id && !item.answered))) throw new Error("This request number is already in use.");
     if (command === "daemon_request") return this.request(args as never) as Promise<T>;
     if (command === "cancel_request") return this.stop(Number(args.id)) as T;
-    this.invoked.push({ command, args });
-    const answer = this.commands[command]?.(args) ?? null;
+    // What it was called with is kept without its number and without the channel that goes along.
+    const { id, ...given } = args, { onEnd, ...told } = given;
+    this.invoked.push({ command, args: told });
+    const answer = this.commands[command]?.(given) ?? null;
     if (answer instanceof Error) throw answer;
-    return answer as T;
+    if (typeof id !== "number") return answer as T;
+    // Until the person has answered, the question's program saves nothing. After that nobody sees what a stop came too late for.
+    const { frame } = command === "open_full_access_review" ? STOPPED : UNSEEN;
+    try { return await Promise.race([answer, new Promise(resolve => { this.numbered.set(id, () => resolve({ v: 1, event: "result", ok: false, ...frame })); })]) as T; }
+    finally { this.numbered.delete(id); }
   }
   channel<T>(onMessage: (message: T) => void): unknown { return onMessage; }
   async listen<T>(event: string, handler: (payload: T) => void): Promise<void> { this.listeners.set(event, handler as never); }
@@ -136,6 +147,8 @@ export class Stage implements Native {
   }
 
   private stop(id: number): boolean {
+    const command = this.numbered.get(id);
+    if (command) { command(); return true; }
     const asked = this.asked.find(item => item.id === id);
     if (!asked || asked.answered || asked.stopped) return false;
     asked.stopped = true;

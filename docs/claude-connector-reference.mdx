@@ -51,8 +51,10 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   launch keeps Claude's own mode. For normal prompts, pass `--opt permission-mode=default`.
   The owner can answer [tool permissions](#tool-permissions) from another session.
   Cotal never accepts Full access in Claude Code or changes your personal Auto preference for you.
-  A session without a terminal can't ask you, so it starts with Full access only where this computer
-  allows it ([`cotal host full-access`](cli-agents-reference.mdx#host-full-access)).
+  A session without a terminal can't ask you, so this computer's
+  [choice about Full access](cli-agents-reference.mdx#host-full-access) decides whether it starts with
+  it. You make that choice in the Cotal app's Settings or with `cotal host full-access`. Until you do,
+  a Manager starts one only for an agent that it runs itself or for a workflow run that it hosts.
   A launch with `askPermissions`
   ([opt-in launch fields](connector-runtime-reference.mdx)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or

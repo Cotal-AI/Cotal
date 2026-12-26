@@ -23,22 +23,34 @@ export class Bridge {
 
   async request(body: Request, { signal, onEvent, background }: Options = {}): Promise<Answer> {
     while (background && this.held) await this.held;
+    return this.numbered(signal, id => {
+      const answer = this.native.invoke<Frame>("daemon_request", { request: body, id, onEvent: this.native.channel<Frame>(frame => onEvent?.(frame)) });
+      if (!endedByUpdate(body)) {
+        this.open.add(answer);
+        const settled = () => { this.open.delete(answer); };
+        void answer.then(settled, settled);
+      }
+      return answer;
+    });
+  }
+
+  /** A command of the app itself that answers like the service does, and is stopped like a request to it. */
+  command(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<Answer> {
+    return this.numbered(signal, id => this.native.invoke<Frame>(name, { ...args, id }));
+  }
+
+  /** Sends something under a number of its own, which names it when the person stops it. */
+  private async numbered(signal: AbortSignal | undefined, send: (id: number) => Promise<Frame>): Promise<Answer> {
     signal?.throwIfAborted();
     const id = ++this.id;
     let ended = false;
-    // The app may not have taken the request in yet when it is stopped, so ask until it has.
+    // The app may not have taken it in yet when it is stopped, so ask until it has.
     const stop = async () => {
       while (!ended && !await this.native.invoke<boolean>("cancel_request", { id }).catch(() => true)) await pause(100);
     };
     const onAbort = () => void stop();
     signal?.addEventListener("abort", onAbort, { once: true });
-    const answer = this.native.invoke<Frame>("daemon_request", { request: body, id, onEvent: this.native.channel<Frame>(frame => onEvent?.(frame)) });
-    if (!endedByUpdate(body)) {
-      this.open.add(answer);
-      const settled = () => { this.open.delete(answer); };
-      void answer.then(settled, settled);
-    }
-    try { return requireResult(await answer.catch(error => { throw unseen(error); })); }
+    try { return requireResult(await send(id).catch(error => { throw unseen(error); })); }
     finally { ended = true; signal?.removeEventListener("abort", onAbort); }
   }
 

@@ -245,7 +245,7 @@ export async function provisionRemoteUserForeground(
 export async function provisionUserForeground(
   target: MeshTarget,
   name: string,
-  ref: string,
+  label: string,
   opts: { eventPayloads?: boolean; subscribe?: string[]; allowSubscribe: string[]; allowPublish?: string[]; role?: string; capabilities?: string[]; lifecycleUid: string; liveOnly?: boolean; eventChannel?: (p: { owner: string; actor: string }) => string },
 ): Promise<{ userAuth: NonNullable<LaunchOpts["userAuth"]>; cleanup: () => Promise<void>; eventChannel?: string }> {
   const { space, server } = target;
@@ -322,7 +322,7 @@ export async function provisionUserForeground(
       ...(opts.eventPayloads === false ? { eventPayloads: false as const } : {}),
       role: opts.role,
       parent: `${owner}.cli`,
-      label: ref,
+      label,
       lifecycleUid: opts.lifecycleUid,
       fresh: true,
       // A foreground launch has no manager; its row says so.

@@ -192,7 +192,7 @@
   "implementations/manager/smoke/remote-ef-continuity.smoke.ts": 4,
   "implementations/manager/smoke/remote-isolated-renewal.smoke.ts": 1,
   "implementations/manager/smoke/remote-manager-goal-reader.smoke.ts": 4,
-  "implementations/manager/smoke/remote-registration-close.smoke.ts": 1,
+  "implementations/manager/smoke/remote-registration-close.smoke.ts": 2,
   "implementations/manager/smoke/remote-registration-expiry.smoke.ts": 2,
   "implementations/manager/smoke/remote-registration-maintenance.smoke.ts": 1,
   "implementations/manager/smoke/remote-run-renewal.smoke.ts": 2,

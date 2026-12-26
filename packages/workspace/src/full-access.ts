@@ -14,7 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { acquireLock, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { homeCotalDir } from "./cotal-home.js";
+import { homeCotalDir, userCotalDir } from "./cotal-home.js";
 
 export type FullAccessChoice = "undecided" | "allowed" | "never";
 
@@ -31,11 +31,16 @@ export const FULL_ACCESS_TEXT: readonly string[] = [
   "Your answer covers every later start, restart and wake of Claude Code without a terminal, for your account on this computer. Claude Code in a terminal is not part of it and asks by itself.",
   "Cotal doesn't isolate these agents. Trusting a folder doesn't limit them either. Your answer is kept in a file that other programs you run could change.",
 ];
+/** What a person reads before agents may start with it again, where the choice was Never or couldn't be read. */
+export const FULL_ACCESS_RESET_TEXT = "Agents and workflow runs of this computer can then start Claude Code with Full access again, without asking you.";
 const TEXT = createHash("sha256").update(FULL_ACCESS_TEXT.join("\n")).digest("hex");
 
 export function fullAccessPath(home: string = homeCotalDir()): string {
   return join(home, "daemon", FILE);
 }
+
+/** Whether both are the same decision. */
+export const sameFullAccess = (one: FullAccessRecord, other: FullAccessRecord): boolean => one.choice === other.choice && one.saved === other.saved;
 
 /** The choice as it is now. "unreadable" is none of the three: nothing starts on it. */
 export const fullAccessChoice = (home: string = homeCotalDir()): FullAccessChoice | "unreadable" => readFullAccess(home).choice;
@@ -66,19 +71,17 @@ export function setFullAccess(choice: FullAccessChoice, home: string = homeCotal
   mkSecretDir(join(home, "daemon"));
   const lock = acquireLock(`${path}.lock`, { label: "the choice about Full access", waitMs: 10_000 });
   try {
-    if (replaces !== undefined) {
-      const now = readFullAccess(home);
-      if (now.saved !== replaces.saved || now.choice !== replaces.choice) return false;
-    }
+    if (replaces !== undefined && !sameFullAccess(readFullAccess(home), replaces)) return false;
     writeSecretFileAtomic(path, `${JSON.stringify({ v: 1, choice, ...(choice === "allowed" ? { text: TEXT } : {}), at: new Date().toISOString(), id: randomUUID() })}\n`);
     return true;
   } finally { lock.release(); }
 }
 
-/** Why a launch with Full access does not start on this choice, and where a person changes it. */
-export function fullAccessRefusal(choice: Exclude<FullAccessChoice, "allowed"> | "unreadable"): string {
-  const elsewhere = "Or choose another permission mode.";
-  if (choice === "never") return `Full access for Claude Code is set to Never on this computer. \`cotal host full-access allow\` there changes that. ${elsewhere}`;
-  if (choice === "unreadable") return `This computer's choice about Full access for Claude Code can't be read, so nothing starts with it. Run \`cotal host full-access\` there. ${elsewhere}`;
-  return `Nobody has allowed Full access for Claude Code on this computer yet. Run \`cotal host full-access allow\` there once, then start the agent again. ${elsewhere}`;
+/** Why a launch with Full access does not start on the choice in `home`, and where a person changes it. The Cotal app changes only the one in
+ *  the usual folder, so it is named only for that. */
+export function fullAccessRefusal(choice: Exclude<FullAccessChoice, "allowed"> | "unreadable", home: string = homeCotalDir()): string {
+  const app = home === userCotalDir(), elsewhere = `${app ? "" : "Use the COTAL_HOME of this Manager for that command. "}Or choose another permission mode.`;
+  if (choice === "never") return `Full access for Claude Code is set to Never on this computer. ${app ? "The Cotal app's Settings or " : ""}\`cotal host full-access allow\` there changes that. ${elsewhere}`;
+  if (choice === "unreadable") return `This computer's choice about Full access for Claude Code can't be read, so nothing starts with it. ${app ? "Open the Cotal app's Settings or run" : "Run"} \`cotal host full-access\` there. ${elsewhere}`;
+  return `Nobody has allowed Full access for Claude Code on this computer yet. ${app ? "Allow it there once, in the Cotal app's Settings or with" : "Run"} \`cotal host full-access allow\`${app ? "" : " there once"}, then start the agent again. ${elsewhere}`;
 }

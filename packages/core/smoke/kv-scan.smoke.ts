@@ -31,6 +31,7 @@ import type { Bucket } from "@nats-io/kv/internal";
 import { IncompleteKvScan, isReachable, lastKvEntries, liveKvEntries, liveKvValues, walkKvEntries } from "../src/index.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
+import { scanKvEntries } from "../src/kv-scan.js";
 
 const PORT = await pickFreePort();
 const SERVER = `nats://127.0.0.1:${PORT}`;
@@ -105,6 +106,18 @@ try {
   const backing = await (await jetstreamManager(nc)).streams.info("KV_shape_small");
   check("scan keeps its backing KV stream file-backed", backing.config.storage === "file", backing.config.storage);
   check("temporary scan consumer uses native memory-backed state", scanMemory === true, { mem_storage: scanMemory ?? false });
+
+  {
+    const tail = await kvm.create("revision_tail", { history: 1 });
+    await tail.put("family.delete", enc("delete"));
+    await tail.put("family.purge", enc("purge"));
+    const cut = await tail.put("family.witness", enc("keep"));
+    await tail.delete("family.delete");
+    await tail.purge("family.purge");
+    const { entries } = await scanKvEntries(tail, "family.>", undefined, cut + 1);
+    check("a sequence-bounded scan sees both deletion markers and does not read the witness",
+      entries.map(({ key, operation }) => `${key}:${operation}`).join() === "family.delete:DEL,family.purge:PURGE");
+  }
 
   // ── 1b. AN ENTRY THAT EXPIRES DURING THE PASS ──────────────────────────────────────────────────
   // The broker counts what is stored when the consumer is made. An entry with a lifetime of its own can be gone before

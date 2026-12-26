@@ -482,6 +482,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       const registered = await registerRemoteManagerAuthority({
         space,
         server,
+        workspaceRoot: root,
         owner: material.owner,
         instanceId: state.instanceId,
         serveActor: actors.serve,

@@ -11,6 +11,18 @@ interface PendingEnrollment<T> {
   input: T;
 }
 
+/** A launch's target without its label, which only names the agent for people: another release may label the same
+ *  start differently. Throws on a target that is no object or a label that is no text, so a damaged target matches none. */
+export function unlabelled<T extends { label?: unknown }>(target: T): Omit<T, "label"> {
+  if (target === null || typeof target !== "object" || Array.isArray(target)) throw new Error("the launch target is not an object");
+  const { label, ...rest } = target;
+  if (label !== undefined && (typeof label !== "string" || !label)) throw new Error("the target's label is not a name");
+  return rest;
+}
+
+type LaunchAuthority = { target: { label?: unknown }; [field: string]: unknown };
+const authorityText = (authority: LaunchAuthority): string => canonicalJson({ ...authority, target: unlabelled(authority.target) });
+
 /** A manager's pending actor is replayed only for the same owner, spawner and launch authority.
  * A retry supplies fresh served-spawn authorization without replacing this enrollment's token. */
 export async function pendingEnrollment<T>(args: {
@@ -19,10 +31,12 @@ export async function pendingEnrollment<T>(args: {
   instanceId: string;
   actor: string;
   input: T;
-  authority: unknown;
+  authority: LaunchAuthority;
 }): Promise<{ key: string; record: PendingEnrollment<T>; created: boolean }> {
   const key = `manager/enrollments/${spaceKey(args.space)}/${args.instanceId}/${args.actor}.json`;
   const authority = canonicalJson(JSON.parse(JSON.stringify(args.authority)));
+  // Before anything is stored: a record that no launch can match would hold the name for good.
+  const wanted = authorityText(JSON.parse(authority));
   const candidate = {
     v: 1 as const,
     requestId: `enroll${mintLifecycleUid()}`,
@@ -40,7 +54,9 @@ export async function pendingEnrollment<T>(args: {
   if (record === null || typeof record !== "object" || record.v !== 1 || !/^enroll[a-z0-9]{26,32}$/.test(record.requestId) ||
       !/^[a-z0-9]{26,32}$/.test(record.lifecycleUid) || !/^[A-Za-z0-9_-]{43}$/.test(record.actorToken))
     throw new Error(`pending enrollment for "${args.actor}" is invalid; refusing to replace its token`);
-  if (record.authority !== authority)
+  let held: string | undefined;
+  try { held = typeof record.authority === "string" ? authorityText(JSON.parse(record.authority)) : undefined; } catch { /* Unreadable, it matches none. */ }
+  if (held === undefined || held !== wanted)
     throw new Error(`the name "${args.actor}" is held by this manager's earlier enrollment with different launch authority. Retry the original persona and caller, then stop the launched agent before changing its authority`);
   // Validate JSON before any saved request is sent. A corrupt record must never become a new request.
   canonicalJson(record.input);
