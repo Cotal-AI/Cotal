@@ -126,7 +126,9 @@ An open mesh session recreates its own durable when it rebinds.
 
 ## Reply correlation
 
-A DM's explicit `replyTo` must name a message from that peer that is still waiting for an answer.
+A DM's explicit `replyTo` must name a message from that peer that this session received.
+Several DMs can name the same message, for example a first word, progress and the result.
+The session remembers the last 1,024 messages that already got an answer.
 The explicit argument takes precedence over a message bound to the current tool call.
 Without an explicit argument, the bound message takes precedence.
 Otherwise the runtime selects the peer's oldest unanswered message without a reply already in flight, only when all of that peer's

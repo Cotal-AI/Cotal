@@ -104,6 +104,9 @@ export class AgentMessaging {
   private roleHolders(...args: Parameters<MeshAgent["roleHolders"]>): ReturnType<MeshAgent["roleHolders"]> { return this.deps.roleHolders(...args); }
   private get unanswered() { return this.deps.unanswered(); }
   private _contextId: string | undefined;
+  /** By message id, oldest first: messages from peers that wait for no answer and can still be named in
+   *  `replyTo` (bounded). One got its answer, or answered a question of ours. */
+  readonly answered = new Map<string, { fromId: string; contextId?: string }>();
   /** The per-call correlation a {@link withCorrelation} scope binds for the sends inside it. */
   private readonly correlation = new AsyncLocalStorage<Correlation>();
   /** By sender id, least recently heard first: the display name of each peer that sent us a DM or
@@ -191,18 +194,19 @@ export class AgentMessaging {
     if (this.asked.size > MAX_CORRELATIONS) this.asked.delete(this.asked.keys().next().value!);
   }
 
-  /** The unanswered message a DM to `peerId` answers. `replyTo` names it, and must be a message
-   *  from that peer that is still waiting for an answer. Otherwise the scope's `replyTo` names it if
-   *  it is that peer's, else it is the oldest one from that peer no other DM in flight is answering.
+  /** The message a DM to `peerId` answers. `replyTo` names it, and must be a message from that peer. It
+   *  can already have an answer, because an answer can take several DMs. Otherwise the scope's
+   *  `replyTo` names it if it is that peer's, else it is the oldest one from that peer that still
+   *  waits and that no other DM in flight is answering.
    *  The oldest is taken only while all of that peer's waiting messages, including those a DM in
    *  flight is answering, share one conversation (`contextId`): across several, a guess could put
    *  the answer in the wrong conversation, so the DM is refused with the list to choose from. A
    *  caller with its own `contextId` answers only in the conversation its scope names. */
   private answering(peerId: string, replyTo?: string): { id: string; contextId?: string } | undefined {
     if (replyTo) {
-      const e = this.unanswered.get(replyTo);
+      const e = this.unanswered.get(replyTo) ?? this.answered.get(replyTo);
       if (!e || e.fromId !== peerId)
-        throw new Error(`replyTo "${attributionSafe(replyTo)}" is not a message from this peer that is waiting for an answer`);
+        throw new Error(`replyTo "${attributionSafe(replyTo)}" is not a message from this peer that this session knows`);
       return { id: replyTo, contextId: e.contextId };
     }
     const c = this.correlation.getStore();
@@ -231,11 +235,20 @@ export class AgentMessaging {
     this.senders.delete(item.fromId);
     this.senders.set(item.fromId, item.fromName);
     if (this.senders.size > MAX_CORRELATIONS) this.senders.delete(this.senders.keys().next().value!);
-    if (!item.historical && item.id !== "" && !this.answersQuestion(item)) {
-      // A DM back to this peer answers it (see dm()). An answer to our own question needs none.
+    if (item.historical || item.id === "") return;
+    // An answer to our own question needs none.
+    if (this.answersQuestion(item)) this.noteAnswered(item.id, item);
+    else {
+      // A DM back to this peer answers it (see dm()).
       this.unanswered.set(item.id, { fromId: item.fromId, contextId: item.contextId, text: ownCopy(item.text.slice(0, 80)) });
       if (this.unanswered.size > MAX_CORRELATIONS) this.unanswered.delete(this.unanswered.keys().next().value!);
     }
+  }
+
+  private noteAnswered(id: string, { fromId, contextId }: { fromId: string; contextId?: string }): void {
+    this.answered.delete(id);
+    this.answered.set(id, { fromId, contextId });
+    if (this.answered.size > MAX_CORRELATIONS) this.answered.delete(this.answered.keys().next().value!);
   }
 
   // ---- sending -------------------------------------------------------------
@@ -507,7 +520,10 @@ export class AgentMessaging {
     try {
       const { msg, ack } = await this.port.publish.unicast(recipient.id, text, addressFence ? { ...stamp, addressFence } : stamp);
       this.recordSentExcerpt(msg, text);
-      if (answered) this.unanswered.delete(answered.id);
+      if (answered) {
+        this.unanswered.delete(answered.id);
+        this.noteAnswered(answered.id, { fromId: recipient.id, contextId: answered.contextId });
+      }
       return { msg, peer, recipient, ack, recipientStatusAtSend };
     } finally {
       if (entry) entry.pending = false;
