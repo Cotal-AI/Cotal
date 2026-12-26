@@ -1,5 +1,5 @@
 import type { NatsConnection } from "@nats-io/transport-node";
-import { JetStreamError, type Consumer, type ConsumerMessages, type JsMsg } from "@nats-io/jetstream";
+import { JetStreamError, type Consumer, type ConsumerInfo, type ConsumerMessages, type JsMsg } from "@nats-io/jetstream";
 
 /** The bytes one pull may ask for. The broker queues what a pull asked for on the connection at once,
  *  and cuts off a connection that takes too long to read its queue. A pull bounded only by a message
@@ -17,6 +17,19 @@ const PULL_MESSAGES = 100;
 /** The message did not fit into the bytes its pull asked for. */
 const tooLarge = (error: unknown): boolean =>
   error instanceof JetStreamError && /^message size exceeds maxbytes$/i.test(error.message);
+
+/** The messages that arrived from one consumer without acknowledgements. The broker numbers what it sends on a consumer and
+ *  sends each message once, so one that is lost with its connection shows only as a hole in those numbers. */
+export class Arrivals {
+  private last = 0;
+  /** Counts `m`, and throws when the broker sent one before it that never arrived. */
+  take(m: JsMsg): void { this.upTo(m.info.deliverySequence - 1); this.last++; }
+  /** For a pull that yielded nothing: throws when the broker has sent more than arrived, by the consumer's fresh `info`. */
+  complete(info: Pick<ConsumerInfo, "delivered">): void { this.upTo(info.delivered.consumer_seq); }
+  private upTo(sent: number): void {
+    if (sent !== this.last) throw new Error("the connection broke during the read, and messages the broker had sent were lost");
+  }
+}
 
 /** One pull of `bytes`, about 4 MB by default, or two messages at the payload limit in `nc.info` where that
  *  is more, up to 32 MB, and never more than the consumer allowed when its info was last read. It is read

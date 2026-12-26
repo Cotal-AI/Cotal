@@ -16,7 +16,7 @@ import { membershipInAllow, isChannelFamily, parsePrincipalKey, lifecycleNameKey
 import type { CotalMessage } from "./types.js";
 import { AckPolicy, DeliverPolicy, type JsMsg } from "@nats-io/jetstream";
 import { nanos } from "@nats-io/transport-node";
-import { pullWindow } from "./pull-window.js";
+import { Arrivals, pullWindow } from "./pull-window.js";
 
 /** What the durable-membership component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time, so a member a caller replaced on
@@ -106,11 +106,12 @@ export class EndpointDurable {
       copied++;
     };
     try {
-      const consumer = await this.conn.js.consumers.get(route.stream, name);
+      const consumer = await this.conn.js.consumers.get(route.stream, name), arrivals = new Arrivals();
       let pending = (await consumer.info()).num_pending;
       while (pending > 0) {
         let got = 0, held = 0;
         for await (const m of pullWindow(nc, consumer, pending, 5_000)) {
+          arrivals.take(m);
           got++;
           held = m.info.pending;
           if (m.seq > toSeqIncl) return copied;
@@ -118,7 +119,13 @@ export class EndpointDurable {
           // Nothing after this one belongs to the copy, so another pull could only fail it.
           if (m.seq === toSeqIncl) return copied;
         }
-        if (got === 0) break;
+        if (got === 0) {
+          // A pull also ends empty when it timed out or the connection was away. Only the broker can say that nothing is left.
+          const info = await consumer.info();
+          arrivals.complete(info);
+          if (info.num_pending > 0) throw new Error(`stored copy of "${channel}": the read ended with pending posts`);
+          break;
+        }
         // The broker's own count with the last message leaves out posts retention removed meanwhile.
         pending = Math.min(pending - got, held);
       }
