@@ -129,7 +129,7 @@ const FOUND: Record<string, Partial<Record<string, string>> & { readonly other: 
   connectors: { ok: "The agent app connections on this computer are set up.", other: "The agent app connections on this computer need setting up again." },
   spaces: { ok: "Every space on this computer is running.", other: "Some spaces have stopped on this computer." },
   "stale-registration": { other: "An old registration of this computer is still in this space." },
-  account: { other: "Sign in again on this computer to keep using it from your spaces." },
+  account: { cannot: HERE, other: "Sign in again on this computer to keep using it from your spaces." },
 };
 const CHANGE: Record<string, string> = {
   spaces: "Start those spaces again.",

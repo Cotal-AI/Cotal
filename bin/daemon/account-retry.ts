@@ -164,7 +164,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     return result;
   };
   const settle = async (method: "PUT" | "GET", result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
-    const bareRefusal = result.status === 401 || result.status === 403;
+    const bareRefusal = (result.status === 401 || result.status === 403) && !accountRemoval(result.body);
     const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
     const outcome = classifyAccountRead(result.status, result.body, rejected, result.retryAfterMs);
     if (outcome.kind === "sign-in") { hooks.requireSignIn(context, outcome.reason); return outcome; }

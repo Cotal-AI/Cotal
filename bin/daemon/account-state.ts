@@ -12,6 +12,8 @@ export interface AccountComputerStatus {
   lastRegistration?: string;
   desiredRevision?: number;
   message?: string;
+  /** Set while the accounts saved on this computer can't be read: which file, in words. */
+  unread?: string;
   /** Set only when this computer was removed from the account. */
   reason?: string;
   /** Present while a Cloud read is being retried. `notice` is the one sentence every view shows. */
@@ -33,7 +35,7 @@ export function validAccountComputerStatus(raw: unknown): raw is AccountComputer
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const r = raw as Record<string, unknown>;
   return (r.machineId === undefined || (typeof r.machineId === "string" && /^[0-9a-f-]{36}$/.test(r.machineId)))
-    && [r.idpUrl, r.sub, r.label, r.computer].every(value => value === undefined || typeof value === "string")
+    && [r.idpUrl, r.sub, r.label, r.computer, r.unread].every(value => value === undefined || typeof value === "string")
     && (r.accounts === undefined || (Array.isArray(r.accounts) && r.accounts.every(validAccountComputerStatus)))
     && validAccountSessions(r.sessions)
     && ["signed-out", "account", "per-space", "sign-in-required", "account-selection-required", "unavailable"].includes(String(r.mode))
