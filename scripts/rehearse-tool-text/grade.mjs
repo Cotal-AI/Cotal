@@ -14,7 +14,8 @@ const isPattern = (c) => typeof c === "string" && /[*>]/.test(c);
 const list = (v) => (Array.isArray(v) ? v : v === undefined || v === null || v === "" ? [] : [v]);
 const okCalls = (r, tool) => r.calls.filter((c) => c.tool === tool && c.ok);
 const allCalls = (r, tool) => r.calls.filter((c) => c.tool === tool);
-const alicePosts = (r) => r.posts.filter((p) => p.from === r.alice);
+// A seat's event feed is a channel too, and it writes there by itself. Only a post that alice chose to make counts.
+const alicePosts = (r) => r.posts.filter((p) => p.from === r.alice && !p.channel.startsWith("events."));
 const aliceDms = (r) => r.dms.filter((d) => d.from === r.alice);
 const check = (name, ok, detail) => ({ check: name, ok: Boolean(ok), detail });
 const time = (t) => (typeof t === "number" ? t : Date.parse(t));

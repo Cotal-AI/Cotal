@@ -100,6 +100,8 @@ class Sandbox {
       ...(process.env.NATS_SERVER_BIN ? { NATS_SERVER_BIN: process.env.NATS_SERVER_BIN } : {}),
       COTAL_HOME: join(this.root, "home"), XDG_CONFIG_HOME: join(this.root, "config"), TMPDIR: join(this.root, "tmp"),
       COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1", COTAL_DEFAULT_AGENT: args.harness,
+      // Nothing listens there, so a rehearsed agent that calls cotal_feedback can't write to the real intake.
+      COTAL_FEEDBACK_URL: "http://127.0.0.1:9/",
     };
   }
 

@@ -66,6 +66,9 @@ started, is named for a path in the sandbox, and every transcript in it records 
 inside the sandbox. Claude Code also adds an entry per working directory to `~/.claude.json`. The
 script leaves that file alone, because your live sessions write to it too.
 
+A rehearsed agent can call `cotal_feedback`. The sandbox points that tool at a closed port on this
+computer, so the call fails and nothing reaches the real intake.
+
 ## Teardown
 
 The sandbox holds copies of your harness credentials while it runs, so nothing in it is kept. After
