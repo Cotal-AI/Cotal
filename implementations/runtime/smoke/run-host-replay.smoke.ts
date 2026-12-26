@@ -568,12 +568,14 @@ try {
     }
   };
   const PULL_SUBJECT = `$JS.API.CONSUMER.MSG.NEXT.${wfjStreamName(SPACE)}.`;
+  const CREATE_SUBJECT = `CREATE.${wfjStreamName(SPACE)}.`;
   /** A relay the suite owns between the mediator's connection and the broker. Armed, it swallows the
-   *  chosen pull request for the journal stream, destroys every socket and refuses every redial
-   *  until the suite heals it. */
+   *  first pull request of the chosen journal read, destroys every socket and refuses every redial
+   *  until the suite heals it. A read creates its consumer and then opens several pulls, so a new
+   *  read is the first pull after a create. */
   const pullRelay = async () => {
     const sockets = new Set<Socket>();
-    let armedIn = 0, down = false, pulls = 0;
+    let armedIn = 0, down = false, pulls = 0, created = false;
     let cutAt: number | undefined;
     const server = createServer((client) => {
       if (down) { client.destroy(); return; }
@@ -588,9 +590,12 @@ try {
       client.on("data", (bytes: Buffer) => {
         const text = tail + bytes.toString("latin1");
         tail = text.slice(-(PULL_SUBJECT.length - 1));
+        if (text.includes(CREATE_SUBJECT)) created = true;
         if (text.includes(PULL_SUBJECT)) {
           pulls += 1;
-          if (armedIn > 0) {
+          const begins = created;
+          created = false;
+          if (begins && armedIn > 0) {
             armedIn -= 1;
             if (armedIn === 0) {
               down = true;
@@ -608,7 +613,7 @@ try {
     if (address === null || typeof address === "string") throw new Error("relay has no TCP address");
     return {
       url: `nats://127.0.0.1:${address.port}`,
-      /** The `nth` journal pull from now is swallowed and cut; the ones before it pass. */
+      /** The `nth` journal read from now is cut at its first pull; the ones before it pass. */
       arm: (nth = 1) => { armedIn = nth; },
       heal: () => { down = false; },
       pulls: () => pulls,
@@ -701,7 +706,7 @@ try {
   }
 
   // (c) the read-back after a binding is cut: the handler is in flight, its seat is submitted and
-  // its binding is appended. A step's first journal pull is the read before its handler and its
+  // its binding is appended. A step's first journal read is the one before its handler and its
   // second is the read that checks the binding landed, so the second one from the gate opening is cut.
   const READBACK_NOTICE = "reading the run's journal back after binding spawn";
   const readbackNotes: string[] = [];

@@ -1036,13 +1036,14 @@ function throwIfStackExhausted(settled: readonly PromiseSettledResult<unknown>[]
   if (exhausted !== undefined) throw exhausted.reason as Error;
 }
 
-/** A row the journal could not record ends the run ahead of a branch that was released or held
- *  (§7.6, §9.2, §10.5). The error names one row: the end of a step that was attempted if there is
- *  one, since nothing else says what it did, then the end of a step this host refused, then a
- *  `pending` row. */
+/** A row the journal could not record ends the run ahead of a branch that was released or held, and
+ *  whichever row was refused first (§7.6, §9.2, §10.5). The error names one row: the end of a step that finished if there is one,
+ *  since nothing else says what it did, then of a cancelled one, which may have started, then of one
+ *  this host refused, then a `pending` row. */
 function throwIfRowRefused(settled: readonly PromiseSettledResult<unknown>[]): void {
   const refused = settled.flatMap((r) => (r.status === "rejected" && r.reason instanceof JournalAppendRejected ? [r.reason] : []));
-  const row = refused.find((e) => e.state === "settled" && e.status !== "refused") ?? refused.find((e) => e.state === "settled") ?? refused[0];
+  const ended = (...except: string[]) => refused.find((e) => e.state === "settled" && !except.includes(e.status ?? ""));
+  const row = ended("refused", "cancelled") ?? ended("refused") ?? ended() ?? refused[0];
   if (row !== undefined) throw row;
 }
 
@@ -1136,7 +1137,7 @@ export async function runScope(
         // disagreement on a run the program has no standing to speak for.
         if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
           const settled = await Promise.allSettled(running);
-          if (e instanceof RunReleased || e instanceof RunHeld) throwIfRowRefused(settled);
+          if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected) throwIfRowRefused(settled);
           throw e;
         }
         // The first rejection cancels the rest, then rethrows. The intent travels WITH the
@@ -1253,17 +1254,17 @@ export async function runScope(
     // decision this driver may keep (its own cell). A HELD run rides the same hoist: the refused
     // step is settled `refused` and heals only when a resume REACHES it, and a resume
     // short-circuits a settled scope, so a race that completed over a held arm would bury the
-    // heal forever. A DIVERGENCE rides it too, and for the run's own sake rather than a step's:
+    // heal forever. It comes after the refused append, whose step is done and has no row to heal
+    // from. A DIVERGENCE rides it too, and for the run's own sake rather than a step's:
     // an arm whose journal lookup refused the program must not be discarded by the tie-break,
     // because the winner scan's `find` below would otherwise drop the losing arm's rejection on
     // the floor and hand the program a value recorded by a run this source no longer is. Measured
     // before this line: a losing arm's divergence, a pure sibling winning, and the run COMPLETED.
-    const refusedAppend = settled.find(
-      (r): r is PromiseRejectedResult =>
-        r.status === "rejected" &&
-        (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected || r.reason instanceof RunDivergence),
+    throwIfRowRefused(settled);
+    const heldOrDiverged = settled.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected" && (r.reason instanceof RunHeld || r.reason instanceof RunDivergence),
     );
-    if (refusedAppend !== undefined) throw refusedAppend.reason as Error;
+    if (heldOrDiverged !== undefined) throw heldOrDiverged.reason as Error;
 
     let winnerAt = -1;
     let winnerIndex = -1;
@@ -1372,7 +1373,7 @@ export async function runScope(
       // divergence cancels nothing.
       if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
         const settled = await Promise.allSettled(launched);
-        if (e instanceof RunReleased || e instanceof RunHeld) throwIfRowRefused(settled);
+        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected) throwIfRowRefused(settled);
         throw e;
       }
       for (const f of frames) f.signal.cancel("a sibling branch failed");

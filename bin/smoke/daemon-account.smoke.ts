@@ -4,14 +4,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createServer } from "node:http";
 import { deleteIdpSession, saveIdpSession, requestAccountMachine, signedInMachineAccounts } from "@cotal-ai/auth";
 import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
 import { findMesh, meshesDir, meshFile, recordMesh, removeMesh } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
+import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal } from "../daemon/manager-withdrawal.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
 import { pollAccountComputer } from "../daemon/account-retry.js";
@@ -29,6 +31,8 @@ import { createDaemonWorker } from "../daemon/worker.js";
 import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 import { routeRequests } from "../daemon/worker-owner.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE } from "../daemon/protocol.js";
+import { accountSteps, resultOf, scopePlan } from "../daemon/repair.js";
+import { ackStep } from "../daemon/cloud-repair.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"].includes(key)) delete process.env[key];
@@ -82,7 +86,7 @@ let heldReply: import("node:http").ServerResponse | undefined;
 const isolatedHosts = new Map<string, ReturnType<typeof recordIsolationHost>>();
 const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
 function recordIsolationHost() {
-  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "" };
+  return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "", refuse: undefined as (() => number) | undefined, refusal: {} };
 }
 function isolationReply(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse): void {
   const host = isolatedHosts.get(String(req.headers.authorization));
@@ -90,6 +94,7 @@ function isolationReply(req: import("node:http").IncomingMessage, res: import("n
   assert.equal(req.headers.host, new URL(host.issuer).host);
   const intent = req.url?.match(/^\/api\/machines\/([0-9a-f-]+)\/spaces\/fixture-space$/);
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
+  if (host.refuse) { const status = host.refuse(); req.resume(); res.writeHead(status); res.end(JSON.stringify(host.refusal)); return; }
   if (intent && req.method === "PUT") {
     let body = "";
     req.on("data", chunk => { body += String(chunk); });
@@ -153,6 +158,8 @@ await checkRecordIsolation();
 isolatedHosts.clear();
 await checkQueuedIntent();
 isolatedHosts.clear();
+await checkUnreadableSavedAccounts();
+isolatedHosts.clear();
 if (process.argv.includes("--account-record-isolation")) {
   fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve()));
   process.exit(0);
@@ -211,6 +218,132 @@ async function checkQueuedIntent(): Promise<void> {
       } finally { release(); await intent; writeFileSync(file, original); }
     }
   } finally { await account.close(); process.env.COTAL_HOME = previous; }
+}
+
+/** A saved file that can't be read neither ends the service nor changes what an account's host said. */
+async function checkUnreadableSavedAccounts(): Promise<void> {
+  const previous = process.env.COTAL_HOME;
+  const home = mkdtempSync(join(root, "unread-"));
+  process.env.COTAL_HOME = home;
+  const sub = "unread", idpUrl = `${issuer}/${sub}/auth`, owner = createHash("sha256").update(`${issuer}\0${sub}`).digest("hex");
+  const host = Object.assign(recordIsolationHost(), { issuer, idpUrl, sub });
+  isolatedHosts.set(`Bearer fixture-${sub}`, host);
+  saveIdpSession(home, idpUrl, { token: `fixture-${sub}`, sub, expiresAt: Date.now() / 1000 + 3600 });
+  recordMesh({ space: sub, server: "nats://127.0.0.1:4222", root: home, mode: "user", origin: "catalog", ts: new Date().toISOString(), catalogId: "fixture-space",
+    catalogRoot: home, catalogOwner: owner,
+    userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "fixture" } } });
+  const sessions = join(home, "idp-sessions.json"), catalogs = join(home, "space-catalogs.json");
+  writeFileSync(catalogs, JSON.stringify({ ver: 1, accounts: { [owner]: { idpUrl, issuer, sub, ownerKey: owner, advertised: false } } }));
+  // This computer already holds the space for the account, and it was removed here with the present sign-in.
+  mkdirSync(dirname(daemonManagerIntentFile(sub, home)), { recursive: true, mode: 0o700 });
+  writeManagerWithdrawal(home, sub, { unit: "cotal-manager-0.service", invocation: "0".repeat(32), launch: "0".repeat(64),
+    binding: { ...managerLogin(idpUrl, sub, `fixture-${sub}`), id: "fixture-space", revision: 1 } }, true, true);
+  writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [sub]: { owner, id: "fixture-space", revision: 1 } } }));
+  const scopedPaths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), logs: string[] = [];
+  const start = () => serveDaemon({ paths: scopedPaths, version: "0.157.2", sessionDir: home, log: line => logs.push(line) });
+  const waitFor = async (test: () => boolean, label: string) => {
+    for (const deadline = Date.now() + 25_000; !test() && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(test(), `${label}: ${JSON.stringify(logs)}`);
+  };
+  const words = (file: string) => `Cotal couldn't read ${file}, so it can't check the accounts saved on this computer.`;
+  const status = async () => {
+    const reply = await queryDaemon({ paths: scopedPaths });
+    assert.ok(reply.ok, JSON.stringify(reply));
+    return reply.result;
+  };
+  const printed = async () => (await promisify(execFile)(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", "status", "--daemon-home", home],
+    { env: { ...process.env, COTAL_HOME: join(root, "cli-cotal"), XDG_RUNTIME_DIR: runtime, COLUMNS: "1000" } })).stdout;
+  let scoped = await start();
+  const account = () => scoped.status().account!;
+  const provider = () => account().spaces.find(row => row.space === sub)?.provider;
+  const current = () => account().unread === undefined && account().desiredRevision === host.revision && typeof provider() === "string";
+  try {
+    await waitFor(current, "the account and its space are read");
+    for (const file of [sessions, catalogs]) {
+      const original = readFileSync(file);
+      // The host's bare refusal makes the service look at the saved sign-in, so the first damage meets a request under way.
+      let refused = false;
+      if (file === sessions) host.refuse = () => { refused = true; writeFileSync(file, "{"); return 401; };
+      else writeFileSync(file, "{");
+      await waitFor(() => account().unread !== undefined, `the status names the damaged ${file}`);
+      assert.equal(refused, file === sessions);
+      host.refuse = undefined;
+      const { lastRegistration } = account();
+      assert.equal(typeof lastRegistration, "string");
+      // Longer than two checks.
+      await new Promise(resolve => setTimeout(resolve, 12_000));
+      const damaged = await status(), shown = damaged.account!;
+      assert.deepEqual([shown.unread, shown.mode, shown.hostSupport, shown.lastRegistration, shown.desiredRevision, shown.message, shown.cloud],
+        [words(file), "account", "supported", lastRegistration, host.revision, undefined, undefined], "the account keeps what its host said");
+      assert.deepEqual(shown.spaces.map(row => [row.space, row.desired, row.provider, row.observed]), [[sub, true, null, "removed on this computer"]], "its space stays in the list as it was, without its account");
+      assert.equal(logs.filter(line => line === `daemon: ${words(file)}`).length, 1, "the log names the file once");
+      const steps = accountSteps(damaged);
+      assert.deepEqual(steps, [{ step: "account", outcome: "cannot", found: words(file) }]);
+      const scope = scopePlan({ digest: "", steps }, { spaces: new Set([sub]), idpUrl });
+      assert.equal(resultOf([], scope.steps, false).repaired, false, "Repair doesn't call the computer repaired, also for one account");
+      assert.equal(ackStep(steps[0]!, () => undefined).found, "The background service needs a change made on this computer.");
+      assert.equal((await printed()).split(words(file)).length, 2, "the printed status names the file");
+      host.revision++;
+      writeFileSync(file, original);
+      await waitFor(current, `the account's next revision arrives once ${file} is back`);
+    }
+    // Damaged only for the look a refused request takes at the saved sign-in: the next check, five seconds later, finds nothing wrong.
+    const healthy = readFileSync(sessions, "utf8"), named = () => logs.filter(line => line === `daemon: ${words(sessions)}`).length;
+    const cached = JSON.parse(healthy) as { sessions: Record<string, unknown> };
+    for (const damage of ["{", JSON.stringify({ ...cached, sessions: { ...cached.sessions, "not a provider": Object.values(cached.sessions)[0] } })]) {
+      const before = named();
+      let refusedAt = 0;
+      host.refuse = () => { refusedAt = Date.now(); host.refuse = undefined; writeFileSync(sessions, damage); return 401; };
+      await waitFor(() => refusedAt > 0 && (account().unread !== undefined || Date.now() - refusedAt > 3_000), "the refused request is over");
+      const seen = account();
+      writeFileSync(sessions, healthy);
+      assert.deepEqual([seen.unread, seen.mode, seen.cloud, named() - before], [words(sessions), "account", undefined, 1], "the failed look names the file by itself");
+      host.revision++;
+      await waitFor(current, "the next check reads the account again");
+    }
+    // Damaged between the two reads of one check of the saved accounts. The status looks at them too, and that look isn't the check.
+    const lines = logs.length, read = fs.readFileSync;
+    let last: unknown;
+    const restore = () => { fs.readFileSync = read; syncBuiltinESMExports(); };
+    fs.readFileSync = ((...args: Parameters<typeof read>) => {
+      const content = read(...args);
+      if (args[0] === catalogs && last === sessions && /at signedInMachineAccounts .*\n\s+at Object\.read /.test(new Error().stack!)) { restore(); writeFileSync(sessions, "{"); }
+      last = args[0];
+      return content;
+    }) as typeof read;
+    syncBuiltinESMExports();
+    try { await waitFor(() => account().unread !== undefined, "the second read fails"); } finally { restore(); }
+    assert.deepEqual([account().unread, logs.slice(lines)], [words(sessions), [`daemon: ${words(sessions)}`]], "the log names the file, in one line");
+    host.revision++;
+    writeFileSync(sessions, healthy);
+    await waitFor(current, "the account is read again");
+    assert.deepEqual(logs.filter(line => line.includes("is retrying")), [], "a damaged file starts no retry of the host");
+
+    // Only an account of an earlier sign-in can't be read. The one signed in now is still followed.
+    const original = readFileSync(catalogs, "utf8");
+    const kept = JSON.parse(original) as { ver: number; accounts: Record<string, unknown> };
+    writeFileSync(catalogs, JSON.stringify({ ...kept, accounts: { ...kept.accounts, earlier: null } }));
+    host.revision++;
+    await waitFor(() => account().desiredRevision === host.revision && provider() === null, "the account is still followed");
+    assert.equal((await status()).account?.unread, undefined);
+    writeFileSync(catalogs, original);
+
+    await scoped.close();
+    const saved = readFileSync(sessions);
+    writeFileSync(sessions, "{");
+    scoped = await start();
+    const fresh = (await status()).account!;
+    assert.deepEqual([fresh.mode, fresh.unread, fresh.message, fresh.accounts], ["unavailable", words(sessions), words(sessions), []], "a service started with the damaged file doesn't call the computer signed out");
+    assert.equal((await printed()).split(words(sessions)).length, 2, "the printed status says it once");
+    host.revision++;
+    writeFileSync(sessions, saved);
+    await waitFor(current, "it reads the account once the file is back");
+    host.refusal = { code: "computer-removed" };
+    host.refuse = () => { writeFileSync(sessions, "{"); return 401; };
+    await waitFor(() => account().mode === "sign-in-required" && account().unread !== undefined, "a removal the host states outright counts while the file is damaged");
+    assert.equal(account().reason, "computer-removed");
+    console.log("ok a saved file that can't be read leaves the service running, and its status names the file");
+  } finally { await scoped.close(); process.env.COTAL_HOME = previous; }
 }
 
 async function checkRecordIsolation(): Promise<void> {
@@ -815,7 +948,8 @@ try {
   holdNext = undefined; const answered = heldReply!; heldReply = undefined;
   tokenBody = {}; const removedTokens = tokens;
   answered.writeHead(401); answered.end(JSON.stringify(refusal));
-  await until(() => tokens > removedTokens && daemon.status().account?.mode === "sign-in-required", "a removed computer asks for a sign-in even when the token route rejects its session", 20_000);
+  await until(() => daemon.status().account?.mode === "sign-in-required", "a removed computer asks for a sign-in even when the token route rejects its session", 20_000);
+  assert.equal(tokens, removedTokens, "the host's removal needs no look at the saved sign-in");
   const removedStatus = await queryDaemon({ paths });
   assert.ok(removedStatus.ok);
   assert.equal(removedStatus.result.account?.reason, "computer-removed");

@@ -155,13 +155,13 @@ valid refuses `CONFLICT`, naming its expiry, and so does one that is not a nativ
 `--profile` still defaults to `agent`, so a replacement of an observer or admin credential needs
 `--profile observer` or `--profile admin`; a replacement with another profile than the one it
 replaced warns `REPLACED_PROFILE_CHANGED`. A replacement holds only the grants its persona file,
-`--identity` or grant flags name, not those of the agent credential it replaced. When both are
-agent-profile credentials, the old one names this space's account as issuer, and their ordinary
-grants differ, the receipt warns `REPLACED_GRANTS_CHANGED`, naming those channels and the
-`--allow-subscribe`, `--allow-publish` and
-`--role` flags that name the replaced ones. A standing credential with plugin-channel rows refuses
-replacement before its bytes change. With no standing credential under the label, `--replace`
-mints a new one and warns `NOTHING_REPLACED`. Exported files stay unchanged; the warning names
+`--identity` or grant flags name, not those of the agent credential it replaced. The receipt compares
+the two when both are agent credentials of this space's account. It warns `REPLACED_GRANTS_CHANGED`
+when their ordinary grants differ, naming those channels and the `--allow-subscribe`,
+`--allow-publish` and `--role` flags that name the replaced ones. The same warning names each deny
+row the old credential has and the replacement does not have, also with unchanged grants. A standing
+credential with plugin-channel rows refuses replacement before its bytes change. With no standing
+credential under the label, `--replace` mints a new one and warns `NOTHING_REPLACED`. Exported files stay unchanged; the warning names
 `doctor auth --space <space>` to inspect their state and the guidance for each file, and the
 space's root to run it in, since `doctor auth` reads the root it runs in.
 `--replace` takes no `--out`. To re-mint an existing export in place, omit `--replace` and pass

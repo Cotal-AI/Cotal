@@ -104,6 +104,57 @@ assert.ok(changed.items.some((row) => "connection" in row && row.connection === 
   });
 }
 
+// Full access is only given at the start. A running seat shows it while it is in it, and is never switched to it.
+{
+  let mode = "bypassPermissions";
+  const sent: string[] = [];
+  const options = new StructuredOptions(async (request) => {
+    if (request.subtype === "set_permission_mode") { mode = String(request.mode); sent.push(mode); return { mode }; }
+    return { current_permission_mode: mode };
+  }, { "permission-mode": ["bypassPermissions", "default", "auto"] });
+  const shown = async (): Promise<unknown> => { const read = await options.options(); return read.supported ? [read.options[0]!.value, read.options[0]!.choices.map((choice) => choice.name)] : "unknown"; };
+  const write = (value: string): Promise<string> => options.setOption("permission-mode", value).then(() => "confirmed", (error: Error) => error.message);
+  const atStart = await shown(), left = await write("default");
+  assert.deepEqual({ atStart, left, after: await shown(), back: await write("bypassPermissions"), stays: await shown(), sent }, {
+    atStart: ["bypassPermissions", ["Default", "Auto", "Full access"]], left: "confirmed", after: ["default", ["Default", "Auto"]],
+    back: "Claude Code only gets Full access when the agent starts.", stays: ["default", ["Default", "Auto"]], sent: ["default"],
+  });
+}
+// A seat that can go to no other mode says so, and takes no write then. Leaving Full access can take the last other one away.
+{
+  const locked = async (fixed: string[], ...writes: string[]): Promise<unknown[]> => {
+    let mode = fixed[0]!, sent = 0;
+    const options = new StructuredOptions(async (request) => {
+      if (request.subtype === "set_permission_mode") { mode = String(request.mode); sent++; }
+      return request.subtype === "set_permission_mode" ? { mode } : { current_permission_mode: mode };
+    }, { "permission-mode": fixed }), seen: unknown[] = [];
+    const look = async (): Promise<void> => { const read = await options.options(); seen.push(read.supported && [read.options[0]!.value, read.options[0]!.locked !== undefined]); };
+    await look();
+    for (const value of writes) {
+      const before = sent, code = await options.setOption("permission-mode", value).then(() => undefined, (error: { code?: string }) => error.code);
+      if (code !== undefined) seen.push([code, sent - before]);
+      await look();
+    }
+    return seen;
+  };
+  assert.deepEqual(await locked(["bypassPermissions", "default"], "default", "default"), [["bypassPermissions", false], ["default", true], ["failed-precondition", 0], ["default", true]]);
+  assert.deepEqual(await locked(["bypassPermissions", "default", "auto"], "default", "auto"), [["bypassPermissions", false], ["default", false], ["auto", false]]);
+  assert.deepEqual([await locked(["bypassPermissions"]), await locked(["default"], "default"), await locked(["default", "default"])], [[["bypassPermissions", true]], [["default", true], ["failed-precondition", 0], ["default", true]], [["default", true]]]);
+}
+// The one mode left to choose is not always the one in force. Then nothing is locked, and going there is a change.
+{
+  let mode = "plan", sent = 0;
+  const options = new StructuredOptions(async (request) => {
+    if (request.subtype !== "set_permission_mode") return { current_permission_mode: mode };
+    mode = String(request.mode); sent++;
+    return { mode };
+  }, { "permission-mode": ["bypassPermissions", "default"] });
+  const look = async (): Promise<unknown> => { const read = await options.options(); return read.supported && [read.options[0]!.value, read.options[0]!.choices.map((choice) => choice.value), read.options[0]!.locked !== undefined]; };
+  const before = await look();
+  await options.setOption("permission-mode", "default");
+  assert.deepEqual([before, sent, await look()], [["plan", ["default"], false], 1, ["default", ["default"], true]]);
+}
+
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);
 // A seat that started without the folder's own settings says so in the same list.

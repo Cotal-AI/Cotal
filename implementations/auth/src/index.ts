@@ -97,6 +97,7 @@ export {
   IdpUnreachableError,
   IdpDeviceAuthorizationRefusedError,
   IdpSessionRejectedError,
+  SavedAccountsUnreadableError,
   IdpRateLimitedError,
   IdpTokenServerError,
   type IdpSession,
