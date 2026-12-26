@@ -6,15 +6,15 @@
  * `wake-feed.ts`, so a restarted or second server never takes another's.
  */
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 import {
   MAX_LINE_BYTES, MAX_REQUEST_BYTES, parseModFrame, type CommandAsk, type CommandRequest, type ModAnswer, type ModCompaction, type ModDelta, type ModHello, type StreamRequest,
 } from "./command-frames.js";
 import { CLAUDE_FLOOR_TEXT as FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
+import { socketFolder } from "./socket-folder.js";
 
 const NO_READER =
   `the command mod is not running in this Claude Code session; it needs Claude Code ${FLOOR_TEXT} or later with mods on ` +
@@ -29,12 +29,7 @@ export const WINDOWS_UNSUPPORTED =
 function commandDir(): string {
   // Only reached where the feed runs: Windows opens no socket (`openCommandFeed`), and its reader exits first.
   if (process.platform === "win32") throw new Error(WINDOWS_UNSUPPORTED);
-  const uid = process.getuid!();
-  const dir = join(tmpdir(), `cotal-claude-cmd-${uid}`);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
-  if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0) throw new Error(`${dir} is not a private directory of this user's`);
-  return dir;
+  return socketFolder("cmd");
 }
 
 const ENTRY = /^(\d+)-(\d+)\.sock$/;

@@ -10,12 +10,12 @@
  */
 import { approvalFrame } from "./approval-notice.js";
 import type { ApprovalNotice } from "./app-host.js";
-import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InlineDeliveryBatch, InlineDeliveryPayload, RenderedInboxPreview } from "@cotal-ai/connector-core";
 import { NativeDeliveries } from "./native-deliveries.js";
+import { socketFolder } from "./socket-folder.js";
 
 /** A connection id the feed carries. Gateway ids are UUIDs, so anything else is not one. */
 export const WAKE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -25,13 +25,7 @@ const WIN_PREFIX = "cotal-claude-wake-";
 
 /** Where this user's sockets live: a private directory, or Windows' pipe namespace. */
 function wakeDir(): string {
-  if (process.platform === "win32") return WIN_PIPES;
-  const uid = process.getuid!();
-  const dir = join(tmpdir(), `cotal-claude-wake-${uid}`);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
-  if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0) throw new Error(`${dir} is not a private directory of this user's`);
-  return dir;
+  return process.platform === "win32" ? WIN_PIPES : socketFolder("wake");
 }
 
 const entryName = (claudePid: number, serverPid: number) =>
