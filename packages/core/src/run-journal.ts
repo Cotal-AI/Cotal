@@ -521,15 +521,15 @@ async function readReplay(
   const pending = (await consumer.info(true)).num_pending;
   if (pending === 0) return { records: [], lastSeq: 0 };
   // By stream position, so a record that the broker delivers again takes its own place and no other.
-  const stored = new Map<number, StoredRunJournalRecord>(), firsts = new Set<number>();
-  let numbered = 0;
+  const stored = new Map<number, StoredRunJournalRecord>();
   const open = new Set<ConsumerMessages>();
   // A pull may still be opening when the reading ends, so it is stopped once it is open.
   let over: { error?: Error } | undefined;
   const stopAll = (error?: Error) => { over ??= { error }; for (const iter of open) iter.stop(error); };
   // Only silence ends a read that is not whole. The client stops watching for missed heartbeats while its
   // connection is down, so a pull that began on a link that then dropped would wait for as long as the
-  // outage lasts. The time starts again with every new record, so a slow link that delivers may take longer.
+  // outage lasts. The time starts again with every new record of this read, so a slow link that delivers may
+  // take longer, and a run that goes on appending does not keep a read alive.
   const deadline = setTimeout(() => stopAll(new TimeoutError()), REPLAY_SILENCE_MS);
   const read = async (): Promise<void> => {
     while (!over) {
@@ -540,16 +540,17 @@ async function readReplay(
         for await (const m of window) {
           m.ack();
           if (stored.has(m.seq)) continue;
-          deadline.refresh();
           const record = parseRunJournalRecord(m.json(), subject);
+          // The records that were counted are the first ones the broker delivers, and in a whole journal they
+          // are numbered below the count. One numbered higher that comes later was appended since. One that
+          // comes among the first proves that a record before it is gone, and the numbering check below says
+          // which: what was delivered before it is here or waits in one of the pulls, and a stopped pull still
+          // yields that. Where deliveries were repeated, the proof can come too late to be told from an
+          // append. Then the silence ends this read, and the next one decides.
+          if (record.n >= pending && m.info.deliverySequence > pending) continue;
+          deadline.refresh();
           stored.set(m.seq, { seq: m.seq, record });
-          // The run is whole once every number below the count is here. A record appended since the count was
-          // taken has a higher one, and may arrive while another pull still reads its last. A journal that
-          // lost records never has them all: it is as whole as it gets when what the broker delivered first,
-          // as many as the count, is here.
-          if (record.n < pending) numbered++;
-          if (m.info.deliverySequence <= pending) firsts.add(m.seq);
-          if (numbered >= pending || firsts.size >= pending) return stopAll();
+          if (record.n >= pending || stored.size >= pending) return stopAll();
         }
       } finally {
         for (const iter of mine) open.delete(iter);
@@ -564,8 +565,7 @@ async function readReplay(
   }
   if (over?.error) throw over.error;
   // Each record went to one of the pulls, so the order they arrived in is not the order of the journal.
-  const records = [...stored.values()].sort((a, b) => a.seq - b.seq).slice(0, pending);
-  if (records.length !== pending) throw new RunJournalReplayIncomplete(runId, pending, records.length);
+  const records = [...stored.values()].sort((a, b) => a.seq - b.seq);
   // A count is only self-consistency: it says the consumer delivered what it promised, not that what
   // it promised is the whole run. The CHAIN is the integrity check — every record carries its
   // ordinal, so `records[i].n === i` fails on a short front (a purge that retired the run, a
@@ -577,6 +577,7 @@ async function readReplay(
       throw new RunJournalPrefixTruncated(runId, records[i]!.seq, i, records[i]!.record.n);
     }
   }
+  if (records.length !== pending) throw new RunJournalReplayIncomplete(runId, pending, records.length);
   // The chain proves the records are CONSECUTIVE; it does not prove they start where a run starts.
   // A step numbered 0, or an activation that replayed something, is a journal beginning in the
   // middle of a story with its page numbers rewritten — so the genesis anchor stays alongside it.

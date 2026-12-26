@@ -191,7 +191,7 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
 // The hook runs when the replay has taken its count and has asked for nothing yet.
 {
   const a = await activateRun(js, jsm, startRun("r-growing", "d1", 1));
-  const readWith = async (hook: (consumer: Consumer) => Promise<void>) => {
+  const readWith = async (hook: (consumer: Consumer) => Promise<void>, run = "r-growing") => {
     let counted = -1;
     const get = async (stream: string, name: string): Promise<Consumer> => {
       const consumer = await js.consumers.get(stream, name);
@@ -199,7 +199,7 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
       await hook(consumer);
       return consumer;
     };
-    const read = await replayRunJournal({ consumers: { get } } as unknown as typeof js, jsm, SPACE, "r-growing", tid())
+    const read = await replayRunJournal({ consumers: { get } } as unknown as typeof js, jsm, SPACE, run, tid())
       .then(({ records }) => records.map((r) => r.record.n), (e: Error) => e.name);
     return { counted, read };
   };
@@ -210,6 +210,28 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
     rounds.push(await readWith(async () => { for (let i = 0; i < 3; i++) await a.append({ round, i }, 1); }));
   c("40 replays each return what they counted, without the three records appended after the count",
     rounds.every(whole) && rounds.at(-1)!.counted === 1 + 39 * 3, rounds.find((r) => !whole(r)));
+
+  // Another reader takes the first record for a minute, and the run goes on appending meanwhile.
+  const busy = await activateRun(js, jsm, startRun("r-busy", "d1", 1));
+  for (let i = 0; i < 4; i++) await busy.append({ i }, 1);
+  let reading = true, appended = 0;
+  const startedAt = Date.now();
+  const [silent] = await Promise.all([
+    readWith(async (consumer) => { await consumer.next(); }, "r-busy").finally(() => { reading = false; }),
+    (async () => { while (reading && Date.now() - startedAt < 50_000) { await busy.append({ appended: appended++ }, 1); await new Promise((r) => setTimeout(r, 250)); } })(),
+  ]);
+  const silentMs = Date.now() - startedAt;
+  c("a read that misses a record ends after 20 seconds, although the run goes on appending",
+    silent.read === "TimeoutError" && silentMs > 19_000 && silentMs < 30_000 && appended > 40, { read: silent.read, silentMs, appended });
+
+  // The first record is gone for good, and the next one is delivered twice.
+  const torn = await activateRun(js, jsm, startRun("r-torn", "d1", 1));
+  for (let i = 0; i < 6; i++) await torn.append({ i }, 1);
+  await jsm.streams.purge(STREAM, { filter: wfjSubject(SPACE, "r-torn"), keep: 6 });
+  const tornAt = Date.now();
+  const hole = await readWith(async (consumer) => { (await consumer.next())!.nak(2_000); }, "r-torn");
+  c("a journal without its first record is refused at once, also when another record comes twice",
+    hole.counted === 6 && hole.read === "RunJournalPrefixTruncated" && Date.now() - tornAt < 5_000, { ...hole, ms: Date.now() - tornAt });
 
   // One record is taken back for 17 seconds. Its next delivery has a number above the count, and it comes
   // after every pull that was open at the start has expired without it.
