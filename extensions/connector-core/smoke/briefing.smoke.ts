@@ -98,12 +98,16 @@ cell("the workflow steer points agents at cotal_run and not cotal run start", ()
   }
 });
 
-// Claude Code loads a tool's description only after picking the tool by name, so these facts are what
-// an agent reads before it chooses between a post and a DM.
-cell("the channel guidance says who can read a post and a DM, and prescribes neither", () => {
-  assert.ok(CHANNEL_GUIDANCE.includes("A channel post, sent with cotal_send, goes to the agents on that channel."), CHANNEL_GUIDANCE);
-  assert.ok(CHANNEL_GUIDANCE.includes("A cotal_dm goes to one agent, and other agents can't read it."), CHANNEL_GUIDANCE);
-  assert.ok(CHANNEL_GUIDANCE.includes("who reports what, and where, comes from your task, your persona or the person you work for."), CHANNEL_GUIDANCE);
+// Claude Code loads a tool's description only after picking the tool by name, so this is what an agent
+// reads before it chooses between a post and a DM. The rule a person chose stands before the default.
+cell("the channel guidance puts a chosen way of working first and sends shared work to the channel otherwise", () => {
+  const order = [
+    "If your task, your persona, your Operating Model or the person you work for says who reports what, and where, follow that.",
+    "Otherwise: subscribe to the channel where what you need is published",
+    "When you are asked to tell a peer about shared work, such as a status or a result, post it on the channel you share and mention that peer there.",
+    "Use cotal_dm only for something one peer alone needs",
+  ].map((sentence) => CHANNEL_GUIDANCE.indexOf(sentence));
+  assert.ok(order.every((at, n) => at >= 0 && (n === 0 || at > order[n - 1]!)), `${order} in ${CHANNEL_GUIDANCE}`);
 });
 
 // The manager refuses once for a connector that cannot take it, so the briefing keeps no harness list.
@@ -121,9 +125,9 @@ cell("every harness states channel retention defaults and operator control", () 
   }
 });
 
-// How a team works differs, so the briefing states what a tool does and leaves the choice open.
-cell("no harness is told how its team works", () => {
-  const advice = [/post plans, status/i, /Keep multi-agent work/i, /Leave a channel with/i, /task's channel/i, /channel you work on/i, /silent acknowledgement/i, /lateral peers/i];
+// How a team works differs. Apart from the default above, the briefing states what a tool does.
+cell("no harness is told to prefer peers, leave channels or stay silent", () => {
+  const advice = [/Keep multi-agent work/i, /Prefer it to your harness/i, /Leave a channel with/i, /silent acknowledgement/i, /lateral peers/i];
   for (const [h, text] of all) for (const re of advice) assert.doesNotMatch(text, re, h);
   for (const [h, text] of all)
     assert.ok(text.includes("A post wakes an idle agent unless it set dnd or focus or made the channel quiet. A mention wakes the agent even in dnd"), h);

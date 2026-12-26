@@ -670,11 +670,11 @@ export function cotalToolSpecs(
       name: "cotal_send",
       title: "Cotal: broadcast to a channel",
       description:
-        "Post to a channel. Every agent on it can read the post, now or later. " +
+        "Post to a channel. Use it for anything more than one agent could use, now or later: briefs, plans, status, decisions, results. " +
         "Channels deliver in one of two ways. On a durable channel, the usual kind, every agent on it gets the post unless it has muted the channel, and a member that is offline gets it when it comes back. " +
         "On a live channel, an agent that is disconnected, busy or not yet joined when you post misses it, and nothing is kept for it, unless you mention it: an agent you mention gets a copy if it may read the channel and no other agent has its name. An idle agent is woken by a post, unless it set dnd or focus or made the channel quiet. " +
         "Separately, most channels replay history: an agent that joins later is shown recent posts, and those old posts don't wake it. cotal_channel_info says whether a channel replays. " +
-        "cotal_dm reaches one agent privately instead. Give the channel's full name. If you leave it out, the post goes to your default channel, the first one you are on and may post to. " +
+        "If only one agent will ever need it, use cotal_dm instead. Give the channel's full name. If you leave it out, the post goes to your default channel, the first one you are on and may post to. " +
         "To reach a group, post on a channel the group follows, such as review.announce. You can't post to a pattern such as review.>. To reach several channels, post to each one by name; cotal_channels lists them. " +
         'Example: `{channel: "review.login-page", text: "Review done: two issues, both in the session timeout."}`',
       schema: {
@@ -731,7 +731,7 @@ export function cotalToolSpecs(
       title: "Cotal: direct-message a peer",
       description:
         "Private message to one agent. Other agents can't read it. It wakes that agent even in dnd. An offline recipient can receive it only if the same lifecycle reconnects and its inbox still exists. " +
-        "To reach one agent and let others read it too, post on a channel with cotal_send and mention the agent there.",
+        "Use it for a question only that agent can answer, or a private detail. To tell an agent about shared work, such as a status or a result, or anything others could use now or later, post it on the task's channel with cotal_send and mention the agent there.",
       schema: {
         to: z.string().describe("The peer's name (or instance id)."),
         text: z.string().describe("The message."),
@@ -755,7 +755,7 @@ export function cotalToolSpecs(
             : "";
           const unobserved = recipientStatusAtSend === "unobserved" ? " The message is stored; delivery is not confirmed." : "";
           const asleep = sleepingDmNotice(recipientStatusAtSend === "unobserved" ? undefined : recipientStatusAtSend);
-          const receipt = `Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : ""} Other agents can't read it.${dup}`;
+          const receipt = `Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
           return ok(receipt + `\nmessage_id: ${sent.id}`);
         } catch (e) {
           if (e instanceof AmbiguousPeerError) {

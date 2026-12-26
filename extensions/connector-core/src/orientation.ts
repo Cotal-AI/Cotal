@@ -48,13 +48,20 @@ export const WORKFLOW_STEER =
   "its step journal. The `workflows` page in cotal_docs explains how to write one.";
 
 /** How channels, mentions, DMs and role requests behave, folded in beside
- *  {@link ORIENTATION_BOOTSTRAP} for every connector. Facts only: who reports what, and where, differs
- *  between ways of working and belongs to an Operating Model or a persona. A fresh seat may start on
+ *  {@link ORIENTATION_BOOTSTRAP} for every connector. Who reports what, and where, differs between
+ *  ways of working, so the task, the persona or an Operating Model comes first. The default for a seat
+ *  that has no such rule is the shared channel: without it, agents in the rehearsal sent results as
+ *  private messages and others on the channel missed them. A fresh seat may start on
  *  no channel, so it is told how to find and join one, and how a helper it spawns gets one. It grants
  *  nothing and changes no subscription. */
 export const CHANNEL_GUIDANCE =
-  "Cotal prescribes no way of working: who reports what, and where, comes from your task, your " +
-  "persona or the person you work for. A channel post, sent with cotal_send, goes to the agents on that channel. " +
+  "If your task, your persona, your Operating Model or the person you work for says who reports what, " +
+  "and where, follow that. Otherwise: subscribe to the channel where what you need is published, " +
+  "and publish what others may need on the channel where they will look for it. The channel you work " +
+  "on is where your work happens: post plans, status, results and decisions there with cotal_send. " +
+  "When you are asked to tell a peer about shared work, such as a status or a result, post it on the " +
+  "channel you share and mention that peer there. Use cotal_dm only for something one peer alone " +
+  "needs, such as a question only it can answer or a private detail, because other agents can't read a DM. " +
   "On a durable channel, the usual kind, every agent on it gets the post unless it muted the channel, " +
   "and one that is offline gets it when it comes back; on a live channel, one that is disconnected or " +
   "busy then misses it, unless the post mentions it by a name only it has and it may read the channel. " +
@@ -63,7 +70,7 @@ export const CHANNEL_GUIDANCE =
   "cotal history limit, so older posts may no longer be available. A post " +
   "wakes an idle agent unless it set dnd or focus or made the channel quiet. A mention wakes the " +
   "agent even in dnd, so a mention in an acknowledgement or sign-off can start a wake-up loop. " +
-  "A cotal_dm goes to one agent, and other agents can't read it. A cotal_anycast request waits " +
+  "A cotal_anycast request waits " +
   "until an agent that holds the role takes it. cotal_leave stops a channel's posts for you. " +
   "A channel's purpose is its registry note (cotal_channel_info); cotal_channels lists them and " +
   "cotal_join adds one within your read allowance. To follow every channel under a prefix, join a " +
