@@ -43,6 +43,7 @@ import {
   RunNotResumable,
   RunAlreadyStarted,
   RunJournalPrefixTruncated,
+  RunJournalReplayIncomplete,
 } from "@cotal-ai/core";
 import { TimeoutError, RequestError, ConnectionError, type NatsConnection } from "@nats-io/transport-node";
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
@@ -607,7 +608,7 @@ async function drive(
     engine = served;
   }
 
-  let appender;
+  let appender, replayed = false;
   try {
     appender = await activateRun(js, jsm, {
       space: req.space,
@@ -619,18 +620,22 @@ async function drive(
       at: req.handler.now(),
       expect,
     }, {
+      beforeRetry: () => { replayed = false; }, // The round before wrote nothing.
       // BETWEEN the replay and the activation, which is the only place this check is worth
       // anything: an activation appended over a rolled-back head is another record written into a
       // journal already known to be wrong, at an ordinal the deleted records already used.
       onReplayed: (replay) => {
+        replayed = true;
         assertJournalTailIntact(req.runId, recordedStatus, lastOrdinal(replay.records));
       },
     });
   } catch (e) {
     // Every one of these means "this driver does not hold this run", and none of them is a fact
     // about the program. A caller that treated them as a run result would be recording a conclusion
-    // about work it never saw.
-    if (isNotOurs(e)) return { status: "released", reason: e as Error };
+    // about work it never saw. A journal that did not arrive whole or in time is the same: nothing
+    // was written. Once it has arrived, a timeout is an activation that may have landed, and is raised.
+    if (isNotOurs(e) || !replayed && (e instanceof RunJournalReplayIncomplete || e instanceof TimeoutError))
+      return { status: "released", reason: e as Error };
     throw e;
   }
 

@@ -18,7 +18,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, sym
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { connect } from "@nats-io/transport-node";
+import { connect, TimeoutError } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { isReachable, createEndpointStreams, activateRun, replayRunJournal, openRecordsBucket, readRunRecord, createRunSpec, writeRunStatus, RunJournalTailTruncated } from "@cotal-ai/core";
@@ -1187,7 +1187,52 @@ console.log(`  (${seam.cells.length} cited cells checked against ${EXECUTED.leng
     changed.status !== "completed" && "code" in changed.reason && changed.reason.code === "L5009", why(changed));
 }
 
-const EXPECTED_CELLS = 102;
+// ── a journal that does not arrive whole at a takeover ───────────────────────────────────────
+//
+// The program has not run in that attempt and nothing was recorded, so the attempt is released.
+{
+  const handler = new CountingHandler();
+  const drive = (runId: string, over: typeof js, by: string, epoch: number) => attempt(driveRun(over, jsm, {
+    space: SPACE, endpoint: EP, kv, runId, source: PROGRAM, handler, lease: lease(by, epoch, epoch) }));
+  // Another reader keeps the first record of every read.
+  const holding = { publish: js.publish.bind(js), consumers: { get: async (stream: string, name: string) => {
+    const consumer = await js.consumers.get(stream, name);
+    await consumer.info(true);
+    await consumer.next();
+    return consumer;
+  } } } as unknown as typeof js;
+  for (const runId of ["d-late", "d-short", "d-again"])
+    await attempt(startRun(js, jsm, { space: SPACE, endpoint: EP, kv, runId, source: PROGRAM, handler, lease: lease("m1", 1, 1) }));
+  const effects = handler.effects.length;
+  const { records } = await replayRunJournal(js, jsm, SPACE, "d-short", "before");
+  await jsm.streams.deleteMessage("WFJ_" + SPACE, records[1]!.seq);
+  /** The last record of each journal, and the revision of each run's status. */
+  const written = async () => JSON.stringify(await Promise.all(["d-late", "d-short", "d-again"].map(async (runId) => [
+    (await jsm.streams.getMessage("WFJ_" + SPACE, { last_by_subj: `cotal.${SPACE}.wfj.${runId}` }))!.seq, (await readRunRecord(kv, EP, runId))!.status!.revision])));
+  const before = await written();
+  // The first read is whole, and the broker refuses the activation because its place in the journal is wrong. The
+  // second read misses a record.
+  let refused = 0;
+  const again = { consumers: { get: (stream: string, name: string) => (refused === 0 ? js : holding).consumers.get(stream, name) },
+    publish: (...[subject, body, opts]: Parameters<typeof js.publish>) => {
+      const at = "Nats-Expected-Last-Subject-Sequence";
+      refused++;
+      opts!.headers!.set(at, String(Number(opts!.headers!.get(at)) - 1));
+      return js.publish(subject, body, opts);
+    } } as unknown as typeof js;
+  const [late, short, second] = await Promise.all([drive("d-late", holding, "m2", 2), drive("d-short", holding, "m2", 2), drive("d-again", again, "m2", 2)]);
+  c("a takeover whose journal read runs out of time is released", late.status === "released" && late.reason.name === "TimeoutError", why(late));
+  c("a takeover whose journal arrives incomplete is released", short.status === "released" && short.reason.name === "RunJournalReplayIncomplete", why(short));
+  c("and so is one whose second read runs out of time after the broker refused its activation", refused === 1 && second.status === "released" && second.reason.name === "TimeoutError", { refused, why: why(second) });
+  const after = await written();
+  c("none performed an effect, and none wrote to its journal or its status", handler.effects.length === effects && after === before, { before, after });
+  // The activation lands and its answer is lost. That is not a journal that could not be read.
+  const unheard = { consumers: js.consumers, publish: async (...args: Parameters<typeof js.publish>) => { await js.publish(...args); throw new TimeoutError(); } } as unknown as typeof js;
+  const lost = await drive("d-late", unheard, "m3", 3);
+  c("a takeover whose activation got no answer is not called released", lost.status !== "released" && await written() !== after, why(lost));
+}
+
+const EXPECTED_CELLS = 107;
 console.log(`run-driver.smoke: ${ok} passed, ${fail} failed`);
 if (ok + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${ok + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

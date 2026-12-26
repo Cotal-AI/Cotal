@@ -33,8 +33,8 @@ import {
 
 /**
  * How many replays a drive makes of its own journal before a lost round fails the read. It is the
- * takeover's bound: `activateRun` tries three rounds by default, and the driver hands that loop no
- * `beforeRetry`, so a lost round there is replayed at once with no pause in between.
+ * takeover's bound: `activateRun` tries three rounds by default, and the driver's `beforeRetry` does
+ * not wait, so a lost round there is replayed at once with no pause in between.
  */
 export const OWN_REPLAY_ATTEMPTS = 3;
 

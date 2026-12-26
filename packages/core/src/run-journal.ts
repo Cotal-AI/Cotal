@@ -506,11 +506,16 @@ export async function replayRunJournal(
       await dropReplayConsumer(jsm, stream, durable);
       created = await jsm.consumers.add(stream, cfg);
     }
+    let replay: RunJournalReplay;
     try {
-      return await readReplay(js, stream, durable, created, subject, runId);
-    } finally {
-      await dropReplayConsumer(jsm, stream, durable);
+      replay = await readReplay(js, stream, durable, created, subject, runId);
+    } catch (e) {
+      // Why the read failed is the answer, whatever becomes of the consumer.
+      await dropReplayConsumer(jsm, stream, durable).catch(() => {});
+      throw e;
     }
+    await dropReplayConsumer(jsm, stream, durable);
+    return replay;
   });
 }
 
@@ -539,6 +544,8 @@ async function readReplay(
   if (pending === 0) return { records: [], lastSeq: 0 };
   // By stream position, so a record that the broker delivers again takes its own place and no other.
   const stored = new Map<number, StoredRunJournalRecord>();
+  // How often the broker had delivered each record when it last came, by stream position.
+  const deliveries = new Map<number, number>();
   // The delivery numbers that arrived ahead of a missing one, the last number before the first missing one,
   // and the lowest number that proves a hole in the journal.
   const arrived = new Set<number>();
@@ -547,15 +554,24 @@ async function readReplay(
   // A pull may still be opening when the reading ends, so it is stopped once it is open.
   let over: { error?: Error } | undefined;
   const stopAll = (error?: Error) => { over ??= { error }; for (const iter of open) iter.stop(error); };
-  // Only silence ends a read that is not whole. The client stops watching for missed heartbeats while its
-  // connection is down, so a pull that began on a link that then dropped would wait for as long as the
-  // outage lasts. The time starts again with every new record of this read, so a slow link that delivers may
-  // take longer, and a run that goes on appending does not keep a read alive.
-  // Where a hole is proven by then, the read says so. Which record is gone may not be known.
-  const deadline = setTimeout(
-    () => stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError()),
-    REPLAY_SILENCE_MS,
-  );
+  // Only silence ends a read that is not whole, once the broker has said what it delivered or has not
+  // answered. The client stops watching for missed heartbeats while its connection is down, so a pull that
+  // began on a link that then dropped would wait for as long as the outage lasts. The time starts again with
+  // every new record of this read, so a slow link that delivers may take longer, and a run that goes on
+  // appending does not keep a read alive.
+  // Where the broker has nothing left and had made no delivery but those that had come here before it was
+  // asked, a counted record that is not here is gone. The checks below say so, and which one where the records
+  // that were kept show it. A delivery to another reader, or one on its way, leaves it open.
+  // Where a hole is proven all the same, the read says so. Which record is gone may not be known.
+  const silent = async (): Promise<void> => {
+    const had = stored.size, seen = [...deliveries.values()].reduce((sum, times) => sum + times, 0);
+    const info = seen > 0 ? await consumer.info().catch(() => undefined) : undefined;
+    // A record that came meanwhile has started the time again.
+    if (stored.size > had) return;
+    if (info?.num_pending === 0 && info.delivered.consumer_seq === seen) return stopAll();
+    stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError());
+  };
+  const deadline = setTimeout(() => void silent(), REPLAY_SILENCE_MS);
   const read = async (): Promise<void> => {
     while (!over) {
       const mine: ConsumerMessages[] = [];
@@ -565,6 +581,7 @@ async function readReplay(
         for await (const m of window) {
           m.ack();
           const delivery = m.info.deliverySequence;
+          deliveries.set(m.seq, Math.max(deliveries.get(m.seq) ?? 0, m.info.deliveryCount));
           if (delivery <= pending) arrived.add(delivery);
           while (arrived.delete(through + 1)) through++;
           if (!stored.has(m.seq)) {
@@ -575,7 +592,7 @@ async function readReplay(
             // which, so the read goes on until every delivery before the proof has arrived. A delivery that
             // went to another reader comes again under a later number, and then the read has all it counted.
             // Where deliveries were repeated, the proof can come too late to be told from an append. Then the
-            // silence ends this read, and the next one decides.
+            // read goes on until the silence, and what the broker answers there decides.
             if (record.n < pending || delivery <= pending) {
               deadline.refresh();
               stored.set(m.seq, { seq: m.seq, record });
