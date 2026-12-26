@@ -588,13 +588,22 @@ test("a list that no account was asked for, or that one of them didn't give, say
   it.replies.spaces = refused("UNREACHABLE");
   await spaces.refresh();
   assert.equal(spaces.get().heard, false);
+  /** Every account gives its whole list, which is empty. What comes after it has to take that back. */
+  const none = async () => {
+    it.replies.spaces = { spaces: [], refresh: "complete", failedProviders: [], unreadable: 0 };
+    await spaces.refresh();
+    assert.deepEqual([spaces.get().heard, spaces.empty(), spaces.get().notice], [true, "none", ""]);
+  };
+  await none();
   it.replies.spaces = { spaces: [], refresh: "partial", collisions: 1, collisionSpaces: ["acme"], failedProviders: [] };
   await spaces.refresh();
-  assert.equal(spaces.get().heard, false, "every account answered, and a space whose name is taken here isn't listed");
+  assert.deepEqual([spaces.get().heard, spaces.empty(), spaces.get().notice], [false, "unread", "acme uses a name another registration on this computer already has, so it was not added. Your other spaces are up to date."],
+    "every account answered, and a space whose name is taken here isn't listed");
   for (const refresh of ["not-signed-in", "not-requested"]) {
+    await none();
     it.replies.spaces = { spaces: [], refresh, failedProviders: [], unreadable: 0 };
     await spaces.refresh();
-    assert.equal(spaces.get().heard, false, `${refresh}: nobody was asked`);
+    assert.deepEqual([spaces.get().heard, spaces.empty()], [false, "unread"], `${refresh}: nobody was asked`);
   }
 });
 
