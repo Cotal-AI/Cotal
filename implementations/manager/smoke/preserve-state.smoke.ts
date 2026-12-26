@@ -24,6 +24,7 @@ import {
 import { codexConnector } from "@cotal-ai/connector-codex";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
 import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, OFFICIAL_CONNECTORS, readSeatCheckpoint, seatCheckpointDir, setFullAccess } from "@cotal-ai/workspace";
+import { changeSeatSkills, prepareSeatSkills, seatSkillsDir } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
 // is a dev-only smoke import from source, the same way attach.smoke.ts reads the CLI's ws client.
@@ -255,7 +256,7 @@ const control = async (manager: Manager, _tier: string, op: string, args: Record
 // A deterministic valid incarnation uid ([a-z0-9]{26,32}) per agent, so preserved inventory carries
 // the exact value a real ManagedAgent would (spawn mints it, resume recovers it) and the smoke can
 // assert it threads inventory -> LaunchOpts unchanged.
-const uidFor = (name: string): string => (name.replace(/[^a-z0-9]/g, "") + "0".repeat(26)).slice(0, 26);
+const uidFor = (name: string): string => (name.replace(/[^a-z0-9]/g, "") + "z" + "0".repeat(26)).slice(0, 26);
 
 function managed(name: string, id: string, handle: AgentHandle, source: "manifest" | "persona" = "manifest") {
   return {
@@ -620,6 +621,34 @@ let openInventory: ManagerResumeAgent;
   // durables are named by it, and the readiness fence matches presence on it.
   check("open resume threads the recovered incarnation uid into launch", capturedLaunch?.lifecycleUid === uidFor("resume"), capturedLaunch?.lifecycleUid);
   check("open resume threads the backfill floor into launch", capturedLaunch?.backfillFloor === 4242, capturedLaunch?.backfillFloor);
+}
+
+{
+  const entry: ManagerResumeAgent = {
+    ...openInventory, name: "retained_skills", identity: { mode: "open", id: "retained_skills", lifecycleUid: uidFor("retained_skills") },
+  };
+  const seat = { workspaceRoot: root, lifecycleUid: entry.identity.lifecycleUid, agent: entry.name, space: entry.space, choice: { skills: ["general-skills", "coding-skills"] } };
+  const before = prepareSeatSkills(seat);
+  const dir = before.dir!;
+  const file = join(dir, "selection.json");
+  const manager = managerWith((name) => fakeHandle(name));
+  const checkBefore = readFileSync(file, "utf8");
+  const preflight = await manager["resumePreservedAgent"](entry, true);
+  check("checking a retained launch writes nothing to its selection", preflight.ok && readFileSync(file, "utf8") === checkBefore, preflight);
+  const changed = changeSeatSkills(dir, before.view.revision, { remove: [{ package: "general-skills" }] });
+  check("skills can be removed while a preserved agent is stopped", changed.ok, changed);
+  resetCapturedLaunch();
+  const resumed = await manager.resumePreserved(inventoryOf(entry));
+  check("the batch relaunch uses the stored selection, including removals made while stopped",
+    resumed.ok && capturedLaunch?.skills?.dir === dir && capturedLaunch.skills.view.skills.length > 0 && capturedLaunch.skills.view.skills.every((skill) => skill.package === "coding-skills"), resumed);
+
+  const damaged: ManagerResumeAgent = { ...entry, name: "damaged_skills", identity: { mode: "open", id: "damaged_skills", lifecycleUid: uidFor("damaged_skills") } };
+  prepareSeatSkills({ ...seat, agent: damaged.name, lifecycleUid: damaged.identity.lifecycleUid });
+  const damagedFile = join(seatSkillsDir(root, damaged.identity.lifecycleUid), "selection.json");
+  writeFileSync(damagedFile, '{"selection":null}');
+  resetCapturedLaunch();
+  const refused = await managerWith((name) => fakeHandle(name)).resumePreserved(inventoryOf(damaged));
+  check("a damaged selection refuses the retained agent by name before it starts", !refused.ok && capturedLaunch === undefined && JSON.stringify(refused).includes("damaged_skills") && JSON.stringify(refused).includes("selection.json"), refused);
 }
 
 {

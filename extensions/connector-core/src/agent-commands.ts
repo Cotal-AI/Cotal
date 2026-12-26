@@ -90,6 +90,10 @@ export interface CommandDispatcher {
   /** Every command and skill the harness runs now, each named as {@link dispatch} names it. A
    *  rejection is the caller's error reply. */
   list(): Promise<CommandEntry[]>;
+  /** Get the harness ready for the next queued command or turn, such as taking a changed skill list.
+   *  The entry stays queued until this settles, so its sender can still cancel it. It never throws.
+   *  Undefined when there is nothing to wait for. */
+  prepare?(): Promise<void> | undefined;
   /** Start the command, resolving once the harness accepted it. A command that runs the model runs as
    *  a turn of its own, and some, such as OpenCode's `goal clear`, run no turn. Resolve with `output`
    *  when the harness answered text the owner should read; the agent keeps it on `sent-item`, which
@@ -454,6 +458,15 @@ function laneHandlers(deps: {
   ];
 }
 
+/** Run the oldest queued entry once the harness is ready for it. The entry stays queued while the
+ *  harness prepares, so its sender can still cancel or move it; a changed head is left for the next take. */
+function whenReady(dispatcher: CommandDispatcher | undefined, queued: () => Entry[], run: (next: Entry | undefined) => Promise<CommandDispatch>): Promise<CommandDispatch> {
+  const next = queued()[0];
+  const preparing = dispatcher?.prepare?.();
+  if (!preparing) return run(next);
+  return preparing.then(() => queued()[0] === next ? run(next) : queued().length === 0 ? "empty" : "busy");
+}
+
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
  *  id its spawn named, and waits until the harness runs commands. */
 export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver): CommandLane {
@@ -567,7 +580,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     answered: onQueued,
   });
   /** Take the oldest queued entry, hand it to the dispatcher, and end it with what the harness did. */
-  const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end, taken, (e, output) => observer?.output?.(e.id, output));
+  const take = (): Promise<CommandDispatch> => whenReady(dispatcher, queued, (next) => runEntry(next, dispatcher, end, taken, (e, output) => observer?.output?.(e.id, output)));
   // Settles on close, so a call waiting on a take that never settles still answers.
   let closing!: () => void;
   const closed$ = new Promise<void>((resolve) => { closing = resolve; });

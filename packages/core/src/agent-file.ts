@@ -69,13 +69,13 @@ export interface AgentDef {
   /** Per-channel attention DEFAULT: channels dropped on receive (incl. `@`-mentions) — "don't receive
    *  this channel". Same one-way default semantics as {@link quiet}. */
   muted?: string[];
-  /** Skill stacks this persona asks its harness to load at launch, by name (`stacks: [coding]`).
-   *  A launch profile, not content: the launcher hands the list to the connector, which points its
-   *  harness at the matching bundle for that one session. Omitted means none, so a persona that
-   *  does not ask gets nothing, whichever harness it runs on. Core validates the SHAPE only — a
-   *  list of non-empty names — and never the names themselves: which stacks exist is a property of
-   *  the composition root that ships them, which refuses a name it cannot resolve. */
+  /** Compatibility field. `stacks: [coding]` chooses the shipped coding package for a new agent. */
   stacks?: string[];
+  /** Skills a new agent starts with, as package references (`skills: [brand-writing@1.3.0/write-from-a-brief]`).
+   *  Read once, when the agent is created. Later changes of its list are made on the agent. */
+  skills?: string[];
+  /** The Operating Model and role a new agent starts with, and the answers its role needs. */
+  operatingModel?: PersonaOperatingModel;
   /** Model override handed to the agent CLI (e.g. `claude --model`). */
   model?: string;
   /** Connector-defined model variant handed to the launcher (e.g. OpenCode reasoning effort). */
@@ -114,6 +114,34 @@ export interface AgentDef {
   persona?: string;
 }
 
+/** The Operating Model a persona chooses: `{ use: lead-run-lanes@1.0.0, role: worker, values: { lead: Ada } }`. */
+export interface PersonaOperatingModel {
+  use: string;
+  role: string;
+  values?: Record<string, string>;
+  choices?: Record<string, string | number | boolean>;
+}
+
+function parseOperatingModel(raw: unknown, path: string): PersonaOperatingModel | undefined {
+  if (raw === undefined) return undefined;
+  const fail = (problem: string): never => { throw new Error(`agent file ${path}: "operatingModel" ${problem}`); };
+  const mapping = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+  if (!mapping(raw)) return fail("must be a mapping such as { use: lead-run-lanes, role: worker }");
+  const { use, role, values, choices, ...other } = raw;
+  if (Object.keys(other).length) fail(`has no field ${JSON.stringify(Object.keys(other)[0])}`);
+  if (typeof use !== "string" || !use.trim() || typeof role !== "string" || !role.trim()) fail("needs \"use\", the package, and \"role\"");
+  if (values !== undefined && !(mapping(values) && Object.values(values).every((value) => typeof value === "string"))) fail("has \"values\" that are not text");
+  if (choices !== undefined && !(mapping(choices) && Object.values(choices).every((value) => typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value)))))
+    fail("has \"choices\" that are not text, a finite number or true or false");
+  return { use: use as string, role: role as string, ...(values ? { values: values as Record<string, string> } : {}), ...(choices ? { choices: choices as PersonaOperatingModel["choices"] } : {}) };
+}
+
+function parseSkillRefs(key: "stacks" | "skills", path: string, entries: string[] | undefined): string[] | undefined {
+  for (const [index, entry] of (entries ?? []).entries())
+    if (!entry.trim()) throw new Error(`agent file ${path}: "${key}" item ${index} must not be empty`);
+  return entries;
+}
+
 /** Parse the frontmatter block as YAML (the `yaml` library — spec-compliant quoting/escaping and
  *  safe scalar typing, so a value with a `:`/`#`/quote can't be misread). Must be a mapping; a
  *  sequence, scalar, or malformed block fails loud. Values keep their YAML types (string, number,
@@ -139,7 +167,7 @@ export const PROMPT_FRONTMATTER = "prompt-frontmatter";
 
 /** Frontmatter keys {@link AgentDef} models. The parser keeps them out of `meta`, and the writer
  *  refuses a `meta` entry that names one, so a hint can never overwrite a field the file models. */
-const MODELED_KEYS = new Set(["name", "role", "kind", "description", "tags", "subscribe", "allowSubscribe", "allowPublish", "quiet", "muted", "agent", "model", "variant", "stacks", "launchOptions", "eventPayloads", "capabilities", "endpoints", "owner"]);
+const MODELED_KEYS = new Set(["name", "role", "kind", "description", "tags", "subscribe", "allowSubscribe", "allowPublish", "quiet", "muted", "agent", "model", "variant", "stacks", "skills", "operatingModel", "launchOptions", "eventPayloads", "capabilities", "endpoints", "owner"]);
 
 /** Pre-ACL field names the parser refuses outright, so the writer must never emit them from `meta`. */
 const RENAMED_KEYS = ["channels", "publish"];
@@ -290,10 +318,9 @@ export function parseAgentFileSource(src: string, path: string, options?: AgentF
       throw new Error(`agent file ${path}: "launchOptions" must be a mapping of key: value pairs`);
     launchOptions = launchOptionsRaw as Record<string, unknown>;
   }
-  // Skill stacks: a list of names. A blank entry would reach a connector as a stack it cannot name.
-  const stacks = list("stacks");
-  for (const [index, stack] of (stacks ?? []).entries())
-    if (!stack.trim()) throw new Error(`agent file ${path}: "stacks" item ${index} must not be empty`);
+  const stacks = parseSkillRefs("stacks", path, list("stacks"));
+  const skills = parseSkillRefs("skills", path, list("skills"));
+  const operatingModel = parseOperatingModel(fm["operatingModel"], path);
   const role = str("role");
   if (role !== undefined && !options?.deferRoleValidation) {
     try { assertValidRole(role); }
@@ -322,6 +349,8 @@ export function parseAgentFileSource(src: string, path: string, options?: AgentF
     model,
     variant,
     stacks,
+    skills,
+    operatingModel,
     launchOptions,
     eventPayloads: fm.eventPayloads as boolean | undefined,
     capabilities: list("capabilities"),
@@ -385,6 +414,8 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   if (def.model) fm.model = def.model;
   if (def.variant) fm.variant = def.variant;
   if (def.stacks?.length) fm.stacks = def.stacks;
+  if (def.skills?.length) fm.skills = def.skills;
+  if (def.operatingModel) fm.operatingModel = def.operatingModel;
   if (def.launchOptions && Object.keys(def.launchOptions).length) fm.launchOptions = def.launchOptions;
   if (def.capabilities?.length) fm.capabilities = def.capabilities;
   if (def.endpoints?.length)
@@ -483,9 +514,8 @@ function dropWireDefaultIfScoped(def: AgentDef): void {
  * `capabilities` or `endpoints` argument sets that field. `launchOptions` has no wire slot: a
  * persona saved over the wire carries none, from the prompt or from the file it redefines, so
  * only the operator's own files and the spawner's own call name a connector's launch surface.
- * A fresh definition keeps the prompt's `eventPayloads` setting, and its `stacks`, which name
- * shipped skill bundles by a closed name rather than a path or a flag, the way `variant` does.
- * A redefine keeps the stored file's `stacks`, because the copy starts from the stored definition.
+ * A fresh definition keeps the prompt's `eventPayloads` setting and skill and Operating Model choices.
+ * A redefine keeps the stored file's selection.
  * The result is always one frontmatter block once {@link saveAgentFile} writes it. On redefine,
  * prompt grants are not applied (the stored file's policy is preserved) except where an explicit
  * tool argument names a field.
@@ -526,6 +556,8 @@ export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): 
     tags: fromPrompt?.tags,
     variant: fromPrompt?.variant,
     stacks: fromPrompt?.stacks,
+    skills: fromPrompt?.skills,
+    operatingModel: fromPrompt?.operatingModel,
     eventPayloads: fromPrompt?.eventPayloads,
     quiet: fromPrompt?.quiet,
     muted: fromPrompt?.muted,

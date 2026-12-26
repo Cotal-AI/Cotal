@@ -129,9 +129,9 @@ export interface CommandFeed {
   /** True from the feed's opening until a reader says hello, accepted or refused, or the feed closes. A
    *  reader that leaves later does not make it true again. */
   awaiting(): boolean;
-  /** Send one request to the mod; resolves with its answer. Rejects at once when unsupported, and
-   *  when the reader disconnects or the feed closes before the answer. No timeout of its own. */
-  request(ask: CommandAsk): Promise<ModAnswer>;
+  /** Send one request to the mod; resolves with its answer. Rejects when unsupported, on disconnect,
+   *  or when the caller stops waiting. A request already handed to the mod may still run. */
+  request(ask: CommandAsk, signal?: AbortSignal): Promise<ModAnswer>;
   /** Call `listener` each time {@link unsupported} may answer differently: a reader said hello, its
    *  hello was refused, it disconnected, or the feed closed. Returns what stops the calls. */
   watch(listener: () => void): () => void;
@@ -183,17 +183,21 @@ class CommandSocket implements CommandFeed {
 
   readonly awaiting = (): boolean => this.waiting;
 
-  readonly request = (ask: CommandAsk): Promise<ModAnswer> => {
+  readonly request = (ask: CommandAsk, signal?: AbortSignal): Promise<ModAnswer> => {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const reader = this.reader;
     if (reader.state !== "ready") return Promise.reject(new Error(this.unsupported()));
     const frame: CommandRequest = { id: requestId(), ...ask };
     const line = JSON.stringify(frame);
     // The reader drops a longer line, and its connection with it.
     if (Buffer.byteLength(line, "utf8") > MAX_REQUEST_BYTES) return Promise.reject(new Error(`the ${ask.op} request is over ${MAX_REQUEST_BYTES} bytes`));
-    return new Promise((resolve, reject) => {
+    let cancel: () => void;
+    return new Promise<ModAnswer>((resolve, reject) => {
+      cancel = () => { this.pending.delete(frame.id); reject(new Error("Claude Code did not answer in time.")); };
+      signal?.addEventListener("abort", cancel, { once: true });
       this.pending.set(frame.id, { op: ask.op, resolve, reject });
       reader.socket.write(`${line}\n`);
-    });
+    }).finally(() => signal?.removeEventListener("abort", cancel));
   };
 
   readonly watch = (listener: () => void): (() => void) => {

@@ -95,11 +95,13 @@ import {
   SEAT_CAP_UNLIMITED,
   agentSecretKeyForFile,
   authDir,
+  changeSeatSkills,
   clearUpdateRecovery,
   makeManagerEndpointHolderEvictor,
   readUpdateRecovery,
   retainConnectorConfig,
   saveSpaceAuth,
+  seatSkillsDir,
   setFullAccess,
   workspaceSecretStore,
   writeUpdateRecovery,
@@ -1764,7 +1766,7 @@ try {
   const staticWs = realpathSync(mkdtempSync(join(scratch, "ws-static-")));
   saveSpaceAuth(authDir(staticWs), staticAuth);
   for (const alias of ["sleeper-a", "claude-seat", "parent-seat", "child-seat", "full-seat", "stopper-seat", "fresh-seat", "cap-seat", "blocker-seat", "expired-cred-seat", "timeout-seat", "timeout-exit-seat", "timeout-despawn-seat", "crash-seat", "fail-start-seat", "ambiguous-seat"]) {
-    writePersona(staticWs, alias, alias === "parent-seat" ? "capabilities: [spawn]\n" : "");
+    writePersona(staticWs, alias, alias === "parent-seat" ? "capabilities: [spawn]\n" : alias === "sleeper-a" ? "skills: [general-skills, coding-skills]\n" : "");
   }
   writeFileSync(
     join(staticWs, ".cotal", "agents", "claude-seat.md"),
@@ -1866,6 +1868,7 @@ try {
     await sendPeerDm(peerA, "sleeper-a", "Warmup message before sleep");
     const warmupTurn = await until(() => provider.turns.slice(turnsBeforeWarmup).find((t) => t.allText.includes("Warmup message before sleep")), 25_000);
     check("Cell 1c: Pi seat completes an initial turn and persists its session file", Boolean(warmupTurn));
+    check("Pi offers the chosen package before sleep", warmupTurn?.allText.includes("find-out-what-happened") === true, warmupTurn?.allText);
     await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "idle"), 20_000);
 
     const sleep1 = await mgr.sleep("sleeper-a");
@@ -1879,6 +1882,9 @@ try {
       sleep1Data?.wakeBy === undefined,
       sleep1);
     const initialSessionId = String(sleep1Data?.sessionId ?? "");
+    const skillDir = seatSkillsDir(staticWs, initialUid);
+    const edit = changeSeatSkills(skillDir, undefined, { remove: [{ package: "general-skills" }] });
+    check("the local skill list can change while the agent sleeps", edit.ok, edit);
 
     // Wait for keeper's asleep presence to propagate before reading ps so mesh='asleep' is observed
     const peerASeesAsleep = await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "asleep"), 10_000);
@@ -1946,6 +1952,16 @@ try {
     });
     const beforeFence = await keeperRows();
     assert.ok(beforeFence > 0);
+
+    const selectionFile = join(skillDir, "selection.json");
+    const validSelection = readFileSync(selectionFile);
+    writeFileSync(selectionFile, '{"selection":null}');
+    try {
+      const before = [selectionFile, join(skillDir, "view.json"), seatRecordPath(staticWs, staticSpace, sleeperName)].map((path) => readFileSync(path, "utf8"));
+      const refusal = await mgr.wake(sleeperName);
+      const after = [selectionFile, join(skillDir, "view.json"), seatRecordPath(staticWs, staticSpace, sleeperName)].map((path) => readFileSync(path, "utf8"));
+      check("wake refuses a damaged skill list by name before it writes anything", !refusal.ok && /sleeper-a.*selection.json/s.test(refusal.error ?? "") && isDeepStrictEqual(before, after), refusal);
+    } finally { writeFileSync(selectionFile, validSelection); }
 
     // Addendum 1 check on wake: if eviction fails for non-expired keeper, wake must fail closed and stay asleep!
     allowEviction = false;
@@ -2016,6 +2032,7 @@ try {
     check("Cell 1j: First turn after wake carries both queued DMs and 'You were asleep from ... to ...' notice",
       Boolean(firstTurnAfterWake) && /You were asleep from .+ to .+\./.test(firstTurnAfterWake!.allText),
       firstTurnAfterWake?.allText);
+    check("Pi's first request after wake does not offer the skill switched off during sleep", !!firstTurnAfterWake && !firstTurnAfterWake.allText.includes("find-out-what-happened"), firstTurnAfterWake?.allText);
 
     await until(() =>
       provider.inFlightRequests === 0 &&
@@ -3030,7 +3047,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 131;
+const EXPECTED_CHECKS = 135;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

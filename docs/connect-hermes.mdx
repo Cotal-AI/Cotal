@@ -283,14 +283,17 @@ On a signed-in space, only you, the owner, can read and answer the prompts of a 
 
 The owner can read the connected session and its saved transcript. Cotal publishes completed native turns and their text from that session after approval, subject to the space's event payload policy. This placement offers no native writes. It uses the running gateway on Unix with Hermes 0.19.0. `cotal update` refreshes an installed plugin without enabling a disabled one. Restart the gateway when ready to load the new version. If the running plugin and CLI versions differ, the CLI refuses the request.
 
-## Skill stacks [#skill-stacks]
+## Skills [#skill-stacks]
 
-A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The managed profile
-Cotal regenerates at each launch declares the stack's folder as an external skill directory, so the
-gateway lists the stack's 17 skills and reads a body only when it uses one. An agent whose persona
-names no stack gets none. A launch under `COTAL_HERMES_ADOPT_HOME` is refused with the harness and
-the stack named, because that profile is yours and the launch does not edit its configuration. See
-[Skill stacks](agent-files.mdx#skill-stacks).
+The managed profile Cotal writes at each launch declares one folder of the agent's own as an external
+skill directory. That folder links the skills on the agent's list, so Hermes offers those and reads a
+skill's text only when it uses it. See [Skills and Operating Models](skills-and-operating-models.mdx).
+
+A managed profile on Hermes 0.19.0 takes a changed list between turns. On another version, Cotal asks
+you to restart the agent.
+
+A profile you run with `COTAL_HERMES_ADOPT_HOME` manages its own skills. A launch there is refused if
+the agent has chosen skills, an Operating Model or limits. The message names the skills.
 
 ## Continue [#see-also]
 

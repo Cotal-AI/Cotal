@@ -236,6 +236,7 @@ A plugin that an embedder offers runs as a service endpoint. The five service pa
 | Reference | Covers |
 |---|---|
 | [Agent files](agent-files.mdx) | `.cotal/agents/<name>.md` frontmatter fields, permissions, and persona body. |
+| [Skills and Operating Models](skills-and-operating-models.mdx) | Manage skill packages and choose what each agent offers. |
 | [Mesh manifest](manifest.mdx) | `cotal.yaml` fields and defaults. |
 | [Channel permissions](channels-and-permissions.mdx) | Channel read, publish, and subscription rules. |
 | [Configuration](config.mdx) | Workstation preferences, precedence, and environment variables. |

@@ -96,7 +96,7 @@ function definitionInput(values: PersonaValues, name: string): string {
     if (parsed.def) {
       const frontmatter = source.match(/^---\n([\s\S]*?)\n---\n?/)!;
       const fields = parseYaml(frontmatter[1]!) as Record<string, unknown>;
-      const allowed = new Set(["name", "role", "model", "agent", "subscribe", "allowSubscribe", "allowPublish"]);
+      const allowed = new Set(["name", "role", "model", "agent", "subscribe", "allowSubscribe", "allowPublish", "stacks", "skills", "operatingModel"]);
       const unsupported = Object.keys(fields ?? {}).filter((field) => !allowed.has(field));
       if (unsupported.length) {
         const known = ["kind", "tags", "description", "quiet", "muted", "variant", "launchOptions", "capabilities", "owner", "meta"].filter((field) => unsupported.includes(field));

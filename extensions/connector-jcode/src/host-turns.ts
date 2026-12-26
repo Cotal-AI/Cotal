@@ -131,6 +131,8 @@ export interface HostTurnDeps {
   sessionBusy: () => boolean;
   publishInboundHealth: () => void;
   finishHostIdleTurn: () => Promise<void>;
+  /** What a turn waits for before anything is taken for it. */
+  beforeTurn?: () => Promise<void> | undefined;
 }
 
 /** Create the turn closures of one host session over its shared state. */
@@ -200,6 +202,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       await agent.dispatchNextCommand();
       if (ownerTurnsStarted !== started) return;
     }
+    await deps.beforeTurn?.();
     // A role request is shown only once its take is recorded (SPEC §8.1). This turn carries every
     // unreserved automatic message, so it takes every held one here, before the session checks
     // below, which then cover this await too.
@@ -339,8 +342,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     return { dispatched, ownSend };
   };
 
-  /** Run one prompt as a host-owned turn, from its dispatch to its end. The caller holds `driving`,
-   *  and the turn's end releases it. */
+  /** Run one prompt as a host-owned turn. The caller holds `driving`, and the turn's end releases it. */
   const runPrompt = async (prompt: HostPrompt): Promise<void> => {
     const { ids, turnIds, mentionWake } = prompt;
     hostState.turnActive = true;
