@@ -10,13 +10,16 @@
  *
  * It keeps a choice. It is no barrier: any program of the same user can write this file.
  */
-import { createHash } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { acquireLock, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
 
 export type FullAccessChoice = "undecided" | "allowed" | "never";
+
+/** The choice as somebody read it, with the bytes that held it. No two decisions leave the same bytes. */
+export interface FullAccessRecord { readonly choice: FullAccessChoice | "unreadable"; readonly saved: string | undefined }
 
 const FILE = "full-access.json";
 
@@ -35,31 +38,39 @@ export function fullAccessPath(home: string = homeCotalDir()): string {
 }
 
 /** The choice as it is now. "unreadable" is none of the three: nothing starts on it. */
-export function fullAccessChoice(home: string = homeCotalDir()): FullAccessChoice | "unreadable" {
+export const fullAccessChoice = (home: string = homeCotalDir()): FullAccessChoice | "unreadable" => readFullAccess(home).choice;
+
+export function readFullAccess(home: string = homeCotalDir()): FullAccessRecord {
+  let saved: string;
+  try { saved = readFileSync(fullAccessPath(home), "utf8"); }
+  catch (error) { return { choice: (error as NodeJS.ErrnoException).code === "ENOENT" ? "undecided" : "unreadable", saved: undefined }; }
+  return { choice: decision(saved), saved };
+}
+
+function decision(text: string): FullAccessChoice | "unreadable" {
   let saved: { v?: unknown; choice?: unknown; text?: unknown } | null;
-  try {
-    saved = JSON.parse(readFileSync(fullAccessPath(home), "utf8")) as typeof saved;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "undecided" : "unreadable";
-  }
+  try { saved = JSON.parse(text) as typeof saved; }
+  catch { return "unreadable"; }
   if (saved?.v !== 1) return "unreadable";
-  if (saved.choice === "never") return "never";
+  if (saved.choice === "never" || saved.choice === "undecided") return saved.choice;
   // Only the whole digest of a text can be an older one. Anything else says nothing about what was agreed to.
   if (saved.choice !== "allowed" || typeof saved.text !== "string" || !/^[0-9a-f]{64}$/.test(saved.text)) return "unreadable";
   return saved.text === TEXT ? "allowed" : "undecided";
 }
 
 /** Keep a person's choice. Only this computer's own app and command call it, after they asked. `replaces`
- *  is the choice they saw as they answered: where another one stands there by now, that one stays and this
- *  returns false. */
-export function setFullAccess(choice: FullAccessChoice, home: string = homeCotalDir(), replaces?: FullAccessChoice | "unreadable"): boolean {
+ *  is the record they saw as they answered: where a later decision stands there by now, that one stays and
+ *  this returns false, also when it says the same. So a reset is kept as a decision too. */
+export function setFullAccess(choice: FullAccessChoice, home: string = homeCotalDir(), replaces?: FullAccessRecord): boolean {
   const path = fullAccessPath(home);
   mkSecretDir(join(home, "daemon"));
   const lock = acquireLock(`${path}.lock`, { label: "the choice about Full access", waitMs: 10_000 });
   try {
-    if (replaces !== undefined && fullAccessChoice(home) !== replaces) return false;
-    if (choice === "undecided") rmSync(path, { force: true });
-    else writeSecretFileAtomic(path, `${JSON.stringify({ v: 1, choice, ...(choice === "allowed" ? { text: TEXT } : {}), at: new Date().toISOString() })}\n`);
+    if (replaces !== undefined) {
+      const now = readFullAccess(home);
+      if (now.saved !== replaces.saved || now.choice !== replaces.choice) return false;
+    }
+    writeSecretFileAtomic(path, `${JSON.stringify({ v: 1, choice, ...(choice === "allowed" ? { text: TEXT } : {}), at: new Date().toISOString(), id: randomUUID() })}\n`);
     return true;
   } finally { lock.release(); }
 }

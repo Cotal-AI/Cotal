@@ -49,21 +49,23 @@ export class StructuredOptions implements OptionDispatcher {
     return this.observe(reply?.current_permission_mode);
   }
 
-  /** The modes to choose from while Claude Code is in `mode`. A single one is locked. Full access is only
-   *  among them while the seat is in it: a seat that left it cannot go back. */
+  /** The modes to choose from while Claude Code is in `mode`. Full access is only among them while the
+   *  seat is in it: a seat that left it cannot go back. */
   private choices(mode: ClaudePermissionMode): ClaudePermissionMode[] {
     const allowed = this.fixed?.[PERMISSION_MODE_ID] ?? [mode];
     return [...STRUCTURED_PERMISSION_MODES.filter((value) => allowed.includes(value)), ...(mode === FULL_ACCESS_MODE ? [mode] : [])];
   }
 
+  /** Whether the launch leaves nothing to choose besides `mode`, the one in force. */
+  private locked(mode: ClaudePermissionMode): boolean { return this.choices(mode).every((value) => value === mode); }
+
   async options() {
     const mode = await this.permissionMode();
     if (!mode) return { supported: false as const };
-    const choices = this.choices(mode);
     return { supported: true as const, options: [{
       id: PERMISSION_MODE_ID, type: "select" as const, name: "Permission mode", value: mode, applies: "now" as const,
-      choices: choices.map((value) => ({ value, name: MODE_NAMES[value] })),
-      ...(choices.length <= 1 ? { locked: LOCKED } : {}),
+      choices: this.choices(mode).map((value) => ({ value, name: MODE_NAMES[value] })),
+      ...(this.locked(mode) ? { locked: LOCKED } : {}),
     }] };
   }
 
@@ -76,7 +78,7 @@ export class StructuredOptions implements OptionDispatcher {
     }
     const now = await this.permissionMode();
     if (!now) throw new OptionRefused("Claude Code does not say which permission mode it is in, so it was not changed.", "unavailable");
-    if (this.choices(now).length <= 1) throw new OptionRefused(LOCKED);
+    if (this.locked(now)) throw new OptionRefused(LOCKED);
     try { await this.ask({ subtype: "set_permission_mode", mode }); }
     catch (error) {
       if (error instanceof ClaudeControlRefused) throw new OptionRefused("Claude Code refused the permission mode.");

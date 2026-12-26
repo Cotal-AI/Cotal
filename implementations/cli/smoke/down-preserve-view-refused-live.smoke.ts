@@ -51,11 +51,11 @@ function cotal(args: string[], preload: string[] = [], extra: NodeJS.ProcessEnv 
 }
 /** The cut with one step refused, and the sign-ins and refused connections it made, in order. */
 let cuts = 0;
-function cut(refuse: { view?: string; dials?: string; abort?: "refuse" | "drop-first"; commit?: "refuse" }) {
+function cut(refuse: { view?: string; dials?: string; abort?: "refuse" | "drop-first" }) {
   const trace = join(scratch, `cut-${++cuts}.txt`);
   const fixture = new URL("./fixtures/refuse-sign-in.mjs", import.meta.url).href;
   const run = cotal(["down", "--preserve-state"], ["--import", fixture], {
-    SMOKE_TRACE: trace, ...(refuse.view ? { SMOKE_REFUSE_VIEW: refuse.view } : {}), ...(refuse.dials ? { SMOKE_REFUSE_DIALS: refuse.dials } : {}), ...(refuse.abort === "refuse" ? { SMOKE_REFUSE_ABORT: "1" } : {}), ...(refuse.abort === "drop-first" ? { SMOKE_DROP_BEFORE_ABORT: "1" } : {}), ...(refuse.commit === "refuse" ? { SMOKE_REFUSE_COMMIT: "1" } : {}),
+    SMOKE_TRACE: trace, ...(refuse.view ? { SMOKE_REFUSE_VIEW: refuse.view } : {}), ...(refuse.dials ? { SMOKE_REFUSE_DIALS: refuse.dials } : {}), ...(refuse.abort === "refuse" ? { SMOKE_REFUSE_ABORT: "1" } : {}), ...(refuse.abort === "drop-first" ? { SMOKE_DROP_BEFORE_ABORT: "1" } : {}),
   });
   const steps = existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n") : [];
   return { ...run, steps, of: (step: string) => steps.filter((line) => line.startsWith(`${step}:`)).join() };
@@ -157,13 +157,6 @@ try {
   check("a manager answer proving it does not hold the attempt also removes the record",
     alreadyDropped.status === 2 && alreadyDropped.of("answer") === "answer:not-held" && !alreadyDropped.out.includes("the manager could not be told to drop preservation attempt") && JSON.stringify(await settled(whole)) === JSON.stringify(whole), alreadyDropped);
 
-  // The manager refuses the commit itself, as when the person took Full access back since the plan was made. It has stopped nothing.
-  const commitRefused = cut({ commit: "refuse" });
-  check("a commit that the manager refuses before it stops anything is a LIFECYCLE_BLOCKED refusal, exit 2",
-    commitRefused.status === 2 && commitRefused.of("commit").split(",").length === 1 && commitRefused.of("commit") !== "" && coded(commitRefused.out, "LIFECYCLE_BLOCKED") && commitRefused.out.includes("was not prepared by this manager; no agent was stopped"), commitRefused);
-  const afterCommitRefused = await settled(whole);
-  check("…and the cut is undone: the manager works, delivery runs and no record is left", JSON.stringify(afterCommitRefused) === JSON.stringify(whole) && !existsSync(records.commitIntent), afterCommitRefused);
-
   // The manager cannot be told to drop the cut either.
   const unreached = cut({ dials: `8:${records.prepareIntent}` });
   const attempt = readPreservationPrepareIntent(root)?.attemptId;
@@ -191,6 +184,6 @@ try {
   idp.kill();
   rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
-const expected = 27;
+const expected = 25;
 if (passed() + failed() !== expected) check(`cell count: ran ${passed() + failed()}, expected ${expected}`, false);
 finish();

@@ -47,9 +47,19 @@ decided. When the choice was Never, agents and workflow runs can then start such
 The Manager reads the choice at every start, restart, wake and resume. A restart after a crash and a
 resume after an update have nobody who asks for them, so they need **Allowed**, whoever started the
 agent before. A wake counts for the one who asks for that wake. Three starts need **Allowed** although
-a program can ask for them: a schedule on Cloud, an agent on another computer, and a manifest
-(`cotal spawn -f`), whoever starts it. On a mesh without authentication Cotal can't tell who asks, so
-there every start needs **Allowed**.
+a program can ask for them: a schedule on Cloud, an agent on another computer, and an agent from a
+manifest (`cotal team deploy <file>`), whoever runs that command. On a mesh without authentication
+Cotal can't tell who asks, so there every start needs **Allowed**.
+
+`cotal down --preserve-state` keeps agents to start them again later. It refuses while such an agent
+runs and this computer doesn't allow Full access. The choice can still change after that:
+
+- **Before the agents come back:** the stop goes on. When you start the space again, none of the kept
+  agents starts, also those that don't need Full access, until you choose **Allowed** and start the
+  space again.
+- **While they come back:** the agents that already started keep running, and the others don't start.
+
+If the Manager restarts between the plan and the stop, it reads the choice again.
 
 A [runtime that starts agents on another computer](#managed-handoff) can't start one there with
 Full access and no terminal. The Manager refuses that before it creates the agent.

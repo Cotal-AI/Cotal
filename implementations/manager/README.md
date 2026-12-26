@@ -110,8 +110,10 @@ and returns `cotal-manager-resume/v3`. A caller should send the optional version
 resolved `prepare-preservation` input contract accepts it. Editing the caller's copy of the
 inventory does not change any running seat. The coordinator must fsync it into its locked maintenance
 attempt before commit hard-stops and authoritatively awaits managed children without deprovisioning.
-Commit reads this computer's choice about Full access once more. Where a running seat could no longer
-come back, it returns `ok: false` before it stops anything, and the attempt can still be aborted.
+Prepare refuses a running seat that needs Full access, or where it can't tell, unless this computer
+allows Full access. A repeat of a plan that went through doesn't ask that again, and neither does commit,
+so a cut that has begun can be finished. A Manager that restarted in between makes a new plan and asks.
+The resume reads the choice for the whole batch before it starts anything, and again at each start.
 A failed child stop returns `ok: false` with the inventory and per-agent failures; callers must not
 publish a completed maintenance cut. `abortPreservation {attemptId}` returns an abandoned prepare to
 active mode only before commit starts. Runtime providers must implement `AgentHandle.waitForExit()`;

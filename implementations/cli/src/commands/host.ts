@@ -1,5 +1,5 @@
 import type { FlagSpec, FlagValues, ParsedArgs } from "@cotal-ai/core";
-import { CommandFailure, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, jsonFlag, mcpConsent, mcpConsentPath, plainFlag, presentationOf, setFullAccess, setMcpConsent, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
+import { CommandFailure, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, jsonFlag, mcpConsent, mcpConsentPath, plainFlag, presentationOf, readFullAccess, setFullAccess, setMcpConsent, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
 import { canPrompt } from "./meshes-wizard.js";
 
@@ -49,18 +49,19 @@ const STATES: Record<FullAccessChoice | "unreadable", string> = {
  * `cotal host full-access [allow | never | reset]`: whether Claude Code may run here without its
  * terminal and without asking for anything. With no word it reads the choice. `allow` shows the whole
  * warning and takes a yes typed in a terminal, and so does a `reset` that lets agents start again. No
- * flag answers for the person. `never` only takes away, so it asks nothing and replaces whatever stands
- * there. The other two only replace the choice that this run read, so a Never that came later stays.
+ * flag answers for the person. `never` only takes away, so it asks nothing and is written in any case. The
+ * other two only replace the decision that this run read, so one that came later stays.
  */
 async function fullAccess(presentation: Presentation, word: "allow" | "never" | "reset" | undefined): Promise<void> {
-  const before = fullAccessChoice();
-  const wanted = word === undefined ? before : word === "allow" ? "allowed" : word === "reset" ? "undecided" : "never";
+  const before = readFullAccess();
+  const wanted = word === "allow" ? "allowed" : word === "reset" ? "undecided" : before.choice;
   let answered = true;
-  if (wanted !== before && wanted !== "unreadable") {
+  if (word === "never") setFullAccess("never");
+  else if (wanted !== before.choice && wanted !== "unreadable") {
     if (wanted === "allowed") answered = await yes("host full-access allow", presentation, FULL_ACCESS_TEXT, "Allow Full access for Claude Code on this computer?");
-    else if (wanted === "undecided" && before !== "allowed") answered = await yes("host full-access reset", presentation,
+    else if (before.choice !== "allowed") answered = await yes("host full-access reset", presentation,
       ["Agents and workflow runs of this computer can then start Claude Code with Full access again, without asking you."], "Let them?");
-    if (answered && !setFullAccess(wanted, undefined, wanted === "never" ? undefined : before))
+    if (answered && !setFullAccess(wanted, undefined, before))
       throw new CommandFailure("refused", "CONFLICT", "This computer's choice changed while the command ran, so the newer one stays.", { remedy: "read it with `cotal host full-access`, then run this command again" });
   }
   const choice = fullAccessChoice();

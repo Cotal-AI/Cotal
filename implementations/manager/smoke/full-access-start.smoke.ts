@@ -194,7 +194,8 @@ try {
   for (const end = Date.now() + 60_000; Date.now() < end && !["completed", "failed"].includes(run?.status?.state ?? ""); await wait(200)) run = (await invoke("run-status", { runId: started.data?.runId })).data;
   check("and its spawn step ends well", run?.status?.state === "completed" && run.journal?.some(({ step, state }) => /by_run/.test(step ?? "") && state === "settled") === true, run);
   const manifest = { apiVersion: "cotal-launch/v1", space, runId: "full-manifest", agents: [{ name: "listed", agent: "full-stub", subscribe: [], allowSubscribe: [], allowPublish: [], hash: "full", launchOptions: FULL }] };
-  await refused("a manifest launch is refused, also when an agent of this computer asks for it", nobody, "listed", () => (manager as unknown as { opLaunch(args: object, caller: string, admin: boolean): Promise<Reply> }).opLaunch({ runId: "full-manifest", name: "listed", spec: manifest }, principalKey(lead.owner, lead.actor).key, false));
+  // This is the method behind the command. It hands on no caller, so whoever asks counts for nothing.
+  await refused("the method behind a manifest launch starts none, though it is called in an agent's name", nobody, "listed", () => (manager as unknown as { opLaunch(args: object, caller: string, admin: boolean): Promise<Reply> }).opLaunch({ runId: "full-manifest", name: "listed", spec: manifest }, principalKey(lead.owner, lead.actor).key, false));
 
   // It crashes. Its parent still runs, and nobody asks for the restart.
   const crash = async (name: string): Promise<{ pid?: number; launched: number; logged: number; armed: boolean }> => {

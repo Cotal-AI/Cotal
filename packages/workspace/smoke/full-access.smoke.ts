@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, fullAccessRefusal, setFullAccess } from "../src/index.js";
+import { FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, fullAccessRefusal, readFullAccess, setFullAccess } from "../src/index.js";
 
 const { check, finish } = createSuite();
 const home = mkdtempSync(join(tmpdir(), "cotal-full-access-")), path = fullAccessPath(home);
@@ -18,7 +18,7 @@ try {
   setFullAccess("allowed", home);
   check("a yes is kept", fullAccessChoice(home) === "allowed", saved());
   check("only this user can read or change its file", process.platform === "win32" || (statSync(path).mode & 0o777) === 0o600, statSync(path).mode);
-  check("the file holds the choice, which text it was given for and when, and nothing else", Object.keys(saved()).sort().join() === "at,choice,text,v", saved());
+  check("the file holds the choice, which text it was given for, when, and a mark of its own, and nothing else", Object.keys(saved()).sort().join() === "at,choice,id,text,v", saved());
 
   const yes = saved();
   writeFileSync(path, JSON.stringify({ ...yes, text: "0".repeat(64) }));
@@ -42,20 +42,30 @@ try {
 
   setFullAccess("never", home);
   setFullAccess("undecided", home);
-  check("a reset takes the file away", !existsSync(path) && fullAccessChoice(home) === "undecided");
+  check("a reset is kept as a decision too", fullAccessChoice(home) === "undecided" && saved().choice === "undecided", saved());
+  rmSync(path);
+  // An answer counts only for the decision that stood on the screen, also where a later one says the same.
+  for (const [first, ...later] of [["never", "undecided"], ["never", "never"], ["never", "undecided", "never"], ["undecided", "allowed", "undecided"], ["allowed", "never", "allowed"]] as const) {
+    setFullAccess(first, home);
+    const shown = readFullAccess(home);
+    for (const choice of later) setFullAccess(choice, home);
+    const before = readFullAccess(home), answers = (["undecided", "allowed"] as const).map((choice) => setFullAccess(choice, home, shown));
+    check(`an answer about ${first} changes nothing once ${later.join(", then ")} came after it`, answers.join() === "false,false" && readFullAccess(home).saved === before.saved && before.choice === later.at(-1), { answers, before });
+  }
+  rmSync(path);
+  const none = readFullAccess(home);
   setFullAccess("undecided", home);
-  check("a reset of a computer where nobody chose does nothing", fullAccessChoice(home) === "undecided");
-  setFullAccess("never", home);
-  check("a change for a choice that no longer stands there leaves the newer one", !setFullAccess("undecided", home, "allowed") && !setFullAccess("allowed", home, "undecided") && fullAccessChoice(home) === "never", saved());
-  check("and one for the choice that does stand there is made", setFullAccess("allowed", home, "never") && fullAccessChoice(home) === "allowed" && setFullAccess("undecided", home, "allowed") && fullAccessChoice(home) === "undecided");
-  check("nothing else is left beside it", !existsSync(path) && !existsSync(`${path}.lock`));
+  check("and so does one about a computer where nobody chose, once somebody did", !setFullAccess("allowed", home, none) && fullAccessChoice(home) === "undecided", saved());
+  check("control: an answer about the decision that stands there counts", setFullAccess("allowed", home, readFullAccess(home)) && fullAccessChoice(home) === "allowed" && setFullAccess("undecided", home, readFullAccess(home)) && fullAccessChoice(home) === "undecided");
+  check("no lock is left beside it", !existsSync(`${path}.lock`));
 
-  // What a person reads. Claude's own warning is quoted whole, and nothing promises what Cotal does not do.
+  // What a person reads. The warning is pinned here, so a change of it is seen. That Claude Code shows the
+  // same words is not measured. Nothing promises what Cotal does not do.
   const text = FULL_ACCESS_TEXT.join("\n");
   const warning = "In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands. "
     + "This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged. "
     + "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.";
-  check("the text begins with Claude Code's warning, word for word as Claude Code 2.1.358 shows it", FULL_ACCESS_TEXT[0] === `Claude Code's own warning: "${warning}"`, FULL_ACCESS_TEXT[0]);
+  check("the text begins with the pinned copy of Claude Code's warning", FULL_ACCESS_TEXT[0] === `Claude Code's own warning: "${warning}"`, FULL_ACCESS_TEXT[0]);
   check("it says who can start such agents, what the answer covers and that Cotal isolates nothing",
     ["people in your spaces who have that right, their agents, workflow runs and schedules", "every later start, restart and wake", "Claude Code in a terminal is not part of it", "Cotal doesn't isolate these agents"].every((part) => text.includes(part)), text);
   for (const choice of ["undecided", "never"] as const) check(`a refusal while it is ${choice} names the command that changes it`, fullAccessRefusal(choice).includes("cotal host full-access allow"), fullAccessRefusal(choice));

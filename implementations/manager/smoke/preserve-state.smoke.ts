@@ -872,18 +872,21 @@ let openInventory: ManagerResumeAgent;
       manager.abortPreservation("full-cut");
       return { ok: plan.ok, stops: handle.stops, said: plan.failures.map(({ name, error }) => `${name}: ${error}`) };
     };
-    // The person takes the yes back once the plan is made. The commit stops nothing, and the attempt can be given up.
-    const taken = async (before: () => void, after: () => void) => {
+    // The person takes the yes back once the plan is made. The cut is finished all the same, also by a repeat of it.
+    const taken = async (choice: "never" | "undecided", repeat: boolean) => {
       const manager = managerWith((name) => fakeHandle(name)), handle = fakeHandle("worker"), seat = managed("worker", "open_principal_full", handle, "persona");
-      const { agents } = manager as unknown as { agents: Map<string, unknown> };
-      agents.set("worker", { ...seat, agent: "preserve-full", launch: { ...seat.launch, source: personaOf(fullPersona) } });
-      before();
+      (manager as unknown as { agents: Map<string, unknown> }).agents.set("worker", { ...seat, agent: "preserve-full", launch: { ...seat.launch, source: personaOf(fullPersona) } });
+      setFullAccess("allowed");
       const plan = await manager.preparePreservation("full-taken");
-      after();
-      const refused = await manager.commitPreservation("full-taken"), stops = handle.stops, held = agents.has("worker");
-      let given = true;
-      try { manager.abortPreservation("full-taken"); } catch { given = false; }
-      return { planned: plan.ok, ok: refused.ok, state: refused.state, said: refused.failures.map(({ name, error }) => `${name}: ${error}`), stops, held, given };
+      setFullAccess(choice);
+      const again = repeat ? await manager.preparePreservation("full-taken") : plan;
+      const done = await manager.commitPreservation("full-taken");
+      return { planned: plan.ok, again: again.ok && again.inventory === plan.inventory, ok: done.ok, state: done.state, stops: handle.stops, inventory: done.inventory };
+    };
+    const back = async (inventory: ManagerResumeInventory) => {
+      const started: string[] = [];
+      const result = await managerWith((name) => { started.push(name); return fakeHandle(name); }).resumePreserved(inventory);
+      return { ok: result.ok, started: started.join(), said: JSON.stringify(result.agents) };
     };
     const refusedCut = (plan: Awaited<ReturnType<typeof cut>>): boolean => !plan.ok && plan.stops === 0 && plan.said.length === 1 && /^worker: it needs Full access.*cotal host full-access allow/.test(plan.said[0]!);
     const byPersona = await cut(personaOf(fullPersona)), byManifest = await cut(manifestOf("bypassPermissions"));
@@ -896,13 +899,20 @@ let openInventory: ManagerResumeAgent;
     setFullAccess("allowed");
     const permitted = [await cut(personaOf(fullPersona)), await cut(manifestOf("bypassPermissions"))];
     check("and they go ahead with Full access where it is allowed", permitted.every(({ ok }) => ok), permitted);
-    for (const choice of ["never", "undecided"] as const) {
-      const late = await taken(() => setFullAccess("allowed"), () => setFullAccess(choice));
-      check(`a commit is refused before it stops anything where the choice became ${choice} since the plan, and the attempt can be given up`,
-        late.planned && !late.ok && late.state === "preserving" && late.stops === 0 && late.held && late.given && late.said.length === 1 && /^worker: it needs Full access/.test(late.said[0]!), late);
+    const strange = [await cut({ ...manifestOf("default"), hash: "other" }), await cut(personaOf(askPersona), { agent: "preserve-unknown" })];
+    setFullAccess("undecided");
+    const unread = [await cut({ ...manifestOf("default"), hash: "other" }), await cut(personaOf(askPersona), { agent: "preserve-unknown" })];
+    check("a cut that holds an agent whose need can't be read is refused where nobody allowed it", unread.every((plan) => !plan.ok && plan.stops === 0 && plan.said.length === 1 && /^worker: the Manager can't tell whether it needs Full access/.test(plan.said[0]!)), unread);
+    check("control: where it is allowed, that is no reason", strange.every(({ ok }) => ok), strange);
+    for (const [choice, repeat] of [["never", false], ["undecided", true]] as const) {
+      const late = await taken(choice, repeat);
+      check(`a cut planned while it was allowed is finished after the choice became ${choice}${repeat ? ", though its plan is asked for again" : ""}`, late.planned && late.again && late.ok && late.state === "preserved" && late.stops === 1, late);
+      const held = await back(late.inventory);
+      check("…the agent it kept doesn't start again", !held.ok && held.started === "" && /Full access/.test(held.said), held);
+      setFullAccess("allowed");
+      const freed = await back(late.inventory);
+      check("…and starts once it is allowed again", freed.ok && freed.started === "worker", freed);
     }
-    const stillAllowed = await taken(() => setFullAccess("allowed"), () => {});
-    check("control: a commit goes ahead while it is still allowed", stillAllowed.ok && stillAllowed.state === "preserved" && stillAllowed.stops === 1 && !stillAllowed.held && !stillAllowed.given, stillAllowed);
     const entry = (name: string): ManagerResumeAgent => ({
       ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) },
       launch: { ...openInventory.launch, connector: "preserve-full", source: { kind: "persona", ref: "worker", configPath: fullPersona, configSha256: digest(fullPersona) } },

@@ -5,9 +5,9 @@
  * Run: pnpm smoke:host-full-access
  */
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, setFullAccess, type FullAccessChoice } from "@cotal-ai/workspace";
 import { COTAL, cotalPty, screen, wait } from "./_console-pty.js";
@@ -90,6 +90,8 @@ try {
   setFullAccess("allowed", home);
   const never = await piped(["never"]);
   check("and neither does Never", never.code === 0 && choice() === "never" && /Agents that already run keep going/.test(never.stdout), never);
+  const first = readFileSync(fullAccessPath(home), "utf8"), repeated = await piped(["never"]);
+  check("a Never is written also where it stands there already, so it outlasts whatever was asked before it", repeated.code === 0 && choice() === "never" && readFileSync(fullAccessPath(home), "utf8") !== first, repeated);
 
   // Not decided lets agents start such agents again, so leaving Never is a yes of its own.
   const quiet = await piped(["reset"]);
@@ -98,6 +100,20 @@ try {
   check("in a terminal it says that agents can start again, and Enter keeps Never", kept.asked && /Agents and workflow runs of this computer can then start Claude Code with Full access again/.test(kept.text) && choice() === "never", kept);
   const left = await terminal(["reset"], "y\r");
   check("a typed yes leaves Never", left.asked && left.code === 0 && choice() === "undecided", left);
+  setFullAccess("never", home);
+  const older = await terminal(["reset"], "y\r", {}, () => { setFullAccess("undecided", home); setFullAccess("never", home); });
+  check("a yes about an earlier Never doesn't end one that was set again since", older.asked && older.code === 2 && /changed while the command ran/.test(older.text) && choice() === "never", older);
+
+  // A list of connectors that can't be read stops other commands before they begin.
+  const list = join(root, "config", "cotal", "extensions", "extensions.json");
+  mkdirSync(dirname(list), { recursive: true, mode: 0o700 });
+  writeFileSync(list, "{ not json", { mode: 0o600 });
+  setFullAccess("allowed", home);
+  const other = await cotal(["trust"]);
+  check("control: another command stops at a list of connectors that can't be read", other.code !== 0 && /extensions/.test(other.stderr), other);
+  const without = await piped(["never"]);
+  check("Never works with that list", without.code === 0 && choice() === "never", without);
+  rmSync(dirname(list), { recursive: true });
 
   writeFileSync(fullAccessPath(home), "{ not json");
   const broken = await piped([]);

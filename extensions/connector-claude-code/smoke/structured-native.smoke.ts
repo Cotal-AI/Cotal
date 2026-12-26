@@ -141,6 +141,19 @@ assert.ok(changed.items.some((row) => "connection" in row && row.connection === 
   assert.deepEqual(await locked(["bypassPermissions", "default", "auto"], "default", "auto"), [["bypassPermissions", false], ["default", false], ["auto", false]]);
   assert.deepEqual([await locked(["bypassPermissions"]), await locked(["default"], "default"), await locked(["default", "default"])], [[["bypassPermissions", true]], [["default", true], ["failed-precondition", 0], ["default", true]], [["default", true]]]);
 }
+// The one mode left to choose is not always the one in force. Then nothing is locked, and going there is a change.
+{
+  let mode = "plan", sent = 0;
+  const options = new StructuredOptions(async (request) => {
+    if (request.subtype !== "set_permission_mode") return { current_permission_mode: mode };
+    mode = String(request.mode); sent++;
+    return { mode };
+  }, { "permission-mode": ["bypassPermissions", "default"] });
+  const look = async (): Promise<unknown> => { const read = await options.options(); return read.supported && [read.options[0]!.value, read.options[0]!.choices.map((choice) => choice.value), read.options[0]!.locked !== undefined]; };
+  const before = await look();
+  await options.setOption("permission-mode", "default");
+  assert.deepEqual([before, sent, await look()], [["plan", ["default"], false], 1, ["default", ["default"], true]]);
+}
 
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);

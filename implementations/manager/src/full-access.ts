@@ -7,7 +7,7 @@
  * Every launch asks again, with the setting and the caller of that moment. What an earlier launch was
  * allowed, a flag of a request, a persona or an accepted folder counts for nothing here.
  */
-import { principalKey, type EpCaller, type FullAccessLaunch, type LaunchOpts } from "@cotal-ai/core";
+import { principalKey, rejectionText, type EpCaller, type FullAccessLaunch, type LaunchOpts } from "@cotal-ai/core";
 import { fullAccessChoice, fullAccessRefusal } from "@cotal-ai/workspace";
 import type { ExecutionConnector } from "./execution-connector.js";
 import type { Manager, ManagerResumeAgent } from "./manager.js";
@@ -50,19 +50,21 @@ export async function decideFullAccess(m: Manager, connector: ExecutionConnector
   return true;
 }
 
-/** Which of these seats a resume could not start again as far as Full access goes. That is read from each
- *  seat's own source, as the resume reads it, and not from how this Manager started the seat: one it took
- *  over from an earlier Manager, or never restarts, comes back in the same way. Nobody asks for a resume,
- *  so it needs the person's yes, and that is read last. Whatever else could stop a resume is its own to say. */
-export async function resumesRefusedFullAccess(m: Manager, entries: readonly ManagerResumeAgent[]): Promise<readonly ManagerResumeAgent[]> {
-  const { workspaceRoot, space } = m["config"], needing: ManagerResumeAgent[] = [];
+/** Which of these seats a resume could not start again as far as Full access goes, and why. That is read
+ *  from each seat's own source, as the resume reads it, and not from how this Manager started the seat: one
+ *  it took over from an earlier Manager, or never restarts, comes back in the same way. A seat whose need
+ *  can't be read is one of them. Nobody asks for a resume, so it needs the person's yes, and that is read last. */
+export async function resumesRefusedFullAccess(m: Manager, entries: readonly ManagerResumeAgent[]): Promise<ReadonlyMap<string, string>> {
+  const { workspaceRoot, space } = m["config"], refused = new Map<string, string>();
+  const unread = (entry: ManagerResumeAgent, why: string) => refused.set(entry.name, `the Manager can't tell whether it needs Full access (${why})`);
   for (const entry of entries) {
-    const source = readRetainedSource(workspaceRoot, space, entry);
-    if ("refusal" in source) continue;
     try {
       const connector = await m["resolveConnector"](entry.launch.connector);
-      if (await connector.needsFullAccess?.({ cwd: entry.launch.cwd, launchOptions: source.launchOptions }) === true) needing.push(entry);
-    } catch { /* the resume says why it can't start this one */ }
+      if (connector.needsFullAccess === undefined) continue;
+      const source = readRetainedSource(workspaceRoot, space, entry);
+      if ("refusal" in source) unread(entry, source.refusal);
+      else if (await connector.needsFullAccess({ cwd: entry.launch.cwd, launchOptions: source.launchOptions }) === true) refused.set(entry.name, "it needs Full access");
+    } catch (error) { unread(entry, rejectionText(error)); }
   }
-  return needing.length === 0 || fullAccessChoice() === "allowed" ? [] : needing;
+  return refused.size === 0 || fullAccessChoice() === "allowed" ? new Map() : refused;
 }
