@@ -1,0 +1,56 @@
+name: Probe suites of probe-claude-copy-win2 on Windows
+on:
+  push:
+    branches: ['lane/probe-claude-copy-win2']
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  suites:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build the native helpers and the packages
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+          call pnpm --workspace-concurrency=1 --filter cotal-ai... build
+          if errorlevel 1 exit /b 1
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - name: nats-server
+        shell: pwsh
+        run: |
+          $Name = "nats-server-v2.12.12-windows-amd64"; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest -Uri "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
+          if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne "66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e") { throw "checksum" }
+          Expand-Archive -Path $Zip -DestinationPath $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\$Name" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Suites
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in @('implementations/manager/smoke/harness-boot.smoke.ts')) {
+            $log = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetRandomFileName())
+            & ./node_modules/.bin/tsx.cmd $f *> $log
+            $rc = $LASTEXITCODE
+            if ($rc -eq 0) { "ok   ${f}: $(Get-Content $log -Tail 1)" } else { "BAD  $f (exit $rc)"; Get-Content $log -Tail 80; $bad = 1 }
+          }
+          exit $bad
