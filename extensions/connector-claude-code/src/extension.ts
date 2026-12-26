@@ -18,7 +18,7 @@ import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork } from "./s
 import { reopenClaudePickerFork, retainClaudePickerFork } from "./retained-picker-fork.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
-import { buildStructuredLaunch, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
+import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
 import { applyPin } from "./session-state.js";
 import { reopenArgs } from "./session-reopen.js";
 
@@ -210,6 +210,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsLaunchValidation: true,
   seatModes: claudeSeatModes,
   fixedOptions: [PERMISSION_MODE_ID],
+  needsFullAccess: claudeNeedsFullAccess,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     assertClaudeSavedSessionFork(opts);
     if (claudeSeatMode(opts) === "structured") {

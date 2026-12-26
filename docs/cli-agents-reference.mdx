@@ -23,6 +23,42 @@ started after it. An agent you start yourself with `cotal spawn`, and a chat you
 never carry it. A server added this way runs as this computer account, with what the account can
 reach, like the agent's own tools. Cotal gives no isolation within the account.
 
+## host full-access [#host-full-access]
+
+```bash
+cotal host full-access [allow | never | reset] [--json | --plain]
+```
+
+Reads or changes whether Claude Code may run on this computer without a terminal and with Full access
+(`permission-mode=bypassPermissions`), where it asks for nothing. Claude Code shows its own warning
+about that only in a terminal, so Cotal shows the warning here and keeps your answer.
+
+| Choice | Who can start such an agent |
+| --- | --- |
+| **Not decided** | An agent or a workflow run of this computer. A start by a person, or by anyone Cotal can't place, is refused with the command that allows it. This is how every computer begins. |
+| **Allowed** | Everyone who may start agents on this computer. That includes people in your spaces who have that right, their agents, workflow runs and schedules. |
+| **Never** | Nobody. |
+
+`allow` shows the whole text and needs a yes that you type in a terminal on this computer. There is no
+flag for that yes, and an agent can't give it. `never` needs no question. `reset` goes back to Not
+decided. When the choice was Never, agents and workflow runs can then start such agents again, so
+`reset` asks you first.
+
+The Manager reads the choice at every start, restart, wake and resume. A restart after a crash and a
+resume after an update have nobody who asks for them, so they need **Allowed**, whoever started the
+agent before. A wake counts for the one who asks for that wake. Three starts need **Allowed** although
+a program can ask for them: a schedule on Cloud, an agent on another computer, and a manifest
+(`cotal spawn -f`), whoever starts it. On a mesh without authentication Cotal can't tell who asks, so
+there every start needs **Allowed**.
+
+A [runtime that starts agents on another computer](#managed-handoff) can't start one there with
+Full access and no terminal. The Manager refuses that before it creates the agent.
+
+The choice belongs to your account on this computer. It is kept in a file that other programs you run
+could change, and it isolates nothing. Your organization's Claude Code policy still applies: where it
+turns this mode off, the agent doesn't start. Claude Code in a terminal is not part of it and asks by
+itself.
+
 ## runtimes [#runtimes]
 
 ```bash
