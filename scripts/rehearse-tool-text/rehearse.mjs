@@ -17,6 +17,7 @@
 // and the roster. grade.mjs then applies the scenario's pass check.
 //
 // Seats run under the operator's own HOME, because Claude Code and jcode read their logins there.
+// A Claude Code seat leaves out the operator's own CLAUDE.md and MCP servers.
 // So they also write per-user state outside the sandbox: a Claude Code project folder per working
 // directory, which this script removes after the run when it can show the run created it, and
 // entries in Claude Code's own state files, which it leaves alone because live sessions share them.
@@ -93,8 +94,22 @@ class Sandbox {
     this.proj = join(this.root, "proj");
     this.log = [];
     this.claudeBefore = new Set(existsSync(CLAUDE_PROJECTS) ? readdirSync(CLAUDE_PROJECTS) : []);
+    // Every Claude Code seat, helpers included, starts without the operator's CLAUDE.md and MCP servers. Those would
+    // steer the seats, and a connected tracker or mailbox would get their writes. The operator's other settings stay,
+    // because they can hold the login. Claude keeps only the last --settings, so a seat's own one is merged here.
+    if (args.harness === "claude") {
+      const real = spawnSync("sh", ["-c", "command -v claude"], { encoding: "utf8" }).stdout.trim();
+      if (!real) throw new Error("no claude on PATH");
+      const own = { claudeMdExcludes: [join(homedir(), ".claude", "CLAUDE.md")] };
+      mkdirSync(join(this.root, "bin"), { mode: 0o700 });
+      writeFileSync(join(this.root, "bin", "claude"), `#!${process.execPath} --no-warnings
+const own = ${JSON.stringify(own)}, argv = process.argv.slice(2), at = argv.indexOf("--settings");
+if (at >= 0) Object.assign(own, JSON.parse(argv.splice(at, 2)[1]));
+process.execve(${JSON.stringify(real)}, ["claude", "--strict-mcp-config", "--settings", JSON.stringify(own), ...argv], process.env);
+`, { mode: 0o700 });
+    }
     this.env = {
-      HOME: homedir(), USER: process.env.USER ?? "", LANG: "C.UTF-8", TERM: "xterm-256color", PATH: process.env.PATH ?? "",
+      HOME: homedir(), USER: process.env.USER ?? "", LANG: "C.UTF-8", TERM: "xterm-256color", PATH: `${join(this.root, "bin")}:${process.env.PATH ?? ""}`,
       ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
       ...(process.env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } : {}),
       ...(process.env.NATS_SERVER_BIN ? { NATS_SERVER_BIN: process.env.NATS_SERVER_BIN } : {}),
