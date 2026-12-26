@@ -10,10 +10,10 @@ import type { Spaces } from "./spaces";
 
 export interface HomeState { readonly surface: HomeSurface; readonly rows: readonly SpaceRow[] }
 
-type Shown = Pick<SpaceRow, "text"> & { word: SurfaceWord };
+type Shown = Pick<SpaceRow, "text" | "since" | "retryAt"> & { word: SurfaceWord };
 
-/** What Home shows. A short drop is not worth a word, so a space that loses its connection says so once that has lasted a minute. What can
- *  be done with it follows at once. */
+/** What Home shows. A short drop is not worth a word, so a space that loses its connection says so once that has lasted a minute, and
+ *  offers what can be done about it then. */
 export class Home extends Store<HomeState> {
   private surface: Held<HomeSurface> | undefined;
   private rows = new Map<string, Held<Shown>>();
@@ -29,16 +29,16 @@ export class Home extends Store<HomeState> {
     const service = this.service.get(), at = Date.now(), status = service.status ?? {};
     const gone = service.phase !== "ready", read = this.spaces.rows(status, at).map((row): SpaceRow => {
       if (!gone || row.group === "other") return row;
-      const { fix: _, network: __, instanceId: ___, ...rest } = row;
+      const { fix: _, network: __, instanceId: ___, since: ____, retryAt: _____, ...rest } = row;
       return { ...rest, word: "Reconnecting", text: "Waiting for the background service.", works: false };
     });
     const held = new Map<string, Held<Shown>>();
     const rows = read.map(row => {
-      const { word, text } = row;
+      const { word, text, since, retryAt } = row;
       if (!word || row.group !== "using") return row;
-      const { surface, memory } = holdSurface(this.rows.get(row.space), { word, text }, at, now || !gone && !row.network);
+      const { surface, memory } = holdSurface(this.rows.get(row.space), { word, text, since, retryAt }, at, now || !gone && !row.network);
       held.set(row.space, memory);
-      return { ...row, ...surface };
+      return { ...row, ...surface, ...(surface.word === word ? {} : { fix: undefined }) };
     });
     this.rows = held;
     const { surface, memory } = holdSurface(this.surface, homeSurface({ service, rows: read, accounts: accountsOf(service.status), update: this.update() }), at, now);

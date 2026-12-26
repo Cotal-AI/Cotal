@@ -681,7 +681,7 @@ can clear this computer's saved sign-in without moving files or contacting the p
 sign-in or sign-out prevents another review or sign-out. An unconfirmed provider
 response keeps the local login and reports an unknown outcome. Local cleanup failures report
 partial progress. The desktop's separate disconnect action uses `service-disconnect` for each
-named space and reports incomplete outcomes per space without signing out. **Remove spaces** beside an
+named space and reports incomplete outcomes per space without signing out. **Turn off spaces** beside an
 account sends one such request after another with that account's `provider` and the reviewed `custody`. A space
 that another account holds by then is refused with cause `DISCONNECT_ACCOUNT_CHANGED` and stays.
 
@@ -1220,7 +1220,7 @@ A short refusal keeps the last good mode and asks again after a random wait up t
 When another account holds a local space connection, the daemon does not transfer it automatically.
 Status names the holding account's sign-in address when the retained identity is known.
 The app's space row does not show that address. It says "This space is set up under another
-sign-in on this computer." with **Remove**.
+sign-in on this computer." with **Turn off**.
 If the holding account is signed out or three consecutive account-computer
 polls fail, the space row offers **Move to this account**, which asks before it changes anything.
 Cancel leaves custody unchanged. Confirmation requires a fresh, available catalog registration
@@ -1357,8 +1357,8 @@ Recovery leaves Open at login unchanged until the person chooses that setting ex
 On Windows, Open at login applies only to the current user, even when the desktop app runs as an administrator.
 Its window has three pages, **Home**, **Agent apps** and **Settings**, which open at any time. On a new computer
 Home offers **Sign in**, and **Use another Cotal host** for a custom one. Signing in sets up the background
-service and opens browser approval. Home then lists the account's spaces. **Add** runs the setup below for one of
-them, with its steps on that space's row, and **Remove** disconnects it. A connection link shows a sign-in for its
+service and opens browser approval. Home then lists the account's spaces, each with a switch. Turning one on runs the setup below for
+it, with its steps on that space's row, and turning it off disconnects it. A connection link shows a sign-in for its
 host and marks its space without starting anything. The app reports This computer is connected only with an
 answering registered Manager and an available connector. **Open dashboard** is then the main action, and it opens
 the computers list on account-computer hosts.
@@ -1800,6 +1800,10 @@ The restart count includes every restart since the service started. While a Mana
 restarting, its status reply also carries `exitsInARow`, how many times in a row it exited at start
 since it last answered. It carries `startupFailure` then only when every one of those exits had the same
 cause, so a reason never describes an exit it does not belong to.
+While the service waits before it starts such a Manager again, the reply carries `nextTryAt`, when that is.
+`manager-start` for that space then starts it at once. While a Manager starts, `startup` carries `startedAt`
+and, once its first part is known, `step`: `asking`, `checking`, `clearing`, `joining` or `resuming`. A part that
+can be counted adds `done` and `total`.
 `--space <s>` selects one hosted space from the same observation, including a hosted Manager that is
 stopped or refused. When the background service does not host a Manager for `<s>`,
 `status` refuses with exit 2 instead of reporting a stopped Manager. The refusal lists the spaces

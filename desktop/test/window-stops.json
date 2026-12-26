@@ -14,7 +14,6 @@
     {"op": "logout-review", "idp": "https://cotal.cloud/api/auth"},
     {"op": "logout-review", "idp": "https://cotal.cloud/api/auth", "localOnly": true},
     {"op": "service-disconnect-review", "space": "acme"},
-    {"op": "service-status", "space": "acme"},
     {"op": "update-release", "version": "0.230.0"},
     {"op": "repair-plan", "space": "acme"},
     {"op": "repair-plan", "handover": {"target": "0.230.0", "until": 1800000000000}},

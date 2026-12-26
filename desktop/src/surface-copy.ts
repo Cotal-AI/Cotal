@@ -6,21 +6,21 @@ import { SPACE_ACCESS_ACTION_REFUSAL } from "../../bin/daemon/account-state.js";
 
 export const SURFACE_DOT: Record<SurfaceWord, "ok" | "waiting" | "problem"> = { Working: "ok", Reconnecting: "waiting", "Needs you": "problem" };
 
-/** What the question before removing a space says. */
+/** What the question before a space is turned off here says. It is asked while agents may stop with it. */
 export const REMOVAL_QUESTION = {
-  title: (space: string): string => `Remove ${space} from this computer?`,
+  title: (space: string): string => `Turn off ${space} on this computer?`,
   checking: "Checking which agents are running…",
   none: "No agents are running from this space.",
   unknown: "Cotal couldn't check which agents are running. Any that are running from this space stop.",
   changed: "The running agents changed. Check the list again.",
-  older: "Cotal can't show which agents stop until its background service restarts. Restart it, then remove the space again. Nothing was stopped or removed.",
+  older: "Cotal can't show which agents stop until its background service restarts. Restart it, then turn the space off again. Nothing was stopped or turned off.",
 } as const;
 
-/** What the question before removing every space of one account says. */
+/** What the question before turning off every space of one account says. */
 export const ACCOUNT_SPACES_QUESTION = {
-  title: (host: string): string => `Remove your spaces at ${host} from this computer?`,
-  text: "They can't run agents here any more. You stay signed in, and the computer stays in your dashboard. If you add a space again later, its owner is asked to approve this computer again.",
-  none: (host: string): string => `None of your spaces at ${host} is on this computer.`,
+  title: (host: string): string => `Turn off your spaces at ${host} on this computer?`,
+  text: "They can't run agents here any more. You stay signed in, and the computer stays in your dashboard. If you turn a space on again later, its owner is asked to approve this computer again.",
+  none: (host: string): string => `None of your spaces at ${host} is on for this computer.`,
   moved: "One of these spaces belongs to another account by now, so Cotal stopped there.",
 } as const;
 
@@ -31,25 +31,11 @@ export const MOVE_QUESTION = {
   changed: "This changed in the meantime, and nothing was moved.",
 } as const;
 
-/** What the question says before a space is added once more, while nobody knows whether the first time worked. */
+/** What the question says before a space is turned on once more, while nobody knows whether the first time worked. */
 export const ADD_QUESTION = {
-  title: (space: string): string => `Add ${space} once more?`,
-  text: "The background service doesn't show it on this computer. What you started before may still be on its way.",
+  title: (space: string): string => `Turn on ${space} once more?`,
+  text: "Cotal doesn't see it on this computer yet. What you started before may still be on its way.",
 } as const;
-
-/** What a space still misses before it can show this computer's status. Agents run there without it. */
-export function sharingCopy(state: string): string {
-  switch (state) {
-    case "connected": return "";
-    case "approval-pending": return "Sharing computer status needs owner approval.";
-    case "registering": case "connecting": return "The space was still registering this computer when you added it, so its status may take a while to show there.";
-    case "refused": case "account-mismatch": case "conflict": case "ended": return "The space didn't accept this computer's registration, so it can't show this computer's status.";
-    default: return "This computer isn't registered in the space yet, so the space can't show its status.";
-  }
-}
-
-/** The same for a space whose own service was asked. One that has no such service, or that can't say now, has nothing to add. */
-export const sharingNote = (state: string): string => ["unsupported", "unavailable", "local-state-error"].includes(state) ? "" : sharingCopy(state);
 
 export const CONNECTION_COPY = {
   offline: { title: "No internet connection", description: "Cotal reconnects by itself when this computer is back online.", icon: "offline" },
@@ -67,10 +53,10 @@ export const SURFACE_COPY: Record<SurfaceCause, { word: SurfaceWord; title: stri
   checking: { word: "Reconnecting", title: "Checking this computer", description: "Asking the background service how it is doing." },
   "no-app": { word: "Needs you", title: "Install an agent app", description: "Your spaces are connected. They need an agent app on this computer, like Claude Code or Codex, before they can run agents here.", mark: "agent app" },
   "apps-failed": { word: "Needs you", title: "Cotal couldn't get an agent app ready", description: "Your spaces are connected, but no agent can run here yet. Choose Try again on the space below.", mark: "agent app" },
-  "no-space": { word: "Working", title: "No space is using this computer", description: "Add a space below, and it can run agents here." },
-  "account-only": { word: "Working", title: "This computer is connected to your account", description: "Add a space below, and it can run agents here.", mark: "connected" },
+  "no-space": { word: "Working", title: "No space is using this computer", description: "Turn on a space below, and it can run agents here." },
+  "account-only": { word: "Working", title: "This computer is connected to your account", description: "Turn on a space below, and it can run agents here.", mark: "connected" },
   updating: { word: "Working", title: "Cotal is updating", description: "Checking the background service…" },
-  starting: { word: "Reconnecting", title: "This computer is starting", description: "It connects by itself once the spaces are ready.", mark: "starting" },
+  starting: { word: "Reconnecting", title: "Connecting your spaces", description: "Each space below shows how far it is.", mark: "Connecting" },
   offline: { word: "Reconnecting", ...CONNECTION_COPY.offline, mark: CONNECTION_COPY.offline.title },
   unreachable: { word: "Reconnecting", ...CONNECTION_COPY.unreachable, mark: "Can't reach" },
   "service-unreachable": { word: "Reconnecting", title: "The background service is restarting", description: "Cotal reconnects by itself.", mark: "restarting" },
@@ -112,58 +98,51 @@ export const WAITING_TITLE = {
   starting: (count: number): string => count === 1 ? "One of your spaces isn't connected yet" : `${count} of your spaces aren't connected yet`,
 } as const;
 
-/** What a space row says, by the sentence the row's state or saved refusal gives it. */
+/** What a space's row says, apart from how far it is with connecting. */
 export const ROW_COPY = {
+  connected: "Connected. Agents can run here.",
+  removed: "Off. No agent can run here.",
+  leaving: "Cotal is turning this space off.",
+  stopping: "This space is stopping on this computer.",
+  offline: "No internet connection. Cotal connects again when it's back.",
+  unreachable: `Can't reach this space. ${KEEPS_TRYING}`,
+  slowSystem: `This computer is taking long to start it. ${KEEPS_TRYING}`,
+  systemSilent: "This computer took too long to start it.",
+  silent: "This space hasn't answered for a while.",
+  stopped: "Stopped. Choose Try again to connect it.",
+  signIn: "Sign in again to use this space.",
   spaceAccessUnconfirmed: "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.",
   spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.",
-  starting: `Starting this space. ${KEEPS_TRYING}`,
-  keepsStopping: `This space's agent host keeps stopping while it starts. ${KEEPS_TRYING}`,
-  cantStartYet: `Cotal can't start this space's agent host yet. ${KEEPS_TRYING}`,
-  unreachable: `Can't reach this space. ${KEEPS_TRYING}`,
-  removeRefused: `Couldn't remove this space from this computer. ${KEEPS_TRYING}`,
-  removeStopFailed: "Couldn't remove this space from this computer.",
-  ownerWaiting: "Waiting for the space owner to approve this computer.",
+  removeRefused: `Couldn't turn this space off. ${KEEPS_TRYING}`,
+  removeStopFailed: "Couldn't turn this space off.",
+  oldRegistration: "An old registration of this computer is still in this space. Turn the space off to clear it.",
+  notSaved: "This space won't connect by itself after a restart, because Cotal couldn't save that.",
   updatingConnected: "Cotal is updating. This space is connected.",
   updatingSpace: "Cotal is updating this space. It connects again by itself.",
-  connected: "Connected to this space.",
-  removed: "Not on this computer.",
-  leaving: "This space is being removed from this computer.",
   unlisted: "The background service doesn't say whether this space is on this computer. Restart it to find out.",
   unnamedHost: "Connected. This computer isn't known in the space yet, so no agent can start here.",
-  unsaidApps: "Connected. The agent host hasn't said which agent apps it can use.",
-  notStarted: "This space didn't start.",
+  unsaidApps: "Connected. Cotal doesn't know yet which agent apps it can use here.",
   noApp: "Connected. Install an agent app to run agents here.",
   appsStarting: "Connected. Cotal is setting up an agent app.",
   appsFailed: "Connected. Cotal couldn't get an agent app ready to run agents here.",
 } as const;
 
+/** What a start does at the moment, by the part that the service names. */
+const CONNECTING: Record<string, string> = {
+  asking: "Asking the space to let this computer in…",
+  checking: "Checking the space…",
+  clearing: "Clearing this computer's old sign-ins…",
+  joining: "Almost there…",
+  resuming: "Picking up earlier work…",
+  apps: "Setting up your agent apps…",
+};
+/** How far a space is with connecting. Where its part can be counted, it says how much of it is done. `again` is a start after one that failed. */
+export function connectingCopy(step?: unknown, done?: unknown, total?: unknown, again = false): string {
+  const what = typeof step === "string" && Object.hasOwn(CONNECTING, step) ? CONNECTING[step]! : undefined, lead = again ? "Trying again" : "Connecting";
+  if (!what) return `${lead}…`;
+  return typeof done === "number" && typeof total === "number" && total > 0 && step !== "checking" ? `${lead}. ${what.slice(0, -1)} (${Math.min(100, Math.floor(100 * done / total))}%)…` : `${lead}. ${what}`;
+}
+
 export const AGENT_ACTION_COPY = {
   spaceAccessUnconfirmed: SPACE_ACCESS_ACTION_REFUSAL,
 } as const;
-
-/** The word and the sentence of a space row for each state the daemon reports, apart from `connected`. */
-export const ROW_STATE: Record<string, { word: SurfaceWord; text: string }> = {
-  "not-requested": { word: "Reconnecting", text: ROW_COPY.starting },
-  connecting: { word: "Reconnecting", text: ROW_COPY.starting },
-  starting: { word: "Reconnecting", text: ROW_COPY.starting },
-  registering: { word: "Reconnecting", text: ROW_COPY.starting },
-  restarting: { word: "Reconnecting", text: ROW_COPY.starting },
-  stopping: { word: "Reconnecting", text: "This space is stopping on this computer." },
-  offline: { word: "Reconnecting", text: "No internet connection" },
-  unreachable: { word: "Reconnecting", text: "Can't reach this space" },
-  unavailable: { word: "Reconnecting", text: ROW_COPY.unreachable },
-  "credential-not-yet-valid": { word: "Reconnecting", text: "Credential not yet valid" },
-  "approval-pending": { word: "Reconnecting", text: ROW_COPY.ownerWaiting },
-  refused: { word: "Needs you", text: "Refused" },
-  ended: { word: "Needs you", text: "Ended by the space" },
-  conflict: { word: "Needs you", text: "Registration conflict" },
-  "credential-expired": { word: "Needs you", text: "Credential expired" },
-  disconnected: { word: "Needs you", text: "Disconnected" },
-  "local-state-error": { word: "Needs you", text: "Local records unusable" },
-  "reconnect-not-saved": { word: "Needs you", text: "This space won't reconnect by itself after a restart, because Cotal couldn't save that." },
-  "account-mismatch": { word: "Needs you", text: "Account mismatch" },
-  "not-signed-in": { word: "Needs you", text: "Not signed in" },
-  "not-registered": { word: "Needs you", text: "Not registered on this computer" },
-  unsupported: { word: "Needs you", text: "Unsupported by this space" },
-  stopped: { word: "Needs you", text: "Stopped" },
-};

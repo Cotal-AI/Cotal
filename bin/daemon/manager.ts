@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
-import { accessUnconfirmed, childIsLive, hostedManagerStatus } from "./manager-status.js";
+import { accessUnconfirmed, childIsLive, endHostedStart, hostedManagerStatus, startWaitingHost } from "./manager-status.js";
 import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
@@ -164,6 +164,7 @@ export interface Live {
   lastExchangeError?: unknown;
   accessObservation?: { child: ManagerChild; observedAt: string };
   timer?: ReturnType<typeof setTimeout>;
+  retryAt?: number; // when `timer` starts this Manager again
   healthTimer?: ReturnType<typeof setTimeout>;
   healthTask?: Promise<void>;
   stopping: boolean;
@@ -909,13 +910,14 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     l.view = { ...l.view, state: "restarting", pid: l.child?.pid };
     if (generationPending) { notify(); return; }
     l.view = { ...l.view, restarts: l.view.restarts + 1 };
-    notify();
     const delay = Math.min(30_000, 1000 * 2 ** Math.min(l.failures++, 5));
+    l.retryAt = Date.now() + delay;
     l.timer = setTimeout(() => {
       l.timer = undefined;
       l.starting = tryLaunch(l);
       void l.starting.catch(() => {});
     }, delay);
+    notify();
   };
   const launchFailed = (l: Live, error: unknown): HostedManager => {
     const { space } = l.view;
@@ -1290,7 +1292,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     verifyHandoff: () => verifyHostedHandoff(live, blockedUnits, process.platform === "linux" && independentUnits ? { paths: independentUnits, home } : undefined),
     holdHandoffSeats: () => holdRetainedSeats(live, generationAttempts, generationCall, retries),
     releaseHandoffSeats: () => releaseRetainedSeats(live, generationAttempts, generationCall, retries),
-    start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
+    startWaiting: (space: string) => startWaitingHost(live.get(space), tryLaunch)?.then(() => status(space)),
+    endStart: (space: string) => endHostedStart(live.get(space), stopChild), start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
     agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits),

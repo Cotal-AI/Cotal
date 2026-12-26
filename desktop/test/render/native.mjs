@@ -42,7 +42,6 @@ export function playNative(scene) {
     "update-policy": ({ auto, notify }) => { if (auto !== undefined) scene.auto = auto; if (notify !== undefined) scene.notify = notify; return scene.platform === "linux" ? { v: 1, policy: scene.auto === false ? "off" : "on", schedule: "scheduled", notify: scene.notify !== false } : { auto: scene.auto !== false, notify: scene.notify !== false }; },
     "update-latest": () => ({ version: scene.version ?? "0.230.0", checkedAt: Date.now() }),
     "update-release": () => ({ assets: [] }),
-    "service-status": ({ space }) => ({ space, state: "connected" }),
     "service-disconnect-review": ({ space }) => ({ kind: "service-disconnect-review", space, custody: "c".repeat(64), agents: (scene.reviews?.[space] ?? []).map(name => ({ id: `id-${name}`, name, application: "claude-code" })) }),
     service: () => ({ availability: "running", version: scene.version ?? "0.230.0", location: "/Applications/Cotal.app", kind: "app", own: true, identityKnown: true, agents: [], lines: [] }),
     "repair-plan": () => ({ digest: "0".repeat(64), steps: [] }),
