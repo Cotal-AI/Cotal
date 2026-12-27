@@ -12,15 +12,17 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type Server } from "node:net";
-import { assertControlSocketDir, CONTROL_PROTOCOL_VERSION, CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, serverExchange, setupSpaceStreams, type ControlEndpoint } from "@cotal-ai/core";
+import { connect } from "@nats-io/transport-node";
+import { assertControlSocketDir, CONTROL_PROTOCOL_VERSION, CotalEndpoint, createSpaceAuth, epCall, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, serverExchange, setupSpaceStreams, standaloneConnectOpts, type ControlEndpoint } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import nodeAssert from "node:assert/strict";
-import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { authDir, mintControlInstrument, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { controlWakeStatus, reconcileControlWakeChannel } from "../src/control-wake-status.js";
+import { MANAGER_CONTRACTS, MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { SeatStart } from "../src/seat-start.js";
 import type { SpawnHooks, SpawnOutcome } from "../src/seat-types.js";
 
@@ -38,6 +40,7 @@ let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let manager: Manager | undefined;
 let provisioner: CotalEndpoint | undefined;
 let peer: CotalEndpoint | undefined;
+let spawner: Awaited<ReturnType<typeof connect>> | undefined;
 
 const entries = (): LogEntry[] => {
   const path = join(root, "claude-log.jsonl");
@@ -87,7 +90,8 @@ try {
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
   const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel", "idle-command-pending-unproved-no-channel"];
-  for (const name of names) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
+  const onceNames = observe ? [] : ["idle-command-once-no-channel", "idle-no-channel-once"];
+  for (const name of [...names, ...onceNames]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
 
@@ -231,6 +235,35 @@ try {
     const busy = entries().filter((entry) => entry.seat === "idle-command-busy");
     assert.equal(busy.filter((entry) => entry.commandWake).length, 2, "busy delivery waits for the next turn instead of interrupting");
 
+    // A once task wakes its seat the same way, and a seat that cannot be woken is not handed one.
+    const instrument = await mintControlInstrument({ server: broker.servers, space, tlsRequired: false, auth }, "admin");
+    const connection = spawner = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }), maxReconnectAttempts: 0 });
+    type Reply = { ok?: boolean; error?: unknown; data?: { result?: { state?: string; data?: { error?: string; once?: { goalId?: string } } } } };
+    const call = async (command: string, args: Record<string, unknown>, id?: string): Promise<Reply> => (await epCall(connection, space, { mode: "one" },
+      { endpoint: MANAGER_ENDPOINT, command, contract: MANAGER_CONTRACTS[command], caller: instrument.epCaller, args, ...(id ? { id } : {}) }, { deadlineMs: 15_000, currentEpoch: async () => 0 })).reply as Reply;
+    const resultOf = async (goalId: string): Promise<NonNullable<Reply["data"]>["result"]> => {
+      let result: NonNullable<Reply["data"]>["result"];
+      await until(async () => (result = (await call("goal-result", { goalId })).data?.result) !== undefined, 60_000);
+      return result;
+    };
+    const once = async (name: string) => {
+      const id = name.padEnd(43, "x"), accepted = await call("spawn", { name, agent: "claude", cwd: root, events: false, prompt: `the one task of ${name}`, once: { deadlineMs: 120_000 } }, id);
+      assert.notEqual(accepted.ok, false, `the once spawn of ${name} is accepted: ${JSON.stringify(accepted)}`);
+      return resultOf(id);
+    };
+    const handed = (name: string) => entries().filter((entry) => entry.seat === name && entry.reply?.includes(`the one task of ${name}`));
+    const task = await once("idle-command-once-no-channel");
+    assert.equal(task?.state, "succeeded", `a once seat without a channel starts when its command reader is attached: ${JSON.stringify(task)}`);
+    assert.equal((await resultOf(task!.data!.once!.goalId!))?.state, "succeeded", "its task ends with the turn that carried it");
+    assert.deepEqual(handed("idle-command-once-no-channel").map((entry) => entry.hook), ["UserPromptSubmit"], "the task is handed over once, by the prompt that woke the seat");
+    assert.equal(entries().filter((entry) => entry.seat === "idle-command-once-no-channel" && entry.commandWake).length, 1, "one command wake");
+    assert.ok(await until(() => !liveAgents.has("idle-command-once-no-channel"), 20_000), "the seat is stopped after its task");
+    const unwoken = await once("idle-no-channel-once");
+    assert.equal(unwoken?.state, "failed");
+    assert.match(unwoken?.data?.error ?? "", /no proven idle wake.*command reader did not attach.*Enable Claude Code modules/s, "a once seat that nothing can wake names the remedy");
+    assert.ok(await until(() => !liveAgents.has("idle-no-channel-once"), 20_000), "and does not keep running");
+    assert.equal(handed("idle-no-channel-once").length, 0, "its task was not handed over");
+
     type StatusRow = { name: string; startupNotice?: string; condition?: { source?: string; message?: string }; presenceIdentityVerified?: boolean; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string; commandReaderReason?: string } };
     type Managed = { control?: Parameters<typeof controlWakeStatus>[0]; lifecycleUid: string };
     const managerView = manager as unknown as { agents: Map<string, Managed>; ep: { getRoster: () => unknown[]; presenceView: () => unknown }; list(): StatusRow[] };
@@ -332,6 +365,7 @@ try {
     emitSentinel({ passed: counted.cells(), failed: 0 });
   }
 } finally {
+  await spawner?.close().catch(() => {});
   await peer?.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});
   try { await manager?.stop({ withAgents: true }); } catch { /* not started */ }
