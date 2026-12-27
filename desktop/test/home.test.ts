@@ -239,7 +239,8 @@ test("a computer that was never connected keeps its sign-in while its service st
 });
 
 test("a start that is asked for before the first answer says that this computer is being checked, until the service is known to be here", async context => {
-  const it = stage(context);
+  // Neither the watch nor a read of it says anything yet.
+  const it = stage(context, silent());
   it.replies.status = it.replies["status-watch"] = undefined;
   void it.app.start();
   await settle();
