@@ -21,6 +21,7 @@ description: "Give one part of your lane to one worker with a complete brief, an
    new access, so check that the worker can reach everything it needs.
 5. **Put the brief into the lane record,** then send it to the worker.
 6. **Set the first check:** the worker confirms, or shows a first finding. A sent message is not a start.
+   Set your reminder for it before you end your turn, as in step 6 of "Check your lanes".
 
 ## If the worker does not start
 

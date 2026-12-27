@@ -30,8 +30,13 @@ checks lanes. A lead checks the parts of one lane.
 4. **Do not check for other leads.** If your lane depends on another one, ask its lead.
 5. **Write into the record:** the evidence with its time, the state, the next step and the next check.
 6. **Make sure that you wake up in time.** One reminder for your earliest check is enough. Put the link to
-   the record into it. Read the reminder back: it must be active and come before the check is due. If you
-   cannot set one, name someone who takes over the check, and write that down.
+   the record into it.
+   - Count from now, or from something you will see. "Ten minutes after the reviewer starts" is no time if
+     nobody tells you about the start.
+   - Read the clock that the reminder uses, for example with `date` for a tool on this computer. It can be
+     in another time zone than your record.
+   - Read the reminder back: it must be active, lie in the future and wake you when the check is due.
+   - If you cannot set one, name someone who takes over the check, and write that down.
 
 When nothing is open any more, remove the reminder.
 
