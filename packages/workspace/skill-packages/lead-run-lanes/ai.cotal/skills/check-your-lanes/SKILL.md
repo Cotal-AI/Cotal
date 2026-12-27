@@ -21,6 +21,7 @@ checks lanes. A lead checks the parts of one lane.
    | --- | --- |
    | **progress** | write down what changed |
    | **waiting for something** | write down who can finish it, and when you look again |
+   | **a question without an answer** | ask once more, or ask someone who can reach the person. It stays in the record as an open question until there is an answer |
    | **a clear refusal or a problem** | solve it inside the lane, or ask the one who can |
    | **no clear state** | write "unknown", and find out what happened before anyone repeats the work |
    | **finished** | a lead closes the lane or accepts the part. The orchestrator checks that the lanes fit together |

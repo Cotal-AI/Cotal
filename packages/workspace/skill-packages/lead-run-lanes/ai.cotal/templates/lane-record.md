@@ -18,6 +18,7 @@
 - **Last evidence, with time:**
 - **Version checked, and result of the check:**
 - **Open or unknown:**
+- **Questions without an answer, with who was asked and when:**
 - **Next step:**
 - **Next check, as a date and time with time zone, and who is reminded:**
 
