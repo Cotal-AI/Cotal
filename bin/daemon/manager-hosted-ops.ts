@@ -14,12 +14,18 @@ import { existsSync, rmSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
 import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors } from "./agents.js";
 import { verifyHostedHandoff } from "./manager-adoption.js";
-import type { hostedManagerChildren } from "./manager-children.js";
+import { HostedWorkflowsActive, type hostedManagerChildren } from "./manager-children.js";
+import type { GenerationRetries } from "./generation-retry.js";
+import { ownStart } from "./manager-status.js";
 import type { Live } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
-import { ManagerStartupError, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import type { HostedAgents, HostedManager } from "./protocol.js";
+
+export class HostedManagerRefusal extends Error {
+  constructor(readonly code: "SEATS_ACTIVE" | "GENERATION_PENDING" | "MANAGER_UNAVAILABLE", message: string, readonly remedy: string) { super(message); }
+}
 
 export async function retainedManagerSpaces(login: { owner: string } | undefined, attachingUnits: Promise<void> | undefined, blockedUnits: ReadonlyMap<string, string>, live: ReadonlyMap<string, Live>): Promise<string[]> {
   await attachingUnits;
@@ -67,6 +73,62 @@ export async function refreshHostedConnectors(live: ReadonlyMap<string, Live>, s
     }, () => false).finally(() => { l.refreshingConnectors = undefined; });
   }));
   if (changed.some(Boolean)) notify();
+}
+
+type ApplicationRefresh = {
+  command: (text: string) => string;
+  generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"];
+  generationAttempts: Map<ManagerChild, string>;
+  retries: GenerationRetries;
+  pending: () => boolean;
+  refusal: (space: string) => Error;
+  stopChild: (l: Live) => Promise<unknown>;
+  launch: (l: Live) => Promise<HostedManager>;
+  observe: (l: Live) => void;
+};
+
+export async function refreshHostedApplications(l: Live, child: ManagerChild, deps: ApplicationRefresh): Promise<HostedManager> {
+  const { command, generationCall, generationAttempts, retries, pending, refusal, stopChild, launch, observe } = deps;
+  const { space } = l.view;
+  const work = await generationCall(child, randomUUID(), "inspect");
+  const changed = () => new Error("the hosted Manager changed before its applications could be refreshed");
+  if (work === undefined || l.child !== child) throw changed();
+  if (work.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, work.runId).message };
+  if (work.seats > 0) throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${work.seats} active seat(s); its applications cannot be refreshed`, command(`stop the seats through Manager ${l.view.instanceId} in space ${space}, then run \`cotal daemon setup --space ${space}\``));
+  if (pending() || generationAttempts.has(child) || l.refreshingApplications) throw refusal(space);
+  l.stopping = true;
+  if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
+  // Restart preparation waits for this attempt's rollback or retirement before using the child.
+  return l.refreshingApplications = (async () => {
+    let attempt: string | undefined;
+    try {
+      await l.healthTask;
+      if (pending() || generationAttempts.has(child)) throw refusal(space);
+      if (l.child !== child) throw changed();
+      attempt = randomUUID();
+      retries.local(attempt); generationAttempts.set(child, attempt); // Holds this space's Manager only.
+      const prepared = await generationCall(child, attempt, "prepare");
+      if (prepared?.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, prepared.runId).message };
+      if (pending()) throw refusal(space);
+      if (l.child !== child) throw changed();
+      await stopChild(l);
+      generationAttempts.delete(child);
+      l.stopping = false;
+      l.view = { ...l.view, state: "starting", restarts: l.view.restarts + 1 };
+      l.starting = ownStart(l, launch(l).catch((error: unknown) => { l.startupFailure = managerStartupCode(error); throw error; }));
+      return await l.starting;
+    } finally {
+      l.stopping = false;
+      if (l.child === child) {
+        try {
+          if (attempt !== undefined) {
+            try { await generationCall(child, attempt, "abort"); retries.settle(child, attempt); }
+            catch (error) { retries.keep(child, attempt, error); throw error; }
+          }
+        } finally { observe(l); }
+      }
+    }
+  })().finally(() => { l.refreshingApplications = undefined; });
 }
 
 /** No child alone is insufficient: an earlier or unverified host can leave agents behind. */

@@ -10,7 +10,7 @@ import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { firstStart, managerProgram, named } from "./manager-program.js";
 import { abortMoveHold, attachHostedManagerUnit, attachHostedManagerUnits, SEAT_HOLD_UNCONFIRMED, settleAdoptedExit, verifyHostedHandoff } from "./manager-adoption.js";
-import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
+import { HostedManagerRefusal, hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedApplications, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
 import { SPACE_ACCESS_ACTION_REFUSAL } from "./account-state.js";
@@ -78,9 +78,7 @@ export function forgetHostedManagerIntents(home: string): void {
 }
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const controlClient = { versionSkew: (detail: string) => detail, roster: async () => [] };
-export class HostedManagerRefusal extends Error {
-  constructor(readonly code: "SEATS_ACTIVE" | "GENERATION_PENDING" | "MANAGER_UNAVAILABLE", message: string, readonly remedy: string) { super(message); }
-}
+export { HostedManagerRefusal } from "./manager-hosted-ops.js";
 
 /** One account's connector repair. Refused only while an update is in progress. Running agent hosts, this
  *  account's or another's, keep the connector copy they run from: the repair writes a new one beside it. */
@@ -156,6 +154,7 @@ export interface Live {
   starting?: Promise<HostedManager>;
   startup?: ManagerStartProgress;
   refreshing?: Promise<HostedManager>;
+  refreshingApplications?: Promise<HostedManager>;
   refreshingConnectors?: Promise<boolean>;
   probeSession?: ProbeSession;
   probeOpening?: Promise<ProbeSession>;
@@ -1209,35 +1208,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         }
         const retryClaudeSetup = l.view.connectors?.some(connector => connector.agent === "claude" && connector.state === "unavailable" && connector.reason?.startsWith("Claude wake channel setup failed:"));
         if (retryClaudeSetup || !l.view.connectors?.some(connector => connector.state === "available")) {
-          const child = l.child;
-          const work = await generationCall(child, randomUUID(), "inspect");
-          if (work === undefined || l.child !== child) throw new Error("the hosted Manager changed before its applications could be refreshed");
-          if (work.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, work.runId).message };
-          if (work.seats > 0) throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${work.seats} active seat(s); its applications cannot be refreshed`, command(`stop the seats through Manager ${l.view.instanceId} in space ${space}, then run \`cotal daemon setup --space ${space}\``));
-          if (generationAttempts.has(child)) throw generationPendingRefusal(space);
-          const attempt = randomUUID();
-          retries.local(attempt); generationAttempts.set(child, attempt); // Holds this space's Manager only.
-          l.stopping = true;
-          if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
-          try {
-            await l.healthTask;
-            const prepared = await generationCall(child, attempt, "prepare");
-            if (prepared?.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, prepared.runId).message };
-            if (closed || generationPending || l.child !== child) throw new Error("the hosted Manager changed before its applications could be refreshed");
-            await stopChild(l);
-            generationAttempts.delete(child);
-            l.stopping = false;
-            l.view = { ...l.view, state: "starting", restarts: l.view.restarts + 1 };
-            l.starting = launch(l).catch((error) => { l!.startupFailure = managerStartupCode(error); throw error; }).finally(() => { l!.starting = undefined; });
-            return await l.starting;
-          } finally {
-            l.stopping = false;
-            if (l.child === child) {
-              try { await generationCall(child, attempt, "abort"); retries.settle(child, attempt); }
-              catch (error) { retries.keep(child, attempt, error); throw error; }
-              finally { observe(l); }
-            }
-          }
+          return await refreshHostedApplications(l, l.child, { command, generationCall, generationAttempts, retries, pending: () => closed || generationPending, refusal: generationPendingRefusal, stopChild, launch, observe });
         }
       } catch (error) {
         if (error instanceof HostedManagerRefusal || isDiskFull(error)) throw error;
@@ -1327,7 +1298,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       generationOwners.add(owner);
       if (generationPrepared || (holdWorkflowsOnly && workflowHoldOwner === owner)) return;
       try {
-        await Promise.all([...live.values()].map((l) => l.healthTask));
+        await Promise.all([...live.values()].flatMap(l => [l.healthTask, l.refreshingApplications?.catch(() => {})]));
         // A timed-out prepare can still have landed. Roll back every retained attempt before retrying.
         if (!workflowHoldOwner) for (const [child, attemptId] of generationAttempts) {
           await generationCall(child, attemptId, "abort");
