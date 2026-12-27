@@ -368,8 +368,8 @@ export class App implements Context {
     if (relocated) void this.continueSetup(relocated);
   }
 
-  /** The accounts are asked for their spaces once the service first answers, which may be long after the window opened, and again when it
-   *  reaches one that owes its list. */
+  /** The accounts are asked for their spaces once the service first answers, which may be long after the window opened, and again when one of
+   *  them owes its list. */
   private askForSpaces(): void {
     if (!this.window.get().started || this.service.get().phase !== "ready" || this.askedForSpaces && !this.spaces.owed()) return;
     this.askedForSpaces = true;

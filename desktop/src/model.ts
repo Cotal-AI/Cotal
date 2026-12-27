@@ -354,27 +354,32 @@ export function collisionNotice(result: Record<string, unknown>): string {
   return `${list} ${names.length === 1 ? "uses a name" : "use names"} another registration on this computer already has, so ${names.length === 1 ? "it was" : "they were"} not added. Your other spaces are up to date.`;
 }
 
+/** The accounts that didn't give their list, where the answer names them. */
+const failedProviders = ({ failedProviders: all }: Record<string, unknown>): string[] | undefined => Array.isArray(all) && all.length && all.every(item => typeof item === "string") ? all as string[] : undefined;
+
 /** Whether this account gave its list, with all of it listed here. A space whose name is taken on this computer is left out, and nobody can
- *  tell whose it was. */
-export const gaveList = (result: Record<string, unknown>, provider: string | undefined): boolean =>
-  (result.refresh === "complete" || result.refresh === "partial" && !(Number(result.collisions) > 0))
-  && !(Array.isArray(result.failedProviders) && result.failedProviders.some(item => item === provider || sameProvider(item, provider)));
+ *  tell whose it was. A refresh that went in part has to name who failed. */
+export function gaveList(result: Record<string, unknown>, provider: string | undefined): boolean {
+  const failed = failedProviders(result);
+  if (!provider || Number(result.collisions) > 0) return false;
+  return result.refresh === "complete" ? !failed : result.refresh === "partial" && failed !== undefined && !failed.some(item => item === provider || sameProvider(item, provider));
+}
 
 /** Return a non-blocking notice only when the active provider refreshed successfully. */
 export function catalogRefreshNotice(result: Record<string, unknown>, provider?: string): string {
-  const failed = Array.isArray(result.failedProviders) && result.failedProviders.every(item => typeof item === "string") ? result.failedProviders as string[] : undefined;
+  const failed = failedProviders(result);
   // A refresh is partial when an account failed or when a listed name is already taken here. Only
   // the first stops the window; a taken name is reported as a notice below.
   const collided = Number(result.collisions) > 0;
   const partial = result.refresh === "failed" || (result.refresh === "partial" && !collided);
-  if (partial && !failed?.length) throw new Error("Some space catalogs could not be refreshed. Saved entries may be out of date.");
-  if (failed?.length && (!provider || failed.some(item => canonicalProvider(item) === canonicalProvider(provider)))) {
+  if (partial && !failed) throw new Error("Some space catalogs could not be refreshed. Saved entries may be out of date.");
+  if (failed && (!provider || failed.some(item => canonicalProvider(item) === canonicalProvider(provider)))) {
     const host = provider ? new URL(provider).host : failed.map(url => new URL(url).host).join(", ");
     throw new Error(`Spaces from ${host} could not be refreshed. Saved entries from that host may be out of date.`);
   }
   if (Number(result.unreadable) > 0) throw new Error("Some local space registrations could not be read. They were not changed.");
   const notices = [
-    failed?.length ? `Spaces from ${[...new Set(failed.map(url => new URL(url).host))].join(", ")} could not be refreshed. Saved entries from that host may be out of date.` : "",
+    failed ? `Spaces from ${[...new Set(failed.map(url => new URL(url).host))].join(", ")} could not be refreshed. Saved entries from that host may be out of date.` : "",
     collisionNotice(result),
   ].filter(Boolean);
   return notices.join(" ");

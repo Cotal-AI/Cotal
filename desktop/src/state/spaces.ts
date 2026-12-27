@@ -52,8 +52,6 @@ export const spaceKey = (space: string): string => `space:${space}`;
 const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idpUrl, sub]);
 /** What the refresh couldn't do. That the saved entries have gaps is said by the list itself. */
 const refreshNotice = (result: Answer): string => { try { return catalogRefreshNotice({ ...result, unreadable: 0 }); } catch (error) { return (error as Error).message; } };
-/** Whether the service reaches the account's host now. */
-const reached = ({ hostSupport, cloud }: ComputerAccount): boolean => hostSupport !== "unknown" && !cloud;
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */
 export class Spaces extends Store<SpacesState> {
@@ -61,7 +59,7 @@ export class Spaces extends Store<SpacesState> {
   private taken = 0;
   private refreshed = 0;
   private followed = 0;
-  /** The accounts that were asked for their list since the service last reached them, whatever came of it. */
+  /** The accounts that were asked for their list since their host was last away, whatever came of it. */
   private readonly polled = new Set<string>();
   /** The space that was added here last, which is the one the dashboard opens with. */
   added: string | undefined;
@@ -78,20 +76,20 @@ export class Spaces extends Store<SpacesState> {
   /** What it means that no space is listed. Only lists that were read in full, after every account gave its own, say that there is none. */
   empty(): "none" | "unread" | "reading" {
     const { loaded, partial, asking, answered } = this.get(), signedIn = this.signedIn();
-    // One that nobody asked yet is asked as soon as the service reaches it, unless its host is away.
+    // One that nobody asked yet is asked right away, unless its host is away.
     if (asking || this.service.get().phase === "ready" && signedIn.some(account => !account.cloud && !this.polled.has(nameOf(account)))) return "reading";
     return loaded && !partial && signedIn.length && signedIn.every(account => answered.includes(nameOf(account))) ? "none" : "unread";
   }
 
   private signedIn(): ComputerAccount[] { return accountsOf(this.service.get().status).filter(holdsSignIn); }
 
-  /** Whether the service reaches an account that nobody has asked for its list since: one that somebody signed in to in a terminal, or one that
-   *  was away. What runs for an account here goes first. */
+  /** Whether nobody has asked an account for its list yet: one that somebody signed in to in a terminal, or one whose host was away, which the
+   *  service says with `cloud`. What runs for an account here goes first. */
   owed(): boolean {
     const signedIn = this.signedIn();
-    for (const name of this.polled) if (!signedIn.some(account => reached(account) && nameOf(account) === name)) this.polled.delete(name);
+    for (const name of this.polled) if (!signedIn.some(account => !account.cloud && nameOf(account) === name)) this.polled.delete(name);
     const busy = this.app.operations.running().map(({ key }) => key).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length));
-    return signedIn.some(account => reached(account) && !this.polled.has(nameOf(account)) && !busy.some(provider => sameProvider(provider, account.idpUrl)));
+    return signedIn.some(account => !account.cloud && !this.polled.has(nameOf(account)) && !busy.some(provider => sameProvider(provider, account.idpUrl)));
   }
 
   /** Every space as it stands by this status, with what this window knows beside it. */
@@ -106,7 +104,7 @@ export class Spaces extends Store<SpacesState> {
   /** Read the saved lists, or with `refresh` ask the accounts for them first. A failure is said on the page and changes nothing. */
   async load(refresh: boolean, signal?: AbortSignal): Promise<void> {
     const n = ++this.asked, asks = refresh ? this.signedIn() : [];
-    for (const account of asks) if (reached(account)) this.polled.add(nameOf(account));
+    for (const account of asks) if (!account.cloud) this.polled.add(nameOf(account));
     if (refresh) this.set({ asking: this.get().asking + 1 });
     try {
       const result = await this.app.bridge.request({ op: "spaces", refresh }, { signal });
@@ -133,6 +131,7 @@ export class Spaces extends Store<SpacesState> {
       if (signal?.aborted && !unseen) throw error;
       // What a later question was answered with is newer.
       if (n < this.refreshed) return;
+      if (refresh) this.refreshed = n;
       this.set({ unread: !this.get().loaded });
       if (!refresh) return;
       this.set({ answered: [], notice: unseen ? "Cotal stopped waiting before the refresh ended. The list may be out of date." : error instanceof DaemonRefusal ? "Your spaces couldn't be refreshed. The list may be out of date." : (error as Error).message });
