@@ -1,6 +1,6 @@
 ---
 name: refactor
-description: "Simplify code or remove an unneeded internal path while behavior, stored state, permissions and supported callers stay the same. Use when only the structure should change."
+description: "Simplify code or remove an unneeded internal path while behavior, stored state, permissions and supported callers stay the same. Use when only the structure of the code should change. Not needed for a single rename or another one-line edit."
 ---
 
 # Refactor
