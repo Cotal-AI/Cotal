@@ -4,7 +4,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
-  CONVERSATION_SELECTION_VERSIONS, CONVERSATION_SUGGESTED, withArtifactsRead, withoutArtifactsRead, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
+  CONVERSATION_SELECTION_VERSIONS, CONVERSATION_SUGGESTED, withoutArtifactsRead, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection, type ConversationSuggested,
 } from "@cotal-ai/core";
@@ -121,10 +121,6 @@ function consumerGone(consumer: SavedIdentity["consumer"]): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
-/** The selection the request carries: the caller's own, or in version 2 with opening files asked for beside it. */
-const wireSelection = (record: SavedIdentity): ConversationSelection | undefined =>
-  record.selection && record.selectionVersions ? withArtifactsRead(record.selection) : record.selection;
-
 /** A plain connect that said it reads version 2 is not the request of a caller that asks for nothing (`bare`), so
  *  that caller never replays it. The other way round nothing differs: a request made without the versions, before
  *  the mesh took them, is replayed as it was. */
@@ -137,9 +133,8 @@ const suggestionDiffers = (record: SavedIdentity, expected: { suggested?: Conver
 
 /** The creation body. A replay sends the same one, so its digest names the same request. */
 function creationBody(record: SavedIdentity) {
-  const selection = wireSelection(record);
   return { v: 1 as const, requestId: record.requestId, tokenHash: record.proof || record.tokenHashOnly ? record.token : hash(record.token), label: record.label,
-    ...(selection ? { selection } : {}), ...(record.suggested ? { suggested: record.suggested } : {}),
+    ...(record.selection ? { selection: record.selection } : {}), ...(record.suggested ? { suggested: record.suggested } : {}),
     ...(record.selectionVersions ? { selectionVersions: record.selectionVersions } : {}) };
 }
 

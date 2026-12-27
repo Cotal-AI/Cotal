@@ -6,15 +6,15 @@
  * A selection only ever narrows: the issuer admits an item when the requester's own parent grant
  * already holds it, refuses the whole request otherwise, and never falls back to the baseline.
  */
-import { ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY } from "./endpoint-grants.js";
+import { ARTIFACTS_READ_CAPABILITY } from "./endpoint-grants.js";
 import { eventChannel } from "./event-channel.js";
 import { assertValidChannel, assertValidRole } from "./subjects.js";
 
 export type ConversationChannelAccess = "read" | "read-post";
 
 export interface ConversationSelection {
-  /** 2 adds the capability `artifacts-read` and nothing else. A client sends it, and an authority answers with
-   *  it, only where both have said that they take it; a version 1 selection is never read as version 2. */
+  /** 2 adds the capability `artifacts-read` and nothing else. A client asks in version 1. An authority answers in
+   *  version 2 only to a request that says it reads it, and a version 1 selection is never read as version 2. */
   v: 1 | 2;
   /** Ascending by channel, unique, at most {@link SELECTION_MAX_ITEMS}. A channel may be a pattern (`team.*`,
    *  `team.>`), which grants every channel it matches, including ones created later. */
@@ -107,14 +107,6 @@ export function checkConversationSelection(value: unknown): ConversationSelectio
   if (!channels.length && !capabilities.length)
     fail("it selects nothing; leave it out to connect with only your own event channel");
   return { v, channels, role, capabilities, endpoints: [] };
-}
-
-/** `selection` as version 2, asking to open files too: what a client sends an authority that takes version 2. It
- *  asks only beside a channel to read, never beside `artifacts`, which covers it. A malformed one is refused. */
-export function withArtifactsRead(selection: ConversationSelection): ConversationSelection {
-  const { channels, role, capabilities, endpoints } = checkConversationSelection(selection);
-  const asks = channels.length > 0 && !capabilities.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY);
-  return { v: 2, channels, role, capabilities: asks ? [...capabilities, ARTIFACTS_READ_CAPABILITY].sort(order) : capabilities, endpoints };
 }
 
 /** Build a canonical selection from a caller's unordered choices: a role adds its own `role:<r>`

@@ -18,7 +18,7 @@ const home = mkdtempSync(join(tmpdir(), "cotal-conversation-suggest-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
 process.env.HOME = home;
-const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection, CONVERSATION_BASELINE, CONVERSATION_SUGGESTED, checkConversationSuggested, withArtifactsRead } = await import("@cotal-ai/core");
+const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection, CONVERSATION_BASELINE, CONVERSATION_SUGGESTED, checkConversationSuggested } = await import("@cotal-ai/core");
 const { recordMesh, resolveTargetOrThrow } = await import("@cotal-ai/workspace");
 await import("@cotal-ai/auth");
 const { saveIdpSession } = await import("../../auth/src/login.js");
@@ -339,16 +339,23 @@ try {
     assert(posts.slice(before).every((post) => post.requestId === old.pending.requestId));
     assert.deepEqual(savedFor("session-held")[0]!.remote.material.grant.scope, []);
   });
-  await check("a new request with a channel asks to open files, says that it reads version 2, and asks for no more", async () => {
+  await check("a new request carries the caller's own selection as it is, and says that it reads version 2", async () => {
     assert("pending" in await ask("files", "session-files", TEAM));
-    assert.deepEqual(posts.at(-1)!.selection, TEAM_FILES);
+    assert.deepEqual(posts.at(-1)!.selection, TEAM);
     assert.deepEqual(posts.at(-1)!.selectionVersions, [1, 2]);
   });
-  await check("the approved grant opens files, and the same request resumes it without another approval", async () => {
+  await check("a person who approves only opening files gives exactly that, and the same request resumes it without another approval", async () => {
     approve(posts.at(-1)!.requestId, TEAM_FILES);
     assert(!("pending" in await ask("files", "session-files", TEAM)));
     assert.deepEqual(savedFor("session-files")[0]!.remote.material.grant.scope, ["artifacts-read"]);
     assert(!("pending" in await ask("files", "session-files", TEAM)), "the caller's own selection still matches");
+  });
+  await check("the page's own default, sending and opening files, is taken in version 1 too, and stays on a reconnect", async () => {
+    assert("pending" in await ask("both", "session-both", TEAM));
+    approve(posts.at(-1)!.requestId, { ...TEAM, capabilities: ["artifacts"] });
+    assert(!("pending" in await ask("both", "session-both", TEAM)));
+    assert(!("pending" in await ask("both", "session-both", TEAM)));
+    assert.deepEqual(savedFor("session-both")[0]!.remote.material.grant.scope, ["artifacts"]);
   });
   await check("a person who takes opening files out gets exactly that, and it stays out on a reconnect", async () => {
     assert("pending" in await ask("without", "session-without", TEAM));
@@ -363,11 +370,11 @@ try {
     assert(!("pending" in await ask("nothing", "session-nothing", TEAM)));
     assert.deepEqual(savedFor("session-nothing")[0]!.remote.material.grant.allowSubscribe, []);
   });
-  await check("the full permission is not asked for twice, and a selection without a channel asks for nothing more", async () => {
+  await check("a selection with the full permission and one without a channel stay as they are too", async () => {
     assert("pending" in await ask("full", "session-full", { ...TEAM, capabilities: ["artifacts"] }));
-    assert.deepEqual(posts.at(-1)!.selection, { ...TEAM, v: 2, capabilities: ["artifacts"] });
+    assert.deepEqual(posts.at(-1)!.selection, { ...TEAM, capabilities: ["artifacts"] });
     assert("pending" in await ask("runner", "session-runner", selectionWith(["run"])));
-    assert.deepEqual(posts.at(-1)!.selection, { ...selectionWith(["run"]), v: 2 });
+    assert.deepEqual(posts.at(-1)!.selection, selectionWith(["run"]));
   });
   await check("a plain connect only says that it reads version 2, and takes the channel and files the person picks", async () => {
     assert("pending" in await ask("page", "session-page", undefined, true));
@@ -410,12 +417,6 @@ try {
     assert.deepEqual(savedOf(dir), record, "the record is kept as it was");
     writeFileSync(join(dir, "identity.json"), good);
     assert("pending" in await ask("stored", "session-stored", TEAM), "control: with the caller's own it goes on");
-  });
-  await check("asking for files is added to a well-formed selection only", () => {
-    const base = { channels: [{ channel: "team", access: "read" as const }], role: null, endpoints: [] as [] };
-    for (const bad of [{ ...base, v: 1, capabilities: ["artifacts-read"] }, { ...base, v: 3, capabilities: [] }, { ...base, v: 1, capabilities: ["spawn", "run"] }])
-      assert.throws(() => withArtifactsRead(bad as never), JSON.stringify(bad));
-    assert.deepEqual(withArtifactsRead({ ...base, v: 1, capabilities: ["run", "spawn"] } as never), { ...base, v: 2, capabilities: ["artifacts-read", "run", "spawn"] });
   });
   await check("the person can approve more than the request named, and the conversation gets exactly that", async () => {
     const more = { v: 2 as const, channels: [{ channel: "other", access: "read" }, { channel: "team", access: "read-post" }], role: null, capabilities: ["artifacts", "spawn"], endpoints: [] as [] };

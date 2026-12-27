@@ -153,6 +153,8 @@ const busyModel = process.env.FAKE_JCODE_BUSY_MODEL === "1";
 let turnBusy = false;
 let busyOwner;
 const queuedTurns = [];
+/** What the session holds. Jcode keeps the user message of a turn that then fails. */
+const history = [];
 const initialSessionModel = process.env.FAKE_JCODE_DEFAULT_MODEL ?? "deepseek-v4-pro";
 let sessionModel = initialSessionModel;
 // The reasoning effort `set_reasoning_effort` last took, which a model switch leaves in place here.
@@ -250,6 +252,7 @@ const persistSession = (sessionId, workingDir) => {
 // does. Writes its events to the socket that submitted it rather than to whichever connection
 // happens to be current.
 function runTurn(frame, socket) {
+  history.push({ role: "user", content: frame.content });
   const event = (body) => socket.write(JSON.stringify({ v: 1, ...body }) + "\n");
   // A turn that is actually EXECUTED, as distinct from a frame that merely arrived. Every frame is
   // logged on arrival, so the request log alone cannot tell "the session ran this" from "the session
@@ -879,6 +882,9 @@ const server = createServer((socket) => {
           runTurn(frame, socket);
           break;
         }
+        case "get_history":
+          reply({ ev: "history", session_id: frame.session_id, messages: history });
+          break;
         default:
           reply({ ev: "ok" });
       }

@@ -76,8 +76,8 @@ export function checkConversationProposal(value: unknown): ConversationProposal 
   return value === null ? null : checkConversationSelection(value);
 }
 
-/** A well-formed selection, or exactly the {@link EMPTY_CONVERSATION_SELECTION} in version 1 or 2: an approval
- *  narrowed to nothing keeps the version it was asked in. Never null. */
+/** A well-formed selection, or exactly the {@link EMPTY_CONVERSATION_SELECTION} in version 1 or 2, for an
+ *  approval narrowed to nothing. Never null. */
 export function checkConversationApprovedSelection(value: unknown): ConversationSelection {
   if (value !== null && typeof value === "object" && !Array.isArray(value))
     for (const v of [1, 2] as const)
