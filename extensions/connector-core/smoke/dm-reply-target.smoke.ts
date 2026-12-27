@@ -125,14 +125,14 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
   s.hear("ask", "thread-1");
   const single = await s.dm(undefined, "bridge", true);
   check("a DM that starts a new conversation answers no waiting message", same(single, {}), single);
+  const both = await s.dm("ask", "bridge", true);
+  check("naming a message and starting a new conversation is refused by name", typeof both === "string" && both.includes('"replyTo"') && both.includes('"newConversation"') && both.includes("Set only one of them") && s.unanswered.has("ask"), both);
   s.hear("unrelated", "thread-2");
   const refused = await s.dm();
   check("the refusal to guess between conversations names the way to start a new one", typeof refused === "string" && refused.includes('"newConversation"'), refused);
   const several = await s.dm(undefined, "bridge", true);
   check("it is sent while messages from several conversations wait", same(several, {}), several);
   check("they all keep waiting", [...s.unanswered.keys()].join() === "ask,unrelated", [...s.unanswered.keys()]);
-  const both = await s.dm("ask", "bridge", true);
-  check("naming a message and starting a new conversation is refused by name", typeof both === "string" && both.includes('"replyTo"') && both.includes('"newConversation"') && s.unanswered.has("ask"), both);
 }
 {
   // Hermes answers each question in a session of its own, with the question bound to every send.
