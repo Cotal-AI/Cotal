@@ -177,8 +177,11 @@ workspace with the same instance ID, tries the retirement again. A file that is 
 the manager logs its path. No seat is taken back from such a file.
 
 A manager that stopped before it could prove an agent's exit leaves both the file and the seat record,
-and the next one can't prove that exit either. The refusal of a same-name spawn then says so. Use
-another name, or do this once you know that the process of that lifecycle ended:
+and the next one can't prove that exit either. Once the service has confirmed the retirement, the
+refusal of a same-name spawn says that only the exit is missing and names the lifecycle. Use another
+name, or do this when you know that the process of that lifecycle ended. While the refusal says
+anything else, the retirement itself is unfinished: leave the files, since the manager still needs
+them.
 
 1. Stop the manager and keep it stopped.
 2. Delete `<lifecycle uid>.retirement`.
