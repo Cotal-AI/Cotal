@@ -283,6 +283,30 @@ for (const status of ["blocked", "handoff"] as const) {
   await tick();
   check("no yield went out for the unsurfaced turn", state.yields.length === 0, JSON.stringify(state.yields));
   check("the turn re-surfaces on the next frame instead", a.peekPendingTurns()?.goalIds[0] === "g4");
+
+  // An agent busy with something else is told that its run turn waits, or it goes on asking in the
+  // very turn that keeps the run's one from being shown.
+  const yieldTool = cotalToolSpecs(cfg, "smoke").find((s) => s.name === "cotal_yield")!;
+  await a.setStatus("working");
+  const waiting = 'turn "g4" is waiting for this session, which has not been shown it yet, so it cannot be yielded. It is shown once your current turn ends, if not before. Report its result then';
+  const bare = await yieldTool.run(a, cfg, { status: "done" });
+  const byId = await yieldTool.run(a, cfg, { status: "done", turn: "g4" });
+  check("a yield while the turn waits to be shown names it and says when it is shown, by id and without one",
+    bare.isError === true && bare.text === `Couldn't yield: ${waiting}` && byId.text === bare.text && state.yields.length === 0, { bare: bare.text, byId: byId.text });
+  a.commitSurfacedTurns(["g4"]);
+  check("once it is shown, the same yield is taken", (await yieldTool.run(a, cfg, { status: "done" })).isError !== true && state.yields.length === 1, state.yields);
+  state.pending = [row("g4x", "next work")];
+  await poll();
+  const both = await yieldTool.run(a, cfg, { status: "done" });
+  check("with an earlier turn settled and the next one waiting, the refusal names both",
+    both.text.includes('turn "g4" was already yielded done by this seat') && both.text.includes('turn "g4x" is waiting for this session'), both.text);
+}
+{
+  const { a, state, poll } = rig();
+  state.pending = [{ ...row("g4late", "work"), deadlineAt: Date.now() - 1 }];
+  await poll();
+  const late = await a.yieldTurn("done");
+  check("a turn past its deadline is not promised: nothing is active", late.error === "no turn is active — nothing to yield", late.error);
 }
 
 // ── 4b) a refused dispatch hands its turns back ────────────────────────────────────────────────
@@ -319,7 +343,7 @@ for (const status of ["blocked", "handoff"] as const) {
   const peek = a.peekPendingTurns()!;
   check("the surface orders oldest first", peek.goalIds[0] === "g5" && peek.goalIds[1] === "g6", peek.goalIds);
   const early = await a.yieldTurn("done", { turn: "g6" });
-  check("an explicit id yields nothing the session has not been shown yet", early.ok === false && String(early.error).includes("surfaced"), early.error);
+  check("an explicit id yields nothing the session has not been shown yet", early.ok === false && String(early.error).includes("has not been shown"), early.error);
   a.commitSurfacedTurns(peek.goalIds);
   const handoffNoTo = await a.yieldTurn("handoff");
   check("a handoff without an addressee refuses locally", handoffNoTo.ok === false && String(handoffNoTo.error).includes("addressee"), handoffNoTo.error);
@@ -1591,7 +1615,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 66;
+const EXPECTED_CELLS = 70;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

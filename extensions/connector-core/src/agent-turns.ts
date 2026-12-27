@@ -40,6 +40,12 @@ function settledTurnError(goalId: string, t: { deadlineAt?: number; once?: unkno
   return `turn "${goalId}" was already settled ${t.once !== undefined ? "by its manager" : "by the run"}${deadline}, so this yield was not recorded`;
 }
 
+/** The refusal for a yield on a turn this session has still to be shown. A host shows a turn no later
+ *  than the end of the one it is running, so a session told only that no turn is active goes on
+ *  asking in the turn that holds it back. */
+const unshownTurnError = (goalId: string): string =>
+  `turn "${goalId}" is waiting for this session, which has not been shown it yet, so it cannot be yielded. It is shown once your current turn ends, if not before. Report its result then`;
+
 /** One relayed run turn this seat has pulled and not yet yielded. `surfaced` flips when the
  *  payload has been handed to the host session as context — only a surfaced turn auto-yields
  *  `done` at the turn boundary (an unseen payload was never worked on). */
@@ -432,6 +438,14 @@ export class AgentTurns {
     this.log(`the run-turn pull is not answering (${reason}); the seat pulls again on its next turn notice or reconnect`);
   }
 
+  /** The turns this session has still to be shown, oldest first. A turn past its deadline is already
+   *  settled at the manager, which refuses its yield, though this cache holds it until the next pull
+   *  settles it here. */
+  private unshownTurns(): ActiveTurn[] {
+    const now = Date.now();
+    return [...this.activeTurns.values()].filter((t) => !t.surfaced && (t.deadlineAt === undefined || t.deadlineAt > now) && this.offerable(t)).sort((a, b) => a.acceptedAt - b.acceptedAt);
+  }
+
   /** Format every not-yet-surfaced turn still inside its deadline as an injectable context block,
    *  WITHOUT marking anything (undefined when none wait). Two-phase on purpose, like the inbox's
    *  format-then-verdict rail: marking at format time would let a lost frame auto-yield `done` for
@@ -442,10 +456,7 @@ export class AgentTurns {
   peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined {
     if (this.quiesced) return undefined;
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid()) return undefined;
-    // A turn past its deadline is already settled at the manager, which refuses its yield, though
-    // this cache holds it until the next pull settles it here.
-    const now = Date.now();
-    const waiting = [...this.activeTurns.values()].filter((t) => !t.surfaced && (t.deadlineAt === undefined || t.deadlineAt > now) && this.offerable(t)).sort((a, b) => a.acceptedAt - b.acceptedAt);
+    const waiting = this.unshownTurns();
     if (!waiting.length) return undefined;
     // A once seat holds its task and nothing else (the manager refuses it any other turn).
     const once = waiting.find((t) => t.once !== undefined);
@@ -579,12 +590,17 @@ export class AgentTurns {
     if (!t) {
       const id = opts.turn ?? [...this.settledTurns.keys()].at(-1);
       const settled = id === undefined ? undefined : this.settledTurns.get(id);
-      if (id !== undefined && settled !== undefined) return { ok: false, error: settledTurnError(id, settled) };
+      const next = opts.turn === undefined ? this.unshownTurns()[0] : undefined;
+      const known = [
+        ...(id !== undefined && settled !== undefined ? [settledTurnError(id, settled)] : []),
+        ...(next !== undefined ? [unshownTurnError(next.goalId)] : []),
+      ];
+      if (known.length > 0) return { ok: false, error: known.join(". ") };
       return { ok: false, error: opts.turn !== undefined ? `no active turn "${opts.turn}" on this seat` : "no turn is active — nothing to yield" };
     }
     // The surfaced gate holds for an explicit id too: a yield for a payload the session has not
     // been shown would record work nobody did.
-    if (!t.surfaced) return { ok: false, error: `turn "${t.goalId}" has not been surfaced into this session yet; nothing was seen, so nothing can be yielded for it` };
+    if (!t.surfaced) return { ok: false, error: unshownTurnError(t.goalId) };
     if (status === "handoff" && (opts.to === undefined || opts.to.length === 0))
       return { ok: false, error: "a handoff yield names its addressee (to)" };
     const r = await this.managerInvoke("turn-yield", { goalId: t.goalId, status, to: opts.to, note: opts.note }, { target: { mode: "self" } });
