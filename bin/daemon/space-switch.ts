@@ -43,8 +43,11 @@ export class SpaceSwitches {
     return at !== undefined && performance.now() - at < REMEMBERED_MS;
   }
 
-  /** Something else has switched the space: what a request turned on before that isn't taken back any more. */
-  end(space: string): void { this.last.delete(space); }
+  private end(space: string): void { this.last.delete(space); }
+
+  /** Something else has just switched the space, in the queue's turn: what a request turned on before that isn't taken back any more. A request
+   *  that still waits for its turn switches the space after this, so its Cancel keeps its right. */
+  switched(space: string): void { if (this.last.get(space)?.made.asked) this.end(space); }
 
   /** Turn the space on or off. `turn` answers false where the space's host keeps no record of this computer, so there is nothing to take back. */
   async run(space: string, request: string | undefined, turn: (made: SwitchOn | undefined) => Promise<boolean>): Promise<boolean> {

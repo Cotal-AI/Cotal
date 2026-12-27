@@ -103,8 +103,11 @@ async function runAccountSpaceIntent(
     if (enabled) reconciler.localAddition(space, account.ownerKey);
     if (!made || (turnedOn === undefined && before === undefined)) return;
     // Where the account had the very same space on all along, only its removal on this computer ended.
-    const hereOnly = here?.removed === true && here.id === spaceId && here.revision === before;
+    const hereOnly = here?.removed === true && here.owner === account.ownerKey && here.id === spaceId && here.revision === before;
     made.takeBack = async (still, limit) => {
+      // Another account holds it here, or it was removed here since.
+      const held = reconciler.held(space);
+      if (held && (held.owner !== account.ownerKey || held.removed)) throw changedSince();
       if (turnedOn === undefined && !hereOnly) throw new SwitchKept("The space was on before this request, so it stays on.");
       const unchanged = () => { if (context.abort.signal.aborted || observedComputerId(home, account, observe) !== machineId || !still()) throw changedSince(); };
       try {
@@ -117,8 +120,7 @@ async function runAccountSpaceIntent(
         }
         if (!await accountSpaceUnchanged(home, account, machineId, spaceId, before!, context, AbortSignal.any([abortSignal, limit]), { requireSignIn })) throw changedSince();
         unchanged();
-        const held = reconciler.held(space);
-        if (held?.id !== spaceId || held.revision !== before || held.removed) throw changedSince();
+        if (held?.id !== spaceId || held.revision !== before) throw changedSince();
         reconciler.localRemoval(space);
       } finally { changed(); void settlePoll(account.ownerKey).catch(() => {}); }
     };

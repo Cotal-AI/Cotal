@@ -384,11 +384,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
         counters.requestsRefused++;
         return undefined;
       };
-      // One that only waits for its next try has its place already. The queue can be held for as long as another space takes to connect.
-      // The space can be turned off before this one is admitted. Then it starts nothing and says how the space stands.
-      managerResult(() => req.op === "manager-start" ? managers.status(req.space).nextTryAt !== undefined
-        ? admitted(() => managers.startWaiting(req.space) ?? managers.status(req.space))
-        : startInTurn(req, admitted, { home: machineHome, managers, reconciler }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
+      managerResult(() => req.op === "manager-start" ? startInTurn(req, admitted, { home: machineHome, managers, reconciler }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
         : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }

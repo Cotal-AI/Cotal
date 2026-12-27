@@ -13,7 +13,7 @@ import { saveIdpSession } from "@cotal-ai/auth";
 import { importAccountComputerSpace } from "@cotal-ai/cli/space-catalog";
 import { globalConfigDir } from "@cotal-ai/core";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
-import { seatRecordPath } from "@cotal-ai/workspace";
+import { removeMesh, seatRecordPath } from "@cotal-ai/workspace";
 
 privateUserHome();
 const root = mkdtempSync(join(realpathSync(tmpdir()), "cotal-cancel-on-")), home = join(root, "cotal"), record = join(root, "launched");
@@ -46,13 +46,15 @@ let looks: (() => void)[] | undefined;
 let onWrite: () => Promise<void> | void = () => {};
 /** The questions that a space hasn't answered yet, for each space that is in no hurry. */
 const slow = new Map<string, (() => void)[]>();
+/** The spaces that answer that question with an error. */
+const down = new Set<string>();
 const server = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   const say = (body: unknown, status = 200) => { res.writeHead(status); res.end(JSON.stringify(body)); };
   if (req.url === "/api/auth/token") return say({ token: `${encode({ alg: "EdDSA", typ: "JWT" })}.${encode({ sub: "person", exp: Math.floor(Date.now() / 1000) + 3600 })}.${encode("signature")}` });
   const space = /^\/exchange\/([a-z-]+)\/service-endpoint-authority$/.exec(req.url ?? "")?.[1];
   if (space) {
-    const answer = () => say({ v: 1, kind: "service-endpoint-authority-info", space, accountPublicKey: `A${"B".repeat(55)}` }), waiting = slow.get(space);
+    const answer = () => down.has(space) ? say({}, 503) : say({ v: 1, kind: "service-endpoint-authority-info", space, accountPublicKey: `A${"B".repeat(55)}` }), waiting = slow.get(space);
     return waiting ? void waiting.push(answer) : answer();
   }
   const [, machineId, rest = ""] = /^\/api\/(?:cli\/)?machines\/([0-9a-f-]+)(\/spaces(?:\/[a-z-]+)?)?$/.exec(req.url ?? "") ?? [];
@@ -82,6 +84,7 @@ const server = createServer((req, res) => {
 await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
 const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`, idpUrl = `${origin}/api/auth`;
 const account = { idpUrl, issuer: origin, sub: "person", ownerKey: createHash("sha256").update(`${origin}\0person`).digest("hex"), catalogUrl: `${origin}/api/spaces` };
+const other = { ...account, sub: "other", ownerKey: createHash("sha256").update(`${origin}\0other`).digest("hex") };
 const row = (slug: string) => ({ id: `id-${slug}`, slug, name: slug, kind: "team", role: "member", registration: {
   space: slug, server: "nats://127.0.0.1:1", tlsRequired: false, sentinelCreds: `${slug}-sentinel`,
   userAuth: { provider: "cotal", idp: { url: idpUrl, issuer: origin, audience: "cotal-cli" }, endpoints: { url: `${origin}/exchange/${slug}` } },
@@ -142,13 +145,26 @@ const offHere = async (space: string) => {
 const startToo = (space: string, id: string = randomUUID()) => startInTurn({ space, id }, async start => await start(), { home, managers: hosts, reconciler });
 /** Whether the status says that the account wants this computer in the space. */
 const wanted = (space: string): boolean => computer.status().spaces.some(item => item.space === space && item.desired);
+/** Another account of this computer has the space on. Its change that turned it on has this number. */
+const onForOther = (space: string, at: number): Promise<void> => reconciler.apply(other as never, { v: 1, account: other, spaces: [row(space)] } as never, at, { [`id-${space}`]: at });
+/** That account had the space on this computer, and it was removed here. This account has listed it since. */
+const removedForOther = async (space: string, at: number) => {
+  removeMesh(space);
+  down.add(space);
+  await onForOther(space, at);
+  reconciler.localRemoval(space);
+  removeMesh(space);
+  importAccountComputerSpace(account as never, row(space) as never);
+  down.delete(space);
+};
 /** Off on both sides, whatever a case left. */
 const clear = async (space: string) => { if (bindings.delete(space)) revision++; answerAll(space); await hosts.disconnect(space, { local: true }); };
-const SPACES = ["queued", "overtaken", "refused", "starting", "early", "late", "flight", "unlisted", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost", "gate", "silent", "mute", "one", "other", "removed", "leaving"];
+const SPACES = ["queued", "overtaken", "refused", "starting", "early", "late", "flight", "unlisted", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost", "gate", "silent", "mute", "one", "other", "removed", "leaving", "next", "elsewhere", "retry", "earlier", "shared", "both", "moved"];
 try {
   saveIdpSession(home, idpUrl, { token: "fixture-session", sub: "person", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
   // This computer knew each of them before, so a start asks the space first.
   for (const space of SPACES) { importAccountComputerSpace(account as never, row(space) as never); assert.equal((await connectCheck(space, home)).outcome, "ready-to-register"); }
+  writeFileSync(join(home, "space-catalogs.json"), JSON.stringify({ ver: 1, accounts: { [account.ownerKey]: { ...account, advertised: false } } }), { mode: 0o600 });
   await computer.start();
   assert.deepEqual([computer.status().mode, computer.status().hostSupport], ["account", "supported"]);
 
@@ -489,6 +505,112 @@ try {
     await ended;
     ok("neither does one that comes after a sign-out has begun");
   }
+  {
+    const { request, ended } = await held("next");
+    // The account has turned it off and is slow to say so. The person asks for the space again meanwhile.
+    let send = () => {};
+    onWrite = () => { onWrite = () => {}; return new Promise<void>(done => { send = done; }); };
+    const cancelled = cancel("next", request);
+    await until("the change back", () => !bindings.has("next"));
+    const second = turnOn("next");
+    send();
+    assert.equal(await cancelled, "undone");
+    await until("the second request's change", () => bindings.has("next"));
+    assert.deepEqual([await cancel("next", second.request), bindings.has("next")], ["undone", false], "the second request can still be cancelled");
+    answerAll("next");
+    await Promise.all([ended, second.ended]);
+    await pause(500);
+    assert.deepEqual([writes.splice(0), launched("next"), hosts.status("next").state], [["next on", "next off", "next on", "next off"], 0, "stopped"]);
+    await clear("next");
+    ok("a Cancel leaves the next request that turns the space on its own Cancel");
+  }
+  {
+    const { request, ended } = await held("elsewhere");
+    // Somebody turned it off in the dashboard, and the person turns it on again while the account is still being asked how it stands.
+    bindings.delete("elsewhere");
+    revision++;
+    const { answered, sent } = await cancelSlowly("elsewhere", request), second = turnOn("elsewhere");
+    await pause(200);
+    sent();
+    assert.equal(await answered, "kept", "nobody says that nothing is on");
+    await until("the second request's change", () => bindings.has("elsewhere"));
+    answerAll("elsewhere");
+    await until("the start for the second request", () => launched("elsewhere") === 1);
+    assert.deepEqual([writes.splice(0), bindings.has("elsewhere"), reconciler.held("elsewhere")?.removed], [["elsewhere on", "elsewhere on"], true, false]);
+    await clear("elsewhere");
+    await Promise.all([ended, second.ended]);
+    ok("a space that was off already and is being turned on again isn't called off");
+  }
+  {
+    // The space's removal here was asked for before this request, and has its turn first.
+    let go = () => {};
+    void reconciler.serial(async () => { await new Promise<void>(done => { go = done; }); reconciler.localRemoval("earlier"); });
+    slow.set("earlier", []);
+    const { request, ended } = turnOn("earlier");
+    await pause(200);
+    go();
+    await until("the account's change", () => bindings.has("earlier"));
+    assert.equal(await cancel("earlier", request), "undone");
+    await ended;
+    assert.deepEqual([writes.splice(0), bindings.has("earlier"), launched("earlier")], [["earlier on", "earlier off"], false, 0]);
+    await clear("earlier");
+    ok("neither does a removal here that comes before the request take its Cancel away");
+  }
+  {
+    const { request, ended } = await held("retry");
+    // The space can't say twice whether it is still the same one, so the start waits two seconds for its next try.
+    down.add("retry");
+    for (const failed of ["first", "second"]) {
+      await until(`the ${failed} question`, () => waiting("retry") === 1);
+      answer("retry");
+      await until(`the wait after the ${failed} try`, () => hosts.status("retry").nextTryAt !== undefined);
+    }
+    down.delete("retry");
+    let go = () => {};
+    void reconciler.serial(() => new Promise<void>(done => { go = done; }));
+    // Something else has the queue, so the Cancel waits for its turn.
+    const cancelled = cancel("retry", request), started = startToo("retry", request);
+    assert.deepEqual([await Promise.race([started.then(({ nextTryAt }) => nextTryAt !== undefined), pause(1_000)]), waiting("retry")], [true, 0]);
+    go();
+    assert.equal(await cancelled, "undone");
+    answerAll("retry");
+    await ended;
+    await pause(500);
+    assert.deepEqual([writes.splice(0), launched("retry"), hosts.status("retry").state], [["retry on", "retry off"], 0, "stopped"]);
+    await clear("retry");
+    ok("a start that waits for its next try isn't begun for a request that was cancelled");
+  }
+  {
+    await removedForOther("shared", revision);
+    const theirs = reconciler.held("shared"), { request, ended } = turnOn("shared");
+    assert.deepEqual([theirs?.owner, theirs?.removed, await ended], [other.ownerKey, true, "on"]);
+    assert.deepEqual(reconciler.held("shared"), theirs, "it stays removed for the other account");
+    assert.deepEqual([await cancel("shared", request), writes.splice(0), bindings.has("shared")], ["kept", ["shared on"], true]);
+    assert.deepEqual(reconciler.held("shared"), theirs);
+    await clear("shared");
+    // Both accounts have it on by a change of the same number, and this one never turned it off.
+    await removedForOther("both", revision + 1);
+    bindings.set("both", ++revision);
+    const same = reconciler.held("both"), again = turnOn("both");
+    assert.deepEqual([same?.revision, await again.ended], [revision, "on"]);
+    assert.deepEqual([await cancel("both", again.request), writes.splice(0), bindings.has("both"), reconciler.held("both")], ["kept", ["both on"], true, same]);
+    await clear("both");
+    ok("what this computer has written down for another account stays as it is");
+  }
+  {
+    down.add("moved");
+    const { request, ended } = turnOn("moved");
+    assert.equal(await ended, "on");
+    // The space doesn't answer, so nothing is launched there. The person gives it to another account of this computer.
+    await onForOther("moved", revision);
+    reconciler.retainAccounts([other.ownerKey]);
+    await reconciler.transfer("moved", other as never, idpUrl, new AbortController().signal);
+    const moved = reconciler.held("moved");
+    assert.deepEqual([moved?.owner, moved?.removed], [other.ownerKey, false]);
+    assert.deepEqual([await cancel("moved", request), writes.splice(0), bindings.has("moved"), reconciler.held("moved"), launched("moved")], ["unknown", ["moved on"], true, moved, 0]);
+    await clear("moved");
+    ok("a Cancel that comes after the space was moved to another account changes nothing");
+  }
 
   {
     const serial = <T>(work: () => Promise<T>) => work(), nothing = async () => assert.fail("nothing to take back"), minutes = (count: number) => { const at = performance.now() + count * 60_000; Object.defineProperty(performance, "now", { value: () => at, configurable: true }); };
@@ -555,4 +677,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 33);
+assert.equal(checks, 39);

@@ -470,19 +470,19 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     queue = next.then(() => {}, () => {});
     return next;
   };
-  /** With `owner`, the space is off in its account too. */
+  /** With `owner`, the space is off in that account too, which holds it here if any does. */
   const localRemoval = (space: string, owner?: string) => {
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? [])].filter(item => item !== space)));
     const state = saved.spaces[space];
     if (state) { removedHere(state); persist(); }
     // Why it didn't connect is over with it, and so is what turned it on.
-    refusals.delete(space); switches.end(space);
+    refusals.delete(space); switches.switched(space);
   };
   const localAddition = (space: string, owner?: string) => {
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? []), space]));
     clearCompletedLocalWithdrawal(home, space);
     const state = saved.spaces[space];
-    if (state) { delete state.removedAt; delete state.removalAttempt; persist(); holds.clear(space); }
+    if (state && (owner === undefined || state.owner === owner)) { delete state.removedAt; delete state.removalAttempt; persist(); holds.clear(space); }
   };
   const desiredByOwner = new Map<string, Set<string>>();
   const desiredAll = () => new Set([...desiredByOwner.values()].flatMap(set => [...set]));
@@ -589,7 +589,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     attemptedRemoval: (space: string) => saved.spaces[space]?.removalAttempt !== undefined,
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
     transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {
-      transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, holds, persist, observe);
+      transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, holds, persist, observe); switches.switched(space);
     }),
     hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: (account: AuthSpaceCatalogAccount, rows: readonly ReportSpace[], computer: string) => report.managerStartFailures(account.ownerKey, rows, computer, row => movedToCurrentCloud(saved.spaces[row.slug], account, row)),
     custody: (owner: string) => accountCustody(saved, owner),
@@ -606,7 +606,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
 /** The list that turned a space on again after it was removed here. It counts for that removal only, and registering the space replaces its record. */
 const turnedOnAgain = new WeakMap<ManagedSpace, SpaceCatalogSnapshot>();
 
-const heldSpace = (state: ManagedSpace | undefined) => state && { id: state.id, revision: state.revision, removed: state.removedAt !== undefined };
+const heldSpace = (state: ManagedSpace | undefined) => state && { owner: state.owner, id: state.id, revision: state.revision, removed: state.removedAt !== undefined };
 function removedHere(state: ManagedSpace): void { state.removedAt = state.revision; turnedOnAgain.delete(state); }
 
 /** Whether a list leaves a space removed here as it is. One from before the removal does. The very list that turned the space on
