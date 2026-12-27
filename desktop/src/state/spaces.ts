@@ -1,4 +1,4 @@
-import { uncertain, unknownToService, type Answer } from "../lib/bridge";
+import { codeOf, uncertain, unknownToService, type Answer } from "../lib/bridge";
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
@@ -42,6 +42,9 @@ type Named = Pick<SpaceRow, "space" | "label">;
 const START_SEEN_MS = 5_000;
 /** How long a cancelled add gets to show up. */
 const LATE_MS = 5_000;
+/** How long it waits before it asks a space that gave no answer once more. The last one counts for every time after that. */
+const ASK_AGAIN_MS = [2_000, 5_000, 10_000, 30_000];
+const NO_ANSWER = "Your space doesn't answer yet. Cotal keeps trying.";
 const ADDED_ANYWAY = "It was turned on before Cancel reached it. Turn it off if you don't want it on this computer.";
 const UNREADABLE = "Some of your spaces couldn't be read on this computer, so there may be more than these.";
 /** Whether a row has a button for what is wrong with it, which starting it again or looking again isn't. */
@@ -312,7 +315,7 @@ export class Spaces extends Store<SpacesState> {
       const { signal } = handle, on = { sent: false };
       try {
         await this.service.up(signal);
-        await this.setUp(row, handle, on);
+        await this.setUpOnceItAnswers(row, target, handle, on);
         on.sent = true;
         // Only the service's status can say how the space stands now.
         await this.service.answer(signal).catch(error => { throw signal.aborted ? error : new DaemonRefusal("OPERATION_UNKNOWN", `${label} was set up, but the background service doesn't answer now, so Cotal can't tell how it stands.`); });
@@ -356,13 +359,29 @@ export class Spaces extends Store<SpacesState> {
     }
   }
 
-  private async setUp({ space, provider = COTAL_CLOUD_IDP }: SpaceRow, handle: Handle, on: { sent: boolean }): Promise<Answer> {
+  /** Setup asks the space whether this computer may connect before it switches anything on. Where no answer comes, what the person wanted still
+   *  stands, so it asks again until one does, until Cancel, or until the row means another space or nobody is signed in there. */
+  private async setUpOnceItAnswers(row: SpaceRow, target: Target, handle: Handle, on: { sent: boolean; line?: string }): Promise<void> {
+    const stands = () => this.signedIn().some(({ idpUrl }) => sameProvider(idpUrl, row.provider ?? COTAL_CLOUD_IDP)) && matches(this.target(row), target);
+    for (let asked = 0; ; asked++) {
+      try { await this.setUp(row, handle, on); return; }
+      catch (error) {
+        if (on.sent || handle.signal.aborted || codeOf(error) !== "UNREACHABLE" || !stands()) throw error;
+        on.line = NO_ANSWER;
+        handle.update({ line: NO_ANSWER });
+        await pause(ASK_AGAIN_MS[Math.min(asked, ASK_AGAIN_MS.length - 1)]!, handle.signal);
+        if (!stands()) throw error;
+      }
+    }
+  }
+
+  private async setUp({ space, provider = COTAL_CLOUD_IDP }: SpaceRow, handle: Handle, on: { sent: boolean; /** Says more than the step setup is in. */ line?: string }): Promise<Answer> {
     return this.approvals.inTurn(handle, () => this.approvals.during(provider, handle, (signal, show) => this.app.bridge.request({ op: "setup", space, idp: provider }, { signal, onEvent: frame => {
       show(frame);
       if (frame.event !== "setup-progress" || !frame.progress) return;
       // Setup says this right before it switches the space on.
       if (frame.progress.step === "connect") on.sent = true;
-      handle.update({ line: STEPS[frame.progress.step] });
+      handle.update({ line: on.sent ? undefined : on.line ?? STEPS[frame.progress.step] });
     } })));
   }
 

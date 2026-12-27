@@ -334,7 +334,7 @@ test("an add whose result nobody can read says that, and its button only looks",
 
 test("a refused add stays on its own row with its reason, and Try again asks again", async context => {
   const it = await open(context), { spaces, operations } = it.app;
-  it.replies.setup = refused("UNREACHABLE");
+  it.replies.setup = refused("DEPENDENCY_UNAVAILABLE", { message: "The space gave an answer that Cotal can't use.", native: { code: "REFUSED" } });
   await spaces.add(row(it, "launch"));
   assert.equal(it.state("space:launch"), "failed");
   it.replies.setup = {};
@@ -342,6 +342,73 @@ test("a refused add stays on its own row with its reason, and Try again asks aga
   await settle();
   assert.equal(it.state("space:launch"), undefined);
   assert.equal(it.sent("setup").length, 2);
+});
+
+/** What setup answers when the space gave no answer, before it switched anything on. */
+const unanswered = refused("DEPENDENCY_UNAVAILABLE", { message: "The space did not answer.", native: { code: "UNREACHABLE" } });
+
+test("a space that doesn't answer when it is turned on is asked again until it does", async context => {
+  const it = await open(context);
+  it.replies.setup = unanswered;
+  void it.app.spaces.add(row(it, "launch"));
+  await settle();
+  const said = () => [it.state("space:launch"), it.app.operations.of("space:launch")?.line, it.sent("setup").length];
+  let sent = 1;
+  for (const ms of [2_000, 5_000, 10_000, 30_000, 30_000]) {
+    await it.pass(ms - 1);
+    assert.deepEqual(said(), ["running", "Your space doesn't answer yet. Cotal keeps trying.", sent], `not before ${ms} ms`);
+    await it.pass(1);
+    assert.deepEqual(said(), ["running", "Your space doesn't answer yet. Cotal keeps trying.", ++sent]);
+  }
+  it.replies.setup = undefined;
+  await it.pass(30_000);
+  it.last("setup").tell({ event: "setup-progress", progress: { step: "discover", outcome: "", detail: "" } });
+  assert.deepEqual(said(), ["running", "Your space doesn't answer yet. Cotal keeps trying.", 7], "a step before the answer says less");
+  it.last("setup").tell(CONNECTING);
+  assert.deepEqual(said(), ["running", undefined, 7]);
+  it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch")] });
+  it.last("setup").answer({ launchReady: true });
+  await settle();
+  assert.deepEqual([it.state("space:launch"), row(it, "launch").word, it.sent("setup").length], [undefined, "Working", 7]);
+});
+
+test("Cancel ends the wait for a space that doesn't answer, and nothing asks it later", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  it.replies.setup = unanswered;
+  void spaces.add(row(it, "launch"));
+  await settle();
+  await it.pass(2_000);
+  assert.deepEqual([it.state("space:launch"), it.sent("setup").length], ["running", 2]);
+  operations.end("space:launch");
+  await settle();
+  assert.deepEqual([it.state("space:launch"), row(it, "launch").group, row(it, "launch").fix, spaces.get().attempts], [undefined, "other", undefined, {}]);
+  await it.pass(60_000);
+  assert.equal(it.sent("setup").length, 2);
+});
+
+test("a space isn't asked again once nobody is signed in there, once it is another person's, or once it may be on", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  for (const [name, change] of [["nobody is signed in", account([], { mode: "signed-out", hostSupport: "unknown" })], ["somebody else is signed in", account([connected("acme")], { sub: "somebody-else" })]] as const) {
+    await it.say(working({ account: account([connected("acme")], { sub: "ada" }) }));
+    it.replies.setup = unanswered;
+    void spaces.add(row(it, "launch"));
+    await settle();
+    const before = it.sent("setup").length;
+    assert.equal(it.state("space:launch"), "running", name);
+    await it.say(working({ account: change }));
+    await it.pass(60_000);
+    assert.deepEqual([it.state("space:launch"), it.sent("setup").length], ["failed", before], name);
+    operations.dismiss("space:launch");
+  }
+  await it.say(working());
+  it.replies.setup = undefined;
+  void spaces.add(row(it, "launch"));
+  await settle();
+  const sent = it.sent("setup").length;
+  it.last("setup").tell(CONNECTING);
+  it.last("setup").answer(unanswered);
+  await it.pass(60_000);
+  assert.deepEqual([it.state("space:launch"), it.sent("setup").length], ["failed", sent]);
 });
 
 test("an add that failed is said once: on the row where that has the button for it, and beside it otherwise", async context => {
