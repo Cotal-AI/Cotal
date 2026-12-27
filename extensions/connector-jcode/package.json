@@ -30,9 +30,6 @@
   "peerDependencies": {
     "@cotal-ai/core": ">=0.1.0"
   },
-  "dependencies": {
-    "semver": "7.8.6"
-  },
   "devDependencies": {
     "@1jehuang/jcode-sdk": "^1.1.0",
     "@cotal-ai/connector-core": "workspace:*",
@@ -42,6 +39,7 @@
     "@nats-io/jetstream": "3.5.0",
     "@nats-io/transport-node": "3.5.0",
     "esbuild": "^0.28.0",
+    "semver": "7.8.6",
     "tsx": "^4.22.4",
     "zod": "^4.6.7"
   },

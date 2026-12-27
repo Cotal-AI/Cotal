@@ -40,6 +40,7 @@ import { displayCmd, displayRemedy, selfArgv, verifiedCotalExecutables } from ".
 import { claimExtensionMutation } from "../lib/ext-mutation.js";
 import { recoverExtensionPromotion, refuseLinkedExtensions } from "../lib/extension-stage.js";
 import { exitInterrupted, handOverStartupNotice, INTERRUPT_SIGNALS, type InterruptSignal } from "../lib/interrupt-notice.js";
+import { missingOptional } from "../lib/optional-packages.js";
 import { completeSurface } from "../lib/surface-completion.js";
 import { assertReleasedSeedWriter, entryScript, extensionsInventoryMissing, isValidSemver, parseSemver, SEED_BUILTINS, seedDir, seedGeneration, seedStoreDir, seedStorePath, seedWriterKind, stampPath, writeJsonAtomic } from "./paths.js";
 import {
@@ -1182,8 +1183,9 @@ function entryPresent(pkg: string, installed: InstalledExtensionPackage): boolea
 
 /** A seeded built-in's install on disk. It is intact only with a package.json carrying a version AND
  *  its entry file present; a partial tear (entry gone, package.json kept) or a corrupt package.json
- *  is torn, which a maintenance run reinstalls rather than stopping on. */
-function installState(name: string): "absent" | "torn" | "intact" {
+ *  is torn, which a maintenance run reinstalls rather than stopping on. Where npm left out a package
+ *  that the built-in can do without, it works and is incomplete, and a repair tries to get that package. */
+function installState(name: string): "absent" | "torn" | "incomplete" | "intact" {
   const pkg = SEEDED_EXTENSIONS[name].pkg;
   let installed: ReturnType<typeof installedExtensionPackage>;
   try {
@@ -1193,7 +1195,8 @@ function installState(name: string): "absent" | "torn" | "intact" {
     throw e;
   }
   if (!installed) return "absent";
-  return entryPresent(pkg, installed) ? "intact" : "torn";
+  if (!entryPresent(pkg, installed)) return "torn";
+  return missingOptional(installed, join(extensionsDir(), "node_modules")).length ? "incomplete" : "intact";
 }
 
 function installedEntry(name: string): InstalledExtension | undefined {

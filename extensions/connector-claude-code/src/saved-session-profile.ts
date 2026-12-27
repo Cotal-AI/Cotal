@@ -7,6 +7,7 @@ import { claudeReleaseRefusal } from "./claude-release.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { checkClaudeProject, claudeLocalStore, claudeProjectIdentity, hasClaudeProjectOverride } from "./saved-session-record.js";
 import { listClaudeSavedSessions } from "./saved-sessions.js";
+import { hasSessionPackage } from "./session-package.js";
 
 const exec = promisify(execFile);
 const READ_TIMEOUT_MS = 10_000;
@@ -34,6 +35,8 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
   const bin = opts.resolvedBinaries?.claude;
   if (process.platform !== "linux" || !bin || !isAbsolute(bin) || !isAbsolute(reader))
     return { supported: false as const, reason: "Saved sessions need a resolved Claude Code binary and reader on Linux" };
+  if (!hasSessionPackage(reader))
+    return { supported: false as const, reason: "Saved sessions need a package that Cotal could not get from the npm registry when it was set up. Run `cotal ext seed --repair` there to try again" };
   if (hasClaudeProjectOverride(env))
     return { supported: false as const, reason: "Saved sessions require the default local Claude Code project store" };
   const storeEnv = readerEnv(env);
