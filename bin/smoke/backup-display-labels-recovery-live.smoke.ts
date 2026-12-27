@@ -1000,6 +1000,22 @@ async function orphanRecordEdges(): Promise<void> {
   assert.equal(existsSync(leftover), false, "with the live record gone the same leftover is cleared");
   assert.equal(notice(cleared.stderr).length, 1);
   pass("an old empty record beside a record that names a live process is refused with the hand step and kept, and is cleared once the live one is gone");
+
+  must("down", "--yes");
+  const vanished = leave("restore-vanished.pids", "", false);
+  const preload = join(root, "vanish-before-stat.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const stat = fs.lstatSync;
+    fs.lstatSync = (path, ...args) => {
+      if (path === ${JSON.stringify(vanished)}) fs.rmSync(path, { force: true });
+      return stat(path, ...args);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const restarted = invoke(["up", "--detach"], {}, preload);
+  assert.deepEqual([restarted.status, existsSync(vanished), notice(restarted.stderr).length], [0, false, 0], output(restarted));
+  pass("a maintenance broker record that vanishes before stat does not block the restore from starting");
 }
 
 /** An active journal that records a label state and no cut is a half-written or edited record, not an earlier release's. */
@@ -1167,7 +1183,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--orphan-record-cleared-only": [orphanRecordCleared, 9],
   "--state-without-cut-only": [stateWithoutCut, 2],
   "--orphan-record-json-only": [orphanRecordJson, 1],
-  "--orphan-record-edges-only": [orphanRecordEdges, 2],
+  "--orphan-record-edges-only": [orphanRecordEdges, 3],
   "--orphan-future-only": [orphanRecordFuture, 1],
   "--orphan-future-link-only": [orphanRecordFutureLink, 1],
   "--orphan-young-recover-only": [orphanRecordYoungRecover, 1],

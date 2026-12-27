@@ -285,7 +285,8 @@ function blockingBrokerRecords(root: string): BrokerRecord[] {
       if (!named.every(pidGone)) blocking.push({ path, shape: "names" });
       continue;
     }
-    const stat = lstatSync(path);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) continue;
     const empty = stat.size === 0, future = stat.mtimeMs > Date.now(), old = Date.now() - stat.mtimeMs > INTERRUPTED_START_AGE_MS;
     blocking.push({ path, shape: !stat.isFile() ? "special" : !empty ? "other" : future ? "future" : !old ? "young" : brokerLogWritten(path) ? "evidence" : "leftover" });
   }
@@ -312,6 +313,7 @@ export function assertNoMaintenanceBroker(root: string, journal: RecoverableRest
     if (attemptProcessesGone(root)) return;
     blocking = blockingBrokerRecords(root);
   }
+  if (!blocking.length && attemptProcessesGone(root)) return;
   const stream = displayLabelStream(journal.space), store = journal.restore.target.path;
   const unreadable = blocking.find((record) => record.shape !== "names");
   if (unreadable?.shape === "folder") throw new Error(`${stream}: the folder ${unreadable.path} could not be read, so it cannot be shown that no maintenance broker holds ${store}; nothing was ${caller.ending}; this release has no command that clears it`);

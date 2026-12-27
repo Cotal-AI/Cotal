@@ -675,7 +675,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--orphan-record-cleared-only"], 9, RECOVERY_SMOKE],
   [["--state-without-cut-only"], 2, RECOVERY_SMOKE],
   [["--orphan-record-json-only"], 1, RECOVERY_SMOKE],
-  [["--orphan-record-edges-only"], 2, RECOVERY_SMOKE],
+  [["--orphan-record-edges-only"], 3, RECOVERY_SMOKE],
   [["--orphan-future-only"], 1, RECOVERY_SMOKE],
   [["--orphan-future-link-only"], 1, RECOVERY_SMOKE],
   [["--orphan-young-recover-only"], 1, RECOVERY_SMOKE],
