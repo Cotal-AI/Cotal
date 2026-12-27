@@ -24,8 +24,7 @@ export function privateSkillsHome() {
   assert.ok(existsSync(cli), "Build the CLI before running remote skills tests.");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "remote-skills-")));
   const cotal = join(root, "cotal");
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) if (key.startsWith("COTAL_") || key.startsWith("OPENCODE_") || ["CODEX_HOME", "NODE_OPTIONS", "NODE_PATH", "NOTIFY_SOCKET"].includes(key)) delete env[key];
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !key.startsWith("OPENCODE_") && !["CODEX_HOME", "NODE_OPTIONS", "NODE_PATH", "NOTIFY_SOCKET"].includes(key)));
   Object.assign(env, {
     HOME: join(root, "home"), COTAL_HOME: cotal, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
     XDG_CACHE_HOME: join(root, "cache"), XDG_STATE_HOME: join(root, "state"), COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1",

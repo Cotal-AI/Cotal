@@ -268,7 +268,9 @@ try {
     inboundQueueActivity(2, undefined) === "inbound: 2 automatic queued" && inboundQueueActivity(1, 0) === "inbound: 1 automatic queued, oldest since 1970-01-01T00:00:00.000Z",
   );
   await waitFor("the initial turn reports a failure", () => peerCondition === "failed" ? true : undefined);
-  await waitFor("the same delivery reaches the Harness a second time", () => initialRequests()[1]);
+  await waitFor("the retry reaches the Harness", () =>
+    turnRequests().find((entry) => String(entry.frame?.content).includes("an earlier turn stopped on an error")));
+  check("the retry does not repeat the message the session already holds", initialRequests().length === 1, initialRequests().length);
   const retryActivity = await waitFor("working retry with prior failure and no current condition", () =>
     peerStatus === "working" && !peerCondition && peerActivity.includes("previous Cotal turn failed") ? peerActivity : undefined);
   check("the retry keeps the original queue timestamp", retryActivity === `${initialActivity}, previous Cotal turn failed`, retryActivity);

@@ -19,7 +19,9 @@ description: "Give one part of your lane to one worker with a complete brief, an
 4. **Write the brief** with the template `worker-brief.md`: goal, included, not included, where to start,
    expected proof, limits, when to stop, next check. Name the lead and the record. Giving work gives no
    new access, so check that the worker can reach everything it needs.
-5. **Put the brief into the lane record,** then send it to the worker.
+5. **Put the brief into the lane record,** then post it on the lane's channel and mention the worker. Make
+   sure first that the worker is on that channel, because a mention may not reach someone who is not. If
+   you start the worker yourself, let it join the channel at the start.
 6. **Set the first check:** the worker confirms, or shows a first finding. A sent message is not a start.
    Set your reminder for it before you end your turn, as in step 6 of "Check your lanes".
 

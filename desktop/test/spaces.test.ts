@@ -374,6 +374,25 @@ test("why an agent host didn't start is said in its own words, without those of 
   assert.deepEqual(said(), ["failed", "The space gave an answer that Cotal can't use."], "the space refused before any start, so the agent host's reason is from before");
 });
 
+test("a space that was connecting when the service was stopped says so in plain words, and nothing once it connects again", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  const waited = refused("LIFECYCLE_BLOCKED", { message: "The hosted Manager is not answering yet. The background service cotal-daemon-1 answered. Setup could not confirm an answering Manager for launch on this computer.", native: { code: "STOPPED" } });
+  const stands = (more: Record<string, unknown>) => working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, ...more })] });
+  const said = () => [it.state("space:launch"), operations.of("space:launch")?.failure, (operations.of("space:launch")?.error as Error | undefined)?.message];
+  for (const [status, phase, text] of [[stoppedByYou(), "stopped", "The background service was stopped before it could connect."], [silent(), "silent", "Cotal couldn't confirm that it connected."],
+    [stands({ state: "stopped" }), "ready", "Cotal couldn't confirm that it connected."]] as const) {
+    it.status = working();
+    await it.app.service.read();
+    it.replies.setup = () => { it.status = status; return waited; };
+    await spaces.add(row(it, "launch"));
+    assert.deepEqual([it.app.service.get().phase, ...said()], [phase, "failed", "Launch week didn't connect", text]);
+    await it.say(stands({ state: "stopped" }));
+    assert.equal(it.state("space:launch"), "failed", "nothing connects it now");
+    await it.say(stands({ state: "starting", connectors: undefined, startupPhase: { kind: "program", startedAt: new Date(NOW).toISOString() } }));
+    assert.deepEqual([it.state("space:launch"), row(it, "launch").text], [undefined, "Connecting. Getting Cotal ready for your agents. This takes longer the first time…"]);
+  }
+});
+
 test("an answer that is lost or a refusal is no failure where the service says that the space is connected or goes on", async context => {
   const it = await open(context), { spaces } = it.app;
   const stands = (more: Record<string, unknown>) => working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, ...more })] });

@@ -3,6 +3,7 @@
  * of a turn the TUI owns, and the end of every turn.
  */
 import { HarnessError, type AnyApiEvent, type ApiEvent, type JcodeClient, type RunOptions, type TurnResult } from "@1jehuang/jcode-sdk";
+import { noteGiven } from "./held-messages.js";
 import { jcodeTurnCondition } from "./host-support.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
@@ -11,6 +12,10 @@ import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 export function releaseSession(client: JcodeClient | undefined, hostState: Pick<HostTurnState, "client" | "reconnecting" | "turnActive">): void {
   if (!hostState.reconnecting && hostState.client === client) hostState.turnActive = false;
 }
+
+/** Whether a turn runs that can take a message. While the host only prepares its next prompt none does, and that prompt
+ *  carries every waiting message: one handed over beside it would reach the session twice. */
+export const turnRuns = (hostState: Pick<HostTurnState, "hostRun" | "turnActive">): boolean => hostState.hostRun || hostState.turnActive;
 
 /** Send a prompt as the host's run. Its turn_done frees the session, and from then on the events alone say whether Jcode is
  *  busy: it may begin a turn of its own while the host still closes this one. */
@@ -79,6 +84,7 @@ export function watchTurnEvents(
         ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
       tuiTurnError = { sessionId: hostState.sessionId, error };
     if (hostState.driving) return;
+    noteGiven(hostState);
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
     const condition = jcodeTurnCondition(error);
