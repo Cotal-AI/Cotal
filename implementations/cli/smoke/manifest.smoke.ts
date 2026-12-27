@@ -8,7 +8,7 @@ import type { AgentDef } from "@cotal-ai/core";
 import { resolveManifest } from "../src/lib/manifest/resolve.js";
 import { ManifestError } from "../src/lib/manifest/errors.js";
 import { prepareAgent } from "../src/lib/manifest/prepare.js";
-import { buildLaunchSpec, hashAgent, preflightConnectors } from "../src/lib/manifest/apply.js";
+import { buildLaunchSpec, hashAgent, preflightConnectors, teamFilePermission } from "../src/lib/manifest/apply.js";
 import { preparePersonas } from "../src/lib/manifest/preflight.js";
 import { registry } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
@@ -402,6 +402,37 @@ for (const personaPermissions of ["include", "reject"] as const)
   fails(source(""), "cwd");
   fails(source("bad\0path"), "cwd");
   fails(`${HEAD}agents:\n  worker: { model: opus, cwd: 42 }\nchannels: {}\n`, "cwd");
+}
+
+// An agent for which nobody names capabilities takes the file permission of the person who starts the team.
+{
+  const granted = (a: Partial<ResolvedAgent>, p: Partial<AgentDef> | undefined, files?: string) => {
+    const prepared = prepareAgent(agent(a), p && persona(p), declared).prepared, full = { manifest: ok(spaced("team")), agents: [prepared], warnings: [] };
+    const [bare, entry] = [buildLaunchSpec(full, "files").agents[0]!, buildLaunchSpec(full, "files", undefined, files).agents[0]!];
+    assert.equal(entry.hash, bare.hash, "the permission makes no running agent stale");
+    assert.equal(renderTopology(full).includes("send and open, as far as you may"), prepared.starterFiles);
+    return entry.capabilities;
+  };
+  for (const files of ["artifacts", "artifacts-read"]) {
+    assert.deepEqual(granted({}, undefined, files), [files]);
+    assert.deepEqual(granted({}, {}, files), [files]);
+    assert.deepEqual(granted({ personaPermissions: "include" }, { capabilities: ["spawn"], fileAccess: "starter" }, files), ["spawn", files]);
+    assert.deepEqual(granted({ capabilities: ["spawn"] }, {}, files), ["spawn"]); // a list stands as it is
+    assert.equal(granted({ capabilities: [] }, {}, files), undefined); // the opt-out in the team file
+    assert.equal(granted({ capabilities: [] }, { fileAccess: "starter" }, files), undefined);
+    for (const personaPermissions of ["include", "reject"] as const) assert.equal(granted({ personaPermissions }, { capabilities: [] }, files), undefined); // and in the persona
+    assert.equal(granted({ personaPermissions: "reject" }, { capabilities: ["spawn"] }, files), undefined); // a narrower list, not handed on
+  }
+  assert.equal(granted({}, undefined), undefined); // a person without the permission hands on none
+  const asked: unknown[] = [];
+  const person = (grant: () => Promise<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] } | undefined>) =>
+    teamFilePermission("user", { provider: { actorGrant: (o) => { asked.push(o); return grant(); } }, dir: "/state", owner: "u_person" });
+  const holds = (...scope: string[]) => person(async () => ({ scope, allowSubscribe: [], allowPublish: [] }));
+  assert.deepEqual([await holds("spawn", "artifacts"), await holds("artifacts-read"), await holds("admin"), await holds("spawn", "run")], ["artifacts", "artifacts-read", "artifacts", undefined]);
+  assert.deepEqual(asked[0], { dir: "/state", owner: "u_person", actor: "cli" });
+  assert.equal(await person(async () => undefined), undefined);
+  assert.equal(await person(() => Promise.reject(new Error("the ledger cannot be read"))), undefined);
+  assert.deepEqual([await teamFilePermission("auth"), await teamFilePermission("open"), await teamFilePermission("user")], ["artifacts", undefined, undefined]);
 }
 
 // Matching a ledger name remains a deploy no-op even when the peer is asleep.

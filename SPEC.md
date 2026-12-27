@@ -9599,8 +9599,8 @@ Where a remote host is that authority, it decides the whole spawn: one that asks
 longer holds is refused (`permission-denied`, `not-executed`), and the caller may ask again with less.
 One name is the exception: where an earlier enrollment under it went unanswered, the manager MAY keep that
 request as it was sent, and it then refuses a request for the same name that asks for anything else.
-When a person starts an agent directly, the launcher adds the token that the person's own current grant
-covers, when the persona omits `capabilities` or asks for its starter's file permission; where the
+When a person starts an agent directly or in a team file, the launcher adds the token that the person's
+own current grant covers, when the persona omits `capabilities` or asks for its starter's file permission; where the
 launcher cannot read that grant, it adds none. An explicit list, an empty one included, otherwise stands
 unchanged. No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).

@@ -168,7 +168,7 @@ A new definition records a signed-in creator or one of the manager's own seats a
 
 ### Files by default
 
-An agent gets the file permission of whoever starts it when its persona has no `capabilities`: of the agent that calls `cotal_spawn`, or of the person who runs `cotal spawn`.
+An agent gets the file permission of whoever starts it when its persona has no `capabilities`: of the agent that calls `cotal_spawn`, or of the person who runs `cotal spawn` or starts a [team file](manifest.mdx).
 That is `artifacts` to send and open [files](artifacts.mdx), or `artifacts-read` where the starter can only open them.
 The new agent sends files to the channels it can post to and opens those in the channels it reads.
 An agent without a channel gets the permission too. The file service still checks every request.
@@ -176,7 +176,7 @@ The launcher checks what the starter holds. Where the starter has no file permis
 A persona with a list gets what the list names, and `capabilities: []` gets nothing.
 With `fileAccess: starter` a persona keeps its list and takes the starter's file permission as well. The shipped default persona does that. A `define-persona` prompt cannot set it, and redefining the persona with `capabilities` removes it.
 `cotal spawn --no-files` starts an agent without a file permission, whatever the file says.
-A manifest and a workflow add nothing, and an agent that runs already keeps what it has.
+A workflow adds nothing, and an agent that runs already keeps what it has.
 
 ### The manager role
 

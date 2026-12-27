@@ -11,6 +11,8 @@ Agents that already run keep what they have. With an older Manager or an older c
 The same holds for an agent that you start with `cotal spawn`: it gets your own file permission when its persona names no `capabilities`, and with the shipped default persona, which now has `fileAccess: starter`. An untouched copy of the earlier default persona is updated. An edited one stays as it is; add the line to it if you want the same.
 `cotal spawn --no-files` starts an agent without the permission. A Manager of an earlier release refuses that switch, and it ignores `fileAccess`.
 
+An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. Write `capabilities: []` for that agent to start it without. A team that already runs keeps what it has, and this makes none of its agents stale.
+
 ## The default persona's channel access
 
 Setup, local `up`, and a default launch update an untouched copy of either older shipped template. Edited files stay as written. The new file uses `channelAccess: starter` and starts with `subscribe: []`.

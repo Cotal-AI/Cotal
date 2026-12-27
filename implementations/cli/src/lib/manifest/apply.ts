@@ -7,8 +7,8 @@
 import { renameSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { ensureDirNoSymlink, type ChannelConfig, type ChannelRegistryFile, type Connector, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
-import { desktopAppPrograms, installedProviderPackage, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { ARTIFACTS_CAPABILITY, ensureDirNoSymlink, heldFileCapability, type AuthProvider, type ChannelConfig, type ChannelRegistryFile, type Connector, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
+import { CLI_USER_ACTOR, desktopAppPrograms, installedProviderPackage, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import { materializeExtension } from "../../ext-loader.js";
 import type { PreparedManifest } from "./preflight.js";
 import type { PreparedAgent } from "./prepare.js";
@@ -50,7 +50,8 @@ export function hashAgent(a: PreparedAgent): string {
 }
 
 /** Project a prepared agent into the resolved launch-spec form the manager consumes. */
-function toLaunchAgent(a: PreparedAgent): MeshLaunchAgent {
+function toLaunchAgent(a: PreparedAgent, files: string | undefined): MeshLaunchAgent {
+  const capabilities = a.starterFiles && files !== undefined ? [...new Set([...a.capabilities, files])] : a.capabilities;
   return {
     name: a.name,
     agent: a.agentType,
@@ -66,7 +67,7 @@ function toLaunchAgent(a: PreparedAgent): MeshLaunchAgent {
     body: a.body,
     prompt: a.prompt,
     events: a.events,
-    capabilities: a.capabilities.length ? a.capabilities : undefined,
+    capabilities: capabilities.length ? capabilities : undefined,
     subscribe: a.policy.subscribe,
     allowSubscribe: a.policy.allowSubscribe,
     allowPublish: a.policy.allowPublish,
@@ -75,15 +76,25 @@ function toLaunchAgent(a: PreparedAgent): MeshLaunchAgent {
   };
 }
 
+/** The file permission a person hands to the agents of their team that name no capabilities: the operator of a
+ *  static mesh hands on sending and opening, a signed-in person what their own grant holds now. None on an open
+ *  mesh, and none where the grant cannot be read. */
+export async function teamFilePermission(mode: string, user?: { provider: Pick<AuthProvider, "actorGrant">; dir: string; owner: string }): Promise<string | undefined> {
+  if (mode === "auth") return ARTIFACTS_CAPABILITY;
+  if (mode !== "user" || !user) return undefined;
+  return heldFileCapability((await user.provider.actorGrant({ dir: user.dir, owner: user.owner, actor: CLI_USER_ACTOR }).catch(() => undefined))?.scope ?? []);
+}
+
 /** Build the launch spec the manager boots from. `owner` (user-auth meshes) is the logged-in
- *  operator every launched agent runs under — resolved by the caller at apply time. */
-export function buildLaunchSpec(prepared: PreparedManifest, runId: string, owner?: string): MeshLaunchSpec {
+ *  operator every launched agent runs under — resolved by the caller at apply time. `files` is what
+ *  {@link teamFilePermission} answered. It stays out of each agent's hash, so it makes no running agent stale. */
+export function buildLaunchSpec(prepared: PreparedManifest, runId: string, owner?: string, files?: string): MeshLaunchSpec {
   return {
     apiVersion: "cotal-launch/v1",
     space: prepared.manifest.space,
     runId,
     ...(owner ? { owner } : {}),
-    agents: prepared.agents.map(toLaunchAgent),
+    agents: prepared.agents.map((agent) => toLaunchAgent(agent, files)),
   };
 }
 

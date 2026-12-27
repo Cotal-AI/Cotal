@@ -51,6 +51,7 @@ export function renderTopology(p: PreparedManifest): string {
     out.push(`      ${c.dim(LABEL.allowPublish + ":")}      ${list(a.policy.allowPublish)}`);
     if (a.capabilities.length)
       out.push(`      ${c.dim("capabilities:")}      ${a.capabilities.join(", ")}${a.capabilitySource === "persona" ? c.dim(" (persona-inherited)") : ""}`);
+    if (a.starterFiles) out.push(`      ${c.dim("files:")}      send and open, as far as you may ${c.dim("(capabilities: [] turns it off)")}`);
   }
 
   const inherited = renderInherited(p);
