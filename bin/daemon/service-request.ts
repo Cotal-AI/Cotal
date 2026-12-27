@@ -74,8 +74,8 @@ export async function takeBackSpace(space: string, request: string, { home, mana
   await Promise.race([removed, off.then(() => pause(REMOVED_HERE_MS))]);
 }
 
-/** Start the space's agent host when its turn in the queue comes. One that only waits for its next try has its place already: the queue can be
- *  held for as long as another space takes to connect. Where what turned the space on was cancelled since, or the request that this start belongs
+/** Start the space's agent host when its turn in the queue comes. The turn ends once the start is under way. One that only waits for its next
+ *  try has its place already. Where what turned the space on was cancelled since, or the request that this start belongs
  *  to, it starts nothing and says how the space stands. Where the Cancel leaves the space on, the account's next list starts it. */
 export function startInTurn<T>({ space, id }: { readonly space: string; readonly id: string }, admitted: (start: () => HostedManager | Promise<HostedManager>) => Promise<T>, { home, managers, reconciler }: Pick<Dependencies, "home" | "managers" | "reconciler">): Promise<T> {
   const asked = reconciler.switches.signal(space, id), at = performance.now();
@@ -87,7 +87,7 @@ export function startInTurn<T>({ space, id }: { readonly space: string; readonly
   });
   // The space can be turned off before this one is admitted. Then it starts nothing either.
   if (managers.status(space).nextTryAt !== undefined) return unlessCancelled(async () => await managers.startWaiting(space) ?? managers.status(space));
-  return reconciler.serial(() => unlessCancelled(() => { clearCompletedLocalWithdrawal(home, space); return managers.start(space, at); }));
+  return reconciler.queue.start(begun => unlessCancelled(() => { clearCompletedLocalWithdrawal(home, space); return managers.start(space, begun, at); }));
 }
 
 export async function serviceRequest(request: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {

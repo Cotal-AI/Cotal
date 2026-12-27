@@ -1,5 +1,5 @@
-/** An account's spaces connect side by side, one that is still connecting can be taken off this computer at once, and one that waits for its
- *  next try can start at once. A stand-in account host answers the sign-in and offers no service endpoints. Its first part counts the starts
+/** An account's spaces connect side by side and hold up nothing else, one that is still connecting can be taken off this computer at once, and
+ *  one that waits for its next try can start at once. A stand-in account host answers the sign-in and offers no service endpoints. Its first part counts the starts
  *  a stub Manager is asked for. The others start a real hosted Manager whose child never gets ready, or ends by itself. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -68,17 +68,64 @@ try {
   const view = (space: string) => ({ space, state: answered.has(space) ? "answering" : "stopped", restarts: 0, instanceId: "fixture" });
   const together = createAccountReconciler(home, services as never, {
     status: view, refresh: async (space: string) => view(space), startupFailure: () => undefined, hasLiveChild: () => false, disconnect: async () => ({}),
-    start: async (space: string) => { started.push(space); if (space === "slow") await slow; answered.add(space); return view(space); },
+    start: async (space: string, begun?: () => void) => { started.push(space); begun?.(); if (space === "slow") await slow; answered.add(space); return view(space); },
   } as never);
-  let ended = false;
-  const applied = apply(together, 1, "slow", "quick", "third").then(() => { ended = true; });
+  await apply(together, 1, "slow", "quick", "third");
   assert.ok(await until(() => answered.has("quick") && answered.has("third")), `only ${started.join(", ")} was started while the first space was still connecting`);
-  assert.deepEqual([ended, answered.has("slow")], [false, false], "the first space is still connecting");
   ok("a space that takes long to connect holds up no other one");
+  await apply(together, 2, "slow", "third", "late");
+  assert.ok(await until(() => answered.has("late")), "the account's next list is looked at meanwhile");
+  assert.deepEqual([[...started].sort(), answered.has("slow")], [["late", "quick", "slow", "third"], false], "and the first space isn't started again");
+  let all = false;
+  const settled = together.settled().then(() => { all = true; });
+  await pause(200);
+  assert.deepEqual([all, together.queue.busy()], [false, true]);
   release();
-  await applied;
-  assert.deepEqual(started.sort(), ["quick", "slow", "third"], "each space was started once");
-  ok("the account goes on once every space has ended");
+  await settled;
+  assert.deepEqual([started.length, together.queue.busy()], [4, false], "each space was started once");
+  ok("neither does it hold up the account's next list, and what has to wait for every start does");
+
+  {
+    // Each start of these ends when the cell says so, also after its space was taken off.
+    const starts: { space: string; end: (state: string) => void }[] = [], lines: string[] = [], states = new Map<string, string>();
+    let told = 0;
+    const of = (space: string) => ({ space, state: states.get(space) ?? "stopped", restarts: 0 });
+    const late = createAccountReconciler(home, services as never, {
+      status: of, refresh: async (space: string) => of(space), startupFailure: () => undefined, hasLiveChild: () => false, disconnect: async () => ({}),
+      start: (space: string, begun?: () => void) => new Promise(done => { starts.push({ space, end: state => { states.set(space, state); done(of(space)); } }); begun?.(); }),
+    } as never, undefined, () => { told++; }, line => { lines.push(line); });
+    const other = { ...account, sub: "other", ownerKey: createHash("sha256").update(`${origin}\0other`).digest("hex") };
+    writeFileSync(join(home, "space-catalogs.json"), JSON.stringify({ ver: 1, accounts: { [account.ownerKey]: { ...account, advertised: false } } }), { mode: 0o600 });
+    const says = (space: string) => late.view().find(item => item.space === space)?.lastRefusal;
+    const begun = async (count: number) => { assert.ok(await until(() => starts.length === count), `${starts.length} starts instead of ${count}`); };
+    await apply(late, 10, "off", "again", "moved", "fails");
+    await begun(4);
+    const [off, again, moved, fails] = ["off", "again", "moved", "fails"].map(space => starts.find(item => item.space === space)!);
+    await apply(late, 11, "moved", "fails");
+    await apply(late, 12, "again", "moved", "fails");
+    await begun(5);
+    const list = { v: 1, account: other, spaces: [row("moved")] };
+    await late.apply(other as never, list as never, 12, { "id-moved": 12 });
+    late.retainAccounts([other.ownerKey]);
+    await late.transfer("moved", other as never, idpUrl, new AbortController().signal);
+    await late.apply(other as never, list as never, 12, { "id-moved": 12 });
+    await begun(6);
+    late.retainAccounts([account.ownerKey, other.ownerKey]);
+    await apply(late, 13, "again", "fails");
+    for (const start of [off!, again!, moved!]) start.end("restarting");
+    await pause(200);
+    assert.deepEqual([["off", "again", "moved"].map(says), lines], [[undefined, undefined, undefined], []]);
+    ok("a start says nothing any more about a space that was turned off, turned on again or moved since");
+    for (const start of starts.slice(4)) start.end("answering");
+    await pause(200);
+    const before = told;
+    fails!.end("restarting");
+    await late.settled();
+    assert.deepEqual([["again", "moved"].map(says), lines.length, starts.length], [[undefined, undefined], 1, 6], lines.join("\n"));
+    assert.match(lines[0]!, /the Manager for fails did not start/);
+    assert.ok(told > before);
+    ok("the newest one of a space does, and whoever watches the status hears of it");
+  }
 
   real = createHostedManagers(home);
   const managers = real, reconciler = createAccountReconciler(home, services as never, managers);

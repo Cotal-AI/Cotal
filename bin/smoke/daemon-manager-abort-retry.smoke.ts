@@ -214,7 +214,7 @@ try {
       if (started.state !== "answering") throw new Error(`the fixture Manager did not answer: ${started.state} ${started.reason ?? ""}`);
 
       // (h) A start that waited its turn, asked for before this Manager was launched.
-      const first = managers.status(space!), late = await managers.start(space!, wanted);
+      const first = managers.status(space!), late = await managers.start(space!, undefined, wanted);
       check("(h) a start asked for before the Manager was launched leaves it running", late.state === "answering" && late.pid === first.pid && late.restarts === first.restarts
         && !late.connectors?.some(connector => connector.state === "available"), { first, late });
 

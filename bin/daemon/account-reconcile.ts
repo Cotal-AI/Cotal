@@ -10,6 +10,7 @@ import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observa
 import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { unlessStopped } from "./cancelled.js";
+import { SpaceQueue } from "./space-queue.js";
 import { SpaceSwitches } from "./space-switch.js";
 import { isManagerStatusScopeRefused, managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
@@ -27,7 +28,8 @@ interface Managers {
   startupFailure(space: string): ManagerStartFailureCode | undefined;
   hasLiveChild(space: string): boolean;
   refresh(space: string): Promise<HostedManager>;
-  start(space: string): Promise<HostedManager>;
+  /** `begun` is called once the start is under way and `disconnect` can end it. */
+  start(space: string, begun?: () => void): Promise<HostedManager>;
   disconnect(space: string, options?: { account?: boolean }): Promise<unknown>;
   repairCleanup(space: string, options?: { withdrawnOnly?: boolean; expected?: StaleCleanup }): Promise<HostedManager & { readonly repair: StaleCleanupOutcome }>;
 }
@@ -464,12 +466,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   let signedIn = new Set<string>();
   const connectedHere = (space: string) => services.status(space).state === "connected" || managers.status(space).state === "answering";
   const disconnect = async (space: string) => { if (!await disconnectAccountSpace(services, managers, space)) throw new Error(RECORDS_LEFT); };
-  let queue = Promise.resolve();
-  const serial = <T>(run: () => Promise<T>): Promise<T> => {
-    const next = queue.then(run);
-    queue = next.then(() => {}, () => {});
-    return next;
-  };
+  const queue = new SpaceQueue(notify), { serial } = queue;
   /** With `owner`, the space is off in that account too, which holds it here if any does. */
   const localRemoval = (space: string, owner?: string) => {
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? [])].filter(item => item !== space)));
@@ -545,7 +542,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       await removeUndesired(space, state, signal);
     }
     await reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
-      refusals, holds, managers, switches, home, observe, connectedHere, disconnect, log });
+      refusals, holds, managers, switches, queue, desiredByOwner, home, observe, connectedHere, disconnect, log });
   });
   const repairRemoval = (space: string, withdrawnOnly: boolean) => serial(async () => {
     const state = saved.spaces[space];
@@ -584,7 +581,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     return { space, desired, observed, ...(service !== "not-requested" ? { machineService: service } : {}),
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
-  return { apply, localRemoval, localAddition, serial, switches, repairRemoval,
+  return { apply, localRemoval, localAddition, serial, switches, queue, repairRemoval,
     askAgain: (space: string) => serial(() => askForApprovalAgain(services, space, refusals, holds)),
     attemptedRemoval: (space: string) => saved.spaces[space]?.removalAttempt !== undefined,
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
@@ -599,7 +596,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner, held: (space: string) => heldSpace(saved.spaces[space]),
     disconnectCustody: (space: string) => disconnectCustody(home, saved, space),
     view: () => reconciledSpaceRows(home, saved, desiredAll(), connectedHere, spaceView),
-    settled: () => queue,
+    settled: () => queue.settled(),
   };
 }
 
@@ -618,11 +615,11 @@ function staysRemoved(prior: ManagedSpace, removedAt: number, revision: number, 
 }
 
 async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
-  refusals, holds, managers, switches, home, observe, connectedHere, disconnect, log }: {
+  refusals, holds, managers, switches, queue, desiredByOwner, home, observe, connectedHere, disconnect, log }: {
   account: AuthSpaceCatalogAccount; snapshot: SpaceCatalogSnapshot; bindingRevisions: Record<string, number>; fresh: boolean; signal?: AbortSignal;
   session?: string; failures: Map<string, ManagerStartFailureCode>; saved: Saved; persist: () => void;
   conflicts: Map<string, { owner: string; candidate: string; holder: string }>; refusals: Map<string, string>; holds: Holds;
-  managers: Managers; switches: SpaceSwitches; home: string; observe?: ObserveWrite;
+  managers: Managers; switches: SpaceSwitches; queue: SpaceQueue; desiredByOwner: ReadonlyMap<string, ReadonlySet<string>>; home: string; observe?: ObserveWrite;
   connectedHere: (space: string) => boolean; disconnect: (space: string) => Promise<void>; log: (line: string) => void;
 }) {
     const connect = async (row: SpaceCatalogSnapshot["spaces"][number]) => {
@@ -648,20 +645,39 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         catch { refusals.set(row.slug, "local removal could not stop the space; inspect daemon status"); }
         return;
       }
+      // Its start from an earlier list is under way. The next list looks at the space again.
+      if (queue.starting(row.slug)) return;
       // Taken before the import below, which replaces row.registration with its checked copy: a hold must compare the row as the list sent it.
       const signature = rowSignature(row, bindingRevisions);
       if (holds.active(row.slug) && !holds.endedBy(row, signature)) return;
+      const failed = (error: unknown) => {
+        const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
+        const previous = refusals.get(row.slug);
+        refusals.set(row.slug, safe); holds.set(row.slug, signature);
+        if (!managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));
+        else if (previous !== safe) log(`daemon: the Manager for ${isDaemonSpaceName(row.slug) ? row.slug : "a space"} is running, but its status could not be confirmed; trying again`);
+        if (!managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
+          failures.set(row.id, managerStartupCode(error));
+      };
+      const record: ManagedSpace = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! };
       try {
         if ("unavailable" in row) throw new ManagerStartupError("space-unavailable", "account space is currently unavailable");
         const legacy = !prior && connectedHere(row.slug);
         catalogWrite(observe, () => { importAccountComputerSpace(account, row); foldCloudAuthorityRoute(home, row, account); });
         if (legacy) { failures.delete(row.id); return; }
         // Persist custody before the first operation, so restart knows which spaces it may remove.
-        saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
+        saved.spaces[row.slug] = record; persist();
         if (managers.startupFailure(row.slug) === "connector-generation-mismatch") return;
+      } catch (error) { return failed(error); }
+      // From here on it goes on beside the queue. What it finds counts as long as nothing has changed the space and no Cancel came.
+      queue.startListed(row.slug, () => saved.spaces[row.slug] === record && record.owner === account.ownerKey && record.removedAt === undefined
+        && desiredByOwner.get(account.ownerKey)?.has(row.slug) === true && !signal?.aborted && !cancelled?.aborted, async (still, begun) => { try {
         await unlessStopped(checkHostingPrerequisite(row.slug, home, managers.hasLiveChild(row.slug)), cancelled);
+        if (!still()) return;
         failures.delete(row.id);
-        const manager = await unlessStopped(ensureHostedManager(row.slug, { refresh: managers.refresh, start: space => cancelled?.aborted ? Promise.resolve(managers.status(space)) : managers.start(space) }), cancelled);
+        const manager = await unlessStopped(ensureHostedManager(row.slug, { refresh: managers.refresh,
+          start: space => queue.start(ready => still() ? managers.start(space, () => { ready(); begun(); }) : Promise.resolve(managers.status(space))) }), cancelled);
+        if (!still()) return;
         if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); return; }
         if (manager.accessObservation === SPACE_ACCESS_UNCONFIRMED) {
           refusals.set(row.slug, SPACE_ACCESS_UNCONFIRMED); holds.set(row.slug, signature); return;
@@ -670,17 +686,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         // An agent host is all that the account's spaces need here. A service registration that this computer already has in the space
         // stays as it is: the service that holds it goes on by itself, and turning the space off closes it.
         refusals.delete(row.slug); conflicts.delete(row.slug); holds.clear(row.slug);
-      } catch (error) {
-        if (cancelled?.aborted) return;
-        const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
-        const previous = refusals.get(row.slug);
-        refusals.set(row.slug, safe); holds.set(row.slug, signature);
-        if (!managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));
-        else if (previous !== safe) log(`daemon: the Manager for ${isDaemonSpaceName(row.slug) ? row.slug : "a space"} is running, but its status could not be confirmed; trying again`);
-        if (!managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
-          failures.set(row.id, managerStartupCode(error));
-      }
+      } catch (error) { if (still()) failed(error); } });
     };
-    // Side by side, so a space that takes long holds up no other one. The account goes on once each of them has ended.
     for (const ended of await Promise.allSettled(snapshot.spaces.map(connect))) if (ended.status === "rejected") throw ended.reason;
 }
