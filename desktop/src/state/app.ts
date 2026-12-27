@@ -73,7 +73,6 @@ export class App implements Context {
   private askedAbout: Status | "none" | undefined;
   private failedService: unknown;
   private lookedOnce = false;
-  private askedForSpaces = false;
   /** What the service last said runs here. */
   private listed: string | undefined;
   /** The accounts, spaces and agent hosts that the service last named. */
@@ -105,7 +104,7 @@ export class App implements Context {
     const draw = () => this.home.refresh(this.operations.busy("spaces"));
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
     this.service.subscribe(() => { this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); this.askForSpaces(); this.readPresence(); this.countAgents(); });
-    this.operations.subscribe(() => this.lookIntoTrouble());
+    this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });
     // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts while it does.
     let busy = "";
     this.operations.subscribe(() => {
@@ -368,10 +367,10 @@ export class App implements Context {
     if (relocated) void this.continueSetup(relocated);
   }
 
-  /** The accounts are asked for their spaces once the service first answers, which may be long after the window opened. */
+  /** The accounts are asked for their spaces once the service first answers, which may be long after the window opened, and again when one of
+   *  them owes its list. A Refresh asks them itself, and what is owed after it is asked for when it ends. */
   private askForSpaces(): void {
-    if (this.askedForSpaces || !this.window.get().started || this.service.get().phase !== "ready") return;
-    this.askedForSpaces = true;
+    if (!this.window.get().started || this.service.get().phase !== "ready" || this.operations.running().some(({ key }) => key === "spaces") || !this.spaces.owed()) return;
     void this.spaces.load(true);
   }
 
