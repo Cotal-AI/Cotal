@@ -141,7 +141,6 @@ export class Retirement {
       running: (name) => deps.running(name),
       retire: (target) => this.deprovision(target),
       exited: (target) => this.seatExited(target),
-      replaced: (target) => this.confirmRetirement(target, true),
     }, state);
   }
 
@@ -494,9 +493,8 @@ export class Retirement {
 
   /** Apply one terminal retirement answer. Everything this lifecycle left stays while its standing authority still lives or
    *  its exit is not proved, and the predecessor coordinate is recorded only when the answer clears this exact lifecycle's
-   *  hold. `replaced` marks an answer the service gave for a later lifecycle of the same principal. */
-  confirmRetirement(a: { id: string; name: string; lifecycleUid: string }, replaced = false): void {
-    if (!replaced) this.pending.confirmedLater(a);
+   *  hold. The answer says nothing about another lifecycle of the same principal: neither UIDs nor answers are ordered. */
+  confirmRetirement(a: { id: string; name: string; lifecycleUid: string }): void {
     const hold = this.holdOf(a);
     // INT-2: the auth-plane lifecycle retired, but the manager-side STANDING mint authority is not yet revoked. A copied
     // token could still mint, so neither free the alias nor classify its presence as a completed predecessor.

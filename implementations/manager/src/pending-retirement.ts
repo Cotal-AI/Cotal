@@ -44,8 +44,6 @@ interface Entry {
   answered?: boolean;
   /** The service confirmed the retirement before the exit was proved. */
   confirmed?: boolean;
-  /** The service confirmed a later agent of the same principal, so it holds this one as retired. */
-  replaced?: boolean;
   /** What was already said about this retirement, so a repeat stays silent. */
   said: Set<string>;
 }
@@ -58,8 +56,6 @@ export interface PendingRetirementsDeps {
   retire(target: TeardownTarget): Promise<void>;
   /** The process of the agent ended. */
   exited(target: TeardownTarget): void;
-  /** The service holds the lifecycle as retired, because a later one took its principal. */
-  replaced(target: TeardownTarget): void;
 }
 
 /** The retirements this Manager still owes, on disk and in memory, and their retries. */
@@ -129,18 +125,8 @@ export class PendingRetirements {
     entry.confirmed = entry.answered = true;
     return `the service retired "${name}", but its process was not proved to have ended, so the name and the records of lifecycle ${lifecycleUid} stay. `
       + (entry.handle ? "NEXT: end the process; the Manager sees that by itself."
-        : `NEXT: make sure that the process ended, delete ${lifecycleUid}${ENDING} and ${name}.json in .cotal/seat-records/${this.config.space}, and restart the Manager.`);
-  }
-
-  /** The service confirmed `target` as retired. It has one current lifecycle for a principal and admits the next one only
-   *  after a retirement, so an earlier lifecycle of that principal is retired as well. */
-  confirmedLater(target: { id: string; lifecycleUid: string }): void {
-    for (const entry of this.entries.values()) {
-      if (entry.target.id !== target.id || entry.target.lifecycleUid === target.lifecycleUid) continue;
-      entry.replaced = true;
-      if (Number.isFinite(entry.retryAt)) entry.retryAt = Date.now();
-    }
-    this.schedule();
+        : `NEXT: use another name, or, once you know that the process of this lifecycle ended, stop the Manager, delete ${lifecycleUid}${ENDING} in .cotal/seat-records/${this.config.space}, and start it again. `
+          + `Delete ${name}.json there only if its instanceId is ${this.state.managerInstanceId} and its agent.identity.lifecycleUid is ${lifecycleUid}; leave it otherwise.`);
   }
 
   private write(record: PendingRetirement): boolean {
@@ -239,7 +225,6 @@ export class PendingRetirements {
       if (release && !entry.confirmed) {
         entry.answered = false;
         await this.deps.retire(entry.target);
-        if (entry.replaced && this.entries.get(entry.target.lifecycleUid) === entry) this.deps.replaced(entry.target);
       }
     } catch (e) {
       this.answeredWith(e, entry.target);

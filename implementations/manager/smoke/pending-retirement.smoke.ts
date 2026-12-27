@@ -257,6 +257,18 @@ try {
     manager["retirement"].pending.stop();
   }
   {
+    // Two agents of one name whose exits nobody proved. The seat record is that of the second.
+    const computer = new Computer(), [one, two] = [computer.leave("builder", undefined, false), computer.leave("builder", await computer.seed("builder"), false)];
+    computer.answers.set(two, "retired");
+    const manager = computer.manager().loadPending().startPending(), said = logs.length;
+    await pass(5);
+    const steps = logs.slice(said).filter((line) => line.includes("NEXT:"));
+    check("the way out names the lifecycle a seat record must have to be deleted, and only for the confirmed one", steps.length === 1
+      && steps[0]!.includes(`delete ${two}.retirement`) && steps[0]!.includes(`only if its instanceId is ${computer.instanceId} and its agent.identity.lifecycleUid is ${two}; leave it otherwise`) && !steps[0]!.includes(one), steps);
+    check("and all three files stay", computer.files().join() === ["builder.json", `${one}.retirement`, `${two}.retirement`].sort().join(), computer.files());
+    manager["retirement"].pending.stop();
+  }
+  {
     const computer = new Computer(), manager = computer.manager().startPending();
     const { agent, uid } = await computer.run(manager, "builder");
     mkdirSync(join(computer.records, `${uid}.retirement`, "taken"), { recursive: true });
@@ -310,7 +322,7 @@ try {
     await pass(1);
     check("the next Manager finishes them", computer.asked.length === 4 && computer.files().length === 0 && !second["retirement"].hasHold("one") && !second["retirement"].hasHold("two"), computer.files());
   }
-  for (const [title, newerOwner, ends] of [["a newer agent of the same name", owner, true], ["another account's agent with the same name", `u_${"b".repeat(26)}`, false]] as const) {
+  for (const [title, newerOwner] of [["a newer agent of the same name", owner], ["another account's agent with the same name", `u_${"b".repeat(26)}`]] as const) {
     const computer = new Computer(), uid = computer.leave("builder"), newer = await computer.seed("builder", undefined, newerOwner);
     const manager = computer.manager().loadPending(), held = manager["retirement"].hasHold("builder");
     manager.startPending();
@@ -324,8 +336,8 @@ try {
     computer.answers.set(newer, "retired");
     manager["trackStoppedForTest"](newer, newerOwner);
     await pass(5);
-    check(ends ? "the service's confirmation for the newer one ends it, since one name has one current agent there" : "the service's confirmation for another account's agent does not",
-      computer.secrets("builder", newer).every((path) => !existsSync(path)) && (computer.pending(uid) === undefined) === ends && manager["retirement"].hasHold("builder") === !ends, computer.files());
+    check(`nor does the service's confirmation for ${title}`, computer.secrets("builder", newer).every((path) => !existsSync(path)) && computer.pending(newer) === undefined
+      && computer.pending(uid) !== undefined && manager["retirement"].held("builder")?.target.lifecycleUid === uid, computer.files());
     manager["retirement"].pending.stop();
   }
   for (const answer of ["refused", "unconfirmed"] as const) {
@@ -339,15 +351,15 @@ try {
     check("it does not keep the Manager from stopping once the service has answered", waits === 1 && manager["retirement"].pendingCount === 0, waits);
     manager["retirement"].pending.stop();
   }
-  {
-    const computer = new Computer(), [one, two] = [computer.leave("builder"), computer.leave("builder", undefined, true, `u_${"b".repeat(26)}`)];
+  for (const [title, first] of [["the one written down first", 0], ["the one written down last", 1]] as const) {
+    const computer = new Computer(), left = [computer.leave("builder"), computer.leave("builder")], [one, two] = [left[first]!, left[1 - first]!];
     computer.answers.set(one, "retired");
     const manager = computer.manager().loadPending().startPending();
     await pass(2);
-    const held = manager["retirement"].held("builder")?.target.lifecycleUid;
+    const held = manager["retirement"].held("builder")?.target.lifecycleUid, kept = computer.files().join() === `${two}.retirement`;
     computer.answers.set(two, "retired");
     await pass(10);
-    check("two earlier agents of one name hold it until both are retired", held === two && computer.files().length === 0 && !manager["retirement"].hasHold("builder"), { one, two, held });
+    check(`two agents of one name hold it until each has its own answer (${title} gets it first)`, held === two && kept && computer.files().length === 0 && !manager["retirement"].hasHold("builder"), { one, two, held });
     manager["retirement"].pending.stop();
   }
   {

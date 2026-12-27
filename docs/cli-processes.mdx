@@ -171,15 +171,21 @@ the seat again or keeps the name held.
 
 On a user-auth space the manager also writes `.cotal/seat-records/<space>/<lifecycle uid>.retirement`
 when it stops an agent, before that agent's seat record goes. The file names the agent and its
-lifecycle and holds no secret. It goes once the service confirms the retirement, or confirms that of
-a later agent of the same principal, and the agent's process and local grant are gone. Until then the
-manager, and the next one started on that workspace with the same instance ID, tries the retirement
-again. A file that is damaged, not private, or from another manager or account is left as it is, and
+lifecycle and holds no secret. It goes once the service confirms the retirement of that lifecycle and
+the agent's process and local grant are gone. Until then the manager, and the next one started on that
+workspace with the same instance ID, tries the retirement again. A file that is damaged, not private, or from another manager or account is left as it is, and
 the manager logs its path. No seat is taken back from such a file.
 
 A manager that stopped before it could prove an agent's exit leaves both the file and the seat record,
-and the next one can't prove that exit either. The refusal of a same-name spawn then names the two
-files. Make sure that the process ended, delete them and restart the manager.
+and the next one can't prove that exit either. The refusal of a same-name spawn then says so. Use
+another name, or do this once you know that the process of that lifecycle ended:
+
+1. Stop the manager and keep it stopped.
+2. Delete `<lifecycle uid>.retirement`.
+3. Delete `<name>.json` only if its `instanceId` is this manager's and its `agent.identity.lifecycleUid`
+   is that lifecycle. Leave it when it names another one or can't be read: it may be another agent's
+   only record.
+4. Start the manager.
 
 The manager reads seat record versions 1 and 2 and writes only version 1. A version 1 record
 describes a live seat with no permanent agent ID. The static-auth startup and post-resume sweeps
