@@ -131,6 +131,7 @@ export interface PreservationDeps {
   dropInlineSnapshot: (...args: Parameters<Manager["dropInlineSnapshot"]>) => ReturnType<Manager["dropInlineSnapshot"]>;
   dropSeatRecord: (...args: Parameters<Manager["dropSeatRecord"]>) => ReturnType<Manager["dropSeatRecord"]>;
   recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle) => boolean;
+  retirementPending: (lifecycleUid: string) => boolean;
   seatExited: (a: { name: string; lifecycleUid: string }) => void;
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   fileDigest: (...args: Parameters<Manager["fileDigest"]>) => ReturnType<Manager["fileDigest"]>;
@@ -181,6 +182,7 @@ export function preservationDeps(m: Manager): PreservationDeps {
     dropInlineSnapshot: (...args) => m["dropInlineSnapshot"](...args),
     dropSeatRecord: (...args) => m["dropSeatRecord"](...args),
     recordPendingRetirement: (...args) => m["retirement"].pending.record(...args),
+    retirementPending: (lifecycleUid) => m["retirement"].pending.has(lifecycleUid),
     seatExited: (a) => m["retirement"].seatExited(a),
     executionRefusal: (...args) => m["executionRefusal"](...args),
     fileDigest: (...args) => m["fileDigest"](...args),
@@ -899,7 +901,8 @@ export class Preservation {
     for (const name of [...names.slice(start), ...names.slice(0, start)]) {
       try {
         const pointer = readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name);
-        if (!pointer) continue;
+        // A lifecycle whose retirement is pending belongs to that retirement and is not taken back.
+        if (!pointer || this.deps.retirementPending(pointer.lifecycleUid)) continue;
         const key = JSON.stringify([pointer.lifecycleUid, pointer.kind, pointer.id]);
         let attempt = this.releasedAdoptions.get(name);
         if (attempt?.key !== key) {
@@ -1108,7 +1111,8 @@ export class Preservation {
   }
 
   /** Stop a seat whose lifecycle the service refused for good. It is never listed as an agent of this Manager.
-   *  Until its exit is proved both of its records stay, so the next check finds the same seat again. */
+   *  Until its exit is proved both of its records stay, so the next check finds the same seat again. After that
+   *  nothing is left to check. */
   private async endRefusedSeat(a: ManagedAgent, reason: RemoteRetainedAgentRefusalReason): Promise<ReleasedAdoptionOutcome> {
     const unstopped = this.stopHandle(a, true, { kind: "stopped-shutdown" });
     try {
@@ -1122,12 +1126,12 @@ export class Preservation {
     const target = this.parts.seatStop.teardownTarget(a);
     // A revoked lifecycle can still be active at the service. The other reasons say that nothing is left to retire.
     const owed = reason === "revoked";
-    if (owed && !this.deps.recordPendingRetirement(target, true)) return "retry";
-    this.dropSeatRecord(a);
+    // From here the retirement goes on by itself. Only a record whose retirement could not be written down stays.
+    if (!owed || this.deps.recordPendingRetirement(target, true)) this.dropSeatRecord(a);
     this.logSeatReaped(a, { kind: "stopped-shutdown" });
     if (a.launch.source.kind === "inline") this.dropInlineSnapshot(a.name, a.lifecycleUid);
     removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
-    // No record leads back to this lifecycle now, so its local secrets go whatever the service answers.
+    // Nothing starts this lifecycle again, so its local secrets go whatever the service answers.
     const unshredded: CleanupFailure[] = [];
     await this.deps.shredUserSecrets(unshredded, a.secretPaths ?? {});
     const failure = await this.deprovision(target).then(() => undefined, rejectionText);

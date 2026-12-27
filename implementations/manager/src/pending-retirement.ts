@@ -106,15 +106,20 @@ export class PendingRetirements {
   count(retiring: ReadonlyMap<string, RetirementHold>): number {
     const entry = ({ target }: RetirementHold) => this.entries.get(target.lifecycleUid);
     return [...retiring.values()].filter((hold) => !entry(hold)?.confirmed).length
-      + [...this.holds()].filter((hold) => !retiring.has(hold.target.name) && !entry(hold)?.answered).length;
+      + [...this.holds()].filter((hold) => retiring.get(hold.target.name)?.target.lifecycleUid !== hold.target.lifecycleUid && !entry(hold)?.answered).length;
   }
+
+  /** Whether the service confirmed the retirement and only the proof of the exit is missing. */
+  waitsForExit(lifecycleUid: string): boolean { return this.entries.get(lifecycleUid)?.confirmed === true; }
 
   /** The process of a lifecycle written down earlier ended. Its target, and whether its seat record may go now. */
   exitProved(lifecycleUid: string): { target: TeardownTarget; confirmed: boolean; written: boolean } | undefined {
     const entry = this.entries.get(lifecycleUid);
     if (!entry || entry.record.exited) return undefined;
     entry.record.exited = true;
-    return { target: entry.target, confirmed: entry.confirmed === true, written: this.write(entry.record) };
+    const confirmed = this.waitsForExit(lifecycleUid);
+    entry.confirmed = false; // if its file cannot be removed now, the retries ask again and remove it later
+    return { target: entry.target, confirmed, written: this.write(entry.record) };
   }
 
   /** The service confirmed the retirement. While the exit is not proved, everything stays that leads to the process, and
@@ -124,9 +129,9 @@ export class PendingRetirements {
     if (!entry || entry.record.exited) return undefined;
     entry.confirmed = entry.answered = true;
     return `the service retired "${name}", but its process was not proved to have ended, so the name and the records of lifecycle ${lifecycleUid} stay. `
-      + (entry.handle ? "NEXT: end the process; the Manager sees that by itself."
+      + (entry.handle?.waitForExit ? "NEXT: end the process; the Manager sees that by itself."
         : `NEXT: use another name, or, once you know that the process of this lifecycle ended, stop the Manager, delete ${lifecycleUid}${ENDING} in .cotal/seat-records/${this.config.space}, and start it again. `
-          + `Delete ${name}.json there only if its instanceId is ${this.state.managerInstanceId} and its agent.identity.lifecycleUid is ${lifecycleUid}; leave it otherwise.`);
+          + `Delete ${name}.json there only if its instanceId is ${this.state.managerInstanceId} and its agent.identity.lifecycleUid is ${lifecycleUid}, and ${name}.runtime-ref only if its lifecycleUid is that one; leave them otherwise.`);
   }
 
   private write(record: PendingRetirement): boolean {
@@ -167,8 +172,6 @@ export class PendingRetirements {
 
   private resume(record: PendingRetirement): void {
     const { name, owner, actor, lifecycleUid } = record;
-    // The released seat of this lifecycle is taken back or ended first, and its end writes this down again.
-    if (this.releasedSeat(name) === lifecycleUid) return;
     this.add(record, { id: principalKey(owner, actor).key, name, lifecycleUid, userOwner: owner }, 0);
     console.error(`• ${name}: the retirement of an agent stopped earlier (lifecycle ${lifecycleUid}) goes on${record.exited ? "" : "; its process was not proved to have ended"}`);
   }
@@ -221,8 +224,8 @@ export class PendingRetirements {
     const release = this.deps.beginLifecycle();
     try {
       if (release && !entry.record.exited && entry.handle) await exitProof(entry.handle)?.then(() => this.deps.exited(entry.target), () => {});
-      // One that is confirmed waits for its process only.
-      if (release && !entry.confirmed) {
+      // One that is confirmed waits for its process only, and the proof of its exit may have settled it.
+      if (release && !entry.confirmed && this.entries.get(entry.target.lifecycleUid) === entry) {
         entry.answered = false;
         await this.deps.retire(entry.target);
       }

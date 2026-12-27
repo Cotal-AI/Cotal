@@ -170,14 +170,16 @@ same-name spawn or a resume re-drives that teardown with the same recorded refer
 the seat again or keeps the name held.
 
 On a user-auth space the manager also writes `.cotal/seat-records/<space>/<lifecycle uid>.retirement`
-when it stops an agent, before that agent's seat record goes. The file names the agent and its
+when it stops an agent or an agent ends, before that agent's seat record goes. The file names the agent and its
 lifecycle and holds no secret. It goes once the service confirms the retirement of that lifecycle and
 the agent's process and local grant are gone. Until then the manager, and the next one started on that
 workspace with the same instance ID, tries the retirement again. A file that is damaged, not private, or from another manager or account is left as it is, and
-the manager logs its path. No seat is taken back from such a file.
+the manager logs its path. No seat is taken back from such a file, and a released seat isn't taken back
+while the retirement of its lifecycle is pending.
 
 A manager that stopped before it could prove an agent's exit leaves both the file and the seat record,
-and the next one can't prove that exit either. Once the service has confirmed the retirement, the
+and the next one can't prove that exit either. The same happens with a terminal runtime that can't
+report the end of a process. Once the service has confirmed the retirement, the
 refusal of a same-name spawn says that only the exit is missing and names the lifecycle. Use another
 name, or do this when you know that the process of that lifecycle ended. While the refusal says
 anything else, the retirement itself is unfinished: leave the files, since the manager still needs
@@ -188,7 +190,8 @@ them.
 3. Delete `<name>.json` only if its `instanceId` is this manager's and its `agent.identity.lifecycleUid`
    is that lifecycle. Leave it when it names another one or can't be read: it may be another agent's
    only record.
-4. Start the manager.
+4. If there is a `<name>.runtime-ref`, delete it only if its `lifecycleUid` is that lifecycle.
+5. Start the manager.
 
 The manager reads seat record versions 1 and 2 and writes only version 1. A version 1 record
 describes a live seat with no permanent agent ID. The static-auth startup and post-resume sweeps

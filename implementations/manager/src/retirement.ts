@@ -227,8 +227,10 @@ export class Retirement {
   }
 
   /** Re-drive a held name's teardown for a caller that refuses without waiting for it. An attempt
-   *  already in flight is reported by the caller that started it. */
+   *  already in flight is reported by the caller that started it. One the service confirmed has only its
+   *  process left, and nothing to drive. */
   redrive(a: TeardownTarget): void {
+    if (this.pending.waitsForExit(a.lifecycleUid)) return;
     if (this.deprovisioningFlight.has(JSON.stringify([a.name, a.lifecycleUid]))) return;
     void this.deprovision(a).catch((e) => console.error(`deprovision ${a.name} (${a.id}): ${rejectionText(e)}`));
   }

@@ -2191,10 +2191,11 @@ export class Manager {
 
   /** True when a default stop wrote a runtime reference for this exact lifecycle and it is still
    *  there. That file is what a later manager adopts, so a slot free must not remove it before the
-   *  retirement that confirms the lifecycle is gone. */
+   *  retirement that confirms the lifecycle is gone. Once that retirement is pending, a later manager
+   *  goes on with it and adopts no seat of the lifecycle. */
   protected releasedSeatPending(a: { name: string; lifecycleUid: string }): boolean {
     try {
-      return readReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name)?.lifecycleUid === a.lifecycleUid;
+      return !this.retirement.pending.has(a.lifecycleUid) && readReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name)?.lifecycleUid === a.lifecycleUid;
     } catch {
       return false;
     }

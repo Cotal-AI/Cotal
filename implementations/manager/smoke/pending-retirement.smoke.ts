@@ -124,6 +124,10 @@ class Computer {
       name, owner: actorOwner, actor: name, lifecycleUid: uid, exited }), { mode: 0o600 });
     return uid;
   }
+  /** What a Manager's stop leaves beside the seat record of an agent that goes on running. */
+  release(name: string, lifecycleUid: string): void {
+    writeReleasedSeatReference(this.root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "tmux", id: "1" });
+  }
   pending(uid: string): Record<string, unknown> | undefined {
     const path = join(this.records, `${uid}.retirement`);
     return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> : undefined;
@@ -264,7 +268,7 @@ try {
     await pass(5);
     const steps = logs.slice(said).filter((line) => line.includes("NEXT:"));
     check("the way out names the lifecycle a seat record must have to be deleted, and only for the confirmed one", steps.length === 1
-      && steps[0]!.includes(`delete ${two}.retirement`) && steps[0]!.includes(`only if its instanceId is ${computer.instanceId} and its agent.identity.lifecycleUid is ${two}; leave it otherwise`) && !steps[0]!.includes(one), steps);
+      && steps[0]!.includes(`delete ${two}.retirement`) && steps[0]!.includes(`only if its instanceId is ${computer.instanceId} and its agent.identity.lifecycleUid is ${two}, and builder.runtime-ref only if its lifecycleUid is that one; leave them otherwise`) && !steps[0]!.includes(one), steps);
     check("and all three files stay", computer.files().join() === ["builder.json", `${one}.retirement`, `${two}.retirement`].sort().join(), computer.files());
     manager["retirement"].pending.stop();
   }
@@ -383,12 +387,87 @@ try {
       manager["retirement"].pending.stop();
     }
     check("a file of another space, Manager or account, a damaged one and one others can read are left alone and reported", left.length === cases.length, left);
-    rmSync(file, { force: true });
-    writeFileSync(file, JSON.stringify(valid), { mode: 0o600 });
-    writeReleasedSeatReference(computer.root, space, "builder", { version: "cotal-released-seat/v1", lifecycleUid: uid, kind: "tmux", id: "1" });
-    const manager = computer.manager().loadPending().startPending();
+  }
+  {
+    // An earlier Manager released this agent, and this one took it back. The agent ends while the service is away.
+    const computer = new Computer(), first = computer.manager().startPending();
+    const { agent, uid, end } = await computer.run(first, "builder", true);
+    computer.release("builder", uid);
+    end();
+    first["onAgentExit"](agent);
     await pass(1);
-    check("a seat that was released and not ended yet is not retired from its file", computer.asked.length === 0 && !manager["retirement"].hasHold("builder"));
+    check("an agent that was taken back and ends by itself leaves its retirement only", computer.files().join() === `${uid}.retirement` && computer.pending(uid)?.exited === true, computer.files());
+    first["retirement"].pending.stop();
+    const second = computer.manager().loadPending(), held = second["retirement"].hasHold("builder");
+    computer.answer = "retired";
+    second.startPending();
+    await pass(1);
+    check("and the next Manager holds its name and finishes it", held && computer.files().length === 0 && !second["retirement"].hasHold("builder"), computer.files());
+  }
+  for (const exited of [undefined, true, false]) {
+    // The seat an earlier Manager released, alone and with a retirement that is pending for the same agent.
+    const computer = new Computer(), uid = await computer.seed("builder"), manager = computer.manager(), taken: string[] = [];
+    computer.release("builder", uid);
+    if (exited !== undefined) computer.leave("builder", uid, exited);
+    computer.answer = "retired";
+    const before = computer.files().join(), scans = mock.method(preservationOf(manager) as unknown as { adoptReleasedSeat(name: string): Promise<string> }, "adoptReleasedSeat", async (name: string) => { taken.push(name); return "done"; });
+    manager.loadPending().startPending();
+    await pass(5);
+    const held = manager["retirement"].hasHold("builder"), files = computer.files();
+    const [title, right] = exited === undefined ? ["a released seat alone is taken back and not retired", taken.join() === "builder" && computer.asked.length === 0 && !held && files.join() === before]
+      : exited ? ["with a pending retirement it is retired and not taken back, and its records go", taken.length === 0 && computer.asked.length === 1 && !held && files.length === 0]
+      : ["while its exit is not proved the records and the name stay, and it is not taken back either", taken.length === 0 && computer.asked.length === 1 && held && files.join() === before];
+    check(title, right, { taken, asked: computer.asked, held, files });
+    scans.mock.restore();
+    manager["retirement"].pending.stop();
+  }
+  {
+    // The retirement of an earlier agent and that of a newer one with its name, which this Manager stops.
+    const computer = new Computer(), older = computer.leave("builder"), manager = computer.manager().loadPending();
+    const { agent, uid } = await computer.run(manager, "builder", true);
+    computer.stop(manager, agent);
+    await pass(1);
+    const both = manager["retirement"].pendingCount;
+    computer.answers.set(uid, "retired");
+    manager.startPending();
+    await pass(5);
+    check("two agents of one name count as two retirements, and as one when only the process of the newer is left", both === 2 && manager["retirement"].pendingCount === 1 && computer.pending(older) !== undefined, { both, now: manager["retirement"].pendingCount });
+    manager["retirement"].pending.stop();
+  }
+  {
+    // The service confirmed the retirement, and the process still runs when somebody starts an agent of that name.
+    const computer = new Computer(), manager = computer.manager().startPending(), { retirement } = manager as unknown as { retirement: StartedManager["retirement"] };
+    const { agent, uid, end } = await computer.run(manager, "builder", true), file = join(computer.records, `${uid}.retirement`);
+    computer.answer = "retired";
+    computer.stop(manager, agent);
+    await pass(5);
+    const missing = retirement.held("builder")!.lastError;
+    computer.answer = "away";
+    retirement.redrive(retirement.held("builder")!.target);
+    await pass(5);
+    check("a new start of the name asks the service no more, and its refusal still says what is missing", computer.asked.length === 1 && !!missing?.includes("the Manager sees that by itself") && retirement.held("builder")?.lastError === missing, retirement.held("builder")?.lastError);
+    // Then the process ends, and the file cannot be removed at first.
+    rmSync(file);
+    mkdirSync(join(file, "taken"), { recursive: true });
+    end();
+    await pass(60);
+    const stuck = retirement.hasHold("builder") && computer.files().join() === `${uid}.retirement`;
+    rmSync(file, { recursive: true });
+    computer.answer = "retired";
+    await pass(300);
+    check("a file that could not be removed at the exit is removed later", stuck && computer.files().length === 0 && !retirement.hasHold("builder"), { stuck, files: computer.files() });
+    retirement.pending.stop();
+  }
+  {
+    // A runtime that cannot prove an exit.
+    const computer = new Computer(), manager = computer.manager().startPending(), { agent, uid } = await computer.run(manager, "builder", true);
+    const { waitForExit: _wait, ...handle } = agent.handle;
+    agent.handle = handle;
+    computer.answer = "retired";
+    computer.stop(manager, agent);
+    await pass(5);
+    const said = manager["retirement"].held("builder")?.lastError;
+    check("where no exit can be proved, the refusal names the steps for a person", !!said?.includes(`delete ${uid}.retirement`) && !said.includes("by itself"), said);
     manager["retirement"].pending.stop();
   }
   {

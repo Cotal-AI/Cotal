@@ -219,9 +219,10 @@ export class NamesCapacity {
     // terminal must still address before it frees the alias.
     const target = this.parts.seatStop.teardownTarget(a);
     const tearsDown = !a.suppressCleanup && (this.deps.maintenanceActive() || acceptedBeforeFence);
-    // The retirement is written down before the seat's record goes. A released seat's record is the
-    // next manager's only pointer to it, so it stays until the retirement is confirmed. Dropping it
-    // here let a refused retirement leave the lifecycle active with nothing left for that manager to adopt.
+    // The retirement is written down before the seat's record goes, and then it is what the next manager
+    // finds. Where none is written down, a released seat's record is that manager's only pointer to it, so
+    // it stays until the retirement is confirmed. Dropping it here let a refused retirement leave the
+    // lifecycle active with nothing left for that manager to adopt.
     const mayGo = !tearsDown || this.deps.recordPendingRetirement(target, saysExited(a.handle), a.handle);
     if (mayGo && !this.deps.releasedSeatPending(a)) this.deps.dropSeatRecord(a);
     if (a.seatHome) {
