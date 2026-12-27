@@ -58,7 +58,7 @@ export function managerStartupCode(error: unknown, fallback: ManagerStartFailure
 
 export function startupPrerequisiteCode(outcome: string): ManagerStartFailureCode {
   switch (outcome) {
-    case "not-registered": case "not-user-auth": case "unreachable": case "account-mismatch": return "space-unavailable";
+    case "not-registered": case "not-user-auth": case "unreachable": case "account-mismatch": case "unsupported-by-space": return "space-unavailable";
     case "not-signed-in": case "credential-expired": return "sign-in-required";
     case "local-state-error": return "local-state-error";
     default: return "start-failed";

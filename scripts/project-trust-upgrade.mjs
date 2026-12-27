@@ -149,7 +149,7 @@ export function buildStandinClaude(binDir, platform = process.platform) {
       'class Program {',
       '  static string Quote(string arg) {',
       '    if (arg.Length > 0 && arg.IndexOfAny(new char[] { \' \', \'\\t\', \'\\n\', \'\\v\', \'"\' }) < 0) return arg;',
-      '    var sb = new StringBuilder(\'"\');',
+      '    var sb = new StringBuilder("\\"");',
       '    int bs = 0;',
       '    foreach (char c in arg) {',
       '      if (c == \'\\\\\') bs++;',

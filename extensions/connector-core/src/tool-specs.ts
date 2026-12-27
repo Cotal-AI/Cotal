@@ -689,7 +689,7 @@ export function cotalToolSpecs(
           .array(z.string())
           .optional()
           .describe(
-            'The names of agents who must act on this post, for example `mentions: ["reviewer"]`. Only this field counts. Writing @reviewer in the text is not a mention. A mention wakes the agent even in dnd. A mention does not give the post to an agent who may not read the channel; on an authenticated mesh the delivery daemon then sends you a mention notice naming them, so reach them another way. Never mention anyone in thanks or sign-offs.',
+            'The names of agents who must act on this post, for example `mentions: ["reviewer"]`. Only this field counts. Writing @reviewer in the text is not a mention. A mention wakes the agent even in dnd. A mention does not give the post to an agent who may not read the channel; on an authenticated mesh the delivery daemon then sends you a mention notice naming them, so reach them another way. A mention in thanks or a sign-off can start a wake-up loop.',
           ),
       },
       async run(agent, config, { text: msg, channel, mentions }: { text: string; channel?: string; mentions?: string[] }) {
@@ -739,12 +739,16 @@ export function cotalToolSpecs(
           .string()
           .optional()
           .describe(
-            "The id of the peer's message this DM answers. Omit it to answer the peer's oldest unanswered message; when that peer's waiting messages belong to more than one conversation, the DM is refused with their ids.",
+            "The id of the peer's message this DM answers. Several DMs can answer the same message. Omit it to answer the peer's oldest unanswered message; when that peer's waiting messages belong to more than one conversation, the DM is refused with their ids.",
           ),
+        newConversation: z
+          .boolean()
+          .optional()
+          .describe("Set true when this DM answers none of the peer's messages. Those messages keep waiting for an answer. Don't combine it with replyTo."),
       },
-      async run(agent, _config, { to, text: msg, replyTo }: { to: string; text: string; replyTo?: string }) {
+      async run(agent, _config, { to, text: msg, replyTo, newConversation }: { to: string; text: string; replyTo?: string; newConversation?: boolean }) {
         try {
-          const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo });
+          const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo, newConversation });
           const dup = ack.duplicate ? " duplicate publication." : "";
           const who = recipient.name.trim() ? recipient.name : shownParticipant(recipient.name, recipient.id);
           const unrostered = recipientStatusAtSend === "unrostered"
@@ -783,7 +787,7 @@ export function cotalToolSpecs(
       name: "cotal_channel_info",
       title: "Cotal: what a channel is for",
       description:
-        "Read a channel's purpose and notes before you first post there.",
+        "Read a channel's purpose and notes.",
       schema: {
         channel: z.string().describe("The channel to look up (e.g. review)."),
       },
@@ -804,7 +808,7 @@ export function cotalToolSpecs(
       name: "cotal_channels",
       title: "Cotal: list channels",
       description:
-        "List the channels you are on or may join, with each one's purpose. Check here before making a new channel, and follow the names the space already uses.",
+        "List the channels you are on or may join, with each one's purpose.",
       schema: {
         filter: z.string().optional().describe("Only channels whose name contains this text (case-insensitive)."),
         all: z.boolean().optional().describe("Also list agents' event channels and channels outside your read ACL."),
@@ -924,8 +928,8 @@ export function cotalToolSpecs(
       name: "cotal_join",
       title: "Cotal: join a channel",
       description:
-        "Join a channel to see its posts. If the channel replays history, you also get its recent posts as catch-up. Join the channel of every task you are part of. You can join only channels your read permission covers. " +
-        "A pattern follows a whole family of channels: review.> covers every channel under review, including ones opened later, but not review itself, and review.* covers one level. Follow a family only if that is your job, because every post in it reaches you. " +
+        "Join a channel to see its posts. If the channel replays history, you also get its recent posts as catch-up. You can join only channels your read permission covers. " +
+        "A pattern follows a whole family of channels: review.> covers every channel under review, including ones opened later, but not review itself, and review.* covers one level. Every post in the family reaches you. " +
         "Under a family such as review.>, posts on its durable channels are kept for you while you are offline, from the join on, and its live channels reach you only while you are connected. " +
         "A pattern with * or the root > is followed live only: posts sent while you are offline are not kept for you. Join a channel by its full name when you must not miss a post.",
       schema: {
@@ -981,7 +985,7 @@ export function cotalToolSpecs(
       name: "cotal_leave",
       title: "Cotal: leave a channel",
       description:
-        "Leave a channel when you are done with its task. You stay reachable by DM and anycast. Posts already waiting from it stop entering your turns and stay readable with cotal_inbox; a mention of you still does.",
+        "Leave a channel or family you joined. A post there can still reach you when it mentions you or when another family you follow covers the channel. You stay reachable by DM and anycast. Posts already waiting from it stop entering your turns and stay readable with cotal_inbox; a mention of you still does.",
       schema: {
         channel: z.string().describe("The channel or family to leave."),
       },

@@ -1,5 +1,30 @@
 # @cotal-ai/workspace
 
+## 0.237.0
+
+### Minor Changes
+
+- 91197f6: `cotal spawn` in a terminal now runs the Claude Code inside the Claude desktop app, or the Codex inside the ChatGPT desktop app, when no command is installed. `cotal up -f` starts such agents too, and `cotal status` counts the program as there. An installed command always comes first. On Windows, the ChatGPT app isn't used.
+
+### Patch Changes
+
+- d2c72bd: `cotal library --help` and `cotal agent selection --help` show examples, like every other command.
+- e910333: Changing an agent's skills handles five small cases better:
+  
+  - A skill you choose and take off again before the agent could take it is no longer reported as still listed when the program has a skill of its own by that name.
+  - A change of a Claude Code agent's skills that Claude Code confirmed is no longer reported as failed when the folder of the earlier set cannot be removed, for example because a program on Windows has it open.
+  - An agent gets the templates of its Operating Model also when the guidance file of its role is blank.
+  - When you take the persona and the limits of a Hermes agent away, the profile it keeps for a continued conversation no longer holds the old text in `SOUL.md`.
+  - A skill package whose `plugin.json` has `"displayName": null` is refused, as it is for any other value that is not text.
+- 039c4e5: The check of a skill package refuses three more cases. A skill may not name `allowed-tools`, `hooks` or `mcpServers` in another spelling, such as `Allowed-Tools`. A `plugin.json` whose `extensions`, or `ai.cotal` in it, is not an object is refused; it was ignored. The library no longer takes a changed package under a version it already holds when the stored copy of that version is damaged.
+- Updated dependencies [e7b2833]
+- Updated dependencies [fbc869c]
+- Updated dependencies [760c568]
+- Updated dependencies [e910333]
+- Updated dependencies [039c4e5]
+  - @cotal-ai/core@0.237.0
+  - @cotal-ai/owner-session@0.237.0
+
 ## 0.236.1
 
 ### Patch Changes

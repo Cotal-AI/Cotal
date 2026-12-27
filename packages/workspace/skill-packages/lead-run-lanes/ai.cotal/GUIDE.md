@@ -61,8 +61,8 @@ Leading a lane gives no access. If a step needs a right that nobody has, ask the
   recommend. The orchestrator goes to the person only for a real decision.
 - **One request, not several.** Send it again only when something has changed.
 - **Everything else continues.** One blocked lane does not stop the others.
-- **No answer:** silence does not prove that nothing happened. Find out before you give the work to
-  someone else.
+- **No answer:** silence does not prove that nothing happened. Find out what was done before you give
+  the work to someone else.
 
 ## Finished
 

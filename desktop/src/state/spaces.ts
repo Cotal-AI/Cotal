@@ -44,6 +44,8 @@ const START_SEEN_MS = 5_000;
 const LATE_MS = 5_000;
 const ADDED_ANYWAY = "It was turned on before Cancel reached it. Turn it off if you don't want it on this computer.";
 const UNREADABLE = "Some of your spaces couldn't be read on this computer, so there may be more than these.";
+/** Whether a row has a button for what is wrong with it, which starting it again or looking again isn't. */
+const helps = ({ fix }: SpaceRow): boolean => fix !== undefined && fix.action !== "start" && fix.action !== "check";
 export const spaceKey = (space: string): string => `space:${space}`;
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */
@@ -126,6 +128,12 @@ export class Spaces extends Store<SpacesState> {
   private now(space: string): SpaceRow | undefined {
     const { status } = this.service.get();
     return status && this.rows(status).find(row => row.space === space);
+  }
+
+  /** The same without what runs in this window. */
+  private stands(space: string): SpaceRow | undefined {
+    const { status } = this.service.get();
+    return status && spaceRows(status, this.get().catalog).find(row => row.space === space);
   }
 
   /** The service said how things stand. An add is over once its space is used here, a removal once nothing of the space is left, and a
@@ -230,8 +238,14 @@ export class Spaces extends Store<SpacesState> {
         if (now?.group === "using" && matches(this.target(now), target)) this.used(space); else this.unseen("add", row, target);
       } catch (error) {
         if (signal.aborted && (on.sent || uncertain(error))) return await this.cancelled(row, target);
-        await this.service.read();
+        const read = await this.service.read();
         if (uncertain(error)) this.unseen("add", row, target);
+        else {
+          // It is on here and can't run yet. Its row says why and has the button for that, so nothing says it a second time. A status from before
+          // proves none of that.
+          const now = read ? this.stands(space) : undefined;
+          if (now?.group === "using" && helps(now) && matches(this.target(now), target)) return;
+        }
         throw error;
       }
     });
@@ -387,8 +401,8 @@ export class Spaces extends Store<SpacesState> {
       if (runs({ state })) return;
       // As the service sees it now, without what runs in this window: it was turned off meanwhile or is on its way out, or the row has a button
       // of its own, as for most of what can be missing. What an earlier status said doesn't hide why it didn't start.
-      const now = status && spaceRows(status, this.get().catalog).find(item => item.space === space), fix = now?.fix;
-      if (status && now?.group !== "using" || fix && fix.action !== "start" && fix.action !== "check") return;
+      const now = status && this.stands(space);
+      if (status && now?.group !== "using" || now && helps(now)) return;
       throw startupFailure === "sign-in-required" ? new DaemonRefusal("NOT_SIGNED_IN", "This computer is not signed in.") : new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? reason : "");
     });
   }

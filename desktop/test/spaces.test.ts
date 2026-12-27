@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { otherSpaceMessage } from "../../bin/daemon/account-state.ts";
 import { accountsHere, spaceRows, type SpaceRow } from "../src/space-rows.ts";
 import { account, agent, CLOUD, connected, host, listed, Lost, nothingSetUp, refused, seats, settle, silent, started, stoppedByYou, working, NOW, type Stage } from "./stage.ts";
 
@@ -273,6 +274,41 @@ test("a refused add stays on its own row with its reason, and Try again asks aga
   assert.equal(it.sent("setup").length, 2);
 });
 
+test("an add that failed is said once: on the row where that has the button for it, and beside it otherwise", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  for (const [name, more, failed, says] of [
+    ["the agent app connections couldn't be set up", { state: "refused", startupFailure: "connector-setup-failed" }, undefined, ["Cotal couldn't set up the connections to your agent apps.", "Set up agent apps again"]],
+    ["it needs a sign-in", { state: "refused", startupFailure: "sign-in-required" }, undefined, ["Sign in again to use this space.", "Sign in"]],
+    ["it stopped, and only trying again helps", { state: "stopped" }, "failed", ["Stopped. Choose Try again to connect it.", "Try again"]],
+  ] as const) {
+    it.status = working();
+    await it.app.service.read();
+    it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, ...more })] }); return refused("DEPENDENCY_UNAVAILABLE", { message: "The background service refused this request." }); };
+    await spaces.add(row(it, "launch"));
+    assert.deepEqual([it.state("space:launch"), row(it, "launch").group, row(it, "launch").text, row(it, "launch").fix?.label], [failed, "using", ...says], name);
+    operations.dismiss("space:launch");
+  }
+});
+
+test("an add that failed says so where nobody can say how the space stands now", async context => {
+  const it = await open(context);
+  it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, state: "refused", startupFailure: "connector-setup-failed" })] });
+  await it.app.service.read();
+  assert.equal(row(it, "launch").fix?.label, "Set up agent apps again");
+  it.replies.setup = () => { it.status = silent(); return refused("DEPENDENCY_UNAVAILABLE", { message: "The background service refused this request." }); };
+  await it.app.spaces.add(row(it, "launch"));
+  assert.deepEqual([it.app.service.get().phase, it.state("space:launch")], ["silent", "failed"], "what the row said before proves nothing");
+});
+
+test("a row says what its start waits for before the agent host itself runs", async context => {
+  const it = await open(context);
+  for (const [kind, text] of [["connectors", "Connecting. Setting up your agent apps…"], ["program", "Connecting. Getting Cotal ready for your agents. This takes longer the first time…"]] as const) {
+    it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { state: "starting", connectors: undefined, startupPhase: { kind, startedAt: new Date(NOW).toISOString() } })] });
+    await it.app.service.read();
+    assert.deepEqual([row(it, "launch").word, row(it, "launch").text], ["Reconnecting", text], kind);
+  }
+});
+
 test("a computer without any agent app is connected all the same", async context => {
   const it = await open(context);
   it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { connectors: [] })] }); return { launchReady: false }; };
@@ -444,6 +480,16 @@ for (const [name, space, before, after, text] of [
   it.replies["manager-start"] = () => { it.status = after; return { space, state: "stopped", restarts: 0 }; };
   await it.app.spaces.start(row(it, space));
   assert.deepEqual([it.sent("manager-start").length, it.state(`space:${space}`), it.app.home.get().rows.find(item => item.space === space)?.text], [1, undefined, text]);
+});
+
+test("a start in a space that is another one now ends in Turn off, and not in a failure", async context => {
+  const ended = { state: "refused", hostingIntent: true }, it = await open(context, working({ managers: [host("acme", ended)] }));
+  it.replies["manager-start"] = () => {
+    it.status = working({ account: account([connected("acme", { observed: "refused", lastRefusal: "account-mismatch" })]), managers: [host("acme", ended)] });
+    return { space: "acme", ...ended, reason: "This space isn't the one that this computer knew before." };
+  };
+  await it.app.spaces.start(row(it, "acme"));
+  assert.deepEqual([it.sent("manager-start").length, it.state("space:acme"), row(it, "acme").fix?.label], [1, undefined, "Turn off"]);
 });
 
 test("a start that was refused keeps its reason when the service doesn't answer afterwards", async context => {
@@ -741,6 +787,19 @@ test("the button of a space that answers as another one than before turns it off
     await spaces.fix(row(it, "acme"));
     assert.deepEqual([spaces.get().questions.acme?.kind, it.sent("service-disconnect-review").length], ["remove", index + 1], JSON.stringify(more));
     spaces.keep("acme");
+  }
+  assert.deepEqual([it.sent("manager-start"), it.sent("setup"), it.sent("service-disconnect")], [[], [], []]);
+});
+
+test("where no account lists such a space on this computer, its agent host says it, and the button does the same", async context => {
+  const it = await open(context), { spaces } = it.app;
+  it.replies["service-disconnect-review"] = { ...review("writer"), space: "mine" };
+  for (const [index, code] of (["account-mismatch", "unsupported-by-space"] as const).entries()) {
+    await it.say(unlisted({ state: "refused", hostingIntent: true, startupFailure: "space-unavailable", lastRefusal: otherSpaceMessage(code) }));
+    assert.deepEqual([row(it, "mine").word, row(it, "mine").fix?.label], ["Needs you", "Turn off"], code);
+    await spaces.fix(row(it, "mine"));
+    assert.deepEqual([spaces.get().questions.mine?.kind, it.sent("service-disconnect-review").length], ["remove", index + 1], code);
+    spaces.keep("mine");
   }
   assert.deepEqual([it.sent("manager-start"), it.sent("setup"), it.sent("service-disconnect")], [[], [], []]);
 });

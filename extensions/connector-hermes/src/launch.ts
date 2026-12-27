@@ -168,9 +168,11 @@ export function setupProfile(
 
   // Persona → SOUL.md (Hermes' identity file) — the one place a system prompt can be set, with the
   // shared briefing after it, which carries the owner's standing guidance. Without either, the
-  // default SOUL stays.
+  // default SOUL stays, and one that an earlier launch of a kept profile wrote here goes.
+  const soul = join(home, "SOUL.md");
   if (opts.persona || opts.config.guidance)
-    writeFileSync(join(home, "SOUL.md"), `${[opts.persona?.trim(), briefing(opts.config, "hermes")].filter(Boolean).join("\n\n")}\n`);
+    writeFileSync(soul, `${[opts.persona?.trim(), briefing(opts.config, "hermes")].filter(Boolean).join("\n\n")}\n`);
+  else if (existsSync(soul) && /^You are connected to the Cotal mesh as "/m.test(readFileSync(soul, "utf8"))) rmSync(soul);
 }
 
 /** The launch's variant (`COTAL_VARIANT`) as the reasoning effort the managed profile sets, or

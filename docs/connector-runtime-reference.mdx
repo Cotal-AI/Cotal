@@ -126,12 +126,17 @@ An open mesh session recreates its own durable when it rebinds.
 
 ## Reply correlation
 
-A DM's explicit `replyTo` must name a message from that peer that is still waiting for an answer.
+A DM's explicit `replyTo` must name a message from that peer that this session received.
+Several DMs can name the same message, for example a first word, progress and the result.
+The session remembers the last 1,024 messages that wait for no answer: those it already answered, and answers to its own questions.
+Answering one again counts as its latest use.
 The explicit argument takes precedence over a message bound to the current tool call.
 Without an explicit argument, the bound message takes precedence.
 Otherwise the runtime selects the peer's oldest unanswered message without a reply already in flight, only when all of that peer's
 waiting messages belong to one conversation, identified by `contextId`.
 Several waiting conversations cause a refusal that lists the message IDs to choose from.
+A DM with `newConversation: true` answers none of them, and they keep waiting.
+It cannot be combined with `replyTo`, and it also leaves a message bound to the current tool call unanswered.
 
 The reply names its question in `replyTo` and copies the asker's `contextId`.
 A question counts as answered only after publication succeeds.

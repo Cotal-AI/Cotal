@@ -137,8 +137,8 @@ function viewOf(selection: AgentSelection, lookup: PackageLookup, pathOf = store
 function guidanceOf(selection: AgentSelection, lookup: PackageLookup): string | undefined {
   const text = standingGuidance(selection, lookup, (pin, path) => readFileSync(join(storedPackageDir(pin), ...path.split("/")), "utf8"));
   const templates = selection.operatingModel && lookup(selection.operatingModel)?.operatingModel?.templates;
-  if (!text || !templates?.length) return text;
-  return `${text}\n\nTemplates for this way of working: ${templates.map((path) => join(storedPackageDir(selection.operatingModel!), ...path.split("/"))).join(", ")}`;
+  if (!templates?.length) return text;
+  return `${text === undefined ? "" : `${text}\n\n`}Templates for this way of working: ${templates.map((path) => join(storedPackageDir(selection.operatingModel!), ...path.split("/"))).join(", ")}`;
 }
 
 const guided = ({ operatingModel, limits }: AgentSelection): boolean => operatingModel !== null || limits.length > 0;

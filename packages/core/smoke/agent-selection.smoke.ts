@@ -68,6 +68,7 @@ const { checksum, version } = example.pin;
 refuse("nothing-to-change", withModel, { operatingModel: { role: "writer", checksum, version, package: "example" } });
 assert.deepEqual(selectedSkills(withModel.selection, lookup).map(({ skill }) => skill.name), ["another", "write-copy", "check-copy"]);
 assert.equal(standingGuidance(withModel.selection, lookup, () => "Ask {{lead}} for {{count}} reviews."), "Ask Ada for 2 reviews.\n\nLimits set for you:\n- Ask first");
+assert.equal(standingGuidance(withModel.selection, lookup, () => " \n"), "Limits set for you:\n- Ask first");
 const leftover = apply(withModel, { values: { style: "casual" }, choices: { style: "formal" } });
 assert.equal(standingGuidance(leftover.selection, lookup, () => "Write in {{style}} language."), "Write in formal language.\n\nLimits set for you:\n- Ask first");
 assert.equal(standingGuidance(apply(withModel, { operatingModel: null }).selection, lookup, () => ""), "Limits set for you:\n- Ask first");

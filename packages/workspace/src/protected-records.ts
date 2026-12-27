@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireLock, ensureDirNoSymlink, hardenPrivate, mkSecretDir, realDirNoSymlink, writeSecretFileAtomic } from "@cotal-ai/core";
+import { keepPrivateDir } from "./private-dir.js";
 import { CommandFailure, isCommandFailure } from "./output.js";
 import type { ProtectedLinkChecks } from "./protected-link-write.js";
 import { homeCotalDir } from "./cotal-home.js";
@@ -56,7 +57,7 @@ function privateDirectoryGap(path: string, stat: Stats): { reason: string; remed
  *  Windows keeps its access-list model, so only POSIX checks. */
 export function prepareCotalHomeForWrite(): void {
   const home = assertCotalHomeWriteProtection();
-  mkSecretDir(home);
+  keepPrivateDir(home);
 }
 
 /** Verify the Cotal home path for a write without creating or tightening any directory. */

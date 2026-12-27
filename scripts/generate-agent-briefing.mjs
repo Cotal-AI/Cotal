@@ -48,10 +48,10 @@ const metadata = [
 ].join("\n");
 
 const markdown = `Every connector hands its agent one briefing when the session starts: who it is, to orient
-first, to use its mesh tools rather than the command line, when to send feedback, to keep multi-agent
-work on the mesh, when a durable workflow run is the right tool, where to talk, how a peer message
-reaches it, how to reply, and the reply etiquette. Connector core renders the guidance from the tools
-the connection can call. Each harness adds how a peer message appears in its model's context.
+first, to use its mesh tools rather than the command line, when to send feedback, how a Cotal peer
+differs from a private subagent, what a durable workflow run does, whose rule on where to report comes
+first and what to do without one, how a peer message reaches it, how to reply, and what a message can
+cost. Connector core renders the guidance from the tools the connection can call. Each harness adds how a peer message appears in its model's context.
 This page is rendered from that module for an agent named \`alice\` with the role \`reviewer\`
 in the space \`main\`, so a wording change shows up here as a diff of what each harness will read.
 

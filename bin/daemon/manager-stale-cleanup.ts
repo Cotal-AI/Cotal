@@ -73,6 +73,10 @@ export async function removeStaleManagerRegistration(stale: StaleCleanup, deps: 
   return { state: "kept", reason: reason[result.condition] ?? "unconfirmed", message: `The space did not confirm removing the old registration in ${stale.space}, so Cotal left it as it was.` };
 }
 
+/** The old registration is gone, and what comes after it didn't work out. */
+export const afterRemovalUnfinished = (space: string, left: AfterRemoval, detail: string): StaleCleanupOutcome => ({ state: "removed-unfinished", left, detail,
+  message: `The old registration in ${space} was removed, but ${left === "start" ? "the agent host didn't start again. Try again to start it." : "disconnecting the space from this computer didn't finish. Try again to finish it."}` });
+
 export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleCleanupOutcome> {
   // Read the intent before anything else: a disconnected space must not be started again.
   const intended = deps.intended();
@@ -80,8 +84,7 @@ export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleC
   if (!stale || stale.recorded === stale.current) return { state: "kept", message: "Nothing needed to change." };
   const removal = await removeStaleManagerRegistration(stale, deps);
   if (removal.state === "removed") {
-    const unfinished = (left: AfterRemoval, error: unknown): StaleCleanupOutcome => ({ state: "removed-unfinished", left, detail: error instanceof Error ? error.message : String(error),
-      message: `The old registration in ${stale.space} was removed, but ${left === "start" ? "the agent host didn't start again. Try again to start it." : "disconnecting the space from this computer didn't finish. Try again to finish it."}` });
+    const unfinished = (left: AfterRemoval, error: unknown) => afterRemovalUnfinished(stale.space, left, error instanceof Error ? error.message : String(error));
     // A disconnect that ran during the request withdrew the intent too.
     if (!intended || !deps.intended()) {
       try { await deps.finishDisconnect(); }

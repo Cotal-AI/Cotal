@@ -110,6 +110,7 @@ export const ROW_COPY = {
   systemSilent: "This computer took too long to start it.",
   silent: "This space hasn't answered for a while.",
   stopped: "Stopped. Choose Try again to connect it.",
+  savedUnusable: "Cotal can't use what this computer saved about this space.",
   signIn: "Sign in again to use this space.",
   spaceAccessUnconfirmed: "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.",
   spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.",
@@ -117,6 +118,7 @@ export const ROW_COPY = {
   removeStopFailed: "Couldn't turn this space off.",
   oldRegistration: "An old registration of this computer is still in this space. Turn the space off to clear it.",
   otherSpace: "This space isn't the one that this computer knew before. If its owner set it up again, turn it off, then on again.",
+  unnamedSpace: "This space doesn't say whether it is still the one that this computer knew before. To use it as it is now, turn it off, then on again.",
   notSaved: "This space won't connect by itself after a restart, because Cotal couldn't save that.",
   updatingConnected: "Cotal is updating. This space is connected.",
   updatingSpace: "Cotal is updating this space. It connects again by itself.",
@@ -139,6 +141,7 @@ const CONNECTING: Record<string, string> = {
   joining: "Almost there…",
   resuming: "Picking up earlier work…",
   apps: "Setting up your agent apps…",
+  program: "Getting Cotal ready for your agents. This takes longer the first time…",
 };
 /** How far a space is with connecting. Where its part can be counted, it says how much of it is done. `again` is a start after one that failed. */
 export function connectingCopy(step?: unknown, done?: unknown, total?: unknown, again = false): string {
