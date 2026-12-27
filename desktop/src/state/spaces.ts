@@ -29,8 +29,9 @@ export interface SpacesState {
   readonly partial?: boolean;
   /** How many times the accounts are being asked for their lists now. */
   readonly asking: number;
-  /** The accounts that were asked the last time, where every one of them gave its list. An account that isn't among them may have spaces. */
-  readonly answered: readonly string[];
+  /** The accounts that were asked the last time, where every one of them gave its list. An account that isn't among them may have spaces.
+   *  Unset until the first time has ended. */
+  readonly answered?: readonly string[];
   /** What the last refresh could not do. */
   readonly notice: string;
   readonly questions: Readonly<Record<string, SpaceQuestion>>;
@@ -67,7 +68,7 @@ export class Spaces extends Store<SpacesState> {
   settled: (space: string) => void = () => {};
 
   constructor(private readonly app: Context, private readonly service: Service, private readonly approvals: Approvals, private readonly fixes: Fixes) {
-    super({ catalog: [], names: {}, loaded: false, asking: 0, answered: [], notice: "", questions: {}, notes: {}, attempts: {} });
+    super({ catalog: [], names: {}, loaded: false, asking: 0, notice: "", questions: {}, notes: {}, attempts: {} });
     service.subscribe(() => this.follow());
   }
 
@@ -75,10 +76,11 @@ export class Spaces extends Store<SpacesState> {
 
   /** What it means that no space is listed. Only lists that were read in full, after every account gave its own, say that there is none. */
   empty(): "none" | "unread" | "reading" {
-    const { loaded, partial, asking, answered } = this.get(), signedIn = this.signedIn();
-    // One that nobody asked yet is asked right away, unless its host is away.
-    if (asking || this.service.get().phase === "ready" && signedIn.some(account => !isAway(account) && !this.polled.has(nameOf(account)))) return "reading";
-    return loaded && !partial && signedIn.length && signedIn.every(account => answered.includes(nameOf(account))) ? "none" : "unread";
+    const { loaded, unread, partial, asking, answered } = this.get(), signedIn = this.signedIn(), ready = this.service.get().phase === "ready";
+    // Once the service answers, every account is asked, and later each one that nobody asked yet while its host can be reached.
+    const comes = ready ? !answered || signedIn.some(account => !isAway(account) && !this.polled.has(nameOf(account))) : !answered && !unread && !partial;
+    if (asking || comes) return "reading";
+    return loaded && !partial && signedIn.length && signedIn.every(account => answered?.includes(nameOf(account))) ? "none" : "unread";
   }
 
   private signedIn(): ComputerAccount[] { return accountsOf(this.service.get().status).filter(holdsSignIn); }

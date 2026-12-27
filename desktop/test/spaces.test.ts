@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { otherSpaceMessage } from "../../bin/daemon/account-state.ts";
 import { accountsHere, spaceRows, type SpaceRow } from "../src/space-rows.ts";
-import { account, agent, CLOUD, connected, host, listed, Lost, nothingSetUp, refused, seats, settle, silent, started, stoppedByYou, working, NOW, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, connected, host, listed, Lost, nothingSetUp, refused, seats, settle, silent, stage, started, stoppedByYou, working, NOW, type Stage } from "./stage.ts";
 
 /** What setup says right before it switches a space on. */
 const CONNECTING = { event: "setup-progress", progress: { step: "connect", outcome: "", detail: "" } } as const;
@@ -962,6 +962,27 @@ test("the accounts are asked again each time a host is back, and never while it 
   await it.say(away());
   await it.say(working());
   assert.equal(refreshes(it), 5, "a list that it gave may have changed meanwhile");
+});
+
+test("until the accounts were asked for the first time the spaces are being read, also where the host is away", async context => {
+  for (const [saved, more] of [[{ spaces: [] }, AWAY], [refused("UNREACHABLE"), AWAY], [{ spaces: [], unreadable: 1 }, AWAY], [refused("UNREACHABLE"), {}]] as const) {
+    context.mock.timers.reset();
+    const it = stage(context, holding(account([], more))), { spaces, service } = it.app, shown = new Set<string>(), look = () => shown.add(spaces.empty());
+    spaces.subscribe(look);
+    service.subscribe(look);
+    it.replies.spaces = undefined;
+    void it.app.start();
+    await settle();
+    assert.deepEqual([service.get().phase, it.sent("spaces")], ["ready", [{ op: "spaces", refresh: false }]]);
+    look();
+    it.last("spaces").answer(saved);
+    await settle();
+    look();
+    assert.deepEqual([refreshes(it), [...shown]], [1, ["reading"]]);
+    it.last("spaces").answer(unheard);
+    await settle();
+    assert.equal(spaces.empty(), "unread");
+  }
 });
 
 test("an account whose host was away when the window opened is asked once it is back", async context => {
