@@ -92,8 +92,9 @@ async function offline(): Promise<void> {
 
 function unansweredSwitch(): void {
   const id = `work-${"1".repeat(32)}`;
-  const silent = { program: "/bin/false", systemctl: "/bin/false", env: {} };
-  assert.throws(() => prepareWorkScope(silent, root, id, { command: "/bin/true", args: [] }), /systemd-run did not answer/);
+  for (const program of ["/bin/false", "/bin/true"]) { // no answer, and an empty one
+    assert.throws(() => prepareWorkScope({ program, systemctl: "/bin/false", env: {} }, root, id, { command: "/bin/true", args: [] }), /systemd-run did not answer/);
+  }
   assert.equal(existsSync(join(root, "work-closure", id)), false);
   assert.equal(hasWorkScope(root, id), false);
   pass("a launch is refused, and its number stays free, when it is unknown whether the command would be changed");

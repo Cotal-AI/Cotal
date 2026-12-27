@@ -154,7 +154,7 @@ export function reserveWorkScope(root: string, id: string): void {
  *  while a Manager runs. */
 function literalSwitch(runner: WorkScopeRunner): string[] {
   const help = commandOutput(runner.program, ["--help"], runner.env);
-  if (help === undefined) throw new Error("systemd-run did not answer, so it is unknown whether it would change the launch command");
+  if (!help?.includes("--scope")) throw new Error("systemd-run did not answer, so it is unknown whether it would change the launch command");
   return help.includes("--expand-environment=") ? ["--expand-environment=no"] : [];
 }
 
