@@ -10,8 +10,8 @@ checks lanes. A lead checks the parts of one lane.
 
 ## Steps
 
-1. **Open the record** of each lane or part you are directly responsible for and whose check is due. Read
-   what was agreed. If the owner, the last evidence or the next check is missing, fill it in there. Do
+1. **Open the record** of each lane or part you are directly responsible for and whose check is due. A
+   review you asked for counts as such a part. Read what was agreed. If the owner, the last evidence or the next check is missing, fill it in there. Do
    not start a second list.
 2. **Look at the real state:** the run, the work itself, the latest result. Compare it with the last
    entry.

@@ -11,7 +11,8 @@ not a veto. It is a question that needs an open answer.
 ## Steps
 
 1. **Wait for the final result.** It says "accepted" or lists problems, and it names the version. Silence
-   or a stopped reviewer is not a result, and it does not mean "no problems".
+   or a stopped reviewer is not a result, and it does not mean "no problems". If the reviewer stopped, send
+   the same request to a new one.
 2. **For each problem, choose one of three ways:**
 
    | Way | How |
