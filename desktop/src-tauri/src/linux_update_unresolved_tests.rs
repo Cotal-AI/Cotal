@@ -156,6 +156,26 @@ fn control_a_proven_install_is_not_unresolved() {
     assert_eq!(unresolved(&view), None);
 }
 
+#[test]
+fn matching_pointers_wait_for_the_ended_install_record() {
+    let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
+    let state = state();
+    let file = format!("runs/{U}.json");
+    put(&state, &file, &running(U, 2000, "install"));
+    put(&state, "last-install.json", &pointer(U));
+    put(&state, "last-installed.json", &pointer(U));
+    let active = read_view(&state.0, WINDOW, || true, || false, |_| answer("activating", U));
+    assert_eq!((active.phase, unresolved(&active)), ("installing", None));
+    assert!(crate::linux_update_read::read_applied(&state.0).unwrap().is_none());
+    let stopped = view(&state);
+    assert_eq!((stopped.phase, unresolved(&stopped)), ("unconfirmed", Some(true)));
+    let ended = read_view(&state.0, WINDOW, || true, || false, |_| {
+        put(&state, &file, &proven(U, 2000));
+        answer("inactive", U)
+    });
+    assert_eq!((ended.phase, unresolved(&ended)), ("current", None));
+}
+
 /// The worker pauses when either pointer file does not read as one pointer (a symlink, malformed or not a file), and only the
 /// administrator's install passes, so the window offers it. A pointer that reads but names a missing run is the landed reader
 /// tests' unreadable result and is not touched here. Controls: equal readable pointers, and a pending install still running.

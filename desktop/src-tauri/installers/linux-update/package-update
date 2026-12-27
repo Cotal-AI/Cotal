@@ -120,14 +120,20 @@ prune_runs() {
   done < <(printf '%s\n' "${ended[@]}" | LC_ALL=C sort -r | tail -n +33)
 }
 
-# Installs pause while last-install names an install that last-installed does not: only a pointer proves an install, so
-# nothing says whether it finished. A pointer that does not read is unresolved too. Only an administrator's verified install,
-# which writes both pointers, resolves it; nothing is repaired from history.
+# An attempted install is committed only when both pointers name its ended installed record. Missing or damaged proof leaves
+# the attempt unresolved. Never recover proof from a run the pointers do not name.
 unresolved() {
-  local install installed
+  local install installed path text
   install=$(pointed_run last-install.json) || return 0
   installed=$(pointed_run last-installed.json) || return 0
-  [[ -n $install && $install != "$installed" ]]
+  [[ -n $install ]] || return 1
+  [[ $install == "$installed" ]] || return 0
+  path=$state/runs/$install.json
+  [[ -f $path && ! -L $path ]] || return 0
+  text=$(head -c 4097 -- "$path" 2>/dev/null) || return 0
+  local proof='^\{"kind":"cotal-linux-package-update-run","schema":1,"run":"'"$install"'","mode":"(scheduled|install|admin-install)","started":[0-9]+,"state":"ended","stage":"install","outcome":"installed","code":null,"changed":"yes","installedBefore":"[0-9]+\.[0-9]+\.[0-9]+","candidate":"([0-9]+\.[0-9]+\.[0-9]+)","installedAfter":"([0-9]+\.[0-9]+\.[0-9]+)","resolvedBy":null,"ended":[0-9]+\}$'
+  if (( ${#text} <= 4096 )) && [[ $text =~ $proof && ${BASH_REMATCH[2]} == "${BASH_REMATCH[3]}" ]]; then return 1; fi
+  return 0
 }
 install_units=(scheduled install admin-install)
 # 0 live, 1 idle, 2 unknown. Only an exact, non-empty invocation match identifies this run.
@@ -622,7 +628,7 @@ failure=network
 case $kind in deb) install_deb ;; rpm) install_rpm ;; esac
 receipt installed
 after=$target
-record ended installed '' yes
 pointer last-installed.json
+record ended installed '' yes
 cp -- "$state/receipt.json" "$state/applied.new"
 mv -fT -- "$state/applied.new" "$state/applied.json"

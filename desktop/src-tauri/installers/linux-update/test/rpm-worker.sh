@@ -76,6 +76,7 @@ ln -s dnf5 /usr/sbin/dnf
 
 prior=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 run=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+printf '{"kind":"cotal-linux-package-update-run","schema":1,"run":"%s","mode":"install","started":1,"state":"ended","stage":"install","outcome":"installed","code":null,"changed":"yes","installedBefore":"0.9.9","candidate":"1.0.0","installedAfter":"1.0.0","resolvedBy":null,"ended":2}\n' "$prior" > "$state/runs/$prior.json"
 pointer() { printf '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"%s"}\n' "$1"; }
 fails=0
 case_run() {
@@ -111,6 +112,13 @@ fi
 if [[ $# == 0 || $1 == reinstall ]]; then
   case_run no-op 1.0.0 admin-install cccccccccccccccccccccccccccccccc '1/failed/install/no/b/a/'
   case_run held 1.0.0 admin-install cccccccccccccccccccccccccccccccc '0/refused/held/no/c/a/'
-  case_run reinstall 1.0.0 admin-install cccccccccccccccccccccccccccccccc '0/installed/null/yes/b/b/install,ended,pointer'
+  case_run reinstall 1.0.0 admin-install cccccccccccccccccccccccccccccccc '0/installed/null/yes/b/b/install,pointer,ended'
+fi
+if [[ $# == 0 || $1 == commit ]]; then
+  case_run ordered 1.0.1 install "$prior" '0/installed/null/yes/b/b/install,pointer,ended'
+  case_run killed-before-end 1.0.1 install "$prior" '137//null/maybe/b/b/install,pointer'
+  observed=$(bash "$app/package-update" paused)
+  printf 'after crash: %s\n' "$observed"
+  [[ $observed == paused ]] || fails=$((fails + 1))
 fi
 [[ $fails == 0 ]]

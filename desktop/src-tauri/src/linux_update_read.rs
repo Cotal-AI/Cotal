@@ -75,7 +75,23 @@ fn has_record(state: &Path) -> bool {
 }
 
 /// The run last-installed.json names, which must have ended installed. A pointer that names nothing readable is an error.
-fn last_installed(state: &Path) -> Result<Option<Run>, ()> { installed_named_by(state, read_pointer(&state.join("last-installed.json"))) }
+fn last_installed(state: &Path) -> Result<Option<Run>, ()> {
+    let attempt = read_pointer(&state.join("last-install.json"));
+    let proof = read_pointer(&state.join("last-installed.json"));
+    if let Some(run) = matching_attempt(state, &attempt, &proof) {
+        return Ok(run.installed().then_some(run));
+    }
+    installed_named_by(state, proof)
+}
+
+fn matching_attempt(state: &Path, attempt: &Pointer, proof: &Pointer) -> Option<Run> {
+    match (attempt, proof) {
+        (Pointer::Names(attempt), Pointer::Names(proof)) if attempt == proof => {
+            read_run(state, proof).ok().filter(|run| run.installed() || run.ended.is_none() && run.at_install())
+        }
+        _ => None,
+    }
+}
 
 fn installed_named_by(state: &Path, pointer: Pointer) -> Result<Option<Run>, ()> {
     match pointer {
@@ -117,7 +133,6 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl Fn(&str) 
 /// A stopped unit answer only applies to the run and mode it named. A lock waiter gets one more pass after checking the other units.
 fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAnswer, read: &impl Fn(&Path) -> Pointer,
     stopped: Option<(&Run, Option<bool>)>) -> UpdateView {
-    let runs = read_runs(state);
     // The window shows the pause only when it can see the worker's own reason itself: a pointer file present and not one exact
     // pointer. A pointer the app could not read is unknown and shows the unreadable result below, never a pause; so does a
     // pointer that reads but names a run that does not.
@@ -128,14 +143,22 @@ fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAns
         view.unresolved = Some(true);
         return view;
     }
-    let Ok(proven) = installed_named_by(state, last_installed) else { return unreadable() };
+    // Both pointers can name the new install before its ended record commits it.
+    let matched = matching_attempt(state, &last_install, &last_installed);
+    if let Some(run) = matched.as_ref().filter(|run| run.ended.is_none()) {
+        return committing_view(state, current, run, unit);
+    }
+    let proven = match matched {
+        Some(run) => Some(run),
+        None => match installed_named_by(state, last_installed) { Ok(proven) => proven, Err(()) => return unreadable() },
+    };
     let pending = match last_install {
         Pointer::Absent => None,
         Pointer::Names(run) if proven.as_ref().is_some_and(|proven| proven.run == run) => None,
         Pointer::Names(run) => Some(run),
         Pointer::Invalid | Pointer::Unknown => return unreadable(),
     };
-    let Ok(runs) = runs else { return unreadable() };
+    let Ok(runs) = read_runs(state) else { return unreadable() };
     // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one, even
     // when its run ended installed), so installs pause until an administrator's verified install.
     let paused = |mut view: UpdateView| { if view.phase == "unconfirmed" { view.unresolved = Some(true); } view };
@@ -175,7 +198,21 @@ fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAns
     view
 }
 
-/// A pending install may still be between the worker's two writes; only its own active invocation shows as installing.
+fn committing_view(state: &Path, current: &str, run: &Run, unit: &impl Fn(&str) -> UnitAnswer) -> UpdateView {
+    let mut view = active_view(run, &run.unit_answer(unit));
+    if view.phase == "installing" { return view; }
+    if let Ok(fresh) = read_run(state, &run.run) {
+        if fresh.installed() {
+            view = latest_view(&fresh, current);
+            view.checked_at = fresh.ended;
+            return view;
+        }
+    }
+    view.unresolved = Some(true);
+    view
+}
+
+/// A pending install shows as installing only while its own invocation is active.
 fn active_view(run: &Run, answer: &UnitAnswer) -> UpdateView {
     match run.reconcile_answer(answer) {
         Reconciled::InProgress => phase_view("installing", run.candidate.clone(), None),
