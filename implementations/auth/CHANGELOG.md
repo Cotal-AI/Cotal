@@ -1,5 +1,28 @@
 # @cotal-ai/auth
 
+## 0.239.0
+
+### Minor Changes
+
+- 013ec99: Put a managed agent to sleep and wake it again without ending its lifecycle. The commands use the same target and authority as `stop`. Sleep checks when a user-auth agent's credential will expire before it stops the process.
+
+### Patch Changes
+
+- 013ec99: A supported managed agent keeps its identity and conversation after an unexpected stop. An explicit restart reopens the saved conversation without replaying interrupted workflow turns.
+- 5400773: An agent's call to its Manager, as to stop itself or to yield its turn, no longer fails because signing in took long. The time to connect began before the credential was there and could run out while the credential was still on its way. Unless the caller names a deadline, that time now begins when the credential is there.
+  
+  `cotal agent-bearer` now also asks a second time when nobody answered its first connection, and its error names the reason, such as `fetch failed: ETIMEDOUT`. When the message server doesn't answer in time, the call to the Manager says so.
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [9d0fc8d]
+- Updated dependencies [b5d5e5d]
+- Updated dependencies [013ec99]
+  - @cotal-ai/workspace@0.239.0
+  - @cotal-ai/core@0.239.0
+  - @cotal-ai/lang@0.239.0
+
 ## 0.238.0
 
 ### Patch Changes

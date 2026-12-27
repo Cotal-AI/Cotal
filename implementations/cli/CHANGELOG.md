@@ -1,5 +1,28 @@
 # @cotal-ai/cli
 
+## 0.239.0
+
+### Minor Changes
+
+- 013ec99: Put a managed agent to sleep and wake it again without ending its lifecycle. The commands use the same target and authority as `stop`. Sleep checks when a user-auth agent's credential will expire before it stops the process.
+
+### Patch Changes
+
+- 013ec99: Managed Jcode agents on Linux and macOS can sleep and wake in the same conversation. Crash recovery and wake attach the seat's recorded Jcode session and refuse if it cannot be verified. Ordinary sleep requires the Jcode terminal view to be closed by running the seat headless.
+- b5d5e5d: Cotal can now sign in and connect to a space on a line where connecting takes more than 250 ms and IPv6 doesn't work. Node tried each address of a host for 250 ms only, so every request ended in "fetch failed" and every connection in "could not open a websocket" within about half a second. The same happened on a fast line when the computer was too busy to answer in that time. Each address now has one second, or less in a check that has only a few seconds in all. A limit other than 250 ms, set with `--network-family-autoselection-attempt-timeout`, takes the place of that second.
+- 013ec99: `cotal ps` and `cotal status` say when and why a kept agent stopped.
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [9d0fc8d]
+- Updated dependencies [b5d5e5d]
+- Updated dependencies [013ec99]
+  - @cotal-ai/seat@0.239.0
+  - @cotal-ai/workspace@0.239.0
+  - @cotal-ai/core@0.239.0
+  - @cotal-ai/owner-session@0.239.0
+
 ## 0.238.0
 
 ### Patch Changes

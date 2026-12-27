@@ -155,6 +155,17 @@ gateway:
       enabled: true
 ```
 
+Hermes tells a chat that it is busy or still working. On the mesh each notice wakes the agent that asked, or everyone who reads the channel.
+Turn them off as well. `busy_ack_enabled` applies to every platform of the profile:
+
+```yaml
+display:
+  busy_ack_enabled: false
+  platforms:
+    cotal:
+      long_running_notifications: false
+```
+
 To keep Hermes from rewriting this file for first-use hints, also mark the hints as seen:
 
 ```yaml

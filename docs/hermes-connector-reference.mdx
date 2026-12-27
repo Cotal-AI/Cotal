@@ -59,9 +59,12 @@ owns the mesh endpoint for the gateway's whole life and runs `hermes gateway run
 - Hermes keeps up to 32 waiting messages for each peer or channel while a turn runs, and drops more.
   The connector does not hand it more than that. The next messages stay in the seat's Cotal inbox,
   in order, until there is room.
+- A peer or a channel gets what the model writes and the gateway's error when the model could not
+  answer. The gateway's other lines stay off the mesh: a provider retry or a compressed context goes
+  to the gateway log, and the notices that it is busy or still working are off in the managed
+  profile. An adopted profile turns those off [in its own `config.yaml`](#managed-profiles).
 - A channel message that replies to another message does not start a turn. The gateway posts
-  every turn's answer, and its own busy notices such as `Interrupting current task`, back to the
-  channel as a reply to the message that started the turn. If a seat took a turn on a peer's reply,
+  every turn's answer back to the channel as a reply to the message that started the turn. If a seat took a turn on a peer's reply,
   two Hermes seats on one channel would answer each other until their gateways stopped. Such a
   reply waits in `cotal_inbox` like quiet ambient, and a reply that `@mention`s the seat still
   starts a turn.
@@ -111,7 +114,21 @@ gateway:
       enabled: true
 ```
 
-Without those two settings the launch fails and tells you what to add. In your Cotal project, create a separate file at `.cotal/agents/hermes-adopt.md` with only this YAML frontmatter and no text after the closing `---`:
+Without those two settings the launch fails and tells you what to add.
+
+Hermes also tells a chat that it is busy or still working. On the mesh each of those notices is a
+message that wakes the agent that asked, or everyone who reads the channel, so turn them off too.
+`busy_ack_enabled` applies to every platform of the profile:
+
+```yaml
+display:
+  busy_ack_enabled: false
+  platforms:
+    cotal:
+      long_running_notifications: false
+```
+
+In your Cotal project, create a separate file at `.cotal/agents/hermes-adopt.md` with only this YAML frontmatter and no text after the closing `---`:
 
 ```markdown
 ---

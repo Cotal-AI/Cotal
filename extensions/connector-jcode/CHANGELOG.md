@@ -1,5 +1,11 @@
 # @cotal-ai/connector-jcode
 
+## 0.239.0
+
+### Patch Changes
+
+- 013ec99: Managed Jcode agents on Linux and macOS can sleep and wake in the same conversation. Crash recovery and wake attach the seat's recorded Jcode session and refuse if it cannot be verified. Ordinary sleep requires the Jcode terminal view to be closed by running the seat headless.
+
 ## 0.238.0
 
 No changes in this release.
