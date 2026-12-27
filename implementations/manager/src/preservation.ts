@@ -89,6 +89,19 @@ function custodyDirsBySeatName(space: string, managerInstanceId: string): Map<st
   return byName;
 }
 
+/** The names of the seats a default stop released. Only a missing folder means there are none. */
+function listReleasedSeats(dir: string): string[] {
+  let files: string[];
+  try {
+    files = readdirSync(dir);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  const ending = ".runtime-ref";
+  return files.filter((file) => file.endsWith(ending) && file !== ending).map((file) => file.slice(0, -ending.length)).sort();
+}
+
 function custodianProvedGoneOrExited(reference: RuntimeReference): boolean {
   if (reference.kind !== "pty") return true;
   if (process.platform !== "linux") return false;
@@ -877,9 +890,7 @@ export class Preservation {
     const dir = join(this.config.workspaceRoot, ".cotal", "seat-records", this.config.space);
     let names: string[], custodyDirs: Map<string, string[]>;
     try {
-      names = existsSync(dir)
-        ? readdirSync(dir).filter((file) => file.endsWith(".runtime-ref")).map((file) => file.slice(0, -".runtime-ref".length)).sort()
-        : [];
+      names = listReleasedSeats(dir);
       custodyDirs = names.length ? custodyDirsBySeatName(this.config.space, this.managerInstanceId) : new Map();
     } catch (e) {
       return this.failedAdoption("", "the released seats could not be listed", e);

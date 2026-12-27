@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mock } from "node:test";
 import { mintLifecycleUid, newIdentity, type AgentHandle, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import { launchSeat } from "@cotal-ai/seat";
@@ -64,7 +64,7 @@ async function seed(root: string, instanceId: string, name: string, id = "c".rep
   writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id });
 }
 
-type Mode = "host 403" | "unreadable 403" | "host 403 then 429" | "429 with Retry-After" | "429 without Retry-After" | "valid 200" | "overlapping valid 200" | "a call during each scan" | "503" | "no answer" | "sign-in 403" | "sign-in 429 until a date" | "refused for good" | "refused after it ended" | "a reference that cannot be read at first" | "a folder that cannot be read at first";
+type Mode = "host 403" | "unreadable 403" | "host 403 then 429" | "429 with Retry-After" | "429 without Retry-After" | "valid 200" | "overlapping valid 200" | "a call during each scan" | "503" | "no answer" | "sign-in 403" | "sign-in 429 until a date" | "refused for good" | "refused after it ended" | "a reference that cannot be read at first" | "a folder that cannot be read at first" | "a folder above that cannot be read at first";
 
 let port = 9000;
 /** Answers the sign-in and Manager requests in this process. An HTTP client's own timers would run on the
@@ -253,10 +253,13 @@ async function measure(mode: Mode) {
     if (mode.endsWith("cannot be read at first")) {
       const records = join(root, ".cotal", "seat-records", space);
       removeReleasedSeatReference(root, space, "two", readReleasedSeatReference(root, space, "two")!.lifecycleUid);
-      const path = mode.startsWith("a folder") ? records : join(records, "one.runtime-ref"), aside = join(root, "aside");
+      // A file with only the ending in its name belongs to no seat.
+      writeFileSync(join(records, ".runtime-ref"), "");
+      const folder = mode.startsWith("a folder"), aside = join(root, "aside");
+      const path = !folder ? join(records, "one.runtime-ref") : mode.includes("above") ? dirname(records) : records;
       renameSync(path, aside);
-      // Reading a folder as a file fails, and so does listing a file.
-      if (path === records) writeFileSync(path, "");
+      // Reading a folder as a file fails, and so does listing a file or a folder below one.
+      if (folder) writeFileSync(path, "");
       else mkdirSync(path);
       await manager.reclaimReleasedSeats().catch((e: Error) => logs.push(e.message));
       const atStart = requests.length;
@@ -266,6 +269,7 @@ async function measure(mode: Mode) {
       renameSync(aside, path);
       for (let second = 1; second <= 300; second++) { mock.timers.tick(1_000); await Promise.all(scans.splice(0)); }
       console.log(`${mode}: ${atStart} at start, ${requests.length} after it could be read; lines=${said}`);
+      assert.deepEqual(logs.filter((line) => line.startsWith("! : ")), [], "a file with only the ending in its name is not taken for a seat");
       return { counts: [atStart, said, requests.length], claims };
     }
     const first = manager.reclaimReleasedSeats();
@@ -349,6 +353,8 @@ export async function releasedSeatRetries(): Promise<void> {
     ["refused for good", 2, 6, 6, 4],
     ["a reference that cannot be read at first", 0, 1, 6, 6],
     ["a folder that cannot be read at first", 0, 1, 6, 6],
+    // Windows reports a folder below a file as missing.
+    ...(process.platform === "win32" ? [] : [["a folder above that cannot be read at first", 0, 1, 6, 6] satisfies [Mode, number, number, number, number]]),
     // Custody of a seat outside the Manager's process exists on Linux only.
     ...(process.platform === "linux" ? [["refused after it ended", 2, 2, 2, 0] satisfies [Mode, number, number, number, number]] : []),
   ];
