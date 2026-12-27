@@ -604,18 +604,20 @@ class CotalAdapter(BasePlatformAdapter):
             self._client.deferred(recv_key)
 
     async def _room(self, msg: dict) -> dict:
-        """The chat a message runs in, whether a turn runs there, and whether the place behind that turn is
-        taken. The gateway holds one message there, and from Hermes 0.18 to 0.21 it can lose any further one."""
+        """The chat a message runs in, whether a turn runs there, and whether there is no place behind that
+        turn. The gateway holds one message there, and from Hermes 0.18 to 0.21 it can lose any further one."""
         asker = self._asker(msg)
         if asker and "session_key" in asker:
             return {"chat": asker["session_key"], "turn": False, "next": False}
         key = self._session_key(self._source(msg, asker))
-        # After a `/stop` the next message already runs while its chat still counts as free, so the task tells it.
-        task = self._session_tasks.get(key)
+        turn, task = key in self._active_sessions, self._session_tasks.get(key)
+        # After a `/stop` the next message already runs while its chat counts as free, and one handed over
+        # then would run beside it.
+        unlisted = not turn and task is not None and not task.done()
         return {
             "chat": key,
-            "turn": key in self._active_sessions or (task is not None and not task.done()),
-            "next": key in self._pending_messages or self._session_control.locked(),
+            "turn": turn,
+            "next": unlisted or key in self._pending_messages or self._session_control.locked(),
         }
 
     def _asker(self, msg: dict) -> Optional[dict]:

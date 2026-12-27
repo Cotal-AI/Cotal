@@ -12,20 +12,28 @@ const LOOK_MS = 250;
 export function chatRoom(ask: (msg: Record<string, unknown>) => Promise<Record<string, unknown>>, resume: () => void) {
   /** Messages that found no room, by receive key, each with its chat. */
   const waiting = new Map<string, string>();
-  /** Chats without room at this look. */
+  /** Chats that had no room, left alone until the next look. */
   const full = new Set<string>();
   let look: NodeJS.Timeout | undefined;
   return {
-    /** Whether to ask about message `key` at this look. */
-    open: (key: string): boolean => !full.has(waiting.get(key) ?? ""),
-    /** Whether Hermes has room for message `key` now. The caller asks about the oldest open message first. */
-    async has(key: string, msg: Record<string, unknown>): Promise<boolean> {
+    /** The oldest message of `inbox` to ask about now. One that has left the inbox waits for nothing. */
+    next<T extends { recvKey: string }>(inbox: readonly T[], skip: (item: T) => boolean): T | undefined {
+      const here = new Set(inbox.map((i) => i.recvKey));
+      for (const key of waiting.keys()) if (!here.has(key)) waiting.delete(key);
+      return inbox.find((i) => {
+        const chat = waiting.get(i.recvKey);
+        return !skip(i) && (chat === undefined || !full.has(chat));
+      });
+    },
+    /** Whether Hermes has room for `item` of `inbox` now, and no older message of its chat waits. */
+    async has<T extends { recvKey: string }>(item: T, inbox: readonly T[], msg: Record<string, unknown>): Promise<boolean> {
       const { chat, turn, next } = await ask(msg) as { chat: string; turn: boolean; next: boolean };
-      if (!next && !full.has(chat) && !(turn && waiting.has(key))) {
-        waiting.delete(key);
+      const behind = inbox.slice(0, inbox.indexOf(item)).some((i) => waiting.get(i.recvKey) === chat);
+      if (!next && !behind && !(turn && waiting.has(item.recvKey))) {
+        waiting.delete(item.recvKey);
         return true;
       }
-      waiting.set(key, chat);
+      waiting.set(item.recvKey, chat);
       full.add(chat);
       look ??= setTimeout(() => {
         look = undefined;

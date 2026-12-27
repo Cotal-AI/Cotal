@@ -419,12 +419,13 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
    *  §8.1); one whose take is refused gives way to the next. */
   const pump = (): void => {
     if (sleep.held || !adapter || awaitingId || ((busy ?? 0) !== 0 && events.skillsPending?.())) return;
-    const next = agent.inboxPreview("automatic").find((i) => !deferred.has(i.recvKey) && room.open(i.recvKey));
+    const inbox = agent.inboxPreview("automatic");
+    const next = room.next(inbox, (i) => deferred.has(i.recvKey));
     if (!next) return;
     const to = adapter;
     const push = ++pushes;
     awaitingId = next.recvKey;
-    void room.has(next.recvKey, { ...wireItem(agent, next), text: "" }).then((has) => {
+    void room.has(next, inbox, { ...wireItem(agent, next), text: "" }).then((has) => {
       if (push !== pushes || adapter !== to || !has) return [];
       return agent.takeChosen("automatic", (preview) => preview.filter((i) => i.recvKey === next.recvKey));
     }).then(([shown]) => {

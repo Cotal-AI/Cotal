@@ -118,11 +118,23 @@ try {
 
   for (const text of numbered("flo", 4)) arrive("flo", text);
   await until(() => inbox.length === 2);
+  await settled();
   gateway.stdin.write("stop dm:flo\n");
+  await until(() => turns("dm:flo").length === 2);
   await settled();
   check("after a stop the next message starts, and the one behind it waits for that turn", same(turns("dm:flo"), numbered("flo", 2)) && inbox.length === 2, turns("dm:flo"));
   for (let n = 2; n < 5; n++) await endTurn("dm:flo");
   check("and none of them is lost", same(turns("dm:flo"), numbered("flo", 4)) && inbox.length === 0, turns("dm:flo"));
+  for (const text of ["flo-5", "flo-6"]) arrive("flo", text);
+  await until(() => inbox.length === 0);
+  gateway.stdin.write("stop dm:flo\n");
+  await until(() => turns("dm:flo").length === 6);
+  arrive("flo", "flo-7");
+  await settled();
+  check("one that arrives after the stop starts no second turn beside it", same(turns("dm:flo"), numbered("flo", 6)) && inbox.length === 1, turns("dm:flo"));
+  await endTurn("dm:flo");
+  check("it runs when that turn has ended", same(turns("dm:flo"), numbered("flo", 7)) && inbox.length === 0, turns("dm:flo"));
+  await endTurn("dm:flo");
 
   for (const text of numbered("cy", 5)) arrive("cy", text);
   await until(() => inbox.length === 3);
@@ -145,16 +157,31 @@ try {
   for (let n = 1; n < 3; n++) await endTurn("dm:dan");
   check("all of them, in order", same(turns("dm:dan"), ["dan-1", "dan-3", "dan-4", "dan-5"]) && inbox.length === 0, { turns: turns("dm:dan"), left: inbox.length });
 
-  // A turn that ends between two questions about its chat.
+  // A turn that ends between two questions about its chat, and answers that take their time.
   const says = { chat: "dm:gus", turn: true, next: true };
-  let looks = 0;
-  const room = chatRoom(async () => ({ ...says }), () => { looks++; });
-  check("a message finds no room behind the one that waits", !(await room.has("gus-3", {})) && !room.open("gus-3") && room.open("gus-4"));
+  let looks = 0, takes = 0;
+  const room = chatRoom(async () => {
+    const answer = { ...says };
+    await new Promise((r) => setTimeout(r, takes));
+    return answer;
+  }, () => { looks++; });
+  let box = ["gus-3", "gus-4", "gus-5"].map((recvKey) => ({ recvKey }));
+  const next = () => room.next(box, () => false);
+  const has = (key: string) => room.has(box.find((i) => i.recvKey === key)!, box, {});
+  check("a message finds no room behind the one that waits", !(await has("gus-3")) && next()?.recvKey === "gus-4");
   Object.assign(says, { turn: false, next: false });
-  check("nor does a later one before it, when the turn has ended meanwhile", !(await room.has("gus-4", {})) && !room.open("gus-4"));
-  check("at the next look the older one goes first", await until(() => looks === 1) && room.open("gus-3") && await room.has("gus-3", {}));
+  takes = 400;
+  check("nor does a later one before it, when the turn ends and the next look comes while it is asked about", !(await has("gus-4")) && looks === 1);
+  takes = 0;
+  check("at the next look the older one goes first", await until(() => looks === 2) && next()?.recvKey === "gus-3" && await has("gus-3"));
+  box = box.slice(1);
   says.turn = true;
-  check("and the later one waits for its turn", !(await room.has("gus-4", {})));
+  check("and the later one waits for its turn", !(await has("gus-4")) && next()?.recvKey === "gus-5");
+  says.turn = false;
+  box = box.slice(1);
+  check("one that has left the inbox holds nothing back", next()?.recvKey === "gus-5" && await has("gus-5"));
+  const unnamed = chatRoom(async () => ({ chat: "", turn: true, next: true }), () => {});
+  check("a chat without a name holds only its own messages back", !(await unnamed.has(box[0]!, box, {})) && unnamed.next([...box, { recvKey: "hal-1" }], () => false)?.recvKey === "hal-1");
 } finally {
   gateway.kill("SIGKILL");
   await bridge.close();
