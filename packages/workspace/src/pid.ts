@@ -138,7 +138,8 @@ function statFields(pid: number, strict = false): string[] | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ", 3);
-    if (strict && (fields.length !== 3 || !/^\d+$/.test(fields[2]!))) throw new Error("a process group entry is unreadable");
+    // A process that is just ending is out of its group already: Linux then shows it as `X` with group -1.
+    if (strict && (fields.length !== 3 || !/^(\d+|-1)$/.test(fields[2]!))) throw new Error("a process group entry is unreadable");
     return fields;
   } catch (error) {
     if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
