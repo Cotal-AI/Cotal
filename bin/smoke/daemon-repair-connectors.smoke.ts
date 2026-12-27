@@ -37,16 +37,16 @@ await cell("a space stopped on connector setup gets a connectors step before the
   assert.deepEqual(plan.steps.find(step => step.step === "spaces")!.spaces, ["team"], "the spaces step starts 1 space, the stopped one");
   assert.equal(plan.steps.filter(step => step.outcome === "fix").length, 2, "2 fix steps: connectors, then spaces");
   for (const step of plan.steps) assert.doesNotMatch(`${step.found} ${step.change ?? ""}`, /`|cotal\s|npm/, "no command line in what the panel shows");
-  // Local output is main's: the plan JSON (`cotal daemon repair --json`, the app's repair-plan) is byte for byte
-  // main's. What the account's narrowing reads is kept beside the plan, never in it.
-  assert.deepEqual(Object.keys(connectors).sort(), ["change", "found", "outcome", "step"], "the connectors step has main's fields only");
+  // The local plan (`cotal daemon repair --json`, the app's repair-plan) has these fields and no others. What the
+  // account's narrowing reads is kept beside the plan, never in it.
+  assert.deepEqual(Object.keys(connectors).sort(), ["change", "found", "outcome", "step"], "the connectors step has no other field");
   assert.doesNotMatch(JSON.stringify(plan), /liveSpaces|soleAccount|ownFailure/, "no account narrowing reaches the local plan");
 });
 
-await cell("the local plan for a connectors fix is byte for byte main's, digest included", () => {
-  // This probe's plan, read with main's planner (origin/main 4911ab868) and with this head's, is the same JSON.
+await cell("the local plan for a connectors fix keeps its digest, which covers what it does and not its sentences", () => {
+  // The planner at 4911ab868 gave this computer the same digest, with other words in `found` and `change`.
   const plan = planFrom(probe([{ ...refused("team", SEED), reason: "x", lastRefusal: "x" }, { space: "other", state: "answering", restarts: 0, connectors: [{ agent: "claude", state: "available" }] }]), VERSION);
-  assert.equal(plan.digest, "02d41805aefd7249c1816d869a7fba749eead39f113aeb17e55f773f2170eb9b", "main's digest for the same computer");
+  assert.equal(plan.digest, "02d41805aefd7249c1816d869a7fba749eead39f113aeb17e55f773f2170eb9b", "the digest of the same computer from before");
 });
 
 await cell("a healthy computer and a replaced installation get no connectors fix", () => {
