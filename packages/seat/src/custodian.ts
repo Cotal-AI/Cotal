@@ -412,7 +412,8 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   const stopChild = (mode: "graceful" | "hard"): void => {
     if (!alive) return;
     if (mode === "hard") {
-      proc.kill("SIGKILL");
+      // The child leads its process group, so its helpers end with it, as in a reap by reference.
+      try { process.kill(-proc.pid, "SIGKILL"); } catch { proc.kill("SIGKILL"); }
       return;
     }
     proc.kill("SIGTERM");

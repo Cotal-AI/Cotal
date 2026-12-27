@@ -8,6 +8,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSpaceAuth, DEV_OWNER, EpEnvelopeError, principalKey, registry, type AgentHandle, type Connector, type LifecycleKvEntry, type LifecycleStateTransport, type RuntimeReference } from "@cotal-ai/core";
+import { JetStreamApiError } from "@nats-io/jetstream";
+import { PermissionViolationError, RequestError, TimeoutError } from "@nats-io/transport-node";
 import { createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
 import { activateStaticLifecycle, readStaticSlot, takeStaticSlot } from "../src/static-lifecycle.js";
@@ -33,10 +35,18 @@ class Rows {
   };
 }
 
-/** What happens to one attempt to take the slot. `lost`: it is written and its answer does not arrive. `active`: the slot
- *  reads active before it. `other`: the slot reads active for another process, and no answer arrives. `unasked`: the slot
- *  turns active, and the attempt ends before it reads it. `overtaken`: the slot turns active between its read and its write. */
-type Attempt = "answered" | "unanswered" | "lost" | "taken" | "active" | "other" | "unasked" | "overtaken";
+/** How the write of an attempt can end after the slot turned active between its read and its write. */
+const writeEnds = {
+  other: () => new TimeoutError(),
+  denied: () => new RequestError("permissions violation", { cause: new PermissionViolationError("Permissions Violation for Publish", "publish", "records") }),
+  refused: () => new JetStreamApiError({ code: 400, err_code: 10054, description: "message size exceeds maximum allowed" }),
+};
+/** What happens to one attempt to take the slot. `lost`: it is written and the attempt ends without an answer. `late` and
+ *  `closed`: it is written, and the write itself ends without one. `active`: the slot reads active before it. `other`: the
+ *  slot turns active for another process, and the write ends without an answer. `denied` and `refused`: the slot turns
+ *  active, and the broker refuses the write. `unasked`: the slot turns active, and the attempt ends before it reads it.
+ *  `overtaken`: the slot turns active, and the write loses to it. */
+type Attempt = "answered" | "unanswered" | "lost" | "late" | "closed" | "taken" | "active" | "unasked" | "overtaken" | keyof typeof writeEnds;
 /** `named`: the process has a reference, as a tmux pane has. `held`: its reference is reserved before the launch, and the runtime ends a process by it. */
 type Terminal = "plain" | "named" | "held";
 
@@ -72,9 +82,15 @@ class TestManager extends Manager {
           const { row, revision } = (await readStaticSlot(this.store, DEV_OWNER, "worker"))!;
           await this.records.put(`mgrslot.${DEV_OWNER}.worker`, { ...row, phase: attempt === "taken" ? "terminalizing" : "active", ...(attempt === "other" ? { runtime: { kind: "pty", id: "another" } } : {}) }, revision);
         };
-        if (attempt === "taken" || attempt === "active" || attempt === "other" || attempt === "unasked") await turn();
-        if (attempt === "other" || attempt === "unasked") throw new Error("CONNECTION_CLOSED");
-        const answer = await run(attempt === "overtaken" ? { ...this.store, updateRecord: async (...write) => { await turn(); return this.store.updateRecord(...write); } } : this.store);
+        if (attempt === "taken" || attempt === "active" || attempt === "unasked") await turn();
+        if (attempt === "unasked") throw new Error("CONNECTION_CLOSED");
+        const answer = await run({ ...this.store, updateRecord: async (...write) => {
+          if (attempt && (attempt === "overtaken" || attempt in writeEnds)) await turn();
+          if (attempt && attempt in writeEnds) throw writeEnds[attempt as keyof typeof writeEnds]();
+          const revision = await this.store.updateRecord(...write);
+          if (attempt === "late" || attempt === "closed") throw attempt === "late" ? new TimeoutError() : new RequestError("connection closed");
+          return revision;
+        } });
         if (attempt === "lost") throw new Error("CONNECTION_CLOSED");
         return answer;
       },
@@ -110,7 +126,7 @@ class TestManager extends Manager {
 
 const reason = (said: string[], text: string) => said.filter((line) => line.includes("worker: the start failed after its process was launched") && line.includes(text)).length === 1;
 try {
-  for (const [title, first] of [["does not answer", "unanswered"], ["loses its answer", "lost"]] as const) {
+  for (const [title, first] of [["does not answer", "unanswered"], ["loses its answer", "lost"], ["answers its write too late", "late"], ["closes the connection of its write", "closed"]] as const) {
     const manager = new TestManager([first, "answered"]), result = await manager.run("static");
     check(`an agent whose slot is taken while the broker ${title} once keeps running`, result.ok && result.phase === "active" && result.listed && manager.handle?.status() === "running"
       && manager.did.join() === `launched,slot ${first},slot answered,answered` && result.said.some((line) => line.includes("tried once more")), { ...result, did: manager.did });
@@ -133,7 +149,8 @@ try {
     check("and also while the broker stays away", !left.ok && left.phase === "provisioning" && away.handle?.status() === "exited" && !left.listed, { ...left, did: away.did });
   }
   for (const [title, attempts] of [["reads active before the start asks", ["active"]], ["is active for another process when it is read again", ["other", "answered"]],
-    ["turned active before the start could ask", ["unasked", "answered"]], ["turned active before the start's write", ["overtaken", "answered"]]] as const) {
+    ["turned active before the start could ask", ["unasked", "answered"]], ["turned active before the start's write", ["overtaken", "answered"]],
+    ["turned active before a write the start may not make", ["denied", "answered"]], ["turned active before a write the stream refuses", ["refused", "answered"]]] as const) {
     const manager = new TestManager([...attempts, "answered"], true, "held"), result = await manager.run("static"), slots = attempts.map((attempt) => `slot ${attempt}`);
     check(`a slot that ${title} is refused, and the process ends`, !result.ok && !!result.error?.includes("refusing to take the slot") && !result.listed
       && manager.did.slice(0, slots.length + 3).join() === ["launched", ...slots, "stopped at once", "ended"].join(), { ...result, did: manager.did });

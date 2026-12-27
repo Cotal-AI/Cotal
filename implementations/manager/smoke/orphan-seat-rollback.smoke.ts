@@ -51,6 +51,12 @@ const state = (pid: number): string => {
   } catch { return "gone"; }
 };
 const live = (pid: number): boolean => state(pid) !== "gone" && state(pid) !== "Z";
+const members = (group: number): number[] => readdirSync("/proc").filter((entry) => /^\d+$/.test(entry)).map(Number).filter((pid) => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return Number(stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[2]) === group;
+  } catch { return false; }
+});
 const stopGroup = (pid?: number) => { if (!pid) return; try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} } };
 const here = dirname(fileURLToPath(import.meta.url)); const repo = resolve(here, "../../.."); const host = join(here, "_orphan-reap-host.ts"); const tsx = join(repo, "node_modules", ".bin", "tsx");
 const ambientEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -68,7 +74,7 @@ try {
 
   const marker = join(dir, "launched.json");
   let out = "", err = "";
-  manager = spawn(tsx, [host], { cwd: repo, env: { ...ambientEnv, REPRO_ROOT: root, REPRO_SPACE: space, REPRO_SERVERS: servers, REPRO_OBSERVER_CREDS: observerCreds, REPRO_EVICTOR_CREDS: evictorCreds, REPRO_ACCOUNT_ID: auth.account.pub, REPRO_SPAWN: "1", REPRO_ALIAS: alias, REPRO_THROW_AFTER_LAUNCH: "1", REPRO_MARKER: marker, COTAL_SEAT_ROOT: seatRoot, COTAL_SERVER: "", COTAL_SERVERS: "", COTAL_CREDS: "", NATS_URL: "" }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  manager = spawn(tsx, [host], { cwd: repo, env: { ...ambientEnv, REPRO_ROOT: root, REPRO_SPACE: space, REPRO_SERVERS: servers, REPRO_OBSERVER_CREDS: observerCreds, REPRO_EVICTOR_CREDS: evictorCreds, REPRO_ACCOUNT_ID: auth.account.pub, REPRO_SPAWN: "1", REPRO_ALIAS: alias, REPRO_THROW_AFTER_LAUNCH: "1", REPRO_HELPER: "1", REPRO_MARKER: marker, COTAL_SEAT_ROOT: seatRoot, COTAL_SERVER: "", COTAL_SERVERS: "", COTAL_CREDS: "", NATS_URL: "" }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   manager.stdout?.on("data", (b) => out += String(b)); manager.stderr?.on("data", (b) => err += String(b));
   if (!(await until(() => existsSync(marker) || manager!.exitCode !== null, 120_000))) throw new Error(`manager never reached the launch hook: ${err}`);
   if (!existsSync(marker)) throw new Error(`manager exited ${manager.exitCode} before launching a seat: ${err}`);
@@ -80,6 +86,8 @@ try {
   const record = readRecord(recordPath(seatRoot, seats[0]!));
   pids.push(record.custodianPid, record.childPid);
   check("instrument: the spawn launched a real seat before it threw", live(record.custodianPid) && live(record.childPid), { custodian: state(record.custodianPid), child: state(record.childPid) });
+  const helped = await until(() => members(record.childPid).length === 2, 30_000), group = members(record.childPid);
+  pids.push(...group);
 
   writeFileSync(`${marker}.go`, "release\n");
   const refused = await until(() => out.includes("REPRO_SPAWN "), 120_000);
@@ -88,6 +96,7 @@ try {
 
   const reaped = await until(() => new RegExp(`static retirement ${alias}: orphan seat process custodian \\d+ (signalled|gone), child \\d+ (signalled|gone)`).test(err), 60_000);
   check("the rollback reaps the launched seat by the reference the spawn reserved", reaped && await until(() => !live(record.custodianPid) && !live(record.childPid), 30_000), { stderr: err.split("\n").filter((l) => l.includes(`static retirement ${alias}`)).join("\n"), custodian: state(record.custodianPid), child: state(record.childPid) });
+  check("a helper of the seat that ignores the hangup ends with it", helped && group.every((pid) => !live(pid)), group.map((pid) => [pid, state(pid)]));
   // The terminal barrier revokes and evicts the seat's broker principal, then runs its cleanup
   // step, and the process reap is the first thing in that step. A reap that refused would leave
   // the cleanup marker unset and the whole terminal failing, which is the `(<id>):` error form.
@@ -95,7 +104,7 @@ try {
   const reapedAt = err.search(new RegExp(`static retirement ${alias}: orphan seat process`));
   check("the terminal evicts the seat's broker principal, reaps its process next, and reports no failure", evictedAt >= 0 && reapedAt > evictedAt && !new RegExp(`static retirement ${alias} \\(`).test(err), { evictedAt, reapedAt, lines: err.split("\n").filter((l) => l.includes("static retirement")).join("\n") });
 
-  const EXPECTED = 4;
+  const EXPECTED = 5;
   if (passed() + failed() !== EXPECTED) throw new Error(`expected ${EXPECTED} cells, ran ${passed() + failed()}; a cell was added or silently skipped`);
   console.log(`\nORPHAN-SEAT ROLLBACK SMOKE ${failed() === 0 ? "OK ✅" : "FAILED ❌"} (${passed()} passed, ${failed()} failed)`);
   finish();

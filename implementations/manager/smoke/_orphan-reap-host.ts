@@ -17,7 +17,10 @@ const repo = resolve(here, "../../..");
 const stub = join(here, "e2e-stub.mjs");
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const envFor = (o: LaunchOpts): Record<string, string> => ({ PATH: process.env.PATH ?? "", COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers ?? servers), COTAL_CREDS: String(o.creds), COTAL_ID: String(o.id), COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid) });
-registry.register({ kind: "connector", name: "orphan-reap-repro", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: process.execPath, args: [stub], env: envFor(o) }) } as Connector);
+// A helper in the seat's process group that survives the hangup of its terminal.
+const helper = `import { spawn } from "node:child_process"; spawn(process.execPath, ["-e", "process.on('SIGHUP', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });`;
+const launchArgs = process.env.REPRO_HELPER === "1" ? ["--import", `data:text/javascript,${encodeURIComponent(helper)}`, stub] : [stub];
+registry.register({ kind: "connector", name: "orphan-reap-repro", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: process.execPath, args: launchArgs, env: envFor(o) }) } as Connector);
 const alias = process.env.REPRO_ALIAS ?? "worker";
 const manager = new Manager({ space, servers, runtime: "pty", workspaceRoot: root, consolePort: 0 });
 // The built-in pty runtime starts no custodian since #1391, so a seat that outlives its manager comes

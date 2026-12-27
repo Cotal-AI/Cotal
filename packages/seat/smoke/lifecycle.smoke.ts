@@ -535,6 +535,38 @@ await h.waitForExit();
   }
 
   {
+    const rec = launchSeat({
+      root,
+      name: "hard-stop-helper",
+      spec: {
+        command: process.execPath,
+        args: ["-e", "require('child_process').spawn(process.execPath, ['-e', 'process.on(\"SIGHUP\", ()=>{}); setInterval(()=>{},1000)'], { stdio: 'ignore' }); setInterval(()=>{},1000);"],
+        env: { PATH: process.env.PATH ?? "" },
+      },
+      cwd: process.cwd(),
+    });
+    const group = (): number[] => readdirSync("/proc").filter((e) => /^\d+$/.test(e)).map(Number).filter((pid) => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        return Number(stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[2]) === rec.childPid;
+      } catch {
+        return false;
+      }
+    });
+    await until(() => group().length === 2, 10_000);
+    await wait(300);
+    const members = group();
+    check("instrument: a helper runs in the seat's process group", members.length === 2, members);
+    const h = adoptSeatSync(rec);
+    h.stop({ graceful: false });
+    await h.waitForExit();
+    check("a hard stop ends the helper with the seat", await until(() => group().length === 0, 5_000), group());
+    const evidence = await reapSeat(root, rec.id).catch((e: Error) => e);
+    check("a seat that a hard stop ended is reaped by reference", !(evidence instanceof Error) && evidence.outcome === "reaped", evidence instanceof Error ? evidence.message : evidence);
+    try { process.kill(-rec.childPid, "SIGKILL"); } catch { /* already gone */ }
+  }
+
+  {
     // A reference reaches reapSeat and loadSeat from a durable slot row, so the id is checked
     // against the shape seatId mints before it is joined to the custody root. An id that walks out
     // of the root is refused rather than resolved: reporting it as absent would call an

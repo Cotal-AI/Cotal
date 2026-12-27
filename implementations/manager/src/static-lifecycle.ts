@@ -52,6 +52,7 @@ import {
   walkKvLatest,
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
+import { PermissionViolationError, RequestError, TimeoutError } from "@nats-io/transport-node";
 
 const enc = new TextEncoder();
 
@@ -337,12 +338,16 @@ export async function casStaticSlot(
   return t.updateRecord(staticSlotKey(row.owner, row.alias), row, revision);
 }
 
+/** Whether a write ended without an answer, so it may have been stored: its time ran out or the connection closed.
+ *  Any other error is the broker's refusal, or a write that was never sent. */
+const unanswered = (e: unknown): boolean => e instanceof TimeoutError || (e instanceof RequestError && !(e.cause instanceof PermissionViolationError));
+
 /** The slot of a start does not hold that start's intent, so the start may not take it. */
 class StaticSlotRefused extends Error {}
 
 /** Give the slot of a launched agent to its lifecycle (`provisioning` to `active`). `run` runs one attempt over a
  *  connection of its own. An attempt that ended without an answer may have been written, so one more reads the slot again,
- *  and an active slot is that write when this call sent it, the broker did not refuse it, and lifecycle and runtime match. */
+ *  and an active slot is that write when this call sent it without an answer, and lifecycle and runtime match. */
 export async function takeStaticSlot(
   run: (take: (t: LifecycleStateTransport) => Promise<void>) => Promise<void>,
   alias: string,
@@ -361,7 +366,7 @@ export async function takeStaticSlot(
     try {
       await casStaticSlot(t, sent, slot.revision);
     } catch (e) {
-      if (e instanceof EpEnvelopeError && e.code === "conflict") sent = undefined;
+      if (!unanswered(e)) sent = undefined;
       throw e;
     }
   };
