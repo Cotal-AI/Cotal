@@ -14,6 +14,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
+import { ManagerSkills } from "./manager-skills.js";
 import { sleepResult } from "./sleep-dispatch.js";
 import { launchCredentialRefusal } from "./starter-channel-access.js";
 
@@ -43,6 +44,7 @@ export interface CommandDispatchDeps {
   wake: Manager["wake"];
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   findManagedByTarget: (...args: Parameters<Manager["findManagedByTarget"]>) => ReturnType<Manager["findManagedByTarget"]>;
+  localSkillExecution: () => boolean;
   inputAuthorized: (...args: Parameters<Manager["inputAuthorized"]>) => ReturnType<Manager["inputAuthorized"]>;
   interruptAuthorized: (...args: Parameters<TerminalInput["interruptAuthorized"]>) => ReturnType<TerminalInput["interruptAuthorized"]>;
   lifecycleMembershipRefusal: (...args: Parameters<Manager["lifecycleMembershipRefusal"]>) => ReturnType<Manager["lifecycleMembershipRefusal"]>;
@@ -107,6 +109,7 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     wake: (...args) => m.wake(...args),
     executionRefusal: (...args) => m["executionRefusal"](...args),
     findManagedByTarget: (...args) => m["findManagedByTarget"](...args),
+    localSkillExecution: () => m["execution"] !== "none" && !m["requiredRuntime"].spawnDelegated,
     inputAuthorized: (...args) => m["inputAuthorized"](...args),
     interruptAuthorized: (...args) => m["terminalInputComponent"].interruptAuthorized(...args),
     lifecycleMembershipRefusal: (...args) => m["lifecycleMembershipRefusal"](...args),
@@ -154,7 +157,11 @@ function spawnArgs(ctx: EpServeContext): Record<string, unknown> {
 
 /** The typed manager command table, the control admission both doors share, and the admin reach it reads. */
 export class CommandDispatch {
-  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
+  private readonly skills: ManagerSkills;
+
+  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {
+    this.skills = new ManagerSkills(config, deps.localSkillExecution, deps.findManagedByTarget, (id, uid) => deps.lifecycleMembershipRefusal(id, uid) !== undefined);
+  }
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -315,6 +322,16 @@ export class CommandDispatch {
     });
   }
 
+  /** The four Skills commands, behind the same serve gate as the rest of the table. */
+  private skillHandlers(): Pick<Parameters<typeof managerCommandDefs>[0], "skillPackages" | "addSkillPackage" | "agentSkills" | "changeAgentSkills"> {
+    return {
+      skillPackages: (ctx) => this.serveGated(ctx, () => this.skills.packages(ctx)),
+      addSkillPackage: (ctx) => this.serveGated(ctx, () => this.skills.add(ctx)),
+      agentSkills: (ctx) => this.serveGated(ctx, () => this.skills.list(ctx)),
+      changeAgentSkills: (ctx) => this.serveGated(ctx, () => this.skills.change(ctx)),
+    };
+  }
+
   /** The v0.4 typed command table: every ordinary handler runs the SHARED
    *  admission chokepoint ({@link serveGated}) and then delegates to the SAME op core the ctl
    *  door dispatches (one core, two thin doors). The resume/preservation family
@@ -372,6 +389,7 @@ export class CommandDispatch {
     };
     return managerCommandDefs({
       agentApps: (ctx) => this.serveGated(ctx, () => this.serveAgentApps(ctx)),
+      ...this.skillHandlers(),
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
       setLimits: (ctx) => this.serveSetLimits(ctx, args(ctx).maxAgents),
       status: (ctx) => this.serveStatus(ctx),

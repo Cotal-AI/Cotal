@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { generateKeyPair, exportJWK, jwtVerify, SignJWT } from 'jose';
 import { CotalEndpoint, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, partsToText, provisionAgentDurables, serverConfig, setupSpaceStreams, globalConfigDir, mintMembershipObserverCreds, mintConnectionEvictorCreds } from '@cotal-ai/core';
 // USER_HOME_CALLER_SELECTED: the caller selects the OS user home as it selects the machine home, and this helper never redirects its caller.
-import { deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadOwnerSecret, saveIdpSession, saveServiceKeys, startAuthService } from '@cotal-ai/auth';
+import { deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, findInteractiveActor, grantActor, loadOwnerSecret, revokeActor, saveIdpSession, saveServiceKeys, startAuthService } from '@cotal-ai/auth';
 import { homeCotalDir, recordMesh, userAuthStateDir, deliveryCredsKey, membershipRwCredsKey, membershipObserverCredsKey, connectionEvictorCredsKey } from '@cotal-ai/workspace';
 import { startDeliveryService } from '@cotal-ai/delivery';
 import { freePort, killAndAwaitExit, smokeTelemetryEnv, teardownOnSignal, SMOKE_BROKER_TOKEN } from '@cotal-ai/smoke-kit';
@@ -24,7 +24,7 @@ class MemoryStore {
   async delete(key) { this.values.delete(key); }
 }
 /** The caller selects the machine home before entering; this helper never redirects its registry. */
-export async function createFixtureSpace({ root, machineHome, runtime, node, env: callerEnv, seatBearerSeconds }) {
+export async function createFixtureSpace({ root, machineHome, runtime, node, env: callerEnv, seatBearerSeconds, beforeIdpToken, ownerJwtLifetime }) {
   const env = smokeTelemetryEnv(callerEnv);
   assert.equal(homeCotalDir(), machineHome, 'fixture registry must use the caller-selected machine home');
   const space = 'desktop-upgrade-fixture';
@@ -35,12 +35,18 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
   const key = await generateKeyPair('EdDSA');
   const jwk = { ...await exportJWK(key.publicKey), kid: 'fixture' };
   const session = 'disposable-desktop-upgrade-session';
+  const memberSession = `${session}-member`;
   let origin;
   const idp = createServer(async (req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.url === '/api/auth/jwks') { res.end(JSON.stringify({ keys: [jwk] })); return; }
     if (req.url === '/api/auth/token' && req.headers.authorization === `Bearer ${session}`) {
-      const token = await new SignJWT({ email: 'fixture@example.test' }).setProtectedHeader({ alg: 'EdDSA', kid: 'fixture' }).setIssuer(origin).setAudience(origin).setSubject('fixture-owner').setIssuedAt().setExpirationTime('1h').sign(key.privateKey);
+      await beforeIdpToken?.();
+      const token = await new SignJWT({ email: 'fixture@example.test' }).setProtectedHeader({ alg: 'EdDSA', kid: 'fixture' }).setIssuer(origin).setAudience(origin).setSubject('fixture-owner').setIssuedAt().setExpirationTime(ownerJwtLifetime ?? (beforeIdpToken ? '25s' : '1h')).sign(key.privateKey);
+      res.end(JSON.stringify({ token })); return;
+    }
+    if (req.url === '/api/auth/token' && req.headers.authorization === `Bearer ${memberSession}`) {
+      const token = await new SignJWT({}).setProtectedHeader({ alg: 'EdDSA', kid: 'fixture' }).setIssuer(origin).setAudience(origin).setSubject('fixture-member').setIssuedAt().setExpirationTime('1h').sign(key.privateKey);
       res.end(JSON.stringify({ token })); return;
     }
     if (seatBearerSeconds && req.method === 'POST' && req.url === '/fixture-seat-bearer') {
@@ -68,6 +74,7 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
   await saveServiceKeys(store, space, { dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed } });
   ensurePinnedIdp(authState, idpUrl);
   const owner = deriveOwnerForIdpSubject(await loadOwnerSecret(store, space), origin, 'fixture-owner');
+  const member = deriveOwnerForIdpSubject(await loadOwnerSecret(store, space), origin, 'fixture-member');
   const { lifecycleUid: cliLifecycle } = grantActor(authState, { owner, actor: 'cli', scope: ['supervise', 'spawn', 'run', 'role:default'], allowSubscribe: ['>'], allowPublish: ['>'] });
   const port = await freePort();
   const servers = `nats://127.0.0.1:${port}`;
@@ -156,11 +163,17 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
           return replies.get(sent.id);
         } finally { peer.off('message', hear); }
       };
-      return { exchangeMessage, transport };
+      return { exchangeMessage, transport, unicast: (to, text) => peer.unicast(to, text) };
     }
-    return { space, participant, close, openPeer, idpUrl, servers, publicUrl: service.publicUrl.replace(/\/$/, ''), sentinelCreds: discovery.sentinelCreds, owner,
-      async idpToken() { return (await (await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${session}` } })).json()).token; },
-      grant(actor, scope) { grantActor(authState, { owner, actor, scope: [...scope], allowSubscribe: [], allowPublish: [] }); },
+    return { space, participant, close, openPeer, idpUrl, servers, publicUrl: service.publicUrl.replace(/\/$/, ''), sentinelCreds: discovery.sentinelCreds, owner, member,
+      async idpToken(asMember = false) { return (await (await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${asMember ? memberSession : session}` } })).json()).token; },
+      grant(actor, scope, asMember = false) { grantActor(authState, { owner: asMember ? member : owner, actor, scope: [...scope], allowSubscribe: [], allowPublish: [] }); },
+      revoke(actor) { assert.ok(revokeActor(authState, owner, actor)); },
+      changeScope(actor, scope) {
+        const row = findInteractiveActor(authState, owner, actor);
+        assert.ok(row?.lifecycleUid);
+        grantActor(authState, { owner, actor, lifecycleUid: row.lifecycleUid, scope: [...scope], allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish });
+      },
       seatBearerUrl: seatBearerSeconds ? `${origin}/fixture-seat-bearer` : undefined, async readManagerLease(instanceId) {
       if (!leaseReader) {
         const lifecycleUid = mintLifecycleUid();

@@ -29,7 +29,7 @@ import type { CryptoKey, JWTPayload, JWTVerifyGetKey } from "jose";
 import { assertValidOwnerToken, type UserAuthGrant } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import type { UserTokenIssuer } from "./issuer.js";
-import { CLOCK_TOLERANCE_SEC, USER_TOKEN_VIEWS, VIEW_REQUIRED_SCOPE, viewTtlCapSec, type UserTokenSession, type UserTokenTransferWriter, type UserTokenView } from "./token.js";
+import { CLOCK_TOLERANCE_SEC, USER_TOKEN_VIEWS, VIEW_REQUIRED_SCOPE, assertViewServesScope, viewTtlCapSec, type UserTokenSession, type UserTokenTransferWriter, type UserTokenView } from "./token.js";
 import { grantCommandLine } from "./grant-command.js";
 import type { ConnectLimiter } from "./connect-limit.js";
 
@@ -317,6 +317,7 @@ export function createIdpBridge(opts: CreateIdpBridgeOpts): IdpBridge {
       const grant = await opts.authorizeActor(owner, req.actor);
       if (grant === null || typeof grant !== "object" || Array.isArray(grant))
         throw new Error("idp bridge: authorizeActor must return a grant object - anything else is a deny");
+      assertViewServesScope(req.view, grant.scope);
       opts.connectLimiter?.check({ owner, actor: req.actor });
       if (req.view === "manager-service")
         throw new Error('view "manager-service" is not a bearer profile; use the typed manager-service authority exchange');

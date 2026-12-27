@@ -7,7 +7,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, ope
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { acquireLock, ensureDirNoSymlink, realDirNoSymlink, rejectionText, writeSecretFileAtomic } from "@cotal-ai/core";
+import { acquireLock, acquireLockAsync, ensureDirNoSymlink, realDirNoSymlink, rejectionText, writeSecretFileAtomic } from "@cotal-ai/core";
 import { MAX_PACKAGE_BYTES, MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_FILES, readSkillPackage, type PackageProblem, type SkillPackage } from "@cotal-ai/core/skill-package";
 import type { PackagePin } from "@cotal-ai/core/agent-selection";
 import { homeCotalDir } from "./cotal-home.js";
@@ -136,6 +136,8 @@ function storePackage(files: ReadonlyMap<string, Uint8Array>, found: SkillPackag
 }
 
 const addedPath = () => join(skillStoreDir(), "added.json");
+const addedLock = () => `${addedPath()}.lock`;
+const libraryLock = { waitMs: 10_000, label: "the skill library" };
 
 function readAdded(): PackagePin[] {
   if (!realDirNoSymlink(homeCotalDir(), "skill-packages")) return [];
@@ -149,10 +151,21 @@ function readAdded(): PackagePin[] {
   return value as PackagePin[];
 }
 
+/** Includes a recorded version even if its copy is damaged. */
+export function libraryPackagePin(name: string, version: string): PackagePin | undefined {
+  const added = readAdded().find((pin) => pin.package === name && pin.version === version);
+  if (added) return added;
+  for (const root of shippedRoots()) {
+    const { package: pkg } = readLocalPackage(root);
+    if (pkg.name === name && pkg.version === version) return { package: name, version, checksum: pkg.checksum };
+  }
+  return undefined;
+}
+
 function changeAdded<T>(change: (pins: PackagePin[]) => { pins: PackagePin[]; result: T }): T {
   prepareCotalHomeForWrite();
   ensureDirNoSymlink(homeCotalDir(), "skill-packages");
-  const lock = acquireLock(`${addedPath()}.lock`, { waitMs: 10_000, label: "the skill library" });
+  const lock = acquireLock(addedLock(), libraryLock);
   try {
     const before = readAdded();
     const { pins, result } = change(before);
@@ -165,6 +178,22 @@ function changeAdded<T>(change: (pins: PackagePin[]) => { pins: PackagePin[]; re
 function shippedRoots(): string[] {
   return [join(SHIPPED, "skill-packages"), join(SHIPPED, "stacks")].flatMap((folder) =>
     readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => join(folder, entry.name)));
+}
+
+/** Read the shipped catalog entries a change asks for and hold their checked files until it can write. */
+export function prepareShippedCopies(pins: readonly PackagePin[]) {
+  const wanted = new Set(pins.map(storedPackageDir));
+  const copies = new Map<string, { package: SkillPackage; text(path: string): string; store(): void }>();
+  for (const root of shippedRoots()) {
+    const { package: pkg, files } = readLocalPackage(root);
+    const key = storedPackageDir({ package: pkg.name, version: pkg.version, checksum: pkg.checksum });
+    if (wanted.has(key)) copies.set(key, {
+      package: pkg,
+      text: (path) => Buffer.from(files.get(path)!).toString("utf8"),
+      store: () => { storePackage(files, pkg); },
+    });
+  }
+  return copies;
 }
 
 /** Every package a person can choose here: shipped ones first, then added ones. */
@@ -190,6 +219,28 @@ export function addPackage(root: string): SkillPackage {
     const pin = storePackage(files, found);
     return { pins: same ? pins : [...pins.filter((other) => other.checksum !== pin.checksum), pin], result: found };
   });
+}
+
+/** Record an upload through the same library and immutable store as a local add. */
+export async function addPackageFiles(files: ReadonlyMap<string, Uint8Array>, found: SkillPackage, guards: {
+  beforeWrite(): Promise<() => void>; writing(): void;
+}): Promise<"stored" | "already-exists"> {
+  prepareCotalHomeForWrite();
+  ensureDirNoSymlink(homeCotalDir(), "skill-packages");
+  const lock = await acquireLockAsync(addedLock(), libraryLock);
+  try {
+    const pins = readAdded();
+    const listed = libraryPackagePin(found.name, found.version);
+    if (listed && listed.checksum !== found.checksum) return "already-exists";
+    if (listed && storedPackage(listed)) return "stored";
+    const check = await guards.beforeWrite();
+    check();
+    guards.writing();
+    const pin = storePackage(files, found);
+    if (!listed) writeSecretFileAtomic(addedPath(), `${JSON.stringify([...pins, pin], null, 2)}\n`);
+    if (!storedPackage(pin) || !libraryPackagePin(found.name, found.version)) throw new Error("The uploaded package could not be read back.");
+    return "stored";
+  } finally { lock.release(); }
 }
 
 /** Take an added package out of the library, also when its stored copy is damaged or gone. Agents that

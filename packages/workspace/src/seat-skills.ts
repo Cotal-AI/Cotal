@@ -6,15 +6,15 @@
 import { lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { acquireLock, assertLifecycleToken, ensureDirNoSymlink, realDirNoSymlink, rejectionText, writeSecretFileAtomic, type AgentDef, type LaunchSkills } from "@cotal-ai/core";
+import { acquireLock, acquireLockAsync, assertLifecycleToken, ensureDirNoSymlink, realDirNoSymlink, rejectionText, writeSecretFileAtomic, type AgentDef, type LaunchSkills } from "@cotal-ai/core";
 import {
-  changeSelection, emptySelection, selectedSkills, standingGuidance, SELECTION_FORMAT, SKILL_REPORT_FORMAT, SKILL_VIEW_FORMAT,
+  changeSelection, emptySelection, selectedSkills, standingGuidance, MAX_SELECTION_BYTES, SELECTION_FORMAT, SKILL_REPORT_FORMAT, SKILL_VIEW_FORMAT,
   type AgentSelection, type ChoiceValue, type PackageLookup, type PackagePin, type SelectedSkills, type SelectionChange, type SelectionResult, type SkillReport, type SkillView, type StoredSelection,
 } from "@cotal-ai/core/agent-selection";
 import type { SkillPackage } from "@cotal-ai/core/skill-package";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import { readLocalRecordSource } from "./local-record-source.js";
-import { parsePackageReference, pinPackage, resolvePackage, skillStoreDir, storedPackage, storedPackageDir, versionInRange } from "./skill-library.js";
+import { parsePackageReference, pinPackage, prepareShippedCopies, resolvePackage, skillStoreDir, storedPackage, storedPackageDir, versionInRange } from "./skill-library.js";
 
 /** What a persona, a template or a spawn chooses for a new agent, written by a person. */
 export interface SkillChoice {
@@ -116,12 +116,12 @@ export function localSkillAgents(workspaceRoot: string, name: string, space?: st
 }
 
 /** One lookup reads and checks each package once, however many skills of it are chosen. */
-function lookupOnce(): (pin: PackagePin) => SkillPackage | undefined {
+function lookupOnce(readPackage: PackageLookup = storedPackage): PackageLookup {
   const read = new Map<string, SkillPackage | undefined>();
   return (pin) => {
-    if (!read.has(pin.checksum)) read.set(pin.checksum, storedPackage(pin));
-    const found = read.get(pin.checksum);
-    return found?.name === pin.package && found.version === pin.version ? found : undefined;
+    const key = storedPackageDir(pin);
+    if (!read.has(key)) read.set(key, readPackage(pin));
+    return read.get(key);
   };
 }
 
@@ -134,8 +134,10 @@ function viewOf(selection: AgentSelection, lookup: PackageLookup, pathOf = store
   };
 }
 
-function guidanceOf(selection: AgentSelection, lookup: PackageLookup): string | undefined {
-  const text = standingGuidance(selection, lookup, (pin, path) => readFileSync(join(storedPackageDir(pin), ...path.split("/")), "utf8"));
+const readStoredText = (pin: PackagePin, path: string) => readFileSync(join(storedPackageDir(pin), ...path.split("/")), "utf8");
+
+function guidanceOf(selection: AgentSelection, lookup: PackageLookup, readText = readStoredText): string | undefined {
+  const text = standingGuidance(selection, lookup, readText);
   const templates = selection.operatingModel && lookup(selection.operatingModel)?.operatingModel?.templates;
   if (!templates?.length) return text;
   return `${text === undefined ? "" : `${text}\n\n`}Templates for this way of working: ${templates.map((path) => join(storedPackageDir(selection.operatingModel!), ...path.split("/"))).join(", ")}`;
@@ -194,14 +196,20 @@ function firstSelection(agent: string, choice: SkillChoice, pinReference: Pin, l
 /** Publish a list: the list, the standing guidance, and last the view, which is what the connector
  *  watches. */
 function writeSelection(dir: string, stored: StoredSelection): SkillView {
-  const lookup = lookupOnce();
-  const view = viewOf(stored.selection, lookup);
-  const guidance = guidanceOf(stored.selection, lookup);
+  const { view, guidance } = selectionFiles(stored);
+  publishSelection(dir, stored, view, guidance);
+  return view;
+}
+
+function selectionFiles(stored: StoredSelection, lookup = lookupOnce(), readText = readStoredText): { view: SkillView; guidance: string | undefined } {
+  return { view: viewOf(stored.selection, lookup), guidance: guidanceOf(stored.selection, lookup, readText) };
+}
+
+function publishSelection(dir: string, stored: StoredSelection, view: SkillView, guidance: string | undefined): void {
   writeSecretFileAtomic(selectionPath(dir), `${JSON.stringify(stored, null, 2)}\n`);
   if (guidance === undefined) rmSync(guidancePath(dir), { force: true });
   else writeSecretFileAtomic(guidancePath(dir), `${guidance}\n`);
   writeSecretFileAtomic(viewPath(dir), `${JSON.stringify(view, null, 2)}\n`);
-  return view;
 }
 
 function locked<T>(dir: string, run: () => T): T {
@@ -267,4 +275,61 @@ export function changeSeatSkills(dir: string, from: number | undefined, change: 
     if (result.ok) writeSelection(dir, result.stored);
     return result;
   });
+}
+
+/** Resolve only the store of an already identified lifecycle. */
+export function ownedSeatSkillsDir(root: string, uid: string, space: string, name: string): string | undefined {
+  assertLifecycleToken(uid);
+  const dir = realDirNoSymlink(root, ".cotal", "seat-stores", uid, "skills");
+  if (!dir) return undefined;
+  const agent = readJson(agentPath(dir), agentSchema);
+  return agent?.name === name && agent.space === space ? dir : undefined;
+}
+
+export function readRemoteSelection(dir: string): { stored: StoredSelection; skills: Map<string, PackagePin> } {
+  const stored = readStoredSelection(dir);
+  if (!stored || Buffer.byteLength(JSON.stringify(stored.selection)) > MAX_SELECTION_BYTES)
+    throw new Error("This agent has no readable skill list.");
+  const skills = new Map(selectedSkills(stored.selection, lookupOnce()).map(({ skill, pin }) => [skill.name, pin]));
+  return { stored, skills };
+}
+
+function selectionPins(selection: Pick<AgentSelection, "skills" | "operatingModel">): PackagePin[] {
+  return [...selection.skills, ...(selection.operatingModel ? [selection.operatingModel] : [])];
+}
+
+export async function changeSeatSkillsGuarded(dir: string, from: number, change: SelectionChange, guards: {
+  beforeRead(): Promise<() => void>; beforeWrite(): Promise<() => void>; writing(): void;
+}): Promise<SelectionResult> {
+  const lock = await acquireLockAsync(join(dir, "selection.lock"), { waitMs: 10_000, label: "this agent's skill list" });
+  try {
+    (await guards.beforeRead())();
+    const { stored } = readRemoteSelection(dir);
+    const pins = selectionPins({ skills: change.add ?? [], operatingModel: change.operatingModel ?? null });
+    const requested = new Set(pins.map(storedPackageDir));
+    let copies: ReturnType<typeof prepareShippedCopies> | undefined;
+    const needed: NonNullable<typeof copies> = new Map();
+    const lookup = lookupOnce((pin) => {
+      const local = storedPackage(pin);
+      const key = storedPackageDir(pin);
+      if (local || !requested.has(key)) return local;
+      copies ??= prepareShippedCopies(pins);
+      const copy = copies.get(key);
+      if (copy) needed.set(key, copy);
+      return copy?.package;
+    });
+    const result = changeSelection(stored, from, change, lookup);
+    if (result.ok) {
+      const { view, guidance } = selectionFiles(result.stored, lookup, (pin, path) => {
+        const copy = needed.get(storedPackageDir(pin));
+        return copy ? copy.text(path) : readStoredText(pin, path);
+      });
+      const selected = new Set(selectionPins(result.stored.selection).map(storedPackageDir));
+      (await guards.beforeWrite())();
+      guards.writing();
+      for (const [key, copy] of needed) if (selected.has(key)) copy.store();
+      publishSelection(dir, result.stored, view, guidance);
+    }
+    return result;
+  } finally { lock.release(); }
 }

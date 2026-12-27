@@ -169,6 +169,7 @@ await cell("the host dispatcher keeps the v1 retained authority shape and return
       prepareManagedAgentRetirement: async () => { throw new Error("wrong dispatcher arm"); },
       scanManagerGoalIndex: async () => { throw new Error("wrong dispatcher arm"); },
       authorizeManagerAdmin: async () => { throw new Error("wrong dispatcher arm"); },
+      authorizeManagerSkills: async () => { throw new Error("wrong dispatcher arm"); },
       admitManagerRun: async () => { throw new Error("wrong dispatcher arm"); },
       issueManagerRunAttempt: async () => { throw new Error("wrong dispatcher arm"); },
       readRetainedRootExpiresAt: async (target) => { reads.push(target); return expiresAt; },

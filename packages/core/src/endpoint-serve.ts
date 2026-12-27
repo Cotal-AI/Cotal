@@ -70,6 +70,8 @@ export interface EpServeContext {
   /** The broker-delivered request subject. */
   requestSubject?: string;
   request: EndpointRequest;
+  /** Size of the received wire request before parsing. */
+  requestBytes?: number;
   /** This process's `performance.now()` when the request arrived, taken before validation. A
    *  host measures a request budget against it in this process only: it is never persisted, sent,
    *  or compared with another process's clock. */
@@ -300,7 +302,7 @@ interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D 
   beforeEffect(env: EndpointRequest, parsed: P, def: D): Promise<readonly GuardObligation[] | undefined>;
   /** The handler's context. */
   context(a: {
-    parsed: P; env: EndpointRequest; def: D; subject: string; original: unknown; receivedAtMonotonicMs: number;
+    parsed: P; env: EndpointRequest; def: D; subject: string; original: unknown; receivedAtMonotonicMs: number; requestBytes: number;
     obligations: readonly GuardObligation[] | undefined; replyFits: (data: unknown, ceiling: number) => boolean;
     beforeReply: (prepare: () => Promise<() => void>) => void;
   }): C;
@@ -380,7 +382,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     const obligations = await steps.beforeEffect(env, parsed, def);
     const requestId = env.id;
     const ctx = steps.context({
-      parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations,
+      parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations, requestBytes: msg.data.byteLength,
       beforeReply: (prepare) => { prepareRelease = prepare; },
       replyFits: (data, ceiling) => {
         const maxPayload = nc.info?.max_payload;
@@ -738,9 +740,10 @@ export function serveEndpoint(
         await assertTargetCurrent(env, opts.resolveTarget);
       return obligations;
     },
-    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply }) => {
+    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply, requestBytes }) => {
       const ctx: EpServeContext = {
         identity, subject: parsed, requestSubject: subject, request: env, receivedAtMonotonicMs,
+        requestBytes,
         ...(obligations !== undefined ? { obligations } : {}),
         replyFits, beforeReply,
       };
