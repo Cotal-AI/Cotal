@@ -81,7 +81,7 @@ test("moving the service to this app says which agents stop", () => {
   assert.match(takeover({ agentsUnknown: true })!.text, /could not list the agents it runs, so any it runs stop/);
 });
 
-const stale = (space: string) => step({ step: "stale-registration", consent: "remove-old-registration", space, found: `An old copy of this computer's agent host is still registered in ${space}.`, change: "Remove the old registration and start the agent host again." });
+const stale = (space: string) => step({ step: "stale-registration", consent: "remove-old-registration", space, found: `This computer still has an old registration in ${space}.`, change: "Remove the old registration and start the space again." });
 const lost = (space: string) => step({ step: "service-registration", consent: "replace-service-registration", space, found: `This computer needs a new registration in ${space}.`, change: "Close the old request and send a new one." });
 const unsaved = (space: string) => step({ step: "space-reconnect", space, found: `Reconnecting to ${space} wasn't saved.`, change: "Save it again." });
 
@@ -89,7 +89,7 @@ test("a plan that makes more than one change shows them all, each with its space
   const mixed = plan(step({ outcome: "ok", found: "It runs." }), stale("acme"), lost("lab"), step({ step: "spaces", spaces: ["launch", "acme"], found: "2 spaces have stopped on this computer.", change: "Start those spaces again." }));
   assert.deepEqual(planButton(mixed), { act: "apply", label: "Review changes", doing: "Making the changes…", confirm: "Make these changes" });
   assert.deepEqual(planQuestion(mixed, { name: space => space.toUpperCase() }), [{ text: "This makes 3 changes:", items: [
-    "ACME: Remove the old registration and start the agent host again.", "LAB: Close the old request and send a new one.", "LAUNCH, ACME: Start those spaces again."] }]);
+    "ACME: Remove the old registration and start the space again.", "LAB: Close the old request and send a new one.", "LAUNCH, ACME: Start those spaces again."] }]);
   const alike = plan(stale("acme"), stale("lab"));
   assert.equal(planButton(alike)?.label, "Remove old registration", "changes of one kind keep their name");
   assert.equal(planQuestion(alike)?.[0]?.items?.length, 2, "and are listed all the same");
@@ -100,14 +100,14 @@ test("a plan that makes more than one change shows them all, each with its space
 test("one change asks nothing only when the button that was pressed is named after it", () => {
   assert.equal(planQuestion(plan(unsaved("acme"))), undefined);
   assert.equal(planQuestion(plan(unsaved("acme")), { pressed: "Try again" }), undefined);
-  assert.deepEqual(planQuestion(plan(stale("acme")), { pressed: "Try again" }), [{ text: "Cotal checked again, and this is what it would do now:", items: ["acme: Remove the old registration and start the agent host again."] }]);
+  assert.deepEqual(planQuestion(plan(stale("acme")), { pressed: "Try again" }), [{ text: "Cotal checked again, and this is what it would do now:", items: ["acme: Remove the old registration and start the space again."] }]);
   assert.equal(planQuestion(plan(step({ outcome: "cannot" })), { pressed: "Try again" }), undefined, "there is nothing to say yes to");
 });
 
 test("a change that does more than its button can say is told in full first, also when that button was pressed", () => {
   const cases: [PlanStep, string, string | undefined][] = [
     [lost("acme"), "Register again", "acme: Close the old request and send a new one."],
-    [stale("acme"), "Remove old registration", "acme: Remove the old registration and start the agent host again."],
+    [stale("acme"), "Remove old registration", "acme: Remove the old registration and start the space again."],
     [step({ consent: "takeover", resumesMove: true, change: "Finish that move, or put the earlier service back." }), "Finish the move", "Finish that move, or put the earlier service back."],
     [{ ...stale("acme"), finishDisconnect: true }, "Finish turning it off", undefined],
     [step({ consent: "start-stopped", change: "Start it." }), "Start background service", undefined],
@@ -133,10 +133,10 @@ test("a step that failed says why", () => {
   assert.equal(failure({ failed: "It did not start." }), "It did not start.");
   assert.equal(failure({ failed: "Cotal couldn't finish this step.", detail: "the space refused it\nat x.js:3" }), "Cotal couldn't finish this step. The space refused it.", "in the service's words where it has some");
   assert.equal(failure({ failed: "Cotal couldn't finish this step.", detail: "run `cotal daemon status`" }), "Cotal couldn't finish this step.");
-  assert.equal(failure({ failed: "x", failureReason: "still-running" }), "The old agent host is still running, so Cotal left its registration in place.");
+  assert.equal(failure({ failed: "x", failureReason: "still-running" }), "The old connection still answers, so Cotal left its registration in place.");
   const unfinished = { failed: "x", failureReason: "unfinished", space: "acme" } as const;
   assert.equal(failure({ ...unfinished, disconnected: true, afterRemoval: "disconnect" }), "Cotal removed the old registration in acme, but couldn't finish disconnecting the space.");
-  assert.equal(failure({ ...unfinished, afterRemoval: "start", detail: "no agent app is ready" }), "Cotal removed the old registration in acme, but its agent host didn't start again. No agent app is ready.");
+  assert.equal(failure({ ...unfinished, afterRemoval: "start", detail: "no agent app is ready" }), "Cotal removed the old registration in acme, but the space didn't connect again. No agent app is ready.");
   assert.equal(failure({ ...unfinished, disconnected: true }), "Cotal couldn't finish disconnecting acme, so its old registration may still be there.", "nothing is called removed unless the service says so");
 });
 
