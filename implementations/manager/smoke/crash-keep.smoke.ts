@@ -67,7 +67,8 @@ if (o.helper) {
   await new Promise((resolve, reject) => {
     helper.once("message", resolve);
     helper.once("error", reject);
-    helper.once("exit", () => { process.exitCode = 1; reject(new Error("helper exited before readiness")); });
+    // The helper said why. A thrown error would bury that under its stack, and a failed start reports the last line only.
+    helper.once("exit", () => process.exit(1));
   });
   helper.unref();
   writeFileSync(o.helper, String(helper.pid));
