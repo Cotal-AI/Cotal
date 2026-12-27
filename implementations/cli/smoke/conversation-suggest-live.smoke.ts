@@ -364,6 +364,25 @@ try {
     assert(!("pending" in await ask("without", "session-without", TEAM)));
     assert.deepEqual(savedFor("session-without")[0]!.remote.material.grant.scope, []);
   });
+  await check("a later selection that is neither the saved request nor the approval needs its own approval, also when only `artifacts-read` differs", async () => {
+    const wide: Selection = { ...TEAM, capabilities: ["run", "spawn"] }, narrow: Selection = { ...TEAM, capabilities: ["spawn"] };
+    assert("pending" in await ask("other", "session-other", wide));
+    const first = posts.at(-1)!.requestId;
+    approve(first, { ...TEAM, v: 2, capabilities: ["artifacts-read", "spawn"] });
+    assert(!("pending" in await ask("other", "session-other", wide)));
+    const later = await ask("other", "session-other", narrow);
+    assert("pending" in later && later.pending.requestId !== first, "it did not resume an approval that also opens files");
+    assert.deepEqual(posts.at(-1)!.selection, narrow);
+    assert(savedFor("session-other").some((r) => r.requestId === first && r.remote.material), "the saved approval was retained");
+  });
+  await check("control: a later selection equal to an approval in version 2 without `artifacts-read` resumes it", async () => {
+    assert("pending" in await ask("equal", "session-equal", { ...TEAM, capabilities: ["run", "spawn"] }));
+    approve(posts.at(-1)!.requestId, { ...TEAM, v: 2, capabilities: ["spawn"] });
+    assert(!("pending" in await ask("equal", "session-equal", { ...TEAM, capabilities: ["run", "spawn"] })));
+    const sent = posts.length;
+    assert(!("pending" in await ask("equal", "session-equal", { ...TEAM, capabilities: ["spawn"] })));
+    assert.equal(posts.length, sent, "nothing was asked again");
+  });
   await check("an approval in version 2 narrowed to nothing connects with nothing", async () => {
     assert("pending" in await ask("nothing", "session-nothing", TEAM));
     approve(posts.at(-1)!.requestId, { ...selectionWith([]), v: 2 });

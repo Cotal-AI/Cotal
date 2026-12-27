@@ -133,14 +133,9 @@ export function conversationSelection(input: {
 export const CONVERSATION_BASELINE: ConversationSelection = deepFreeze({ v: 1, channels: [], role: null, capabilities: [], endpoints: [] });
 
 /** What a creation request carries as `selectionVersions` to say that its client reads an approval in version 2. It
- *  asks for no permission. Sent only to an authority that advertises version 2, and only with a new request. */
+ *  asks for no permission. Sent only to an authority that advertises version 2, and only with a new request that
+ *  carries a selection or may suggest one. */
 export const CONVERSATION_SELECTION_VERSIONS: readonly [1, 2] = deepFreeze([1, 2] as const);
-
-/** `selection` as version 1 would hold it: without `artifacts-read`. For comparing an approval in version 2 with
- *  what a caller asks for, which never names that capability. */
-export function withoutArtifactsRead(selection: ConversationSelection): ConversationSelection {
-  return { ...selection, v: 1, capabilities: selection.capabilities.filter((c) => c !== ARTIFACTS_READ_CAPABILITY) };
-}
 
 export const isConversationBaseline = (value: unknown): boolean => JSON.stringify(value) === JSON.stringify(CONVERSATION_BASELINE);
 

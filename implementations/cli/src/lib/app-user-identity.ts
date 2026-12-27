@@ -4,7 +4,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
-  CONVERSATION_SELECTION_VERSIONS, CONVERSATION_SUGGESTED, withoutArtifactsRead, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
+  CONVERSATION_SELECTION_VERSIONS, CONVERSATION_SUGGESTED, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection, type ConversationSuggested,
 } from "@cotal-ai/core";
@@ -46,8 +46,9 @@ interface SavedIdentity {
   /** Advisory capabilities the creation request carried beside `selection`. Fixed at creation and
    *  bound into the resume commitment only when present. */
   suggested?: ConversationSuggested;
-  /** Set where the authority takes version 2: the request says that it also reads an approval in that version.
-   *  Fixed at creation, so a replay says the same as the request it repeats. */
+  /** Set where the authority takes version 2 and the request has a selection or may suggest one: it says that it
+   *  also reads an approval in that version. A request that asks for nothing does not say so, and refuses such an
+   *  approval. Fixed at creation, so a replay says the same as the request it repeats. */
   selectionVersions?: readonly [1, 2];
   /** `approval` marks a request under connection approval: always one made by this version, and one
    *  saved before with no issued identity from before it is sent again. Its issued answer must
@@ -605,7 +606,8 @@ function matchesApprovedRequest(record: SavedIdentity, name: string, selection?:
   if (!selection && record.proof) return true;
   const wanted = canonicalJson(selection ?? null);
   const approved = record.remote?.material?.approval?.approved;
-  return wanted === canonicalJson(record.selection ?? null) || wanted === canonicalJson(approved?.v === 2 ? withoutArtifactsRead(approved) : approved ?? null);
+  // A caller's selection is in version 1, which cannot name `artifacts-read`, so it never equals an approval that has it.
+  return wanted === canonicalJson(record.selection ?? null) || wanted === canonicalJson(approved ? { ...approved, v: 1 } : null);
 }
 
 /** Prefer a matching approved selection, never an identity from another space. */

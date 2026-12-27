@@ -313,10 +313,13 @@ outside your own grant before asking anyone, nothing is issued and the reply nam
 item. There is no fallback to the event-only identity. Its own event channel stays the first post
 entry. A remote mesh must also advertise `conversationIdentitySelection` version 1, or a selection
 is refused before any request.
-Where the mesh also advertises `conversationIdentitySelectionV2` version 2, a new request says that it
-reads an approval in that version. It asks for no more. The person can then choose on the approval page
-that the conversation opens files and sends none (`artifacts-read`). A conversation approved before keeps
-the access it was approved with.
+Where the mesh also advertises `conversationIdentitySelectionV2` version 2, a new request that carries a
+selection, or leaves `capabilities` out, says that it reads an approval in that version. It asks for no
+more. The person can then choose on the approval page that the conversation opens files and sends none
+(`artifacts-read`). Later, the same request resumes that approval, and so does one without a selection. Any
+other selection needs its own approval. A request that asks for nothing, with an empty `capabilities` list, no channels and no role, does not say
+that it reads version 2, so it can't be approved for `artifacts-read`. A conversation approved before
+keeps the access it was approved with.
 Endpoint calls are not selectable through this connection approval contract, which accepts only
 an empty endpoint selection. These conversations do not offer `cotal_endpoints`, `cotal_describe`
 or `cotal_invoke`.
