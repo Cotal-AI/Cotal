@@ -61,9 +61,8 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   serve files.
 - **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
 - **Going back** to an earlier release works without a change to the broker. A release before 0.224.0 does not
-  check who published a request. A release without `share` cannot open a file shared with one agent, and it may
-  delete a file that only such a share keeps. If it does, the share does not open the file after the next update
-  either, also when somebody puts the same file again, so be prepared to send it again. If a cleanup was
+  check who published a request. A release without `share` cannot open a file shared with one agent. It keeps the
+  file until the share would have lapsed, so the share opens it again after the next update. If a cleanup was
   interrupted before the change, an agent can lose its hold on a file it uploaded and has to put it again. When a
   channel message names a file with a `ref`, that release attaches it once the sender confirms it. Do not
   change the space's store while the earlier release runs: it leaves the rows of shares and of an

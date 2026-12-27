@@ -41,7 +41,7 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, directPointerKey, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestPrincipalFilter, digestSharesFilter, directPointerKey, isShareHold, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
 import { ownerUsage } from "../src/artifact-usage.js";
 import { sweepOnce, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
@@ -54,7 +54,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 111;
+const EXPECTED_CELLS = 117;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -555,12 +555,26 @@ async function run(kind: Kind): Promise<void> {
   cell("a share keeps the bytes past the upload's own day and until it lapses, one that was ended does not, and a value the daemon did not write in a share's place keeps them",
     day.held && day.dropped === undefined && day.lone !== undefined && later.held === undefined && later.ref === closed("fetch-begin") && later.lone !== undefined, { day, later });
 
+  // ---- the hold that keeps a shared file from an earlier release, which knows no shares ----
+  const holdsOf = async (d: string) => (await sweepKv.reserve.scan(digestPrincipalFilter(d))).filter((e) => e.operation === "PUT" && isShareHold(e.key)).map((e) => e.json<{ deadline: number; pointerEpoch?: string }>());
+  const back = await put(ann, randomBytes(52)), backOp = op(back, ben), backMade = await share(ann, backOp);
+  await share(ann, backOp);
+  const backHolds = await holdsOf(back);
+  cell("a share leaves one reservation with time left until it lapses, at the kept object's epoch where the store has one, and asked for again it leaves no second",
+    JSON.stringify(backHolds.map((h) => [h.deadline, h.pointerEpoch])) === JSON.stringify([[backMade.expiresAt, (await objects.stat(back))?.epoch]]), backHolds);
+  const bare = op(await put(ann, randomBytes(53)), ben), create = dataKv.reserve.create.bind(dataKv.reserve);
+  dataKv.reserve.create = () => Promise.reject(new Error("the hold broke off"));
+  const unheld = await refusal(verbs.share(scope)(ctx(ann, bare)));
+  dataKv.reserve.create = create;
+  cell("where that cannot be written, nothing is shared", unheld !== "ok" && await index.readAttachment(sharePlace(bare.ref), bare.digest) === undefined && await refusal(verbs.share(scope)(ctx(ann, bare))) === "ok", unheld);
+
   // ---- a first sweep that comes late, and one that cannot read ----
   const late = await cutHere(), scan = sweepKv.attach.scan.bind(sweepKv.attach);
   sweepKv.attach.scan = (filter, opts) => filter === digestSharesFilter(late.unused) ? Promise.reject(new Error("the scan broke off")) : scan(filter, opts);
   const broke = await refusal(sweep(2 * ARTIFACT_ATTACHMENT_TTL_MS + HOUR));
   sweepKv.attach.scan = scan;
   await sweep(2 * ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
+  cell("the hold goes with the sweep once the share has lapsed (control: it was there)", backHolds.length === 1 && (await holdsOf(back)).length === 0, await holdsOf(back));
   cell("a first sweep four weeks late, which also removes what the attachments and shares left, reports the same; one that cannot read them reports nothing and leaves it to the next",
     broke.endsWith("the scan broke off") && reported(late) === ONLY_THE_UNUSED, { broke, reported: reported(late) });
 

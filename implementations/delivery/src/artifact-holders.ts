@@ -22,7 +22,7 @@
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import {
   DIRECT_PENDING_ALL, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, PRINCIPAL_ROW_FILTER,
-  directGenerationKey, directPointerDigest, isAttachmentRowKey, isIndexKey,
+  directGenerationKey, directPointerDigest, isAttachmentRowKey, isIndexKey, isShareHold,
 } from "./artifact-keys.js";
 
 /** The closed answer to `artifactHolders`. `live` is a lower bound when `capped`. */
@@ -96,7 +96,7 @@ const directRows = (ix: IndexSnapshot): Row[] =>
 /** How many rows still name bytes at `now`. */
 function liveRowsOf(ix: IndexSnapshot, now: number): number {
   return ix.attachments.filter((a) => a.value.state === "attached").length
-    + ix.principals.filter((p) => p.bucket === "reserve" && typeof p.value.deadline === "number" && p.value.deadline > now).length
+    + ix.principals.filter((p) => p.bucket === "reserve" && !isShareHold(p.key) && typeof p.value.deadline === "number" && p.value.deadline > now).length
     + ix.uploads.filter((u) => UPLOAD_LIVE.has(String(u.value.state))).length
     + ix.pending.length
     + ix.pointers.filter((k) => k.value.state === "claiming" || k.value.state === "deleting").length;

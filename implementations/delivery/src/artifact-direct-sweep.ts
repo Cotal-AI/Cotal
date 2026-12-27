@@ -30,7 +30,7 @@ import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.j
 import {
   attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, DIRECT_PENDING_ALL, directPendingFilter, directPendingUpload, directPointerDigest, parsePendingKey,
   PRINCIPAL_ROW_FILTER,
-  directPointerKey, directUploadId, directUploadKey, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, indexKeyPlace,
+  directPointerKey, directUploadId, directUploadKey, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, indexKeyPlace, isShareHold,
 } from "./artifact-keys.js";
 import { channelHolds, type AttachmentRow } from "./artifact-index.js";
 import type { DirectCharges } from "./artifact-direct-charges.js";
@@ -252,6 +252,7 @@ async function claimIfUnheld(deps: Pass, digest: string): Promise<boolean> {
   // A reservation holds only at the pointer's epoch, and only until its deadline (the sweep's pass 1
   // deletes a lapsed one and emits its audit event).
   for (const e of (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).filter(isStored)) {
+    if (isShareHold(e.key)) continue;
     if (e.operation === "REFUSED") return false;
     const r = e.json<{ pointerEpoch?: string; deadline?: number }>();
     if (r.pointerEpoch === p.value.epoch && (r.deadline ?? 0) > deps.now) return false;

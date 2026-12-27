@@ -37,7 +37,7 @@
 import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_INDEX_MARKER_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
-import { attachmentIndexKey, attachmentKey, digestOfToken, digestPrincipalFilter, isIndexKey, isSharePlace, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestOfToken, digestPrincipalFilter, isIndexKey, isShareHold, isSharePlace, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
 import { attachedFrom, attachmentsByDigest, channelHolds, dropIndexRow, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
@@ -107,7 +107,7 @@ async function putBack(deps: SweepDeps, digest: string): Promise<void> {
   }
 }
 
-const reserved = async (deps: SweepDeps, digest: string) => (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored);
+const reserved = async (deps: SweepDeps, digest: string) => (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some((e) => isStored(e) && !isShareHold(e.key));
 
 /** Passes 3 and 4 on a store that this service writes: remove every file that nothing holds.
  *

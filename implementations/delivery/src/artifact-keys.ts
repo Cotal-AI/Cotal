@@ -13,11 +13,14 @@
  *    attachment's *place*; everything below takes either;
  *  - the attachment digest index: `=d.<digestToken>.<place>`; `=` cannot start a channel token, so
  *    the families never collide and the list filter never matches a row of another;
- *  - possession and reservation: `<digestToken>.<owner>.<actor>.<lifecycleUid>`.
+ *  - possession and reservation: `<digestToken>.<owner>.<actor>.<lifecycleUid>`;
+ *  - a share's hold, in the reservation bucket: `<digestToken>.<owner>.<actor>.share-<32 hex>`. `-` cannot stand in
+ *    a lifecycleUid, so it is never an upload's.
  *
  * `digestToken` is the 64 lowercase hex digits of the sha256: one subject token, and the digest is
  * `sha256:<digestToken>`.
  */
+import { randomBytes } from "node:crypto";
 import { assertLifecycleToken, assertValidChannel, assertValidOwnerToken, isConcreteChannel, principalKey } from "@cotal-ai/core";
 
 const DIGEST = /^sha256:([0-9a-f]{64})$/;
@@ -130,6 +133,14 @@ export function parseAttachmentKey(key: string): { place: string; digest: string
 export function principalDigestKey(digest: string, caller: { owner: string; actor: string; uid: string }): string {
   return `${digestToken(digest)}.${principalKey(caller.owner, caller.actor).key}.${assertLifecycleToken(caller.uid, "lifecycleUid")}`;
 }
+
+/** A new hold of one share of `digest`, made by `from`. No two calls answer the same key. */
+export function newShareHoldKey(digest: string, from: { owner: string; actor: string }): string {
+  return `${digestToken(digest)}.${principalKey(from.owner, from.actor).key}.${SHARE_HOLD}${randomBytes(16).toString("hex")}`;
+}
+const SHARE_HOLD = "share-";
+/** Whether a key in the reservation bucket is a share's hold rather than an upload's reservation. */
+export const isShareHold = (key: string): boolean => key.slice(key.lastIndexOf(".") + 1).startsWith(SHARE_HOLD);
 
 /** The direct path's families. `=` cannot start a channel or a digest token, and the four
  *  prefixes are disjoint from each other and from the families above. */

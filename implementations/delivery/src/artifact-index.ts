@@ -11,6 +11,8 @@
  *  - possession `<digestToken>.<owner>.<actor>.<uid>`: `{size, name, mediaType, committedAt,
  *    reservationId}`, the commit-time metadata of that lifecycle's latest completed commit;
  *  - reservation, same key shape: `{deadline, reservationId}`, written first by every commit attempt;
+ *  - a share's hold, beside the reservations: `{deadline, reservationId, pointerEpoch?}`, for a release that knows no
+ *    shares ({@link ArtifactIndex.holdShared});
  *  - attachment `<place>.<digestToken>`, the place a channel or a share: `{state, confirmerLifecycleUid,
  *    name, mediaType, size, createdAt, expiresAt, pinned, objectEpoch?, commitId?, reservationId?, share?}`, and its digest-index row
  *    `=d.<digestToken>.<place>`, which holds nothing its key does not say.
@@ -27,7 +29,7 @@
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
 import { isStored, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, newShareHoldKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
 
@@ -196,6 +198,16 @@ export class ArtifactIndex {
     catch (err) { if (!isCasLoss(err)) throw err; }
   }
 
+  /** Keep a file that is about to be shared from an earlier release, until the share lapses. Such a release does not read a
+   *  share, and its sweep would remove a file that only a share keeps. It leaves one alone that has a reservation with
+   *  time left, on a direct store at the kept object's epoch. This is one, under a key of its own: it is written
+   *  once, and nothing changes, repairs or ends it. This release does not count it as holding anything
+   *  ({@link isShareHold}); the sweep deletes it when its time is over. */
+  private async holdShared(digest: string, from: ShareEnds["from"], { expiresAt: deadline, objectEpoch }: AttachmentRow, guard: WriteGuard): Promise<void> {
+    const key = newShareHoldKey(digest, from);
+    await this.kv.reserve.create(key, { deadline, reservationId: key.slice(key.lastIndexOf(".") + 1), ...(objectEpoch === undefined ? {} : { pointerEpoch: objectEpoch }) }, () => guard("the hold of the share"));
+  }
+
   /** Insert-if-absent attach, index row first (S19), and the attachment right behind it. A live
    *  channel row that already exists is left exactly as it is: attach is idempotent and lifetime-neutral. An
    *  `expired` tombstone is not live, nor is a row made for another stored object, so a confirm over one is a
@@ -212,6 +224,8 @@ export class ArtifactIndex {
     for (let attempt = 0; attempt < 4; attempt++) {
       const { e, holds } = await read();
       if (holds) return undefined;
+      // Before the share, so that none stands without it.
+      if (row.share !== undefined && attempt === 0) await this.holdShared(digest, row.share.from, row, guard);
       try {
         const made = await this.kv.attach.putBehind({ key: attachmentIndexKey(digest, place), guard: () => guard("the attachment index row") }, key, row,
           { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 });
