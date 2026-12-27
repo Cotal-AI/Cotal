@@ -722,6 +722,8 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     // A space that was asked before the sign-in could not say yet which account it answers with.
     refuseOtherSpace(opts, answer ?? await step(() => askSpace(opts, check)));
     opts.report("connect: checking this computer and turning on the space", { step: "connect", outcome: "running", detail: "Checking this computer and turning on the space." });
+    // An agent host that starts here has just looked for its agent apps. One that ran before is asked to do that again.
+    const ran = await step(() => managerViaDaemon(opts, { op: "manager-status", space: opts.space })) as HostedManager;
     const intent = await step(() => exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true }));
     if (!intent.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", intent.error.message);
     opts.report("connect: starting the agent host", { step: "connect", outcome: "running", detail: "Starting the agent host." });
@@ -729,7 +731,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       refresh: async space => await managerViaDaemon(opts, { op: "manager-status", space }) as HostedManager,
       start: async space => await managerViaDaemon(opts, { op: "manager-start", space }) as HostedManager,
     }));
-    const inspectedExisting = manager.state === "answering";
+    const inspectedExisting = ran.pid !== undefined && manager.state === "answering" && manager.pid === ran.pid;
     let refreshed = false;
     const newlyResolvable = hasNewApplications(manager);
     if (newlyResolvable) refreshed = await refreshApplications(effectiveOpts, steps);
