@@ -610,7 +610,7 @@ function runUnixGateway(childEnv: NodeJS.ProcessEnv, sidecar: ReturnType<typeof 
 
   let shuttingDown = false;
   let recordedParent: GatewayProcess | undefined;
-  const shutdown = async (code: number): Promise<void> => {
+  const shutdown = async (code: number, endedAlone = false): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     const terminate = (): void => {
@@ -643,6 +643,9 @@ function runUnixGateway(childEnv: NodeJS.ProcessEnv, sidecar: ReturnType<typeof 
     // did), the gateway may still be running and using both directories, so they stay and the log
     // says where.
     if (drained.status === "rejected") {
+      // A gateway that ended by itself has said why, and a failed start is reported with the last line of the terminal.
+      // The profile keeps its process record, so the next start proves that nothing of this gateway still runs.
+      if (claim && endedAlone) process.exit(1);
       const left = [dirname(controlPath), dirname(material), ...((claim ?? disposable) ? [managed!.root] : [])].join(", ");
       log(`could not prove the gateway exited (${String((drained.reason as Error).message).replace(/\s+/g, " ").trim()}), so ${left} is left on disk; remove it once the gateway has exited`);
       if (claim) process.exit(1);
@@ -681,7 +684,7 @@ function runUnixGateway(childEnv: NodeJS.ProcessEnv, sidecar: ReturnType<typeof 
     process.exit(code);
   };
 
-  child.on("exit", (code) => void shutdown(code ?? 0));
+  child.on("exit", (code) => void shutdown(code ?? 0, true));
   child.on("error", (e) => {
     log(`failed to launch hermes gateway: ${e.message} — is uv (and hermes-agent) available?`);
     void shutdown(1);
