@@ -285,7 +285,7 @@ for (const s of specs) {
   lines.push("");
   if (s.name === "cotal_inbox") {
     lines.push(
-      "**Connector variants:** Claude Code exposes the `peek` argument and otherwise reads the whole local inbox, one receivable window per call. OpenCode, Codex, Hermes, and Pi expose no arguments: the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. Jcode also pulls only buffered quiet ambient but keeps the `peek` argument. On every variant the call clears only what that response actually carried.",
+      "**Connector variants:** Claude Code reads the whole local inbox, one receivable window per call. On OpenCode, Codex, Hermes, Pi and Jcode the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. With `peek`, it shows the queued automatic messages there too and clears nothing. On every variant the call clears only what that response actually carried.",
     );
     lines.push("");
   }
