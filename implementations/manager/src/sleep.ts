@@ -51,10 +51,10 @@ export interface AsleepSeatEntry {
   stopTrackingGroup?: () => void;
 }
 
-/** Coordinates `sleep`, `wake`, boot recovery of sleeping seats, and despawn of sleeping seats. */
 /** A replacement that did not come up. Its container is known from the moment its launch was recorded, with or without a handle. */
 export interface FailedReplacement { handle?: ManagedAgent["handle"]; workReference?: RuntimeReference; unconfirmed?: true }
 
+/** Coordinates `sleep`, `wake`, boot recovery of sleeping seats, and despawn of sleeping seats. */
 export class ManagerSleep {
   readonly asleep = new Map<string, AsleepSeatEntry>();
   private readonly seatLocks = new Map<string, Promise<void>>();

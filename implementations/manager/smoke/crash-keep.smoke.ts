@@ -84,6 +84,8 @@ if (o.name === "native-terminal") {
   process.stdin.setRawMode(true);
   process.stdin.on("data", () => console.log("native-input:" + process.stdout.columns + "x" + process.stdout.rows));
 }
+// The terminal closes with the program that held it. This agent outlives that, so its run has something left to end.
+if (o.name === "native-crash" && process.platform === "darwin") process.on("SIGHUP", () => {});
 const ep = new CotalEndpoint({space: o.space, servers: o.servers, creds: readFileSync(o.creds, "utf8"),
   lifecycleUid: o.lifecycleUid, acceptedToken: o.acceptedToken, channels: [], consume: false,
   card: {id: o.id, name: o.name, kind: "agent", meta: {"ai.cotal.manager.instance": process.env.COTAL_MANAGER_INSTANCE}}});
