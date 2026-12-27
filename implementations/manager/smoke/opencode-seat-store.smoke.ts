@@ -38,7 +38,7 @@ writeFileSync(stub, `#!/bin/sh
 case "$1" in
   --version) echo "1.2.3" ;;
   serve)
-    echo "[stub-db] $OPENCODE_DB" >&2
+    printf %s "$OPENCODE_DB" > "$0.db"
     [ -e "$OPENCODE_DB" ] || printf %s "$STUB_WRITER" > "$OPENCODE_DB"
     echo "[cotal-session] stub-session"; trap 'kill $! 2>/dev/null; exit 0' TERM; sleep 600 & wait ;;
   *) exit 2 ;;
@@ -63,6 +63,8 @@ async function runSeat(name: string, lifecycleUid: string, writer: string): Prom
     space: "store-smoke", name, id: seatId(lifecycleUid), lifecycleUid, servers: "nats://127.0.0.1:1",
     workspaceRoot: root, events: false, resolvedBinaries: { opencode: stub },
   });
+  const given = `${stub}.db`;
+  rmSync(given, { force: true });
   try {
     const child = spawn(spec.command, spec.args, {
       env: { ...spec.env, COTAL_SERVE_HEADLESS: "1", STUB_WRITER: writer }, cwd: root, stdio: ["ignore", "pipe", "pipe"],
@@ -75,8 +77,9 @@ async function runSeat(name: string, lifecycleUid: string, writer: string): Prom
       await new Promise((r) => setTimeout(r, 50));
     child.kill("SIGTERM");
     await exited;
-    const db = /\[stub-db\] (\S+)/.exec(out)?.[1];
-    if (!db || !/\[cotal-serve\]/.test(out)) throw new Error(`the seat did not come up: ${out}`);
+    // The launcher keeps the server's own output to itself, so the stub leaves the path it was given in a file.
+    if (!existsSync(given) || !/\[cotal-serve\]/.test(out)) throw new Error(`the seat did not come up: ${out}`);
+    const db = readFileSync(given, "utf8");
     const bootLog = /OpenCode boot log: (\S+)/.exec(out)?.[1];
     if (bootLog) bootLogs.set(db, bootLog);
     return db;
