@@ -1,5 +1,17 @@
 # @cotal-ai/connector-core
 
+## 0.238.0
+
+### Minor Changes
+
+- 57f7f11: An agent can send a peer a direct message that answers none of the peer's messages: `cotal_dm` takes `newConversation: true`. Without it, a DM to a peer whose waiting messages belong to several conversations is refused, and the refusal now names this way out beside `replyTo`. The waiting messages keep waiting.
+- 7bfcef1: The text that connected agents receive at the start now puts your way of working first: when the task, the persona, an Operating Model or the person says who reports what, and where, the agent follows that. Without such a rule, shared work still goes to the channel and private details go by direct message. The start text no longer tells agents to prefer Cotal peers over an app's own helpers, to leave a channel when their part is done, or to stay silent; it says what each of these does. The descriptions of `cotal_anycast`, `cotal_channel_info`, `cotal_channels`, `cotal_join`, `cotal_leave`, `cotal_persona` and `cotal_spawn`, and of the `mentions` field of `cotal_send`, lose similar advice.
+
+### Patch Changes
+
+- 8994b1a: An agent can now answer one direct message with several. After the first `cotal_dm` that named a message in `replyTo`, a second one naming the same message was refused as "not a message from this peer that is waiting for an answer", so progress and the final result could not be filed under the question they belong to. A message that answered the agent's own question can be named too. A DM to another peer, sent from a Hermes session whose question already had an answer, does not carry that question's ids any more.
+- e7e639b: A `cotal_dm` to a name was refused as ambiguous once a peer had reconnected under a new instance ID, because its earlier sessions still counted. A DM whose `replyTo` names a message from a peer with that name now goes to that message's sender. A DM with `newConversation: true` goes to the peer on the roster. Any other DM to a shared name is still refused. When one peer with that name is on the roster, the refusal now says which one it is, lists the others newest first, and names both options. A DM to a blank name or to the session's own instance ID is now always refused, also where another peer has that as its display name.
+
 ## 0.237.0
 
 ### Patch Changes
