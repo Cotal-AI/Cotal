@@ -272,13 +272,40 @@ try {
     check("and all three files stay", computer.files().join() === ["builder.json", `${one}.retirement`, `${two}.retirement`].sort().join(), computer.files());
     manager["retirement"].pending.stop();
   }
-  {
+  for (const lingers of [false, true]) {
+    // The disk refuses the first write, or the one that says that the process ended, while the service is away.
     const computer = new Computer(), manager = computer.manager().startPending();
-    const { agent, uid } = await computer.run(manager, "builder");
-    mkdirSync(join(computer.records, `${uid}.retirement`, "taken"), { recursive: true });
+    const { agent, uid, end } = await computer.run(manager, "builder", lingers), file = join(computer.records, `${uid}.retirement`);
+    const refuse = () => { rmSync(file, { force: true }); mkdirSync(join(file, "taken"), { recursive: true }); };
+    if (!lingers) refuse();
     computer.stop(manager, agent);
+    if (lingers) { await pass(1); refuse(); end(); }
     await pass(1);
-    check("a retirement that cannot be written down leaves the seat record", readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === uid && manager["retirement"].hasHold("builder"), computer.files());
+    const left = readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === uid && manager["retirement"].hasHold("builder"), said = logs.length;
+    await pass(120);
+    const silent = !logs.slice(said).some((line) => line.includes("could not be written down"));
+    rmSync(file, { recursive: true });
+    await pass(300);
+    check(`a retirement ${lingers ? "whose exit " : "that "}cannot be written down leaves the seat record, and is written as soon as the disk allows it`, left && silent
+      && computer.files().join() === `${uid}.retirement` && computer.pending(uid)?.exited === true, { left, silent, files: computer.files(), pending: computer.pending(uid) });
+    manager["retirement"].pending.stop();
+    const next = computer.manager().loadPending(), held = next["retirement"].hasHold("builder");
+    computer.answer = "retired";
+    next.startPending();
+    await pass(1);
+    check(`${lingers ? "then" : "so that"} the next Manager holds the name and finishes it`, held && computer.files().length === 0 && !next["retirement"].hasHold("builder"), computer.files());
+  }
+  {
+    // The same where the service has confirmed and only the process is left: the file is written, and nobody is asked again.
+    const computer = new Computer(), manager = computer.manager().startPending(), { agent, uid } = await computer.run(manager, "builder", true), file = join(computer.records, `${uid}.retirement`);
+    mkdirSync(join(file, "taken"), { recursive: true });
+    computer.answer = "retired";
+    computer.stop(manager, agent);
+    await pass(5);
+    rmSync(file, { recursive: true });
+    await pass(300);
+    check("a confirmed one is written later too, keeps the seat record until the exit is proved, and asks the service no more", computer.asked.length === 1 && manager["retirement"].hasHold("builder")
+      && computer.files().join() === ["builder.json", `${uid}.retirement`].sort().join() && computer.pending(uid)?.exited === false, { asked: computer.asked, files: computer.files() });
     manager["retirement"].pending.stop();
   }
   {

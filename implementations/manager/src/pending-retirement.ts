@@ -44,6 +44,8 @@ interface Entry {
   answered?: boolean;
   /** The service confirmed the retirement before the exit was proved. */
   confirmed?: boolean;
+  /** The file does not say yet what `record` says. */
+  unsaved?: boolean;
   /** What was already said about this retirement, so a repeat stays silent. */
   said: Set<string>;
 }
@@ -56,6 +58,8 @@ export interface PendingRetirementsDeps {
   retire(target: TeardownTarget): Promise<void>;
   /** The process of the agent ended. */
   exited(target: TeardownTarget): void;
+  /** The seat record of the agent may go. */
+  recorded(target: TeardownTarget): void;
 }
 
 /** The retirements this Manager still owes, on disk and in memory, and their retries. */
@@ -73,7 +77,7 @@ export class PendingRetirements {
 
   /** Write down a retirement before the seat's own record goes. True when that record may go: the exit is proved
    *  and the retirement is on disk, or this lifecycle has none to write down. A delegated agent has none, since
-   *  only its user's intent retires it. The Manager goes on with one it could not write down, while it runs. */
+   *  only its user's intent retires it. The Manager goes on with one it could not write down, and each retry writes again. */
   record(target: TeardownTarget, exited: boolean, handle?: AgentHandle): boolean {
     const principal = parsePrincipalKey(target.id);
     if (!principal || !this.state.userMode || !target.userOwner || target.delegated || target.delegatedHandle) return true;
@@ -81,16 +85,17 @@ export class PendingRetirements {
       version: "cotal-pending-retirement/v1" as const, space: this.config.space, instanceId: this.state.managerInstanceId!, account: this.account,
       name: target.name, ...principal, lifecycleUid: target.lifecycleUid, exited,
     };
-    const written = this.write(record);
-    this.add(record, target, Date.now() + RELEASED_RETRY_STEPS_MS[0], handle);
+    const mayGo = this.save(this.add(record, target, Date.now() + RELEASED_RETRY_STEPS_MS[0], handle));
     this.schedule();
-    return written && exited;
+    return mayGo;
   }
 
-  private add(record: PendingRetirement, target: TeardownTarget, retryAt: number, handle?: AgentHandle): void {
+  private add(record: PendingRetirement, target: TeardownTarget, retryAt: number, handle?: AgentHandle): Entry {
     const { owner, actor, lifecycleUid } = record;
-    this.entries.set(lifecycleUid, { record, target, handle, retryAt, failures: 0, said: new Set(),
-      hold: { opId: managedRetirementOpId(lifecycleUid), owner, actor, target, startedAt: Date.now() } });
+    const entry: Entry = { record, target, handle, retryAt, failures: 0, said: new Set(),
+      hold: { opId: managedRetirementOpId(lifecycleUid), owner, actor, target, startedAt: Date.now() } };
+    this.entries.set(lifecycleUid, entry);
+    return entry;
   }
 
   has(lifecycleUid: string): boolean { return this.entries.has(lifecycleUid); }
@@ -113,13 +118,13 @@ export class PendingRetirements {
   waitsForExit(lifecycleUid: string): boolean { return this.entries.get(lifecycleUid)?.confirmed === true; }
 
   /** The process of a lifecycle written down earlier ended. Its target, and whether its seat record may go now. */
-  exitProved(lifecycleUid: string): { target: TeardownTarget; confirmed: boolean; written: boolean } | undefined {
+  exitProved(lifecycleUid: string): { target: TeardownTarget; confirmed: boolean; mayGo: boolean } | undefined {
     const entry = this.entries.get(lifecycleUid);
     if (!entry || entry.record.exited) return undefined;
     entry.record.exited = true;
     const confirmed = this.waitsForExit(lifecycleUid);
     entry.confirmed = false; // if its file cannot be removed now, the retries ask again and remove it later
-    return { target: entry.target, confirmed, written: this.write(entry.record) };
+    return { target: entry.target, confirmed, mayGo: this.save(entry) };
   }
 
   /** The service confirmed the retirement. While the exit is not proved, everything stays that leads to the process, and
@@ -134,16 +139,18 @@ export class PendingRetirements {
           + `Delete ${name}.json there only if its instanceId is ${this.state.managerInstanceId} and its agent.identity.lifecycleUid is ${lifecycleUid}, and ${name}.runtime-ref only if its lifecycleUid is that one; leave them otherwise.`);
   }
 
-  private write(record: PendingRetirement): boolean {
-    const path = this.path(record.lifecycleUid);
+  /** Write down what the entry says now. True when the seat's own record may go. */
+  private save(entry: Entry): boolean {
+    const { record } = entry, path = this.path(record.lifecycleUid);
     try {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeSecretFileAtomic(path, `${JSON.stringify(pendingRetirement.parse(record))}\n`);
-      return true;
+      entry.unsaved = false;
     } catch (e) {
-      console.error(`! ${record.name}: its pending retirement could not be written down (${rejectionText(e)}); its seat record stays`);
-      return false;
+      entry.unsaved = true;
+      if (this.isNew(record.lifecycleUid, "unsaved")) console.error(`! ${record.name}: its pending retirement could not be written down and is written again later (${rejectionText(e)}); its seat record stays`);
     }
+    return !entry.unsaved && record.exited;
   }
 
   /** Read what an earlier Manager left, before this one accepts a start. */
@@ -224,8 +231,10 @@ export class PendingRetirements {
     const release = this.deps.beginLifecycle();
     try {
       if (release && !entry.record.exited && entry.handle) await exitProof(entry.handle)?.then(() => this.deps.exited(entry.target), () => {});
-      // One that is confirmed waits for its process only, and the proof of its exit may have settled it.
-      if (release && !entry.confirmed && this.entries.get(entry.target.lifecycleUid) === entry) {
+      const settled = this.entries.get(entry.target.lifecycleUid) !== entry; // the proof of the exit may do that
+      if (release && !settled && entry.unsaved && this.save(entry)) this.deps.recorded(entry.target);
+      // One that is confirmed waits for its process only.
+      if (release && !settled && !entry.confirmed) {
         entry.answered = false;
         await this.deps.retire(entry.target);
       }

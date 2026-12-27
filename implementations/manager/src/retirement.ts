@@ -141,6 +141,7 @@ export class Retirement {
       running: (name) => deps.running(name),
       retire: (target) => this.deprovision(target),
       exited: (target) => this.seatExited(target),
+      recorded: (target) => this.dropSeatRecord(target),
     }, state);
   }
 
@@ -583,7 +584,7 @@ export class Retirement {
   seatExited(a: { name: string; lifecycleUid: string }): void {
     const proved = this.pending.exitProved(a.lifecycleUid);
     if (proved?.confirmed) this.confirmRetirement(proved.target);
-    else if (proved?.written) this.dropSeatRecord(a);
+    else if (proved?.mayGo) this.dropSeatRecord(a);
   }
 
   /** A cleanup spawned by accepted active-mode work is part of that work for maintenance draining,
