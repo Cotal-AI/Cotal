@@ -36,7 +36,8 @@ const helperProgram = `
   if (process.argv[1]) {
     const { spawnSync } = require("node:child_process");
     const moved = spawnSync("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-      "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", process.argv[1], "", "1", String(process.pid)], { encoding: "utf8" });
+      "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", process.argv[1], "", "1", String(process.pid)],
+      { encoding: "utf8", env: { XDG_RUNTIME_DIR: "/run/user/" + process.getuid(), ...process.env } });
     if (moved.status !== 0) { console.error("helper not moved: " + (moved.error?.message ?? moved.stderr).trim()); process.exit(1); }
   }
   if (process.argv[2]) {
