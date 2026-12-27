@@ -2011,6 +2011,7 @@
   "tool:cotal_despawn.graceful": "current:stop --force",
   "tool:cotal_despawn.name": "current:stop --name",
   "tool:cotal_dm": "current:send",
+  "tool:cotal_dm.newConversation": "current:send --to",
   "tool:cotal_dm.replyTo": "current:send --to --reply-to",
   "tool:cotal_dm.text": "current:send",
   "tool:cotal_dm.to": "current:send",

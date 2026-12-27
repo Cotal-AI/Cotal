@@ -135,6 +135,8 @@ Without an explicit argument, the bound message takes precedence.
 Otherwise the runtime selects the peer's oldest unanswered message without a reply already in flight, only when all of that peer's
 waiting messages belong to one conversation, identified by `contextId`.
 Several waiting conversations cause a refusal that lists the message IDs to choose from.
+A DM with `newConversation: true` answers none of them, and they keep waiting.
+It cannot be combined with `replyTo`, and it also leaves a message bound to the current tool call unanswered.
 
 The reply names its question in `replyTo` and copies the asker's `contextId`.
 A question counts as answered only after publication succeeds.

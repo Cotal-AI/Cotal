@@ -2,8 +2,9 @@
  * Which message a direct message answers (`src/agent-messaging.ts`).
  *
  * An agent often answers one message in several steps: a first word, progress, the result. Each step
- * names the same message in `replyTo`, so the peer can file all of them under its own question. The
- * cells send through the shipped `AgentMessaging` and read what it publishes.
+ * names the same message in `replyTo`, so the peer can file all of them under its own question. A DM
+ * about something else says so with `newConversation`. The cells send through the shipped
+ * `AgentMessaging` and read what it publishes.
  *
  * Run: pnpm smoke:dm-reply-target
  */
@@ -39,9 +40,9 @@ function session() {
   const hear = (id: string, contextId?: string, fromId = "bridge") =>
     messaging.noteDirected({ id, kind: "dm", fromId, fromName: fromId, text: `text of ${id}`, contextId } as InboxItem);
   /** What the DM was published with, or why it was refused. */
-  const dm = async (replyTo?: string, to = "bridge"): Promise<Published | string> => {
+  const dm = async (replyTo?: string, to = "bridge", newConversation?: boolean): Promise<Published | string> => {
     try {
-      await messaging.dm(to, "hello", { replyTo });
+      await messaging.dm(to, "hello", { replyTo, newConversation });
       return published.at(-1)!;
     } catch (e) {
       return (e as Error).message;
@@ -118,5 +119,30 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
   const [forgotten, oldest] = [await s.dm("m-75"), await s.dm("m-76")];
   check("a session forgets the oldest of more than 1,024 answered messages",
     typeof forgotten === "string" && forgotten.includes("not a message from this peer") && same(oldest, { replyTo: "m-76", contextId: "c-76" }), { forgotten, oldest });
+}
+{
+  const s = session();
+  s.hear("ask", "thread-1");
+  const single = await s.dm(undefined, "bridge", true);
+  check("a DM that starts a new conversation answers no waiting message", same(single, {}), single);
+  s.hear("unrelated", "thread-2");
+  const refused = await s.dm();
+  check("the refusal to guess between conversations names the way to start a new one", typeof refused === "string" && refused.includes('"newConversation"'), refused);
+  const several = await s.dm(undefined, "bridge", true);
+  check("it is sent while messages from several conversations wait", same(several, {}), several);
+  check("they all keep waiting", [...s.unanswered.keys()].join() === "ask,unrelated", [...s.unanswered.keys()]);
+  const both = await s.dm("ask", "bridge", true);
+  check("naming a message and starting a new conversation is refused by name", typeof both === "string" && both.includes('"replyTo"') && both.includes('"newConversation"') && s.unanswered.has("ask"), both);
+}
+{
+  // Hermes answers each question in a session of its own, with the question bound to every send.
+  const s = session();
+  s.messaging.setContextId("window");
+  s.hear("ask", "thread-1");
+  const got = await s.messaging.withCorrelation({ replyTo: "ask", contextId: "thread-1" }, () => s.dm(undefined, "bridge", true));
+  check("it leaves the conversation of the message bound to the call", same(got, { contextId: "window" }) && s.unanswered.has("ask"), got);
+  const own = await s.messaging.withCorrelation({ contextId: "mine", peerId: "bridge" }, () => s.dm(undefined, "bridge", true));
+  s.hear("reply", "mine");
+  check("a question asked this way still gets its answer back", same(own, { contextId: "mine" }) && !s.unanswered.has("reply"), own);
 }
 finish();
