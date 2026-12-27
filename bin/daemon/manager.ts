@@ -943,7 +943,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const tryLaunch = (l: Live): Promise<HostedManager> => ownStart(l, launch(l).catch((error: unknown) => launchFailed(l, error)));
   async function launch(l: Live): Promise<HostedManager> {
     const space = l.view.space;
-    if (closed || generationPending || l.stopping) return l.view;
+    if (closed || generationPending || l.stopping) return held(l);
     if (independentUnits && await attachUnit(space, l)) return l.view;
     const entry = findMesh(space);
     if (!entry) return refuse(l, "this space is no longer registered on this machine", `run \`cotal daemon setup --space ${space} --idp <url>\` to discover it again`, "space-unavailable");

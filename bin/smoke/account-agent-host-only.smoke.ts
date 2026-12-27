@@ -136,6 +136,7 @@ try {
   await apply(third.reconciler, "fresh", "waits");
   assert.deepEqual([asked, records("waits")], [["waits", "waits"], saved]);
   assert.deepEqual([seen(third.reconciler, "waits")[0], typeof seen(third.reconciler, "waits")[1]], ["connected", "string"], "and it is shown beside the space");
+  await third.services.close(); // It would go on asking which account that space is, in the middle of the counts below.
   ok("a saved connection comes back after a restart, and the account neither asks for it nor removes it");
 
   assert.equal((await connectCheck("fresh", home)).outcome, "ready-to-register");
