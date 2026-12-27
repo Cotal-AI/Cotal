@@ -1,5 +1,29 @@
 # @cotal-ai/cli
 
+## 0.240.0
+
+### Patch Changes
+
+- 64ce5bd: A computer that can't reach the npm registry can connect its first space. The connectors that come with Cotal are installed without the registry. Saved Claude chats, the history of structured Claude agents and forks of Claude sessions need one more package. Cotal says when it couldn't get that, and `cotal ext seed --repair` tries again.
+- 64ca9a9: The background service leaves the files of your spaces alone while nothing about them changes. It used to write them again every five seconds, and on Windows it started six small programs per space each time. On macOS it still writes them each time.
+- Updated dependencies [64ce5bd]
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [6c753c6]
+- Updated dependencies [4978eb8]
+- Updated dependencies [64ca9a9]
+- Updated dependencies [73077bd]
+- Updated dependencies [4b3c546]
+- Updated dependencies [7fe8f42]
+- Updated dependencies [d7fb508]
+- Updated dependencies [8761db6]
+- Updated dependencies [cd77ad0]
+- Updated dependencies [b6dc3b4]
+  - @cotal-ai/workspace@0.240.0
+  - @cotal-ai/core@0.240.0
+  - @cotal-ai/seat@0.240.0
+  - @cotal-ai/owner-session@0.240.0
+
 ## 0.239.1
 
 ### Patch Changes

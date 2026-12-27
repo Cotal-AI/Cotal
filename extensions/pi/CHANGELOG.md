@@ -1,5 +1,11 @@
 # @cotal-ai/pi
 
+## 0.240.0
+
+### Patch Changes
+
+- 1d96bf3: Waking a sleeping Pi agent after a Manager restart keeps its saved conversation, including in custom Pi session folders. A wake starts a new conversation only when the Manager can confirm the saved file is missing.
+
 ## 0.239.1
 
 No changes in this release.
