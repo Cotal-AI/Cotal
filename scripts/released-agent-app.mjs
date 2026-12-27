@@ -70,14 +70,19 @@ function diagnostic(value) {
 
 function launchDiagnostic(launch, row, read) {
   if (launch.timedOut) return "spawn did not answer before the limit";
-  if (launch.code !== 0) {
-    const error = json(launch.output)?.error;
-    const code = /^[A-Z_]{1,60}$/.test(error?.code ?? "") ? error.code : "no error code";
-    return `spawn ${code}: ${diagnostic(error?.message) ?? "no JSON message"}`;
-  }
+  if (launch.code !== 0) return refusalOf("spawn", launch);
   if (!row) return read ? "spawn was accepted; ps did not list the agent" : "spawn was accepted; ps did not answer";
   const reason = row.condition?.message ?? row.joinHealth?.reason ?? row.stopped?.reason ?? row.startupNotice ?? row.startupDiagnostics?.commandReaderReason;
   return `spawn was accepted; last ps status=${diagnostic(row.status) ?? "unread"}; reason=${diagnostic(reason) ?? "not reported"}`;
+}
+
+function refusalOf(command, answer) {
+  if (answer.timedOut) return `${command} did not answer before the limit`;
+  const error = json(answer.output)?.error;
+  const code = /^[A-Z_]{1,60}$/.test(error?.code ?? "") ? error.code : "no error code";
+  const message = diagnostic(error?.message);
+  const first = command === "setup" ? message?.split(/(?<=[.!?])\s+/u, 1)[0] : message;
+  return `${command} ${code}: ${first ?? "no JSON message"}`;
 }
 
 async function until(read, ms) {
@@ -226,12 +231,12 @@ async function trial(record, external) {
       if (!after || after.state === "missing") return;
     }
 
-    const setup = await run(["setup", "--destination", "local", "--harness", app, "--project", work, "--space", space, "--no-input"], 120_000);
+    const setup = await run(["setup", "--destination", "local", "--harness", app, "--project", work, "--space", space, "--no-input", "--json"], 120_000);
     const file = join(work, "file.md");
     privateFile(file, `---\nname: ${name}\nagent: ${app}\n---\n${markers.persona}\n`);
     const up = setup.code === 0 ? await run(["up", "--root", work, "--space", space, "--detach"], 120_000) : undefined;
     started = up?.code === 0;
-    if (!started) { record(false, setup.code !== 0 ? "Cotal setup refused" : "Manager did not start"); return; }
+    if (!started) { record(false, setup.code !== 0 ? refusalOf("setup", setup) : "Manager did not start"); return; }
 
     const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
     const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 90_000);
