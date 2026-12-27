@@ -63,6 +63,7 @@ if (o.helper) {
   helper.unref();
   writeFileSync(o.helper, String(helper.pid));
 }
+writeFileSync(o.state + ".pid", String(process.pid));
 writeFileSync(o.state, JSON.stringify({ version: 1, sessionId: o.session, status: "running" }));
 const control = startControlServer({}, o.control, async () => ({}), {
   onSession: () => o.badSession ?? o.session,
@@ -156,6 +157,9 @@ async function until<T>(read: () => T | undefined): Promise<T> {
   throw new Error("expected state did not appear");
 }
 
+/** The agent's own process. The row can name the program that starts it in its container instead. */
+const agentPid = (statePath: string): number => Number(readFileSync(`${statePath}.pid`, "utf8"));
+
 async function start(manager: TestManager, root: string, name: string, agent = connector, runtime = "pty") {
   writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nWork.\n`);
   const result = await manager.startAgent({ name, agent, runtime, events: false });
@@ -164,7 +168,7 @@ async function start(manager: TestManager, root: string, name: string, agent = c
   assert.ok(row?.pid);
   const statePath = join(root, `${row.lifecycleUid}.json`);
   const state = JSON.parse(readFileSync(statePath, "utf8")) as { sessionId: string };
-  return { pid: row.pid, uid: row.lifecycleUid, session: state.sessionId, statePath };
+  return { pid: row.pid, agentPid: agentPid(statePath), uid: row.lifecycleUid, session: state.sessionId, statePath };
 }
 
 async function checkGroup(manager: TestManager, root: string): Promise<void> {
@@ -280,11 +284,28 @@ async function checkHeadlessHandover(manager: TestManager, root: string, tracked
 
 type RestartManager = () => Promise<TestManager>;
 
+/** Why this computer's systemd user manager can't move a process into another unit, which the escaped cell needs. */
+function moveRefusal(): string | undefined {
+  const unit = `${escapedHelperUnit.replace(/\.service$/, "")}-probe.service`;
+  const mover = `require("node:child_process").execFileSync("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+    "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", ${JSON.stringify(unit)}, "", "1", String(process.pid)], { stdio: "pipe" });`;
+  execFileSync("systemd-run", ["--user", "--quiet", "--collect", `--unit=${unit}`, "--property=Delegate=yes", "--", "/bin/sleep", "infinity"]);
+  try { execFileSync(process.execPath, ["-e", mover], { stdio: "pipe" }); return undefined; }
+  catch (error) { return /Call failed: .*/.exec(String((error as { stderr?: Buffer }).stderr))?.[0] ?? "the call failed"; }
+  finally { execFileSync("systemctl", ["--user", "stop", unit], { stdio: "ignore" }); }
+}
+
 async function checkScopedCrash(manager: TestManager, root: string, space: string, name: string, restart: RestartManager): Promise<void> {
   let stopOutsideService: (() => void) | undefined;
   let stopHelper: (() => void) | undefined;
   try {
     if (name === "scoped-escaped") {
+      const refusal = moveRefusal();
+      if (refusal !== undefined) {
+        if (process.env.REQUIRE_WORK_SCOPE === "1") throw new Error(refusal);
+        console.log(`SKIP ${name}: this systemd user manager moves no process between units: ${refusal}`);
+        return;
+      }
       execFileSync("systemd-run", ["--user", "--quiet", "--collect", `--unit=${escapedHelperUnit}`,
         "--property=Delegate=yes", "--", "/bin/sleep", "infinity"]);
       stopOutsideService = () => { execFileSync("systemctl", ["--user", "stop", escapedHelperUnit], { stdio: "ignore" }); };
@@ -509,8 +530,8 @@ async function checkBootWake(manager: TestManager, root: string, space: string, 
   const live = readSeatRecord(root, space, name);
   assert.ok(live?.version === "cotal-seat-record/v2" && live.state === "live" && live.launchBoot && live.launchHost);
   manager.forget(name);
-  process.kill(first.pid, "SIGKILL");
-  await until(() => probeLiveness(first.pid) === "dead" ? true : undefined);
+  process.kill(first.agentPid, "SIGKILL");
+  await until(() => probeLiveness(first.pid) === "dead" && probeLiveness(first.agentPid) === "dead" ? true : undefined);
   writeSeatRecord(root, {
     version: "cotal-seat-record/v1", instanceId: live.instanceId, agent: live.agent,
     crashes: live.crashes, launchBoot: differentBoot(live.launchBoot), launchHost: live.launchHost,
@@ -662,7 +683,7 @@ async function checkRenewedAdoptedExit(manager: TestManager, root: string, space
   agent.displayName = "Renewed";
   agent.launch.model = "after-adoption";
   agent.launch.variant = "updated";
-  process.kill(first.pid, "SIGKILL");
+  process.kill(first.agentPid, "SIGKILL");
   await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
   const kept = readSeatRecord(root, space, name);
   assert.ok(kept?.version === "cotal-seat-record/v2" && kept.stopped && kept.agent.identity.mode === "static");
@@ -697,11 +718,11 @@ async function main(): Promise<void> {
     await checkRecoverable(manager, root, space, restart);
     const deliberate = await start(manager, root, "deliberate");
     writeFileSync(deliberate.statePath, JSON.stringify({ version: 1, sessionId: deliberate.session, status: "quit" }));
-    process.kill(deliberate.pid, "SIGKILL");
+    process.kill(deliberate.agentPid, "SIGKILL");
     await until(() => manager.row("deliberate") === undefined ? true : undefined);
     assert.equal((await manager.wake("deliberate")).ok, false);
     const unsupported = await start(manager, root, "unsupported", "no-reopen-fixture");
-    process.kill(unsupported.pid, "SIGKILL");
+    process.kill(unsupported.agentPid, "SIGKILL");
     await until(() => manager.row("unsupported") === undefined ? true : undefined);
     assert.equal((await manager.wake("unsupported")).ok, false);
 
@@ -811,7 +832,13 @@ async function nativeManager(): Promise<void> {
       assert.notEqual(current.id, failedReference);
       assert.ok((await manager.despawn(name)).ok);
     }
-    emitSentinel({ passed: 2, failed: 0 });
+    manager = await checkNativeCrash(manager, root, space, async () => {
+      await manager.stop();
+      manager = makeManager();
+      await manager.start();
+      return manager;
+    });
+    emitSentinel({ passed: 4, failed: 0 });
   } finally {
     try { await manager.stop({ withAgents: true }); }
     finally {
@@ -825,6 +852,45 @@ async function nativeManager(): Promise<void> {
       }
     }
   }
+}
+
+/** The agent's program ends by itself. Then the program that started it ends and the agent goes on. */
+async function checkNativeCrash(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<TestManager> {
+  const name = "native-crash";
+  const first = await start(manager, root, name);
+  const asleep = () => manager.row(name)?.status === "asleep" ? true : undefined;
+  const wake = async () => {
+    const woke = await manager.wake(name);
+    assert.ok(woke.ok, JSON.stringify(woke));
+    assert.equal((woke.data as { sessionId: string }).sessionId, first.session);
+    assert.equal(manager.row(name)?.lifecycleUid, first.uid);
+  };
+  process.kill(first.agentPid, "SIGKILL");
+  await until(asleep);
+  assert.ok((manager.row(name) as { stopped?: unknown }).stopped);
+  manager = await restart();
+  assert.equal(manager.row(name)?.status, "asleep");
+  await wake();
+
+  const survivor = agentPid(first.statePath);
+  const token = defaultStartToken(survivor);
+  const launcher = manager.row(name)?.pid;
+  assert.ok(token && launcher && launcher !== survivor);
+  const run = readSeatRecord(root, space, name)?.launchWorkReference?.id;
+  process.kill(launcher, "SIGKILL");
+  if (process.platform === "darwin") await until(asleep);
+  else {
+    // The terminal belongs to the agent as well on Windows, so the agent keeps running in it.
+    await delay(3_000);
+    assert.notEqual(manager.row(name)?.status, "asleep");
+    assert.ok((await manager.sleep(name, undefined, { now: true })).ok);
+  }
+  if (process.platform === "darwin") assert.equal(defaultStartToken(survivor), token, "keeping the agent does not end what is left of its run");
+  await wake();
+  await until(() => defaultStartToken(survivor) !== token ? true : undefined);
+  assert.notEqual(readSeatRecord(root, space, name)?.launchWorkReference?.id, run);
+  assert.ok((await manager.despawn(name)).ok);
+  return manager;
 }
 
 async function checkNativeTerminal(manager: TestManager, name: string): Promise<void> {
