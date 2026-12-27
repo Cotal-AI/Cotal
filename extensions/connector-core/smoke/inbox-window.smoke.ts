@@ -494,6 +494,21 @@ try {
     const part = textOf(await inboxSpec().run(large, cfg, { peek: true, scope: "pull-only" }));
     check("...and a peek at one message too large for a reply says the same",
       part.startsWith("Part of a message larger than one response") && part.includes("your connector delivers this message") && !part.includes("read without peek"), part.slice(0, 260));
+
+    // In focus mode the held posts are recall, which the connector never delivers: only a read takes them.
+    const recalling = (sizes: number[]): MeshAgent => {
+      const focused = new MeshAgent(cfg);
+      focused.on("error", () => {});
+      Object.defineProperty(focused, "attention", { get: () => "focus" });
+      const items = sizes.map((size, n) => ({ recvKey: `held-${n}`, id: `held-${n}`, fromId: "peer", fromName: "Peer", kind: "channel" as const, channel: "team", text: "h".repeat(size), mentionsMe: false, historical: true, ts: Date.now() + n }));
+      (focused as unknown as { recallAmbient: () => Promise<unknown> }).recallAmbient = async () => ({ items, droppedChannels: [] });
+      return focused;
+    };
+    const taken = "A read without peek takes only pull-only messages and the channel posts held since you entered focus; your connector delivers the others.";
+    for (const [what, sizes] of [["posts past one window", Array.from({ length: 30 }, () => 3_000)], ["a post too large for a reply", [200, 60_000]], ["two such posts", [60_000, 60_000]]] as const) {
+      const text = textOf(await inboxSpec().run(recalling([...sizes]), cfg, { peek: true, scope: "pull-only" }));
+      check(`a focus peek that holds back ${what} says that a read takes them`, text.includes(taken), text.slice(-330));
+    }
   }
 
   // ── 15) THE INVARIANT ITSELF, over every branch that acks ─────────────────────────────────────
