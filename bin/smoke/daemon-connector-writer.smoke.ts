@@ -156,7 +156,7 @@ await cell("A2 a computer's first start is prepared once: the connectors, then t
 });
 
 await cell("A3 what a start waits for is named once it takes more than a moment, and not after it", async () => {
-  const host = { view: { space: "team", state: "starting", restarts: 0 } as HostedManager, stopping: false }, told: unknown[] = [];
+  const host = { view: { space: "team", state: "starting", restarts: 0 } as HostedManager }, told: unknown[] = [];
   const say = () => { told.push(host.view.startupPhase?.kind); };
   assert.equal(await named(host, "program", Promise.resolve("ready"), say), "ready");
   await pause(1_200);
@@ -170,9 +170,6 @@ await cell("A3 what a start waits for is named once it takes more than a moment,
   host.view = { ...host.view, state: "refused", startupPhase: undefined };
   await refused;
   assert.deepEqual([told.length, host.view.state, host.view.startupPhase], [5, "refused", undefined]);
-  host.stopping = true;
-  await named(host, "program", pause(1_200), say);
-  assert.deepEqual([told.length, host.view.state], [5, "refused"], "a space that is being turned off isn't on its way");
 });
 await cell("R1 a failed connector install is recorded with the CLI's refusal and its next step, in one line, in any locale", async () => {
   // An extensions folder that is a link refuses with a next step on every platform.

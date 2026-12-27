@@ -284,13 +284,13 @@ try {
         let over = false;
         const starting = slow.start(space).finally(() => { over = true; });
         while (!over) {
-          const { state, startupPhase } = slow.status(space), now = startupPhase ? `${state}, ${startupPhase.kind}` : "";
+          const { state, startupPhase } = slow.status(space), now = startupPhase ? `${state}, ${startupPhase.kind}` : state;
           if (seen.at(-1) !== now) seen.push(now);
           await pause(25);
         }
         const begun = await starting;
         assert.ok(existsSync(launched), begun.lastExit ?? begun.reason ?? "the Manager child did not start");
-        assert.deepEqual(seen.slice(0, 3), ["", "starting, connectors", ""], `it is on its way while that lasts, and only then says so (${before ?? "first"})`);
+        assert.deepEqual(seen.slice(0, 3), ["starting", "starting, connectors", "starting"], `it is on its way, and says what it waits for while that lasts (${before ?? "first"})`);
       }
       console.log("PASS a start says what it waits for when that takes more than a moment, however the space stood before");
       // An update holds the service back meanwhile, and then doesn't happen.
