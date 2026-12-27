@@ -411,6 +411,50 @@ test("a space isn't asked again once nobody is signed in there, once it is anoth
   assert.deepEqual([it.state("space:launch"), it.sent("setup").length], ["failed", sent]);
 });
 
+test("a space that doesn't answer is asked again only while its row is certain to mean the same one of the same person", async context => {
+  const it = await open(context), { spaces, service } = it.app, acme = listed("acme", "Acme Research"), launch = listed("launch", "Launch week");
+  const ada = account([connected("acme")], { sub: "ada" }), there = account([], { idpUrl: SELF, sub: "ada-there" }), bob = account([connected("acme")], { sub: "bob" });
+  const here = working({ account: { ...ada, accounts: [ada, there] } }), other = working({ account: { ...bob, accounts: [bob, there] } });
+  const lists = (...entries: Record<string, unknown>[]) => async () => { it.replies.spaces = { spaces: [acme, ...entries] }; await spaces.load(false); };
+  const { idp: _, ...unnamed } = launch, { catalogId: __, ...unsaid } = launch;
+  const stopped = async () => { it.status = stoppedByYou(); await service.read(); };
+  it.replies.start = () => { it.status = here; return {}; };
+  for (const [name, listing, before, change] of [
+    ["the name is a space of the other account by now", launch, undefined, lists(listed("launch", "Launch week", SELF))],
+    ["the name is another space of the same account", launch, undefined, lists({ ...launch, catalogId: "catalog-second" })],
+    ["the list doesn't say any more which space it is", launch, undefined, lists(unsaid)],
+    ["it isn't on the list any more", launch, undefined, lists()],
+    ["the row never said whose it is, and somebody else is signed in", unnamed, undefined, () => it.say(other)],
+    ["the service was stopped at the click, and somebody else is signed in", launch, stopped, () => it.say(other)],
+    ["the person stops the service", launch, undefined, async () => { it.replies.stop = undefined; void service.stop(); await settle(); }],
+    ["the service was stopped", launch, undefined, stopped],
+  ] as const) {
+    if (it.state("service") === "running") { it.last("stop").answer({ state: "stopped" }); await settle(); }
+    await it.say(here);
+    await lists(listing)();
+    await before?.();
+    it.replies.setup = unanswered;
+    const started = it.sent("start").length;
+    void spaces.add(row(it, "launch"));
+    await settle();
+    await it.pass(2_000);
+    const asked = it.sent("setup").length;
+    assert.deepEqual([it.state("space:launch"), it.sent("setup").slice(-2)], ["running", [{ op: "setup", space: "launch", idp: CLOUD }, { op: "setup", space: "launch", idp: CLOUD }]], `${name}: asked twice before that`);
+    await change();
+    for (let i = 0; i < 4; i++) await it.pass(30_000);
+    assert.deepEqual([it.state("space:launch"), it.sent("setup").length, it.sent("start").length - started], ["failed", asked, before ? 1 : 0], name);
+    it.app.operations.dismiss("space:launch");
+  }
+});
+
+test("a sign-in that gets no answer while a space is turned on ends it, and nothing starts another one", async context => {
+  const it = await open(context);
+  it.replies.setup = refused("DEPENDENCY_UNAVAILABLE", { message: "The sign-in service did not answer.", native: { code: "SIGN_IN_UNREACHABLE" } });
+  await it.app.spaces.add(row(it, "launch"));
+  await it.pass(60_000);
+  assert.deepEqual([failure(it, "launch"), it.sent("setup").length], [["failed", "DEPENDENCY_UNAVAILABLE"], 1]);
+});
+
 test("an add that failed is said once: on the row where that has the button for it, and beside it otherwise", async context => {
   const it = await open(context), { spaces, operations } = it.app;
   for (const [name, more, failed, says] of [
