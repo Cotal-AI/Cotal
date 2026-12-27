@@ -108,4 +108,9 @@ if [[ $# == 0 || $1 == busy ]]; then
   case_run busy 1.0.1 install "$prior" '1/failed/busy/no/a/a/'
   case_run drift 1.0.1 install "$prior" '1/failed/install/maybe/b/a/'
 fi
+if [[ $# == 0 || $1 == reinstall ]]; then
+  case_run no-op 1.0.0 admin-install cccccccccccccccccccccccccccccccc '1/failed/install/no/b/a/'
+  case_run held 1.0.0 admin-install cccccccccccccccccccccccccccccccc '0/refused/held/no/c/a/'
+  case_run reinstall 1.0.0 admin-install cccccccccccccccccccccccccccccccc '0/installed/null/yes/b/b/install,ended,pointer'
+fi
 [[ $fails == 0 ]]

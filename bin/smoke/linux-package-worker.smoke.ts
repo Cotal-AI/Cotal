@@ -151,8 +151,8 @@
  * installs nothing, as before:
  *  W90 RED: deb, the administrator unit reinstalls the installed version once (APT simulates it only with --reinstall), its run
  *      ends installed, and both pointers name its run, which ends the pause;
- *  W91 RED: rpm, the administrator unit cannot reinstall the installed version, so it ends `refused unresolved` at check, installs
- *      nothing, and changes no record: the pause stays on;
+ *  W91: rpm, the administrator unit reinstalls the installed version and verifies the new RPM database entry. Both pointers
+ *      name its run, ending the pause;
  *  W92 RED: a plain install ends `refused unresolved` at check, installs nothing and changes no record;
  *  W93 RED: the timer's run with automatic installs on ends the same way;
  *  W94 control: the timer's run with automatic installs off is a check, as it is for a newer version: it ends `none` as before.
@@ -537,8 +537,12 @@ case $name in
       *" -q --queryformat "*" cotal ") printf '%s' "$installed"; exit 0 ;;
       *" -qp --obsoletes "*) exit 0 ;;
       *" -qp --queryformat "*) printf 'cotal %s x86_64' "$candidate"; exit 0 ;;
-      *" -F --test "*) [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && { echo 'error: Failed dependencies: libother >= 1.1 is needed by cotal' >&2; exit 1; }; exit 0 ;;
-      *" -F "*) printf 'install\n' >> /run/standin.events; printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
+      *" --test "*) [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && { echo 'error: Failed dependencies: libother >= 1.1 is needed by cotal' >&2; exit 1; }; exit 0 ;;
+      *" -F "*|*" --replacepkgs -U "*)
+        printf 'install\n' >> /run/standin.events
+        printf '%s\n' "$candidate" > /run/standin-installed
+        echo "$(( $(cat /run/standin-instance 2>/dev/null || echo 1) + 1 ))" > /run/standin-instance
+        exit 0 ;;
     esac ;;
   rpmkeys) exit 0 ;;
   systemctl)
@@ -589,7 +593,7 @@ case $name in
     case " $* " in
       *" repoquery "*) printf '%s' "$candidate"; exit 0 ;;
       *" download "*) : > "cotal-${"$"}{candidate}-1.x86_64.rpm"; printf 'download\n' >> /run/standin.events; exit 0 ;;
-      *" --assumeno upgrade cotal-"*)
+      *" --assumeno upgrade cotal-"*|*" --assumeno reinstall cotal-"*)
         # DNF5 5.2.17's measured answers (control v2) to the exact-target decision, chosen from the labelled fixture facts: a
         # lock or an exclude naming cotal, the same package already installed, or none. A non-C locale answers in another
         # language, as a translated DNF would, so a worker that does not force the C locale reads no known answer.
@@ -598,11 +602,13 @@ case $name in
         locked=0 excluded=0
         grep -qs '^cotal-' /etc/dnf/plugins/versionlock.list && locked=1
         grep -Eqs '^excludepkgs=(.*[ ,])?cotal([ ,].*)?$' /etc/dnf/dnf.conf && excluded=1
-        if [[ $installed == "$candidate" ]]; then echo 'Nothing to do.'; exit 0
+        if [[ $installed == "$candidate" && " $* " == *" upgrade "* ]]; then echo 'Nothing to do.'; exit 0
         elif (( excluded )); then echo 'Failed to resolve the transaction:'; echo 'only excluded packages'; exit 1
         elif (( locked )); then echo 'Failed to resolve the transaction:'; echo 'only packages excluded by versionlock'; exit 1
         else
-          printf 'Package                Arch    Version                Repository          Size\nUpgrading:\n cotal                 x86_64  %s-1               cotal-desktop    1.0 KiB\n   replacing cotal     x86_64  %s-1               @System          1.0 KiB\n\nTransaction Summary:\n Upgrading:          1 package\nOperation aborted by the user.\n' "$candidate" "$installed"
+          action=Upgrading
+          [[ " $* " != *" reinstall "* ]] || action=Reinstalling
+          printf 'Package                Arch    Version                Repository          Size\n%s:\n cotal                 x86_64  %s-1               cotal-desktop    1.0 KiB\n   replacing cotal     x86_64  %s-1               @System          1.0 KiB\n\nTransaction Summary:\n %s:          1 package\nOperation aborted by the user.\n' "$action" "$candidate" "$installed" "$action"
           exit 1
         fi ;;
     esac ;;
@@ -903,7 +909,7 @@ const names = {
   w88: "with an unresolved earlier install whose unit is reloading, the administrator unit refuses and changes no record",
   w89: "a local non-root user can write, create or replace neither pointer nor any run file",
   w90: "deb: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
-  w91: "rpm: with an unresolved earlier install and the newest version installed, the administrator unit refuses unresolved",
+  w91: "rpm: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
   w92: "with an unresolved earlier install and the newest version installed, a plain install refuses unresolved",
   w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
   w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
@@ -1811,7 +1817,7 @@ try {
       return result && controlNone;
     }, format);
   sameVersion(names.w90, "same_version_admin_deb", "deb", "admin-install", false, "installed");
-  sameVersion(names.w91, "same_version_admin_rpm", "rpm", "admin-install", false, "refused");
+  sameVersion(names.w91, "same_version_admin_rpm", "rpm", "admin-install", false, "installed");
   sameVersion(names.w92, "same_version_install", "deb", "install", false, "refused");
   sameVersion(names.w93, "same_version_scheduled_on", "deb", "scheduled", false, "refused");
   sameVersion(names.w94, "same_version_scheduled_off", "deb", "scheduled", true, "none");

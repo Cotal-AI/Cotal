@@ -254,9 +254,12 @@ case $mode in
 esac
 at_stage check
 prune_runs
-if [[ $paused_admin == yes ]] && another_live; then
-  record ended refused unresolved no
-  exit 0
+if [[ $mode == admin-install ]]; then
+  if unresolved; then paused_admin=yes; else paused_admin=no; fi
+  if [[ $paused_admin == yes ]] && another_live; then
+    record ended refused unresolved no
+    exit 0
+  fi
 fi
 # Automatic installs are off: the plain install unit refuses under the lock, before anything is read or fetched. The administrator
 # unit, the timer's run and a check do not stop here.
@@ -393,13 +396,17 @@ newer() { [[ $1 != "$2" && $(printf '%s\n' "$2" "$1" | sort -V | tail -n 1) == "
 # cotal at the target and nothing is excluded), held (DNF says the target is only excluded, and lists no transaction), or
 # unknown for every other answer. An exit status alone is never read as a decision.
 rpm_decision() {
-  local out status=0 offered=0 excluded=0
+  local out operation=upgrade status=0 offered=0 excluded=0
+  [[ $from != "$target" ]] || operation=reinstall
   # The untranslated messages, whatever locale the unit was given: LANGUAGE would otherwise outrank LC_ALL for some messages.
-  out=$(timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C "$dnf" "${dnf_base[@]}" --assumeno upgrade "cotal-$target" 2>&1) || status=$?
+  out=$(timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C "$dnf" "${dnf_base[@]}" --assumeno "$operation" "cotal-$target" 2>&1) || status=$?
   # A transaction row: cotal, the arch, then the version-release (an epoch 0 may be shown) equal to the target.
   awk -v arch="$arch" -v target="$target" '$1 == "cotal" && $2 == arch { v = $3; sub(/^0:/, "", v); sub(/-[^-]*$/, "", v); if (v == target) found = 1 }
     END { exit !found }' <<< "$out" && offered=1
   grep -Eq 'only (packages excluded by versionlock|excluded packages)' <<< "$out" && excluded=1
+  if [[ $operation == reinstall ]] && grep -Fxq "Packages for argument 'cotal-$target' installed, but not available." <<< "$out"; then
+    excluded=1
+  fi
   if (( status == 1 && offered == 1 )) && ! grep -qi 'exclude' <<< "$out"; then echo positive
   elif (( status == 1 && excluded == 1 && offered == 0 )); then echo held
   else echo unknown; fi
@@ -519,6 +526,8 @@ install_deb() {
 }
 
 install_rpm() {
+  local rpm_action=(-F)
+  [[ $from != "$target" ]] || rpm_action=(--replacepkgs -U)
   at_stage download
   run timeout -k 15 300 "$dnf" "${dnf_opts[@]}" download --arch="$arch" "cotal-$target"
   shopt -s nullglob
@@ -532,7 +541,7 @@ install_rpm() {
   # The private keyring above authenticates the staged file. Do not import into the system RPM keyring.
   # The test transaction changes nothing, so its failure is the update's requirements, recorded before the install stage.
   failure=metadata
-  run timeout -k 15 120 rpm --nosignature -F --test "./${files[0]}"
+  run timeout -k 15 120 rpm --nosignature "${rpm_action[@]}" --test "./${files[0]}"
   # The policy is read again just before the install: anything but the same positive decision installs nothing. A version the
   # policy now excludes is held, recorded as a hold at check like the first decision's, since a hold is refused before
   # anything changes; the record does not show that it was found here.
@@ -541,11 +550,16 @@ install_rpm() {
     held) stage=check; record ended refused held no; exit 0 ;;
     *) fail metadata ;;
   esac
-  local header
+  local header installed
   header=$(rpm_installed_header) || fail metadata
   [[ ${header%% *} == "$from" ]] || fail metadata
-  run_rpm_install "$header" -F "./${files[0]}"
-  [[ $(installed_version) == "$target" ]] || fail install
+  run_rpm_install "$header" "${rpm_action[@]}" "./${files[0]}"
+  installed=$(rpm_installed_header) || fail install
+  [[ ${installed%% *} == "$target" ]] || fail install
+  if [[ $installed == "$header" ]]; then
+    echo 'Cotal: RPM did not install the package.' >&2
+    unchanged install
+  fi
 }
 
 kind=$(cat "$app/package-format")
@@ -558,10 +572,8 @@ esac
 if [[ $from == "$target" ]]; then
   # A run that would install is never told up to date while an earlier install is unresolved: what that install left is not
   # known. The plain install, and the timer's run that would install, refuse as they do for a newer version; a check, and the
-  # timer's run with automatic installs off, still end none. The paused administrator install reinstalls the installed version
-  # on deb, so its own verified install ends the pause; rpm's install cannot reinstall it, so it refuses.
-  if [[ $paused_admin == yes && $kind == rpm ]] \
-    || { [[ $mode == install || ( $mode == scheduled && ! -e $state/automatic-off ) ]] && unresolved; }; then
+  # timer's run with automatic installs off, still end none. A paused administrator install can reinstall the installed version.
+  if [[ $mode == install || ( $mode == scheduled && ! -e $state/automatic-off ) ]] && unresolved; then
     record ended refused unresolved no
     exit 0
   fi
