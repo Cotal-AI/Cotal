@@ -2,10 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { mkSecretDir, writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
+import { writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
 import { findCotalRoot, movedRootRemedy, spaceSegment, stackJournalRoot, userAuthStateDir } from "./auth-paths.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { decodeLocalJson, prepareCotalHomeForWrite, protectedLocalDirectory } from "./protected-records.js";
+import { holdsPrivately, keepPrivateDir } from "./private-dir.js";
 import { migrateProjectTrust } from "./trusted-projects.js";
 import { readLocalRecordSource, shellPath } from "./local-record-source.js";
 
@@ -322,7 +323,8 @@ export function recordMesh(m: MeshEntry): void {
 
 /** {@link recordMesh} for several meshes, with one pre-hex sweep for the whole batch. Each entry is
  *  written as `entries` yields it, before the next is pulled, so a generator can check each space
- *  against the registry just before its write. An empty batch touches nothing. */
+ *  against the registry just before its write. An entry that is recorded just like this already is left
+ *  as it is. An empty batch touches nothing. */
 export function recordMeshes(entries: Iterable<MeshEntry>): void {
   const spaces = new Set<string>();
   for (const m of entries) {
@@ -331,14 +333,15 @@ export function recordMeshes(entries: Iterable<MeshEntry>): void {
     // (0700 POSIX / hardened ACL win32).
     prepareCotalHomeForWrite();
     migrateProjectTrust(true);
-    mkSecretDir(meshesDir());
-    const file = meshFile(m.space);
+    keepPrivateDir(meshesDir());
+    const file = meshFile(m.space), text = JSON.stringify(m, null, 2);
+    spaces.add(m.space);
+    if (holdsPrivately(file, text)) continue;
     // Per-process temp name so two concurrent `up`s for the same space can't stomp each other's
     // half-written file before the rename.
     const tmp = `${file}.${process.pid}.tmp`;
-    writeSecretFile(tmp, JSON.stringify(m, null, 2)); // hardened before rename; rename preserves the ACL/mode
+    writeSecretFile(tmp, text); // hardened before rename; rename preserves the ACL/mode
     renameSync(tmp, file); // atomic replace — a reader never sees a half-written record
-    spaces.add(m.space);
   }
   if (spaces.size > 0) removeLegacyMeshFiles(spaces, legacyMeshFiles()); // a pre-hex record for these spaces must not survive as a duplicate
 }
