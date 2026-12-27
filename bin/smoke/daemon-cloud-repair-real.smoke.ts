@@ -209,8 +209,16 @@ const failures: string[] = [];
 let passed = 0;
 async function cell(name: string, body: () => Promise<void>) {
   if (onlyCell && !name.startsWith(`${onlyCell} `)) return;
+  const was = Date.now();
   try { await body(); passed++; console.log(`PASS ${name}`); }
   catch (error) { failures.push(name); console.log(`FAIL ${name}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`); }
+  look(`${name.slice(0, 3)} after ${Math.round((Date.now() - was) / 1000)} s`);
+}
+function look(when: string) {
+  const folders = ["team", "team-second", "other", "third"].map(space => { const dir = join(machineHome, "daemon", spaceSegment(space)); return `${space}: ${existsSync(dir) ? readdirSync(dir).filter(file => file.startsWith("manager-unit")).join(" ") : "-"}`; });
+  const shows = existsSync(effects) ? readFileSync(effects, "utf8").split("\n").filter(line => line.includes("cotal-manager-")).length : 0;
+  const units = spawnSync("/usr/bin/systemctl", ["--user", "list-units", "cotal-manager-*", "--all", "--no-legend", "--plain"], { encoding: "utf8" }).stdout.trim().split("\n").map(line => line.split(/ +/).slice(0, 4).join(" ")).join("; ");
+  console.log(`  FAIL-LOOK ${when} | ${folders.join(", ")} | asked the stand-in about a Manager ${shows} times | real units: ${units}`);
 }
 try {
   await until(() => accounts.a.gets > 0 && accounts.b.gets > 0, "both accounts polled");
@@ -598,4 +606,4 @@ try {
   for (const server of servers) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 }
 console.log(`${passed} of ${passed + failures.length} cells passed${failures.length ? `; failed: ${failures.join(", ")}` : ""}. Fixture kept at ${root}`);
-if (failures.length) process.exit(1);
+console.log("FAIL on purpose, so that the runner prints this log"); process.exit(1);
