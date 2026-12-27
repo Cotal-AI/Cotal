@@ -211,13 +211,17 @@ try {
   for (const k of await keys(kv.attach)) await kv.attach.delete(k);
   for (const k of await keys(kv.reserve)) await kv.reserve.delete(k);
   const before = { possess: (await keys(kv.possess)).length };
+  // One possession as a sweep leaves it that stopped before it decided: its row is in a deletion marker.
+  const own = await servedIndex(nc, space, store, "jetstream"), taken = async () => (await own.possess.scan(undefined, { anyStore: true })).filter((e) => e.taken !== undefined).length;
+  await own.possess.take((await own.possess.live())[0]!, unfenced.guard);
+  const takenBefore = await taken();
   await bindTo(store, A);
   daemonLog.length = 0;
   const took = await start();
   const residueA = await readArtifactStoreResidue(store, space);
   const afterTake = await keys(kv.possess);
-  check("with nothing live, the bind to the direct store takes over: jetstream's rows go, the record says done with completed counts, and the daemon logs it",
-    took === "ok" && afterTake.length === 0 && residueA !== undefined && residueA !== "does not parse" && residueA.state === "done" && residueA.left === "jetstream"
+  check("with nothing live, the bind to the direct store takes over: jetstream's rows go, also one that a sweep had taken, the record says done with completed counts, and the daemon logs it",
+    took === "ok" && takenBefore === 1 && await taken() === 0 && afterTake.length === 0 && residueA !== undefined && residueA !== "does not parse" && residueA.state === "done" && residueA.left === "jetstream"
       && (residueA.completed?.possessions ?? 0) === before.possess && daemonLog.some((l) => /leaves jetstream; removing its index rows/.test(l)) && daemonLog.some((l) => /left jetstream; removed its index rows/.test(l)),
     { took, afterTake, residueA, before });
   const directA = await share(alice, randomBytes(40_000));
