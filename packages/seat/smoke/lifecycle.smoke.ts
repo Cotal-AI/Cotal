@@ -534,6 +534,42 @@ await h.waitForExit();
 
   }
 
+  // The helper ignores the hangup of its terminal. Its parent moves out of the seat's process group and collects the
+  // ended helper after `seconds`, and the helper stays a member of the group until then.
+  for (const [seconds, title] of [[1, "a hard stop reports the exit once the helper is gone too"], [8, "a helper that stays does not hold the exit back for good"]] as const) {
+    const ready = join(root, `helper-${seconds}.ready`);
+    const helper = `$SIG{HUP} = "IGNORE"; my $h = fork; unless ($h) { sleep 60 while 1 } setpgrp(0, 0); open(my $f, ">", $ARGV[0]); close($f); while (1) { open(my $s, "<", "/proc/$h/stat"); last if <$s> =~ /\\) Z /; select(undef, undef, undef, 0.02) } sleep $ARGV[1]; waitpid($h, 0);`;
+    const rec = launchSeat({
+      root,
+      name: `hard-stop-helper-${seconds}`,
+      spec: {
+        command: process.execPath,
+        args: ["-e", `require('child_process').spawn('perl', ['-e', ${JSON.stringify(helper)}, ${JSON.stringify(ready)}, '${seconds}'], { stdio: 'ignore' }); setInterval(()=>{},1000);`],
+        env: { PATH: process.env.PATH ?? "" },
+      },
+      cwd: process.cwd(),
+    });
+    const group = (): number[] => readdirSync("/proc").filter((e) => /^\d+$/.test(e)).map(Number).filter((pid) => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        return Number(stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[2]) === rec.childPid;
+      } catch {
+        return false;
+      }
+    });
+    const started = await until(() => existsSync(ready), 10_000), members = group();
+    check(`instrument: a helper that ignores the hangup runs in the seat's process group (${seconds})`, started && members.length === 2, members);
+    const h = adoptSeatSync(rec);
+    h.stop({ graceful: false });
+    await h.waitForExit();
+    const left = group();
+    check(title, seconds === 1 ? left.length === 0 : left.length === 1, left);
+    const evidence = await reapSeat(root, rec.id).catch((e: Error) => e);
+    if (seconds === 1) check("a seat that a hard stop ended is reaped by reference", !(evidence instanceof Error) && evidence.outcome === "reaped", evidence instanceof Error ? evidence.message : evidence);
+    else check("and its seat stays in custody", evidence instanceof Error && /group ownership is unproved/.test(evidence.message), evidence);
+    try { process.kill(-rec.childPid, "SIGKILL"); } catch { /* already gone */ }
+  }
+
   {
     // A reference reaches reapSeat and loadSeat from a durable slot row, so the id is checked
     // against the shape seatId mints before it is joined to the custody root. An id that walks out

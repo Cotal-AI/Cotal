@@ -1,4 +1,4 @@
-import { contractDigest, type GoalResultFact } from "@cotal-ai/core";
+import { contractDigest, rejectionText, type AgentHandle, type GoalResultFact } from "@cotal-ai/core";
 
 /** Why an accepted agent start ended `failed`, as far as the Manager saw it. */
 export type StartFailureCause =
@@ -25,4 +25,15 @@ export function failedStartData(fact: Omit<GoalResultFact, "outcomeDigest" | "da
   const named = { error: data.error, details: [...others, { kind: START_FAILED_KIND, cause }] };
   if (Buffer.byteLength(JSON.stringify({ ...fact, outcomeDigest: contractDigest(named), data: named })) <= RESULT_WITH_CAUSE_MAX_BYTES) return named;
   return { error: data.error, ...(others.length ? { details: others } : {}) };
+}
+
+/** End the process of a start that failed before an agent took it, and wait for its end. Its credentials go next, and
+ *  the name with them. A process that is not proved to have ended is named in the log. */
+export async function endFailedStart(name: string, { handle, lifecycleUid }: { handle: AgentHandle; lifecycleUid: string }, ended: (handle: AgentHandle) => Promise<void>): Promise<void> {
+  try {
+    handle.stop({ graceful: false });
+    await ended(handle);
+  } catch (e) {
+    console.error(`! ${name}: the process of the failed start is not proved to have ended (lifecycle ${lifecycleUid}): ${rejectionText(e)}`);
+  }
 }

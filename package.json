@@ -1544,6 +1544,7 @@
     "smoke:workflow-stop:live": "tsx bin/smoke/workflow-stop-live.smoke.ts",
     "smoke:persona-agent": "tsx bin/smoke/persona-agent.smoke.ts",
     "smoke:start-overrides": "tsx implementations/manager/smoke/start-overrides.smoke.ts",
+    "smoke:failed-start": "tsx implementations/manager/smoke/failed-start.smoke.ts",
     "smoke:stack-launch": "tsx implementations/manager/smoke/stack-launch.smoke.ts",
     "smoke:launch-parity": "tsx bin/smoke/launch-parity.smoke.ts",
     "smoke:seat-env-scope": "tsx bin/smoke/seat-env-scope.smoke.ts",
