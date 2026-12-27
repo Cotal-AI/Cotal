@@ -104,14 +104,16 @@ name.
 The person, the orchestrator, the lead of each lane, the workers, where the record is, and where the
 reviewer sends the result.
 
-**If someone else starts a worker or reviewer for a lead,** the first message names the lead and the
-record. The starter tells the lead when that agent ends, and has no other duty in the lane.
+**If someone else starts an agent for a lead:** the first message to a worker names the lead and the
+record. A reviewer gets only the review request, not the record, because the record shows earlier
+findings. In both cases the starter tells the lead when that agent ends, and has no other duty in the
+lane.
 
 ## Setting it up
 
 These are needs, not permissions. Somebody has to set them up:
 
-- the orchestrator can reach the leads and read the records
+- the orchestrator can reach the leads, and read and write the records
 - leads can reach or start workers and write to the record
 - workers can read the record, change their own part and reach the lead
 - the lead can see whether workers and reviewers still run, or hears it from the one who started them
