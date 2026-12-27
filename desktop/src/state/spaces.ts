@@ -2,7 +2,7 @@ import { uncertain, unknownToService, type Answer } from "../lib/bridge";
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { accountSpace, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, refreshNotice, sameProvider, type AccountSpace, type ComputerAccount } from "../model";
+import { accountSpace, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, placeOf, refreshNotice, sameProvider, type AccountSpace, type ComputerAccount } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, reviewedDisconnect, type DisconnectReview } from "../removal";
 import { accountsOf, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
 import { ADD_QUESTION, MOVE_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
@@ -99,9 +99,17 @@ export class Spaces extends Store<SpacesState> {
 
   /** What the last refresh couldn't do for the accounts that are signed in now. */
   private unheard(): string {
-    const { status } = this.service.get(), signedIn = this.signedIn();
-    if (status && !signedIn.length) return "";
-    return typeof this.outcome === "string" ? this.outcome : refreshNotice(this.outcome, provider => !status || signedIn.some(({ idpUrl }) => sameProvider(idpUrl, provider)));
+    const { status, phase, account } = this.service.get();
+    // A service that doesn't run still says whether somebody is signed in here. One that doesn't answer says nothing about it.
+    const here = status ? this.signedIn() : !account && (phase === "stopped" || phase === "not-set-up") ? [] : undefined;
+    if (here && !here.length) return "";
+    return typeof this.outcome === "string" ? this.outcome : refreshNotice(this.outcome, here && new Set(here.map(({ idpUrl }) => placeOf(idpUrl))));
+  }
+
+  /** What the page says about the list. That it has gaps is said by the list itself, so what the refresh couldn't do comes first. */
+  private tell(): void {
+    const notice = this.unheard() || (this.get().partial ? UNREADABLE : "");
+    if (notice !== this.get().notice) this.set({ notice });
   }
 
   /** Whether the accounts have to be asked: for the first time, or because one owes its list. That is one that somebody signed in to in a
@@ -137,6 +145,10 @@ export class Spaces extends Store<SpacesState> {
       if (refresh) this.refreshed = n;
       this.taken = refresh ? ++this.asked : n;
       const read = savedSpaces(result.spaces), partial = Number(result.unreadable) > 0, before = this.get();
+      if (refresh) {
+        answered(everyAccountAnswered(result));
+        this.outcome = result;
+      }
       this.set({
         loaded: true,
         unread: false,
@@ -144,14 +156,9 @@ export class Spaces extends Store<SpacesState> {
         // A list with gaps takes nothing away that was known before.
         catalog: partial ? [...read, ...before.catalog.filter(({ space }) => !read.some(item => item.space === space))] : read,
         names: { ...before.names, ...Object.fromEntries(read.filter(({ label }) => label.trim()).map(({ space, label }) => [space, label])) },
-        ...(partial ? { notice: UNREADABLE } : before.partial ? { notice: "" } : {}),
       });
+      this.tell();
       this.closeQuestions();
-      // The list says by itself that it has gaps, so what else the refresh has to say comes first.
-      if (!refresh) return;
-      answered(everyAccountAnswered(result));
-      this.outcome = result;
-      this.set({ notice: this.unheard() || (partial ? UNREADABLE : "") });
     } catch (error) {
       const unseen = uncertain(error);
       if (signal?.aborted && !unseen) throw error;
@@ -162,7 +169,7 @@ export class Spaces extends Store<SpacesState> {
       if (!refresh) return;
       answered(false);
       this.outcome = `${unseen ? "Cotal stopped waiting before the refresh ended." : "Your spaces couldn't be refreshed."} The list may be out of date.`;
-      this.set({ notice: this.outcome });
+      this.tell();
       // It may have saved a newer list before it ended.
       if (unseen) await this.load(false);
     } finally { if (refresh) this.set({ asking: this.get().asking - 1 }); }
@@ -189,14 +196,13 @@ export class Spaces extends Store<SpacesState> {
   /** The service said how things stand. An add is over once its space is used here, a removal once nothing of the space is left, and a
    *  question that its row doesn't lead to any more closes without an answer. */
   private follow(): void {
+    // What a refresh couldn't do for somebody is over once they signed out, whatever the service says besides.
+    this.tell();
     const { phase, status, reading } = this.service.get();
     if (phase !== "ready" || !status || reading === this.followed) return;
     this.followed = reading;
     const signedIn = this.signedIn(), names = signedIn.map(nameOf);
-    const gone = [...this.lists.keys()].filter(name => !names.includes(name));
-    for (const name of gone) this.lists.delete(name);
-    // What the last refresh couldn't do for somebody who signed out since is over.
-    if (gone.length) this.set({ notice: this.unheard() || (this.get().partial ? UNREADABLE : "") });
+    for (const name of this.lists.keys()) if (!names.includes(name)) this.lists.delete(name);
     for (const account of signedIn) if (isAway(account)) this.list(account).owed = true;
     for (const space of Object.keys(this.get().attempts)) this.settle(space);
     // That a space didn't connect is over once it has.
@@ -476,7 +482,7 @@ export class Spaces extends Store<SpacesState> {
 
   /** The button on a row, whatever it is for. */
   fix(row: SpaceRow): Promise<void> {
-    const stands = () => this.now(row.space)?.fix?.label === row.fix?.label;
+    const stands = () => { const fix = this.now(row.space)?.fix; return fix?.action === row.fix?.action && fix?.label === row.fix?.label; };
     switch (row.fix?.action) {
       case "recover": return Promise.resolve(this.askMove(row));
       case "start": return this.start(row);

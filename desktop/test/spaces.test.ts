@@ -376,6 +376,31 @@ test("a row's button that comes while the service puts it right by itself is no 
   it.replies["repair-plan"] = () => { it.status = stands({ state: "starting", connectors: undefined }); return nothing; };
   await spaces.fix(row(it, "launch"));
   assert.deepEqual([operations.of("fix"), row(it, "launch").word, row(it, "launch").fix, it.sent("repair-apply")], [undefined, "Reconnecting", undefined, []]);
+  // The same button stands on Home and in Settings after an update.
+  await it.say(stands({ state: "refused", startupFailure: "connector-generation-mismatch" }));
+  assert.equal(it.app.update().progress?.action?.step, "connectors");
+  it.app.updateStep("connectors");
+  await settle();
+  assert.deepEqual([operations.of("fix"), row(it, "launch").word], [undefined, "Reconnecting"]);
+  // Another problem since then has a button with the same words.
+  const other = (more: Record<string, unknown>, state: string) => working({ account: account([connected("acme"), connected("launch", more)]), managers: [host("acme"), host("launch", { hostingIntent: true, state })] });
+  it.replies["repair-plan"] = nothing;
+  await it.say(other({ observed: "reconnect-not-saved" }, "answering"));
+  const { fix } = row(it, "launch");
+  it.replies["repair-plan"] = () => { it.status = other({}, "stopped"); return nothing; };
+  await spaces.fix(row(it, "launch"));
+  assert.deepEqual([[fix?.action, fix?.label], [row(it, "launch").fix?.action, row(it, "launch").fix?.label], operations.of("space:launch")], [["fix", "Try again"], ["start", "Try again"], undefined]);
+  // Cancel also ends the last look at how things stand.
+  it.replies["repair-plan"] = nothing;
+  await it.say(stands({ state: "refused", startupFailure: "connector-setup-failed" }));
+  it.replies["repair-plan"] = () => { it.replies.status = () => undefined; return nothing; };
+  void spaces.fix(row(it, "launch"));
+  await settle();
+  assert.equal(it.state("fix"), "running");
+  operations.end("fix");
+  await settle();
+  assert.equal(operations.of("fix"), undefined);
+  delete it.replies.status;
 });
 
 test("a row says what its start waits for before the agent host itself runs", async context => {
@@ -787,9 +812,9 @@ test("a list that can't be read or has gaps takes no space away, and is never ca
   it.replies.spaces = { spaces: [listed("acme", "Acme Research"), null, { space: 3 }], unreadable: 1 };
   await spaces.load(false);
   assert.deepEqual([names(), spaces.get().partial], [["Acme Research", "Launch week", "The lab"], true]);
-  assert.match(spaces.get().notice, /^Some of your spaces couldn't be read/);
+  assert.equal(spaces.get().notice, NOT_REFRESHED, "a plain read doesn't take back that the refresh failed");
   await spaces.refresh();
-  assert.match(spaces.get().notice, /^Some of your spaces couldn't be read/, "a refresh of such a list says the same");
+  assert.match(spaces.get().notice, /^Some of your spaces couldn't be read/, "a refresh of such a list says so");
   it.replies.spaces = { spaces: [listed("acme", "Acme Research")] };
   await spaces.load(false);
   assert.deepEqual([names(), spaces.get().partial, spaces.get().notice], [["Acme Research"], false, ""], "a whole list replaces what was there");
@@ -1249,7 +1274,7 @@ test("while one of two accounts didn't give its list, nobody is told that there 
   // This window couldn't open the second one's address.
   const other = "http://127.0.0.2:8080/api/auth", both = (more = {}) => holding(account(), account([], { idpUrl: other, ...more }));
   const it = await started(context, both(), given => { given.replies.spaces = { spaces: [], refresh: "partial", failedProviders: [other] }; }), { spaces } = it.app;
-  assert.deepEqual([refreshes(it), spaces.empty()], [1, "unread"]);
+  assert.deepEqual([refreshes(it), spaces.empty(), spaces.get().notice], [1, "unread", "Your spaces from 127.0.0.2:8080 couldn't be refreshed. The list may be out of date."]);
   await it.say(both(AWAY));
   assert.deepEqual([refreshes(it), spaces.empty()], [1, "unread"], "nothing is being read while it is away");
   it.replies.spaces = { spaces: [] };
@@ -1284,6 +1309,34 @@ test("what a refresh couldn't do for an account is over when that account signs 
   assert.equal(said(), NOT_REFRESHED, "the whole refresh failed, so it is about the other one too");
   await it.say(nobody());
   assert.equal(said(), "");
+  it.replies.spaces = undefined;
+  await it.say(one());
+  await it.say(nobody());
+  it.last("spaces").answer(refused("UNREACHABLE"));
+  await settle();
+  assert.equal(said(), "", "the whole refresh failed after the last one signed out");
+});
+
+test("nor is it said on after a sign-out that this window didn't see in a list", async context => {
+  const one = () => holding(account()), both = () => holding(account(), account([], { idpUrl: SELF })), theirs = "Your spaces from cloud.example.com couldn't be refreshed. The list may be out of date.";
+  const it = await started(context, one(), given => { given.replies.spaces = catalog; }), { spaces, service } = it.app, said = () => spaces.get().notice;
+  const read = async (status: Stage["status"]) => { it.status = status; await service.read(); };
+  it.replies.spaces = undefined;
+  void spaces.refresh();
+  await settle();
+  await read(both());
+  await read(silent());
+  it.last("spaces").answer({ spaces: [], refresh: "partial", failedProviders: [SELF] });
+  await settle();
+  assert.equal(said(), theirs, "it signed in while the accounts were being asked");
+  await read(one());
+  assert.equal(said(), "");
+  it.replies.spaces = { spaces: [], refresh: "partial", failedProviders: [CLOUD] };
+  await spaces.refresh();
+  await read(stoppedByYou());
+  assert.equal(said(), NOT_READ, "a stopped service still says who is signed in");
+  await read(nothingSetUp());
+  assert.equal(said(), "", "they signed out while the service was stopped");
 });
 
 test("a refresh that the app itself gave up on says that the list may be old", async context => {

@@ -299,7 +299,7 @@ export class App implements Context {
       case "restart-service": return this.ask("restart");
       case "start-service": return void this.service.start();
       case "take-over": return this.takeOver();
-      case "connectors": return void this.fixes.settle("", "Set up agent apps again", "Setting up agent apps…");
+      case "connectors": return void this.fixes.settle("", "Set up agent apps again", "Setting up agent apps…", () => this.update().progress?.action?.step === step);
       case "finish-setup": return void this.fixes.settle("", "Set up background service", "Setting up the background service…");
       case "result": return void this.updates.again();
       case "check": return void this.updates.check();

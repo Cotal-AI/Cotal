@@ -151,9 +151,10 @@ test("a list that was refreshed in part names the host that failed", () => {
   assert.equal(refreshNotice({}), "");
   assert.equal(refreshNotice({ refresh: "complete", failedProviders: [] }), "");
   assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP, other] }), said("Your spaces from Cotal Cloud and cloud.example.com"));
-  assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP, other] }, provider => provider === other), said("Your spaces from cloud.example.com"));
-  assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP] }, () => false), "", "it was about nobody who counts");
-  for (const nobody of [{ refresh: "failed" }, { refresh: "partial" }, { refresh: "complete", failedProviders: [3] }, { refresh: "partial", failedProviders: ["no address"] }]) assert.equal(refreshNotice(nobody), said("Some of your spaces"), JSON.stringify(nobody));
+  assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP, other] }, new Set(["cloud.example.com"])), said("Your spaces from cloud.example.com"));
+  assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP] }, new Set(["cloud.example.com"])), "", "it was about nobody who is signed in");
+  assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP, 3] }, new Set(["cloud.example.com"])), said("Some of your spaces"), "the other one may be theirs");
+  for (const nobody of [{ refresh: "failed" }, { refresh: "partial" }, { refresh: "complete", failedProviders: [3] }, { refresh: "partial", failedProviders: ["no address"] }, { refresh: "partial", failedProviders: [""] }, { refresh: "failed", failedProviders: ["file:///x"] }]) assert.equal(refreshNotice(nobody), said("Some of your spaces"), JSON.stringify(nobody));
   assert.match(refreshNotice({ refresh: "partial", collisions: 1, collisionSpaces: ["acme"] }), /^acme uses a name another registration on this computer already has/);
 });
 

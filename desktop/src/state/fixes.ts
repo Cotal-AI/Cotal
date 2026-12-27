@@ -106,7 +106,7 @@ export class Fixes extends Store<FixesState> {
     return this.run(space, doing, async work => {
       const fix = await this.settled(space, pressed, work);
       // The service puts some things right by itself. The row says so then, and nothing failed.
-      if (!fix && await this.service.read() && !stands()) return;
+      if (!fix && await this.service.read({ signal: work.signal }) && !stands()) return;
       if (!fix?.button) throw new DaemonRefusal("OPERATION_FAILED", fix ? fix.found.join(" ") : "Cotal found nothing it can change here. Check again in a moment.");
       if (fix.question) this.put(space, { ...fix, asking: true });
       else if (fix.button.act === "apply") await this.apply(space, fix, work);
