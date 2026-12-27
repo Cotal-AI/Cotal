@@ -275,6 +275,7 @@ async function olderWriterIntegrityPair(mutation: "missing" | "changed") {
         agents: () => successorAgents,
         runtimeFor: () => runtime,
         fileDigest: sha256File,
+        retirementPending: () => false,
         validateRetainedAuthority: async () => { authorityChecks++; return {}; },
         watchExit: () => {},
       } as unknown as PreservationDeps, state, { seatStop: {} as never });
@@ -915,6 +916,7 @@ try {
       runtimeFor: () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
     } as unknown as PreservationDeps;
@@ -1046,6 +1048,7 @@ try {
       runtimeFor: () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
     } as unknown as PreservationDeps;
@@ -1159,6 +1162,7 @@ try {
       runtimeFor: () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
     } as unknown as PreservationDeps;
@@ -2783,6 +2787,7 @@ try {
       runtimeFor: () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
     } as unknown as PreservationDeps;
@@ -2952,6 +2957,7 @@ try {
         agents: () => agents,
         runtimeFor: () => runtime,
         fileDigest: sha256File,
+        retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -3029,6 +3035,7 @@ try {
         agents: () => agents,
         runtimeFor: () => runtime,
         fileDigest: sha256File,
+        retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -3114,6 +3121,7 @@ try {
         agents: () => agents,
         runtimeFor: () => runtime,
         fileDigest: sha256File,
+        retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -3201,10 +3209,12 @@ try {
           a.handle.stop();
           return undefined;
         },
+        recordPendingRetirement: () => true,
         logSeatReaped: () => {},
         serveBound: () => true,
         shredUserSecrets: async () => {},
         deprovision: async () => {},
+        retirementPending: () => false,
         validateRetainedAuthority: async (entry: { name: string }) => {
           if (entry.name === "seatB") {
             refusedChecks++;
@@ -3355,6 +3365,7 @@ try {
         agents: () => successorAgents,
         runtimeFor: () => runtime,
         fileDigest: (file: string) => sha256File(file),
+        retirementPending: () => false,
         validateRetainedAuthority: async (retained: typeof entry, purpose?: "relaunch" | "adopt-running") => {
           authorityChecks++;
           return realAuthority.validateRetainedAuthority(retained, purpose);

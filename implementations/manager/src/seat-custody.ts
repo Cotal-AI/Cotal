@@ -11,7 +11,7 @@ import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnprove
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
 import type { FailedReplacement } from "./sleep.js";
-import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
+import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeAsleepSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -290,9 +290,11 @@ export class SeatCustody {
     }
   }
 
-  dropSeatRecord(a: { name: string; lifecycleUid: string }): void {
+  /** Remove the record of an agent that ran. With `asleep` also the one of an agent that was ended in its sleep. */
+  dropSeatRecord(a: { name: string; lifecycleUid: string }, asleep = false): void {
     try {
       removeSeatRecord(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
+      if (asleep) removeAsleepSeatRecord(this.config.workspaceRoot, this.config.space, a.name, this.managerInstanceId, a.lifecycleUid);
       removeReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
     } catch (error) {
       if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
