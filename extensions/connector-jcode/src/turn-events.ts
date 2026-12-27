@@ -6,6 +6,19 @@ import { HarnessError, type AnyApiEvent, type ApiEvent, type JcodeClient } from 
 import { jcodeTurnCondition } from "./host-support.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
+/** The host sent a prompt and waits for its turn. */
+export function beginHostRun(hostState: Pick<HostTurnState, "hostRun" | "runTurn">): void {
+  hostState.hostRun = true;
+  hostState.runTurn = undefined;
+}
+
+/** The host has closed its run. The session stays busy when Jcode began a turn of its own meanwhile: Jcode would answer a
+ *  message sent now after that turn, whose turn_done would end the message's run. */
+export function endHostRun(hostState: Pick<HostTurnState, "hostRun" | "runTurn" | "turnActive">): void {
+  hostState.hostRun = false;
+  hostState.turnActive = hostState.runTurn === "followed";
+}
+
 export function watchTurnEvents(
   connected: JcodeClient,
   hostState: HostTurnState,
@@ -35,11 +48,17 @@ export function watchTurnEvents(
   // Jcode's bridge counts as active so an owner's run cannot take the terminal's turn_done.
   connected.on("connection_phase", (event: AnyApiEvent) => {
     if (event.ev !== "connection_phase" || !hostState.sessionId || event.session_id !== hostState.sessionId ||
-        connected !== hostState.client || hostState.turnActive || hostState.hostRun) return;
+        connected !== hostState.client) return;
     const phase = event.phase;
-    if (phase === "authenticating" || phase === "connecting" || phase === "sending request" ||
-        phase === "waiting for response" || phase === "streaming" ||
-        (typeof phase === "string" && phase.startsWith("retrying ("))) busy();
+    if (phase !== "authenticating" && phase !== "connecting" && phase !== "sending request" &&
+        phase !== "waiting for response" && phase !== "streaming" &&
+        !(typeof phase === "string" && phase.startsWith("retrying ("))) return;
+    if (hostState.hostRun) {
+      if (!hostState.runTurn) return;
+      // The terminal reminds Jcode of open todos right after a turn, before the host has closed its run.
+      hostState.runTurn = "followed";
+    }
+    if (!hostState.turnActive) busy();
   });
   // A terminal turn can fail without a busy status. The stop names the session even when the
   // following error does not. Keep the failure until turn_done, without changing admission state.
@@ -68,7 +87,8 @@ export function watchTurnEvents(
       // The host's own turn closes its run when run() settles, with the error if it failed. Jcode
       // sends a failed turn's error just before its turn_done, so closing here would close that turn
       // as finished.
-      if (!hostState.hostRun) closeEventRun(tuiTurnError?.sessionId === event.session_id ? tuiTurnError.error : undefined);
+      if (hostState.hostRun) hostState.runTurn = "ended";
+      else closeEventRun(tuiTurnError?.sessionId === event.session_id ? tuiTurnError.error : undefined);
       tuiTurnError = undefined;
       idle();
     }

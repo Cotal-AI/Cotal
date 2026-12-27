@@ -282,6 +282,35 @@ console.log("Jcode owner's turn");
   s.stop();
 }
 
+{
+  // Jcode 0.99.0's terminal reminds it of open todos right after a turn, before the host has closed that turn's run.
+  const s = seat(true);
+  s.hostState.briefed = true;
+  s.queue({ text: "leaves todos open", images: [] });
+  await s.drive();
+  await tick();
+  s.queue({ text: "comes next", images: [] });
+  s.client.sent[0]?.finish();
+  s.frame("connection_phase", { phase: "sending request" });
+  await tick(50);
+  check("a turn that Jcode starts by itself right after the host's run keeps the next message waiting", s.client.sent.length === 1 &&
+    !s.hostState.driving && s.hostState.turnActive && s.activity.at(-1) === true, { sent: s.client.sent.length, activity: s.activity });
+  s.frame("turn_done");
+  check("its end frees the seat", !s.hostState.turnActive && s.activity.at(-1) === false, s.activity);
+  await s.drive();
+  await tick();
+  s.queue({ text: "comes last", images: [] });
+  s.client.sent[1]?.finish();
+  s.frame("connection_phase", { phase: "sending request" });
+  s.frame("turn_done");
+  await tick(50);
+  check("one that has ended before the run is closed holds nothing up", JSON.stringify(s.client.sent.map((x) => x.content)) ===
+    '["leaves todos open","comes next","comes last"]' && JSON.stringify(s.outcomes) === '["started","started","started"]', { sent: s.client.sent.map((x) => x.content), outcomes: s.outcomes });
+  s.client.sent[2]?.finish();
+  await tick();
+  s.stop();
+}
+
 console.log("a turn's run closes with the turn's outcome");
 {
   const s = seat();
@@ -473,6 +502,7 @@ console.log("a model switch Jcode refuses releases the session");
   const s = seat();
   s.client.setModel = async () => { throw new HarnessError("invalid_request", "unknown model gpt-0"); };
   const refused = await s.dispatcher.setModel!("gpt-0", undefined).then(() => "took", (e) => (e instanceof CommandRefused ? e.code : String(e)));
+  await tick(); // The release drives once, with nothing to send.
   check("Jcode's refusal is the switch's refusal, and the session is free again", refused === "failed-precondition" && !s.hostState.driving, { refused, driving: s.hostState.driving });
   s.dm("peer asks after the refusal");
   void s.drive();
