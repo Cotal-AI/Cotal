@@ -6,6 +6,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from "node:os";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
@@ -210,6 +211,7 @@ try {
     }
     return clone;
   };
+  const { sourceHashes } = await import(pathToFileURL(join(repo, "packages", "workspace", "scripts", "native-contract.mjs")).href) as { sourceHashes: () => Record<string, string> };
   const workspacePackRoot = (dir: string): string => {
     const cloneRoot = join(base, "workspace-pack");
     const clone = join(cloneRoot, "packages", "workspace");
@@ -244,17 +246,6 @@ try {
       headers: string;
       libraries: Record<"x64" | "arm64", string>;
     };
-    const sourceFiles = [
-      "native/win32-process.c",
-      "native/win32-system-id.cpp",
-      "native/darwin-process.c",
-      "native/node-sdk.json",
-      "scripts/build-native.mjs",
-      "scripts/native-contract.mjs",
-    ];
-    const sourceHashes = Object.fromEntries(
-      sourceFiles.map((p) => [p, createHash("sha256").update(readFileSync(join(clone, p))).digest("hex")]),
-    );
     for (const platform of ["win32", "darwin"] as const) {
       for (const arch of ["x64", "arm64"] as const) {
         const nativeDir = join(clone, "build", "Release", `${platform}-${arch}`);
@@ -280,7 +271,7 @@ try {
           arch,
           nodeApi: 8,
           source: "0".repeat(40),
-          sourceHashes,
+          sourceHashes: sourceHashes(),
           nodeHeaders: sdk.version,
           compiler: "fixture",
           headersSha256: sdk.headers,
