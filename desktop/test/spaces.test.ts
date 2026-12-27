@@ -1050,6 +1050,47 @@ test("a Refresh that is cancelled before it asked anybody leaves that to the win
   assert.deepEqual([refreshes(it), spaces.get().asking], [2, 0]);
 });
 
+test("an account that was away or signed out while a Refresh ran is asked again when that ends", async context => {
+  for (const [gone, how] of [[holding(account([], AWAY)), "away"], [nobody(), "signed out"]] as const) {
+    context.mock.timers.reset();
+    const it = await started(context, holding(account())), { spaces, home } = it.app;
+    it.replies.spaces = undefined;
+    void spaces.refresh();
+    await settle();
+    await it.say(gone);
+    await it.say(holding(account()));
+    assert.deepEqual([refreshes(it), spaces.empty()], [2, "reading"], `${how}: the Refresh still runs`);
+    const refresh = it.last("spaces");
+    it.replies.spaces = catalog;
+    refresh.answer(unheard);
+    await settle();
+    assert.deepEqual([refreshes(it), home.get().rows.length, spaces.get().notice], [3, 3, ""], how);
+    await it.say(holding(account()));
+    assert.equal(refreshes(it), 3, `${how}: once`);
+  }
+});
+
+test("what an account listed before it was signed out says nothing about it after the next sign-in", async context => {
+  const it = await started(context, holding(account())), { spaces } = it.app, again = () => holding(account([], AWAY));
+  assert.deepEqual([refreshes(it), spaces.empty()], [1, "none"]);
+  await it.say(again());
+  assert.equal(spaces.empty(), "none", "it is still the same sign-in");
+  await it.say(nobody());
+  await it.say(again());
+  assert.deepEqual([refreshes(it), spaces.empty()], [1, "unread"]);
+  await it.say(holding(account()));
+  assert.deepEqual([refreshes(it), spaces.empty()], [2, "none"]);
+  // The same while a Refresh runs, which then ends with the list from before.
+  it.replies.spaces = undefined;
+  void spaces.refresh();
+  await settle();
+  await it.say(nobody());
+  await it.say(again());
+  it.last("spaces").answer({ spaces: [], refresh: "complete", failedProviders: [] });
+  await settle();
+  assert.deepEqual([refreshes(it), spaces.empty()], [3, "unread"]);
+});
+
 test("a refresh that ends late changes nothing that a newer one said", async context => {
   const it = await started(context, holding(account())), { spaces } = it.app, none = { spaces: [], refresh: "complete", failedProviders: [] };
   const away = refused("UNREACHABLE"), failed = "Your spaces couldn't be refreshed. The list may be out of date.";

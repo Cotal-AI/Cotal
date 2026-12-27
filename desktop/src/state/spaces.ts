@@ -88,10 +88,8 @@ export class Spaces extends Store<SpacesState> {
   /** Whether nobody has asked an account for its list yet: one that somebody signed in to in a terminal, or one whose host was away, which the
    *  service says. What runs for an account here goes first. */
   owed(): boolean {
-    const signedIn = this.signedIn();
-    for (const name of this.polled) if (!signedIn.some(account => !isAway(account) && nameOf(account) === name)) this.polled.delete(name);
     const busy = this.app.operations.running().map(({ key }) => key).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length));
-    return signedIn.some(account => !isAway(account) && !this.polled.has(nameOf(account)) && !busy.some(provider => sameProvider(provider, account.idpUrl)));
+    return this.signedIn().some(account => !isAway(account) && !this.polled.has(nameOf(account)) && !busy.some(provider => sameProvider(provider, account.idpUrl)));
   }
 
   /** Every space as it stands by this status, with what this window knows beside it. */
@@ -128,7 +126,8 @@ export class Spaces extends Store<SpacesState> {
       });
       this.closeQuestions();
       // The list says by itself that it has gaps, so what else the refresh has to say comes first.
-      if (refresh) this.set({ answered: everyAccountAnswered(result) ? asks.map(nameOf) : [], notice: refreshNotice(result) || (partial ? UNREADABLE : "") });
+      // An account that was signed out or away meanwhile is asked again, so this isn't its answer.
+      if (refresh) this.set({ answered: everyAccountAnswered(result) ? asks.filter(account => isAway(account) || this.polled.has(nameOf(account))).map(nameOf) : [], notice: refreshNotice(result) || (partial ? UNREADABLE : "") });
     } catch (error) {
       const unseen = uncertain(error);
       if (signal?.aborted && !unseen) throw error;
@@ -167,8 +166,16 @@ export class Spaces extends Store<SpacesState> {
     const { phase, status, reading } = this.service.get();
     if (phase !== "ready" || !status || reading === this.followed) return;
     this.followed = reading;
+    this.forget();
     for (const space of Object.keys(this.get().attempts)) this.settle(space);
     this.closeQuestions();
+  }
+
+  /** An account that is away owes its list when it is back, and one that is signed out has given none, also while a Refresh runs. */
+  private forget(): void {
+    const signedIn = this.signedIn(), here = signedIn.map(nameOf), near = signedIn.filter(account => !isAway(account)).map(nameOf), { answered } = this.get();
+    for (const name of this.polled) if (!near.includes(name)) this.polled.delete(name);
+    if (answered?.some(name => !here.includes(name))) this.set({ answered: answered.filter(name => here.includes(name)) });
   }
 
   private closeQuestions(): void {
