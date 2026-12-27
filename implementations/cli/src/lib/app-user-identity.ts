@@ -46,9 +46,8 @@ interface SavedIdentity {
   /** Advisory capabilities the creation request carried beside `selection`. Fixed at creation and
    *  bound into the resume commitment only when present. */
   suggested?: ConversationSuggested;
-  /** The creation request said that this client reads an approval in selection version 2, and asked for its own
-   *  selection in that version ({@link wireSelection}). Fixed at creation, so an identity requested before, and
-   *  every replay of one, stays in version 1. {@link selection} keeps what the caller asked for. */
+  /** Set where the authority takes version 2: the request says that it also reads an approval in that version.
+   *  Fixed at creation, so a replay says the same as the request it repeats. */
   selectionVersions?: readonly [1, 2];
   /** `approval` marks a request under connection approval: always one made by this version, and one
    *  saved before with no issued identity from before it is sent again. Its issued answer must
@@ -228,7 +227,7 @@ function creationOutcome(
     if (decided === "expired") return { refused: "the approval expired before this connection was issued; no identity was issued. Connect again to ask again", decision: "expired" };
     if (response.status === 202) {
       const pending = checkConversationPendingAnswer(response.body,
-        { requestId: record.requestId, authorityOrigin: new URL(authority.url).origin, proposed: wireSelection(record) ?? null });
+        { requestId: record.requestId, authorityOrigin: new URL(authority.url).origin, proposed: record.selection ?? null });
       if (remote.approval?.pending && canonicalJson(remote.approval.pending) !== canonicalJson(pending.approval))
         throw new Error("conversation identity approval changed while it was pending; its request was retained");
       return { pending };
@@ -243,7 +242,7 @@ function creationOutcome(
       `conversation identity ${what} answered HTTP ${response.status}; its original request was retained${hint}`,
       response.status >= 500 || [408, 425, 429].includes(response.status));
   }
-  return { material: checkConversationMaterial(response.body, authority, record.requestId, wireSelection(record), approvalExpectation(record)) };
+  return { material: checkConversationMaterial(response.body, authority, record.requestId, record.selection, approvalExpectation(record)) };
 }
 
 function request(provider: AuthProvider): NonNullable<AuthProvider["requestConversationIdentity"]> {
@@ -692,7 +691,7 @@ async function savedSpaceCanResume(record: SavedIdentity): Promise<boolean> {
     const target = await resumeRegistration(record, await resolveTargetOrThrow({ space: record.space, readOnly: true }));
     if (!await isReachable(target.server)) return false;
     const authority = requireResumeAuthority(record, await discoverConversationAuthority(target));
-    checkConversationMaterial(record.remote.material, authority, record.requestId, wireSelection(record), approvalExpectation(record));
+    checkConversationMaterial(record.remote.material, authority, record.requestId, record.selection, approvalExpectation(record));
     return true;
   } catch { return false; }
 }
@@ -747,7 +746,7 @@ function requireResumeAuthority(record: SavedIdentity, authority: ConversationAu
 function checkedSavedMaterial(record: SavedIdentity, authority: ConversationAuthority, use: "connect" | "retire"): ConversationMaterial {
   const remote = record.remote!;
   if (!remote.material) throw new Error(`The saved approval has no issued identity. The saved record was retained.${FRESH_CONVERSATION}`);
-  try { return checkConversationMaterial(remote.material, authority, record.requestId, wireSelection(record), approvalExpectation(record), use); }
+  try { return checkConversationMaterial(remote.material, authority, record.requestId, record.selection, approvalExpectation(record), use); }
   catch (error) {
     throw new Error(`${oneLine((error as Error).message)}. The saved identity was retained.${FRESH_CONVERSATION}`, { cause: error });
   }
@@ -1052,7 +1051,7 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
           record.remote.material = material;
           save(dir, record);
         }
-        material = checkConversationMaterial(material, authority, record.requestId, wireSelection(record), approvalExpectation(record), "retire");
+        material = checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record), "retire");
         const expected = new URL(`${authority.url}/${material.actor}`);
         expected.searchParams.set("lifecycleUid", assertLifecycleToken(material.lifecycleUid));
         if (material.retire.url !== expected.href) throw new Error("saved retirement URL does not name the exact lifecycle");
