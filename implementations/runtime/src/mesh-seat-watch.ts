@@ -10,6 +10,7 @@ import {
 import { EffectError, stepKeyString, type CancelSignal, type CheckpointRequest, type EffectContext } from "@cotal-ai/lang";
 import type { KV } from "@nats-io/kv";
 import { delay } from "./delay.js";
+import { whenServed } from "./when-served.js";
 import {
   MANAGER_ROUTE_ATTEMPTS, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, seatDownReading,
 } from "./mesh-handler-shared.js";
@@ -153,12 +154,12 @@ export class SeatWatch {
     const service = await this.deps.relayManagerBeforeSubmit(seat, ref, kind, `${kind}(${step})`, signal, deadlineAt);
     let reply: EpAttributedReply;
     try {
-      reply = await this.invokeManager(service, "turn",
+      reply = await whenServed(() => this.invokeManager(service, "turn",
         { payload, deadlineAt }, {
           id: goalId,
           deadlineMs: TURN_ACCEPT_DEADLINE_MS,
           target: { mode: "owner", owner: seat.owner, actor: seat.actor, lifecycleUid: uid },
-        });
+        }), { own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt });
     } catch (err) {
       // The invoke did not come back — the goal record is the arbiter, exactly as in `turn`.
       if ((await readGoalStatus(actx, ref)) === undefined) throw err;

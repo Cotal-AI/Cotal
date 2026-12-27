@@ -1309,6 +1309,11 @@ for (const phase of ["first", "between", "second", "timeout", "malformed"] as co
     allocations.length === allocationsBeforeUnavailable && placements.length === placementsBeforeUnavailable,
     { allocations: allocations.length - allocationsBeforeUnavailable, placements: placements.length - placementsBeforeUnavailable });
 }
+// A spawn that starts while the run's Manager is not back yet. One describe is asked again for ten seconds by itself.
+const T6 = token("Q6b");
+const waiting = withDeadline(mk("sp-6b").spawn({ persona: "builder" }, stepCtx(T6).ctx).then((v) => v, (e: unknown) => e as Error), 40_000, "the waiting spawn");
+const early = await Promise.race([waiting.then(() => true), wait(12_000).then(() => false)]);
+const sent = spawnInvokes.filter((g) => g === T6).length;
 console.log("  (restarting the suite endpoint for the discharge cells)");
 const serve2 = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
   resolveTarget: (t) => {
@@ -1316,6 +1321,13 @@ const serve2 = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
     return m !== undefined && !gone.has(m.lifecycleUid) ? m : undefined;
   },
 });
+
+{
+  const got = await waiting;
+  c("a spawn waits while nobody serves, is submitted once when the Manager is back and returns its handle",
+    !early && sent === 0 && spawnInvokes.filter((g) => g === T6).length === 1 && typeof (got as { agent?: unknown } | undefined)?.agent === "string",
+    { early, sent, invokes: spawnInvokes.filter((g) => g === T6).length, got: (got as Error)?.message ?? got });
+}
 
 // ── 7) cancellation mid-await, and the discharge that releases the seat ───────────────────────
 {
@@ -1633,7 +1645,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 114;
+const EXPECTED_CELLS = 115;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

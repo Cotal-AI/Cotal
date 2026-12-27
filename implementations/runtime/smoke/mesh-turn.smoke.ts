@@ -292,7 +292,7 @@ const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const ref = goalRefOf(ctx.subject, goalId);
   const b = await bindGoal(goalCtx, ref, fingerprint);
   if (!b.bound) throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" is already bound (SPEC 13.6)`);
-  const deadlineMs = Number(args.deadlineMs);
+  const deadlineMs = args.deadlineAt === undefined ? Number(args.deadlineMs) : Number(args.deadlineAt) - heldAt;
   await createGoal(goalCtx, ref, {
     fingerprint, command: "turn",
     caller: { id: `${ctx.subject.caller.owner}.${ctx.subject.caller.actor}`, lifecycleUid: ctx.subject.caller.uid },
@@ -1359,6 +1359,57 @@ if (!placedHostOnly) {
   }
 }
 
+// ── 20) a step whose Manager is not back yet waits for it ─────────────────────────────────────
+// After a broker outage the run's connection can be back before its Manager's serving connection. The broker
+// then answers that nobody received the request, so nothing ran.
+if (!placedHostOnly) {
+  console.log("• 20 — a step waits for its Manager to serve again");
+  const open = () => serveEndpoint(nc, SPACE, grant, defs, { public: true }, { resolveTarget: (t) => mappings.get(`${t.owner}.${t.actor}`) });
+  const settledIn = async (p: Promise<unknown>, ms: number) => await Promise.race([p.then(() => true), wait(ms).then(() => false)]);
+  const handler = mk("tn-back");
+  let serving = open();
+  const seat = (await spawnSeat(handler, "Q20s"))!;
+  const at = () => turnInvokes.length;
+  /** One turn that starts while nobody serves. The Manager is back after `ms`. */
+  const over = async (tag: string, ms: number) => {
+    await serving.stop(); await nc.flush();
+    const before = at();
+    turnEndings.push({ state: "succeeded", status: "done", delayMs: 100 });
+    const turn = safe(handler.turn({ agent: seat, deadline: "5m" }, stepCtx(token(tag)).ctx));
+    const early = await settledIn(turn, ms), sent = at() - before;
+    serving = open(); await nc.flush();
+    return { early, sent, turn: await withDeadline(turn, 20_000, `the turn ${tag}`), invokes: at() - before };
+  };
+  // One describe is asked again for ten seconds by itself.
+  for (const [tag, what, ms] of [["Q20a", "before the run knows its Manager's commands", 12_000], ["Q20b", "after an earlier turn", 2_500]] as const) {
+    const got = await over(tag, ms);
+    c(`20 a turn that starts ${what} waits while nobody serves, is submitted once and ends with its answer`,
+      !got.early && got.sent === 0 && got.invokes === 1 && isTurnResult(got.turn) && got.turn.status === "done", JSON.stringify(got));
+  }
+  await serving.stop(); await nc.flush();
+  const before = at(), step = stepCtx(token("Q20c"));
+  const cut = safe(handler.turn({ agent: seat, deadline: "5m" }, step.ctx));
+  await wait(1_500);
+  step.cancel("the race was lost");
+  const cancelled = await withDeadline(cut, 5_000, "the cancelled turn");
+  c("20 a turn cancelled in that time ends as cancelled", (cancelled as { name?: string })?.name === "Cancelled", JSON.stringify(cancelled));
+  const relay = handler as unknown as { relayToSeat(seat: Record<string, string>, goalId: string, payload: string, deadlineAt: number, kind: "checkpoint", step: string): Promise<void> };
+  const [name, uid] = seat.agent.split("#"), alloc = allocations.find((a) => a.uid === uid)!;
+  const address = { name: name!, uid: uid!, owner: alloc.owner, actor: alloc.actor };
+  const started = Date.now();
+  const past = await withDeadline(safe(relay.relayToSeat(address, token("Q20d"), "{}", started + 3_000, "checkpoint", "back")), 10_000, "the relay past its deadline");
+  c("20 a checkpoint's relay waits no longer than the checkpoint's own deadline",
+    (past as { code?: string })?.code === "unavailable" && Date.now() - started <= 3_500, JSON.stringify({ past, ms: Date.now() - started }));
+  const relayed = safe(relay.relayToSeat(address, token("Q20e"), "{}", Date.now() + 300_000, "checkpoint", "back"));
+  const early = await settledIn(relayed, 1_500);
+  serving = open(); await nc.flush();
+  const told = await withDeadline(relayed.then((v) => v ?? "told"), 20_000, "the relay");
+  await wait(1_500);
+  c("20 a checkpoint's relay is submitted once when the Manager serves again, and the cancelled turn never",
+    !early && told === "told" && at() - before === 1 && turnInvokes.at(-1)?.goalId === token("Q20e"), JSON.stringify({ early, told, invokes: at() - before }));
+  await serving.stop();
+}
+
 async function readGoalResultData(goalId: string): Promise<Record<string, unknown> | undefined> {
   const { readGoalResult } = await import("@cotal-ai/core");
   const fact = await readGoalResult(goalCtx, { endpoint: EP, caller: CALLER, goalId });
@@ -1398,7 +1449,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 18 : 111;
+const EXPECTED_CELLS = placedHostOnly ? 18 : 116;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

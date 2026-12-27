@@ -26,6 +26,7 @@ import {
   journalEntryKeyString,
 } from "@cotal-ai/lang";
 import { delay } from "./delay.js";
+import { whenServed } from "./when-served.js";
 import {
   type CwdResolution,
   parseAgentHandle,
@@ -409,12 +410,13 @@ export class MeshSpawn {
         // resolve recorded and cannot drift under a re-resolve. A spawn naming no cwd has nothing
         // to resolve and skips both the invoke and the bind, so its behaviour is unchanged.
         let resolution = readCwdResolution(recorded?.resolution);
+        const served = { own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal };
         // PERSIST BEFORE SUBMITTING, as the resolution below is: the definition a resume submits is
         // the one this bind recorded.
         if (inline !== undefined && recordedInline === undefined) await ctx.bind({ inline });
         try {
           const command = req.cwd !== undefined && resolution === undefined ? "resolve-cwd" : "spawn";
-          const service = await this.manager(command, req.placement?.instanceId);
+          const service = await whenServed(() => this.manager(command, req.placement?.instanceId), served);
           if (req.cwd !== undefined && resolution === undefined) {
             // `req.placement` is guaranteed here: a cwd without one refused at the affinity gate above.
             resolution = await this.resolveCwd(req, service, req.cwd, req.placement?.instanceId ?? "", ctx.signal);
@@ -423,16 +425,16 @@ export class MeshSpawn {
             // a launched seat whose directory no record names.
             await ctx.bind({ ...(inline !== undefined ? { inline } : {}), resolution });
           }
-          const spawnService = service.commands.has("spawn") ? service : await this.manager("spawn", req.placement?.instanceId);
+          const spawnService = service.commands.has("spawn") ? service : await whenServed(() => this.manager("spawn", req.placement?.instanceId), served);
           if (command === "resolve-cwd" && ctx.signal.cancelled)
             throw new Cancelled(ctx.signal.reason ?? "cancelled");
-          reply = await this.invokeManager(spawnService, "spawn",
+          reply = await whenServed(() => this.invokeManager(spawnService, "spawn",
             // The run id lets a static manager that does not host this run, placed or reached through
             // the class queue, read the run's admission and bound the helper by it (SPEC 14.8).
             { ...spawnArgs({ ...req, ...(inline !== undefined ? { inline: inline.definition } : {}), ...(resolution !== undefined ? { cwd: resolution.cwd } : {}) }), runId: this.binding.runId }, {
               id: goalId,
               deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
-            });
+            }), served);
         } catch (err) {
           // A refusal this handler RAISED is never a lost reply: it was decided here, before
           // anything was submitted, so it is re-thrown rather than weighed against a goal record.

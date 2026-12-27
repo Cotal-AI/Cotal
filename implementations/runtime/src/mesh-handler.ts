@@ -84,6 +84,7 @@ import { loopLag, type LoopLagObserver } from "./host-starvation.js";
 import { observeToken, pauseTokens, waitTimeoutToken, waitTimers } from "./pause-tokens.js";
 import { delay } from "./delay.js";
 import { brokerAway } from "./broker-away.js";
+import { whenServed } from "./when-served.js";
 import { PauseTimers, decodeMessage } from "./mesh-pause-timers.js";
 import { SeatWatch, type DeathWatch } from "./mesh-seat-watch.js";
 import { TurnAsk } from "./mesh-turn-ask.js";
@@ -191,7 +192,8 @@ export class MeshHandler {
     if (fresh && (deadlineAt === undefined || this.now() < deadlineAt))
       throw new EffectError(asleep.code, kind, asleep.message);
     const { host } = seat;
-    try { return await this.manager("turn", host); }
+    const accepted = async () => readGoalStatus(await this.actionCtx(), ref);
+    try { return await whenServed(() => this.manager("turn", host), { own: this.binding.instanceId, host, accepted, signal, until: deadlineAt }); }
     catch (err) {
       // A silent pinned describe is host reachability evidence, not seat death.
       if (host !== undefined && unansweredRequest(err) && (await readGoalStatus(await this.actionCtx(), ref)) === undefined)
