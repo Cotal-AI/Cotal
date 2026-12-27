@@ -54,6 +54,9 @@ const SPARE_COVERAGE = new Set([
   // Its control calls `first.stop()` so the custodied Codex seat is released for the second Manager to adopt;
   // teardown in `finally` stops with `{ withAgents: true }`.
   "implementations/manager/smoke/codex-live-move.smoke.ts",
+  // Its cells call `first.stop()` so the sleeping Pi seat's record survives for the second Manager to wake;
+  // teardown in `finally` stops both Managers with `{ withAgents: true }`.
+  "implementations/manager/smoke/pi-wake-after-restart.smoke.ts",
 ]);
 
 /**
@@ -64,7 +67,6 @@ const SPARE_COVERAGE = new Set([
  * change its teardown to `{ withAgents: true }` and delete the stale entry.
  */
 const FROZEN_DROPPED = [
-  "bin/smoke/spawn-detach-live.smoke.ts",
   "implementations/cli/smoke/scatter-pinned-probe.smoke.ts",
   "implementations/manager/smoke/boot-self-heal-gate.smoke.ts",
   "implementations/manager/smoke/manager-deregister.smoke.ts",
