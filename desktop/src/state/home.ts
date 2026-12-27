@@ -28,8 +28,9 @@ export class Home extends Store<HomeState> {
   refresh = (now = false): void => {
     const service = this.service.get(), at = Date.now(), status = service.status ?? {}, turns = this.service.turns(), begins = turns === "on";
     const quiet = begins ? ROW_COPY.waitsForService : service.phase === "stopped" || unsureOf(service) ? ROW_COPY.serviceStopped : service.phase === "not-set-up" ? ROW_COPY.serviceNotSetUp : ROW_COPY.waitsForService;
-    const gone = service.phase !== "ready", read = this.spaces.rows(status, at).map((row): SpaceRow => {
-      if (!gone || row.group === "other" && !row.unsaid) return row;
+    // While the person restarts, starts or stops the service, a space that stopped did so with it. Nobody has to do anything about that.
+    const changes = this.service.changes(), gone = service.phase !== "ready", read = this.spaces.rows(status, at).map((row): SpaceRow => {
+      if (!(gone || changes && row.text === ROW_COPY.stopped) || row.group === "other" && !row.unsaid) return row;
       // The one button at the top puts the service right for all of them.
       const { fix: _, network: __, instanceId: ___, since: ____, retryAt: _____, ...rest } = row;
       return row.unsaid ? { ...rest, text: quiet } : { ...rest, word: "Reconnecting", text: ROW_COPY.waitsForService, works: false };
