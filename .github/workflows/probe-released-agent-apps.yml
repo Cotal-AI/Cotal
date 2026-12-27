@@ -1,0 +1,51 @@
+name: Released agent apps (trial)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['lane/probe-released-agent-apps*']
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  live:
+    name: ${{ matrix.app }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [claude, codex]
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Install released Cotal
+        shell: bash
+        run: |
+          npm install -g cotal-ai@0.240.0 > "$RUNNER_TEMP/cotal-install.log" 2>&1 || { echo 'Released Cotal installation failed'; exit 1; }
+          echo "TRIAL_NPM_ROOT=$(npm root -g)" >> "$GITHUB_ENV"
+      - name: Install nats-server (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $Name = "nats-server-v2.12.12-windows-amd64"; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest -Uri "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
+          if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne "66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e") { throw "checksum" }
+          Expand-Archive -Path $Zip -DestinationPath $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\$Name" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Install nats-server (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://github.com/nats-io/nats-server/releases/download/v2.12.12/nats-server-v2.12.12-linux-amd64.tar.gz -o "$RUNNER_TEMP/n.tgz"
+          echo "0ade8c59f966a37b9898e5f9ae408ad47f64e529423d3d07330848f4c3bb9300  $RUNNER_TEMP/n.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/n.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nats-server-v2.12.12-linux-amd64" >> "$GITHUB_PATH"
+      - name: Run the released trial
+        if: '!cancelled()'
+        shell: bash
+        run: umask 077; node scripts/released-agent-app.mjs '${{ matrix.app }}'
