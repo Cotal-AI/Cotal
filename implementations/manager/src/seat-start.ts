@@ -229,7 +229,8 @@ export class SeatStart {
       : wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
     const error = `${managed.name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
     this.watchExit(managed);
-    this.stopAndTrack(managed, "idle-wake-unavailable");
+    if (managed.once) this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
+    else this.stopAndTrack(managed, "idle-wake-unavailable");
     // A reader that is attached, or a Channel that a confirmed startup leaves active, can wake the agent. The failed check then has no cause of its own.
     const wakes = wake?.commandReaderAttached || (startup === "confirmed" && wake?.channelActive);
     await hooks?.onOutcome?.({ kind: "failed", ...(wakes ? {} : { cause: "wake-not-proven" }), data: { error } });
@@ -245,6 +246,24 @@ export class SeatStart {
     }
     if (connector.idleWakeNeedsConfirmed === undefined) return this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
     return undefined;
+  }
+
+  /** A once seat whose connector needs a confirmed startup is served on that outcome. A seat that
+   *  opened its input screen has no channel; its task can still wake it where the connector has
+   *  another route, which it then proves as a standing seat does. Any other outcome ends it like a
+   *  seat that never joined: stopped before the failed terminal, and its task, never served,
+   *  cancelled with the verdict. */
+  private async onceStartupRefusal(connector: ExecutionConnector, managed: ManagedAgent, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
+    const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
+    if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${managed.name} was stopped before its startup ended` }; }
+    if (startup === "confirmed") return undefined;
+    if (startup === "ready" && connector.idleWakeProofRequired !== undefined) return this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
+    const watch = { ready: "opened its input screen without the prompt", failed: "failed", exited: "saw the seat exit", pending: "had not ended" }[startup];
+    const error = `${managed.name} joined, but ${connector.onceNeedsConfirmed}: its startup watch ${watch}, so it cannot take a once task and does not keep running`;
+    this.watchExit(managed);
+    this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
+    await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });
+    return { ok: false, error };
   }
 
   // The SeatLaunch methods startActive calls, under their SeatLaunch names.
@@ -1287,21 +1306,11 @@ export class SeatStart {
         await hooks?.onOutcome?.({ kind: "uncertain", data: { reason: readiness.detail, ...(readiness.running ? { running: true } : {}) } });
         return { ok: false, error: readiness.detail };
       }
-      // A once seat whose connector needs a confirmed startup is served only on that outcome. Any
-      // other ends it like a seat that never joined: stopped before the failed terminal, and its
-      // task, never served, cancelled with the verdict. A headless seat draws no startup screen: it
-      // takes its turns itself and joins only once its harness answers, so its presence is the proof.
+      // A headless seat draws no startup screen: it takes its turns itself and joins only once its
+      // harness answers, so its presence is the proof.
       if (onceTask && !managed.handle.headless && connector.onceNeedsConfirmed !== undefined) {
-        const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
-        if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
-        if (startup !== "confirmed") {
-          const watch = { ready: "opened its input screen without the prompt", failed: "failed", exited: "saw the seat exit", pending: "had not ended" }[startup];
-          const error = `${name} joined, but ${connector.onceNeedsConfirmed}: its startup watch ${watch}, so it cannot take a once task and does not keep running`;
-          this.watchExit(managed);
-          this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
-          await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });
-          return { ok: false, error };
-        }
+        const refused = await this.onceStartupRefusal(connector, managed, launchedAt, readinessTimeoutMs, hooks);
+        if (refused) return refused;
       }
       if (!onceTask && !managed.handle.headless && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);

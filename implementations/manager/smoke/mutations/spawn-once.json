@@ -135,15 +135,15 @@
     {
       "name": "S16 a startup that skipped the prompt serves the task",
       "file": "implementations/manager/src/seat-start.ts",
-      "find": "        if (startup !== \"confirmed\") {\n",
-      "replace": "        if (startup !== \"confirmed\" && startup !== \"ready\") {\n",
+      "find": "    if (startup === \"confirmed\") return undefined;\n",
+      "replace": "    if (startup === \"confirmed\" || startup === \"ready\") return undefined;\n",
       "expectRed": "a startup that opened its input screen without the prompt fails, saying why"
     },
     {
       "name": "S17 the readiness verdict does not wait for the startup outcome",
       "file": "implementations/manager/src/seat-start.ts",
-      "find": "        const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);\n",
-      "replace": "        const startup = \"confirmed\" as StartupOutcome;\n",
+      "find": "\n    const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);\n",
+      "replace": "\n    const startup = \"confirmed\" as StartupOutcome;\n",
       "expectRed": "while the notice is awaited the seat has joined, but its pull finds no task"
     },
     {
