@@ -19,8 +19,6 @@ export interface WorkScopeRunner {
   readonly program: string;
   readonly systemctl: string;
   readonly env: Readonly<Record<string, string>>;
-  /** Switches that make `systemd-run` pass the command on as it is given. */
-  readonly literal: readonly string[];
 }
 
 type WorkScopeSupport = { runner: WorkScopeRunner; reason?: never; recovery?: never } | { runner?: never; reason: string; recovery?: WorkScopeRunner };
@@ -69,10 +67,7 @@ export function probeWorkScopes(env: NodeJS.ProcessEnv = process.env): WorkScope
   if (!commandOutput(systemctl, ["--user", "show", "--property=Version", "--value"], bus)?.trim()) {
     return { reason: "the systemd user manager did not answer" };
   }
-  // From systemd 258 on, `systemd-run --scope` replaces `$` expressions in the command by default. That changes the start gate, the
-  // launch wrapper and every argument with a dollar sign. Releases before 254 do no such replacement and refuse the switch.
-  const literal = commandOutput(program, ["--help"], bus)?.includes("--expand-environment=") ? ["--expand-environment=no"] : [];
-  const runner = { program, systemctl, env: bus, literal };
+  const runner = { program, systemctl, env: bus };
   const uid = process.getuid!();
   const userService = `/user.slice/user-${uid}.slice/user@${uid}.service`;
   const group = processGroup("self");
@@ -153,6 +148,16 @@ export function reserveWorkScope(root: string, id: string): void {
   syncDirectory(dirname(directory));
 }
 
+/** The switch that makes `systemd-run` pass a command on as it is given. From systemd 258 on, `systemd-run --scope` replaces `$`
+ *  expressions in the command by default, which changes the start gate, the launch wrapper and every argument with a dollar sign.
+ *  Releases before 254 do no such replacement and refuse the switch. It is read for each launch, because systemd can be updated
+ *  while a Manager runs. */
+function literalSwitch(runner: WorkScopeRunner): string[] {
+  const help = commandOutput(runner.program, ["--help"], runner.env);
+  if (help === undefined) throw new Error("systemd-run did not answer, so it is unknown whether it would change the launch command");
+  return help.includes("--expand-environment=") ? ["--expand-environment=no"] : [];
+}
+
 export function prepareWorkScope(runner: WorkScopeRunner, root: string, id: string, spec: { command: string; args: readonly string[]; env?: NodeJS.ProcessEnv }, reserved = false) {
   const unit = unitName(id);
   const directory = identityDirectory(root, id);
@@ -166,10 +171,11 @@ export function prepareWorkScope(runner: WorkScopeRunner, root: string, id: stri
     if (value !== undefined) env[saved] = value;
     if (runner.env[key] === undefined) delete env[key];
   }
+  const literal = literalSwitch(runner);
   if (!reserved) reserveWorkScope(root, id);
   return {
     command: runner.program,
-    args: ["--user", "--scope", "--quiet", "--collect", ...runner.literal, `--unit=${unit}`, `--description=${DESCRIPTION}`, "--",
+    args: ["--user", "--scope", "--quiet", "--collect", ...literal, `--unit=${unit}`, `--description=${DESCRIPTION}`, "--",
       "/bin/sh", "-c", START_GATE, "agent-work", release, spec.command, ...spec.args],
     env,
     record: (pid: number | undefined): void => {

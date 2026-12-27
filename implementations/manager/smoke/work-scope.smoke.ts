@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentHandle, LaunchSpec, Runtime, RuntimeReference } from "@cotal-ai/core";
-import { processStatFields } from "@cotal-ai/seat";
+import { hasWorkScope, prepareWorkScope, processStatFields } from "@cotal-ai/seat";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { terminalWriter } from "../src/runtime/darwin-terminal.js";
 import { spawnHeadless } from "../src/runtime/headless.js";
@@ -86,6 +86,15 @@ async function offline(): Promise<void> {
   assert.equal(contents<boolean>(ready), true);
   assert.equal(handle.workReference, undefined);
   pass("an unavailable user manager has a named reason and ordinary launch still works");
+}
+
+function unansweredSwitch(): void {
+  const id = `work-${"1".repeat(32)}`;
+  const silent = { program: "/bin/false", systemctl: "/bin/false", env: {} };
+  assert.throws(() => prepareWorkScope(silent, root, id, { command: "/bin/true", args: [] }), /systemd-run did not answer/);
+  assert.equal(existsSync(join(root, "work-closure", id)), false);
+  assert.equal(hasWorkScope(root, id), false);
+  pass("a launch is refused, and its number stays free, when it is unknown whether the command would be changed");
 }
 
 async function scoped(runtime: Runtime, hosted: boolean): Promise<void> {
@@ -373,6 +382,7 @@ async function slowTerminal(): Promise<void> {
 
 try {
   await offline();
+  unansweredSwitch();
   await platformProof("darwin");
   await platformProof("win32");
   await unprovedHeadlessStop();
