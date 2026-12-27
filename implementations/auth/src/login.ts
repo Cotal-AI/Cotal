@@ -36,8 +36,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
-import { isCredentialTransportUrl, mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
-import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl, inspectLock } from "@cotal-ai/workspace";
+import { isCredentialTransportUrl, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
+import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl, inspectLock, keepPrivateDir } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
  *  opaque revocable handle, never a JWT. `expiresAt` (unix seconds) is advisory for messages;
@@ -720,7 +720,7 @@ function readCatalogsFile(dir: string): CatalogsFile {
 }
 
 function writeCatalogsFile(dir: string, file: CatalogsFile): void {
-  mkSecretDir(dir);
+  keepPrivateDir(dir);
   writeSecretFileAtomic(join(dir, CATALOG_FILE), JSON.stringify(file, null, 2));
 }
 
@@ -1206,7 +1206,7 @@ const sessionLocks = new Set<string>();
 export function withIdpSessionLock<T>(dir: string, run: () => T): T {
   const path = resolve(dir, "idp-sessions.lock");
   if (sessionLocks.has(path)) return run();
-  mkSecretDir(dir);
+  keepPrivateDir(dir);
   const lock = acquireLock(path, { label: "IdP session cache", waitMs: 5000 });
   sessionLocks.add(path);
   try { return run(); }
@@ -1226,7 +1226,7 @@ function saveIdpSessionLocked(dir: string, idpUrl: string, session: IdpSession):
     ...(session.label ? { label: session.label } : {}),
     ...(session.name ? { name: session.name } : {}),
   };
-  mkSecretDir(dir); // harden the dir BEFORE the secret lands (0700 POSIX, private ACL win32)
+  keepPrivateDir(dir); // harden the dir BEFORE the secret lands (0700 POSIX, private ACL win32)
   writeSecretFileAtomic(join(dir, SESSIONS_FILE), JSON.stringify(file, null, 2));
 }
 
@@ -1241,7 +1241,7 @@ function deleteIdpSessionLocked(dir: string, idpUrl: string): boolean {
   const file = readSessionsFile(dir);
   if (!(key in file.sessions)) return false;
   delete file.sessions[key];
-  mkSecretDir(dir);
+  keepPrivateDir(dir);
   writeSecretFileAtomic(join(dir, SESSIONS_FILE), JSON.stringify(file, null, 2));
   return true;
 }

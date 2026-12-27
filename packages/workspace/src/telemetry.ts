@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { acquireLock, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { acquireLock, writeSecretFileAtomic } from "@cotal-ai/core";
+import { keepPrivateDir } from "./private-dir.js";
 import { userCotalDir } from "./mesh-registry.js";
 import { CommandFailure } from "./output.js";
 
@@ -74,7 +75,7 @@ function readFile(): TelemetrySettings | undefined {
 }
 
 function withLockedSettings<T>(update: (current: TelemetrySettings | undefined) => T, waitMs = 5000): T {
-  mkSecretDir(userCotalDir());
+  keepPrivateDir(userCotalDir());
   const held = acquireLock(`${telemetrySettingsPath()}.lock`, { label: "telemetry settings", waitMs, pollMs: 10,
     onTimeout: () => new CommandFailure("refused", "CONFLICT", "another process is updating telemetry settings", { native: { code: "TELEMETRY_BUSY" }, remedy: "retry after the other settings write finishes" }),
   });

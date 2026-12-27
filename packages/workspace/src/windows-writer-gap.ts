@@ -21,6 +21,8 @@ export interface WindowsSecurity {
   readonly dacl: readonly WindowsAce[] | null;
   readonly directory: boolean;
   readonly reparse: boolean;
+  /** Whether the list takes on entries of the folder above, also while it holds none. */
+  readonly inherits?: boolean;
 }
 
 /** A path another account could write or replace, and why. `wayOut` is the rest of the sentence when the cause

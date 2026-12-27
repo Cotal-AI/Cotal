@@ -1,7 +1,8 @@
 import { clearWindowsUpdateAfterManualSuccess } from "./update-windows-state.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { hasDuplicateNames, mkSecretDir, oneLine, writeSecretFileAtomic } from "@cotal-ai/core";
+import { hasDuplicateNames, oneLine, writeSecretFileAtomic } from "@cotal-ai/core";
+import { keepPrivateDir } from "./private-dir.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { recoveryOwner, recoverySnapshotProblem } from "./update-recovery.js";
 import { readLocalRecordSource, shellPath } from "./local-record-source.js";
@@ -75,7 +76,7 @@ function readRecord(name: string): unknown {
 }
 
 function save(name: string, value: unknown): void {
-  mkSecretDir(homeCotalDir());
+  keepPrivateDir(homeCotalDir());
   writeSecretFileAtomic(join(homeCotalDir(), name), `${JSON.stringify(value, null, 2)}\n`);
 }
 

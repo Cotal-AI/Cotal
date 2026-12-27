@@ -8,6 +8,7 @@ on:
       - packages/workspace/src/win32-process.ts
       - packages/workspace/src/windows-writer-gap.ts
       - packages/workspace/src/windows-writer-check.ts
+      - packages/workspace/src/private-dir.ts
       - packages/workspace/smoke/win32-writer-native.smoke.ts
       - packages/workspace/native/**
       - packages/workspace/scripts/**
