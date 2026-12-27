@@ -84,6 +84,7 @@ import { loopLag, type LoopLagObserver } from "./host-starvation.js";
 import { observeToken, pauseTokens, waitTimeoutToken, waitTimers } from "./pause-tokens.js";
 import { delay } from "./delay.js";
 import { brokerAway } from "./broker-away.js";
+import { whenServed } from "./when-served.js";
 import { PauseTimers, decodeMessage } from "./mesh-pause-timers.js";
 import { SeatWatch, type DeathWatch } from "./mesh-seat-watch.js";
 import { TurnAsk } from "./mesh-turn-ask.js";
@@ -95,7 +96,7 @@ import {
   parseAgentHandle,
   readPermits,
   SPAWN_ACCEPT_DEADLINE_MS,
-  SPAWN_CWD_DESCRIBE_DEADLINE_MS,
+  DESCRIBE_DEADLINE_MS,
   spawnDespawnTarget,
   WAIT_POLL_MS,
 } from "./mesh-handler-shared.js";
@@ -156,7 +157,7 @@ export class MeshHandler {
    * contract closures.
    */
   private readonly managerServices = new Map<string, Promise<ResolvedService>>();
-  private manager(command: string, instanceId?: string): Promise<ResolvedService> {
+  private manager(command: string, instanceId?: string, limitMs = DESCRIBE_DEADLINE_MS): Promise<ResolvedService> {
     // #1616 ITEM 3 — PINNED DISPATCH. An explicit placement target resolves through the EXISTING
     // instance-dispatch API: `resolveService`'s `instanceId` opt becomes
     // `EpRoute { mode: "inst", instanceId }`, and the handle it returns carries
@@ -165,9 +166,10 @@ export class MeshHandler {
     // resolution, and handing a pinned caller the anycast handle would reinstate the exact fallback
     // this item removes. A wrong, unavailable or replaced instance therefore fails to resolve —
     // before a child exists — instead of quietly succeeding somewhere else.
-    if (instanceId !== undefined)
+    // A shortened describe is not shared either: it would end another branch's before its time.
+    if (instanceId !== undefined || limitMs < DESCRIBE_DEADLINE_MS)
       return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
-        instanceId, commands: [command], ...(command === "resolve-cwd" ? { deadlineMs: SPAWN_CWD_DESCRIBE_DEADLINE_MS } : {}),
+        ...(instanceId !== undefined ? { instanceId } : {}), commands: [command], deadlineMs: Math.min(limitMs, DESCRIBE_DEADLINE_MS),
       });
     let service = this.managerServices.get(command);
     if (service === undefined) {
@@ -191,7 +193,8 @@ export class MeshHandler {
     if (fresh && (deadlineAt === undefined || this.now() < deadlineAt))
       throw new EffectError(asleep.code, kind, asleep.message);
     const { host } = seat;
-    try { return await this.manager("turn", host); }
+    const accepted = async () => readGoalStatus(await this.actionCtx(), ref);
+    try { return await whenServed((limitMs) => this.manager("turn", host, limitMs), { own: this.binding.instanceId, host, accepted, signal, until: deadlineAt, now: () => this.now() }); }
     catch (err) {
       // A silent pinned describe is host reachability evidence, not seat death.
       if (host !== undefined && unansweredRequest(err) && (await readGoalStatus(await this.actionCtx(), ref)) === undefined)

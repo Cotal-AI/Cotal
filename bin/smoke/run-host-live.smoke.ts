@@ -806,11 +806,13 @@ try {
     let heldScan: (() => void) | undefined;
     let batches = 0;
     let pointReads = 0;
+    let refusals: Map<string, number> | undefined;
     const port = Number(new URL(brokerA.servers).port);
     const relay = createServer((client) => {
       const upstream = connectSocket(port, "127.0.0.1");
       let tail = "";
       let jwt: string | undefined;
+      let refused = false;
       for (const s of [client, upstream]) {
         sockets.add(s);
         s.on("error", () => s.destroy());
@@ -821,6 +823,15 @@ try {
         const data = tail + bytes.toString("latin1");
         jwt ??= /(?:^|\r\n)CONNECT [^\r\n]*"jwt":"([^"]+)"/.exec(data)?.[1];
         tail = data.slice(jwt ? -512 : -16_384);
+        if (refused) return;
+        if (refusals !== undefined) {
+          if (jwt === undefined) return;
+          refused = true;
+          refusals.set(jwt, (refusals.get(jwt) ?? 0) + 1);
+          upstream.unpipe(client);
+          client.end("-ERR 'Authorization Violation'\r\n");
+          return;
+        }
         if (droppedJwt !== undefined && jwt === droppedJwt) {
           // The client can redial despite its zero-attempt setting. Refuse that same connection
           // promptly so its in-flight scan rejects as closed rather than waiting for a timeout.
@@ -875,9 +886,17 @@ try {
         && revoked.journal.filter((r) => r.kind === "activation").length === 1, { status: revoked.status, logs });
       // Clean up the inherited run after the assertions, even on the pre-fix build.
       if (!recovered) await successor.resume({ runId });
+      // The run's two connections stand for as long as it does, and a broker can refuse a valid sign-in
+      // while it comes up. Two refusals in a row are where the client gives a connection up.
+      refusals = new Map();
+      const seen = refusals;
+      for (const socket of sockets) socket.destroy();
+      const refused = await until(async () => [...seen.values()].filter((n) => n >= 2).length >= 2 || undefined, 20_000);
+      refusals = undefined;
       await successor.answer({ runId, stepKey: "/checkpoint:approve#0", value: "go" }, "operator");
-      if (!await until(async () => stateOf(await successor.status({ runId })) === "completed" || undefined, 10_000))
-        throw new Error("the recovered run did not complete");
+      const ended = await until(async () => { const v = await successor.status({ runId }); return stateOf(v) === "completed" ? v : undefined; }, 15_000);
+      c("a run goes on in the same attempt after both of its connections were refused twice in a row", refused === true && ended !== undefined && ended.status?.epoch === recovered?.status?.epoch,
+        { refused: [...seen.values()], status: (await successor.status({ runId })).status, logs });
     } finally {
       await hosting?.stop();
       for (const socket of sockets) socket.destroy();
@@ -1448,7 +1467,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 128;
+const EXPECTED_CELLS = 129;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

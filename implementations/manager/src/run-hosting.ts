@@ -1230,25 +1230,26 @@ export class RunHosting {
     const holder: HostedRun = Object.assign(slot, { epoch: req.epoch, fencingToken: req.fencingToken, caller: req.admission.admission.caller, admission: req.admission.admission, ...(creds !== undefined ? { creds, mediatorCreds } : {}) });
     const enc = new TextEncoder();
     // A STANDING connection: the drive may park for hours inside a pause, so it reconnects without
-    // bound and presents whatever credential the renewal loop last minted.
-    const nc = await dialerFor(this.ctx.servers ?? DEFAULT_SERVER)({
-      servers: this.ctx.servers ?? DEFAULT_SERVER,
+    // bound and presents whatever credential the renewal loop last minted. That holds for a refused
+    // sign-in too: the client gives a connection up after two in a row unless told otherwise, and
+    // nothing dials this one again.
+    const standing = { servers: this.ctx.servers ?? DEFAULT_SERVER, maxReconnectAttempts: -1, ignoreAuthErrorAbort: true };
+    const nc = await dialerFor(standing.servers)({
+      ...standing,
       ...(creds !== undefined
         ? { authenticator: (nonce?: string) => credsAuthenticator(enc.encode(holder.creds!))(nonce), inboxPrefix: `_INBOX_${identity.id}` }
         : {}),
-      maxReconnectAttempts: -1,
     });
     let planes: RunHostPlanes;
     let mediator: RunHostPlanes;
     let mediatorNc: NatsConnection | undefined;
     try {
       planes = { nc, js: jetstream(nc), jsm: await jetstreamManager(nc), kv: await openRecordsBucket(nc, this.ctx.space), space: this.ctx.space };
-      mediatorNc = await dialerFor(this.ctx.servers ?? DEFAULT_SERVER)({
-        servers: this.ctx.servers ?? DEFAULT_SERVER,
+      mediatorNc = await dialerFor(standing.servers)({
+        ...standing,
         ...(mediatorCreds !== undefined
           ? { authenticator: (nonce?: string) => credsAuthenticator(enc.encode(holder.mediatorCreds!))(nonce), inboxPrefix: `_INBOX_${mediatorIdentity.id}` }
           : {}),
-        maxReconnectAttempts: -1,
       });
       mediator = { nc: mediatorNc, js: jetstream(mediatorNc), jsm: await jetstreamManager(mediatorNc), kv: await openRecordsBucket(mediatorNc, this.ctx.space), space: this.ctx.space };
       // Checked AFTER the last await before the drive starts: a stop that landed during the
