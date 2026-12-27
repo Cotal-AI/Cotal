@@ -28,11 +28,21 @@ function retryAfterPauseMs(res: Response, capSeconds: number): number | undefine
  *  pause may be fractions (the pause is random). */
 const wholeMs = (ms: number): number => Math.max(1, Math.floor(ms));
 
-/** Run `attempt`, and once more when the first attempt timed out or was answered 503 with a usable
- *  `Retry-After`. That is one retry in all: whatever the second attempt does is the result. Any other
- *  answer and any other failure (a refused or reset connection, a caller's abort) ends after one
- *  attempt. The second attempt gets what is left of the budget when that is under one attempt, and
- *  there is none when the pause and the minimum do not fit. */
+/** The reason Node gives for a failed request, as `ETIMEDOUT`. Its message is "fetch failed" for all of them. */
+export function failureCode(e: unknown): string | undefined {
+  const code = (e as { cause?: { code?: unknown } } | null | undefined)?.cause?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+/** Nobody answered: the attempt ran out of its time, or its connection did, which has a limit of its own. */
+const unanswered = (e: unknown): boolean => (e as { name?: unknown } | null | undefined)?.name === "TimeoutError"
+  || ["UND_ERR_CONNECT_TIMEOUT", "ETIMEDOUT"].includes(failureCode(e) ?? "");
+
+/** Run `attempt`, and once more when nobody answered the first attempt or its connection, or when the
+ *  answer was 503 with a usable `Retry-After`. That is one retry in all: whatever the second attempt
+ *  does is the result. Any other answer and any other failure (a refused or reset connection, a
+ *  caller's abort) ends after one attempt. The second attempt gets what is left of the budget when
+ *  that is under one attempt, and there is none when the pause and the minimum do not fit. */
 export async function exchangeWithRetry(attempt: (signal: AbortSignal) => Promise<Response>, limits: ExchangeLimits): Promise<Response> {
   const started = Date.now();
   let first: Response | undefined;
@@ -40,7 +50,7 @@ export async function exchangeWithRetry(attempt: (signal: AbortSignal) => Promis
   try {
     first = await attempt(AbortSignal.timeout(wholeMs(limits.attemptMs)));
   } catch (e) {
-    if ((e as { name?: unknown } | null)?.name !== "TimeoutError") throw e;
+    if (!unanswered(e)) throw e;
     timeout = e;
   }
   const pause = first === undefined ? Math.ceil(limits.waitMs()) : retryAfterPauseMs(first, limits.retryAfterCapSeconds);

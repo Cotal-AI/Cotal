@@ -1,20 +1,21 @@
 /**
- * `cotal agent-bearer` makes one more attempt at its exchange when the first one times out, or when
- * it is answered 503 with a Retry-After of 1 to 10 whole seconds, and for nothing else. One retry in
+ * `cotal agent-bearer` makes one more attempt at its exchange when nobody answers the first one or its
+ * connection, or when it is answered 503 with a Retry-After of 1 to 10 whole seconds, and for nothing else. One retry in
  * total: a timeout then a 503, or the reverse, gets no third attempt. A fake exchange on a loopback
  * address holds a request past the limit, or answers 503, and then answers.
  *
  *   R1  the retry logic with short limits and real timers: a held first request and an answered
  *       second one, the same request twice, the wait (a random wait is a fraction of a millisecond,
  *       so one cell passes one), the total budget, the time left for the second
- *       attempt, no retry with too little time left, a 503 with Retry-After waited out and retried
+ *       attempt, no retry with too little time left, a connection that nobody answers, a 503 with Retry-After waited out and retried
  *       once, one retry across both reasons, and no retry of any other failure or answer (a 503 with
  *       a Retry-After over the cap, of 0, as a date or absent, a 502, a 429, a 500).
  *   R2  the real command (`bin/cotal.ts agent-bearer`) against the same fake: one cell holds the
  *       first request past the real 15 s limit and answers the second, one answers 503 with a
  *       Retry-After of 1 and then 200, and every other failure is attempted exactly once. The hold
  *       cell takes about 17 s (the 15 s limit, a wait of 1 to 2 s, and the answer) and the 503 cell
- *       about 1 s; the other cells wait for nothing.
+ *       about 1 s. On Linux one more cell meets an exchange that answers no connection for the 10 s
+ *       that Node gives one, which takes about 12 s. The other cells wait for nothing.
  *
  * The bearer here is a fixed fake. Cells report lengths and booleans, never the token or the secret.
  *
@@ -22,7 +23,7 @@
  */
 import { spawn } from "node:child_process";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { connect, createServer as createNetServer, type AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -229,6 +230,19 @@ await internal("R1 an answer that is not a retried 503 comes back after one requ
   return { ok: seenStatus.every((s, i) => s.status === rows[i]!.status && s.requests === 1 && s.waits === 0), extra: seenStatus };
 });
 
+await internal("R1 a connection that nobody answered is tried once more", async (m) => {
+  const codes: Array<{ code: string; status: number; attempts: number; waits: number }> = [];
+  for (const code of ["UND_ERR_CONNECT_TIMEOUT", "ETIMEDOUT"]) {
+    let attempts = 0, waits = 0;
+    const res = await m.exchangeWithRetry(async () => {
+      if (++attempts === 1) throw new TypeError("fetch failed", { cause: Object.assign(new Error("no answer"), { code }) });
+      return new Response("{}");
+    }, { ...SCALED, waitMs: () => { waits++; return 30; } });
+    codes.push({ code, status: res.status, attempts, waits });
+  }
+  return { ok: codes.every((row) => row.status === 200 && row.attempts === 2 && row.waits === 1), extra: codes };
+});
+
 await internal("R1 a refused connection, a reset and a non-timeout abort are each attempted once", async (m) => {
   const closed = createNetServer();
   await new Promise<void>((done) => closed.listen(0, "127.0.0.1", done));
@@ -331,7 +345,7 @@ try {
     await new Promise<void>((done) => reset.listen(0, "127.0.0.1", done));
     try {
       const r = await runBearer(`http://127.0.0.1:${(reset.address() as AddressInfo).port}`);
-      check("R2 a reset connection: attempted exactly once, with today's sentence", connections === 1 && r.code === 1 && /the pinned exchange did not answer/.test(r.err), { connections, ...report(r) });
+      check("R2 a reset connection: attempted exactly once, and the sentence names the reason", connections === 1 && r.code === 1 && /the pinned exchange did not answer .*\(fetch failed: (ECONNRESET|UND_ERR_SOCKET)\)/.test(r.err), { connections, ...report(r) });
     } finally { await new Promise<void>((done) => reset.close(() => done())); }
   }
   {
@@ -340,8 +354,21 @@ try {
     const port = (closed.address() as AddressInfo).port;
     await new Promise<void>((done) => closed.close(() => done()));
     const r = await runBearer(`http://127.0.0.1:${port}`);
-    check("R2 a refused connection fails at once with today's sentence", r.code === 1 && /the pinned exchange did not answer/.test(r.err) && r.ms < 12_000, report(r));
+    check("R2 a refused connection fails at once, and the sentence names the reason", r.code === 1 && /the pinned exchange did not answer .*\(fetch failed: ECONNREFUSED\)/.test(r.err) && r.ms < 12_000, report(r));
   }
+  if (process.platform === "linux") {
+    // A server that is blocked for 12 seconds with a full queue: Linux drops every later connection until it goes on.
+    const child = spawn(process.execPath, ["-e", `let served = 0;
+      const server = require("node:http").createServer((req, res) => { served++; req.resume(); res.setHeader("connection", "close"); res.end(JSON.stringify({ token: "${TOKEN}", served })); });
+      server.listen({ port: 0, host: "127.0.0.1", backlog: 1 }, () => { require("node:fs").writeSync(1, server.address().port + "\\n"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12000); });`], { stdio: ["ignore", "pipe", "inherit"] });
+    const port = Number(await new Promise<Buffer>((done) => child.stdout.once("data", done)));
+    const queued = Array.from({ length: 4 }, () => connect(port, "127.0.0.1").on("error", () => {}));
+    await new Promise((done) => setTimeout(done, 300));
+    try {
+      const r = await runBearer(`http://127.0.0.1:${port}`);
+      check("R2 an exchange that answers no connection at first is asked once more: the command exits 0 with the token line", r.code === 0 && r.out === `${TOKEN}\n` && r.ms > 10_000 && r.ms < 28_000, report(r));
+    } finally { for (const socket of queued) socket.destroy(); child.kill("SIGKILL"); }
+  } else console.log(`not run on ${process.platform}: the exchange that answers no connection at first`);
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? String(e)}`, false);
 } finally {
