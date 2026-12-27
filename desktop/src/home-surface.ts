@@ -2,7 +2,7 @@
 import { failureOf, type NextStep } from "./failures";
 import { APPS_FAILED, COTAL_CLOUD_IDP, hasDashboard, isSignedOutComputerAccount, type ComputerAccount, type SurfaceState } from "./model";
 import { accountsUnread, type SpaceRow } from "./space-rows";
-import { notRunning, unsureOf, type ServiceState } from "./state/service";
+import { notRunning, unsureOf, wasSetUp, type ServiceState } from "./state/service";
 import { NOT_ALL_CONNECTED, ROW_COPY, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, WAITING_TITLE } from "./surface-copy";
 import type { UpdateView } from "./updates-view";
 
@@ -86,7 +86,7 @@ export function homeSurface(input: HomeInput): HomeSurface {
   if (finish) return { ...surfaceOf("update-failed"), title: finish.title, description: finish.text, action: { step: finish.action.step === "reinstall" ? "reinstall" : "installer", label: finish.action.label } };
   if (progress) return progress.failed ? { ...surfaceOf("update-failed"), description: progress.text, action: progress.action?.step === "connectors" ? { step: "connectors", label: progress.action.label } : RESTART } : { ...surfaceOf("updating"), description: progress.text };
   // Where nothing was ever connected, nothing connects again.
-  if (begins && service.phase !== "ready" && (service.phase !== "not-set-up" || rows.length || service.account)) return surfaceOf("service-starting");
+  if (begins && service.phase !== "ready" && (wasSetUp(service) || rows.length || service.account)) return surfaceOf("service-starting");
   switch (service.phase) {
     case "checking": return surfaceOf("checking");
     case "ready": return readySurface(input);

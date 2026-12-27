@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ROW_COPY } from "../src/surface-copy.ts";
-import { account, CLOUD, connected, host, listed, nothingSetUp, refused, serviceRemoved, settle, silent, started, stoppedByYou, working, type Stage } from "./stage.ts";
+import { account, CLOUD, connected, host, listed, nothingSetUp, refused, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
 
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const row = (space: string, lastRefusal: string, observed = "not-requested") => connected(space, { observed, lastRefusal });
@@ -221,11 +221,36 @@ test("Start is seen on Home at once, also without a space or one account, and wi
 });
 
 test("a computer that was never connected keeps its sign-in while its service starts", async context => {
-  const it = await started(context, nothingSetUp());
+  const it = await started(context, nothingSetUp()), shown = () => [it.app.service.get().phase, it.state("service"), top(it)];
+  const signIn = ["Needs you", "Connect this computer", "sign-in", "Sign in"];
   it.replies.install = undefined;
   void it.app.service.start();
   await settle();
-  assert.deepEqual([it.state("service"), top(it)], ["running", ["Needs you", "Connect this computer", "sign-in", "Sign in"]]);
+  assert.deepEqual(shown(), ["not-set-up", "running", signIn]);
+  it.status = silent();
+  it.last("install").answer({});
+  await settle();
+  assert.deepEqual(shown(), ["silent", "running", signIn], "it is set up, and has not answered yet");
+  await it.pass(5_000);
+  assert.deepEqual(shown(), ["silent", "running", signIn]);
+  it.status = working({ account: undefined, managers: [], agents: [] });
+  await it.pass(500);
+  assert.deepEqual(shown(), ["ready", undefined, signIn], "and it goes on asking for the sign-in once the service runs");
+});
+
+test("a start that is asked for before the first answer says that this computer is being checked, until the service is known to be here", async context => {
+  const it = stage(context);
+  it.replies.status = it.replies["status-watch"] = undefined;
+  void it.app.start();
+  await settle();
+  assert.equal(top(it)[1], "Checking this computer");
+  it.replies.start = undefined;
+  void it.app.service.start();
+  await settle();
+  assert.deepEqual([it.app.service.get().phase, it.state("service"), top(it)[1]], ["checking", "running", "Checking this computer"]);
+  it.last("status").answer(refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true, stopped: "by-you" } }));
+  await settle();
+  assert.deepEqual([it.app.service.get().phase, it.state("service"), top(it)[1]], ["stopped", "running", "The background service is starting"]);
 });
 
 test("a service that isn't running is started, and one that runs and never answers is restarted after a question", async context => {
