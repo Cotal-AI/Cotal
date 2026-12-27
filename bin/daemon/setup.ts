@@ -21,7 +21,7 @@ import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { CHOOSE_ACCOUNT, loginBeforeInstall, loginFailure, loginFromCli, refuseSignInWithoutInput } from "./cli-login.js";
 import { connectCheckViaDaemon, hostingCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon, type CheckReply, type SpaceQuery } from "./client.js";
-import { exchangeDesktopRequest } from "./desktop.js";
+import { exchangeDesktopRequest, requestId } from "./desktop.js";
 import { reportWhileWaiting } from "./setup-wait.js";
 import { installableApplications, noAgentAppYet } from "./manager-status.js";
 import { agentAppFailure } from "./account-state.js";
@@ -30,7 +30,7 @@ import type { ConnectCheckResult, HostedManager, HostingCheckResult, LoginPrompt
 import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, resumeInterruptedServiceChange, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
 import { answersAsLeftover } from "./install-leftover.js";
 import { withServiceChange } from "./agent-app-admission.js";
-import { pause, stopIfCancelled } from "./cancelled.js";
+import { cancelled, isCancelled, pause, stopIfCancelled, unlessStopped } from "./cancelled.js";
 import { claimSuspendableDaemonClosure } from "./startup-recovery.js";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import { daemonCommandCopy, missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
@@ -483,7 +483,7 @@ type SpaceCheck = (query: SpaceQuery) => Promise<CheckReply<SpaceAnswer>>;
 /** How the space answers this computer. What a sign-in here can't settle is refused. */
 async function askSpace(opts: SetupOptions, ask: SpaceCheck): Promise<SpaceAnswer> {
   const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
-    () => ask({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }));
+    () => unlessStopped(ask({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }), opts.signal));
   if (!check.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the connection check: ${check.code} ${check.message}`, { native: { code: check.code } });
   if (check.result.outcome === "not-user-auth") {
     throw new CommandFailure("refused", "UNSUPPORTED", NON_USER_AUTH_MESSAGE, { remedy: NON_USER_AUTH_REMEDY, native: { code: "NOT_USER_AUTH" } });
@@ -631,7 +631,36 @@ async function connectWhenApproved(opts: SetupOptions, steps: SetupStep[]): Prom
 /** Ask the daemon to refresh this account's space catalogs, saying so before and while the provider takes its time. */
 function refreshSpaces(opts: SetupOptions) {
   opts.report("discover: asking the sign-in provider for your spaces", { step: "discover", outcome: "running", detail: "Asking the sign-in provider for your spaces." });
-  return reportWhileWaiting(opts.report, "discover", "still waiting for the sign-in provider", () => exchangeDesktopRequest(opts, { op: "spaces", refresh: true }));
+  return reportWhileWaiting(opts.report, "discover", "still waiting for the sign-in provider", () => unlessStopped(exchangeDesktopRequest(opts, { op: "spaces", refresh: true }), opts.signal));
+}
+
+/** How long Cancel waits for the background service to take the space back. The app gives the whole Cancel ten seconds. */
+const TAKE_BACK_MS = 8_000;
+
+/** Turn the space on, start its agent host and wait until it answers. Cancel ends that at once, and has the service take
+ *  back what this request turned on. Only where the service says that it did, nothing is on. */
+async function turnOn(opts: SetupOptions, refreshed: () => Promise<boolean>): Promise<HostedManager> {
+  const { space, signal } = opts, id = requestId(), named = { ...opts, id };
+  let sent = false;
+  const ended = <T>(run: () => Promise<T>) => { stopIfCancelled(signal); return unlessStopped(run(), signal); };
+  try {
+    // An agent host that starts here has just looked for its agent apps. One that ran before is asked to do that again.
+    const ran = await ended(() => managerViaDaemon(opts, { op: "manager-status", space })) as HostedManager;
+    const intent = await ended(() => { sent = true; return exchangeDesktopRequest(named, { op: "space-intent", space, enabled: true }); });
+    if (!intent.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", intent.error.message);
+    opts.report("connect: starting the agent host", { step: "connect", outcome: "running", detail: "Starting the agent host." });
+    const manager = await reportWhileWaiting(opts.report, "connect", "still starting the agent host", () => ended(() => ensureHostedManager(space, {
+      refresh: async space => await managerViaDaemon(opts, { op: "manager-status", space }) as HostedManager,
+      start: async space => { stopIfCancelled(signal); return await managerViaDaemon(named, { op: "manager-start", space }) as HostedManager; },
+    })));
+    const inspectedExisting = ran.pid !== undefined && manager.state === "answering" && manager.pid === ran.pid;
+    const again = hasNewApplications(manager) && await refreshed();
+    return inspectedExisting || again ? await ended(() => managerViaDaemon(named, { op: "manager-start", space })) as HostedManager : manager;
+  } catch (error) {
+    if (!isCancelled(error)) throw error;
+    const off = !sent || await Promise.race([exchangeDesktopRequest(opts, { op: "space-intent", space, enabled: false, undoes: id }).then(reply => reply.ok, () => false), pause(TAKE_BACK_MS).then(() => false)]);
+    throw off ? cancelled(undefined, { turnedOn: false }) : error;
+  }
 }
 
 /** Setup's refusal for a Manager that did not answer. A Manager still starting is not absent, so the
@@ -722,20 +751,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     // A space that was asked before the sign-in could not say yet which account it answers with.
     refuseOtherSpace(opts, answer ?? await step(() => askSpace(opts, check)));
     opts.report("connect: checking this computer and turning on the space", { step: "connect", outcome: "running", detail: "Checking this computer and turning on the space." });
-    // An agent host that starts here has just looked for its agent apps. One that ran before is asked to do that again.
-    const ran = await step(() => managerViaDaemon(opts, { op: "manager-status", space: opts.space })) as HostedManager;
-    const intent = await step(() => exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true }));
-    if (!intent.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", intent.error.message);
-    opts.report("connect: starting the agent host", { step: "connect", outcome: "running", detail: "Starting the agent host." });
-    let manager = await reportWhileWaiting(opts.report, "connect", "still starting the agent host", () => ensureHostedManager(opts.space, {
-      refresh: async space => await managerViaDaemon(opts, { op: "manager-status", space }) as HostedManager,
-      start: async space => await managerViaDaemon(opts, { op: "manager-start", space }) as HostedManager,
-    }));
-    const inspectedExisting = ran.pid !== undefined && manager.state === "answering" && manager.pid === ran.pid;
-    let refreshed = false;
-    const newlyResolvable = hasNewApplications(manager);
-    if (newlyResolvable) refreshed = await refreshApplications(effectiveOpts, steps);
-    if (inspectedExisting || refreshed) manager = await managerViaDaemon(opts, { op: "manager-start", space: opts.space }) as HostedManager;
+    const manager = await turnOn(opts, () => refreshApplications(effectiveOpts, steps));
     if (isWorkflowUpdateWait(manager.reason)) opts.report(manager.reason);
     const lost = manager.connection && `the agent host can't reach the space right now (${manager.connection.reason}); it reconnects by itself`;
     steps.push({ step: "manager", outcome: manager.connection?.state ?? manager.state, detail: lost ?? manager.reason ?? manager.instanceId ?? manager.state });

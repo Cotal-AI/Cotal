@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
 import { mayLaunch } from "./hosting.js";
-import { accessUnconfirmed, childIsLive, endHostedStart, hostedManagerStatus, ownStart, startWaitingHost } from "./manager-status.js";
+import { accessUnconfirmed, beforeLaunch, childIsLive, endHostedStart, hostedManagerStatus, nothingLaunched, ownStart, startWaitingHost, takeBackUnlaunched } from "./manager-status.js";
 import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
@@ -152,6 +152,8 @@ export interface Live {
   child?: ManagerChild;
   exited?: Promise<void>;
   starting?: Promise<HostedManager>;
+  launched?: boolean; // whether a Manager was launched since the space was off; unset while nobody can say
+  takingBack?: Promise<void>; // ends once a Cancel has asked the account to turn the space off again
   startup?: ManagerStartProgress;
   refreshing?: Promise<HostedManager>;
   refreshingApplications?: Promise<HostedManager>;
@@ -945,6 +947,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const space = l.view.space;
     if (closed || generationPending || l.stopping) return held(l);
     if (independentUnits && await attachUnit(space, l)) return l.view;
+    l.launched ??= false;
     const entry = findMesh(space);
     if (!entry) return refuse(l, "this space is no longer registered on this machine", `run \`cotal daemon setup --space ${space} --idp <url>\` to discover it again`, "space-unavailable");
     if (entry.mode !== "user" || entry.userAuth?.remote !== true) return refuse(l, "hosted Managers require a registered user-auth participant space", "use `cotal manager start` from the folder that hosts the space", "space-unavailable");
@@ -1010,7 +1013,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const savedBinding = login ? readSavedSpaces(join(home, "daemon", "account-spaces.json")).spaces[space] : undefined;
     const binding = login && { ...login, id: entry.catalogId ?? space, revision: savedBinding?.owner === login.owner ? savedBinding.revision : 0 };
     if (closed || generationPending || l.stopping) return held(l);
-    const launched = await launchPinned(pins, () => closed || generationPending || l.stopping ? undefined : acquireManagerAdmission(home, daemonHome), (pinArgs): ManagerChild | Promise<ManagerChild> => {
+    const launched = await launchPinned(beforeLaunch(l, pins), () => closed || generationPending || l.stopping || l.takingBack ? undefined : acquireManagerAdmission(home, daemonHome), (pinArgs): ManagerChild | Promise<ManagerChild> => {
+      l.launched = true;
       if (independentUnits) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
       return independentUnits ? launchManagerUnit(home, space, independentUnits, version, node!, [...args, ...pinArgs], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, binding, undefined, control) : spawn(node!, args, {
         cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -1230,7 +1234,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
     return attachHostedManagerUnit({ home, version, paths: independentUnits!, control, live, intent: space => daemonManagerIntentFile(space, home),
-      exited(l, child) {
+      exited(l, child) { l.launched = true;
         if (l.child === child) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); }
         if (settleAdoptedExit(child, generationAttempts, retries)) settleGeneration();
       },
@@ -1263,7 +1267,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     holdHandoffSeats: () => holdRetainedSeats(live, generationAttempts, generationCall, retries),
     releaseHandoffSeats: () => releaseRetainedSeats(live, generationAttempts, generationCall, retries),
     startWaiting(space: string) { if (closed || generationPending) throw generationPendingRefusal(space); return startWaitingHost(live.get(space), tryLaunch)?.then(() => status(space)); },
-    endStart: (space: string) => endHostedStart(live.get(space), stopChild), start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
+    endStart: (space: string) => endHostedStart(live.get(space), stopChild), takeBack: (space: string, takeBack: (still: () => boolean) => Promise<void>) => takeBackUnlaunched(live.get(space), () => !attachingUnits && !blockedUnits.has(space) && nothingLaunched(status(space), live.get(space), home), takeBack), start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
     agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits),
@@ -1405,7 +1409,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         });
       }
       held.view = { ...held.view, state: "stopped", pid: undefined, reason: undefined, lastRefusal: undefined, next: options?.account ? "enable this space for this computer in the dashboard to host its Manager again" : `run \`cotal daemon setup --space ${space}\` to host its Manager again` };
-      held.agents = undefined; held.startupFailure = undefined; held.exits = undefined; held.unitUnconfirmedSince = undefined;
+      held.agents = held.launched = undefined; held.startupFailure = undefined; held.exits = undefined; held.unitUnconfirmedSince = undefined;
       if (target && options?.local) writeManagerWithdrawal(home, space, target, true, true);
       else if (!options?.local) remove(withdrawalFile(intent));
       remove(refusalFile(space));
