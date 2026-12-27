@@ -429,6 +429,16 @@ export class AgentMessaging {
     return resolvePeerInRoster(this.port.read.roster(), target, { selfId: this.id });
   }
 
+  /** The sender of the message `replyTo` names, when `target` is that sender's name. The id is
+   *  authenticated, so the answer reaches it whoever else has or had the name. */
+  private repliedSender(target: string, replyTo: string | undefined, roster: Presence[]): string | undefined {
+    const fromId = replyTo && this.known(replyTo)?.fromId;
+    // An instance id is never read as another peer's name.
+    if (!fromId || this.senders.has(target) || roster.some((p) => p.card.id === target)) return undefined;
+    const name = roster.find((p) => p.card.id === fromId)?.card.name ?? this.senders.get(fromId);
+    return name?.toLowerCase() === target.trim().toLowerCase() ? fromId : undefined;
+  }
+
   /** #384: a peer that sent us a DM or anycast and has no roster row, by its exact id or, when the
    *  roster read succeeded, by a display name only one such sender carried. A one-shot
    *  `cotal send` never registers presence, so without this a reply to it could not be addressed. */
@@ -439,16 +449,23 @@ export class AgentMessaging {
     const want = target.trim().toLowerCase();
     // A sender rostered again under a new name has a row now, so its old name must not collide here.
     const rostered = new Set(this.port.read.roster().map((p) => p.card.id));
-    const matches = [...this.senders].filter(([id, n]) => !rostered.has(id) && n.toLowerCase() === want);
+    const matches = [...this.senders].filter(([id, n]) => !rostered.has(id) && n.toLowerCase() === want).reverse();
     // A roster row cannot hide another authenticated sender that has no presence row.
-    if (peer) matches.unshift([peer.card.id, peer.card.name]);
-    if (matches.length > 1)
+    const known = matches.length + (peer ? 1 : 0);
+    if (known > 1) {
+      const shown = (id: string, n: string) => `${shownPeerName(n, id)} (${id})`;
+      const more = matches.length > NAMED_SIMILAR ? ` and ${matches.length - NAMED_SIMILAR} more` : "";
       throw new Error(
-        `"${target}" is ambiguous - ${matches.length} known peers share that name; ` +
-          `DM by instance id instead: ${matches.map(([id, n]) => `${shownPeerName(n, id)} (${id})`).join("; ")}`,
+        `"${target}" is ambiguous - ${known} known peers share that name, so nothing was sent. ` +
+          (peer ? `On the roster: ${shown(peer.card.id, peer.card.name)}. ` : "") +
+          `Senders to this session without a roster row, newest first: ${matches.slice(0, NAMED_SIMILAR).map(([id, n]) => shown(id, n)).join("; ")}${more}. ` +
+          `To answer a message, set "replyTo" to its id. ` +
+          (peer ? `To write to the one on the roster about something else, set "newConversation": true. ` : "") +
+          `An instance id always works.`,
       );
+    }
     const match = matches[0];
-    return match && match[0] !== peer?.card.id ? { id: match[0], name: match[1] } : undefined;
+    return match && { id: match[0], name: match[1] };
   }
 
   /** Why a DM target resolved to no one, under a roster read that succeeded. A target that names this
@@ -490,11 +507,13 @@ export class AgentMessaging {
     // #1229: a miss is only a real "no peer" when the roster read succeeded; under a failed read the
     // target refuses naming the read's error (never "no peer"), and the DM does not go out.
     const { roster, failure } = await this.readRoster();
+    target = this.repliedSender(target, opts.replyTo?.trim(), roster) ?? target;
     const peer = this.senders.has(target) ? roster.find((p) => p.card.id === target) : this.resolvePeer(target);
     // #384: a target with no roster row may still be a peer that messaged us (its id is
     // authenticated), which a one-shot `cotal send` always is. The DM goes to that identity and the
     // space's DM stream keeps it, instead of refusing a reply nothing could ever deliver.
-    const held = peer?.card.id === target
+    // A DM that answers no message has no sender to miss, so the peer on the roster takes it.
+    const held = peer && (peer.card.id === target || opts.newConversation)
       ? undefined
       : this.heldSender(target, !failure, peer);
     if (!peer && !held) {

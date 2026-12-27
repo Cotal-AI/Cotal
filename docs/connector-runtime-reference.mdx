@@ -138,6 +138,11 @@ Several waiting conversations cause a refusal that lists the message IDs to choo
 A DM with `newConversation: true` answers none of them, and they keep waiting.
 It cannot be combined with `replyTo`, and it also leaves a message bound to the current tool call unanswered.
 
+A peer that reconnects can get a new instance ID and keep its name.
+A DM to a name that several known peers share is refused with their IDs.
+When `replyTo` names a message from a peer with that name, the DM goes to that message's sender.
+With `newConversation: true`, it goes to the peer on the roster.
+
 The reply names its question in `replyTo` and copies the asker's `contextId`.
 A question counts as answered only after publication succeeds.
 A failed send leaves it waiting for retry.

@@ -3,8 +3,9 @@
  *
  * An agent often answers one message in several steps: a first word, progress, the result. Each step
  * names the same message in `replyTo`, so the peer can file all of them under its own question. A DM
- * about something else says so with `newConversation`. The cells send through the shipped
- * `AgentMessaging` and read what it publishes.
+ * about something else says so with `newConversation`. A peer that reconnects gets a new id and keeps
+ * its name, so the message a DM answers also says which of them it goes to. The cells send through the
+ * shipped `AgentMessaging` and read what it publishes.
  *
  * Run: pnpm smoke:dm-reply-target
  */
@@ -15,30 +16,31 @@ import { AgentMessaging, type AgentMessagingDeps } from "../src/agent-messaging.
 
 const { check, finish } = createSuite();
 
-interface Published { replyTo?: string; contextId?: string }
+interface Published { to?: string; replyTo?: string; contextId?: string }
 
-function session() {
+/** A session whose roster holds `present`, by instance id and name. `failure` is why the roster could not be read. */
+function session(present: [id: string, name: string][] = [["bridge", "bridge"], ["other", "other"]], failure?: Error) {
   const unanswered: AgentRestoreTargets["unanswered"] = new Map();
   const published: Published[] = [];
-  const peers = ["bridge", "other"].map((name) => ({ card: { id: name, name }, status: "idle" }));
+  const peers = present.map(([id, name]) => ({ card: { id, name }, status: "idle" }));
   const messaging = new AgentMessaging({
     config: () => ({ space: "s" }),
     id: () => "me",
     unanswered: () => unanswered,
     requireConnected: async () => {},
-    readRoster: async () => ({ roster: peers }),
+    readRoster: async () => ({ roster: peers, failure }),
     port: () => ({
       read: { roster: () => peers },
       publish: {
-        unicast: async (_to: string, text: string, { replyTo, contextId }: Published) => {
-          published.push({ replyTo, contextId });
+        unicast: async (to: string, text: string, { replyTo, contextId }: Published) => {
+          published.push({ to, replyTo, contextId });
           return { msg: { id: `sent-${published.length}`, ts: 1, from: { id: "me", name: "me" }, parts: [{ kind: "text", text }] }, ack: { seq: 1, duplicate: false } };
         },
       },
     }),
   } as unknown as AgentMessagingDeps);
-  const hear = (id: string, contextId?: string, fromId = "bridge") =>
-    messaging.noteDirected({ id, kind: "dm", fromId, fromName: fromId, text: `text of ${id}`, contextId } as InboxItem);
+  const hear = (id: string, contextId?: string, fromId = "bridge", fromName = fromId) =>
+    messaging.noteDirected({ id, kind: "dm", fromId, fromName, text: `text of ${id}`, contextId } as InboxItem);
   /** What the DM was published with, or why it was refused. */
   const dm = async (replyTo?: string, to = "bridge", newConversation?: boolean): Promise<Published | string> => {
     try {
@@ -48,7 +50,7 @@ function session() {
       return (e as Error).message;
     }
   };
-  return { messaging, unanswered, hear, dm };
+  return { messaging, unanswered, published, hear, dm };
 }
 const same = (got: Published | string, want: Published) => typeof got !== "string" && got.replyTo === want.replyTo && got.contextId === want.contextId;
 
@@ -144,5 +146,53 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
   const own = await s.messaging.withCorrelation({ contextId: "mine", peerId: "bridge" }, () => s.dm(undefined, "bridge", true));
   s.hear("reply", "mine");
   check("a question asked this way still gets its answer back", same(own, { contextId: "mine" }) && !s.unanswered.has("reply"), own);
+}
+{
+  // The bridge wrote, reconnected under a new id, wrote again, and so on. Only the last one is present.
+  const s = session([["bridge-now", "bridge"], ["other", "other"]]);
+  for (const id of ["gone-1", "gone-2", "bridge-now"]) s.hear(`from-${id}`, `thread-${id}`, id, "bridge");
+  const guess = await s.dm();
+  check("a name that earlier sessions share is refused, and nothing is sent", typeof guess === "string" && guess.includes('"bridge" is ambiguous') && s.published.length === 0, guess);
+  check("the refusal says which one is on the roster and names the others, newest first",
+    typeof guess === "string" && guess.includes("On the roster: bridge (bridge-now).") && guess.includes("bridge (gone-2); bridge (gone-1)."), guess);
+  check("it names both ways to send by name", typeof guess === "string" && guess.includes('"replyTo"') && guess.includes('"newConversation": true'), guess);
+  const now = await s.dm("from-bridge-now", " Bridge ");
+  check("an answer by name goes to the sender of the message it names", same(now, { replyTo: "from-bridge-now", contextId: "thread-bridge-now" }) && s.published.at(-1)?.to === "bridge-now", now);
+  const gone = await s.dm("from-gone-1");
+  check("also when that sender has left the roster", same(gone, { replyTo: "from-gone-1", contextId: "thread-gone-1" }) && s.published.at(-1)?.to === "gone-1", gone);
+  const fresh = await s.dm(undefined, "bridge", true);
+  check("a new conversation by name goes to the one on the roster", same(fresh, {}) && s.published.at(-1)?.to === "bridge-now", fresh);
+  const elsewhere = await s.dm("from-gone-2", "other");
+  check("a message does not lead a DM to another name", typeof elsewhere === "string" && elsewhere.includes("not a message from this peer"), elsewhere);
+}
+{
+  const s = session([["one", "bridge"], ["two", "bridge"], ["three", "renamed"]]);
+  s.hear("from-two", "thread-2", "two", "bridge");
+  s.hear("from-three", "thread-3", "three", "bridge");
+  const two = await s.dm("from-two");
+  check("of two present peers with one name the answer goes to the sender", same(two, { replyTo: "from-two", contextId: "thread-2" }) && s.published.at(-1)?.to === "two", two);
+  const [old, renamed] = [await s.dm("from-three"), await s.dm("from-three", "renamed")];
+  check("a renamed sender is addressed by its present name only", typeof old === "string" && same(renamed, { replyTo: "from-three", contextId: "thread-3" }), { old, renamed });
+}
+{
+  const s = session([["bridge-now", "bridge"]]);
+  s.hear("from-namesake", undefined, "namesake", "bridge-now");
+  const got = await s.dm("from-namesake", "bridge-now");
+  check("an instance id is never read as another peer's name", typeof got === "string" && got.includes("not a message from this peer") && s.published.length === 0, got);
+}
+{
+  const s = session([], new Error("the read timed out"));
+  s.hear("ask", "thread-1", "bridge-now", "bridge");
+  const [guess, answer] = [await s.dm(), await s.dm("ask")];
+  check("while the roster cannot be read an answer by name still reaches its sender",
+    typeof guess === "string" && guess.includes("cannot verify") && same(answer, { replyTo: "ask", contextId: "thread-1" }) && s.published.at(-1)?.to === "bridge-now", { guess, answer });
+}
+{
+  const s = session([]);
+  for (let i = 1; i <= 9; i++) s.hear(`m-${i}`, `c-${i}`, `gone-${i}`, "bridge");
+  const [guess, fresh] = [await s.dm(), await s.dm(undefined, "bridge", true)];
+  check("a long list of earlier sessions is cut to the newest five",
+    typeof guess === "string" && guess.includes("9 known peers") && guess.includes("bridge (gone-9)") && guess.includes("bridge (gone-5) and 4 more") && !guess.includes("gone-4"), guess);
+  check("with none of them on the roster a new conversation is refused too, and not offered", typeof fresh === "string" && fresh === guess && !fresh.includes("newConversation"), fresh);
 }
 finish();
