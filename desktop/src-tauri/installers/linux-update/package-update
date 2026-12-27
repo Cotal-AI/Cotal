@@ -128,9 +128,13 @@ unresolved() {
   installed=$(pointed_run last-installed.json) || return 0
   [[ -n $install ]] || return 1
   [[ $install == "$installed" ]] || return 0
+  if [[ ${1:-} == query && -d $state/runs && ! -x $state/runs ]]; then return 2; fi
   path=$state/runs/$install.json
   [[ -f $path && ! -L $path ]] || return 0
-  text=$(head -c 4097 -- "$path" 2>/dev/null) || return 0
+  if ! text=$(head -c 4097 -- "$path" 2>/dev/null); then
+    [[ ${1:-} != query ]] || return 2
+    return 0
+  fi
   local proof='^\{"kind":"cotal-linux-package-update-run","schema":1,"run":"'"$install"'","mode":"(scheduled|install|admin-install)","started":[0-9]+,"state":"ended","stage":"install","outcome":"installed","code":null,"changed":"yes","installedBefore":"[0-9]+\.[0-9]+\.[0-9]+","candidate":"([0-9]+\.[0-9]+\.[0-9]+)","installedAfter":"([0-9]+\.[0-9]+\.[0-9]+)","resolvedBy":null,"ended":[0-9]+\}$'
   if (( ${#text} <= 4096 )) && [[ $text =~ $proof && ${BASH_REMATCH[2]} == "${BASH_REMATCH[3]}" ]]; then return 1; fi
   return 0
@@ -174,9 +178,10 @@ pause_readable() {
 }
 
 report_pause() {
-  local unit status answer=paused
+  local unit status answer=paused proof=0
   pause_readable || return 1
-  if ! unresolved; then printf 'clear\n'; return; fi
+  unresolved query || proof=$?
+  case $proof in 1) printf 'clear\n'; return ;; 2) return 1 ;; esac
   for unit in "${install_units[@]}"; do
     status=0; unit_activity "$unit" || status=$?
     case $status in
@@ -185,7 +190,9 @@ report_pause() {
     esac
   done
   pause_readable || return 1
-  if ! unresolved; then answer=clear; fi
+  proof=0
+  unresolved query || proof=$?
+  case $proof in 1) answer=clear ;; 2) return 1 ;; esac
   [[ $answer != unknown ]] || return 1
   printf '%s\n' "$answer"
 }

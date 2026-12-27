@@ -113,9 +113,15 @@ if [[ $# == 0 || $1 == reinstall ]]; then
   case_run no-op 1.0.0 admin-install cccccccccccccccccccccccccccccccc '1/failed/install/no/b/a/'
   case_run held 1.0.0 admin-install cccccccccccccccccccccccccccccccc '0/refused/held/no/c/a/'
   case_run reinstall 1.0.0 admin-install cccccccccccccccccccccccccccccccc '0/installed/null/yes/b/b/install,pointer,ended'
-  observed=$(bash "$app/package-update" paused)
+  observed=$(runuser -u nobody -- bash "$app/package-update" paused)
   printf 'after reinstall: %s\n' "$observed"
   [[ $observed == clear ]] || fails=$((fails + 1))
+  chmod 600 "$state/runs/$run.json"
+  status=0
+  observed=$(runuser -u nobody -- bash "$app/package-update" paused) || status=$?
+  printf 'unreadable install record: exit=%s output=%s\n' "$status" "$observed"
+  [[ $status == 1 && -z $observed ]] || fails=$((fails + 1))
+  chmod 644 "$state/runs/$run.json"
 fi
 if [[ $# == 0 || $1 == commit ]]; then
   case_run ordered 1.0.1 install "$prior" '0/installed/null/yes/b/b/install,pointer,ended'
@@ -135,7 +141,7 @@ if [[ ${1:-} == compatibility ]]; then
     rm -f "$state/last-install.json" "$state/last-installed.json" "$state/runs/$run.json"
     INVOCATION_ID=$run bash "$old" install
     grep -q '"outcome":"installed"' "$state/runs/$run.json"
-    observed=$(bash "$app/package-update" paused)
+    observed=$(runuser -u nobody -- bash "$app/package-update" paused)
     printf 'after historical worker %s: %s\n' "${old##*/}" "$observed"
     [[ $observed == clear ]] || fails=$((fails + 1))
   done
