@@ -76,6 +76,8 @@ const rig = () => {
     pending: [] as PendingTurnRow[],
     yieldReply: { ok: true as boolean, error: undefined as string | undefined },
     yields: [] as Record<string, unknown>[],
+    /** Endings the manager names for turns that are over. A turn in neither list is `not-found`. */
+    ended: new Map<string, string>(),
     /** Every adapter swallows a presence-write failure, so the suite has to be able to cause one. */
     failStatusWrite: false,
     /** What the endpoint refuses the next pull with (undefined = it serves). */
@@ -100,6 +102,9 @@ const rig = () => {
       if (command === "turn-yield") {
         state.yields.push(args as Record<string, unknown>);
         if (!state.yieldReply.ok) return { reply: { ok: false, error: { message: state.yieldReply.error ?? "refused" } } };
+        const named = String((args as { goalId?: unknown }).goalId);
+        if (state.ended.has(named)) return { reply: { ok: true, data: { goalId: named, state: state.ended.get(named) } } };
+        if (!state.pending.some((t) => t.goalId === named)) return { reply: { ok: false, error: { code: "not-found", message: `no pending turn "${named}" on this manager` } } };
         // The manager settles it: it stops being pending from the plane's point of view.
         state.pending = state.pending.filter((t) => t.goalId !== (args as { goalId?: unknown }).goalId);
         return { reply: { ok: true, data: { goalId: (args as { goalId?: unknown }).goalId, state: "succeeded" } } };
@@ -149,7 +154,41 @@ const row = (goalId: string, context: string, acceptedAt = Date.now()): PendingT
   state.pending = []; // the deadline (or another yield path) settled it on the plane
   await poll();
   const r = await a.yieldTurn("done");
-  check("the dropped turn is not yieldable: the refusal names its settlement", r.ok === false && String(r.error).includes('turn "g2" was already settled by the run'), r.error);
+  check("the dropped turn is not yieldable: the refusal names its settlement", r.ok === false && String(r.error).includes('turn "g2" was already settled by the run (deadline '), r.error);
+
+  // A pull says that a turn is over and not how. The manager says it to the yield.
+  const over = async (id: string, state2: string | undefined, shown = true) => {
+    state.pending = [row(id, "work")];
+    await poll();
+    if (shown) a.commitSurfacedTurns([id]);
+    state.pending = [];
+    if (state2 !== undefined) state.ended.set(id, state2);
+    await poll();
+    return a.yieldTurn("done", { turn: id });
+  };
+  const sent = (id: string) => state.yields.filter((y) => y.goalId === id).length;
+  const withdrawn = await over("g2b", "cancelled");
+  check("a turn the run withdrew before its deadline is refused with that reason",
+    withdrawn.ok === false && /^turn "g2b" was withdrawn by the run \(deadline [^)]+\): the run was cancelled or stopped waiting for it, so this yield was not recorded$/.test(String(withdrawn.error)), withdrawn);
+  const again = await a.yieldTurn("done", { turn: "g2b" });
+  const bare = await a.yieldTurn("done");
+  check("the manager is asked once, and a later yield hears the same reason", again.error === withdrawn.error && bare.error === withdrawn.error && sent("g2b") === 1, { again, bare, sent: sent("g2b") });
+  const failed = await over("g2c", "failed");
+  check("another ending is named by its state", failed.ok === false && String(failed.error).includes('turn "g2c" was already settled by the run as failed (deadline '), failed);
+  const recorded = await over("g2d", "succeeded");
+  const recordedAgain = await a.yieldTurn("done", { turn: "g2d" });
+  check("a yield whose answer was lost hears that the result is on record", recorded.ok === true && sent("g2d") === 1
+    && recordedAgain.ok === false && String(recordedAgain.error).includes('turn "g2d" was already yielded done by this seat'), { recorded, recordedAgain });
+  const unseen = await over("g2e", "cancelled", false);
+  check("a turn the session was never shown is not yielded to the manager", unseen.ok === false && sent("g2e") === 0 && String(unseen.error).includes('turn "g2e" was already settled by the run (deadline '), unseen);
+
+  // The same reason reaches a yield that finds the ending before a pull does.
+  state.pending = [row("g2f", "work")];
+  await poll();
+  a.commitSurfacedTurns(["g2f"]);
+  state.ended.set("g2f", "cancelled");
+  const first = await a.yieldTurn("done");
+  check("a yield that arrives before the pull names the same reason", first.ok === false && String(first.error).startsWith('turn "g2f" was withdrawn by the run (deadline '), first);
 }
 
 // ── 3) the working→idle boundary IS the done signal ───────────────────────────────────────────
@@ -1631,7 +1670,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 72;
+const EXPECTED_CELLS = 78;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
