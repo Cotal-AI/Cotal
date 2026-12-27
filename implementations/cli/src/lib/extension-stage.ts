@@ -209,7 +209,15 @@ export function stageExtensions(): ExtensionStage {
       catch (error) { console.error(`! could not remove completed extension stage ${stage} (${error instanceof Error ? error.message : String(error)}); remove it by hand`); }
     },
     retain() { promoted = true; },
-    discard() { if (!promoted) rmSync(stage, { recursive: true, force: true }); },
+    discard() {
+      if (promoted) return;
+      try { rmSync(stage, { recursive: true, force: true, ...(windows ? { maxRetries: 3 } : {}) }); }
+      catch (error) {
+        // Another program can hold a file there for a moment. Why the write failed counts for more than what it leaves behind.
+        if (!windows) throw error;
+        console.error(`! could not remove the unused extension stage ${stage} (${error instanceof Error ? error.message : String(error)}); remove it by hand`);
+      }
+    },
   };
 }
 /** Bind an isolated staged verifier to its live parent's original writer lock. */

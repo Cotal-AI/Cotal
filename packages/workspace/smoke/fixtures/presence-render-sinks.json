@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1304,
+    "total": 1303,
     "honest-text": 77,
     "presence-only-glyph/count": 146,
     "command-ack": 26,
-    "non-render/control": 1055
+    "non-render/control": 1054
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -689,13 +689,6 @@
       "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
       "anchor": "`npm intermediary terminated by ${closed.signal}`",
-      "class": "non-render/control",
-      "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/ext.ts",
-      "kind": "derived-output",
-      "anchor": "`Windows npm intermediary exited ${closed.status}; descendant completion is unproved`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
     },
@@ -1722,7 +1715,7 @@
     {
       "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
-      "anchor": "mutation.complete(\n      closed.status,\n      closed.signal,\n      closed.signal !== null\n        ? `npm intermediary terminated by ${closed.signal}`\n        : `Windows npm intermediary exited ${closed.status}; descendant completion is unproved`,\n    )",
+      "anchor": "mutation?.complete(closed.status, closed.signal, `npm intermediary terminated by ${closed.signal}`)",
       "class": "non-render/control",
       "rationale": "Terminal command plumbing: drives the spinner's closing state; the teardown output reports process state, not agent presence progress."
     },

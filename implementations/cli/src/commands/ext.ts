@@ -152,14 +152,17 @@ async function npm(args: string[], prefix: string, seeding = false): Promise<{ s
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "npm is not on PATH; the extension install did not start", {
         remedy: "make npm available on PATH, check that `npm --version` works, then retry the original extension install",
       });
-    return await runExtensionNpm(npm, prefix, seeding);
+    return await runExtensionNpm(npm, prefix, seeding, args[0] === "install");
   } finally { npm.config?.dispose(); }
 }
 
-async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: string, seeding: boolean): Promise<ExtensionNpmResult> {
+/** `onCopy` says that npm changes a copy of the installed folder that only this run uses. */
+async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: string, seeding: boolean, onCopy: boolean): Promise<ExtensionNpmResult> {
   const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
   const seedGroup = seeding && process.platform === "linux";
-  const mutation = beginExtensionNpmMutation(undefined, seedGroup);
+  // The record keeps others out of a folder that npm may still change after its caller has died. On Windows npm runs behind `cmd.exe` and goes on
+  // for minutes then where a registry doesn't answer. An install has nothing to keep others out of meanwhile: the next one works on a new copy.
+  const mutation = onCopy && process.platform === "win32" ? undefined : beginExtensionNpmMutation(undefined, seedGroup);
   let published = false;
   let preservePending = false;
   let stopForwarding = () => {};
@@ -183,7 +186,7 @@ async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: st
     child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
     child.once("error", (e) => { spawnError = `spawn error: ${e.message}\n`; });
-    if (child.pid !== undefined) {
+    if (mutation && child.pid !== undefined) {
       try {
         mutation.markLive(child.pid);
         published = true;
@@ -202,13 +205,9 @@ async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: st
     const closed = await new Promise<{ status: number | null; signal: NodeJS.Signals | null }>((resolveClose) =>
       child.once("close", (status, signal) => { clearTimeout(drain); resolveClose({ status, signal }); }),
     );
-    if (published) mutation.complete(
-      closed.status,
-      closed.signal,
-      closed.signal !== null
-        ? `npm intermediary terminated by ${closed.signal}`
-        : `Windows npm intermediary exited ${closed.status}; descendant completion is unproved`,
-    );
+    // npm keeps the output that it got from `cmd.exe` open until it ends. So where the output is closed, npm is over, whatever `cmd.exe` answered.
+    if (published && !seedGroup && closed.signal === null) mutation?.clear();
+    else if (published) mutation?.complete(closed.status, closed.signal, `npm intermediary terminated by ${closed.signal}`);
     const output = `${spawnError}${stdout}${stderr}`.trim();
     return { status: spawnError ? null : closed.status, output: output || (closed.signal ? `npm terminated by ${closed.signal}` : ""), scrub: npm.config?.scrub };
   } catch (e) {
@@ -216,7 +215,7 @@ async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: st
     return { status: null, output: `spawn error: ${message}`, scrub: npm.config?.scrub };
   } finally {
     stopForwarding();
-    if (!published && !preservePending) mutation.clear();
+    if (!published && !preservePending) mutation?.clear();
     lifecycle?.dispose();
   }
 }
