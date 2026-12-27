@@ -100,6 +100,19 @@ function checkExtensionInstall() {
   console.log('PASS cotal ext add installs an inert local package offline through the bundled npm, with no npm on PATH');
 }
 
+// Every request of the app's window starts Node, and most of that time went into reading one file for each module.
+function checkLoadedFiles(cli) {
+  const counter = join(scratch, 'count-files.mjs'), list = join(scratch, 'loaded-files.txt');
+  writeFileSync(counter, `import { registerHooks } from 'node:module';
+    import { appendFileSync } from 'node:fs';
+    registerHooks({ load(url, context, next) { appendFileSync(${JSON.stringify(list)}, url + '\\n'); return next(url, context); } });`);
+  const about = spawnSync(node, ['--import', pathToFileURL(counter).href, cli, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30_000 });
+  assert.equal(about.status, 0, about.stderr);
+  const loaded = readFileSync(list, 'utf8').split('\n').filter((url) => url.startsWith('file:')).length;
+  assert.ok(loaded > 0 && loaded < 400, `a request of the window loads ${loaded} files`);
+  console.log(`PASS a request of the window loads ${loaded} files`);
+}
+
 function filesUnder(dir) {
   let count = 0, bytes = 0;
   if (!existsSync(dir)) return { count, bytes };
@@ -139,6 +152,7 @@ try {
   console.log('PASS relocated stock CLI reports its pinned version');
   const about = run(['daemon', 'desktop'], '{"op":"about"}\n'); assert.equal(about.status, 0); assert.equal(JSON.parse(about.stdout).result.version, manifest.version);
   console.log('PASS relocated desktop bridge runs with bundled Node');
+  checkLoadedFiles(cli);
   if (process.platform === 'win32') {
     // The app passes Tauri's resource path, which carries the extended-length prefix.
     const extended = spawnSync(node, [`\\\\?\\${realpathSync.native(cli)}`, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30000 });
