@@ -47,6 +47,27 @@ async function setupCli(dir: string, env: NodeJS.ProcessEnv, ...args: string[]) 
   return { code, stdout, stderr };
 }
 
+/** The app's setup over its bridge, stopped once `reached`. */
+async function cancelledSetup(dir: string, env: NodeJS.ProcessEnv, reached: () => boolean) {
+  const child = spawn(process.execPath, [cliEntry, "daemon", "desktop"], {
+    cwd: dir, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL",
+  });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", chunk => { stdout += String(chunk); });
+  child.stderr.on("data", chunk => { stderr += String(chunk); });
+  const closed = new Promise<void>((resolve, reject) => { child.once("close", () => resolve()); child.once("error", reject); });
+  child.stdin.write(`${JSON.stringify({ op: "setup", space: "alpha", idp })}\n`);
+  for (const end = Date.now() + 30_000; !reached();) {
+    assert.ok(Date.now() < end && child.exitCode === null, `setup didn't get that far: ${stdout}\n${stderr}`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const from = performance.now();
+  child.stdin.write('{"cancel":true}\n');
+  await closed;
+  const { ok, error } = stdout.trim().split("\n").map(line => JSON.parse(line)).find(frame => frame.event === "result");
+  return { ok, native: error?.native, took: performance.now() - from };
+}
+
 async function checkDisabledSetup(dir: string, env: NodeJS.ProcessEnv, unit: string) {
   const warning = `The service is not enabled at boot and will not start automatically after a restart. Linger is off, so it will not keep running after logout. Ask an administrator to run \`sudo loginctl enable-linger smoke\`, then run \`systemctl --user enable --now ${unit}\` yourself.`;
   for (const args of [[], ["--space", "alpha"]]) {
@@ -142,6 +163,8 @@ async function runCell(opts: CellOptions): Promise<void> {
   let stoodBefore: Record<string, unknown> | undefined;
   /** The service started before an update, so it doesn't know the question about an agent host, though its worker is of this version. */
   let olderOwner = false;
+  /** The request that gets no answer, what the service says when one is to be taken back, and the numbers of both. */
+  let held: string | undefined, takesBack: "ok" | "refused" | "unknown-field" | "nothing" = "ok", switchedOn: string | undefined, undone: string[] = [];
 
   const lifetime = holdLifetime(paths.lock);
   const daemon = createSocketServer(peer => {
@@ -150,7 +173,7 @@ async function runCell(opts: CellOptions): Promise<void> {
     peer.on("data", chunk => {
       buffer += chunk;
       for (let nl; (nl = buffer.indexOf("\n")) !== -1;) {
-        const req = JSON.parse(buffer.slice(0, nl)) as { id: string; v: number; op: string; hosting?: true };
+        const req = JSON.parse(buffer.slice(0, nl)) as { id: string; v: number; op: string; hosting?: true; enabled?: boolean; undoes?: string };
         buffer = buffer.slice(nl + 1);
         ops.push(req.op);
         if (olderOwner && req.hosting !== undefined) {
@@ -158,6 +181,15 @@ async function runCell(opts: CellOptions): Promise<void> {
           peer.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "UNKNOWN_FIELD", message: 'unknown request field "hosting"' } })}\n`);
           continue;
         }
+        if (req.op === "space-intent" && req.enabled) switchedOn = req.id;
+        if (req.undoes !== undefined) {
+          undone.push(req.undoes);
+          if (takesBack === "nothing") continue;
+          if (takesBack !== "ok") {
+            peer.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: takesBack === "refused" ? { code: "OPERATION_FAILED", message: "it stays on" } : { code: "UNKNOWN_FIELD", message: 'unknown request field "undoes"' } })}\n`);
+            continue;
+          }
+        } else if (req.op === held) continue;
         if (opts.workflowProtocolSkew && req.op === "managers-prepare-restart") {
           peer.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false,
             error: { code: "GENERATION_PENDING", message: workflowWait, remedy: workflowWait } })}\n`);
@@ -335,6 +367,24 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
           ["manager-status", "space-intent", "manager-status", ...(before ? ["manager-start"] : [])], `the host was ${JSON.stringify(stood)} before`);
       }
       console.log("  ✓ an agent host that ran before is asked to look again, whatever it was doing, and one that setup started isn't");
+      // The app's Cancel, at each request that turning a space on waits for.
+      for (const [at, answer, nothingOn] of [
+        ["manager-status", "ok", true],
+        ["space-intent", "ok", true],
+        ["manager-start", "ok", true],
+        ["space-intent", "refused", false],
+        ["space-intent", "unknown-field", false],
+        ["space-intent", "nothing", false],
+      ] as const) {
+        held = at; takesBack = answer; hostRuns = false; switchedOn = undefined; undone = [];
+        const from = ops.length, { ok, native, took } = await cancelledSetup(dir, env, () => ops.slice(from).includes(at)), label = `${at}, ${answer}`;
+        assert.deepEqual([ok, native], [false, { code: "CANCELLED", ...(nothingOn ? { detail: { turnedOn: false } } : {}) }], label);
+        assert.deepEqual(undone, at === "manager-status" ? [] : [switchedOn], `${label}: it names the request that turned the space on, once`);
+        assert.equal(ops.slice(from).includes("space-intent"), at !== "manager-status", label);
+        assert.ok(took < (answer === "nothing" ? 10_000 : 5_000), `${label}: Cancel took ${Math.round(took)} ms`);
+      }
+      held = undefined;
+      console.log("  ✓ Cancel ends each wait at once, has the service take the space back, and says that nothing is on only where the service said so");
       const discoveryAt = ops.length;
       const missingSetup = await setupCli(dir, env, "--space", "absent", "--json");
       const missing = JSON.parse(missingSetup.stdout).error;

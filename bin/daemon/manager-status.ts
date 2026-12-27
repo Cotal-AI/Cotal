@@ -1,8 +1,11 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { seatRecordPath } from "@cotal-ai/workspace";
 import { agentAppFailure, cannotRunHere, SPACE_ACCESS_UNCONFIRMED } from "./account-state.js";
 import { hasDeferredWindowsManagerStart } from "./generation.js";
 import type { Live } from "./manager.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
+import { daemonManagerRoot } from "./manager-root.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 import type { HostedManager } from "./protocol.js";
@@ -61,6 +64,25 @@ export async function endHostedStart(l: Live | undefined, stop: (l: Live) => Pro
   l.stopping = true;
   await stop(l);
 }
+
+/** Whether the space has no record of an agent. An agent outlives its Manager, and the next one takes it back by its record. */
+function noAgentKept(home: string, space: string): boolean {
+  try { return readdirSync(dirname(seatRecordPath(daemonManagerRoot(space, home), space, "agent"))).length === 0; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+}
+
+/** Hold back a start that hasn't launched its Manager. True where none was launched since the space was off, none before it left an agent, and
+ *  none will be launched until the space is started again: no agent can run there or begin to. Undefined while no start has got that far. */
+export function holdUnlaunchedStart(l: Live | undefined, home: string, stop: (l: Live) => Promise<unknown>): boolean | undefined {
+  if (l?.launched === undefined) return undefined;
+  if (l.launched || l.child || l.view.registrationCleanup !== undefined || !noAgentKept(home, l.view.space)) return false;
+  l.stopping = true;
+  if (l.starting) void stop(l).catch(() => {});
+  return true;
+}
+
+/** Let a start that was held back go on. */
+export function releaseStart(l: Live | undefined): void { if (l?.launched === false) l.stopping = false; }
 
 export function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;

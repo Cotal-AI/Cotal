@@ -46,6 +46,8 @@ const ADDED_ANYWAY = "It was turned on before Cancel reached it. Turn it off if 
 const UNREADABLE = "Some of your spaces couldn't be read on this computer, so there may be more than these.";
 /** Whether a row has a button for what is wrong with it, which starting it again or looking again isn't. */
 const helps = ({ fix }: SpaceRow): boolean => fix !== undefined && fix.action !== "start" && fix.action !== "check";
+/** The service said that a cancelled add left nothing on: it wasn't sent yet, or it was taken back. */
+const leftNothingOn = (error: unknown): boolean => error instanceof DaemonRefusal && error.detail?.turnedOn === false;
 export const spaceKey = (space: string): string => `space:${space}`;
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */
@@ -237,7 +239,7 @@ export class Spaces extends Store<SpacesState> {
         const now = this.now(space);
         if (now?.group === "using" && matches(this.target(now), target)) this.used(space); else this.unseen("add", row, target);
       } catch (error) {
-        if (signal.aborted && (on.sent || uncertain(error))) return await this.cancelled(row, target);
+        if (signal.aborted && !leftNothingOn(error) && (on.sent || uncertain(error))) return await this.cancelled(row, target);
         const read = await this.service.read();
         if (uncertain(error)) this.unseen("add", row, target);
         else {
@@ -251,8 +253,8 @@ export class Spaces extends Store<SpacesState> {
     });
   }
 
-  /** Cancel came when the space may have been on its way already. What was sent before it shows within seconds. Only the person takes a
-   *  space off this computer again: by then somebody may have turned it on in the dashboard. */
+  /** Cancel came when the space may have been on its way already, and nobody said that it was taken back. What was sent before it shows
+   *  within seconds. Only the person takes a space off this computer again: by then somebody may have turned it on in the dashboard. */
   private async cancelled(row: SpaceRow, target: Target): Promise<void> {
     const { space } = row;
     this.unseen("add", row, target, true);

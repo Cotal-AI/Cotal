@@ -52,7 +52,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "service-hold-admission": { required: [], optional: [] },
   "restore-lifetime": { required: [], optional: [] },
   "space-recover": { required: ["space", "candidate", "holder"], optional: [] },
-  "space-intent": { required: ["space", "enabled"], optional: [] },
+  "space-intent": { required: ["space", "enabled"], optional: ["undoes"] },
   "agent-stop": { required: ["space", "lifecycleUid"], optional: [] },
   "agent-terminal": { required: ["space", "lifecycleUid"], optional: [] },
   name: { required: [], optional: ["name"] },
@@ -192,7 +192,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-hold-admission" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "restore-lifetime" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-intent"; readonly space: string; readonly enabled: boolean }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-intent"; readonly space: string; readonly enabled: boolean; /** The request that turned the space on, which is cancelled. */ readonly undoes?: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-start"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-repair-cleanup"; readonly space: string; readonly withdrawnOnly?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-status"; readonly space: string; readonly afterRemoval?: true }
@@ -564,7 +564,8 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   }
   if (op === "space-intent") {
     if (!isDaemonSpaceName(obj.space) || typeof obj.enabled !== "boolean") return bad(id, "space and enabled must name a space and a boolean");
-    return { ok: true, request: { v, id, op, space: obj.space, enabled: obj.enabled } };
+    if (obj.undoes !== undefined && (obj.enabled || typeof obj.undoes !== "string" || !ID_PATTERN.test(obj.undoes))) return bad(id, "undoes must name the request that turned the space on");
+    return { ok: true, request: { v, id, op, space: obj.space, enabled: obj.enabled, ...(obj.undoes !== undefined ? { undoes: obj.undoes } : {}) } };
   }
   if (op === "agent-stop" || op === "agent-terminal") {
     if (!isDaemonSpaceName(obj.space) || !isAgentLifecycleUid(obj.lifecycleUid)) return bad(id, "invalid local agent selection");

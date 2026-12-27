@@ -1252,20 +1252,26 @@ function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-p
 }
 
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
-type DesktopExchangeRequest = Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
+/** What only setup sends: take back what its own request turned on. */
+type SwitchUndo = { readonly op: "space-intent"; readonly space: string; readonly enabled: false; readonly undoes: string };
+type DesktopExchangeRequest = SwitchUndo | Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
 type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview | FileAccessResult | ServiceDisconnectReview> } : Frame : never;
 
-export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Exclude<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>, onConversationCleanup?: () => void): Promise<DesktopExchangeResponse>;
-export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Extract<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>): Promise<DaemonResponse>;
-export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: DesktopExchangeRequest): Promise<DaemonResponse>;
+/** `id` names a request that another one speaks of later. */
+type ExchangeOptions = Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly id?: string };
+export const requestId = (): string => randomUUID().replaceAll("-", "");
+
+export function exchangeDesktopRequest(opts: ExchangeOptions, request: Exclude<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>, onConversationCleanup?: () => void): Promise<DesktopExchangeResponse>;
+export function exchangeDesktopRequest(opts: ExchangeOptions, request: Extract<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>): Promise<DaemonResponse>;
+export function exchangeDesktopRequest(opts: ExchangeOptions, request: DesktopExchangeRequest): Promise<DaemonResponse>;
 export async function exchangeDesktopRequest(
-  opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
+  opts: ExchangeOptions,
   request: DesktopExchangeRequest,
   onConversationCleanup?: () => void,
 ): Promise<DaemonResponse> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
-    const id = randomUUID().replaceAll("-", "");
+    const id = opts.id ?? requestId();
     if (request.op === "logout" && onConversationCleanup) {
       sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request, cleanupProgress: true }));
       return await readLogoutReply(sock, id, onConversationCleanup);

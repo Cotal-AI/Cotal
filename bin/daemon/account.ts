@@ -5,7 +5,7 @@ import { defaultComputerName, readComputerName, saveComputerName } from "./compu
 import { codeSpan, findMesh, isCommandFailure, isMeshRegistryError, oneLine } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
-import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountReadFailure, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason, type AccountRead, type AccountReadFailure } from "./account-retry.js";
+import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountReadFailure, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, accountSpaceUnchanged, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason, type AccountRead, type AccountReadFailure } from "./account-retry.js";
 import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, SavedAccountsUnreadableError, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
 import type { SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
@@ -13,6 +13,7 @@ import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
+import { askAccount, changedSince, SpaceSwitches, type SwitchOn } from "./space-switch.js";
 
 const ACCOUNT_POLL_MS = 5_000;
 const COMPUTER_RECORD_UNAVAILABLE = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
@@ -66,6 +67,7 @@ async function runAccountSpaceIntent(
   requireSignIn: (context: AccountContext, reason?: "computer-removed") => void,
   space: string,
   enabled: boolean,
+  made: SwitchOn | undefined,
   observe?: ObserveWrite,
 ): Promise<boolean> {
   const entry = findMesh(space);
@@ -87,17 +89,35 @@ async function runAccountSpaceIntent(
   if (context.state.mode === "sign-in-required") throw new Error("Sign in again before changing this computer's spaces.");
   if (context.state.hostSupport !== "supported") throw new Error("The account host is unavailable. Check your connection and try again.");
   const spaceId = entry.catalogId;
-  await reconciler.serial(async () => {
+  const changed = () => { context.intentGeneration = (context.intentGeneration ?? 0) + 1; delete context.etag; };
+  const written = reconciler.serial(async () => {
+    if (made?.cancelled) askAccount(made);
     if (context.abort.signal.aborted) throw new Error("This computer's account changed. Refresh your spaces and try again.");
     let machineId: string;
     try { machineId = observedComputerId(home, account, observe); }
     catch { throw new Error(COMPUTER_RECORD_UNAVAILABLE); }
     if (machineId !== context.state.machineId) throw new Error("This computer's account changed. Refresh your spaces and try again.");
-    await writeAccountSpaceIntent(home, account, machineId, spaceId, enabled, context, abortSignal, { requireSignIn });
-    context.intentGeneration = (context.intentGeneration ?? 0) + 1;
-    delete context.etag;
+    const removedHere = reconciler.held(space)?.removed === true;
+    const { before, turnedOn } = await writeAccountSpaceIntent(home, account, machineId, spaceId, enabled, context, abortSignal, { requireSignIn, asking: () => askAccount(made), refused: () => { if (made) made.asked = false; } });
+    changed();
     if (enabled) reconciler.localAddition(space, account.ownerKey);
+    if (!made || (turnedOn === undefined && !(before !== undefined && removedHere))) return;
+    made.takeBack = async () => {
+      if (context.abort.signal.aborted || observedComputerId(home, account, observe) !== machineId) throw changedSince();
+      if (turnedOn !== undefined) {
+        await writeAccountSpaceIntent(home, account, machineId, spaceId, false, context, abortSignal, { requireSignIn, only: turnedOn });
+        changed();
+        void settlePoll(account.ownerKey).catch(() => {});
+        return;
+      }
+      // The account had the space on all along. Only its removal on this computer had ended.
+      if (!await accountSpaceUnchanged(home, account, machineId, spaceId, before!, context, abortSignal, { requireSignIn })) throw changedSince();
+      const held = reconciler.held(space);
+      if (held?.id !== spaceId || held.revision !== before || held.removed) throw changedSince();
+    };
   });
+  if (made) made.written = written.catch(() => {});
+  await written;
   // The write was answered, so a wait left by an earlier refused read ends here and the closing settle reads at once. A poll that began
   // during the write can still fail and set a new wait, so the wait is ended after that poll has, and after any poll it starts in turn.
   while (context.work) await context.work;
@@ -227,7 +247,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   let signedOutIdp = readSignedOutIdp(home);
   const signedOutState = (): AccountComputerStatus => ({ mode: "signed-out", hostSupport: "unknown", ...(signedOutIdp ? { idpUrl: signedOutIdp } : {}), spaces: [] });
   let state: AccountComputerStatus = signedOutState();
-  const contexts = new Map<string, AccountContext>();
+  const contexts = new Map<string, AccountContext>(), switches = new SpaceSwitches();
   const saved = savedAccounts(home, log);
   const tasks = new Set<Promise<void>>();
   let stopped = false;
@@ -340,12 +360,12 @@ export function createAccountComputer(home: string, version: string, reconciler:
     await tick();
     await contexts.get(owner)?.work;
   };
-  /** Return false only when this space's authenticated host explicitly lacks account computers. */
-  const intent = (space: string, enabled: boolean): Promise<boolean> =>
-    runAccountSpaceIntent(home, reconciler, contexts, settlePoll, abort.signal, requireSignIn, space, enabled, observe);
+  /** Return false only when this space's authenticated host explicitly lacks account computers. `request` turns the space on, and can be cancelled. */
+  const intent = (space: string, enabled: boolean, request?: string): Promise<boolean> => switches.run(space, request, made =>
+    runAccountSpaceIntent(home, reconciler, contexts, settlePoll, abort.signal, requireSignIn, space, enabled, made, observe));
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
-    async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
+    async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent, cancel: (space: string, request: string) => switches.cancel(space, request),
     async pause() { paused = true; clearTimeout(timer); await work; await Promise.all([...tasks]); await reconciler.settled(); },
     retainStopBusy: () => work !== undefined || tasks.size !== 0,
     resume() { paused = false; run(); },

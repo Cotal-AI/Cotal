@@ -18,7 +18,7 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
-import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
+import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest, takeBackSpace } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
 import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
@@ -460,7 +460,9 @@ function workerRequests(deps: WorkerRequestDependencies) {
     }
     if (req.op === "space-intent" || req.op === "agent-stop" || req.op === "agent-terminal") {
       managerResult(() => req.op === "agent-terminal" ? managers.terminalAgent(req.space, req.lifecycleUid)
-        : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid) : account.intent(req.space, req.enabled)).then(() => status()));
+        : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid)
+          : req.undoes !== undefined ? takeBackSpace(req.space, req.undoes, { home: machineHome, managers, account, reconciler })
+            : account.intent(req.space, req.enabled, req.enabled ? req.id : undefined)).then(() => status()));
       return;
     }
     if (req.op === "connect-check" || req.op === "register" || req.op === "register-again" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-disconnect-review" || req.op === "service-status") {

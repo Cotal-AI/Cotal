@@ -6,11 +6,13 @@ import type { createAccountComputer } from "./account.js";
 import { accountProviderKey, type createAccountReconciler } from "./account-reconcile.js";
 import { diskFullRefusal } from "./disk-state.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
+import { pause } from "./cancelled.js";
 import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import type { createHostedManagers } from "./manager.js";
 import { reviewAgentRows } from "./logout-computer.js";
 import type { DaemonRequest, ReviewedServiceDisconnect, ServiceConnectionResult, ServiceDisconnectReview } from "./protocol.js";
 import type { createServiceConnections } from "./service.js";
+import { SwitchKept } from "./space-switch.js";
 
 type Request = Extract<DaemonRequest, { op: "service-connect" | "service-disconnect" | "service-status" }>;
 type Dependencies = {
@@ -47,6 +49,42 @@ function disconnectReviewMatches({ agents }: ServiceDisconnectReview, reviewed?:
   if (agents === null || reviewed.agents === null) return agents === reviewed.agents;
   const ids = new Set(reviewed.agents);
   return ids.size === agents.length && agents.every(agent => ids.has(agent.id));
+}
+
+/** How long a Cancel waits for the start of its space's agent host to begin, and at the end for the space's removal here. */
+const START_BEGINS_MS = 3_000, REMOVED_HERE_MS = 2_000;
+
+/** Cancel of the request that turned this space on. It goes off again if that request is what turned it on, nothing has changed it since and its
+ *  agent host wasn't launched yet, so no agent runs there. Otherwise it stays on, and only the person turns it off. */
+export async function takeBackSpace(space: string, request: string, { home, managers, account, reconciler }: Pick<Dependencies, "home" | "managers" | "account" | "reconciler">): Promise<void> {
+  const takeBack = await account.cancel(space, request);
+  if (!takeBack) return;
+  // The account's answer begins the start within moments. This doesn't wait for the queue, which waits for that start.
+  for (const end = Date.now() + START_BEGINS_MS; ;) {
+    const held = managers.holdUnlaunched(space);
+    if (held) break;
+    if (held === false || Date.now() >= end) throw new SwitchKept("The space's agent host was launched already, so the space stays on.");
+    await pause(50);
+  }
+  try { await takeBack(); }
+  catch (error) {
+    // It stays on, so its start goes on. Where nobody knows, the account's next list decides.
+    if (error instanceof SwitchKept && !reconciler.held(space)?.removed) void managers.releaseHeld(space).catch(() => {});
+    throw error;
+  }
+  reconciler.localRemoval(space);
+  // The space is off. What its removal here leaves behind, its own row says.
+  await atMost(REMOVED_HERE_MS, reconciler.serial(async () => {
+    if (!managers.holdUnlaunched(space)) return;
+    // The start that ended meanwhile left its own reason.
+    reconciler.localRemoval(space);
+    await withIdpSessionDir(home, () => managers.disconnect(space)).then(() => {}, () => {});
+  }));
+}
+
+async function atMost(ms: number, work: Promise<unknown>): Promise<void> {
+  const ended = new AbortController();
+  await Promise.race([work, pause(ms, ended.signal).catch(() => {})]).finally(() => ended.abort());
 }
 
 export async function serviceRequest(request: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {

@@ -593,7 +593,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const [key, spaces] of desiredByOwner) if (!signedIn.has(key)) { releaseHolds(holds, spaces, key, desiredByOwner, saved); desiredByOwner.delete(key); report.forget(key); } },
     logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, holds, desiredByOwner, persist); report.forget(owner); },
     spacesForOwner: (owner: string): string[] => Object.entries(saved.spaces).filter(([, state]) => state.owner === owner && state.removedAt === undefined).map(([space]) => space),
-    ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner,
+    ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner, held: (space: string) => heldSpace(saved.spaces[space]),
     disconnectCustody: (space: string) => disconnectCustody(home, saved, space),
     view: () => reconciledSpaceRows(home, saved, desiredAll(), connectedHere, spaceView),
     settled: () => queue,
@@ -603,6 +603,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
 /** The list that turned a space on again after it was removed here. It counts for that removal only, and registering the space replaces its record. */
 const turnedOnAgain = new WeakMap<ManagedSpace, SpaceCatalogSnapshot>();
 
+const heldSpace = (state: ManagedSpace | undefined) => state && { id: state.id, revision: state.revision, removed: state.removedAt !== undefined };
 function removedHere(state: ManagedSpace): void { state.removedAt = state.revision; turnedOnAgain.delete(state); }
 
 /** Whether a list leaves a space removed here as it is. One from before the removal does. The very list that turned the space on
