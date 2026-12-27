@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-`cotal update` no longer starts the background service itself when that service restarts just as the update begins to wait for it. The service's own restart is enough.
+On Linux and macOS, `cotal update` looks at the background service before it says that it waits for it. If the service restarts while that line comes out, the update leaves the start to the service instead of starting it once more.

@@ -189,10 +189,11 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
   let nextBrokerProbe = 0;
   let restartRequested = false;
   const required = new Set(expectedSpaces);
-  // It looks at the service first, so a service that was running when the line comes out is never started by this update.
+  // It looks at the service first. On Linux and macOS a service that ran at that look is never started by this update, also when it stops
+  // as the line comes out. On Windows the update starts it.
   const lifecycle = await probe.lifecycle?.(paths, remaining, progress.advance);
-  if (!probe.quiet) console.log(waitLine);
   try {
+  if (!probe.quiet) console.log(waitLine);
   for (;;) {
     const left = remaining();
     if (left <= 0) {

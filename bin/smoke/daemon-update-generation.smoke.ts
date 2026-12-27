@@ -652,9 +652,13 @@ for (const self of [true, false]) {
 
 // Platform lifecycle observation shares the existing wait deadline and always releases its pin. It looks at the service before the wait line
 // comes out, so a service that stops right after that line isn't taken for one that never ran.
-for (const fail of [false, true]) {
+for (const fail of ["", "poll", "line"]) {
   const order: string[] = [], prior = console.log;
-  console.log = (line?: unknown) => { if (String(line).startsWith("machine daemon: waiting")) order.push("line"); };
+  console.log = (line?: unknown) => {
+    if (!String(line).startsWith("machine daemon: waiting")) return;
+    order.push("line");
+    if (fail === "line") throw new Error("the output is gone");
+  };
   const waiting = waitForInstalledDaemonGeneration("2.0.0", {
     installed: () => true, timeoutMs: 1000,
     lifecycle: async (paths, remaining) => {
@@ -662,15 +666,15 @@ for (const fail of [false, true]) {
       order.push("look");
       assert.ok(paths.socket);
       assert.ok(remaining() > 0 && remaining() <= 1000);
-      return { async poll(remaining) { order.push("poll"); assert.ok(remaining > 0 && remaining <= 1000); if (fail) throw new Error("native lifecycle refused"); }, close() { order.push("close"); } };
+      return { async poll(remaining) { order.push("poll"); assert.ok(remaining > 0 && remaining <= 1000); if (fail === "poll") throw new Error("native lifecycle refused"); }, close() { order.push("close"); } };
     },
     query: (async () => { order.push("query"); return status("2.0.0"); }) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
   });
   try {
-    if (fail) await assert.rejects(waiting, /native lifecycle refused/);
+    if (fail) await assert.rejects(waiting, fail === "poll" ? /native lifecycle refused/ : /the output is gone/);
     else await waiting;
   } finally { console.log = prior; }
-  assert.deepEqual(order, fail ? ["look", "line", "poll", "close"] : ["look", "line", "poll", "query", "close"]);
+  assert.deepEqual(order, ["look", "line", ...(fail === "line" ? [] : fail ? ["poll"] : ["poll", "query"]), "close"]);
 }
 
 {
