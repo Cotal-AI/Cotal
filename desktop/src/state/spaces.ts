@@ -55,10 +55,13 @@ const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idp
 /** What a refresh of the accounts left open: whose lists it couldn't read, what is said where it failed as a whole, and which names are taken here. */
 interface LeftOpen { readonly whose: readonly string[]; readonly whole?: string; readonly taken: string }
 const NOTHING_OPEN: LeftOpen = { whose: [], taken: "" };
-/** One text for every way to write the same sign-in address, also one that this window wouldn't open. What is no address stays as it is. */
+/** One text for every way to write the same sign-in address, by the rule the service has (`accountProviderKey`). What can't be the address of a
+ *  sign-in stays as it is written. */
 const plain = (address: string): string => {
-  try { const { origin, pathname, search, hash } = new URL(address); return origin + (pathname.replace(/\/+$/, "") || "/api/auth") + search + hash; }
-  catch { return address; }
+  try {
+    const { protocol, origin, pathname, username, password, search, hash } = new URL(address);
+    return /^https?:$/.test(protocol) && !(username || password || search || hash) ? origin + (pathname.replace(/\/+$/, "") || "/api/auth") : address;
+  } catch { return address; }
 };
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */

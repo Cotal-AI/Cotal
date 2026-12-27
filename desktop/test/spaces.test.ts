@@ -1394,12 +1394,13 @@ test("an account is also told by an address that this window wouldn't open", asy
   assert.equal(spaces.get().notice, "");
 });
 
-test("a sign-in address counts as the same one however it is written, and as another one with another query", async context => {
+test("a sign-in address counts as the same one however it is written, and one that differs in anything else as another", async context => {
   const it = await open(context), { spaces, service } = it.app, there = "http://127.0.0.2:8080/api/auth";
   for (const [here, failed, same] of [
     [there, "http://127.0.0.2:8080", true], [there, "http://127.0.0.2:8080/", true], ["http://127.0.0.2/api/auth", "http://127.0.0.2:80/api/auth", true],
     ["http://sign-in.example.com/api/auth", "HTTP://Sign-In.Example.com/api/auth/", true], [there, "http://127.0.0.2:8080/api/./auth", true],
-    [there, `${there}?for=team`, false], [there, `${there}#team`, false], [there, "http://127.0.0.2:8080/api/Auth", false],
+    [there, `${there}?for=team`, false], [there, `${there}#team`, false], [there, "http://127.0.0.2:8080/api/Auth", false], [`${there}?for=team`, "http://127.0.0.2:8080/?for=team", false],
+    ["idp://alpha.example.com/api/auth", "idp://beta.example.com/api/auth", false], ["https://someone@example.com/api/auth", "https://example.com/api/auth", false],
   ] as const) {
     it.replies.spaces = { spaces: [], refresh: "partial", failedProviders: [failed] };
     it.status = holding(account(), account([], { idpUrl: here }));
