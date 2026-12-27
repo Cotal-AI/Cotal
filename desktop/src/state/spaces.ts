@@ -55,8 +55,9 @@ const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idp
 /** What a refresh of the accounts left open: whose lists it couldn't read, what is said where it failed as a whole, and which names are taken here. */
 interface LeftOpen { readonly whose: readonly string[]; readonly whole?: string; readonly taken: string }
 const NOTHING_OPEN: LeftOpen = { whose: [], taken: "" };
-/** One text for every way to write the same sign-in address, by the rule the service has (`accountProviderKey`). What can't be the address of a
- *  sign-in stays as it is written. */
+/** One text for the different ways to write the same web address: scheme and host in lower case, without the default port and the slash at the end,
+ *  and with the service's default path. An address with a user name, a password, a query or a fragment, or one that is not http or https, stays as
+ *  it is written. */
 const plain = (address: string): string => {
   try {
     const { protocol, origin, pathname, username, password, search, hash } = new URL(address);
