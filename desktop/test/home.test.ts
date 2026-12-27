@@ -193,6 +193,31 @@ test("while the service is stopped the spaces leave the one button to the top, a
   it.status = serviceRemoved();
   await it.app.service.read();
   assert.deepEqual([top(it)[1], rows()], ["The background service isn't set up", all(ROW_COPY.serviceNotSetUp)]);
+  it.status = refused("NOT_RUNNING");
+  await it.app.service.read();
+  assert.deepEqual([top(it)[1], rows()], ["The background service isn't running", all(ROW_COPY.serviceStopped)], "nobody could tell whether one is set up");
+});
+
+test("Start is seen on Home at once, also without a space or one account, and within the minute that a drop is held back", async context => {
+  const starting = ["Reconnecting", "The background service is starting", undefined, undefined];
+  await context.test("no space, and nobody says whose computer it is", async each => {
+    const it = await started(each, refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true, stopped: "by-you" } }));
+    assert.equal(top(it)[2], "start");
+    it.replies.start = undefined;
+    void it.app.service.start();
+    await settle();
+    assert.deepEqual(top(it), starting);
+  });
+  await context.test("it ended by itself a moment ago", async each => {
+    const it = await started(each), acme = () => { const { word, text } = it.app.home.get().rows[0]!; return [word, text]; };
+    it.status = refused("NOT_RUNNING", { message: "No service.", detail: { installed: true, account: { idpUrl: CLOUD } } });
+    await it.app.service.read();
+    assert.deepEqual([top(it)[0], acme()[0]], ["Working", "Working"], "a short gap shows nothing");
+    it.replies.start = undefined;
+    void it.app.service.start();
+    await settle();
+    assert.deepEqual([top(it), acme()], [starting, ["Reconnecting", ROW_COPY.waitsForService]]);
+  });
 });
 
 test("a computer that was never connected keeps its sign-in while its service starts", async context => {

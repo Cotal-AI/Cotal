@@ -140,6 +140,8 @@ test("every part of a start that the service names has a sentence here", () => {
   const named = [...(/export type ManagerStartStep =([^;]+);/.exec(source("../../bin/daemon/manager-start-progress.ts"))?.[1] ?? "").matchAll(/"([^"]+)"/g)].map(match => match[1]!);
   assert.deepEqual(named, ["asking", "checking", "clearing", "joining", "resuming"]);
   assert.deepEqual(named.filter(step => connectingCopy(step) === connectingCopy()), []);
+  for (const [done, total] of [[-1, 0], [0, 0], [-5, -1], [-1, 5], [5, 5], [6, 5], [NaN, 5], [1, NaN], [1, Infinity], ["1", 5], [undefined, 5]]) assert.equal(connectingCopy("clearing", done, total), connectingCopy("clearing"), `${done} of ${total}`);
+  assert.equal(connectingCopy("clearing", 0, 5), "Connecting. Tidying up after last time (0%)…");
 });
 
 test("a button on a row names what it does and never says only Repair", () => {

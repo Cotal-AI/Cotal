@@ -144,7 +144,8 @@ const CONNECTING: Record<string, string> = {
 export function connectingCopy(step?: unknown, done?: unknown, total?: unknown, again = false): string {
   const what = typeof step === "string" && Object.hasOwn(CONNECTING, step) ? CONNECTING[step]! : undefined, lead = again ? "Trying again" : "Connecting";
   if (!what) return `${lead}…`;
-  return typeof done === "number" && typeof total === "number" && done < total && step !== "checking" ? `${lead}. ${what.slice(0, -1)} (${Math.floor(100 * done / total)}%)…` : `${lead}. ${what}`;
+  const counted = typeof done === "number" && typeof total === "number" && Number.isFinite(total) && done >= 0 && done < total;
+  return counted && step !== "checking" ? `${lead}. ${what.slice(0, -1)} (${Math.floor(100 * done / total)}%)…` : `${lead}. ${what}`;
 }
 
 export const AGENT_ACTION_COPY = {

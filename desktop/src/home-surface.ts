@@ -86,7 +86,7 @@ export function homeSurface(input: HomeInput): HomeSurface {
   if (finish) return { ...surfaceOf("update-failed"), title: finish.title, description: finish.text, action: { step: finish.action.step === "reinstall" ? "reinstall" : "installer", label: finish.action.label } };
   if (progress) return progress.failed ? { ...surfaceOf("update-failed"), description: progress.text, action: progress.action?.step === "connectors" ? { step: "connectors", label: progress.action.label } : RESTART } : { ...surfaceOf("updating"), description: progress.text };
   // Where nothing was ever connected, nothing connects again.
-  if (begins && service.phase !== "ready" && (rows.length || service.account)) return surfaceOf("service-starting");
+  if (begins && service.phase !== "ready" && (service.phase !== "not-set-up" || rows.length || service.account)) return surfaceOf("service-starting");
   switch (service.phase) {
     case "checking": return surfaceOf("checking");
     case "ready": return readySurface(input);
