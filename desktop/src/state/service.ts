@@ -300,6 +300,9 @@ export class Service extends Store<ServiceState> {
   /** Whether the person's start of it is under way, or their stop. */
   turns(): "on" | "off" | undefined { const running = this.app.operations.of("service"); return running?.state === "running" ? running.turns : undefined; }
 
+  /** Whether the person restarts, starts or stops it just now. */
+  changes(): boolean { const running = this.app.operations.of("service"); return running?.state === "running" && !running.look; }
+
   start(again = false): Promise<void> {
     return this.app.operations.run("service", { label: "Starting the background service…", failure: "The background service didn't start", turns: "on", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
       // The try before may have got there after all.
