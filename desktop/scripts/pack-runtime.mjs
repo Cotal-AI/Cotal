@@ -8,9 +8,17 @@
  * and that no other imports has nothing to gain, so it stays as it is. What several files share stands beside them in
  * `packed-*.js`. Packages stay apart, so each one is still loaded once. The packages of others keep all their modules.
  *
- * The rule for names: this refuses more than it must. A refusal stops the build and names the file. Nothing is removed that a name could still
- * reach, as long as a text shows the name's `.js`. Where none does, as in `./worker.${kind}` or in what a folder's listing gives, nobody can
- * see here which module is meant, so no module may be opened that way.
+ * This is a build step for the packages we publish. It knows the plain forms they use, refuses the ones named below, and nothing else is
+ * promised. `check:runtime` and the run of the built app are the proof for each version.
+ *
+ * What it refuses stops the build and names the file:
+ * - A text that goes on with a name, as `index.js` does in `which + "index.js"`, `which += "index.js"` and `${which}index.js`. Where a `/`
+ *   stands before it, the name is whole.
+ * - A text that is only the end of a name, as `.js` or `-worker.js`, wherever it stands.
+ * - A module whose own name has characters that aren't found in a text, as a space.
+ *
+ * What it doesn't see: a name that goes through `join`, `concat`, `replace` or `await`, one that never shows its `.js`, as
+ * `./worker.${kind}`, and what a folder's listing gives. No module may be opened that way.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -119,28 +127,30 @@ const sourceOf = (file, code) => ts.createSourceFile(file, code, ts.ScriptTarget
 /** The module beside it that a statement imports. The packing follows those by itself. */
 const beside = ({ moduleSpecifier }) => moduleSpecifier?.text.startsWith('.') ? moduleSpecifier.text : undefined;
 const isText = (node) => ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddleOrTemplateTail(node);
-const isPlus = (node) => ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
+const isPlus = (node) => ts.isBinaryExpression(node) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.PlusEqualsToken].includes(node.operatorToken.kind);
 /** Whether what comes right after this starts a name, because a `/` is written there. */
 const endsFolder = (node) => ts.isParenthesizedExpression(node) ? endsFolder(node.expression) : isPlus(node) ? endsFolder(node.right)
   : ts.isTemplateExpression(node) ? endsFolder(node.templateSpans.at(-1).literal) : isText(node) && /[\\/]$/.test(node.text);
+/** The same for `after` below. An empty text changes nothing. */
+const leaves = (node, after) => isText(node) && !node.text ? after : !endsFolder(node);
 /** Every text of a JavaScript file but the names of what `beside` tells. It refuses a text that goes on with a name from elsewhere. */
 function textsOf(file, code) {
   const texts = [];
-  /** `after`: something that doesn't end a folder comes right before what this gives. */
-  const visit = (node, after) => {
+  /** `after`: something that doesn't end a folder comes right before what this gives. `raw`: a tag reads the text as it is written. */
+  const visit = (node, after, raw = false) => {
     if (isText(node)) {
-      const text = plain(node.text);
+      const said = raw ? node.rawText : node.text, text = plain(said);
       if (GOES_ON.test(text) && (after || /^(?!\.\.?\/)[.-]/.test(text)) || PUT_TOGETHER.test(text)) refuse(file);
-      texts.push(node.text);
-    } else if (ts.isParenthesizedExpression(node)) visit(node.expression, after);
+      texts.push(said);
+    } else if (ts.isTaggedTemplateExpression(node)) { visit(node.tag, false); visit(node.template, after, true); } else if (ts.isParenthesizedExpression(node)) visit(node.expression, after);
     else if (ts.isConditionalExpression(node)) { visit(node.condition, false); visit(node.whenTrue, after); visit(node.whenFalse, after); }
-    else if (ts.isBinaryExpression(node)) { visit(node.left, after); visit(node.right, isPlus(node) ? !endsFolder(node.left) : after); }
+    else if (ts.isBinaryExpression(node)) { visit(node.left, after); visit(node.right, isPlus(node) ? leaves(node.left, after) : after); }
     else if (ts.isTemplateExpression(node)) {
-      visit(node.head, after);
-      let before = node.head;
-      for (const { expression, literal } of node.templateSpans) { visit(expression, !endsFolder(before)); visit(literal, true); before = literal; }
+      visit(node.head, after, raw);
+      let before = leaves(node.head, after);
+      for (const { expression, literal } of node.templateSpans) { visit(expression, before); visit(literal, true, raw); before = leaves(literal, true); }
     // It only asks about a name.
-    } else if (ts.isCallExpression(node) && node.expression.name?.text === 'endsWith') visit(node.expression, false);
+    } else if (ts.isCallExpression(node) && node.expression.name?.text === 'endsWith' && node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0])) visit(node.expression, false);
     else ts.forEachChild(node, (child) => visit(child, false));
   };
   for (const statement of sourceOf(file, code).statements) if (!beside(statement)) visit(statement, false);
