@@ -42,7 +42,7 @@ import { CLEANUP_REPAIR, readStaleManagerCleanup } from "./manager-cleanup-recov
 import { type StaleCleanup, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
-import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
+import { hostedManagerChildren, hostToWithdraw, HostedWorkflowsActive } from "./manager-children.js";
 import { generationRetries } from "./generation-retry.js";
 import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, observeChildExit, redactConsoleLinks, safeDiagnostic } from "./manager-unit-log.js";
 import { nextExitRun, type ExitRun } from "./manager-exits.js";
@@ -1349,15 +1349,15 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         disconnect: target => this.disconnect(target), refusalFile, start, notify, schedule });
     },
     async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<SkippedRegistration | undefined> {
-      await attachingUnits;
+      if (attachingUnits) await attachingUnits;
       if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The retained Manager could not be verified; its registration and hosting intent were kept", "The background service kept the Manager registration.");
       // A crash during child shutdown must not restore a withdrawn hosting intent.
       const intent = daemonManagerIntentFile(space, home);
       const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
       const l = live.get(space);
-      const target = l?.child instanceof ManagerUnit ? await l.child.withdrawalTarget() : undefined;
-      if (l?.child instanceof ManagerUnit && !target && options?.local) throw new Error("Cannot verify the retained Manager's sign-in");
+      const asked = hostToWithdraw(l), target = asked && await asked;
+      if (asked && l?.child && !target && options?.local) throw new Error("Cannot verify the retained Manager's sign-in");
       if (target) writeManagerWithdrawal(home, space, target, options?.local === true);
       remove(intent);
       if (l) {

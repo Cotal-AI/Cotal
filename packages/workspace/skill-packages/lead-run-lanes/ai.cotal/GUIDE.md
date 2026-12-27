@@ -23,8 +23,8 @@ its lead can own and check a separate result, not to pass on messages.
 
 ## How work moves
 
-1. **Split.** The orchestrator splits the goal into lanes that can move alone, gives each one lead, and
-   settles what they share.
+1. **Split.** The orchestrator splits the goal into lanes that can move alone, gives each one lead and one
+   channel, and settles what they share.
 2. **Brief.** The lead opens the lane record, writes down what belongs to the lane and what does not,
    splits the lane if needed and gives each part to one worker.
 3. **Start.** The worker confirms and reports a first finding. Only then does the work count as started.
@@ -40,7 +40,14 @@ its lead can own and check a separate result, not to pass on messages.
 
 - **The lane record is the common memory.** It holds the goal, the owners, the latest evidence and the
   next check. A decision that is not in the record does not count yet.
-- **Workers tell their lead.** They don't have to inform everyone.
+- **Each lane has one channel, named after its work.** Briefs, first findings, questions, results and
+  decisions go there, so that everyone in the lane, and whoever joins later, can follow them. Mention the
+  one who has to act. Use a direct message only for something that one agent alone needs.
+- **The channel does not replace the record.** Old messages can be gone, and nobody should have to search
+  for the current state.
+- **Workers tell their lead, on the lane's channel.** They don't have to inform other lanes.
+- **The reviewer stays off the lane's channel,** because it shows earlier findings. The request and the
+  result go where the request says.
 - **Other lanes hear only what concerns them,** from the lead or the orchestrator.
 - **Everyone looks one level down.** The orchestrator follows the leads, not their workers.
 
@@ -62,7 +69,8 @@ Leading a lane gives no access. If a step needs a right that nobody has, ask the
 - **A worker is blocked:** they stop that step and tell the lead. The lead solves it inside the lane.
 - **A lead cannot solve it:** they tell the orchestrator what they need, from whom, and what they
   recommend. The orchestrator goes to the person only for a real decision.
-- **One request, not several.** Send it again only when something has changed.
+- **One request, not several.** Send it again when something has changed, or once more when the time to
+  look again has come and there is still no answer. Until then the question stays open in the record.
 - **Everything else continues.** One blocked lane does not stop the others.
 - **No answer:** silence does not prove that nothing happened. Find out what was done before you give
   the work to someone else.
@@ -114,6 +122,8 @@ lane.
 These are needs, not permissions. Somebody has to set them up:
 
 - the orchestrator can reach the leads, and read and write the records
+- the orchestrator, the lead and the workers of a lane can read its channel and post there. If they cannot
+  share one, they use direct messages, and the record says so
 - leads can reach or start workers and write to the record
 - the orchestrator and the leads can set a reminder that wakes them, or someone takes over their checks
 - workers can read the record, change their own part and reach the lead

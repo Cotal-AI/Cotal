@@ -81,7 +81,7 @@
     {
       "name": "M8 a new turn takes over items another handover is still delivering",
       "file": "extensions/connector-jcode/src/host-turns.ts",
-      "find": "      const inbox = agent.peekInbox(\"automatic\").filter((item) => !hostState.reservedIds.has(item.recvKey));",
+      "find": "      const inbox = promptable(hostState, agent.peekInbox(\"automatic\"), held);",
       "replace": "      const inbox = agent.peekInbox(\"automatic\");",
       "expectRed": "a handover in flight survives an unrelated idle/new-turn boundary and is not executed twice (#1233)",
       "cell": "a handover in flight survives an unrelated idle/new-turn boundary and is not executed twice (#1233)",

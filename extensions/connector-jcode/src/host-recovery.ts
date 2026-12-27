@@ -4,6 +4,7 @@
  */
 import { HarnessError, type JcodeClient } from "@1jehuang/jcode-sdk";
 import { type InboxItem } from "@cotal-ai/connector-core";
+import { noteGiven } from "./held-messages.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { BRIDGE_RECOVERY_WINDOW_MS, permanentBridgeRecoveryFailure } from "./host-support.js";
@@ -82,6 +83,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.turnActive = false;
     hostState.driving = false;
     hostState.nativeTreePreserved = preserveInstance;
+    noteGiven(hostState);
     releaseUnansweredSteers();
     if (!preserveInstance) {
       agent.releaseInFlight(hostState.surfacedIds);

@@ -1,4 +1,4 @@
-**Your lead:** <name>. **The record:** <where>.
+**Your lead:** <name>. **The record:** <where>. **The lane's channel:** <name>.
 
 - **Goal:**
 - **Included:**
@@ -7,5 +7,5 @@
 - **Expected proof:**
 - **Limits:**
 - **Stop and ask when:**
-- **Send your first finding to:** <lead>, before you change anything
+- **Post your first finding** on the lane's channel and mention <lead>, before you change anything
 - **Next check:**
