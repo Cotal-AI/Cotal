@@ -632,8 +632,9 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           if (reply.definitionOutcome === "unknown") {
             const readback = `Read back with \`cotal_personas\` on the same manager before acting. Pass ${target}.`;
             const message = `The definition outcome for persona \`${name}\` is unknown: ${reply.error ?? "the manager reply was not observed"}. ` +
-              `The file may already have been written or may still be written. Do not re-run this definition or spawn it on this result. ` +
-              `${readback} A missing readback alone does not prove the write will not land.`;
+              `The file may already have been written or may still be written, so do not spawn it on this result. ` +
+              `${readback} If the catalog does not show this definition, repeat this call without changing anything. If the first one lands late, the repeat writes the same file, or is refused because the file is there. ` +
+              `Change the definition only once a readback shows it.`;
             return { text: message, structured: { status: "unknown", name, ...(instance === undefined ? {} : { instance }), next: readback, message } };
           }
           if (!reply.ok) return err(`Couldn't define ${name}: ${reply.error ?? "manager refused"}`);
