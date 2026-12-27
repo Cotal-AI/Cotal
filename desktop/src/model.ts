@@ -116,14 +116,14 @@ export function hostView(host: Host, now: number): SpaceView {
   const apps = appsNeeded(host);
   if (apps) return apps;
   if (state === "starting" || state === "restarting") {
-    const failed = Number(host.exitsInARow) || 0, startup = host.startup as { step?: unknown; done?: unknown; total?: unknown; startedAt?: unknown } | undefined, repair = host.startupPhase as { startedAt?: unknown } | undefined;
+    const failed = Number(host.exitsInARow) || 0, startup = host.startup as { step?: unknown; done?: unknown; total?: unknown; startedAt?: unknown } | undefined, repair = host.startupPhase as { kind?: unknown; startedAt?: unknown } | undefined;
     if (retryAt !== undefined) return { word: "Reconnecting", text: failed >= 2 ? `Connecting stopped ${failed} times.` : startupFailure === "space-unavailable" ? "The space didn't answer." : "It didn't connect.", ...waits };
     if (host.accessObservation === SPACE_ACCESS_UNCONFIRMED) return { word: "Reconnecting", text: ROW_COPY.spaceAccessUnconfirmed };
     const slow = time(host.unitUnconfirmedSince), quiet = time(host.observedAt);
     if (slow !== undefined && now - slow >= SLOW_SYSTEM_MS) return { word: "Reconnecting", text: ROW_COPY.slowSystem, since: slow };
     if (state === "starting" && startup === undefined && repair === undefined && quiet !== undefined && now - quiet >= START_BOUND_MS) return needs("start", "Try again", ROW_COPY.silent);
     const since = time(repair?.startedAt) ?? time(startup?.startedAt);
-    return { word: "Reconnecting", text: connectingCopy(repair ? "apps" : startup?.step, startup?.done, startup?.total, failed > 0), ...(since === undefined ? {} : { since }) };
+    return { word: "Reconnecting", text: connectingCopy(repair ? repair.kind === "program" ? "program" : "apps" : startup?.step, startup?.done, startup?.total, failed > 0), ...(since === undefined ? {} : { since }) };
   }
   // It runs. What it leaves out only keeps this window from saying that agents can start.
   if (state === "answering") { const text = Array.isArray(host.connectors) ? ROW_COPY.unnamedHost : ROW_COPY.unsaidApps; return { word: "Reconnecting", text, fix: { action: "check", label: "Check again", text } }; }

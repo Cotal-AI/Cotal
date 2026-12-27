@@ -34,13 +34,13 @@ export async function retainedManagerSpaces(login: { owner: string } | undefined
   return spaces;
 }
 
-export async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Parameters<typeof verifyHostedHandoff>[0], blockedUnits: Parameters<typeof verifyHostedHandoff>[1]): Promise<boolean> {
+export async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Parameters<typeof verifyHostedHandoff>[0], blockedUnits: Parameters<typeof verifyHostedHandoff>[1], ahead: Parameters<typeof verifyHostedHandoff>[2]): Promise<boolean> {
   const layout = await import("./runtime-layout.js");
   if (!independentUnits || layout.linkedLinuxRuntime() || layout.linkedCheckout()) return false;
   if (generationPending()) throw new Error("another generation transition is in progress");
   begin();
   try {
-    if (await verifyHostedHandoff(live, blockedUnits)) return true;
+    if (await verifyHostedHandoff(live, blockedUnits, ahead)) return true;
   } catch (error) { abort(); throw error; }
   abort(); return false;
 }
