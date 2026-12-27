@@ -49,6 +49,12 @@ try {
   check("one that runs is not deleted", /still has custody/.test(await refusal(deleteManagerTask(task))) && known(task) && birth !== undefined && processBirth(runs![0]!.pid) === birth);
   check("and not started a second time", /disabled or already running/.test(await refusal(managerTask(task, "start"))));
 
+  const options = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--require=${join(root, "missing.cjs")}`;
+  try {
+    check("options for Node that keep a program from starting don't reach a look", spawnSync(process.execPath, ["-e", ""], { windowsHide: true }).status !== 0 && (await managerTask(task, "inspect"))?.length === 1);
+  } finally { if (options === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = options; }
+
   schtasks("/End", "/TN", task.name);
   for (const end = Date.now() + 20_000; (await managerTask(task, "inspect"))?.length && Date.now() < end;) await delay(100);
   check("one that ended can start again", (await managerTask(task, "start"))?.length === 0);

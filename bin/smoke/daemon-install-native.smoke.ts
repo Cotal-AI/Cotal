@@ -1042,7 +1042,15 @@ try {
       && stalled.calls.length === 2 && !existsSync(plan.unitPath));
     for (const [what, answer] of [["says why it failed", { stdout: '{"failure":"Task Scheduler: Connect failed (HRESULT 0x80070005)"}' }], ["ends without an answer", { status: 1, detail: "no answer" }], ["answers something else", { stdout: "[]" }]] as const)
       check(`a task read that ${what} is not an absent task`, code(() => planWith(recorder((c) => asksTask(c) ? answer : { stdout: JSON.stringify({ sid }) }).run)) === "TARGET_UNAVAILABLE");
-    check("an account that isn't named refuses before any task is read", code(() => planWith(recorder(() => ({ stdout: '{"sid":"host\\\\user"}' })).run)) === "TARGET_UNAVAILABLE");
+    const unnamed = recorder(() => ({ stdout: '{"sid":"host\\\\user"}' }));
+    check("an account that isn't named refuses before any task is read", code(() => planWith(unnamed.run)) === "TARGET_UNAVAILABLE" && unnamed.calls.length === 1 && !asksTask(unnamed.calls[0]!), unnamed.calls);
+    const options = process.env.NODE_OPTIONS;
+    process.env.NODE_OPTIONS = "--max-old-space-size=64";
+    try {
+      const looked = recorder((c) => ({ stdout: JSON.stringify(asksTask(c) ? { present: false } : { sid }) }));
+      planWith(looked.run);
+      check("both reads get this process's environment without its options for Node", looked.calls.length === 2 && looked.calls.every((c) => c.env !== undefined && !("NODE_OPTIONS" in c.env) && Object.keys(c.env).length === Object.keys(process.env).length - 1), looked.calls.map((c) => Object.keys(c.env ?? {}).length));
+    } finally { if (options === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = options; }
     check("this account is asked first, once", r.calls.filter((c) => c.file === process.execPath && !asksTask(c)).length === 1 && !asksTask(r.calls[0]!) && r.calls[0]!.timeoutMs === undefined);
     check("the task read takes the name as data, not as script text", asked.args[0] === "-e" && !asked.args[1]!.includes(name) && asked.args.at(-1) === JSON.stringify(name) && asked.args.length === 4 && asked.timeoutMs === undefined);
     check("plan names the task and its definition file", plan.unit === name && plan.unitPath === join(state, "service-task.xml") && plan.mechanism === "scheduled-task");

@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { win32ProcessBinding, windowsBindingHelper, type Win32ScheduledTask } from "../src/win32-process.js";
+import { nativeWin32CreationToken, readWindowsBinding, win32ProcessBinding, windowsBindingHelper, withWindowsUpdateIdentity, type Win32ScheduledTask } from "../src/win32-process.js";
 
 assert.equal(process.platform, "win32", "this suite requires a native Windows runner");
 const system = (...path: string[]) => join(process.env.SystemRoot!, "System32", ...path);
@@ -59,6 +59,8 @@ try {
     && idle.execute === node && idle.arguments === `-e "setInterval(() => {}, 1000)" "a b" \u00e4\u6587` && idle.workingDirectory === root && idle.userId === sid && idle.logonType === 3 && idle.runLevel === 0 && idle.executionTimeLimit === "PT5M" && idle.multipleInstances === 2 && idle.restartCount === 0 && idle.allowDemandStart, idle);
   check("T4 Windows' own interface answers the same", fields(idle) === fields(windows(name)), windows(name));
   check("T5 a name in another case is the same task", fields(binding.scheduledTask(name.toUpperCase())!) === fields(idle));
+  for (const [what, path] of [["a folder before it", `\\${name}`], ["a folder before it, the other way", `/${name}`], ["more after a zero character", `${name}\0more`]] as const)
+    check(`T5 the name of a task with ${what} is no name`, throws(() => binding.scheduledTask(path)) === "Task Scheduler: naming the task failed (HRESULT 0x80070057)", throws(() => binding.scheduledTask(path)));
 
   schtasks("/Run", "/TN", name);
   let running = binding.scheduledTask(name)!;
@@ -78,11 +80,24 @@ try {
   const none = binding.scheduledTask(register("handler", "<ComHandler><ClassId>{00000000-0000-0000-0000-000000000001}</ClassId></ComHandler>"))!;
   check("T11 an action that is no program has no command", none.actions === 1 && none.actionType === 5 && none.execute === "" && none.arguments === "" && none.workingDirectory === "", none);
 
-  const [helper, args] = windowsBindingHelper((native, task: string) => [native.userSid(), native.scheduledTask(task)], name);
-  const started = performance.now(), asked = spawnSync(helper, args, { encoding: "utf8", windowsHide: true }), helperMs = Math.round(performance.now() - started);
+  const [helper, args, env] = windowsBindingHelper((native, task: string) => [native.userSid(), native.scheduledTask(task)], name);
+  const started = performance.now(), asked = spawnSync(helper, args, { encoding: "utf8", windowsHide: true, env }), helperMs = Math.round(performance.now() - started);
   const whoami = execFileSync(system("whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).trim();
   const [helperSid, helperTask] = JSON.parse(asked.stdout) as [string, Win32ScheduledTask];
   check("T12 a helper process reads the same task, and the same account as whoami names", helperSid === sid && whoami.endsWith(`"${sid}"`) && fields(helperTask) === fields(binding.scheduledTask(name)!), asked);
+  // Options for Node that keep any other program of it from starting, spelled as Windows also accepts them.
+  const options = process.env.NODE_OPTIONS;
+  delete process.env.NODE_OPTIONS;
+  process.env.Node_Options = `--require=${join(root, "missing.cjs")}`;
+  try {
+    const [node, call, clean] = windowsBindingHelper((native, task: string) => native.scheduledTask(task), name);
+    const without = spawnSync(node, call, { encoding: "utf8", windowsHide: true, env: clean });
+    check("T13 a helper doesn't take over this process's options for Node", spawnSync(node, call, { windowsHide: true }).status !== 0 && without.status === 0 && fields(JSON.parse(without.stdout) as Win32ScheduledTask) === fields(binding.scheduledTask(name)!), without);
+    check("T14 nor do those of an update", withWindowsUpdateIdentity(() => readWindowsBinding((native) => native.userSid(), null)) === sid && withWindowsUpdateIdentity(() => nativeWin32CreationToken(process.pid)) === binding.creationToken(process.pid));
+  } finally {
+    delete process.env.Node_Options;
+    if (options !== undefined) process.env.NODE_OPTIONS = options;
+  }
   const before = performance.now();
   windows(name);
   console.log(JSON.stringify({ helperMs, powershellMs: Math.round(performance.now() - before) }));

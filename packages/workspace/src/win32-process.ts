@@ -118,7 +118,7 @@ export function nativeWin32CreationToken(pid: number): string | undefined {
   if (outsideInstall.getStore()) {
     const script = "const token = require(process.argv[1]).creationToken(Number(process.argv[2])); if (token !== undefined) process.stdout.write(token);";
     const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), String(pid)], {
-      timeout: 5_000, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      timeout: 5_000, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: helperEnvironment(),
     });
     if (result.error || result.status !== 0 || (result.stdout !== "" && !/^\d{1,20}$/.test(result.stdout)))
       throw new Error("could not read the Windows update process creation token");
@@ -146,19 +146,23 @@ export function windowsAccountPath(): { machine?: string; user?: string } {
   return readWindowsBinding((binding) => binding.accountPath(), null);
 }
 
-/** The program and arguments of a short helper process that makes one self-contained native call and prints its answer as JSON.
- * The callback must close over no values and return JSON data. */
-export function windowsBindingHelper<A>(read: (binding: Win32ProcessBinding, args: A) => unknown, args: A): [program: string, args: string[]] {
+/** What a helper process gets of this one's environment: all but the options for Node, which can load code into it or keep it from starting. */
+const helperEnvironment = (): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "NODE_OPTIONS"));
+
+/** The program, arguments and environment of a short helper process that makes one self-contained native call and prints its answer as
+ * JSON. The callback must close over no values and return JSON data. */
+export function windowsBindingHelper<A>(read: (binding: Win32ProcessBinding, args: A) => unknown, args: A): [program: string, args: string[], env: NodeJS.ProcessEnv] {
   // A bundler that keeps the names of functions wraps those inside this one in calls of `__name`.
   const script = `const __name = (value) => value, binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
-  return [process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)]];
+  return [process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], helperEnvironment()];
 }
 
 /** A self-contained native call, as for {@link windowsBindingHelper}. Self-update runs it in that helper so npm can replace the addon. */
 export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
   if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
-  const result = spawnSync(...windowsBindingHelper(read, args), {
-    timeout: helperMs, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+  const [program, argv, env] = windowsBindingHelper(read, args);
+  const result = spawnSync(program, argv, {
+    timeout: helperMs, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env,
   });
   if (result.error || result.status !== 0) throw new Error("could not read Windows identity through the update helper");
   return JSON.parse(result.stdout) as T;

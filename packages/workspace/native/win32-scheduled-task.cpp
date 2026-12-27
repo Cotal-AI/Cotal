@@ -28,10 +28,12 @@ void need(napi_status status) {
   if (status != napi_ok) throw Failure{ "building the answer", E_FAIL };
 }
 
-// The COM apartment of this thread. Every interface pointer has to be gone before it ends.
+// The COM apartment of this thread. Every interface pointer has to be gone before it ends. Where the thread is in one of the other kind
+// already, that one serves too, and it is not this code's to end.
 struct Apartment {
-  Apartment() { need(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx"); }
-  ~Apartment() { CoUninitialize(); }
+  const HRESULT entered = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  Apartment() { if (entered != RPC_E_CHANGED_MODE) need(entered, "CoInitializeEx"); }
+  ~Apartment() { if (SUCCEEDED(entered)) CoUninitialize(); }
   Apartment(const Apartment &) = delete;
   Apartment &operator=(const Apartment &) = delete;
 };
@@ -221,6 +223,8 @@ extern "C" napi_value cotal_scheduled_task(napi_env env, napi_callback_info info
         napi_get_value_string_utf16(env, arg, nullptr, 0, &length) != napi_ok || length == 0) throw Failure{ "naming the task", E_INVALIDARG };
     std::wstring name(length, L'\0');
     need(napi_get_value_string_utf16(env, arg, reinterpret_cast<char16_t *>(name.data()), length + 1, &length));
+    // A name only. One with a separator would lead into another folder, and Windows would read one only up to its zero character.
+    if (name.find_first_of(L"\\/\0", 0, 3) != std::wstring::npos) throw Failure{ "naming the task", E_INVALIDARG };
     Task task;
     if (read_task(name, task)) return task_value(env, task);
     need(napi_get_undefined(env, &result));

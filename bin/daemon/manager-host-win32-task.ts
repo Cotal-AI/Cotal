@@ -22,7 +22,7 @@ type Instance = { pid: number; invocation: string; session: number };
 
 type Look = "inspect" | "start" | "disable" | "delete";
 type Found = { present?: boolean; failure?: string } & Win32ScheduledTask;
-type Helper = (program: string, args: string[]) => Promise<{ stdout: string }>;
+type Helper = (program: string, args: string[], env?: NodeJS.ProcessEnv) => Promise<{ stdout: string }>;
 
 /** Look at the task and refuse one that isn't registered as this launch wrote it. `start` also needs one that can start, `disable` one that
  *  ended, and `delete` one that ended and can't start again. Without a task of this name there is no answer. */
@@ -45,7 +45,7 @@ export async function managerTask(task: ManagerTask, operation: Look, read: Help
   return found.runs.map(({ pid, id, session }) => ({ pid, invocation: id.replace(/[{}-]/g, "").toLowerCase(), session }));
 }
 
-const helper: Helper = (program, args) => exec(program, args, { windowsHide: true, timeout: 20_000, maxBuffer: 256 * 1024 });
+const helper: Helper = (program, args, env) => exec(program, args, { windowsHide: true, timeout: 20_000, maxBuffer: 256 * 1024, env });
 const schtasks = (operation: string, ...args: string[]) => runManagerTaskHelper(operation, () => helper(system32("schtasks.exe"), args));
 
 export async function registerManagerTask(task: ManagerTask, source: string): Promise<void> {
