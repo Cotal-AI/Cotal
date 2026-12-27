@@ -5464,6 +5464,7 @@ process.stdin.once('data', () => {
         if (process.argv.includes("--setup-no-connectors-repro")) {
           const waiting = setup.doc.result?.steps?.find((step: { step: string }) => step.step === "applications");
           check("3A setup starts the agent host without an agent application", setup.code === 0 && setup.doc.result?.launchReady === false && setup.doc.result?.manager?.state === "answering", setup);
+          check("3A setup starts it once", setup.doc.result?.manager?.restarts === 0, setup.doc.result?.manager);
           check("3A setup connects the agent host and registers no machine service", hostOnly(setup.doc.result), setup);
           const printed = await plainCommand("setup", "--space", ON);
           check("3A the command calls the computer connected and says that no agent can be launched yet", printed.code === 0 && connectedHeading(printed.out) && printed.out.includes("Agents can't be launched on this computer yet"), printed);
