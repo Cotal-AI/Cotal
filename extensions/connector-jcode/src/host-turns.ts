@@ -245,7 +245,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         hostState.driving = false;
         // A command queued while this drive held the session found it busy and waits for this. So does a message
         // that came back after the look into the history: the next drive looks for it.
-        if (agent.queuedCommands > 0 || uncheckedReturn(hostState, agent.peekInbox("automatic"), held)) void drive();
+        if (agent.queuedCommands > 0 || uncheckedReturn(hostState, agent.inboxPreview("automatic"), held)) void drive();
         return;
       }
       if (injection) {

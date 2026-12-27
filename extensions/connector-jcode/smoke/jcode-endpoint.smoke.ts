@@ -127,6 +127,8 @@ function seat(eventsOn = false) {
   const permit = { given: true };
   const jobs: (AgentTurn | AgentCommand)[] = [];
   let inbox: InboxItem[] = [];
+  /** Role requests that are not taken. Only the preview shows them. */
+  let gated: InboxItem[] = [];
   const hostState = {
     client: client as unknown as JcodeClient, sessionId: SESSION, initialized: true, stopping: false, reconnecting: false,
     driving: false, turnActive: false, briefed: false, pendingKickoff: undefined, pendingMentionWake: undefined,
@@ -154,15 +156,17 @@ function seat(eventsOn = false) {
       return "dispatched";
     },
     takeChosen: async (_scope: string, choose: (preview: InboxItem[]) => InboxItem[]) => {
-      const chosen = choose(inbox), { wait } = takes;
+      const chosen = choose([...inbox, ...gated]), { wait } = takes;
       takes.asked++;
       takes.chosen = chosen.map((item) => item.text);
       takes.wait = undefined;
       await wait;
+      inbox.push(...gated.filter((item) => chosen.includes(item)));
+      gated = gated.filter((item) => !chosen.includes(item));
       return chosen;
     },
     peekInbox: () => inbox,
-    inboxPreview: () => inbox,
+    inboxPreview: () => [...inbox, ...gated],
     peekPendingTurns: () => undefined,
     channelBriefing: () => "BRIEFING",
     holdInFlight: () => true,
@@ -210,7 +214,7 @@ function seat(eventsOn = false) {
   const dm = (text: string, id = text) => inbox.push({ id, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, activity, presence, permit, takes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => inbox.map((item) => item.text), items: () => inbox, handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
+  return { client, outcomes, closes, activity, presence, permit, takes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => inbox.map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
 }
 
 console.log("Jcode owner's turn");
@@ -755,7 +759,7 @@ console.log("a message the session holds is not repeated after a failed turn");
   check("and its clean end acknowledges it", s.waiting().length === 0, s.waiting());
   s.stop();
 }
-{
+for (const kind of ["message", "role request"] as const) {
   const s = seat();
   s.dm("the only one");
   void s.drive();
@@ -768,11 +772,12 @@ console.log("a message the session holds is not repeated after a failed turn");
   s.takes.wait = new Promise<void>((resolve) => { taken = resolve; });
   void s.drive();
   await tick();
-  s.items().push(...away);
+  if (kind === "message") s.items().push(...away);
+  else s.untaken(...away);
   taken();
   await tick();
   const next = s.client.sent[1]?.content ?? "";
-  check("a message that comes back alone does not wait in an idle seat", s.client.sent.length === 2 && s.client.historyReads === 1
+  check(`a ${kind} that comes back alone does not wait in an idle seat`, s.client.sent.length === 2 && s.client.historyReads === 1
     && next.includes("The message it was about") && !next.includes("the only one"), { reads: s.client.historyReads, sent: s.client.sent.length, driving: s.hostState.driving });
   s.client.sent[1]?.finish();
   await tick();
