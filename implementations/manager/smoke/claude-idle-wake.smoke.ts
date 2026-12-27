@@ -118,7 +118,7 @@ try {
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
   const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel", "idle-command-pending-unproved-no-channel"];
   const onceNames = observe ? [] : ["idle-command-once-no-channel", "idle-no-channel-once", "idle-command-held-once-no-channel", "idle-command-held-no-channel",
-    "idle-command-held-self-no-channel", "idle-command-held-self-once-no-channel", "idle-command-held-parent-no-channel", "idle-command-held-parent-once-no-channel", "idle-command-held-unproved-no-channel"];
+    "idle-command-held-self-no-channel", "idle-command-held-self-once-no-channel", "idle-command-held-parent-no-channel", "idle-command-held-parent-once-no-channel", "idle-command-held-unproved-no-channel", "idle-command-held-first-no-channel", "idle-command-old-child-no-channel"];
   for (const name of [...names, ...onceNames]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -202,7 +202,7 @@ try {
           `a ${isOnce ? "once" : "standing"} seat stopped while its attached reader is read is not a successful start`);
       }
     } finally { await new Promise<void>((resolve) => attached.server.close(() => resolve())); }
-    type LiveAgent = { name: string; id: string; lifecycleUid: string; spawner?: string; control?: Parameters<typeof controlWakeStatus>[0]; once?: { ref: { goalId: string } } };
+    type LiveAgent = { name: string; id: string; lifecycleUid: string; spawner?: string; terminalizing?: boolean; control?: Parameters<typeof controlWakeStatus>[0]; once?: { ref: { goalId: string } } };
     const liveAgents = (manager as unknown as { agents: Map<string, LiveAgent> }).agents;
     const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
     for (const name of names.filter((item) => item !== "idle-command-late-no-channel" && !item.startsWith("idle-command-pending-")))
@@ -339,7 +339,7 @@ try {
     assert.ok(Date.now() - stoppedAt < 5_000, `the stop ends the start: ${Date.now() - stoppedAt} ms`);
 
     // Every other stop of the seat ends its start too, and says why.
-    const stops = manager as unknown as { managedPrincipal(a: LiveAgent): string; opStopSelf(caller: string, args: Record<string, unknown>): unknown; reapChildrenOf(parent: string): void; awaitHandleExit(handle: unknown): Promise<void> };
+    const stops = manager as unknown as { managedPrincipal(a: LiveAgent): string; opStopSelf(caller: string, args: Record<string, unknown>): unknown; reapChildrenOf(parent: string): void; awaitHandleExit(handle: unknown): Promise<void>; assertGoalWriterEpochCurrent(epoch: number): Promise<void> };
     for (const [by, reason, stop] of [
       ["self", "stopped-itself", (a: LiveAgent) => stops.opStopSelf(stops.managedPrincipal(a), {})],
       ["parent", "parent-left", (a: LiveAgent) => { assert.ok(a.spawner, `${a.name} has a parent`); stops.reapChildrenOf(a.spawner); }],
@@ -363,6 +363,38 @@ try {
     assert.ok(liveAgents.has(unprovedSeat.name), "its name is kept");
     assert.equal((await resultOf(unprovedStart))?.state, "cancelled", "a start whose despawn could not prove the exit still gets its result");
     assert.equal((await despawn(unprovedSeat)).ok, true, "a second despawn proves it");
+
+    // A parent that leaves changes nothing for a start that already ends: by a despawn that waits for the exit, or by its own failed check.
+    const firstStart = await begin("idle-command-held-first-no-channel", {}), firstSeat = await whileAwaited("idle-command-held-first-no-channel");
+    let seen = (): void => {};
+    const exitSeen = new Promise<void>((resolve) => { seen = resolve; });
+    stops.awaitHandleExit = async (handle) => { await exitSeen; return proveExit.call(manager, handle); };
+    try {
+      const despawned = despawn(firstSeat);
+      assert.ok(await until(() => liveAgents.get(firstSeat.name)?.terminalizing === true, 10_000), "the despawn waits for the exit");
+      stops.reapChildrenOf(firstSeat.spawner!);
+      await wait(500);
+      seen();
+      assert.equal((await despawned).ok, true);
+    } finally { seen(); stops.awaitHandleExit = proveExit; }
+    const firstEnded = await resultOf(firstStart);
+    assert.deepEqual([firstEnded?.state, firstEnded?.data], ["cancelled", { cancelledBy: "despawn" }], `a despawned start says so, also when the parent leaves meanwhile: ${JSON.stringify(firstEnded)}`);
+    const currentEpoch = stops.assertGoalWriterEpochCurrent;
+    let leftDuringWrite: string | undefined;
+    stops.assertGoalWriterEpochCurrent = async (epoch) => {
+      const child = liveAgents.get("idle-command-old-child-no-channel");
+      if (leftDuringWrite === undefined && child?.terminalizing && child.spawner) {
+        stops.reapChildrenOf(leftDuringWrite = child.spawner);
+        await wait(500);
+      }
+      return currentEpoch.call(manager, epoch);
+    };
+    try {
+      const failed = await resultOf(await begin("idle-command-old-child-no-channel", {}));
+      assert.ok(leftDuringWrite, "the parent left while the failed check wrote its result");
+      assert.equal(failed?.state, "failed", `a failed start says so, also when the parent leaves meanwhile: ${JSON.stringify(failed)}`);
+      assert.match(failed?.data?.error ?? "", /older than 2\.1\.330/);
+    } finally { stops.assertGoalWriterEpochCurrent = currentEpoch; }
 
     type StatusRow = { name: string; startupNotice?: string; condition?: { source?: string; message?: string }; presenceIdentityVerified?: boolean; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string; commandReaderReason?: string } };
     type Managed = { control?: Parameters<typeof controlWakeStatus>[0]; lifecycleUid: string };

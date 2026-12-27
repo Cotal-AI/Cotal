@@ -479,9 +479,11 @@ export class SeatStop {
       if (child.spawner !== parentId) continue;
       this.reapChildrenOf(this.managedPrincipal(child));
       const cause = { kind: "stopped-reap", parent: parentId } as const;
+      // A child that is already being stopped has its start ended by whoever stops it.
+      const ending = child.terminalizing === true;
       this.stopHandle(child, false, cause);
       this.trackStoppedHandle(child, true, cause, true);
-      void this.cancelAgentGoal(child.name, "terminate", cause);
+      if (!ending) void this.cancelAgentGoal(child.name, "terminate", cause);
     }
   }
 
@@ -679,7 +681,7 @@ export class SeatStop {
    *  the create-only commit loses gracefully and the readiness terminal stands. Fire-and-forget from
    *  the stop (the process teardown is authoritative for the agent; this settles the GOAL honestly).
    *  Cancel rides the stop's own authorization - there is no cancel-by-goalId. The start it ends says
-   *  nothing itself, so every stop of one seat calls this; a stop nobody asked for by name says why. */
+   *  nothing itself, so the first stop of a seat calls this; one nobody asked for by name says why. */
   async cancelAgentGoal(name: string, mode: "graceful" | "terminate", cause: FreeSlotStopCause): Promise<void> {
     const gw = this.parts.goalWriter.goalWriter;
     const ref = this.agentGoals.get(name);

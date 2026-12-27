@@ -112,7 +112,7 @@ send({ method: "notifications/initialized" });
 
 if (commandReader) {
   const commandDir = join(tmpdir(), `cotal-claude-cmd-${process.getuid()}`);
-  const claudeVersion = name === "idle-command-old-no-channel" ? "2.1.329" : "2.1.330";
+  const claudeVersion = name.startsWith("idle-command-old-") ? "2.1.329" : "2.1.330";
   const modVersion = name === "idle-command-mismatch-no-channel" ? "0.0.0-mismatch" : CONNECTOR_VERSION;
   const commandWakes = [];
   const answer = (route, frame) => {
