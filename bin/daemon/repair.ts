@@ -383,8 +383,8 @@ export const connectorSetupFailed = (manager: HostedManager): boolean =>
 function connectorsStep(status: DaemonStatus | undefined): RepairStep {
   if (!status) return unchecked("connectors", "Not checked yet: the background service must be running first.");
   if ((status.managers ?? []).some(manager => restartable(manager, status.account) && connectorSetupFailed(manager)))
-    return { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", change: "Set up the agent app connectors again." };
-  return { step: "connectors", outcome: "ok", found: "The agent app connectors are set up." };
+    return { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the connections to your agent apps on this computer.", change: "Set up the connections to your agent apps again." };
+  return { step: "connectors", outcome: "ok", found: "The connections to your agent apps are set up." };
 }
 
 /** For each plan with a connectors fix: the spaces that stopped on connector setup. Kept out of the plan, so no
@@ -463,9 +463,9 @@ function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean
     && canFinishSpaceWithdrawal(status?.managers?.find(manager => manager.space === space)?.hostingIntent === true, false, false)) candidates.set(space, undefined);
   return [...candidates].map(([space, manager]) => ({
     step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space,
-    found: manager?.registrationCleanup === "pending" ? `Removing ${space} from this computer didn't finish.` : `An old copy of this computer's agent host is still registered in ${space}.`,
+    found: manager?.registrationCleanup === "pending" ? `Removing ${space} from this computer didn't finish.` : `This computer still has an old registration in ${space}.`,
     ...(manager?.hostingIntent === true
-      ? { change: "Remove the old registration and start the agent host again." }
+      ? { change: "Remove the old registration and start the space again." }
       : manager?.registrationCleanup === "pending"
         ? { finishDisconnect: true as const, change: "Finish disconnecting this space from this computer.", disconnected: true as const }
         : { change: "Remove the old registration. This space stays disconnected from this computer.", disconnected: true as const }),
@@ -606,13 +606,13 @@ export function failedCopy(error: unknown, step?: RepairStepName): string {
   if (code === "MOVE_RESTORE_FAILED") return "This app's service didn't start, and the other copy's service didn't start again either, so no background service runs on this computer. This app's service can be set up again.";
   if (code === "MOVE_UNCONFIRMED") return "Cotal couldn't confirm that the other copy's service stopped. Check this computer again.";
   if (code === "HANDOFF_BUSY" || code === "RETAINED_MOVE_RESTORED" || code === "RETAINED_MOVE_UNCONFIRMED" || code === "RETAINED_MOVE_INCOMPLETE") return (error as Error).message;
-  if (code === "SPACE_NOT_STARTED") return "A space's agent host didn't start. If its message names a permission, ask the space owner.";
+  if (code === "SPACE_NOT_STARTED") return "A space didn't start. If its message names a permission, ask the space owner.";
   if (error instanceof StaleCleanupRefusal) return error.reason === "unfinished" ? "Cotal couldn't finish this step." : "Cotal couldn't remove the old registration.";
   if (step === "stale-registration" && code === "MANAGER_UNAVAILABLE") return "Cotal couldn't remove the old registration.";
   if (code === "SERVICE_REGISTRATION_REPAIR") return (error as Error).message;
   if (code === "LIFETIME_RESTORE_UNAVAILABLE") return "Cotal couldn't verify the running background service again. The service and its agents were left running.";
   // The daemon's own refusal of a connector repair carries its code; only a bare lifecycle block is another change.
-  if (step === "connectors" && code !== undefined) return "Cotal couldn't set up the agent app connectors.";
+  if (step === "connectors" && code !== undefined) return "Cotal couldn't set up the connections to your agent apps.";
   if ((error as { code?: unknown } | undefined)?.code === "LIFECYCLE_BLOCKED") return "Another change is running on this computer. Wait for it to finish, then try again.";
   return "Cotal couldn't finish this step.";
 }
@@ -818,7 +818,7 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
     // For one account, the service repairs as one step with its launches: while it runs, that account's launches
     // wait for it and use its result, and other accounts' launches wait, then set up their own connectors.
     await managerViaDaemon(opts, scope ? { op: "connectors-repair", spaces: [...scope.spaces] } : { op: "connectors-repair" });
-    return "The agent app connectors were set up again.";
+    return "The connections to your agent apps were set up again.";
   }
   if (step.step === "stale-registration") {
     const { repair } = await managerViaDaemon(opts, { op: "manager-repair-cleanup", space: step.space!, ...(step.disconnected ? { withdrawnOnly: true as const } : {}) }) as HostedManager & { repair?: StaleCleanupOutcome };

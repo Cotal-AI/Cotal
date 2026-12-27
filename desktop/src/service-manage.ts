@@ -76,7 +76,7 @@ const CONNECTING = {
 
 /** The agents by name, then the spaces that still connect. */
 function named(lines: readonly ServiceLine[], agents: string, connecting: string): Part[] {
-  const of = (kind: ServiceLine["kind"]) => lines.filter(line => line.kind === kind).map(line => kind === "host" ? line.label.replace(/'s agent host$/, "") : line.label);
+  const of = (kind: ServiceLine["kind"]) => lines.filter(line => line.kind === kind).map(line => kind === "host" ? line.label.replace(/'s agent host$/, "") || line.label : line.label);
   return [{ text: agents, items: of("agent") }, { text: connecting, items: of("host") }].filter(part => part.items.length);
 }
 

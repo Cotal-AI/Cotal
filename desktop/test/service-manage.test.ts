@@ -16,6 +16,7 @@ test("a question names what it stops, and says that conversation history can be 
   assert.deepEqual(said("stop", { lines: [host] }), [["These spaces are still connecting, and that stops:", "Acme"]]);
   assert.deepEqual(said("remove", { lines: [writer, host] }).slice(1), [["Running now:", writer.label], ["Still connecting:", "Acme"]]);
   assert.deepEqual(serviceRuns(own({ lines: [host] })), [{ text: "Still connecting:", items: ["Acme"] }], "it doesn't say that no agents run while a space connects");
+  assert.deepEqual(serviceRuns(own({ lines: [{ ...host, label: "'s agent host" }] })), [{ text: "Still connecting:", items: ["'s agent host"] }], "a space without a name still has a line of its own");
   assert.deepEqual(serviceRuns(own({ lines: [host], heldAgents: { state: "unknown" } })).at(-1), { text: "Cotal couldn\u2019t check whether other agents are running." });
 });
 

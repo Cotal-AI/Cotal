@@ -31,8 +31,8 @@ await cell("a space stopped on connector setup gets a connectors step before the
   assert.ok(connectors, "the plan has a connectors step");
   assert.equal(connectors.outcome, "fix");
   assert.equal(connectors.consent, undefined, "it stops nothing, so it asks nothing");
-  assert.equal(connectors.found, "Cotal couldn't set up the agent app connectors on this computer.");
-  assert.equal(connectors.change, "Set up the agent app connectors again.");
+  assert.equal(connectors.found, "Cotal couldn't set up the connections to your agent apps on this computer.");
+  assert.equal(connectors.change, "Set up the connections to your agent apps again.");
   assert.ok(names.indexOf("connectors") < names.indexOf("spaces"), "connectors are set up before the space starts");
   assert.deepEqual(plan.steps.find(step => step.step === "spaces")!.spaces, ["team"], "the spaces step starts 1 space, the stopped one");
   assert.equal(plan.steps.filter(step => step.outcome === "fix").length, 2, "2 fix steps: connectors, then spaces");
@@ -83,7 +83,7 @@ await cell("a connector repair that fails stops the run, says so plainly and kee
   const done = await runSteps(plan.steps, async (step: RepairStep) => { if (step.step === "connectors") throw daemonRefusal; starts++; return "started"; });
   const connectors = done.find(step => step.step === "connectors")!;
   assert.equal(starts, 0, "the space is not started on connectors that failed");
-  assert.equal(connectors.failed, "Cotal couldn't set up the agent app connectors.");
+  assert.equal(connectors.failed, "Cotal couldn't set up the connections to your agent apps.");
   assert.match(connectors.detail ?? "", /npm is not on PATH/, "the cause is kept");
 });
 

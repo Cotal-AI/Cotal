@@ -43,7 +43,7 @@ const portrait = { availability: "running", version: "0.230.0", location: "/Appl
 const unread = { service: { code: "OPERATION_FAILED", message: "no" } };
 const lost = { "agent-app-install": { code: "DAEMON_LOST", message: "The background service ended." } };
 const step = (name, space, consent, found, change) => ({ step: name, outcome: "fix", space, consent, found, change });
-const oldRegistration = space => step("stale-registration", space, "remove-old-registration", `An old copy of this computer's agent host is still registered in ${space}.`, "Remove the old registration and start the agent host again.");
+const oldRegistration = space => step("stale-registration", space, "remove-old-registration", `This computer still has an old registration in ${space}.`, "Remove the old registration and start the space again.");
 const newRegistration = space => step("service-registration", space, "replace-service-registration", `This computer needs a new registration in ${space}.`, "Close the old request and send a new one. The space owner will be asked to approve this computer again.");
 const plan = (...all) => ({ "repair-plan": { digest: "1".repeat(64), steps: all } });
 const prompt = { event: "login-prompt", prompt: { verificationUriComplete: "https://cotal.cloud/device?user_code=WDJB-MJHT", userCode: "WDJB-MJHT", expiresAt: new Date(Date.now() + 580_000).toISOString() } };
