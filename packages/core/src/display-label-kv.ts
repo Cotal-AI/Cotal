@@ -142,7 +142,7 @@ export async function inspectDisplayLabelPurge(store: Store, space: string, chan
   return before;
 }
 
-/** Record an empty generation even if a known channel has never carried labels. */
+/** Record an empty generation even if a known channel has never carried labels. With `existingOnly` a missing row stays missing. Answers whether a row was written. */
 export async function clearDisplayLabels(store: Store, space: string, channel: string, existingOnly: boolean,
   principal?: Extract<DisplayLabelRecord["audit"], { operation: "purge" }>["principal"], beforeWrite?: () => Promise<void>): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
