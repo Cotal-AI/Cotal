@@ -198,6 +198,63 @@ try {
     ok("spaces that keep starting don't hold that up for ever");
   }
 
+  {
+    // A start that failed holds its space for 30 seconds, and all of this happens within them.
+    const starts: { space: string; end: (state: string) => void }[] = [], lines: string[] = [], states = new Map<string, string>();
+    const of = (space: string) => ({ space, state: states.get(space) ?? "stopped", restarts: 0 });
+    const spaces = createAccountReconciler(home, services as never, {
+      status: of, refresh: async (space: string) => of(space), startupFailure: () => undefined, hasLiveChild: () => false, disconnect: async () => ({}),
+      start: (space: string, begun?: () => void) => new Promise(done => { starts.push({ space, end: state => { states.set(space, state); done(of(space)); } }); begun?.(); }),
+    } as never, undefined, () => {}, line => { lines.push(line); });
+    const says = (space: string) => spaces.view().find(item => item.space === space)?.lastRefusal;
+    const begun = async (count: number) => { assert.ok(await until(() => starts.length === count), `${starts.length} starts instead of ${count}`); };
+
+    changes.set("comes", 1);
+    await apply(spaces, 40, "comes");
+    await begun(1);
+    starts[0]!.end("stopped");
+    await spaces.settled();
+    assert.deepEqual([says("comes"), lines.length], ["Manager is not answering", 1]);
+    changes.set("comes", 41);
+    await apply(spaces, 41, "comes");
+    await begun(2);
+    const { registration: _, ...gone } = row("comes");
+    await spaces.apply(account as never, { v: 1, account, spaces: [{ ...gone, unavailable: "maintenance" }] } as never, 42, { [gone.id]: 42 });
+    assert.deepEqual([says("comes"), lines.length], ["account space is currently unavailable", 2], "the newer list is looked at while the start for the older one is under way");
+    starts[1]!.end("stopped");
+    await spaces.settled();
+    assert.deepEqual([says("comes"), lines.length, starts.length], ["account space is currently unavailable", 2, 2]);
+    ok("a list that takes a space back during its second start counts at once, also soon after a first failure");
+
+    await apply(spaces, 43, "left");
+    await begun(3);
+    spaces.retainAccounts([]);
+    starts[2]!.end("stopped");
+    await spaces.settled();
+    assert.deepEqual([says("left"), lines.length], [undefined, 2]);
+    ok("a start says nothing about a space whose account is gone since");
+
+    spaces.retainAccounts([account.ownerKey]);
+    await apply(spaces, 44, "handed");
+    await begun(4);
+    const other = { ...account, sub: "other", ownerKey: createHash("sha256").update(`${origin}\0other`).digest("hex") };
+    await spaces.apply(other as never, { v: 1, account: other, spaces: [row("handed")] } as never, 44, { "id-handed": 44 });
+    spaces.retainAccounts([other.ownerKey]);
+    // The new holder counts here from then on, also when it can't be saved.
+    const file = join(home, "daemon", "account-spaces.json");
+    rmSync(file); mkdirSync(file);
+    await assert.rejects(spaces.transfer("handed", other as never, idpUrl, new AbortController().signal));
+    rmSync(file, { recursive: true });
+    assert.equal(spaces.ownerForSpace("handed"), other.ownerKey);
+    spaces.retainAccounts([account.ownerKey, other.ownerKey]);
+    await apply(spaces, 45, "handed");
+    const held = says("handed");
+    starts[3]!.end("stopped");
+    await spaces.settled();
+    assert.deepEqual([says("handed"), lines.length, starts.length], [held, 2, 4]);
+    ok("neither about one that was moved to another account, although saving that failed");
+  }
+
   real = createHostedManagers(home);
   const managers = real, reconciler = createAccountReconciler(home, services as never, managers);
   const connecting = apply(reconciler, 2, "stuck");
