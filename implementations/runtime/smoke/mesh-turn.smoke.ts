@@ -1407,6 +1407,29 @@ if (!placedHostOnly) {
   await wait(1_500);
   c("20 a checkpoint's relay is submitted once when the Manager serves again, and the cancelled turn never",
     !early && told === "told" && at() - before === 1 && turnInvokes.at(-1)?.goalId === token("Q20e"), JSON.stringify({ early, told, invokes: at() - before }));
+  // Three handlers that have never asked for the command, whose second describe is under way when their step is
+  // cancelled or due.
+  const cold = async (tag: string) => { const h = mk(`tn-${tag}`); return { h, seat: (await spawnSeat(h, tag))!, step: stepCtx(token(`${tag}t`)) }; };
+  const [turned, told2, due] = [await cold("Q20f"), await cold("Q20g"), await cold("Q20h")];
+  await serving.stop(); await nc.flush();
+  const sentBefore = at(), begun = Date.now();
+  const relayOf = ({ h, seat: { agent }, step: { ctx } }: typeof due) => {
+    const [n, u] = agent.split("#"), a = allocations.find((x) => x.uid === u)!;
+    return safe((h as unknown as { relayToSeat(...args: unknown[]): Promise<void> }).relayToSeat({ name: n, uid: u, owner: a.owner, actor: a.actor },
+      (ctx as { requestId: string }).requestId, "{}", begun + 13_000, "checkpoint", "cold", (ctx as { signal: unknown }).signal)).then((v) => ({ v, ms: Date.now() - begun }));
+  };
+  const ends = Promise.all([safe(turned.h.turn({ agent: turned.seat, deadline: "5m" }, turned.step.ctx)), relayOf(told2), relayOf(due)]);
+  await wait(11_800);
+  turned.step.cancel("the race was lost");
+  told2.step.cancel("the race was lost");
+  await wait(1_900);
+  serving = open(); await nc.flush();
+  const [lost, lostRelay, dueRelay] = await withDeadline(ends, 20_000, "the cold steps") ?? [];
+  c("20 a step cancelled while it looks for its Manager's commands sends nothing when the Manager answers, and ends as cancelled",
+    (lost as { name?: string })?.name === "Cancelled" && at() === sentBefore, JSON.stringify({ lost, invokes: at() - sentBefore }));
+  c("20 one cancelled during its last try ends as cancelled too", (lostRelay?.v as { name?: string })?.name === "Cancelled", JSON.stringify(lostRelay));
+  c("20 a relay's second look for the commands ends with the checkpoint's own deadline",
+    (dueRelay?.v as { code?: string })?.code === "deadline-exceeded" && dueRelay!.ms >= 12_000 && dueRelay!.ms <= 13_600, JSON.stringify(dueRelay));
   await serving.stop();
 }
 
@@ -1449,7 +1472,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 18 : 116;
+const EXPECTED_CELLS = placedHostOnly ? 18 : 119;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

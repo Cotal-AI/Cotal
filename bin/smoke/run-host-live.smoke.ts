@@ -812,6 +812,7 @@ try {
       const upstream = connectSocket(port, "127.0.0.1");
       let tail = "";
       let jwt: string | undefined;
+      let refused = false;
       for (const s of [client, upstream]) {
         sockets.add(s);
         s.on("error", () => s.destroy());
@@ -822,8 +823,11 @@ try {
         const data = tail + bytes.toString("latin1");
         jwt ??= /(?:^|\r\n)CONNECT [^\r\n]*"jwt":"([^"]+)"/.exec(data)?.[1];
         tail = data.slice(jwt ? -512 : -16_384);
+        if (refused) return;
         if (refusals !== undefined) {
-          if (jwt !== undefined) refusals.set(jwt, (refusals.get(jwt) ?? 0) + 1);
+          if (jwt === undefined) return;
+          refused = true;
+          refusals.set(jwt, (refusals.get(jwt) ?? 0) + 1);
           upstream.unpipe(client);
           client.end("-ERR 'Authorization Violation'\r\n");
           return;

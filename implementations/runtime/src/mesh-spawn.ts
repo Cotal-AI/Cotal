@@ -410,13 +410,13 @@ export class MeshSpawn {
         // resolve recorded and cannot drift under a re-resolve. A spawn naming no cwd has nothing
         // to resolve and skips both the invoke and the bind, so its behaviour is unchanged.
         let resolution = readCwdResolution(recorded?.resolution);
-        const served = { own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal };
+        const served = { own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() };
         // PERSIST BEFORE SUBMITTING, as the resolution below is: the definition a resume submits is
         // the one this bind recorded.
         if (inline !== undefined && recordedInline === undefined) await ctx.bind({ inline });
         try {
           const command = req.cwd !== undefined && resolution === undefined ? "resolve-cwd" : "spawn";
-          const service = await whenServed(() => this.manager(command, req.placement?.instanceId), served);
+          const service = await whenServed((limitMs) => this.manager(command, req.placement?.instanceId, limitMs), served);
           if (req.cwd !== undefined && resolution === undefined) {
             // `req.placement` is guaranteed here: a cwd without one refused at the affinity gate above.
             resolution = await this.resolveCwd(req, service, req.cwd, req.placement?.instanceId ?? "", ctx.signal);
@@ -425,7 +425,7 @@ export class MeshSpawn {
             // a launched seat whose directory no record names.
             await ctx.bind({ ...(inline !== undefined ? { inline } : {}), resolution });
           }
-          const spawnService = service.commands.has("spawn") ? service : await whenServed(() => this.manager("spawn", req.placement?.instanceId), served);
+          const spawnService = service.commands.has("spawn") ? service : await whenServed((limitMs) => this.manager("spawn", req.placement?.instanceId, limitMs), served);
           if (command === "resolve-cwd" && ctx.signal.cancelled)
             throw new Cancelled(ctx.signal.reason ?? "cancelled");
           reply = await whenServed(() => this.invokeManager(spawnService, "spawn",

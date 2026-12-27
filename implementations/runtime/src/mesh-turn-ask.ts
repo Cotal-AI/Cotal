@@ -220,7 +220,7 @@ export class TurnAsk {
             id: goalId,
             deadlineMs: TURN_ACCEPT_DEADLINE_MS,
             target: { mode: "owner", owner, actor, lifecycleUid: uid },
-          }), { own: this.binding.instanceId, host, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal });
+          }), { own: this.binding.instanceId, host, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() });
 
       let reply: EpAttributedReply | undefined;
       try {
