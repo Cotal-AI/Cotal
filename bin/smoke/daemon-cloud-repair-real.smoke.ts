@@ -54,7 +54,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { assertSmokeSandboxDown, killAndAwaitExit, recordSmokeSandbox, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
@@ -82,13 +82,15 @@ for (const dir of [home, config, native, runtime]) mkdirSync(dir, { recursive: t
 process.env.HOME = home;
 process.env.XDG_CONFIG_HOME = config;
 process.env.COTAL_HOME = join(root, "cotal");
+const systemctl = (process.env.PATH ?? "").split(delimiter).map(folder => join(folder, "systemctl")).find(file => existsSync(file)) ?? skipSuite("daemon cloud repair (real state): systemctl required");
 process.env.PATH = `${native}:${process.env.PATH}`;
 // The daemon home is its own folder, apart from the Cotal home, as `--daemon-home` requires.
 const machineHome = join(root, "daemon-home");
 mkdirSync(machineHome, { mode: 0o700 });
 const effects = join(root, "effects");
-// The recording supervisor: it answers the unit directory read and records every other call.
-writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nconst fs=require('fs');const a=process.argv.slice(2).join(' ');if(a==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});process.exit(0)}fs.appendFileSync(${JSON.stringify(effects)},a+'\\n');process.exit(0)\n`, { mode: 0o700 });
+// The recording supervisor: it answers the unit directory read and records every other call. The hosted Managers run in real units,
+// so what is asked about one of those goes to the real supervisor.
+writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nconst fs=require('fs');const a=process.argv.slice(2).join(' ');if(a==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});process.exit(0)}if(/ cotal-manager-[a-z0-9-]+\\.service$/.test(a))process.exit(require('child_process').spawnSync(${JSON.stringify(systemctl)},process.argv.slice(2),{stdio:'inherit'}).status??1);fs.appendFileSync(${JSON.stringify(effects)},a+'\\n');process.exit(0)\n`, { mode: 0o700 });
 writeFileSync(join(native, "loginctl"), `#!${process.execPath}\nconsole.log('Linger=yes')\n`, { mode: 0o700 });
 const nativeCalls = () => existsSync(effects) ? readFileSync(effects, "utf8").split("\n").filter(Boolean).length : 0;
 
@@ -209,8 +211,16 @@ const failures: string[] = [];
 let passed = 0;
 async function cell(name: string, body: () => Promise<void>) {
   if (onlyCell && !name.startsWith(`${onlyCell} `)) return;
+  const was = Date.now();
   try { await body(); passed++; console.log(`PASS ${name}`); }
   catch (error) { failures.push(name); console.log(`FAIL ${name}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`); }
+  look(`${name.slice(0, 3)} after ${Math.round((Date.now() - was) / 1000)} s`);
+}
+function look(when: string) {
+  const folders = ["team", "team-second", "other", "third"].map(space => { const dir = join(machineHome, "daemon", spaceSegment(space)); return `${space}: ${existsSync(dir) ? readdirSync(dir).filter(file => file.startsWith("manager-unit")).join(" ") : "-"}`; });
+  const shows = existsSync(effects) ? readFileSync(effects, "utf8").split("\n").filter(line => line.includes("cotal-manager-")).length : 0;
+  const units = spawnSync("/usr/bin/systemctl", ["--user", "list-units", "cotal-manager-*", "--all", "--no-legend", "--plain"], { encoding: "utf8" }).stdout.trim().split("\n").map(line => line.split(/ +/).slice(0, 4).join(" ")).join("; ");
+  console.log(`  FAIL-LOOK ${when} | ${folders.join(", ")} | asked the stand-in about a Manager ${shows} times | real units: ${units}`);
 }
 try {
   await until(() => accounts.a.gets > 0 && accounts.b.gets > 0, "both accounts polled");
@@ -598,4 +608,4 @@ try {
   for (const server of servers) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 }
 console.log(`${passed} of ${passed + failures.length} cells passed${failures.length ? `; failed: ${failures.join(", ")}` : ""}. Fixture kept at ${root}`);
-if (failures.length) process.exit(1);
+console.log("FAIL on purpose, so that the runner prints this log"); process.exit(1);
