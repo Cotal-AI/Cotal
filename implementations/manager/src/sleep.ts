@@ -22,7 +22,7 @@ import {
   retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, sha256File, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
-import { launchEvidence, originalProcessGroup, processHost, processHostRefusal, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal } from "./runtime/stopped-processes.js";
+import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal } from "./runtime/stopped-processes.js";
 import { trackHeadlessGroup, UnverifiedHeadlessGroup } from "./runtime/headless-group-stop.js";
 import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
 import { ChangedRetainedAuthority } from "./preserved-resume.js";
@@ -1168,8 +1168,10 @@ function interruptedExecution(record: AsleepSeatRecord, confirmedExit = false): 
  *  the one that only started the agent, so its end does not prove the end of the run. */
 function interruptedWakeState(record: AsleepSeatRecord): "ended" | "starter-ended" | "unknown" {
   const { wakeProcess: identity, wakeBoot, wakeHost } = record;
-  if (stoppedOnEarlierBoot({ boot: identity?.boot ?? wakeBoot, host: identity?.host ?? wakeHost })) return "ended";
-  if (processHostRefusal({ host: identity?.host ?? wakeHost })) return "unknown";
+  const host = identity?.host ?? wakeHost;
+  if (stoppedOnEarlierBoot({ boot: identity?.boot ?? wakeBoot, host })) return "ended";
+  // As in recoverStoppedLaunch: a process number of an unnamed computer proves nothing.
+  if (host === undefined || host !== processHost()) return "unknown";
   if (identity?.boot?.toLowerCase() !== bootIdentity()?.toLowerCase() || !identity?.boot || identity.pid === undefined || identity.start === undefined) return "unknown";
   if (record.stopped && stoppedProcessRefusal(identity)) return "unknown";
   if (!recordedProcessExited({ pid: identity.pid, start: identity.start })) return "unknown";

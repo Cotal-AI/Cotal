@@ -597,7 +597,7 @@ export class TurnRelay {
   private async completeTurn(key: string, p: PendingTurn, status: string, to?: string, yieldNote?: string): Promise<{ goalId: string; state: string }> {
     const gw = this.goalWriter;
     if (!gw) throw new EpEnvelopeError("unavailable", "the manager goal-writer connection is not standing (SPEC 13.6)");
-    if (p.seatDiedAt !== undefined) throw new EpEnvelopeError("failed-precondition", `turn "${p.goalId}" cannot yield after its process stopped`);
+    if (p.seatDiedAt !== undefined) throw new EpEnvelopeError("expired", `turn "${p.goalId}" cannot yield after its process stopped`);
     await this.claimTurnHold(p);
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);

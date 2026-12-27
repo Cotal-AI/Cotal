@@ -48,10 +48,14 @@ export function gatewayProcess(pid: number): GatewayProcess {
   return { ...pin(pid), group: pin(group) };
 }
 
-/** The live members of a terminal's process group, without what this launcher itself runs to read them. */
-export function terminalGroup(group: number): Set<number> {
+/** The live members of a terminal's process group, each with its start, so that a reused number is another process.
+ *  This launcher's own direct children are left out: uv is checked by itself, and the others read this list. */
+export function terminalGroup(group: number): Set<string> {
   const rows = systemRead("/bin/ps", ["-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="]).split("\n").map((line) => line.trim().split(/\s+/));
-  return new Set(rows.filter(([, parent, pgid, state]) => Number(pgid) === group && Number(parent) !== process.pid && !state?.startsWith("Z")).map(([pid]) => Number(pid)));
+  if (!rows.every(([pid, parent, pgid, state]) => [pid, parent, pgid].every((value) => /^-?\d+$/.test(value ?? "")) && state))
+    throw new Error("Hermes could not read the terminal's process group");
+  return new Set(rows.filter(([, parent, pgid, state]) => Number(pgid) === group && Number(parent) !== process.pid && !state!.startsWith("Z"))
+    .map(([pid]) => `${pid} ${startToken(Number(pid)) ?? ""}`));
 }
 
 export function gatewayParentAlive(entry: ProcessPin): boolean {

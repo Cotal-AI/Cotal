@@ -13,7 +13,7 @@ import { startBridgeServer } from "../src/bridge.js";
 import { hermesCommands } from "../src/commands.js";
 import { hermesConnector } from "../src/extension.js";
 import { profileControl } from "../src/profile-control.js";
-import { profileHost, recordedGatewayExited } from "../src/profile-process.js";
+import { profileHost, recordedGatewayExited, terminalGroup } from "../src/profile-process.js";
 import { durableHermesHome } from "../src/seat-home.js";
 import { openBridge } from "./bridge-open.js";
 
@@ -212,6 +212,8 @@ async function orphanedGatewaySmoke(base: LaunchOpts, onStop = false): Promise<v
       return JSON.parse(text).process?.group?.pid === group ? text : undefined;
     });
     record = JSON.parse(saved);
+    const uv = record!.process as { pid: number; start: string };
+    if (onStop) check("a process of the terminal is known by its number and its start", terminalGroup(group).has(`${uv.pid} ${uv.start}`));
     writeFileSync(join(home, onStop ? "start-on-stop" : "exit-uv"), "");
     if (onStop) running.child.kill("SIGTERM");
     await until(() => running.child.exitCode ?? undefined);

@@ -823,7 +823,7 @@ function interruptOrdinaryWake(root: string, entry: AsleepSeatEntry, wakeProcess
   writeAsleepSeatRecord(root, entry.record);
 }
 
-/** Only an earlier boot of the same computer proves that the process of an interrupted wake is gone. */
+/** Only the computer that recorded the process of an interrupted wake can prove that it is gone. */
 async function checkInterruptedOrdinaryWake(manager: TestManager, root: string): Promise<void> {
   const name = "interrupted-ordinary-wake";
   const first = await start(manager, root, name);
@@ -835,7 +835,7 @@ async function checkInterruptedOrdinaryWake(manager: TestManager, root: string):
   const boot = bootIdentity()!, earlier = differentBoot(boot), host = processHost();
   assert.ok(host);
   const starter = { pid: first.pid, start: "1" };
-  const unproved = [{ ...starter, boot, host: "0".repeat(64) }, { ...starter, boot: earlier }, { ...starter, boot: earlier, host: "0".repeat(64) },
+  const unproved = [{ ...starter, boot }, { ...starter, boot, host: "0".repeat(64) }, { ...starter, boot: earlier }, { ...starter, boot: earlier, host: "0".repeat(64) },
     ...(process.platform === "win32" ? [{ ...starter, boot: String(Number(boot) + 1), host }] : [])];
   for (const wakeProcess of unproved) {
     interruptOrdinaryWake(root, entry, wakeProcess);

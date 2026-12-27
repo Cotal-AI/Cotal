@@ -692,7 +692,7 @@ function runUnixGateway(childEnv: NodeJS.ProcessEnv, sidecar: ReturnType<typeof 
 
 async function drainProfileGateway(parent: GatewayProcess, terminate: () => void): Promise<void> {
   // Snapshot before uv receives SIGTERM and can leave the gateway reparented.
-  let children: ReturnType<typeof gatewayChildren>, before: Set<number>;
+  let children: ReturnType<typeof gatewayChildren>, before: Set<string>;
   try {
     before = terminalGroup(parent.group.pid);
     if (!gatewayParentAlive(parent)) throw new Error("the recorded gateway launcher could not be verified before reading its process tree");
@@ -701,7 +701,7 @@ async function drainProfileGateway(parent: GatewayProcess, terminate: () => void
   } finally { terminate(); }
   // uv can still start the gateway after this read, and then exit before it. The gateway stays in the terminal's group.
   const gone = () => {
-    try { return gatewayChildrenGone(children) && [...terminalGroup(parent.group.pid)].every((pid) => before.has(pid)); }
+    try { return gatewayChildrenGone(children) && [...terminalGroup(parent.group.pid)].every((member) => before.has(member)); }
     catch { return false; }
   };
   const wait = async (ms: number) => {
