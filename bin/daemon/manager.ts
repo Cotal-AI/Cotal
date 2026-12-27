@@ -1349,7 +1349,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         disconnect: target => this.disconnect(target), refusalFile, start, notify, schedule });
     },
     async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<SkippedRegistration | undefined> {
-      await attachingUnits;
+      if (attachingUnits) await attachingUnits;
       if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The retained Manager could not be verified; its registration and hosting intent were kept", "The background service kept the Manager registration.");
       // A crash during child shutdown must not restore a withdrawn hosting intent.
       const intent = daemonManagerIntentFile(space, home);

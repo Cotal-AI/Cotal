@@ -630,13 +630,15 @@ async function stops(fixture: string, peerFile: string): Promise<void> {
   await listening.start(fixture);
   const signals = () => listening.effects().filter((e) => e.kind === "stop-signal").length;
   await supervisor.hold(listening);
-  const asked = supervisor.keepOpen(listening, frameFor("stop"), 2_000);
+  // The peer holds the connection for 5 s, so a signal within 3 s didn't come from its close.
+  const asked = supervisor.keepOpen(listening, frameFor("stop"), 5_000);
   await wait(500);
   const early = signals();
+  const whileOpen = await until(() => signals() === 1, 2_500);
   await asked;
   await wait(400);
   check("S2 a stop from a peer that keeps its connection open reaches the Manager after a second, and not again when the connection closes",
-    early === 0 && signals() === 1, { early, signals: signals() });
+    early === 0 && whileOpen && signals() === 1, { early, whileOpen, signals: signals() });
   await supervisor.exit();
 }
 
