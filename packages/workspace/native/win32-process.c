@@ -180,6 +180,55 @@ static napi_value process_rows(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// When a process was born, from the list that Windows shows to every account. It opens no process. FALSE when the list
+// can't be read or has no process with this number and this parent.
+static BOOL listed_birth(DWORD pid, DWORD parent, FILETIME *birth) {
+  typedef LONG (NTAPI *query_system_fn)(ULONG, PVOID, ULONG, PULONG);
+  // SYSTEM_PROCESS_INFORMATION up to the parent's number. winternl.h shows the times as reserved bytes only.
+  typedef struct {
+    ULONG next, threads;
+    ULONGLONG private_set;
+    ULONG hard_faults, most_threads;
+    ULONGLONG cycles;
+    LARGE_INTEGER born, user, kernel;
+    USHORT name_length, name_capacity;
+    PWSTR name;
+    LONG priority;
+    HANDLE pid, parent;
+  } listed_process;
+  HMODULE library = GetModuleHandleW(L"ntdll.dll");
+  query_system_fn query = NULL;
+  FARPROC address = library == NULL ? NULL : GetProcAddress(library, "NtQuerySystemInformation");
+  if (address != NULL && sizeof(query) == sizeof(address)) memcpy(&query, &address, sizeof(query));
+  if (query == NULL) return FALSE;
+  ULONG capacity = 1u << 20, returned = 0;
+  for (int attempt = 0; attempt < 4; attempt++) {
+    BYTE *list = HeapAlloc(GetProcessHeap(), 0, capacity);
+    if (list == NULL) return FALSE;
+    LONG status = query(5, list, capacity, &returned);
+    if (status >= 0) {
+      BOOL found = FALSE;
+      for (ULONG at = 0; !found && returned >= sizeof(listed_process) && at <= returned - sizeof(listed_process);) {
+        listed_process row;
+        memcpy(&row, list + at, sizeof(row));
+        if ((DWORD)(ULONG_PTR)row.pid == pid && (DWORD)(ULONG_PTR)row.parent == parent) {
+          birth->dwLowDateTime = row.born.LowPart; birth->dwHighDateTime = (DWORD)row.born.HighPart;
+          found = TRUE;
+        }
+        if (row.next == 0 || row.next > returned - at) break;
+        at += row.next;
+      }
+      HeapFree(GetProcessHeap(), 0, list);
+      return found;
+    }
+    HeapFree(GetProcessHeap(), 0, list);
+    // STATUS_INFO_LENGTH_MISMATCH: it names the size it needs now, and more programs can start before the next try.
+    if (status != (LONG)0xC0000004 || returned > (64u << 20)) return FALSE;
+    capacity = returned + (256u << 10);
+  }
+  return FALSE;
+}
+
 // Snapshot only the subtree that exists now. Retained handles keep these kernel
 // objects alive across PID reuse. Parent creation order rejects stale ancestry.
 static napi_value process_tree(napi_env env, napi_callback_info info) {
@@ -220,11 +269,16 @@ static napi_value process_tree(napi_env env, napi_callback_info info) {
         if (members[i].pid == entry.th32ParentProcessID) parent = i;
       }
       if (known || parent == count) continue;
+      FILETIME child_birth;
       HANDLE query = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
       if (query == NULL) {
-        error = "OpenProcess tree descendant"; goto done;
+        code = GetLastError();
+        // A process of the system keeps naming the one that started it, also after that number went to a member of this tree.
+        // Being older than that member, it doesn't belong to the tree. Any other one that can't be opened may.
+        if (code == ERROR_ACCESS_DENIED && listed_birth(entry.th32ProcessID, entry.th32ParentProcessID, &child_birth) &&
+            CompareFileTime(&child_birth, &members[parent].birth) < 0) continue;
+        SetLastError(code); error = "OpenProcess tree descendant"; goto done;
       }
-      FILETIME child_birth;
       if (!GetProcessTimes(query, &child_birth, &exited, &kernel, &user)) { code = GetLastError(); CloseHandle(query); SetLastError(code); error = "GetProcessTimes tree descendant"; goto done; }
       if (CompareFileTime(&child_birth, &members[parent].birth) < 0) { CloseHandle(query); continue; }
       DWORD parent_wait = WaitForSingleObject(members[parent].handle, 0);
