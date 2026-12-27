@@ -1,10 +1,19 @@
-import { assertValidChannel, oneLine, resolveReadAcl } from "@cotal-ai/core";
+import { assertSubscribeWithin, assertValidChannel, oneLine, resolveReadAcl } from "@cotal-ai/core";
 import { CommandFailure, parseCommaList } from "@cotal-ai/workspace";
 import { shellWord } from "./endpoint-errors.js";
 
-export function spawnReadAcl(subscribe: string[], allowed: string[] | undefined, remedy = "omit the conflicting channel override or choose subscriptions within the effective allowSubscribe list"): string[] {
+const readAclRemedy = "omit the conflicting channel override or choose subscriptions within the effective allowSubscribe list";
+
+export function spawnReadAcl(subscribe: string[], allowed: string[] | undefined, remedy = readAclRemedy): string[] {
   try { return resolveReadAcl(subscribe, allowed); }
   catch (error) { throw new CommandFailure("refused", "USAGE_INVALID", oneLine((error as Error).message), { remedy, selfContained: true }); }
+}
+
+export function checkStarterReadOverride(subscribe: string[], allowed: string[]): void {
+  try {
+    assertSubscribeWithin(subscribe, allowed);
+  }
+  catch (error) { throw new CommandFailure("refused", "USAGE_INVALID", oneLine((error as Error).message), { remedy: readAclRemedy, selfContained: true }); }
 }
 
 /** Validate the declared entries. A stripped channel is only a suggestion, never a grant. */

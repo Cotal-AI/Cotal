@@ -270,8 +270,9 @@ export async function mint(args: ParsedArgs): Promise<void> {
       // A flag wins, then the grants of the --identity credential, then the persona.
       const readFlag = parseCommaList(values["allow-subscribe"]);
       subscribe = readFlag === undefined && carried ? undefined : definition?.subscribe;
-      allowSubscribe = readFlag === undefined && carried ? carried.read : resolveReadAcl(subscribe ?? [], readFlag ?? definition?.allowSubscribe);
-      allowPublish = parseCommaList(values["allow-publish"]) ?? carried?.post ?? definition?.allowPublish;
+      const operatorDefault = definition?.channelAccess === "starter" ? [">"] : undefined;
+      allowSubscribe = readFlag === undefined && carried ? carried.read : resolveReadAcl(subscribe ?? [], readFlag ?? definition?.allowSubscribe ?? operatorDefault);
+      allowPublish = parseCommaList(values["allow-publish"]) ?? carried?.post ?? definition?.allowPublish ?? operatorDefault;
       role = values.role ?? (carried ? carried.role ?? undefined : definition?.role);
       if (values.role === undefined && !carried && role !== undefined) {
         try { assertValidRole(role); }

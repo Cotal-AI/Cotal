@@ -206,6 +206,7 @@ cotal spawn --harness claude
 ```
 
 A bare spawn runs the default persona directly in this terminal.
+It starts without joining channels. [Channel permissions](channels-and-permissions.mdx) depend on the space and the starter's grant.
 Use `--on <instance>` for a managed launch with attachment when that runtime streams a terminal.
 Setup creates `.cotal/agents/default.md`, not a `dave` persona.
 Before running the detached example, create `.cotal/agents/dave.md` in the manager's project folder with these contents:

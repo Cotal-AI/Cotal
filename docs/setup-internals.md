@@ -106,14 +106,10 @@ and keep stdout for the result. The old `--auth` and `--open` flags are gone, an
 
 ### The default persona starts with no subscriptions
 
-The seeded `default` persona has an empty active `subscribe` set and wildcard `allowSubscribe` and
-`allowPublish` ACLs. A fresh agent receives no channel traffic until it joins a channel. It can join,
-create, read, and post to channels on demand. The guided demo personas keep their existing `welcome`
-read and post scope.
+The seeded `default` persona has `subscribe: []` and `channelAccess: starter`. It receives no channel traffic until it joins a channel.
+On a mesh with sign-in, its launcher uses the starter's channel grant. Open and fixed-credential operator launches keep wildcard read and post access. The guided demo personas keep their `welcome` read and post scope.
 
-Repeat setup replaces the prior default template only when its bytes still match the shipped legacy
-body with `allowPublish: []`. Any user edit makes the file ineligible, and setup leaves it
-byte-identical.
+Repeat setup replaces either older shipped default only when its bytes still match. Any user edit keeps the file as written.
 
 With `--demo`, setup also writes two experts, david (the engineer) and sven (the guide), and the
 operator's own driving session, `me`. `me` is the persona that `cotal spawn me` drives.

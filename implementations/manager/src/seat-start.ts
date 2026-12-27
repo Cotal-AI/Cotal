@@ -2,7 +2,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
@@ -24,6 +24,7 @@ import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-sco
 import { reopensStoppedRun, watchConnectorHolder } from "./seat-custody.js";
 import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readChannelMode } from "./plugin-channel-mode.js";
+import { resolveSeatChannels } from "./starter-channel-access.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { activateStaticLifecycle, casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
@@ -383,7 +384,7 @@ export class SeatStart {
       // A delegated launch's spawner is the user's principal, never the composition root's call.
       spawner = opts.delegatedIntent.parent;
     }
-    const persona = await this.spawnPersona(opts, spawner, authenticatedCaller);
+    const persona = await this.spawnPersona(opts, spawner, authenticatedCaller, true);
     if ("error" in persona) return { ok: false, error: persona.error, ...(persona.code ? { code: persona.code } : {}) };
     const { ref, def, agent, inline } = persona;
     // An inline persona's file is its snapshot, written once the lifecycle uid is final; until then
@@ -526,6 +527,8 @@ export class SeatStart {
     let prompt = opts.prompt;
     // The read set the persona and the overrides name, before `join` adds to it: what a saved copy keeps.
     let ownSubscribe: string[] | undefined;
+    let mayDelegateEvents = true;
+    let requestedEnrollmentChannels: { allowSubscribe: string[]; allowPublish?: string[] } | undefined;
     if (opts.resolved) {
       // A manifest launch is the access + identity authority: imperative overrides arriving
       // alongside `resolved` are a caller contract error, not something to merge (no fallbacks).
@@ -553,35 +556,19 @@ export class SeatStart {
       // COTAL_NAME below, so the presence identity and its credential can't diverge.
       identityName = opts.identity ?? def.name;
       role = opts.role ?? def.role;
-      // Flags > persona file — the same precedence as foreground `cotal spawn`, so the two launch
-      // paths of the merged grammar can't diverge. One source feeds BOTH the minted creds and the
-      // connector env below.
-      // A persona that names no channel field at all is scoped to its spawner's ACL (`callerAcl`,
-      // when the door sent one). The spawner's own event channel is dropped from it: that plane is
-      // foreign to the child, and the guard below refuses any spawn that asks for one. The joined
-      // set is never copied from the spawner: a helper starts on what its persona lists plus what
-      // the caller passes in `join`, and nothing else. The ACL is the caller's own report, so on a
-      // static mesh it is clamped to what the caller's evidence shows it holds, and a caller with
-      // no evidence gets no default at all.
-      const personaNamesChannels = def.subscribe !== undefined || def.allowSubscribe !== undefined || def.allowPublish !== undefined;
-      const heldChannels = (field: "allowSubscribe" | "allowPublish", channels: string[]) => {
-        const own = channels.filter((ch) => eventChannelPrincipal(ch) === null);
-        return bound.kind === "bounded" ? own.filter((ch) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { [field]: [ch] }, channelMode.enabled).length === 0) : own;
-      };
-      let scoped: { allowSubscribe: string[]; allowPublish: string[] } | undefined;
       try {
-        scoped = !personaNamesChannels && opts.callerAcl && bound.kind !== "none" ? {
-          allowSubscribe: heldChannels("allowSubscribe", opts.callerAcl.allowSubscribe),
-          allowPublish: heldChannels("allowPublish", opts.callerAcl.allowPublish),
-        } : undefined;
+        ({ ownSubscribe, subscribe, allowSubscribe, allowPublish, mayDelegateEvents } = await resolveSeatChannels(def, opts, {
+          userMode: this.userMode, hosted: this.remoteAuthority,
+          root: this.config.workspaceRoot, space: this.config.space, spawner,
+          admission: run?.admission, bound, pluginChannelsEnabled: channelMode.enabled,
+          caller: authenticatedCaller, adminReach: this.deps.epAdminReach,
+        }));
       } catch (e) {
-        return { ok: false, error: `callerAcl: ${rejectionText(e)}` };
+        if (def.channelAccess === "starter" && e instanceof EpEnvelopeError) return controlReplyFromThrown(e, rejectionText(e));
+        return def.channelAccess === "starter"
+          ? { ok: false, error: rejectionText(e), code: "permission-denied", outcome: "not-executed" }
+          : { ok: false, error: `callerAcl: ${rejectionText(e)}` };
       }
-      const base = opts.subscribe ?? def.subscribe;
-      ownSubscribe = base;
-      subscribe = opts.join?.length ? [...new Set([...(base ?? []), ...opts.join])] : base;
-      allowSubscribe = opts.allowSubscribe ?? def.allowSubscribe ?? scoped?.allowSubscribe ?? [];
-      allowPublish = opts.allowPublish ?? def.allowPublish ?? scoped?.allowPublish;
       capabilities = def.capabilities;
       personaEndpoints = copyPersonaEndpoints(def.endpoints);
       // A user-auth mesh grants endpoint access through the service owner's records, which a spawn
@@ -612,7 +599,11 @@ export class SeatStart {
       return { ok: false, error: opts.resolved ? `launch agent: ${rejectionText(e)}` : `persona ${where}: ${rejectionText(e)}` };
     }
     // Default events on where the connector supports them, unless the launch explicitly opts out.
-    const events = this.config.eventsRequired || opts.events === true || (opts.events !== false && !!connector.eventChannel);
+    if (!mayDelegateEvents && (this.config.eventsRequired || opts.events === true))
+      return { ok: false, error: "channelAccess: starter cannot arm events because the starter cannot post its own events.", code: "permission-denied", outcome: "not-executed" };
+    if (!mayDelegateEvents && opts.events === undefined && connector.eventChannel)
+      opts.eventsNotice = "Event streaming is off because the starter cannot post its own events.";
+    const events = mayDelegateEvents && (this.config.eventsRequired || opts.events === true || (opts.events !== false && !!connector.eventChannel));
     if (this.config.eventPayloadsWithheld && opts.eventPayloads === true)
       return { ok: false, error: "space policy withholds event payloads" };
     const eventPayloads = !this.config.eventPayloadsWithheld && (opts.eventPayloads ?? def?.eventPayloads) !== false;
@@ -1001,10 +992,18 @@ export class SeatStart {
         provisioned = { id: principalKey(prep.owner, name).key, name, lifecycleUid, userOwner: prep.owner, ...(opts.delegatedIntent ? { delegated: true as const } : {}), secretPaths: prep.files, ...(custody ? { runtime: custody } : {}) };
         if (hostedEnrollment) {
           try {
+            if (enrolled && def?.channelAccess === "starter") {
+              requestedEnrollmentChannels = { allowSubscribe, allowPublish };
+              if (enrolled.material.subscribe.some(channel => !subscribe?.includes(channel))) {
+                this.retirement.hold(name, { opId: managedRetirementOpId(lifecycleUid), owner: prep.owner, actor: name, target: provisioned, startedAt: Date.now() });
+                throw new Error("channelAccess: starter does not inherit subscriptions; the host enrolled this agent with unexpected subscriptions.");
+              }
+              ({ subscribe, allowSubscribe, allowPublish } = enrolled.material);
+            }
             await hooks?.onAccepted?.({ name, identity, lifecycleUid, agentTriple: { owner: prep.owner, actor: name, uid: lifecycleUid } });
             await acceptOnce({ owner: prep.owner, actor: name, uid: lifecycleUid });
           } catch (e) {
-            // A refused accept rolls the enrollment back: the host's grant through `provisioned`, and
+            // A refused hosted launch rolls the enrollment back: the host's grant through `provisioned`, and
             // this participant's secret family here, before the refusal returns. The hosted retirement
             // removes it too, but only once the host's release completes.
             const unshredded: CleanupFailure[] = [];
@@ -1376,7 +1375,7 @@ export class SeatStart {
       // otherwise fail its succeeded terminal. The CLI/connector already render an absent role as
       // "no role", so dropping the key preserves the reply (surfaced by readiness:live).
       // A host that granted other channels than this spawn asked for: the receipt carries both.
-      const acl = enrolled ? enrolledAcl({ allowSubscribe, allowPublish }, enrolled.material) : undefined;
+      const acl = enrolled ? enrolledAcl(requestedEnrollmentChannels ?? { allowSubscribe, allowPublish }, enrolled.material) : undefined;
       const okData = { name, agent, id: managed.id, mode: managed.handle.kind, streamsTerminal: managed.handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
       // The task is served once the succeeded terminal is written, so a served task always has it
       // and a successor reads it as the readiness verdict. Every failure arm above ran before it. A

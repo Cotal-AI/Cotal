@@ -40,6 +40,7 @@ Run the test suite before reporting a task done.
 | `subscribe` | `string[]` | no | `[]` | Channels the agent subscribes to on startup. Omit for a DM-only agent. |
 | `allowSubscribe` | `string[]` | no | same as `subscribe` | Read ACL. Every channel in `subscribe`, `quiet`, and `muted` must fall within `allowSubscribe`. |
 | `allowPublish` | `string[]` | no | `[]` | Publish ACL. Default-deny. Omit to disallow channel posts. |
+| `channelAccess` | `starter` | no | unset | An imperative launch takes read and post access from the starter. Leave both `allowSubscribe` and `allowPublish` out. `subscribe` still controls what the agent joins at startup. |
 | `quiet` | `string[]` | no | `[]` | Concrete channels within `allowSubscribe` delivered silently unless mentioned. |
 | `muted` | `string[]` | no | `[]` | Concrete channels within `allowSubscribe` whose messages are not delivered. Cannot overlap `quiet`. |
 | `agent` | `string` | no | resolved by preference | Connector pin (`claude`, `opencode`, `codex`, `hermes`, `jcode`, `pi`, or a custom extension). |
@@ -55,6 +56,9 @@ Run the test suite before reporting a task done.
 | `owner` | `string` | no | none | Optional owner identifier. |
 
 Any other scalar frontmatter key is preserved as connector metadata.
+
+A launch with `channelAccess: starter` needs a channel grant the launcher can establish. Use explicit channel lists if your Manager cannot read the starter's grant. For a manifest launch, declare the channel permissions in the manifest and do not include persona permissions from a file with this key.
+Set `channelAccess: starter` in the file on the Manager's host. A `define-persona` prompt cannot set it. Redefining a marked persona with an explicit read or post list replaces the starter policy with the file's explicit channel settings.
 
 ## Validation rules
 

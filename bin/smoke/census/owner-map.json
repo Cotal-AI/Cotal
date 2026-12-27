@@ -5,6 +5,7 @@
   "agent-file:allowPublish": "current:personas",
   "agent-file:allowSubscribe": "current:personas",
   "agent-file:capabilities": "current:personas",
+  "agent-file:channelAccess": "current:personas",
   "agent-file:description": "current:personas",
   "agent-file:endpoints": "current:personas",
   "agent-file:eventPayloads": "current:personas",
