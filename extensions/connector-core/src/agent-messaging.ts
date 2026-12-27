@@ -24,7 +24,7 @@ import { channelAccessNotice, defaultPostChannel, outsideChannelAccess } from ".
 
 /** How many unanswered directed messages, asked questions, and DM or anycast senders one session
  *  remembers for reply correlation. */
-const MAX_CORRELATIONS = 1024;
+export const MAX_CORRELATIONS = 1024;
 const MAX_REPLY_EXCERPT = 120;
 /** A copy of an excerpt that holds only its own text. V8 keeps a slice as a view of the whole message
  *  and an appended string as a chain of its parts. UTF-16 keeps half a surrogate pair as it is. */
@@ -104,6 +104,9 @@ export class AgentMessaging {
   private roleHolders(...args: Parameters<MeshAgent["roleHolders"]>): ReturnType<MeshAgent["roleHolders"]> { return this.deps.roleHolders(...args); }
   private get unanswered() { return this.deps.unanswered(); }
   private _contextId: string | undefined;
+  /** By message id, oldest first: messages from peers that wait for no answer and can still be named in
+   *  `replyTo` (bounded). One got its answer, or answered a question of ours. */
+  readonly answered = new Map<string, { fromId: string; contextId?: string }>();
   /** The per-call correlation a {@link withCorrelation} scope binds for the sends inside it. */
   private readonly correlation = new AsyncLocalStorage<Correlation>();
   /** By sender id, least recently heard first: the display name of each peer that sent us a DM or
@@ -173,7 +176,7 @@ export class AgentMessaging {
    *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). */
   private stamp(answered?: { id: string; contextId?: string }, recipientId?: string): { stamp: Correlation; own?: string } {
     const c = this.correlation.getStore();
-    const bound = recipientId !== undefined && c?.replyTo ? this.unanswered.get(c.replyTo) : undefined;
+    const bound = recipientId !== undefined && c?.replyTo ? this.known(c.replyTo) : undefined;
     // A DM's own `replyTo` wins, and a bound message from another peer cannot supply this DM's correlation.
     if (c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
       return { stamp: { replyTo: c.replyTo, contextId: c.contextId ?? answered?.contextId ?? this._contextId } };
@@ -181,6 +184,11 @@ export class AgentMessaging {
     // A scope's `contextId` is the caller's own only when the scope names no message it answers.
     const own = c?.replyTo ? undefined : c?.contextId;
     return { stamp: { replyTo: answered?.id, contextId: own ?? this._contextId }, own };
+  }
+
+  /** A message from a peer that a DM can still name, whether or not it waits for an answer. */
+  private known(id: string): { fromId: string; contextId?: string } | undefined {
+    return this.unanswered.get(id) ?? this.answered.get(id);
   }
 
   /** Remember a question this seat asked, so {@link answersQuestion} can recognize its answer. */
@@ -191,23 +199,24 @@ export class AgentMessaging {
     if (this.asked.size > MAX_CORRELATIONS) this.asked.delete(this.asked.keys().next().value!);
   }
 
-  /** The unanswered message a DM to `peerId` answers. `replyTo` names it, and must be a message
-   *  from that peer that is still waiting for an answer. Otherwise the scope's `replyTo` names it if
-   *  it is that peer's, else it is the oldest one from that peer no other DM in flight is answering.
+  /** The message a DM to `peerId` answers. `replyTo` names it, and must be a message from that peer. It
+   *  can already have an answer, because an answer can take several DMs. Otherwise the scope's
+   *  `replyTo` names it if it is that peer's, else it is the oldest one from that peer that still
+   *  waits and that no other DM in flight is answering.
    *  The oldest is taken only while all of that peer's waiting messages, including those a DM in
    *  flight is answering, share one conversation (`contextId`): across several, a guess could put
    *  the answer in the wrong conversation, so the DM is refused with the list to choose from. A
    *  caller with its own `contextId` answers only in the conversation its scope names. */
   private answering(peerId: string, replyTo?: string): { id: string; contextId?: string } | undefined {
     if (replyTo) {
-      const e = this.unanswered.get(replyTo);
+      const e = this.known(replyTo);
       if (!e || e.fromId !== peerId)
-        throw new Error(`replyTo "${attributionSafe(replyTo)}" is not a message from this peer that is waiting for an answer`);
+        throw new Error(`replyTo "${attributionSafe(replyTo)}" is not a message from this peer that this session knows`);
       return { id: replyTo, contextId: e.contextId };
     }
     const c = this.correlation.getStore();
     if (c?.replyTo) {
-      const e = this.unanswered.get(c.replyTo);
+      const e = this.known(c.replyTo);
       return e && e.fromId === peerId ? { id: c.replyTo, contextId: e.contextId } : undefined;
     }
     if (c?.contextId && c.peerId !== peerId) return undefined;
@@ -231,11 +240,20 @@ export class AgentMessaging {
     this.senders.delete(item.fromId);
     this.senders.set(item.fromId, item.fromName);
     if (this.senders.size > MAX_CORRELATIONS) this.senders.delete(this.senders.keys().next().value!);
-    if (!item.historical && item.id !== "" && !this.answersQuestion(item)) {
-      // A DM back to this peer answers it (see dm()). An answer to our own question needs none.
+    if (item.historical || item.id === "") return;
+    // An answer to our own question needs none.
+    if (this.answersQuestion(item)) this.noteAnswered(item.id, item);
+    else {
+      // A DM back to this peer answers it (see dm()).
       this.unanswered.set(item.id, { fromId: item.fromId, contextId: item.contextId, text: ownCopy(item.text.slice(0, 80)) });
       if (this.unanswered.size > MAX_CORRELATIONS) this.unanswered.delete(this.unanswered.keys().next().value!);
     }
+  }
+
+  private noteAnswered(id: string, { fromId, contextId }: { fromId: string; contextId?: string }): void {
+    this.answered.delete(id);
+    this.answered.set(id, { fromId, contextId });
+    if (this.answered.size > MAX_CORRELATIONS) this.answered.delete(this.answered.keys().next().value!);
   }
 
   // ---- sending -------------------------------------------------------------
@@ -507,7 +525,10 @@ export class AgentMessaging {
     try {
       const { msg, ack } = await this.port.publish.unicast(recipient.id, text, addressFence ? { ...stamp, addressFence } : stamp);
       this.recordSentExcerpt(msg, text);
-      if (answered) this.unanswered.delete(answered.id);
+      if (answered) {
+        this.unanswered.delete(answered.id);
+        this.noteAnswered(answered.id, { fromId: recipient.id, contextId: answered.contextId });
+      }
       return { msg, peer, recipient, ack, recipientStatusAtSend };
     } finally {
       if (entry) entry.pending = false;

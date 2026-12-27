@@ -739,7 +739,7 @@ export function cotalToolSpecs(
           .string()
           .optional()
           .describe(
-            "The id of the peer's message this DM answers. Omit it to answer the peer's oldest unanswered message; when that peer's waiting messages belong to more than one conversation, the DM is refused with their ids.",
+            "The id of the peer's message this DM answers. Several DMs can answer the same message. Omit it to answer the peer's oldest unanswered message; when that peer's waiting messages belong to more than one conversation, the DM is refused with their ids.",
           ),
       },
       async run(agent, _config, { to, text: msg, replyTo }: { to: string; text: string; replyTo?: string }) {
