@@ -220,14 +220,25 @@ const framePlaces = [['core', /[\\/](?:packages[\\/]core|@cotal-ai[\\/]core)[\\/
 
 /**
  * The first stack frame inside core or an @nats-io package, as { pkg, file, line }, or null. The message line is never read.
+ * The app's packages have many modules in one file, each below a line with its name. There `file` is that module, `line` stays
+ * the one in the packed file, and `packed` says so.
  * Self-contained, with its places as an argument, so the stand-in seat runs this same function on its own stack.
  */
 export function seatCrashFrame(stack, places = framePlaces) {
   if (typeof stack !== 'string') return null;
+  const packedModule = (row, line) => {
+    const [, opened] = /((?:file:\/\/)?(?:[A-Za-z]:)?[\\/][^()]*):\d+:\d+\)?$/.exec(row) ?? [];
+    try {
+      const above = process.getBuiltinModule('node:fs').readFileSync(opened.startsWith('file:') ? new URL(opened) : opened, 'utf8').split('\n').slice(0, line);
+      return above.reverse().map(text => /^\/\/ (?:dist|lib)\/(\S+\.js)$/.exec(text)?.[1]).find(Boolean);
+    } catch { return undefined; }
+  };
   for (const row of stack.split('\n').slice(1)) {
     for (const [pkg, place] of places) {
       const match = place.exec(row.trim());
-      if (match) return { pkg, file: match[1], line: Number(match[2]) };
+      if (!match) continue;
+      const line = Number(match[2]), module = packedModule(row.trim(), line);
+      return module ? { pkg, file: module, line, packed: true } : { pkg, file: match[1], line };
     }
   }
   return null;
@@ -510,7 +521,7 @@ const consumerOpWords = new Set(['INFO', 'CREATE', 'DURABLE.CREATE', 'DELETE', '
 function frameWord(frame, allowed = seatFrameFiles) {
   if (frame === null || frame === undefined) return 'none';
   const files = Object.hasOwn(allowed, frame?.pkg) ? allowed[frame.pkg] : undefined;
-  return files?.has(frame.file) && Number.isSafeInteger(frame.line) && frame.line > 0 ? `${frame.pkg} ${frame.file}:${frame.line}` : 'other';
+  return files?.has(frame.file) && Number.isSafeInteger(frame.line) && frame.line > 0 ? `${frame.pkg} ${frame.file}:${frame.line}${frame.packed === true ? ' of the packed file' : ''}` : 'other';
 }
 
 /** What crashed the stand-in and which errors its endpoint emitted, as closed words from its own record. */
