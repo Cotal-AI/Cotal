@@ -49,19 +49,23 @@ const SETTINGS = { bundle: true, packages: 'external', platform: 'node', target:
 const OWN_ADDRESS = `import { fileURLToPath as __packedPath } from "node:url";
 import { dirname as __packedFolder } from "node:path";
 const __packedRoot = import.meta.url.slice(0, import.meta.url.lastIndexOf("/dist/") + 6);`;
+/** The names that stand for a module's own address until it is known. esbuild puts them only where the module asks for it, so a script that
+ *  a module writes keeps its own `import.meta`. */
+const ASKED = { 'import.meta.url': '__packedUrl', 'import.meta.dirname': '__packedDirname', 'import.meta.filename': '__packedFilename' };
 /** What a module says of its own address stays the address of the file it was written in. */
 const ownAddress = (folder) => ({
   name: 'own-address',
   setup(packer) {
-    packer.onLoad({ filter: /\.js$/ }, ({ path }) => {
+    packer.onLoad({ filter: /\.js$/ }, async ({ path }) => {
       const text = readFileSync(path, 'utf8');
       if (!text.includes('import.meta.')) return undefined;
       const own = `(__packedRoot + ${JSON.stringify(relative(folder, path).split(sep).join('/'))})`;
+      const { code } = await transform(text, { legalComments: 'none', define: ASKED });
       return {
         loader: 'js',
-        contents: text.replaceAll('import.meta.url', own)
-          .replaceAll('import.meta.dirname', `__packedFolder(__packedPath(${own}))`)
-          .replaceAll('import.meta.filename', `__packedPath(${own})`),
+        contents: code.replaceAll(ASKED['import.meta.url'], own)
+          .replaceAll(ASKED['import.meta.dirname'], `__packedFolder(__packedPath(${own}))`)
+          .replaceAll(ASKED['import.meta.filename'], `__packedPath(${own})`),
       };
     });
   },

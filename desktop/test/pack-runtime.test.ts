@@ -29,6 +29,15 @@ function runtime(context: TestContext, more: Record<string, string> = {}): { roo
   return { root, one, two };
 }
 
+test("a packed module keeps its own address, and leaves the one in a script that it writes", async context => {
+  const { root, one } = runtime(context);
+  assert.equal((await packRuntime(root, {})).removed, 3);
+  assert.equal(existsSync(join(one, "dist/deep/whereabouts.js")), false, "it lies in the packed file only");
+  const { folder, written } = await import(pathToFileURL(join(one, "dist/index.js")).href) as { folder: string; written(name: string): string };
+  assert.equal(folder, pathToFileURL(join(one, "dist/deep/")).href);
+  assert.equal(written("x"), '// x\nremove(new URL(".", import.meta.url), "import.meta.dirname");');
+});
+
 test("a module whose name is put together stops the packing", async context => {
   for (const name of ["`./${which}.js`", '"./" + which + ".js"']) {
     const { root } = runtime(context, { "dist/chosen.js": `export const open = (which) => import(${name});\n` });

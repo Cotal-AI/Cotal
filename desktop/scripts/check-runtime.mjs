@@ -131,6 +131,21 @@ function checkSetupModules() {
   console.log(`PASS the modules that the Windows setup loads are there: ${names.map((name, i) => `${name} with ${used[i].join(', ')}`).join('; ')}`);
 }
 
+// A start in a terminal app goes through a script that Cotal writes. It holds the agent's environment and removes its own folder.
+function checkWrittenLauncher() {
+  const folder = join(scratch, 'launcher'), written = join(folder, 'start.mjs'); mkdirSync(folder);
+  const core = pathToFileURL(join(relocated, 'node_modules/@cotal-ai/core/dist/index.js')).href;
+  const write = `import { writeFileSync } from 'node:fs'; import { launcherSource } from ${JSON.stringify(core)};
+    writeFileSync(${JSON.stringify(written)}, launcherSource('check:', { cwd: ${JSON.stringify(scratch)}, command: process.execPath, args: ['--version'], env: {} }));`;
+  const wrote = spawnSync(node, ['--input-type=module', '--eval', write], { cwd: scratch, env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(wrote.status, 0, wrote.stderr);
+  const ran = spawnSync(node, [written], { cwd: scratch, env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^v\d+\./);
+  assert.equal(existsSync(folder), false, 'the launcher script left its folder behind');
+  console.log('PASS the launcher script that Cotal writes starts its program and removes its folder');
+}
+
 // Every request of the app's window starts Node, and most of that time went into reading one file for each module.
 function checkLoadedFiles(cli) {
   const counter = join(scratch, 'count-files.mjs'), list = join(scratch, 'loaded-files.txt');
@@ -186,6 +201,7 @@ try {
   checkLoadedFiles(cli);
   checkCrashNames();
   checkSetupModules();
+  checkWrittenLauncher();
   if (process.platform === 'win32') {
     // The app passes Tauri's resource path, which carries the extended-length prefix.
     const extended = spawnSync(node, [`\\\\?\\${realpathSync.native(cli)}`, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30000 });
