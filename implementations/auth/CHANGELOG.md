@@ -1,5 +1,27 @@
 # @cotal-ai/auth
 
+## 0.240.0
+
+### Minor Changes
+
+- 719433e: Let trusted hosts remove rights from an attested agent without replacing its grant.
+
+### Patch Changes
+
+- Updated dependencies [64ce5bd]
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [6c753c6]
+- Updated dependencies [64ca9a9]
+- Updated dependencies [73077bd]
+- Updated dependencies [4b3c546]
+- Updated dependencies [7fe8f42]
+- Updated dependencies [cd77ad0]
+- Updated dependencies [b6dc3b4]
+  - @cotal-ai/workspace@0.240.0
+  - @cotal-ai/core@0.240.0
+  - @cotal-ai/lang@0.240.0
+
 ## 0.239.1
 
 ### Patch Changes

@@ -56,6 +56,9 @@ owns the mesh endpoint for the gateway's whole life and runs `hermes gateway run
   ahead of a DM. `cotal_inbox` explicitly surfaces and clears quiet ambient without consuming the
   connector-owned automatic queue; quiet `@mention`s remain automatic. With `peek: true` it shows
   that queue too and clears nothing.
+- While a turn runs, Hermes gets one more message of the same peer or channel, which interrupts the
+  turn unless its busy mode says otherwise. The later ones stay in the seat's Cotal inbox, not taken
+  and not acknowledged. Each gets a turn of its own, in order, when the turns before it have ended.
 - A peer or a channel gets what the model writes and the gateway's error when the model could not
   answer. The gateway's other lines stay off the mesh: a provider retry or a compressed context goes
   to the gateway log, and the notices that it is busy or still working are off in the managed

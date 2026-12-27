@@ -1,5 +1,6 @@
-import type { NatsConnection } from "@nats-io/transport-node";
-import { rejectionText, RunJournalPrefixTruncated, RunJournalRecordMalformed, RunJournalReplayIncomplete, type RunHostOutcome } from "@cotal-ai/core";
+import type { KV } from "@nats-io/kv";
+import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
+import { EpEnvelopeError, readRunRecord, rejectionText, RUN_ACTIVATION_WAIT_MS, RunJournalPrefixTruncated, RunJournalRecordMalformed, RunJournalReplayIncomplete, type RunHostDrive, type RunHostOutcome } from "@cotal-ai/core";
 
 /** Close the scan's dedicated operator connection to end an outstanding broker read. */
 export function stopRunScanOnAbort(nc: NatsConnection, signal: AbortSignal, log: (line: string) => void): () => void {
@@ -30,4 +31,37 @@ export function describeOutcome(out: RunHostOutcome): string {
   if (out.status === "completed") return `completed in ${out.steps} step(s)`;
   if (out.status === "released") return `released - ${out.reason.name}: ${out.reason.message.split("\n")[0]}`;
   return `failed - ${out.error.code ? `${out.error.code} ` : ""}${out.error.name}: ${out.error.message.split("\n")[0]}`;
+}
+
+/** Success requires this attempt's status. A recorded activation alone does not confirm restoration. */
+export async function waitForActivationStatus(kv: KV, endpoint: string, runId: string, epoch: number,
+  drive: RunHostDrive, journalActivated: () => boolean): Promise<void> {
+  const recorded = async (): Promise<boolean> => {
+    try { return (await readRunRecord(kv, endpoint, runId))?.status?.value.epoch === epoch; }
+    catch (error) {
+      if (!(error instanceof TimeoutError) || !journalActivated()) throw error;
+      throw new EpEnvelopeError("unavailable", `run ${runId}: activation was recorded, but reading this attempt's status timed out. Check the run's status before trying again`, undefined, "executed");
+    }
+  };
+  const settled = drive.done.then((out) => ({ out }));
+  const deadline = Date.now() + RUN_ACTIVATION_WAIT_MS;
+  for (;;) {
+    if (await recorded()) return;
+    const early = await Promise.race([settled, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 50))]);
+    if (early !== undefined) {
+      if (await recorded()) return;
+      if (early.out.status === "released" && early.out.reason.name === "ResumeJournalReadInterrupted")
+        throw new EpEnvelopeError("unavailable", early.out.reason.message, undefined, journalActivated() ? "executed" : "not-executed");
+      if (journalActivated()) {
+        throw new EpEnvelopeError("unavailable", `run ${runId}: activation was recorded, but this attempt's status could not be confirmed: ${describeOutcome(early.out)}`, undefined, "executed");
+      }
+      throw new EpEnvelopeError(early.out.status === "failed" ? "internal" : "failed-precondition", `run ${runId} did not start: ${describeOutcome(early.out)}`);
+    }
+    if (Date.now() > deadline) {
+      const waited = RUN_ACTIVATION_WAIT_MS / 1000;
+      if (journalActivated())
+        throw new EpEnvelopeError("unavailable", `run ${runId}: activation was recorded, but this attempt's status could not be confirmed after ${waited}s. Check the run's status before trying again`, undefined, "executed");
+      throw new EpEnvelopeError("unavailable", `run ${runId}: its drive has not activated after ${waited}s and was released; \`cotal run\` shows what it recorded, and a \`cotal run resume ${runId}\` tries again`);
+    }
+  }
 }

@@ -83,10 +83,10 @@ export async function endpointItems(): Promise<CensusItem[]> {
   return items;
 }
 
-/** Agent tools and their arguments, from a clean open-mode config so no tool is hidden. */
+/** Agent tools and their arguments, from a clean open-mode config that also holds `tags`. */
 export async function toolItems(): Promise<CensusItem[]> {
   const { cotalToolSpecs, configFromEnv } = await import("@cotal-ai/connector-core");
-  const config = configFromEnv({ COTAL_NAME: "census", COTAL_SPACE: "census", COTAL_SERVERS: "nats://127.0.0.1:4222" });
+  const config = configFromEnv({ COTAL_NAME: "census", COTAL_SPACE: "census", COTAL_SERVERS: "nats://127.0.0.1:4222", COTAL_CAPABILITIES: "tags" });
   const source = "extensions/connector-core/src/tool-specs.ts";
   const items: CensusItem[] = [];
   for (const spec of cotalToolSpecs(config, "census")) {

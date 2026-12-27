@@ -67,6 +67,12 @@ function groupMembers(pgid: number): number[] {
   return out;
 }
 
+/** Wait until no process is left in the group `pgid`, at most `limitMs`. It blocks the caller's thread. */
+export function awaitGroupEnd(pgid: number, limitMs: number): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (const end = Date.now() + limitMs; Date.now() < end && groupMembers(pgid).length > 0; ) Atomics.wait(pause, 0, 0, 20);
+}
+
 function signal(pid: number, sig: NodeJS.Signals): "signalled" | "gone" {
   try {
     process.kill(pid, sig);

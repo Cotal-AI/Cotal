@@ -196,7 +196,7 @@ try {
     "def on_incoming(m):",
     "    c.delivered(m['recvKey'])",
     "    done.set()",
-    "c.start(on_incoming)",
+    "c.start(on_incoming, on_request=lambda f: c.answer(f['id'], {'chat': '', 'turn': False, 'next': False}))",
     "sys.exit(0 if done.wait(10) else 3)",
   ].join("\n");
   agent.items.push(emptyIdDelivery("third body, acked by the real client"));

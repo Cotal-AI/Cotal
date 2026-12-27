@@ -91,6 +91,13 @@ export function bootToken(): string | undefined {
   }
 }
 
+/** Whether a failed read below Linux `/proc/<pid>` says that the process or thread has ended: its
+ *  folder is gone, or it ended after the file was opened. */
+export function processEnded(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ESRCH";
+}
+
 /** Read one Linux `/proc/<pid>/stat` snapshot. The returned fields start at field 3 (`state`)
  *  after the final `) `, because `comm` may contain spaces and parentheses. Undefined when the
  *  entry is absent, unreadable, or malformed. */

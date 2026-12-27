@@ -146,7 +146,7 @@ const startToo = (space: string, id: string = randomUUID()) => startInTurn({ spa
 /** Whether the status says that the account wants this computer in the space. */
 const wanted = (space: string): boolean => computer.status().spaces.some(item => item.space === space && item.desired);
 /** Another account of this computer has the space on. Its change that turned it on has this number. */
-const onForOther = (space: string, at: number): Promise<void> => reconciler.apply(other as never, { v: 1, account: other, spaces: [row(space)] } as never, at, { [`id-${space}`]: at });
+const onForOther = (space: string, at: number): Promise<void> => reconciler.apply(other as never, { v: 1, account: other, spaces: [row(space)] } as never, at, { [`id-${space}`]: at }).then(() => reconciler.settled());
 /** That account had the space on this computer, and it was removed here. This account has listed it since. */
 const removedForOther = async (space: string, at: number) => {
   removeMesh(space);
@@ -159,7 +159,7 @@ const removedForOther = async (space: string, at: number) => {
 };
 /** Off on both sides, whatever a case left. */
 const clear = async (space: string) => { if (bindings.delete(space)) revision++; answerAll(space); await hosts.disconnect(space, { local: true }); };
-const SPACES = ["queued", "overtaken", "refused", "starting", "early", "late", "flight", "unlisted", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost", "gate", "silent", "mute", "one", "other", "removed", "leaving", "next", "elsewhere", "retry", "earlier", "shared", "both", "moved", "pair", "off"];
+const SPACES = ["queued", "overtaken", "refused", "starting", "early", "late", "flight", "unlisted", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost", "gate", "silent", "mute", "one", "other", "removed", "leaving", "next", "elsewhere", "retry", "earlier", "shared", "both", "moved", "pair", "off", "hangs", "swift"];
 try {
   saveIdpSession(home, idpUrl, { token: "fixture-session", sub: "person", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
   // This computer knew each of them before, so a start asks the space first.
@@ -637,6 +637,29 @@ try {
     await clear("moved");
     ok("a Cancel that comes after the space was moved to another account changes nothing");
   }
+  {
+    // The agent host of the first one runs and never answers, so its start goes on for more than a minute.
+    const first = turnOn("hangs");
+    await until("the launch", () => launched("hangs") === 1);
+    const from = performance.now(), { request, ended } = await held("swift");
+    assert.equal(await first.ended, "on", "the account has turned it on, and its start goes on beside that");
+    assert.equal(await cancel("swift", request), "undone");
+    await ended;
+    answerAll("swift");
+    const second = turnOn("swift");
+    await until("the second space's launch", () => launched("swift") === 1);
+    assert.equal(await second.ended, "on");
+    assert.deepEqual([writes.splice(0), hosts.status("hangs").state, reconciler.queue.busy()], [["hangs on", "swift on", "swift off", "swift on"], "starting", true]);
+    assert.ok(performance.now() - from < 30_000, `it took ${Math.round(performance.now() - from)} ms`);
+    let left = false;
+    const leaving = computer.beginLogout(idpUrl).then(resume => { left = true; return resume; });
+    await pause(1_000);
+    assert.equal(left, false, "a sign-out waits for the starts that are under way");
+    await Promise.all(["hangs", "swift"].map(space => hosts.disconnect(space, { local: true })));
+    (await leaving)();
+    await Promise.all(["hangs", "swift"].map(clear));
+    ok("a space that is still starting holds up neither the next one nor its Cancel");
+  }
 
   {
     const serial = <T>(work: () => Promise<T>) => work(), nothing = async () => assert.fail("nothing to take back"), minutes = (count: number) => { const at = performance.now() + count * 60_000; Object.defineProperty(performance, "now", { value: () => at, configurable: true }); };
@@ -755,6 +778,19 @@ try {
     ok("an older worker is asked to turn a space off, and never to take one back");
   }
 
+  {
+    let go = () => {}, given: number | undefined;
+    const ahead = reconciler.serial(() => new Promise<void>(resolve => { go = resolve; })), before = performance.now();
+    const waiting = startInTurn({ space: "asked-early", id: randomUUID() }, async start => await start(),
+      { home, managers: { ...hosts, start: async (space, begun, asked) => { begun?.(); given = asked; return hosts.status(space); } }, reconciler });
+    const after = performance.now();
+    await pause(100);
+    go();
+    await Promise.all([ahead, waiting]);
+    assert.ok(given !== undefined && given >= before && given <= after, `asked at ${given}, between ${before} and ${after}`);
+    ok("a start that waited its turn says when it was asked for");
+  }
+
   const parsed = (more: object) => parseRequest(JSON.stringify({ v: 1, id: "ask", op: "space-intent", space: "queued", ...more })).ok;
   assert.deepEqual([{ enabled: false, undoes: "a1" }, { enabled: true, undoes: "a1" }, { enabled: false, undoes: 1 }, { enabled: false, undoes: "" }, { enabled: false }].map(parsed), [true, false, false, false, true]);
   ok("only a request that turns a space off can name the one that it takes back");
@@ -767,4 +803,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 45);
+assert.equal(checks, 47);

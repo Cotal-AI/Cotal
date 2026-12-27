@@ -91,9 +91,9 @@ function pinsFrom(deps: PinDeps, { worker }: { worker: ServiceRead | undefined }
 
 /** The daemon's launch order for a pinned unit: the pin read (started earlier, beside the rest of the
  *  start) is awaited before the launch admission is taken, so a slow read holds no other space's
- *  launch. Undefined when the admission is busy; the caller schedules a retry, as before. A launch
- *  that completes synchronously releases the admission before anything else runs, so a concurrent
- *  start never finds it held; only a launch that waits holds it while it waits. */
+ *  launch. Undefined when a change of the service has the admission; the caller schedules a retry. A
+ *  launch that completes synchronously releases it before anything else runs; one that waits holds it
+ *  while it waits. */
 export async function launchPinned<T>(pins: Promise<string[]>, acquire: () => (() => void) | undefined, launch: (args: string[]) => T | Promise<T>): Promise<T | undefined> {
   const args = await pins;
   const release = acquire();

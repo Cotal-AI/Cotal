@@ -707,15 +707,17 @@ export class SeatStop {
    *  hold or a RETIRED static incarnation refuses even with a tier-valid JWT (the
    *  copied-credential vector — its subject can never collide with a successor's, so this match
    *  is non-forgeable); any OTHER principal is not a managed lifecycle (an operator instrument:
-   *  the credential tier governs, exactly as before). Never name alone, never a payload field. */
-  lifecycleMembershipRefusal(caller: string): string | undefined {
+   *  the credential tier governs, exactly as before). Never name alone, never a payload field.
+   *  With `lifecycleUid` only that lifecycle of the principal counts, so an earlier agent of the
+   *  same name whose retirement is pending says nothing about this one. */
+  lifecycleMembershipRefusal(caller: string, lifecycleUid?: string): string | undefined {
     for (const a of this.agents.values()) {
-      if (this.managedPrincipal(a) === caller)
+      if (this.managedPrincipal(a) === caller && (lifecycleUid ?? a.lifecycleUid) === a.lifecycleUid)
         return a.terminalizing
           ? `the caller's lifecycle ${a.lifecycleUid} is terminalizing; control is refused from the first terminal step`
           : undefined;
     }
-    return this.retirement.membershipRefusal(caller);
+    return this.retirement.membershipRefusal(caller, lifecycleUid);
   }
 
   /** Purge the space's retained message backlog (chat, optionally DMs). Privileged — the manager mints a

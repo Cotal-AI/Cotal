@@ -1,5 +1,50 @@
 # cotal-ai
 
+## 0.240.0
+
+### Patch Changes
+
+- 0031307: Home says in plain words which of your spaces couldn't be refreshed. While the background service runs, the sentence goes away when you sign out of the account it is about. It used to stay until the next refresh. When the app can't ask for your spaces at all, Home says that they couldn't be refreshed, where it used to say nothing. Choosing "Set up agent apps again" while Cotal is already trying again by itself is not a failure any more.
+  
+  When you turn on the first space, Home says at once that it is connecting. It used to go on saying that no space is using this computer. While you stop the background service, Home and the sidebar say that it is stopping, where they used to say that your spaces are connecting.
+- eea5160: Turning a space off doesn't ask you a second time when the agents it named have ended since. If you agreed that agents stop and none is running any more, the space goes off at once, and `cotal daemon service-disconnect` says that there was no agent to stop. A new agent still makes it ask again, and so does a list that can't be read.
+- 64ce5bd: A computer that can't reach the npm registry can connect its first space. The connectors that come with Cotal are installed without the registry. Saved Claude chats, the history of structured Claude agents and forks of Claude sessions need one more package. Cotal says when it couldn't get that, and `cotal ext seed --repair` tries again.
+- 9dd6a51: Hosted backends can read who changed channel tags and when. A short-lived, read-only credential is scoped to the label history of one space.
+- 64ca9a9: The background service leaves the files of your spaces alone while nothing about them changes. It used to write them again every five seconds, and on Windows it started six small programs per space each time. On macOS it still writes them each time.
+- 303e198: Turning a space on or off, and Cancel, act at once while another space is still connecting. Before, each of them waited until that space's start had ended.
+- e691c15: Spaces that you turn on one right after the other start side by side. Before, only the first of them could start, and the others showed "It didn't connect" and waited for their next try. Where no agent app is installed, a space that waited for its turn could also be started twice. It starts once now. A space's row now shows how the space stands and nothing else: the notice that it didn't connect goes away as soon as it has.
+- 8761db6: Stopping an agent on Linux no longer fails now and then because one of its processes ended while Cotal was reading it.
+- b6dc3b4: On Windows, a second `cotal update --self` waits until the first one has finished. Before, it gave up after ten minutes, also while the first one was still at work.
+- Updated dependencies [719433e]
+- Updated dependencies [64ce5bd]
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [035bd87]
+- Updated dependencies [6c753c6]
+- Updated dependencies [4978eb8]
+- Updated dependencies [64ca9a9]
+- Updated dependencies [64069ec]
+- Updated dependencies [73077bd]
+- Updated dependencies [1d96bf3]
+- Updated dependencies [4b3c546]
+- Updated dependencies [7fe8f42]
+- Updated dependencies [d7fb508]
+- Updated dependencies [8761db6]
+- Updated dependencies [cd77ad0]
+- Updated dependencies [b6dc3b4]
+- Updated dependencies [8124295]
+  - @cotal-ai/auth@0.240.0
+  - @cotal-ai/cli@0.240.0
+  - @cotal-ai/workspace@0.240.0
+  - @cotal-ai/core@0.240.0
+  - @cotal-ai/connector-core@0.240.0
+  - @cotal-ai/manager@0.240.0
+  - @cotal-ai/seat@0.240.0
+  - @cotal-ai/runtime@0.240.0
+  - @cotal-ai/delivery@0.240.0
+  - @cotal-ai/registry@0.240.0
+  - @cotal-ai/owner-session@0.240.0
+
 ## 0.239.1
 
 ### Patch Changes

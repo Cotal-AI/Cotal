@@ -1,6 +1,6 @@
 import { Journal, atMostOnce, digest, holdRequestId, journalEntryKeyString, stepKeyString, type EffectContext, type JournalEntry } from "@cotal-ai/lang";
 import type { RunHostPlanes, RunHostLease, RunJournalActivation } from "@cotal-ai/core";
-import { replayOwnJournal } from "./journal-store.js";
+import { isJournalReadClose, isJournalReadTimeout, replayOwnJournal, ResumeJournalReadInterrupted } from "./journal-store.js";
 import { pauseTokens } from "./pause-tokens.js";
 
 interface RunScopeSnapshot {
@@ -13,6 +13,7 @@ export function createRunScopeAuthority(
   broker: RunHostPlanes,
   runId: string,
   lease: RunHostLease,
+  restorationCloseSignal?: AbortSignal,
 ): RunScopeAuthority {
   const pinned = structuredClone(lease);
   return new RunScopeAuthority(runId, async () => {
@@ -22,7 +23,7 @@ export function createRunScopeAuthority(
       entries: replay.records.flatMap(({ record }) => record.kind === "step" ? [record.entry as JournalEntry] : []),
       activation: last?.kind === "activation" ? last : undefined,
     };
-  }, pinned);
+  }, pinned, restorationCloseSignal);
 }
 
 /** True when `runId` minted the entry: its request id re-derives from this run. A fork prefix keeps
@@ -87,17 +88,30 @@ export class RunScopeDenied extends Error {
  *  replace that reader or provide their own entries. Each decision uses a fresh folded snapshot. */
 export class RunScopeAuthority {
   private reading: Promise<void> = Promise.resolve();
+  private restoring = false;
 
   constructor(
     private readonly runId: string,
     private readonly readJournal: () => Promise<RunScopeSnapshot>,
     private readonly attempt: Pick<RunHostLease, "holder" | "epoch" | "fencingToken">,
+    private readonly restorationCloseSignal?: AbortSignal,
   ) {}
+
+  async duringRestoration<T>(restore: () => Promise<T>): Promise<T> {
+    this.restoring = true;
+    try { return await restore(); }
+    finally { this.restoring = false; }
+  }
 
   private async entries(): Promise<readonly JournalEntry[]> {
     const reading = this.reading.then(() => this.readJournal());
     this.reading = reading.then(() => undefined, () => undefined);
-    const snapshot = await reading;
+    // This only classifies the journal read, not a later pause schedule or migration record write.
+    const snapshot = await reading.catch((error: unknown) => {
+      if (this.restoring && (isJournalReadTimeout(error) || this.restorationCloseSignal?.aborted && isJournalReadClose(error)))
+        throw new ResumeJournalReadInterrupted(this.runId, "restoration", error);
+      throw error;
+    });
     const active = snapshot.activation;
     if (active === undefined || active.run !== this.runId || active.holder !== this.attempt.holder
       || active.epoch !== this.attempt.epoch || active.fencingToken !== this.attempt.fencingToken)

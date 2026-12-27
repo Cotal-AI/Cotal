@@ -9,6 +9,7 @@ export const SURFACE_DOT: Record<SurfaceWord, "ok" | "waiting" | "problem"> = { 
 /** What the question before a space is turned off here says. It is asked while agents may stop with it. */
 export const REMOVAL_QUESTION = {
   title: (space: string): string => `Turn off ${space} on this computer?`,
+  late: (space: string): string => `${space} is already on. Turn it off again?`,
   checking: "Checking which agents are running…",
   none: "No agents are running from this space.",
   unknown: "Cotal couldn't check which agents are running. Any that are running from this space stop.",
@@ -42,7 +43,7 @@ export const CONNECTION_COPY = {
   unreachable: { title: "Can't reach your space", description: "Cotal reconnects by itself when the space answers again.", icon: "warning" },
 } as const;
 
-export type SurfaceCause = "checking" | "connected" | "no-app" | "apps-failed" | "no-space" | "account-only" | "starting" | "offline" | "unreachable" | "service-unreachable" | "service-starting" | "updating" | "update-failed"
+export type SurfaceCause = "checking" | "connected" | "no-app" | "apps-failed" | "no-space" | "account-only" | "starting" | "offline" | "unreachable" | "service-unreachable" | "service-starting" | "service-stopping" | "updating" | "update-failed"
   | "service-silent" | "service-not-running" | "disk-full" | "accounts-unread" | "sign-in" | "computer-removed" | "stopped" | "not-set-up" | "signed-out" | "spaces-need-you" | "needs-fix";
 
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
@@ -61,6 +62,7 @@ export const SURFACE_COPY: Record<SurfaceCause, { word: SurfaceWord; title: stri
   unreachable: { word: "Reconnecting", ...CONNECTION_COPY.unreachable, mark: "Can't reach" },
   "service-unreachable": { word: "Reconnecting", title: "The background service is restarting", description: "Cotal reconnects by itself.", mark: "restarting" },
   "service-starting": { word: "Reconnecting", title: "The background service is starting", description: "Cotal reconnects by itself.", mark: "starting" },
+  "service-stopping": { word: "Reconnecting", title: "The background service is stopping", description: "Any agents on this computer stop with it.", mark: "stopping" },
   "service-silent": { word: "Needs you", title: "Can't reach the background service", description: "It has not answered for a while. Restart it to use this computer from your spaces again.", mark: "Can't reach" },
   "service-not-running": { word: "Needs you", title: "The background service isn't running", description: "It stopped and didn't start again by itself. Start it to use this computer from your spaces again.", mark: "isn't running" },
   "update-failed": { word: "Needs you", title: "Cotal couldn't finish updating", description: "Restart the background service to finish it." },

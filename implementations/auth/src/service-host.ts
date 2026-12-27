@@ -688,6 +688,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement,
       scanManagerGoalIndex: plane.scanManagerGoalIndex,
       authorizeManagerAdmin: plane.authorizeManagerAdmin,
+      authorizeManagerSkills: plane.authorizeManagerSkills,
       authorizeManagerParticipation: plane.authorizeManagerParticipation,
       admitManagerRun: plane.admitManagerRun,
       submitManagerRun: plane.submitManagerRun,

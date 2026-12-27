@@ -40,7 +40,7 @@ export function parseRemoteManagerAdminAuthorizationRequest(raw: unknown, opts: 
   };
 }
 
-type ServeTimeManagerArgs = {
+export type ServeTimeManagerArgs = {
   space: string;
   managerOwner: string;
   proofSecret: string | Uint8Array;

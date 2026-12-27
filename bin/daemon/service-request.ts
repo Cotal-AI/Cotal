@@ -44,12 +44,17 @@ export class ServiceDisconnectAccountChanged extends Error {
   constructor() { super("This space is no longer confirmed for the selected account. Nothing was stopped or removed. Check your spaces again."); }
 }
 
+/** Whether the person agreed to what this removal does now. Where the list was read and no agent runs, it stops none, whatever they were shown. */
 function disconnectReviewMatches({ agents }: ServiceDisconnectReview, reviewed?: ReviewedServiceDisconnect): boolean {
-  if (!reviewed) return agents?.length === 0;
+  if (agents?.length === 0) return true;
+  if (!reviewed) return false;
   if (agents === null || reviewed.agents === null) return agents === reviewed.agents;
   const ids = new Set(reviewed.agents);
   return ids.size === agents.length && agents.every(agent => ids.has(agent.id));
 }
+
+/** Said to somebody who agreed that agents stop, or may stop, when none was running any more. */
+const NONE_TO_STOP = "No agent was running when Cotal checked, so there was none to stop.";
 
 /** How long a Cancel waits at the end for the space's removal here. */
 const REMOVED_HERE_MS = 2_000;
@@ -69,11 +74,11 @@ export async function takeBackSpace(space: string, request: string, { home, mana
   await Promise.race([removed, off.then(() => pause(REMOVED_HERE_MS))]);
 }
 
-/** Start the space's agent host when its turn in the queue comes. One that only waits for its next try has its place already: the queue can be
- *  held for as long as another space takes to connect. Where what turned the space on was cancelled since, or the request that this start belongs
+/** Start the space's agent host when its turn in the queue comes. The turn ends once the start is under way. One that only waits for its next
+ *  try has its place already. Where what turned the space on was cancelled since, or the request that this start belongs
  *  to, it starts nothing and says how the space stands. Where the Cancel leaves the space on, the account's next list starts it. */
 export function startInTurn<T>({ space, id }: { readonly space: string; readonly id: string }, admitted: (start: () => HostedManager | Promise<HostedManager>) => Promise<T>, { home, managers, reconciler }: Pick<Dependencies, "home" | "managers" | "reconciler">): Promise<T> {
-  const asked = reconciler.switches.signal(space, id);
+  const asked = reconciler.switches.signal(space, id), at = performance.now();
   const unlessCancelled = (start: () => Promise<HostedManager>) => admitted(async () => {
     const cancelled = asked?.aborted ? asked : reconciler.switches.signal(space, id);
     if (cancelled?.aborted) return managers.status(space);
@@ -82,7 +87,7 @@ export function startInTurn<T>({ space, id }: { readonly space: string; readonly
   });
   // The space can be turned off before this one is admitted. Then it starts nothing either.
   if (managers.status(space).nextTryAt !== undefined) return unlessCancelled(async () => await managers.startWaiting(space) ?? managers.status(space));
-  return reconciler.serial(() => unlessCancelled(() => { clearCompletedLocalWithdrawal(home, space); return managers.start(space); }));
+  return reconciler.queue.start(begun => unlessCancelled(() => { clearCompletedLocalWithdrawal(home, space); return managers.start(space, begun, at); }));
 }
 
 export async function serviceRequest(request: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {
@@ -107,6 +112,7 @@ export async function serviceRequest(request: Request, { home, services, manager
     if (removing && removing.provider === undefined && review && !disconnectReviewMatches(review, removing.reviewed)) {
       throw new ServiceDisconnectReviewRequired(review, removing.reviewed !== undefined);
     }
+    const noneToStop = removing?.reviewed !== undefined && removing.reviewed.agents?.length !== 0 && review?.agents?.length === 0;
     // Keep the existing early cancellation for unscoped removal. A scoped removal must first
     // reach the head of the account queue and read custody again, after the agent review's awaits.
     const disconnect = removing && removing.provider === undefined ? services.disconnect(space) : undefined;
@@ -133,7 +139,7 @@ export async function serviceRequest(request: Request, { home, services, manager
       reconciler.localRemoval(space);
       try { await managers.disconnect(space); }
       finally { disconnected = await removal!; }
-      return disconnected;
+      return noneToStop && disconnected.state === "disconnected" ? { ...disconnected, message: `${disconnected.message}. ${NONE_TO_STOP}` } : disconnected;
     }));
   };
   const result = await run().catch((error: unknown): ServiceConnectionResult => {

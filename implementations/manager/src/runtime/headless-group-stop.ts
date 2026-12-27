@@ -84,27 +84,33 @@ export class HeadlessGroupStop {
   private refresh(): boolean {
     if (this.gone) return false;
     if (this.members === undefined) return true;
-    let current: Map<number, string>;
-    try { current = this.readMembers(); }
-    catch { throw new UnverifiedHeadlessGroup("the original headless process group could not be verified"); }
-    if (this.gone) return false;
-    for (const [pid, start] of this.members) {
-      if (current.get(pid) !== start || this.memberStart(pid) !== start) continue;
-      this.members = current;
-      return true;
+    for (;;) {
+      let current: Map<number, string>;
+      try { current = this.readMembers(); }
+      catch { throw new UnverifiedHeadlessGroup("the original headless process group could not be verified"); }
+      if (this.gone) return false;
+      const known = [...this.members].filter(([pid, start]) => current.get(pid) === start);
+      if (known.some(([pid, start]) => this.memberStart(pid) === start)) {
+        this.members = current;
+        return true;
+      }
+      if (known.length === 0) throw new UnverifiedHeadlessGroup("the original headless process group could not be verified");
+      // The last known members ended after they were read, so the group is read again.
     }
-    throw new UnverifiedHeadlessGroup("the original headless process group could not be verified");
   }
 
   private readMembers(): Map<number, string> {
-    const pids = processGroupMembers(this.pid, true);
-    if (pids.length === 0) this.gone = true;
-    const members = new Map<number, string>();
-    for (const pid of pids) {
-      const start = this.memberStart(pid);
-      if (start !== undefined) members.set(pid, start);
+    for (;;) {
+      const pids = processGroupMembers(this.pid, true);
+      if (pids.length === 0) this.gone = true;
+      const members = new Map<number, string>();
+      for (const pid of pids) {
+        const start = this.memberStart(pid);
+        if (start !== undefined) members.set(pid, start);
+      }
+      // Every listed process can end before its start time is read. Only a new list then shows whether the group is empty.
+      if (this.gone || members.size > 0) return members;
     }
-    return members;
   }
 
   private memberStart(pid: number): string | undefined {

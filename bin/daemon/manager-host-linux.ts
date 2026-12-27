@@ -10,6 +10,7 @@ import { WorkerLaunchFailure } from "./worker-startup-report.js";
 import { ManagerStartupError } from "./manager-start-failure.js";
 import { retireSystemdEnvironment, systemdEnvironmentProperties, systemdEnvironmentUnits } from "./systemd-environment.js";
 import { acquireLockAsync } from "@cotal-ai/core";
+import { processEnded } from "@cotal-ai/seat";
 import type { DaemonWorkerHost, ManagerHost, ManagerIdentity, ManagerLaunch, SupervisorAttestation } from "./manager-host.js";
 import { supervisorLaunchPins, type ServiceRead } from "./manager-supervisor.js";
 
@@ -111,7 +112,7 @@ export function linuxManagerAlive(id: Pick<ManagerIdentity, "pid" | "birth">): b
   if (birth) {
     if (birth !== id.birth) return false;
     try { return !/^\S+ \(.+\) [ZX] /s.test(readFileSync(`/proc/${id.pid}/stat`, "utf8")); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+    catch (error) { if (processEnded(error)) return false; throw error; }
   }
   try { process.kill(id.pid, 0); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;

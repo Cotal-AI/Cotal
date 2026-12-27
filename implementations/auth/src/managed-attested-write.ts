@@ -16,7 +16,7 @@ import {
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
 import {
-  SpawnerGrantRefusal, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, loadActorLedger, rollbackManagedActorIf, withManagedGrantTransaction, type ActorRow,
+  SpawnerGrantRefusal, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, loadActorLedger, withManagedGrantTransaction, type ActorRow,
 } from "./ledger.js";
 import { assertManagedParentContinuity, captureManagedParent } from "./managed-parent-edge.js";
 import { attemptReceipt, readAttemptReceipt, recordAttemptReceipt, sameReceipt } from "./managed-attempt-receipt.js";
@@ -232,16 +232,26 @@ async function reconcile(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Re
   const { enabled, final } = await grantPlan(deps, args, r, refuse);
   if (!sameReceipt(receipt, receiptOf(deps, r, uid, final)))
     refuse("conflict", `the request differs from the attempt that wrote the row held for "${t.actor}" at lifecycle ${held.lifecycleUid}: a field of the attempt receipt changed, and this start stays held`);
-  const edge = held.originalDelegation;
-  if (edge === undefined || edge.occurrence.kind !== "issued-spawn" || edge.occurrence.subject !== served)
-    refuse("conflict", `the row held for "${t.actor}" carries no edge for this spawn: it is neither adopted nor answered`);
-  if (captureGrantOccurrence(deps.dir, { owner: args.owner, actor: t.actor, uid })?.grantOccurrence !== edge.grantOccurrence) {
-    if (held.custody === undefined) refuse("conflict", `the row held for "${t.actor}" records no custody, so it is not removed`);
-    const removed = rollbackManagedActorIf(deps.dir, args.owner, t.actor, { lifecycleUid: uid, custody: held.custody });
-    refuse("conflict", `the row for "${t.actor}" at lifecycle ${uid} had no occurrence pin (${removed}): the row of this occurrence was removed, the uid ${uid} stays burned and the handoff stays consumed, so this start is held and a new start needs a new spawn`);
-  }
-  withManagedGrantTransaction(deps.dir, tx => { assertManagedParentContinuity(tx.read, deps.space, edge, enabled, assertWithinRunDelegation, deps.dir); });
-  return { row: held, wrote: false, final, state: snapshot(state) };
+  return withManagedGrantTransaction(deps.dir, tx => {
+    const current = tx.read(args.owner, t.actor);
+    const edge = current?.originalDelegation;
+    if (current?.kind !== "managed-agent" || current.lifecycleUid !== uid || edge === undefined ||
+        edge.occurrence.kind !== "issued-spawn" || edge.occurrence.subject !== served)
+      refuse("conflict", `the row held for "${t.actor}" carries no edge for this spawn: it is neither adopted nor answered`);
+    if (captureGrantOccurrence(deps.dir, { owner: args.owner, actor: t.actor, uid })?.grantOccurrence !== edge.grantOccurrence) {
+      if (current.restrictionRevision !== undefined || current.custody === undefined)
+        refuse("conflict", `the row held for "${t.actor}" has no confirmed occurrence pin and is not removed`);
+      const removed = tx.rollbackManagedIf(args.owner, t.actor, { lifecycleUid: uid, custody: current.custody });
+      refuse("conflict", `the row for "${t.actor}" at lifecycle ${uid} had no occurrence pin (${removed}): the row of this occurrence was removed, the uid ${uid} stays burned and the handoff stays consumed, so this start is held and a new start needs a new spawn`);
+    }
+    assertManagedParentContinuity(tx.read, deps.space, edge, enabled, assertWithinRunDelegation, deps.dir);
+    const { scope, allowSubscribe, allowPublish, role, eventPayloads } = current;
+    const persisted: FinalGrant = { scope, allowSubscribe, allowPublish,
+      subscribe: final.subscribe.filter(channel => patternInAllow(allowSubscribe, channel, enabled)),
+      ...(role !== undefined ? { role } : {}), ...(eventPayloads === false ? { eventPayloads } : {}) };
+    const { kind: _kind, ...row } = current;
+    return { row, wrote: false, final: persisted, state: snapshot(state) };
+  });
 }
 
 /** Write one fresh managed child with its attested parent edge, or refuse and say what exists. */

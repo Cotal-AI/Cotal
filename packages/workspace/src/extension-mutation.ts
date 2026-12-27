@@ -99,7 +99,8 @@ export function claimGlobalNpmUpdateLock(root: string, opts: { waitMs?: number; 
     }
     assertNoProcessMutation(globalUpdateChildPath(canonicalRoot), "global cotal-ai update child", budget);
     if (opts.renew) {
-      const fd = openSync(lock, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      // Windows changes a file's times only through a handle that may write.
+      const fd = openSync(lock, (process.platform === "win32" ? constants.O_RDWR : constants.O_RDONLY) | (constants.O_NOFOLLOW ?? 0));
       let timer: ReturnType<typeof setInterval> | undefined;
       stopRenewing = () => { clearInterval(timer); stopRenewing = undefined; closeSync(fd); };
       if (JSON.parse(readFileSync(fd, "utf8")).nonce !== held.nonce) throw new Error("global update reservation changed before renewal");

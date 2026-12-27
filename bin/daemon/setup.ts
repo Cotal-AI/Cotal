@@ -15,7 +15,7 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath, SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
 import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -444,7 +444,10 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
       const spaces = registration.spaces.filter(space => space.desired).map(space => space.space).sort();
       const spacesPending = restarted === true && spaces.length === 0 && registration.desiredRevision === undefined;
       const result = { account: registration.sub, label: registration.label, computer: registration.computer, machineId: registration.machineId, spaces, spacesPending, steps, ...(unit ? { unit } : {}) };
-      if (!pending) steps.push({ step: "register", outcome: "registered", detail: "this computer is registered with the account" });
+      if (!pending) {
+        steps.push({ step: "register", outcome: "registered", detail: `This computer is registered with the account. ${SKILLS_FROM_CLOUD_NOTICE}` });
+        opts.report(SKILLS_FROM_CLOUD_NOTICE);
+      }
       if (!spacesPending) return result;
       if (!pending) opts.report("account: waiting for the account to confirm which spaces use this computer");
       pending = result;
@@ -581,7 +584,7 @@ function registrationResult(opts: SetupOptions, steps: SetupStep[], r: RegisterR
   }
   if (!opts.noManager) {
     steps.push({ step: "register", outcome: r.outcome, detail: r.message });
-    opts.report(`register: ${r.outcome}; ${r.message}`, steps.at(-1));
+    opts.report(r.outcome === "registered" ? `register: registered, service ${r.endpoint}, instance ${r.instanceId}` : `register: ${r.outcome}; ${r.message}`, steps.at(-1));
     return r;
   }
   const native = { native: { code: (r.outcome === "refused" && "reason" in r ? r.reason : r.outcome).toUpperCase().replaceAll("-", "_") }, ...("remedy" in r ? { remedy: r.remedy } : {}) };

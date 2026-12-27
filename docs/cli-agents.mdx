@@ -82,6 +82,11 @@ undo what it already did. A Manager that cannot end the turn this way refuses be
 Managed Hermes agents on Linux and macOS can sleep with their conversation profiles. A Hermes wake
 refuses if it cannot reopen the recorded profile.
 
+After ordinary sleep, Pi can reopen a saved conversation in a custom session folder even if the
+Manager restarted. If the recorded file is missing, Pi starts a new conversation and gets a notice.
+If the Manager cannot verify the recorded file, the agent stays asleep. Pi seats put to sleep by an
+older Manager ask Pi to reopen the conversation by ID; if it cannot, the seat stays asleep.
+
 On a user-auth mesh, sleep reports a deadline. Wake must start before that time. It can also
 refuse if there is no room to start another agent. After ordinary sleep the receipt says whether
 the conversation is the same or fresh. After a forced sleep or an unexpected exit that the Manager

@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { mintLifecycleUid } from "@cotal-ai/core";
-import { SKILL_REPORT_FORMAT, type SkillReport } from "@cotal-ai/core/agent-selection";
+import { SKILL_REPORT_FORMAT, type SelectedSkills, type SkillReport } from "@cotal-ai/core/agent-selection";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
-import { prepareSeatSkills, readSeatSelection, recordMesh } from "@cotal-ai/workspace";
+import { changeSeatSkills, prepareSeatSkills, readSeatSelection, recordMesh, SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { fixture } from "../../../packages/core/smoke/skill-fixture.js";
 import { promisify } from "node:util";
+import { reportSkillsUpdate } from "../src/commands/update-skills-notice.js";
 
 const root = mkdtempSync(join(tmpdir(), "cotal-skill-cli-"));
 const cli = resolve(import.meta.dirname, "../../../bin/dist/cotal.js");
@@ -23,6 +24,30 @@ process.env.COTAL_HOME = join(home, ".cotal");
 const opts = { cwd: root, encoding: "utf8" as const, timeout: 20_000 };
 const command = (...words: string[]) => [cli, ...words];
 const run = (...words: string[]) => JSON.parse(execFileSync(process.execPath, command(...words, "--json"), opts)).result;
+
+/** What an update from one version to another says about skills that its owner can now change remotely. */
+function updateNotice(previous: string | undefined, current: string, code = 0): string[] {
+  const said: string[] = [];
+  assert.equal(reportSkillsUpdate({ env: { COTAL_UPDATE_PREVIOUS_VERSION: previous }, out: (line) => { said.push(line); } }, current, code), code);
+  return said;
+}
+
+async function removalReports(dir: string, agent: string, add: SelectedSkills[], report: SkillReport) {
+  const observed: string[] = [];
+  const personal = report.skills[0]!;
+  for (const [state, source, behind] of [
+    ["listed", "managed", false], ["listed", "unknown", false], ["unconfirmed", undefined, false], ["listed", undefined, true],
+  ] as const) {
+    const saved = readSeatSelection(dir)!;
+    assert.ok(changeSeatSkills(dir, saved.revision, { add }).ok);
+    const revision = saved.revision + 2;
+    const pending = promisify(execFile)(process.execPath, command("agent", "selection", agent, "--remove", "example/write-copy", "--json"), opts);
+    writeSecretFileAtomic(join(dir, "report.json"), JSON.stringify({ ...report, revision, applied: revision - Number(behind), state,
+      skills: [personal, ...(source ? [{ name: personal.name, from: source }] : [])] }));
+    observed.push(JSON.parse((await pending).stdout).result.removals[0].state);
+  }
+  assert.deepEqual(observed, ["Still listed", "Removal not confirmed", "Removal not confirmed", "Removal not confirmed"]);
+}
 
 try {
   assert(run("library").packages.some((item: { package: { name: string } }) => item.package.name === "general-skills"));
@@ -45,6 +70,7 @@ try {
   const agent = "reader", space = "local", lifecycleUid = mintLifecycleUid();
   recordMesh({ root: project, space, server: "nats://127.0.0.1:1", mode: "open", ts: new Date().toISOString() });
   const launch = prepareSeatSkills({ workspaceRoot: project, lifecycleUid, agent, space, choice: { skills: ["example"] } });
+  const originalSkills = readSeatSelection(launch.dir!)!.skills;
   const revision = launch.view.revision;
   assert.equal(run("agent", "selection", agent).selection.revision, revision);
   assert.throws(() => run("agent", "selection", "remote-reader"), (error) => (error as { stdout?: string }).stdout?.includes("remote-reader has no skill list on this computer") === true);
@@ -69,14 +95,13 @@ try {
   assert.equal(modeled.selection.choices.secondCheckBySomeoneElse, "yes");
   assert.deepEqual(modeled.selection.limits, [{ text: "Ask before publishing" }]);
   assert.equal(modeled.guidanceChanged, true);
-  // One skill can go while another of the same package comes, and a newer report still answers.
+  // One skill can go while another of the same package comes, but a newer report cannot confirm it.
   const swap = promisify(execFile)(process.execPath, command("agent", "selection", agent, "--add", "general-skills/hand-over-work", "--remove", "general-skills/find-out-what-happened", "--no-operating-model", "--json"), opts);
   const swapDeadline = Date.now() + 8_000;
   while (readSeatSelection(launch.dir!)?.revision === revision + 2 && Date.now() < swapDeadline) await delay(50);
   writeSecretFileAtomic(join(launch.dir!, "report.json"), JSON.stringify({ ...report, revision: revision + 4, applied: revision + 4, skills: [] }));
   const swapped = JSON.parse((await swap).stdout).result;
   assert.deepEqual(swapped.selection.skills.map((entry: { package: string; only?: string[] }) => [entry.package, entry.only]), [["general-skills", ["hand-over-work"]]]);
-  assert.equal(swapped.removals.find((item: { name: string }) => item.name === "find-out-what-happened").state, "Skill no longer available");
   // A newer change that failed does not make an applied removal a failed one.
   writeSecretFileAtomic(join(launch.dir!, "report.json"), JSON.stringify({ ...report, revision: revision + 3, applied: revision + 3, skills: [] }));
   const last = promisify(execFile)(process.execPath, command("agent", "selection", agent, "--remove", "general-skills/hand-over-work", "--json"), opts);
@@ -84,11 +109,16 @@ try {
   while (readSeatSelection(launch.dir!)?.revision === revision + 3 && Date.now() < lastDeadline) await delay(50);
   writeSecretFileAtomic(join(launch.dir!, "report.json"), JSON.stringify({ ...report, revision: revision + 5, applied: revision + 4, state: "failed", reason: "refused by the application", skills: [] }));
   assert.deepEqual(JSON.parse((await last).stdout).result.removals, [{ name: "hand-over-work", state: "Removal not confirmed" }]);
+  await removalReports(launch.dir!, agent, originalSkills, report);
+  assert.equal(swapped.removals.find((item: { name: string }) => item.name === "find-out-what-happened").state, "Removal not confirmed");
   const answer = (error: unknown) => (error as { stdout?: string }).stdout ?? "";
   assert.throws(() => run("agent", "selection", agent, "--add", "general-skills/find-out-what-happened", "--remove", "general-skills/find-out-what-happened"), (error) => answer(error).includes("cannot both choose and switch off"));
   assert.throws(() => run("library", "remove", "example@1"), (error) => answer(error).includes("an exact version"));
   assert.equal(run("library", "remove", "example@1.0.0").packages[0].name, "example");
   assert.throws(() => run("library", "remove", "example"), (error) => answer(error).includes('"code":"OPERATION_FAILED","message":"no added package example'));
+  for (const previous of ["0.230.0", "0.240.0", undefined, "not-a-version"]) assert.deepEqual(updateNotice(previous, "0.241.0"), [SKILLS_FROM_CLOUD_NOTICE], String(previous));
+  for (const [previous, current, code] of [["0.241.0", "0.241.0", 0], ["0.241.0", "0.242.0", 0], ["0.240.0", "0.241.0", 1]] as const)
+    assert.deepEqual(updateNotice(previous, current, code), [], `${previous} to ${current}, exit ${code}`);
   console.log("skill CLI smoke: library commands, local selection, removals and personal reports passed");
-  emitSentinel({ passed: 16, failed: 0 });
+  emitSentinel({ passed: 26, failed: 0 });
 } finally { rmSync(root, { force: true, recursive: true }); }

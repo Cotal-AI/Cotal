@@ -27,7 +27,7 @@ import {
   type IssuedCaller, type IssuedSourceRef, type IssuerSession, type RemoteManagedAgentEnrollmentRequest, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  assertWithinRunDelegation, findActorUnified, findManagedActor, grantActor, grantManagedActor, ledgerActorSourceIsLive, ledgerRowFilename,
+  assertWithinRunDelegation, findActorUnified, findInteractiveActor, findManagedActor, grantActor, grantManagedActor, ledgerActorSourceIsLive, ledgerRowFilename,
   managedActorLedgerDir, newActorToken, revokeActor, revokeManagedActor, withManagedGrantTransaction, type ActorRow,
 } from "../src/ledger.js";
 import {
@@ -39,8 +39,9 @@ import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, type Obser
 import { captureGrantOccurrence, readParentAdmission, recordParentAdmission } from "../src/managed-parent-admission.js";
 import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
-import { handleVerifyManagedAgentEnrollment } from "../src/service-manager-routes.js";
+import { dispatchManagerAuthorityRequest, handleVerifyManagedAgentEnrollment } from "../src/service-manager-routes.js";
 import { managedAgentAuthority, type ManagedAgentDeps } from "../src/service-managed-agents.js";
+import { managedRetirementAuthority, type ManagedRetirementDeps } from "../src/service-managed-retirement.js";
 
 export type Narrower = {
   capabilities?: string[]; role?: string | null; subscribe?: string[]; allowSubscribe?: string[]; allowPublish?: string[]; eventPayloads?: false;
@@ -127,6 +128,7 @@ export interface Rig {
   requestFor(actor: string, tokenHash: string, served?: string, target?: Partial<Record<keyof Target, unknown>>, manager?: { instanceId?: string; managerLifecycleUid?: string }): RemoteManagedAgentEnrollmentRequest;
   /** One POST to stock's own `handleVerifyManagedAgentEnrollment` over a loopback socket in this process. The context it gets wires verify and commit to the deps this rig builds, with the real dir, KV and issuer session; the observation stand-in is the rig's own. */
   door(body: unknown, over?: Partial<AttestedWriteDeps>, plane?: { noHandoffKv?: true }): Promise<DoorAnswer>;
+  prepareRetirement(dir: string, request: unknown, deprovision: ManagedRetirementDeps["deprovisionManagedFootprint"]): Promise<unknown>;
   /** Stock's own `enrollManagedAgent` over the same deps, with the durables it provisions made on the rig's broker. It answers nothing: read the row. */
   enroll(request: RemoteManagedAgentEnrollmentRequest): Promise<void>;
   write(request: RemoteManagedAgentEnrollmentRequest, proposed?: Partial<AttestedWriteArgs["proposed"]>, over?: Partial<AttestedWriteDeps>): Promise<AttestedWriteResult>;
@@ -368,6 +370,16 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
   });
   return {
     space, dir, owner, reg, handoffs, name, requestFor, take: deps.takeObservedSpawnRequest, wire: { nc, servers: issuer.servers, auth: issuer.auth },
+    prepareRetirement: async (targetDir, request, deprovisionManagedFootprint) => {
+      const { actor } = request as { actor: string };
+      if (!findInteractiveActor(targetDir, owner, actor))
+        grantActor(targetDir, { owner, actor, scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
+      const retirement = managedRetirementAuthority(partialCtx<ManagedRetirementDeps>({
+        dir: targetDir, space, dataAccount: { signingSeed: SECRET }, observeLegacyManagerGate: deps.observeManagerGate,
+        refuseIfFenced: () => {}, serializedForAlias: deps.serializedForAlias, deprovisionManagedFootprint,
+      }));
+      return dispatchManagerAuthorityRequest(partialCtx({ dir: targetDir, ...retirement }), owner, { request });
+    },
     enroll: async request => {
       streamsReady ??= (async () => { await setupSpaceStreams({ servers: issuer.servers, space, creds: await mintCreds(issuer.auth, newIdentity(), "provisioner") }); })();
       await streamsReady;

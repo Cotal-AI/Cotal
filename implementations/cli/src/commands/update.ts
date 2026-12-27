@@ -118,6 +118,7 @@ import { admitReconciliation, refusal, reportRunningManagers } from "./update-co
 import { repairLocalSplitDelivery } from "./update-delivery-repair.js";
 import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
 import { recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateStopReason } from "./update-refusal-record.js";
+import { reportSkillsUpdate } from "./update-skills-notice.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -784,7 +785,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
       if (result !== 0) return result;
       // Only a child whose native custody survived the service boundary can verify activation.
       // Other automatic helpers retain their existing post-exit activation path.
-      if (rt.env.COTAL_AUTO_UPDATE === "1" && !independent) return 0;
+      if (rt.env.COTAL_AUTO_UPDATE === "1" && !independent) return reportSkillsUpdate(rt, current, 0);
     }
     try {
       const recovery = readUpdateRecovery();
@@ -794,7 +795,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
       failUpdate(rt, "installed daemon generation", c.red(`✗ installed daemon generation: ${refusal(error)}`));
       return 1;
     }
-    return journaled ? 0 : reconcileCurrent(current, rt, target, (ok) => ok ? 0 : 1, true);
+    return reportSkillsUpdate(rt, current, journaled ? 0 : await reconcileCurrent(current, rt, target, (ok) => ok ? 0 : 1, true));
   }
 
   if (self) {
@@ -1338,7 +1339,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     failUpdate(rt, "installed global cotal-ai could not be verified", c.red(`✗ installed global cotal-ai could not be verified: ${message(e)}`));
     return await repairReplacement(`installed entry verification failed: ${message(e)}`);
   }
-  const env: NodeJS.ProcessEnv = { ...rt.env, ...(prefix ? { npm_config_prefix: prefix } : {}), [UPDATE_TARGET_ENV]: targetVersion, [UPDATE_PARENT_ENV]: String(rt.pid), ...(rt.env.COTAL_AUTO_UPDATE !== "1" ? { [UPDATE_PARENT_WAITS_ENV]: "1" } : {}) };
+  const env: NodeJS.ProcessEnv = { ...rt.env, ...(prefix ? { npm_config_prefix: prefix } : {}), [UPDATE_TARGET_ENV]: targetVersion, [UPDATE_PARENT_ENV]: String(rt.pid), COTAL_UPDATE_PREVIOUS_VERSION: current, ...(rt.env.COTAL_AUTO_UPDATE !== "1" ? { [UPDATE_PARENT_WAITS_ENV]: "1" } : {}) };
   delete env[EXT_UPDATE_PARENT_ENV];
   if (hangup) return 129;
   rt.out(`Reconciling installed cotal-ai@${targetVersion}`);
