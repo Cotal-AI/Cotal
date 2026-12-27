@@ -26,10 +26,15 @@ export function firstStart(wanted: () => boolean, connectors: () => Promise<void
   };
 }
 
-/** Say in `host.view` what its start waits for, as soon as that takes more than a moment. Mostly it doesn't, and then nothing is said. */
-export async function named<T>(host: { view: HostedManager }, kind: "connectors" | "program", work: Promise<T>, changed: () => void): Promise<T> {
+/** Say in `host.view` what its start waits for, as soon as that takes more than a moment. Mostly it doesn't, and then nothing is said. From
+ *  then on the space is on its way, however it stood before. */
+export async function named<T>(host: { view: HostedManager; stopping: boolean }, kind: "connectors" | "program", work: Promise<T>, changed: () => void): Promise<T> {
   const startedAt = new Date().toISOString();
-  const timer = setTimeout(() => { host.view = { ...host.view, startupPhase: { kind, startedAt } }; changed(); }, 1_000);
+  const timer = setTimeout(() => {
+    if (host.stopping) return;
+    host.view = { ...host.view, state: "starting", connection: undefined, reason: undefined, lastRefusal: undefined, next: undefined, observedAt: undefined, startupPhase: { kind, startedAt } };
+    changed();
+  }, 1_000);
   try { return await work; }
   finally {
     clearTimeout(timer);

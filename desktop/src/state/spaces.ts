@@ -238,11 +238,12 @@ export class Spaces extends Store<SpacesState> {
         if (now?.group === "using" && matches(this.target(now), target)) this.used(space); else this.unseen("add", row, target);
       } catch (error) {
         if (signal.aborted && (on.sent || uncertain(error))) return await this.cancelled(row, target);
-        await this.service.read();
+        const read = await this.service.read();
         if (uncertain(error)) this.unseen("add", row, target);
         else {
-          // It is on here and can't run yet. Its row says why and has the button for that, so nothing says it a second time.
-          const now = this.stands(space);
+          // It is on here and can't run yet. Its row says why and has the button for that, so nothing says it a second time. A status from before
+          // proves none of that.
+          const now = read ? this.stands(space) : undefined;
           if (now?.group === "using" && helps(now) && matches(this.target(now), target)) return;
         }
         throw error;

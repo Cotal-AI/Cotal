@@ -289,6 +289,16 @@ test("an add that failed is said once: on the row where that has the button for 
   }
 });
 
+test("an add that failed says so where nobody can say how the space stands now", async context => {
+  const it = await open(context);
+  it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, state: "refused", startupFailure: "connector-setup-failed" })] });
+  await it.app.service.read();
+  assert.equal(row(it, "launch").fix?.label, "Set up agent apps again");
+  it.replies.setup = () => { it.status = silent(); return refused("DEPENDENCY_UNAVAILABLE", { message: "The background service refused this request." }); };
+  await it.app.spaces.add(row(it, "launch"));
+  assert.deepEqual([it.app.service.get().phase, it.state("space:launch")], ["silent", "failed"], "what the row said before proves nothing");
+});
+
 test("a row says what its start waits for before the agent host itself runs", async context => {
   const it = await open(context);
   for (const [kind, text] of [["connectors", "Connecting. Setting up your agent apps…"], ["program", "Connecting. Getting Cotal ready for your agents. This takes longer the first time…"]] as const) {

@@ -9,16 +9,19 @@ import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { globalConfigDir } from "@cotal-ai/core";
 import { recordMesh, removeMeshes, spaceSegment } from "@cotal-ai/workspace";
-import { saveIdpSession } from "@cotal-ai/auth";
+import { IdpLoginCancelled, saveIdpSession } from "@cotal-ai/auth";
 import { createHostedManagers } from "../daemon/manager.js";
-import { daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
+import { clearCompletedLocalWithdrawal, daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
 import { createServer, type AddressInfo } from "node:net";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
-import { daemonPathsFor } from "../daemon/endpoint.js";
+import { DAEMON_PROTOCOL_VERSION, daemonPathsFor } from "../daemon/endpoint.js";
 import { platformManagerHost } from "../daemon/manager-host-platform.js";
 import { ManagerUnitIdentityTimeout } from "../daemon/manager-unit.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { DESKTOP_FEED } from "../daemon/desktop-latest.js";
+import { createLoginCoordinator } from "../daemon/login.js";
+import { createServiceConnections } from "../daemon/service.js";
+import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 privateUserHome();
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), "manager-startup-")));
@@ -170,6 +173,8 @@ try {
   if (process.platform === "linux" || process.platform === "darwin") {
     process.execArgv.splice(0, process.execArgv.length, ...oldExec);
     const { createHostedManagers: createInstalledManagers } = await import(new URL("../dist/daemon/manager.js", import.meta.url).href) as typeof import("../daemon/manager.js");
+    const { createDaemonWorker: createInstalledWorker } = await import(new URL("../dist/daemon/worker.js", import.meta.url).href) as typeof import("../daemon/worker.js");
+    const { platformManagerHost: installedHost } = await import(new URL("../dist/daemon/manager-host-platform.js", import.meta.url).href) as typeof import("../daemon/manager-host-platform.js");
     const app = join(home, "app");
     const entry = join(app, "dist", "cotal.js");
     const version = JSON.parse(readFileSync(stamp, "utf8")).generation as string;
@@ -256,27 +261,88 @@ try {
       assert.deepEqual(copies(), kept, "the start uses that copy");
     } finally { await early.close(); }
     console.log("PASS what the first Manager waits for is prepared ahead, without a start");
-    // A start whose connectors have to be set up first, which takes two seconds here.
+    // Connectors that have to be set up first, which takes two seconds here, or fails.
     const unfinished = join(globalConfigDir(), "installs", createHash("sha256").update(entry).digest("hex"), "sets", version, "cotal", "seed", "reconcile.cursor.json");
-    writeFileSync(entry, `import { rmSync } from "node:fs";
-      if (process.argv.slice(2).join(" ") !== "ext seed") process.exit(61);
+    const broken = join(home, "app-seed-broken");
+    writeFileSync(entry, `import { existsSync, rmSync } from "node:fs";
+      if (process.argv.slice(2).join(" ") !== "ext seed" || existsSync(${JSON.stringify(broken)})) process.exit(61);
       setTimeout(() => rmSync(${JSON.stringify(unfinished)}), 2_000);`);
-    writeFileSync(unfinished, "{}");
-    rmSync(launched);
-    const slow = createInstalledManagers(home, version), phases: (string | undefined)[] = [];
+    const again = () => { writeFileSync(unfinished, "{}"); rmSync(launched, { force: true }); };
+    const slow = createInstalledManagers(home, version), space = "startup-proof";
+    const turnedOff = async () => { await slow.disconnect(space, { local: true }); clearCompletedLocalWithdrawal(home, space); };
+    const shown = async (wanted: () => boolean) => { for (const end = Date.now() + 30_000; Date.now() < end && !wanted();) await pause(25); assert.ok(wanted(), JSON.stringify(slow.status(space))); };
     try {
-      let over = false;
-      const starting = slow.start("startup-proof").finally(() => { over = true; });
-      while (!over) {
-        const phase = slow.status("startup-proof").startupPhase?.kind;
-        if (!phases.length || phases.at(-1) !== phase) phases.push(phase);
-        await pause(25);
+      for (const [before, prepare] of [
+        [undefined, async () => {}],
+        ["stopped", turnedOff],
+        ["refused", async () => { await turnedOff(); again(); writeFileSync(broken, ""); await slow.start(space); rmSync(broken); }],
+      ] as const) {
+        await prepare();
+        if (before) assert.equal(slow.status(space).state, before);
+        again();
+        const seen: string[] = [];
+        let over = false;
+        const starting = slow.start(space).finally(() => { over = true; });
+        while (!over) {
+          const { state, startupPhase } = slow.status(space), now = startupPhase ? `${state}, ${startupPhase.kind}` : "";
+          if (seen.at(-1) !== now) seen.push(now);
+          await pause(25);
+        }
+        const begun = await starting;
+        assert.ok(existsSync(launched), begun.lastExit ?? begun.reason ?? "the Manager child did not start");
+        assert.deepEqual(seen.slice(0, 3), ["", "starting, connectors", ""], `it is on its way while that lasts, and only then says so (${before ?? "first"})`);
       }
-      const begun = await starting;
-      assert.ok(existsSync(launched), begun.lastExit ?? begun.reason ?? "the Manager child did not start");
-      assert.deepEqual(phases.slice(0, 3), [undefined, "connectors", undefined], "it says so while it lasts, and only then");
-    } finally { await slow.close(); Reflect.deleteProperty(globalThis, key); }
-    console.log("PASS a start says what it waits for when that takes more than a moment");
+      console.log("PASS a start says what it waits for when that takes more than a moment, however the space stood before");
+      // An update holds the service back meanwhile, and then doesn't happen.
+      await turnedOff();
+      again();
+      const starting = slow.start(space);
+      await shown(() => slow.status(space).startupPhase?.kind === "connectors");
+      const preparing = slow.prepareGenerationRestart("fixture");
+      assert.equal((await starting).state, "restarting");
+      await preparing;
+      assert.equal(existsSync(launched), false, "nothing starts while the update holds it back");
+      await slow.abortGenerationRestart("fixture");
+      await shown(() => existsSync(launched));
+      console.log("PASS a start that an update held back goes on after it");
+    } finally { await slow.close(); }
+    // A sign-in is called off, and the service ends or hands over, while what it began ahead of any Manager still runs.
+    const runtime = mkdtempSync(join(tmpdir(), "mgr-")), { assertAvailable } = installedHost;
+    installedHost.assertAvailable = async () => {};
+    try {
+      for (const way of process.platform === "linux" ? ["close", "handover"] as const : ["close"] as const) {
+        rmSync(join(home, "daemon", spaceSegment(space)), { recursive: true, force: true });
+        for (const store of stores) rmSync(store, { recursive: true, force: true });
+        again();
+        const services = createServiceConnections(home), noop = () => {};
+        const worker = await createInstalledWorker(DAEMON_OWNER_PROTOCOLS, {
+          opts: { paths: daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), sessionDir: home, version, independentManagerUnits: process.platform === "linux",
+            login: createLoginCoordinator({ sessionDir: home, establish: ({ signal }) => new Promise((_, reject) => signal!.addEventListener("abort", () => reject(new IdpLoginCancelled()))) }) },
+          machineHome: home, services, diskFull: createDiskFullState(noop), notifyStatusWatchers: noop,
+          counters: { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0,
+            connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 },
+        });
+        try {
+          worker.start(() => false, async () => {});
+          await worker.settled();
+          let attempt = "";
+          worker.handle({ v: DAEMON_PROTOCOL_VERSION, id: "sign-in", op: "login-start", idp }, { write: async () => {}, replyTask: noop, loginStarted: id => { attempt = id; }, loginFinished: noop, restartOwner: () => "" });
+          assert.equal((await worker.cancelLogin(attempt)).outcome, "cancelled");
+          assert.equal(existsSync(unfinished), true, "the connectors are still being set up");
+          if (way === "handover") {
+            // From here the service looks like an installation that keeps its Managers over an update.
+            Reflect.deleteProperty(globalThis, key);
+            const end = await worker.quiesce().then(() => "handed over", (error: Error) => error.message);
+            assert.equal(existsSync(unfinished), false, `the next service takes over only after that: ${end}`);
+            assert.equal(end, "handed over");
+            worker.resume();
+          }
+        } finally { await worker.close(() => false); await services.close(); Reflect.set(globalThis, key, Object.freeze({ logicalEntry: entry, loadedEntry: entry })); }
+        assert.equal(existsSync(unfinished), false, `${way}: the service ends only after that`);
+        assert.deepEqual(copies(), [], `${way}: nothing further begins`);
+      }
+      console.log("PASS the service neither ends nor hands over while something is prepared ahead of a first Manager");
+    } finally { installedHost.assertAvailable = assertAvailable; rmSync(runtime, { recursive: true, force: true }); Reflect.deleteProperty(globalThis, key); }
     console.log("PASS failed connector repair persists a refusal without launching or retrying");
     console.log("PASS successful connector repair permits the Manager launch");
   }
