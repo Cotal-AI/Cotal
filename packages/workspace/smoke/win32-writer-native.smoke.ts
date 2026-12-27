@@ -3,13 +3,13 @@
  *  case; the check itself never runs it. */
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { win32ProcessBinding } from "../src/win32-process.js";
 import { localWriterGapWin32 } from "../src/windows-writer-check.js";
 import { hardenPrivate } from "@cotal-ai/core";
-import { exactlyPrivateDir, keepPrivateDir, lookBeforeHardening } from "../src/private-dir.js";
+import { exactlyPrivateDir, exactlyPrivateFile, keepPrivateDir, keepSecretFile, lookBeforeHardening } from "../src/private-dir.js";
 
 assert.equal(process.platform, "win32", "this suite requires a native Windows runner");
 const USERS = "*S-1-5-32-545";
@@ -94,6 +94,13 @@ try {
   check("P1 the moved file brings the entry for Users along", readable());
   keepPrivateDir(home);
   check("P1 a process that didn't ask to look first sets the list each time", listed() && !readable());
+  // The same for a file that is written to often with the same content.
+  const kept = join(home, "kept.json"), alone = () => exactlyPrivateFile(binding.securityInfo(kept), self);
+  const written = () => { const { ino, ctimeNs } = lstatSync(kept, { bigint: true }); return `${ino} ${ctimeNs}`; };
+  keepSecretFile(kept, "one");
+  const made = written();
+  keepSecretFile(kept, "one");
+  check("F1 a file is made with exactly the private list, and written each time by a process that didn't ask to look first", alone() && written() !== made, binding.securityInfo(kept));
   lookBeforeHardening();
   arrive();
   keepPrivateDir(home);
@@ -151,6 +158,30 @@ try {
   const link = join(root, "home-link");
   symlinkSync(home, link, "junction");
   check("P5 a junction to a private folder isn't one", !exactlyPrivateDir(binding.securityInfo(link), self));
+
+  const stood = written();
+  keepSecretFile(kept, "one");
+  check("F2 after that the same content leaves it as it is", written() === stood);
+  keepSecretFile(kept, "two");
+  check("F2 and other content doesn't", written() !== stood && readFileSync(kept, "utf8") === "two" && alone());
+  const elsewhere = join(root, "elsewhere.json");
+  for (const [what, loosen] of [
+    ["Users may read it", () => icacls(kept, "/grant", `${USERS}:(R)`)],
+    ["it takes on what its folder passes on", () => icacls(kept, "/inheritance:e")],
+    ["this account has less than every right", () => icacls(kept, "/grant:r", `*${self}:(M)`)],
+    ["it is a link to the same content", () => { renameSync(kept, elsewhere); symlinkSync(elsewhere, kept, "file"); }],
+    ["it is gone", () => rmSync(kept)],
+    ["there is a folder in its place", () => { rmSync(kept); mkdirSync(kept); }],
+  ] as [string, () => void][]) {
+    loosen();
+    if (what.startsWith("there is a folder")) {
+      assert.throws(() => keepSecretFile(kept, "two"));
+      rmSync(kept, { recursive: true });
+    }
+    const before = what.startsWith("it is gone") || what.startsWith("there is") ? false : alone();
+    keepSecretFile(kept, "two");
+    check(`F3 it is written again where ${what}`, !before && alone() && readFileSync(kept, "utf8") === "two", { before, now: binding.securityInfo(kept) });
+  }
 
   for (let index = 0; index < 3_000; index++) { if (index % 100 === 0) mkdirSync(join(home, `d${index / 100}`)); writeFileSync(join(home, `d${Math.floor(index / 100)}`, `f${index}`), "x"); }
   const took = (run: () => void) => { const from = performance.now(); run(); return Math.round(performance.now() - from); };
