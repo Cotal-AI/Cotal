@@ -254,8 +254,29 @@ try {
       const begun = await early.start("startup-proof");
       assert.ok(existsSync(launched), begun.lastExit ?? begun.reason ?? "the Manager child did not start");
       assert.deepEqual(copies(), kept, "the start uses that copy");
-    } finally { await early.close(); Reflect.deleteProperty(globalThis, key); }
+    } finally { await early.close(); }
     console.log("PASS what the first Manager waits for is prepared ahead, without a start");
+    // A start whose connectors have to be set up first, which takes two seconds here.
+    const unfinished = join(globalConfigDir(), "installs", createHash("sha256").update(entry).digest("hex"), "sets", version, "cotal", "seed", "reconcile.cursor.json");
+    writeFileSync(entry, `import { rmSync } from "node:fs";
+      if (process.argv.slice(2).join(" ") !== "ext seed") process.exit(61);
+      setTimeout(() => rmSync(${JSON.stringify(unfinished)}), 2_000);`);
+    writeFileSync(unfinished, "{}");
+    rmSync(launched);
+    const slow = createInstalledManagers(home, version), phases: (string | undefined)[] = [];
+    try {
+      let over = false;
+      const starting = slow.start("startup-proof").finally(() => { over = true; });
+      while (!over) {
+        const phase = slow.status("startup-proof").startupPhase?.kind;
+        if (!phases.length || phases.at(-1) !== phase) phases.push(phase);
+        await pause(25);
+      }
+      const begun = await starting;
+      assert.ok(existsSync(launched), begun.lastExit ?? begun.reason ?? "the Manager child did not start");
+      assert.deepEqual(phases.slice(0, 3), [undefined, "connectors", undefined], "it says so while it lasts, and only then");
+    } finally { await slow.close(); Reflect.deleteProperty(globalThis, key); }
+    console.log("PASS a start says what it waits for when that takes more than a moment");
     console.log("PASS failed connector repair persists a refusal without launching or retrying");
     console.log("PASS successful connector repair permits the Manager launch");
   }

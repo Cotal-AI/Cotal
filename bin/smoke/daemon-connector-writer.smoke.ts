@@ -8,10 +8,12 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { connectorWriter, ConnectorRepairRefusal } from "../daemon/connector-writer.js";
 import { refusalLine } from "../daemon/generation.js";
-import { firstStart } from "../daemon/manager-program.js";
+import { firstStart, named } from "../daemon/manager-program.js";
+import type { HostedManager } from "../daemon/protocol.js";
 
 const failed: string[] = [];
 let cells = 0;
@@ -153,6 +155,22 @@ await cell("A2 a computer's first start is prepared once: the connectors, then t
   assert.deepEqual([connectors.runs(), program.runs(), ahead.running()], [3, 1, undefined]);
 });
 
+await cell("A3 what a start waits for is named once it takes more than a moment, and not after it", async () => {
+  const host = { view: { space: "team", state: "starting", restarts: 0 } as HostedManager }, told: unknown[] = [];
+  const say = () => { told.push(host.view.startupPhase?.kind); };
+  assert.equal(await named(host, "program", Promise.resolve("ready"), say), "ready");
+  await pause(1_200);
+  assert.deepEqual(told, [], "nothing is said about what is there at once");
+  await named(host, "connectors", pause(1_200), say);
+  await assert.rejects(named(host, "program", pause(1_200).then(() => { throw new Error("disk full"); }), say), /disk full/);
+  assert.deepEqual(told, ["connectors", undefined, "program", undefined]);
+  // Something else took the view over in the meantime, and it stays as that left it.
+  const refused = named(host, "program", pause(1_200), say);
+  await pause(1_100);
+  host.view = { ...host.view, state: "refused", startupPhase: undefined };
+  await refused;
+  assert.deepEqual([told.length, host.view.state, host.view.startupPhase], [5, "refused", undefined]);
+});
 await cell("R1 a failed connector install is recorded with the CLI's refusal and its next step, in one line, in any locale", async () => {
   // An extensions folder that is a link refuses with a next step on every platform.
   const home = mkdtempSync(join(tmpdir(), "connector-writer-")), config = join(home, "config", "cotal"), linked = join(home, "linked"), onPath = join(home, "bin");

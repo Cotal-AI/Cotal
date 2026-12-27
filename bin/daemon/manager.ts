@@ -7,7 +7,7 @@ import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
-import { firstStart, managerProgram } from "./manager-program.js";
+import { firstStart, managerProgram, named } from "./manager-program.js";
 import { abortMoveHold, attachHostedManagerUnit, attachHostedManagerUnits, SEAT_HOLD_UNCONFIRMED, settleAdoptedExit, verifyHostedHandoff } from "./manager-adoption.js";
 import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
@@ -946,7 +946,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (!entry) return refuse(l, "this space is no longer registered on this machine", `run \`cotal daemon setup --space ${space} --idp <url>\` to discover it again`, "space-unavailable");
     if (entry.mode !== "user" || entry.userAuth?.remote !== true) return refuse(l, "hosted Managers require a registered user-auth participant space", "use `cotal manager start` from the folder that hosts the space", "space-unavailable");
     if (!loadIdpSession(home, entry.userAuth.idp.url)) return refuse(l, "the daemon has no sign-in for this space's provider", `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, then \`cotal daemon setup --space ${space}\``, "sign-in-required");
-    try { await writer.reconcile(space); }
+    try { await named(l, "connectors", writer.reconcile(space), notify); }
     catch (error) {
       const reason = `${CONNECTOR_SETUP_REFUSAL}: ${error instanceof Error ? error.message : String(error)}`;
       if (error instanceof ReplacedDaemonGeneration) {
@@ -987,7 +987,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       notify();
     }
     if (closed || generationPending || l.stopping) return l.view;
-    const [node, ...argv] = await program();
+    const [node, ...argv] = await named(l, "program", program(), notify);
     if (closed || generationPending || l.stopping) return l.view;
     closeProbeSession(l);
     l.exchangeFailedUntil = undefined;

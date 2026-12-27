@@ -136,6 +136,7 @@ const CONNECTING: Record<string, string> = {
   joining: "Almost there…",
   resuming: "Picking up earlier work…",
   apps: "Setting up your agent apps…",
+  program: "Getting Cotal ready for your agents. This takes longer the first time…",
 };
 /** How far a space is with connecting. Where its part can be counted, it says how much of it is done. `again` is a start after one that failed. */
 export function connectingCopy(step?: unknown, done?: unknown, total?: unknown, again = false): string {

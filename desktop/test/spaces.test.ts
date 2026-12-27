@@ -289,6 +289,15 @@ test("an add that failed is said once: on the row where that has the button for 
   }
 });
 
+test("a row says what its start waits for before the agent host itself runs", async context => {
+  const it = await open(context);
+  for (const [kind, text] of [["connectors", "Connecting. Setting up your agent apps…"], ["program", "Connecting. Getting Cotal ready for your agents. This takes longer the first time…"]] as const) {
+    it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { state: "starting", connectors: undefined, startupPhase: { kind, startedAt: new Date(NOW).toISOString() } })] });
+    await it.app.service.read();
+    assert.deepEqual([row(it, "launch").word, row(it, "launch").text], ["Reconnecting", text], kind);
+  }
+});
+
 test("a computer without any agent app is connected all the same", async context => {
   const it = await open(context);
   it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { connectors: [] })] }); return { launchReady: false }; };
