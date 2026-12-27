@@ -19,7 +19,7 @@ process.env.COTAL_HOME = home;
 
 const { connect } = await import("@nats-io/transport-node");
 const {
-  DEV_OWNER, createSpaceAuth, eventChannel, invokeCommand, mintAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, newIdentity,
+  DEV_OWNER, EP_UNANSWERED, EpEnvelopeError, createSpaceAuth, eventChannel, invokeCommand, mintAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, newIdentity,
   registry, resolveService, setupSpaceStreams, standaloneConnectOpts, withIssuerSession,
 } = await import("../../packages/core/dist/index.js");
 const { agentLifecycleSecretFilePaths, authDir, saveSpaceAuth, workspaceSecretStore } = await import("@cotal-ai/workspace");
@@ -45,10 +45,18 @@ const OUTAGE_MS = Number(process.env.OUTAGE_MS ?? 60_000);
 
 /** Every `turn` the runs asked the manager for, by agent. */
 const sent: string[] = [];
+/** Set to lose the next `turn`: what happens before the run hears that nobody answered. */
+let lose: (() => Promise<void>) | undefined;
+const bytes: string[] = [];
 const handler = MeshHandler.prototype as unknown as { invokeManager(service: unknown, command: string, args: { payload?: string } | undefined, opts: { id?: string }): Promise<unknown> };
 const invokeManager = handler.invokeManager;
 handler.invokeManager = function (service, command, args, opts) {
-  if (command === "turn") sent.push(opts.id ?? "");
+  if (command === "turn") { sent.push(opts.id ?? ""); bytes.push(args?.payload ?? ""); }
+  if (command === "turn" && lose !== undefined) {
+    const losing = lose;
+    lose = undefined;
+    return losing().then(() => { throw new EpEnvelopeError("deadline-exceeded", "no reply", [{ kind: EP_UNANSWERED, endpoint: "manager", command, rail: "versioned" }] as never, "unknown"); });
+  }
   return invokeManager.call(this, service, command, args, opts);
 };
 
@@ -58,7 +66,7 @@ const broker = await bootBroker(auth);
 const root = mkdtempSync(join(tmpdir(), "cotal-outage-ws-"));
 mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
 saveSpaceAuth(authDir(root), auth);
-for (const name of ["long", "short"]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nagent: outage-stub\ncapabilities: []\n---\n`);
+for (const name of ["long", "short", "lost"]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nagent: outage-stub\ncapabilities: []\n---\n`);
 const stub = resolve("implementations/manager/smoke/e2e-stub.mjs");
 registry.register({
   kind: "connector", name: "outage-stub", requires: ["node"], eventChannel,
@@ -145,6 +153,17 @@ try {
   check("a turn whose deadline passed meanwhile ends by its deadline", late?.errorCode === "L4003", late);
   const slept = await until(async () => { const v = await view(nap); return ["completed", "failed"].includes(v?.status?.state ?? "") ? v : undefined; }, 60_000);
   check("a sleep outlasts it too", slept?.status?.state === "completed", (slept ?? await view(nap))?.journal.filter((row) => row.kind === "step"));
+
+  // The broker goes away with a turn's request, so nobody has it.
+  sent.length = bytes.length = 0;
+  lose = async () => { await broker.interrupt(async () => { await wait(2_000); }); await setUp(); };
+  const lost = await start('const seat = await spawn("lost", { events: false }); const r = await turn(seat, { name: "work", deadline: "10m" }); log("ended", r.status);');
+  const got = await until(async () => { const turns = await turnsOf("lost"); return turns.length ? turns : undefined; }, 90_000);
+  const answered = got && await as("lost", "turn-yield", { goalId: got[0], status: "done" }).catch((e: Error) => ({ data: undefined, error: e.message }));
+  const over = await until(async () => { const v = await view(lost); return ["completed", "failed"].includes(v?.status?.state ?? "") ? v : undefined; }, 30_000);
+  check("a turn whose request was lost with the broker is asked for again as the same turn, and its run completes in the same attempt",
+    got?.length === 1 && sent.length === 2 && sent.every((id) => id === got[0]) && bytes[0] === bytes[1] && over?.status?.state === "completed" && over.status.epoch === 1,
+    { got, answered, sent, status: (over ?? await view(lost))?.status });
 } finally {
   handler.invokeManager = invokeManager;
   await nc?.close().catch(() => {});

@@ -10,6 +10,7 @@ import {
 import { Cancelled, type CancelSignal } from "@cotal-ai/lang";
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
+import { brokerLost } from "./broker-away.js";
 import { delay } from "./delay.js";
 import { servedDespiteStarvation, type LoopLagObserver } from "./host-starvation.js";
 import type { MeshHandlerBinding, RunMeshServices, SettleWatcher } from "./mesh-handler.js";
@@ -29,6 +30,8 @@ export function decodeMessage(data: Uint8Array): CotalMessage | undefined {
     return undefined;
   }
 }
+
+const cancelled = (signal: CancelSignal): Cancelled => new Cancelled(signal.reason ?? "cancelled");
 
 /** What the pause timers read from the handler that composes them, each at its use. */
 export interface PauseTimerDeps {
@@ -80,9 +83,9 @@ export class PauseTimers {
    * An already-passed deadline cannot be minted at all, correctly, because a due pause is not being
    * armed. It needs its schedule re-emitted at the status's current generation, which is the
    * reconciler's job — the same operation an attaching successor needs, so the two share the exit.
-   * A first arm whose deadline has passed has nothing to attach to and raises `PauseOverdue`.
-   * A spec with no status that this holder cannot complete is unrepairable from here, so it is
-   * raised rather than waited on.
+   * A first arm whose deadline has passed has nothing to attach to and raises `PauseOverdue`, and
+   * so does this holder's own mint that stopped before its status. Another holder's spec with no
+   * status is unrepairable from here, so it is raised rather than waited on.
    */
   async arm(ref: CheckpointRef, deadline: number): Promise<void> {
     // #1508: every read and write below rides a client-side deadline, and a deadline that elapsed
@@ -90,8 +93,8 @@ export class PauseTimers {
     return await servedDespiteStarvation(() => this.armOnce(ref, deadline), this.lag, `arming the pause ${ref.token}`, this.onStarved);
   }
 
-  /** `arm`, answering `true` when the deadline passed before anything was minted for it. Only a
-   *  first arm finds that (`PauseOverdue`), and there is then no pause to settle, so a caller whose
+  /** `arm`, answering `true` when the deadline passed before anything was minted for it. Only an
+   *  arm without a finished mint finds that (`PauseOverdue`), and there is then no pause to settle, so a caller whose
    *  deadline is its own outcome takes `true` as that outcome. Cancellation still wins. */
   async armUnlessDue(ref: CheckpointRef, deadline: number, signal: CancelSignal): Promise<boolean> {
     try {
@@ -146,11 +149,12 @@ export class PauseTimers {
     // holder's own come back overdue (a due pause is being collected, not armed). Both need the
     // same thing: the schedule re-emitted at THIS instance's coordinates, so the fire lands where
     // this driver is listening. The settle the caller waits on next is coordinate-free.
-    const status = await readCheckpointStatus(this.kv, ref);
+    const status = await readCheckpointStatusLeader(this.jsm, this.binding.space, ref);
     if (status === undefined) {
+      if (mine) throw new PauseOverdue(ref.token, prior.initialDeadline, now);
       throw new Error(
-        `checkpoint "${ref.token}" carries a spec with no status`
-        + `${mine ? "" : ` held by ${prior.holder.id}, and only its own holder's identical re-mint can repair a half-minted pause`}; `
+        `checkpoint "${ref.token}" carries a spec with no status held by ${prior.holder.id}, `
+        + `and only its own holder's identical re-mint can repair a half-minted pause; `
         + `this pause has to be reconciled on the plane before the run can go on`,
       );
     }
@@ -307,11 +311,16 @@ export class PauseTimers {
     let end = Number.POSITIVE_INFINITY;
     try {
       return await servedDespiteStarvation(() => this.settleOnce(ref, (recorded) => { end = recorded ?? end; }, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved,
-        async () => !signal?.cancelled && await this.deps.awayUntil(end));
+        async () => {
+          if (signal?.cancelled) throw cancelled(signal);
+          return await this.deps.awayUntil(end);
+        });
     } catch (e) {
+      // A cancelled pause ends as cancelled, also when the broker went away before its wait could hear of it.
+      const ended = signal?.cancelled && brokerLost(e) ? cancelled(signal) : e;
       // An `ask` attempt or an escalation may have relayed this token to a seat.
-      if (e instanceof Cancelled && relayed) await this.withdrawCancelledRelay(ref.token);
-      throw e;
+      if (ended instanceof Cancelled && relayed) await this.withdrawCancelledRelay(ref.token);
+      throw ended;
     }
   }
 

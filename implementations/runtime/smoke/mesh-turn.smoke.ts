@@ -77,6 +77,7 @@ import {
   replayRunJournal,
   newTakeoverId,
   EpEnvelopeError,
+  EP_UNANSWERED,
   type EpCommandDef,
   type EpServeContext,
   type EpCaller,
@@ -1433,6 +1434,34 @@ if (!placedHostOnly) {
   await serving.stop();
 }
 
+// ── 22) a turn entered again submits what it began with ───────────────────────────────────────
+// A step whose broker went away before the manager answered is entered again under the same goal. The manager
+// refuses other content under that goal.
+if (!placedHostOnly) {
+  console.log("• 22 — a turn is entered again after its first request got no answer");
+  const serving = serveEndpoint(nc, SPACE, grant, defs, { public: true }, { resolveTarget: (t) => mappings.get(`${t.owner}.${t.actor}`) });
+  const handler = mk("tn-again");
+  const seat = (await spawnSeat(handler, "R22s"))!;
+  const inner = handler as unknown as { invokeManager(service: unknown, command: string, args: { payload: string }, opts: unknown): Promise<unknown> };
+  const invokeManager = inner.invokeManager;
+  const submitted: string[] = [];
+  inner.invokeManager = function (service, command, args, opts) {
+    if (command !== "turn") return invokeManager.call(this, service, command, args, opts);
+    submitted.push(args.payload);
+    if (submitted.length > 1) return invokeManager.call(this, service, command, args, opts);
+    return Promise.reject(new EpEnvelopeError("deadline-exceeded", "no reply", [{ kind: EP_UNANSWERED, endpoint: EP, command: "turn", rail: "versioned" }] as never, "unknown"));
+  };
+  turnEndings.push({ state: "succeeded", status: "done", delayMs: 50 });
+  const enter = () => withDeadline(safe(handler.turn({ agent: seat, deadline: "5m" }, stepCtx(token("R22t")).ctx)), 20_000, "the turn");
+  const first = await enter();
+  await handler.notify({ agents: [seat], fact: { decision: "ship", outcome: "approved" } }, stepCtx(token("R22n")).ctx);
+  const again = await enter();
+  c("22 a turn entered again submits the content it began with, also after a new notice, and ends with its answer",
+    (first as { code?: string })?.code === "deadline-exceeded" && submitted.length === 2 && submitted[0] === submitted[1] && isTurnResult(again) && again.status === "done",
+    JSON.stringify({ first, again, submitted }));
+  await serving.stop();
+}
+
 async function readGoalResultData(goalId: string): Promise<Record<string, unknown> | undefined> {
   const { readGoalResult } = await import("@cotal-ai/core");
   const fact = await readGoalResult(goalCtx, { endpoint: EP, caller: CALLER, goalId });
@@ -1472,7 +1501,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 18 : 119;
+const EXPECTED_CELLS = placedHostOnly ? 18 : 120;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

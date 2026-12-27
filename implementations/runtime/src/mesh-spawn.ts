@@ -26,6 +26,7 @@ import {
   journalEntryKeyString,
 } from "@cotal-ai/lang";
 import { delay } from "./delay.js";
+import { brokerLost } from "./broker-away.js";
 import { whenServed } from "./when-served.js";
 import {
   type CwdResolution,
@@ -452,9 +453,9 @@ export class MeshSpawn {
           // (L4001); every other refusal (persona unknown, name taken) is the host declining the
           // request (L4000), the manager's own code carried in the detail.
           const err = reply.reply.error;
-          throw new EffectError(err.code === "resource-exhausted" ? "L4001" : "L4000", "spawn",
+          throw Object.assign(new EffectError(err.code === "resource-exhausted" ? "L4001" : "L4000", "spawn",
             `spawn(${req.persona}) was refused by the ${this.binding.endpoint} endpoint: ${err.message}`,
-            { code: err.code });
+            { code: err.code }), { cause: err });
         }
         const floor = reply === undefined ? undefined : (reply.reply.data as Record<string, unknown> | undefined);
         if (floor !== undefined && floor.goalId !== goalId)
@@ -500,15 +501,15 @@ export class MeshSpawn {
       return handle;
     } catch (e) {
       const tree = typeof ext?.worktree === "string" ? ext.worktree : req.worktree;
-      if (tree !== undefined) this.releaseWorktree(tree, ref.goalId, ext, e instanceof Cancelled);
+      if (tree !== undefined) this.releaseWorktree(tree, ref.goalId, ext, e instanceof Cancelled || brokerLost(e));
       throw e;
     }
   }
 
   /**
    * A spawn that ends without a handle gives its tree back. The one exception is a cancellation
-   * while parked on an ACCEPTED submission: the seat may well be up in the tree until its
-   * discharge lands, so the reservation becomes a hold by the accepted identity, which presence
+   * or a broker outage while parked on an ACCEPTED submission: the seat may well be up in the tree
+   * until its discharge lands or the step is entered again, so the reservation becomes a hold by the accepted identity, which presence
    * liveness then releases the way it releases any holder.
    */
   private releaseWorktree(worktree: string, goalId: string, ext: Readonly<Record<string, unknown>> | undefined, parked: boolean): void {

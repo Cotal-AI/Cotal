@@ -83,7 +83,7 @@ import { PauseOverdue } from "./run-pause-host.js";
 import { loopLag, type LoopLagObserver } from "./host-starvation.js";
 import { observeToken, pauseTokens, waitTimeoutToken, waitTimers } from "./pause-tokens.js";
 import { delay } from "./delay.js";
-import { brokerAway } from "./broker-away.js";
+import { brokerAway, throughOutages } from "./broker-away.js";
 import { whenServed } from "./when-served.js";
 import { PauseTimers, decodeMessage } from "./mesh-pause-timers.js";
 import { SeatWatch, type DeathWatch } from "./mesh-seat-watch.js";
@@ -1237,6 +1237,7 @@ export class MeshHandler {
     cancelTimer: (ref) => this.cancelTimer(ref),
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
     awayUntil: (until) => this.awayUntil(until),
+    throughOutages: (attempt) => throughOutages(this.nc, attempt),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
     relayToSeat: (...args) => this.relayToSeat(...args),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),

@@ -31,13 +31,14 @@ export interface RunPauseHost {
   rearm(): Promise<readonly string[]>;
 }
 
-/** A pause asked to arm at an instant its clock has passed, with nothing minted under its token.
+/** A pause asked to arm at an instant its clock has passed, with nothing minted under its token, or with
+ *  a mint of its own holder that stopped between the spec and the status, as when the broker goes away.
  *  The plane mints only a future deadline, so there is no pause to settle. It is raised on the
  *  clock reading the mint would have used, so a caller whose deadline is its own outcome can take
  *  it as that outcome with no window in which the mint refuses instead. */
 export class PauseOverdue extends Error {
   constructor(token: string, deadline: number, now: number) {
-    super(`pause ${token} was due at ${deadline} and nothing was minted for it by ${now}`);
+    super(`pause ${token} was due at ${deadline} and was not minted by ${now}`);
   }
 }
 
@@ -74,7 +75,8 @@ export function createRunPauseHost(
         await mintCheckpoint(kv, js, space, { ref: pause, ...pinned, deadline: prior.initialDeadline, now });
         return;
       }
-      const status = await readCheckpointStatus(kv, pause);
+      const status = await readCheckpointStatusLeader(jsm, space, pause);
+      if (status === undefined && mine) throw new PauseOverdue(token, prior.initialDeadline, now);
       if (status === undefined)
         throw new Error(`checkpoint ${token} has a spec without status; only its recorded holder can complete the identical mint`);
       if (status.value.state !== "waiting") return;

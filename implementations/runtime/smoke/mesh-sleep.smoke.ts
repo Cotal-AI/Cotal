@@ -20,7 +20,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "@nats-io/transport-node";
+import { connect, TimeoutError } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -380,6 +380,39 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
     if (!claimed) await wait(100);
   }
   c("and the pause is claimed: the schedule of a branch that is over has nothing left to fire into", claimed);
+}
+
+// ── 4b — a pause whose mint stopped halfway ends when it is due ───────────────────────────────
+// The spec is written first and the status after it. A broker that goes away between the two leaves
+// the spec alone, and a step entered again after the deadline can no longer finish that mint.
+{
+  console.log("• 4b — the broker goes away between the two writes of a mint");
+  const TOKEN_HALF = "c4b_half_minted";
+  let writes = 0;
+  const halfKv = new Proxy(kv, {
+    get(target, property) {
+      if (property === "put") return (...args: Parameters<typeof target.put>) => ++writes > 1 ? Promise.reject(new TimeoutError()) : target.put(...args);
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const host = (records: typeof kv, holder = HOLDER) => new MeshHandler(
+    nc, records, js, jsm,
+    { space: SPACE, endpoint: EP, runId: "r-sleep", caller: CALLER, instanceId: IID, epoch: EPOCH, holder, defaultCheckpointTimeout: "1h" },
+    new EpfSettleWatcher(jsm, SPACE, 3_000),
+    () => Date.now(),
+  );
+  const sleep = (records: typeof kv, holder?: typeof HOLDER) => withDeadline(host(records, holder).sleep({ duration: "1s" }, ctx(TOKEN_HALF).ctx).catch((e: unknown) => e), 20_000, "the half-minted sleep");
+  const stopped = await sleep(halfKv);
+  c("instrument: the mint stopped with its spec written and its status not",
+    (await readCheckpointSpec(kv, { endpoint: EP, token: TOKEN_HALF })) !== undefined
+    && (await readCheckpointStatus(kv, { endpoint: EP, token: TOKEN_HALF })) === undefined);
+  c("a sleep whose mint cannot be finished ends when it is due", stopped === null, String(stopped));
+  await wait(1_200);
+  const again = await sleep(kv);
+  c("so does one that is entered again after its deadline", again === null, String(again));
+  const foreign = await sleep(kv, { id: "elsewhere", lifecycleUid: "u_elsewhere" });
+  c("another holder's unfinished pause is still refused", foreign instanceof Error && foreign.message.includes("spec with no status held by manager"), String(foreign));
 }
 
 // ── 5 — a resumed pause waits out an outage until the end its record names ────────────────────

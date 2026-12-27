@@ -53,7 +53,7 @@
     {
       "name": "MP1 the pre-fix tree: the starved wait is not re-entered, so the client's deadline escapes as the effect's failure",
       "file": "implementations/runtime/src/mesh-pause-timers.ts",
-      "find": "    return await servedDespiteStarvation(() => this.settleOnce(ref, (recorded) => { end = recorded ?? end; }, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved,\n        async () => !signal?.cancelled && await this.deps.awayUntil(end));",
+      "find": "    return await servedDespiteStarvation(() => this.settleOnce(ref, (recorded) => { end = recorded ?? end; }, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved,\n        async () => {\n          if (signal?.cancelled) throw cancelled(signal);\n          return await this.deps.awayUntil(end);\n        });",
       "replace": "    return await this.settleOnce(ref, (recorded) => { end = recorded ?? end; }, signal);",
       "expectRed": "and a starvation was actually ABSORBED on the way: the completion is the repair's, not luck",
       "cell": "and a starvation was actually ABSORBED on the way: the completion is the repair's, not luck"

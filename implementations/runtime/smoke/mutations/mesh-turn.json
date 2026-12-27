@@ -28,8 +28,8 @@
     {
       "name": "the scope's handoff memo never rides the submission",
       "file": "implementations/runtime/src/mesh-turn-ask.ts",
-      "find": "      const memo = this.handoffMemos.get(scope);\n      this.handoffMemos.delete(scope);\n      const handoffFrom = memo !== undefined && memo !== \"ambiguous\" && memo.to === name ? memo.fromGoalId : undefined;",
-      "replace": "      const memo = this.handoffMemos.get(scope);\n      this.handoffMemos.delete(scope);\n      void memo;\n      const handoffFrom = undefined as string | undefined;",
+      "find": "      ...(memo !== undefined && memo !== \"ambiguous\" && memo.to === name ? { handoffFrom: memo.fromGoalId } : {}),",
+      "replace": "      ...(memo !== undefined && memo !== \"ambiguous\" && memo.to === name ? {} : {}),",
       "expectRed": "the honoring submission carries the goal-chain link: handoffFrom is the previous turn's goalId",
       "cell": "the honoring submission carries the goal-chain link: handoffFrom is the previous turn's goalId",
       "note": "Honoring gone at the source: no link, no mirror, no owner move, and the adopted memo has nothing to ride. Measured 2026-09-02: four reds — the link, the conversation-owner move, the terminal mirror, and the adoption-seeded link; 30 passed, 4 failed."
@@ -37,8 +37,8 @@
     {
       "name": "the memo spend is dropped, so honoring stops being immediate-only",
       "file": "implementations/runtime/src/mesh-turn-ask.ts",
-      "find": "      const memo = this.handoffMemos.get(scope);\n      this.handoffMemos.delete(scope);",
-      "replace": "      const memo = this.handoffMemos.get(scope);",
+      "find": "    const memo = this.handoffMemos.get(scope);\n    this.handoffMemos.delete(scope);",
+      "replace": "    const memo = this.handoffMemos.get(scope);",
       "expectRed": "a handoff not honored by the NEXT turn in the scope links nothing",
       "cell": "a handoff not honored by the NEXT turn in the scope links nothing",
       "note": "Lang §5.3's immediate-only rule: the begin spends the memo, honored or not. Unspent, a stale handoff links a LATER turn it never addressed. Measured 2026-09-02: exactly one named red; 33 passed, 1 failed."
@@ -127,8 +127,8 @@
     {
       "name": "the turn external is never bound",
       "file": "implementations/runtime/src/mesh-turn-ask.ts",
-      "find": "      ext = {\n        goalId, name, owner, actor, uid, deadlineAt,\n        noticeIds: notices.map((n) => n.noticeId),\n        ...(handoffFrom !== undefined ? { handoffFrom } : {}),\n      };\n      await ctx.bind(ext);",
-      "replace": "      ext = {\n        goalId, name, owner, actor, uid, deadlineAt,\n        noticeIds: notices.map((n) => n.noticeId),\n        ...(handoffFrom !== undefined ? { handoffFrom } : {}),\n      };",
+      "find": "      ext = {\n        goalId, name, owner, actor, uid, deadlineAt,\n        noticeIds,\n        ...(handoffFrom !== undefined ? { handoffFrom } : {}),\n      };\n      await ctx.bind(ext);",
+      "replace": "      ext = {\n        goalId, name, owner, actor, uid, deadlineAt,\n        noticeIds,\n        ...(handoffFrom !== undefined ? { handoffFrom } : {}),\n      };",
       "expectRed": "the acceptance floor and deadline are bound as the entry's external state before the wait",
       "cell": "the acceptance floor and deadline are bound as the entry's external state before the wait",
       "note": "The bound external is what a resume re-enters: unbound, a crashed run re-submits from scratch instead of re-attaching to its accepted goal. Measured 2026-09-02: three reds — both bound-external cells and the resume block's one-recorded-yield cell; 31 passed, 3 failed."
@@ -208,8 +208,8 @@
     {
       "name": "a refused turn still spends the agent's permit",
       "file": "implementations/runtime/src/mesh-turn-ask.ts",
-      "find": "      const payload = JSON.stringify({ run: this.binding.runId, step, context, noticeIds: notices.map((n) => n.noticeId) });",
-      "replace": "      this.turnsTaken.set(`${name}#${uid}`, taken + 1);\n      const payload = JSON.stringify({ run: this.binding.runId, step, context, noticeIds: notices.map((n) => n.noticeId) });",
+      "find": "      const submit = (service: ResolvedService): Promise<EpAttributedReply> =>\n        whenServed(",
+      "replace": "      this.turnsTaken.set(`${name}#${uid}`, taken + 1);\n      const submit = (service: ResolvedService): Promise<EpAttributedReply> =>\n        whenServed(",
       "expectRed": "the agent's one permitted turn is still there: a refused turn spent nothing",
       "cell": "the agent's one permitted turn is still there: a refused turn spent nothing",
       "note": "Measured 2026-09-03: KILLED. mesh-turn.smoke: 46 passed, 1 failed Named cell red: the agent's one permitted turn is still there: a refused turn spent nothing"
