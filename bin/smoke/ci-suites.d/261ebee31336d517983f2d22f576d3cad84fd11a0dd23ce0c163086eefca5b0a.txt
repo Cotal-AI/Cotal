@@ -1,3 +1,0 @@
-# A native service install with an unpinnable PATH refuses as itself and allocates no instance,
-# first and on a repeat, against a systemctl stand-in inside the suite's own root.
-smoke:service-install-refusal

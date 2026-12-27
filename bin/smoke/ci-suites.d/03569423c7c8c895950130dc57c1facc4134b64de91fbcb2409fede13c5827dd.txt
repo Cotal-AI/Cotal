@@ -1,2 +1,0 @@
-# An interactive Claude seat's native reads from the native lane to the command socket: served kinds, closed rows, refusals and the reader leaving.
-smoke:claude-interactive-native

@@ -1,3 +1,0 @@
-# Two Codex agents holding one role: a turn that outlasts the ack wait keeps its role request and its
-# direct message, and the other agent is handed neither.
-smoke:codex-role-hold

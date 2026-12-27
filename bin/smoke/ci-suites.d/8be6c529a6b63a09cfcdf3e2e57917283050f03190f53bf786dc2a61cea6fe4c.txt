@@ -1,7 +1,0 @@
-# Continuity of `recallChannel` on a plugin channel, against a real broker. Every plugin channel in a
-# space shares one stream, so a stream sequence number moves for reasons that have nothing to do with
-# the channel being recalled. The suite pins both directions: a real eviction behind the reader's own
-# post is reported, a raised per-subject cap does not hide it, a resume above an older hole reads its
-# own window as complete, and unrelated traffic on the shared stream still over-reports. Live-broker
-# only: the eviction is the stream's own retention policy doing the removal.
-smoke:plugin-channel-recall

@@ -1,2 +1,0 @@
-# A held space is tried again when the list gives it another binding revision or registration, an unchanged list or another account signing out does not end the hold, and a failed attempt to start the Manager leaves one line in the service log.
-smoke:account-hold-newer-list

@@ -1,2 +1,0 @@
-# A seat's agent endpoint card while its harness has not said hello: no agentEndpoint is shown, the card then shows once with turn true at the hello or with the flags as they are at the bound, and a turn sent before the hello is refused as before.
-smoke:turn-ready

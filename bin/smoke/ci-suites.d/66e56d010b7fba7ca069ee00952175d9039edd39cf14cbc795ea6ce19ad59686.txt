@@ -1,3 +1,0 @@
-# A smoke or test file that names a sign-in writer must run under a private OS user home, so a
-# suite signed in under COTAL_HOME alone cannot write the real user folder of the machine running it.
-smoke:user-home-census

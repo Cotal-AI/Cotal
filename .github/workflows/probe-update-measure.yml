@@ -1,0 +1,44 @@
+name: Update measured
+on:
+  push:
+    branches: ['lane/probe-update-measure']
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+        try: [1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      DO_NOT_TRACK: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled | Format-List
+          npm install -g cotal-ai@0.239.1 --no-audit --no-fund --silent
+          $cli = "$(npm root -g)/cotal-ai/dist/cotal.js"
+          node $cli ext seed
+          node $cli ext list
+          node measure.cjs $cli
+          node $cli --version
+      - if: runner.os == 'Linux'
+        run: |
+          npm config set prefix "$HOME/npm"
+          mkdir -m 755 -p "$HOME/npm"; umask 022
+          npm install -g cotal-ai@0.239.1 --no-audit --no-fund --silent
+          cli="$HOME/npm/lib/node_modules/cotal-ai/dist/cotal.js"
+          node "$cli" ext seed
+          node "$cli" ext list
+          node measure.cjs "$cli"
+          node "$cli" --version

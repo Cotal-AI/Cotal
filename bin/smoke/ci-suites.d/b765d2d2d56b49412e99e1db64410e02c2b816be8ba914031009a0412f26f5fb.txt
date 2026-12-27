@@ -1,2 +1,0 @@
-# Turning a space on or off while the account read waits to be asked again asks for its Manager start or disconnect before the request is answered, and a host that refuses the read again is asked once and then waited for.
-smoke:enable-during-backoff

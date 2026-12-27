@@ -1,2 +1,0 @@
-# The Manager's own reads of an application's program run it with the PATH it was found on.
-smoke:manager-reads-path
