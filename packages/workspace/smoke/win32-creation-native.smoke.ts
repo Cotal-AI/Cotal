@@ -4,7 +4,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
-import { nativeWin32CreationToken } from "../src/win32-process.js";
+import { nativeWin32CreationToken, win32ProcessBinding } from "../src/win32-process.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertRecordIdentity, defaultStartToken, verifyIdentityPin, writePidPair } from "../src/pid.js";
@@ -71,6 +71,12 @@ try {
     const deniedAgain = control.readDenied(target.pid!, read);
     check("W12 query-denial control restores thread identity after success and exception",
       deniedAgain === undefined && calls === 2 && defaultStartToken(process.pid) === token);
+    const tree = () => {
+      try { for (const member of win32ProcessBinding().processTree(process.pid, token!)) member.close(); return "read"; }
+      catch (error) { return (error as Error).message; }
+    };
+    check("W13 a program that this one started and that can't be opened still refuses the whole tree",
+      control.readDenied(target.pid!, tree) === "OpenProcess tree descendant failed (Windows error 5)");
   } finally {
     target.stdin.end();
     const killer = setTimeout(() => target.kill("SIGKILL"), 5000);
@@ -102,7 +108,7 @@ try {
     `[System.Diagnostics.Process]::GetProcessById(${process.pid}).HandleCount`],
     { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30_000 }).trim();
   check("W11 repeated native identity reads do not retain process handles", /^\d+$/.test(handlesAfter) && Number(handlesAfter) - Number(reference[1]) <= 16);
-  console.log("WINDOWS COLD CREATION OK (12 checks; native Windows only)");
+  console.log("WINDOWS COLD CREATION OK (13 checks; native Windows only)");
 } finally {
   for (const key of Object.keys(process.env)) delete process.env[key];
   Object.assign(process.env, before);
