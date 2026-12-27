@@ -29,9 +29,6 @@ export interface SpacesState {
   readonly partial?: boolean;
   /** How many times the accounts are being asked for their lists now. */
   readonly asking: number;
-  /** The accounts that were asked the last time, where every one of them gave its list. An account that isn't among them may have spaces.
-   *  Unset until the first time has ended. */
-  readonly answered?: readonly string[];
   /** What the last refresh could not do. */
   readonly notice: string;
   readonly questions: Readonly<Record<string, SpaceQuestion>>;
@@ -60,8 +57,11 @@ export class Spaces extends Store<SpacesState> {
   private taken = 0;
   private refreshed = 0;
   private followed = 0;
-  /** The accounts that were asked for their list since their host was last away, whatever came of it. */
-  private readonly polled = new Set<string>();
+  /** The accounts were asked for their lists, by the window or by the person. */
+  private begun = false;
+  /** How it stands with the list of each account that is signed in. A sign-out ends the record, so an answer to what was asked before that counts
+   *  for nobody. `owed`: nobody has asked since the account's host was last away. `given`: it gave its list the last time. */
+  private readonly lists = new Map<string, { owed: boolean; given: boolean }>();
   /** The space that was added here last, which is the one the dashboard opens with. */
   added: string | undefined;
   /** A space that was added is in use. */
@@ -76,20 +76,28 @@ export class Spaces extends Store<SpacesState> {
 
   /** What it means that no space is listed. Only lists that were read in full, after every account gave its own, say that there is none. */
   empty(): "none" | "unread" | "reading" {
-    const { loaded, unread, partial, asking, answered } = this.get(), signedIn = this.signedIn(), ready = this.service.get().phase === "ready";
-    // Once the service answers, every account is asked, and later each one that nobody asked yet while its host can be reached.
-    const comes = ready ? !answered || signedIn.some(account => !isAway(account) && !this.polled.has(nameOf(account))) : !answered && !unread && !partial;
+    const { loaded, unread, partial, asking } = this.get(), signedIn = this.signedIn(), ready = this.service.get().phase === "ready";
+    // Once the service answers, every account is asked, and later each one that owes its list.
+    const comes = ready ? !this.begun || signedIn.some(account => this.owes(account)) : !this.begun && !unread && !partial;
     if (asking || comes) return "reading";
-    return loaded && !partial && signedIn.length && signedIn.every(account => answered?.includes(nameOf(account))) ? "none" : "unread";
+    return loaded && !partial && signedIn.length && signedIn.every(account => this.list(account).given) ? "none" : "unread";
   }
 
   private signedIn(): ComputerAccount[] { return accountsOf(this.service.get().status).filter(holdsSignIn); }
 
-  /** Whether nobody has asked an account for its list yet: one that somebody signed in to in a terminal, or one whose host was away, which the
-   *  service says. What runs for an account here goes first. */
+  private list(account: ComputerAccount): { owed: boolean; given: boolean } {
+    const name = nameOf(account), list = this.lists.get(name) ?? { owed: true, given: false };
+    this.lists.set(name, list);
+    return list;
+  }
+
+  private owes(account: ComputerAccount): boolean { return !isAway(account) && this.list(account).owed; }
+
+  /** Whether the accounts have to be asked: for the first time, or because one owes its list. That is one that somebody signed in to in a
+   *  terminal, or one whose host was away, which the service says. What runs for an account here goes first. */
   owed(): boolean {
     const busy = this.app.operations.running().map(({ key }) => key).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length));
-    return this.signedIn().some(account => !isAway(account) && !this.polled.has(nameOf(account)) && !busy.some(provider => sameProvider(provider, account.idpUrl)));
+    return !this.begun || this.signedIn().some(account => this.owes(account) && !busy.some(provider => sameProvider(provider, account.idpUrl)));
   }
 
   /** Every space as it stands by this status, with what this window knows beside it. */
@@ -104,9 +112,12 @@ export class Spaces extends Store<SpacesState> {
   /** Read the saved lists, or with `refresh` ask the accounts for them first. A failure is said on the page and changes nothing. */
   async load(refresh: boolean, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    const n = ++this.asked, asks = refresh ? this.signedIn() : [];
-    for (const account of asks) if (!isAway(account)) this.polled.add(nameOf(account));
-    if (refresh) this.set({ asking: this.get().asking + 1 });
+    const n = ++this.asked, lists = refresh ? this.signedIn().map(account => Object.assign(this.list(account), { owed: isAway(account) })) : [];
+    const answered = (given: boolean) => { for (const list of lists) list.given = given; };
+    if (refresh) {
+      this.begun = true;
+      this.set({ asking: this.get().asking + 1 });
+    }
     try {
       const result = await this.app.bridge.request({ op: "spaces", refresh }, { signal });
       if (!Array.isArray(result.spaces)) throw new DaemonRefusal("OPERATION_FAILED", "The background service returned no space list.");
@@ -126,8 +137,9 @@ export class Spaces extends Store<SpacesState> {
       });
       this.closeQuestions();
       // The list says by itself that it has gaps, so what else the refresh has to say comes first.
-      // An account that was signed out or away meanwhile is asked again, so this isn't its answer.
-      if (refresh) this.set({ answered: everyAccountAnswered(result) ? asks.filter(account => isAway(account) || this.polled.has(nameOf(account))).map(nameOf) : [], notice: refreshNotice(result) || (partial ? UNREADABLE : "") });
+      if (!refresh) return;
+      answered(everyAccountAnswered(result));
+      this.set({ notice: refreshNotice(result) || (partial ? UNREADABLE : "") });
     } catch (error) {
       const unseen = uncertain(error);
       if (signal?.aborted && !unseen) throw error;
@@ -136,7 +148,8 @@ export class Spaces extends Store<SpacesState> {
       if (refresh) this.refreshed = n;
       this.set({ unread: !this.get().loaded });
       if (!refresh) return;
-      this.set({ answered: [], notice: unseen ? "Cotal stopped waiting before the refresh ended. The list may be out of date." : error instanceof DaemonRefusal ? "Your spaces couldn't be refreshed. The list may be out of date." : (error as Error).message });
+      answered(false);
+      this.set({ notice: unseen ? "Cotal stopped waiting before the refresh ended. The list may be out of date." : error instanceof DaemonRefusal ? "Your spaces couldn't be refreshed. The list may be out of date." : (error as Error).message });
       // It may have saved a newer list before it ended.
       if (unseen) await this.load(false);
     } finally { if (refresh) this.set({ asking: this.get().asking - 1 }); }
@@ -166,16 +179,11 @@ export class Spaces extends Store<SpacesState> {
     const { phase, status, reading } = this.service.get();
     if (phase !== "ready" || !status || reading === this.followed) return;
     this.followed = reading;
-    this.forget();
+    const signedIn = this.signedIn(), names = signedIn.map(nameOf);
+    for (const name of this.lists.keys()) if (!names.includes(name)) this.lists.delete(name);
+    for (const account of signedIn) if (isAway(account)) this.list(account).owed = true;
     for (const space of Object.keys(this.get().attempts)) this.settle(space);
     this.closeQuestions();
-  }
-
-  /** An account that is away owes its list when it is back, and one that is signed out has given none, also while a Refresh runs. */
-  private forget(): void {
-    const signedIn = this.signedIn(), here = signedIn.map(nameOf), near = signedIn.filter(account => !isAway(account)).map(nameOf), { answered } = this.get();
-    for (const name of this.polled) if (!near.includes(name)) this.polled.delete(name);
-    if (answered?.some(name => !here.includes(name))) this.set({ answered: answered.filter(name => here.includes(name)) });
   }
 
   private closeQuestions(): void {

@@ -73,7 +73,6 @@ export class App implements Context {
   private askedAbout: Status | "none" | undefined;
   private failedService: unknown;
   private lookedOnce = false;
-  private askedForSpaces = false;
   /** What the service last said runs here. */
   private listed: string | undefined;
   /** The accounts, spaces and agent hosts that the service last named. */
@@ -371,8 +370,7 @@ export class App implements Context {
   /** The accounts are asked for their spaces once the service first answers, which may be long after the window opened, and again when one of
    *  them owes its list. A Refresh asks them itself, and what is owed after it is asked for when it ends. */
   private askForSpaces(): void {
-    if (!this.window.get().started || this.service.get().phase !== "ready" || this.operations.running().some(({ key }) => key === "spaces") || this.askedForSpaces && !this.spaces.owed()) return;
-    this.askedForSpaces = true;
+    if (!this.window.get().started || this.service.get().phase !== "ready" || this.operations.running().some(({ key }) => key === "spaces") || !this.spaces.owed()) return;
     void this.spaces.load(true);
   }
 

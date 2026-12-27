@@ -1080,15 +1080,44 @@ test("what an account listed before it was signed out says nothing about it afte
   assert.deepEqual([refreshes(it), spaces.empty()], [1, "unread"]);
   await it.say(holding(account()));
   assert.deepEqual([refreshes(it), spaces.empty()], [2, "none"]);
-  // The same while a Refresh runs, which then ends with the list from before.
-  it.replies.spaces = undefined;
-  void spaces.refresh();
-  await settle();
-  await it.say(nobody());
-  await it.say(again());
-  it.last("spaces").answer({ spaces: [], refresh: "complete", failedProviders: [] });
-  await settle();
-  assert.deepEqual([refreshes(it), spaces.empty()], [3, "unread"]);
+  // The same while a Refresh runs, which then ends with the list from before. The host may have been away already when it began.
+  for (const more of [{}, AWAY]) {
+    it.replies.spaces = { spaces: [] };
+    await it.say(holding(account()));
+    await it.say(holding(account([], more)));
+    const before = refreshes(it);
+    it.replies.spaces = undefined;
+    void spaces.refresh();
+    await settle();
+    await it.say(nobody());
+    await it.say(again());
+    it.last("spaces").answer({ spaces: [], refresh: "complete", failedProviders: [] });
+    await settle();
+    assert.deepEqual([refreshes(it) - before, spaces.empty()], [1, "unread"]);
+  }
+});
+
+test("a Refresh that the person chose before the window asked is the first time", async context => {
+  for (const cancelled of [false, true]) {
+    context.mock.timers.reset();
+    const it = stage(context, holding(account())), { spaces, operations } = it.app;
+    it.replies.spaces = undefined;
+    void it.app.start();
+    await settle();
+    const saved = it.last("spaces");
+    void spaces.refresh();
+    await settle();
+    assert.deepEqual([saved.body.refresh, refreshes(it), it.app.window.get().started], [false, 1, false]);
+    it.replies.spaces = ({ refresh }) => refresh ? undefined : { spaces: [] };
+    const refresh = it.last("spaces");
+    saved.answer({ spaces: [] });
+    await settle();
+    assert.equal(it.app.window.get().started, true);
+    if (cancelled) operations.end("spaces");
+    else refresh.answer({ spaces: [], refresh: "complete", failedProviders: [] });
+    await settle();
+    assert.deepEqual([refreshes(it), spaces.empty()], [1, cancelled ? "unread" : "none"]);
+  }
 });
 
 test("a refresh that ends late changes nothing that a newer one said", async context => {
