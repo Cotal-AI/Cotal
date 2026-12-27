@@ -46,12 +46,14 @@ export function watchBreaks(nc: NatsConnection): void { lastBreak(nc); }
 
 /** Wait until the broker answers on `nc`, and say whether a failure just before is the outage's. On a connection that
  *  held, or that is closed for good, it is not. A Manager's own connections come back later than this one, so a
- *  request that begins right after an outage is covered too. A caller whose step can end meanwhile passes `over`. */
+ *  request that begins right after an outage is covered too. A caller whose step can end meanwhile passes `over`,
+ *  which ends the wait and not the look: the broker is asked at least once. */
 export async function outlasted(nc: NatsConnection, over: () => boolean = () => false): Promise<boolean> {
   // A broker that stops says so on its streams before it ends the connection.
-  if (!over()) await delay(AGAIN_MS);
-  while (!over() && await brokerAway(nc)) {
+  await delay(AGAIN_MS);
+  while (await brokerAway(nc)) {
     lastBreak(nc, true);
+    if (over()) break;
     await delay(AGAIN_MS);
   }
   return !nc.isClosed() && performance.now() - lastBreak(nc) < SETTLE_MS;

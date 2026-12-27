@@ -3,6 +3,7 @@ import { EpEnvelopeError, unansweredRequest, type EpAttributedReply, type Resolv
 import { Cancelled, type CancelSignal } from "@cotal-ai/lang";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { AGAIN_MS, brokerLost, outlasted, watchBreaks } from "./broker-away.js";
+import { delay } from "./delay.js";
 
 /** How long a step goes on asking. A Manager dials a closed serving connection again after 1, 5 and 30 seconds
  *  and ends when the last try fails, so one that comes back does so in this time. */
@@ -45,20 +46,19 @@ function unable(answer: ResolvedService | EpAttributedReply): boolean {
  * serving connection of the Manager that drives it, and the step belongs to that Manager. A repeat is told how long
  * it may take, so that a describe nobody answers ends with the wait.
  *
- * Each repeat comes after another look at the step. A due one raises `StepDue`. A cancelled one makes no call and
- * ends as cancelled, once it is known that no request of it was carried out: the caller withdraws one that was.
+ * Each repeat comes after another look at the step. One whose deadline passes instead raises `StepDue`, and a failure
+ * that is not repeated and came before the deadline is raised as it is. A cancelled step makes no call and ends as
+ * cancelled, once it is known that no request of it was carried out: the caller withdraws one that was.
  */
 export async function whenServed<T extends ResolvedService | EpAttributedReply>(call: (limitMs?: number) => Promise<T>, step: ServedStep): Promise<T> {
   const { nc, signal, until } = step;
   let returnBy = Date.now() + RETURN_MS;
-  const left = () => Math.min(returnBy - Date.now(), until === undefined ? Infinity : until - step.now());
-  // A repeat needs a second of its own.
-  const due = () => until !== undefined && until - step.now() <= AGAIN_MS;
+  /** What is left until the step's own deadline. */
+  const rest = () => until === undefined ? Infinity : until - step.now();
   const stopIfCancelled = () => { if (signal?.cancelled) throw new Cancelled(signal.reason ?? "cancelled"); };
   watchBreaks(nc);
-  for (let limitMs: number | undefined; ; limitMs = Math.max(1, left())) {
+  for (let limitMs: number | undefined; ; limitMs = Math.max(1, Math.min(returnBy - Date.now(), rest()))) {
     stopIfCancelled();
-    if (limitMs !== undefined && due()) throw new StepDue();
     let answer: T | undefined, error: unknown;
     try {
       answer = await call(limitMs);
@@ -68,11 +68,23 @@ export async function whenServed<T extends ResolvedService | EpAttributedReply>(
     }
     const nobody = unserved(error) && (step.host === undefined || step.host === step.own);
     if (answer === undefined && !nobody && !brokerLost(error)) throw error;
-    const outage = await outlasted(nc, () => due() || nobody && signal?.cancelled === true);
+    const late = rest() <= 0;
+    // Nobody had the request and there is no time for another one, so the reason does not matter.
+    if (nobody && late) { stopIfCancelled(); throw new StepDue(); }
+    const outage = await outlasted(nc, () => rest() <= 0 || nobody && signal?.cancelled === true);
     if (nobody) stopIfCancelled();
     if (outage) returnBy = Date.now() + RETURN_MS;
     else if (answer !== undefined) return answer;
-    else if (!due() && (!nobody || Date.now() >= returnBy)) throw error;
-    if (answer === undefined && !due() && await step.accepted() !== undefined) throw error;
+    else if (!nobody || Date.now() >= returnBy) throw late ? new StepDue() : error;
+    // The request is to be made again. Past the deadline the broker may still be away, so nothing is read there.
+    if (rest() > 0) {
+      if (answer === undefined && await step.accepted() !== undefined) throw error;
+      stopIfCancelled();
+    }
+    // A repeat needs a second of its own. With less the step waits for its deadline.
+    if (rest() <= AGAIN_MS) {
+      await delay(Math.max(0, rest()));
+      throw new StepDue();
+    }
   }
 }

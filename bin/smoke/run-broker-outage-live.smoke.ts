@@ -165,7 +165,8 @@ try {
   check("a wait for a message that went through the outage gets the one posted after it", heard?.status?.state === "completed" && heard.status.epoch === 1,
     { status: (heard ?? await view(listening))?.status });
 
-  // The broker goes away with a turn's request, so nobody has it.
+  // The broker goes away with a turn's request, so nobody has it. A Manager that is not back yet is
+  // asked once more, so the number of requests is not fixed, only that they are all the same.
   sent.length = bytes.length = 0;
   lose = async () => { await broker.interrupt(async () => { await wait(2_000); }); await setUp(); };
   const lost = await start('const seat = await spawn("lost", { events: false }); const r = await turn(seat, { name: "work", deadline: "10m" }); log("ended", r.status);');
@@ -173,7 +174,7 @@ try {
   const answered = got && await as("lost", "turn-yield", { goalId: got[0], status: "done" }).catch((e: Error) => ({ data: undefined, error: e.message }));
   const over = await until(async () => { const v = await view(lost); return ["completed", "failed"].includes(v?.status?.state ?? "") ? v : undefined; }, 30_000);
   check("a turn whose request was lost with the broker is asked for again as the same turn, and its run completes in the same attempt",
-    got?.length === 1 && sent.length === 2 && sent.every((id) => id === got[0]) && bytes[0] === bytes[1] && over?.status?.state === "completed" && over.status.epoch === 1,
+    got?.length === 1 && sent.length >= 2 && sent.every((id) => id === got[0]) && bytes.every((sentBytes) => sentBytes === bytes[0]) && over?.status?.state === "completed" && over.status.epoch === 1,
     { got, answered, sent, status: (over ?? await view(lost))?.status });
 } finally {
   handler.invokeManager = invokeManager;

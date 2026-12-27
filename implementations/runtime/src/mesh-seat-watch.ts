@@ -159,7 +159,7 @@ export class SeatWatch {
       reply = await whenServed((limitMs) => this.invokeManager(service, "turn",
         { payload, deadlineAt }, {
           id: goalId,
-          deadlineMs: limitMs === undefined ? TURN_ACCEPT_DEADLINE_MS : Math.min(TURN_ACCEPT_DEADLINE_MS, deadlineAt - this.now()),
+          deadlineMs: Math.min(TURN_ACCEPT_DEADLINE_MS, limitMs ?? TURN_ACCEPT_DEADLINE_MS),
           target: { mode: "owner", owner: seat.owner, actor: seat.actor, lifecycleUid: uid },
         }), { nc: this.deps.nc(), own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt, now: () => this.now() });
     } catch (err) {
