@@ -108,11 +108,11 @@ try {
     await begun(5);
     const list = { v: 1, account: other, spaces: [row("moved")] };
     await late.apply(other as never, list as never, 12, { "id-moved": 12 });
-    late.retainAccounts([other.ownerKey]);
+    late.retainAccounts([account.ownerKey, other.ownerKey]);
+    for (let i = 0; i < 3; i++) late.accountHealth(account.ownerKey, false);
     await late.transfer("moved", other as never, idpUrl, new AbortController().signal);
     await late.apply(other as never, list as never, 12, { "id-moved": 12 });
     await begun(6);
-    late.retainAccounts([account.ownerKey, other.ownerKey]);
     await apply(late, 13, "again", "fails");
     for (const start of [off!, again!, moved!]) start.end("restarting");
     await pause(200);
@@ -196,6 +196,16 @@ try {
     starts[8]!.end("answering");
     await spaces.settled();
     ok("spaces that keep starting don't hold that up for ever");
+
+    held.add("signed-out");
+    await apply(spaces, 29, ...wanted, "signed-out");
+    assert.ok(await until(() => looks.length === 2));
+    spaces.logoutOwner(account.ownerKey);
+    assert.equal(await Promise.race([spaces.queue.begun("signed-out").then(() => "goes on"), pause(5_000, "waits")]), "goes on");
+    looks[1]!.end();
+    await spaces.settled();
+    assert.equal(starts.length, 9);
+    ok("a request for a space doesn't wait for a start whose account signed out");
   }
 
   {
@@ -253,6 +263,55 @@ try {
     await spaces.settled();
     assert.deepEqual([says("handed"), lines.length, starts.length], [held, 2, 4]);
     ok("neither about one that was moved to another account, although saving that failed");
+
+    await apply(spaces, 46, "returns");
+    await begun(5);
+    spaces.retainAccounts([other.ownerKey]);
+    spaces.retainAccounts([account.ownerKey, other.ownerKey]);
+    await apply(spaces, 46, "returns");
+    await begun(6);
+    starts[4]!.end("stopped");
+    await pause(200);
+    assert.deepEqual([says("returns"), lines.length], [undefined, 2]);
+    starts[5]!.end("answering");
+    await spaces.settled();
+    ok("an account that was gone for a moment gets a new start, and the one from before says nothing");
+
+    const unsaved = async (work: () => Promise<unknown>) => {
+      rmSync(file, { force: true }); mkdirSync(file);
+      await assert.rejects(work);
+      rmSync(file, { recursive: true });
+    };
+    const catalogs = join(home, "space-catalogs.json"), known = JSON.parse(readFileSync(catalogs, "utf8"));
+    writeFileSync(catalogs, JSON.stringify({ ...known, accounts: { ...known.accounts, [other.ownerKey]: { ...other, advertised: false } } }), { mode: 0o600 });
+    const silent = (owner: string) => { for (let i = 0; i < 3; i++) spaces.accountHealth(owner, false); };
+    await apply(spaces, 47, "returns", "there");
+    await begun(7);
+    await spaces.apply(other as never, { v: 1, account: other, spaces: [row("there")] } as never, 47, { "id-there": 47 });
+    silent(account.ownerKey);
+    await unsaved(() => spaces.transfer("there", other as never, idpUrl, new AbortController().signal));
+    assert.equal(spaces.ownerForSpace("there"), other.ownerKey);
+    await apply(spaces, 47, "returns", "there");
+    silent(other.ownerKey);
+    await unsaved(() => spaces.transfer("there", account as never, idpUrl, new AbortController().signal));
+    assert.equal(spaces.ownerForSpace("there"), account.ownerKey);
+    const holder = says("there");
+    starts[6]!.end("stopped");
+    await spaces.settled();
+    assert.deepEqual([says("there"), lines.length, starts.length], [holder, 2, 7]);
+    ok("neither does one whose space was moved to another account and back");
+
+    await apply(spaces, 48, "returns", "first", "second");
+    await begun(9);
+    await unsaved(() => apply(spaces, 49, "returns"));
+    await apply(spaces, 50, "returns", "first", "second");
+    await begun(11);
+    for (const start of starts.slice(7, 9)) start.end("stopped");
+    await pause(200);
+    assert.deepEqual([["first", "second"].map(says), lines.length], [[undefined, undefined], 2]);
+    for (const start of starts.slice(9)) start.end("answering");
+    await spaces.settled();
+    ok("a list that failed halfway ended every start of the spaces it didn't have");
   }
 
   real = createHostedManagers(home);

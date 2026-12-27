@@ -3,17 +3,21 @@
 export class SpaceQueue {
   private queue: Promise<void> = Promise.resolve();
   private readonly running = new Set<Promise<unknown>>();
-  /** For each space the start that an account's list wants now, and the row it is for. One that was dropped from here never counts again. */
+  /** For each space the start that an account's list wants now, and the row it is for. One that left this map never counts again. */
   private readonly listed = new Map<string, { readonly row: string; readonly counts: () => boolean; readonly begins: Promise<void>; readonly ended: Promise<void> }>();
 
   /** `ended` is called when a start ends that an account's list has begun. */
   constructor(private readonly ended: () => void) {}
 
   readonly serial = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = this.queue.then(work);
+    const next = this.queue.then(work).finally(() => { this.forget(); });
     this.queue = next.then(() => {}, () => {});
     return next;
   };
+
+  /** A start that doesn't count now never counts again, also when its space is on again just as before. Every turn ends with this, also one that
+   *  failed. An account that is gone from this computer takes no turn, so that ends with it too. */
+  forget(): void { for (const [space, start] of this.listed) if (!start.counts()) this.listed.delete(space); }
 
   /** Whether a start is under way. */
   busy(): boolean { return this.running.size > 0; }
@@ -57,20 +61,20 @@ export class SpaceQueue {
     return start?.row === row && start.counts();
   }
 
-  /** The space was turned off or moved, or the list has another row for it. What the start finds from here on counts for nothing, also when
-   *  the space is on again as before. Says when it has ended, where there was one. */
+  /** The list has another row for the space. What the start for the old one finds from here on counts for nothing. Says when it has ended,
+   *  where there was one. */
   drop(space: string): Promise<void> | undefined {
     const ended = this.listed.get(space)?.ended;
     this.listed.delete(space);
     return ended;
   }
 
-  /** Once the start that an account's list wants for this space is under way or has ended. At once where there is none. */
-  async begun(space: string): Promise<void> { await this.listed.get(space)?.begins; }
+  /** Once the start that an account's list wants for this space is under way or has ended. At once where there is none that counts. */
+  async begun(space: string): Promise<void> { this.forget(); await this.listed.get(space)?.begins; }
 
-  /** Begin what an account's list wants of a space. `still` says whether this start counts: it wasn't dropped, no later one has taken its
-   *  place, and `counts` holds. `work` asks that after each wait, before it changes anything, and calls `begun` once the agent host's
-   *  start is under way. */
+  /** Begin what an account's list wants of a space. `still` says whether this start counts: `counts` holds and did at the end of every turn,
+   *  the list has no other row for the space, and no later start has taken its place. `work` asks that after each wait, before it changes
+   *  anything, and calls `begun` once the agent host's start is under way. */
   startListed(space: string, row: string, counts: () => boolean, work: (still: () => boolean, begun: () => void) => Promise<void>): void {
     let begun = () => {}, over = () => {};
     const begins = new Promise<void>(resolve => { begun = resolve; }), ended = new Promise<void>(resolve => { over = resolve; });
