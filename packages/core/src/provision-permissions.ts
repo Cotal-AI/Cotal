@@ -18,7 +18,7 @@ import { backupProfilePermissions, restoreProfilePermissions } from "./backup.js
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 import { channelRoute } from "./plugin-channel-route.js";
 import { pluginChannelProjectionSubject } from "./provision-service-permissions.js";
-import { channelHistoryRows, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
+import { channelHistoryRows, displayLabelHistoryReaderPermissions, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, boundaryPauserPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
 
 
@@ -52,6 +52,7 @@ export type Profile =
   | "channel-writer" // channel-registry value-writes (channels set/default, spawn -f seed)
   | "channel-purger" // channel-writer + STREAM.PURGE.CHAT (web channel-delete)
   | "static-label-purger" // direct label-store cleanup on a space without an Auth service
+  | "display-label-history-reader" // host-only reader of one space's whole label store
   | "teardown" // the space-wide STREAM.DELETE holder (down -f space teardown)
   // Explicit legacy derived-membership File -> Memory conversion. The only other membership
   // STREAM.DELETE holder, exact to that backing stream and never standing.
@@ -460,6 +461,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "channel-writer") return channelWriterPermissions(space, pr); // channel-registry writes
   if (profile === "channel-purger") return channelPurgerPermissions(space, pr, opts.listing);
   if (profile === "static-label-purger") return staticLabelPurgePermissions(space, pr);
+  if (profile === "display-label-history-reader") return displayLabelHistoryReaderPermissions(space, pr);
   if (profile === "teardown") return teardownPermissions(space, pr, opts.transferStreams ?? []); // space-wide STREAM.DELETE holder
   if (profile === "membership-store-recreate") return membershipStoreRecreatePermissions(space, pr);
   if (profile === "issued-store-recreate") return issuedStoreRecreatePermissions(space, pr); // the two issued-authority stores only
