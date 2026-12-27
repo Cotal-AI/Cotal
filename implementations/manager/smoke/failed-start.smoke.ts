@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSpaceAuth, DEV_OWNER, EpEnvelopeError, principalKey, registry, type AgentHandle, type Connector, type LifecycleKvEntry, type LifecycleStateTransport, type RuntimeReference } from "@cotal-ai/core";
 import { JetStreamApiError } from "@nats-io/jetstream";
-import { PermissionViolationError, RequestError, TimeoutError } from "@nats-io/transport-node";
+import { NoRespondersError, PermissionViolationError, RequestError, TimeoutError } from "@nats-io/transport-node";
 import { createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
 import { activateStaticLifecycle, readStaticSlot, takeStaticSlot } from "../src/static-lifecycle.js";
@@ -39,12 +39,14 @@ class Rows {
 const writeEnds = {
   other: () => new TimeoutError(),
   denied: () => new RequestError("permissions violation", { cause: new PermissionViolationError("Permissions Violation for Publish", "publish", "records") }),
+  nobody: () => new RequestError("no responders", { cause: new NoRespondersError("records") }),
+  cancelled: () => new RequestError("cancelled"),
   refused: () => new JetStreamApiError({ code: 400, err_code: 10054, description: "message size exceeds maximum allowed" }),
 };
 /** What happens to one attempt to take the slot. `lost`: it is written and the attempt ends without an answer. `late` and
  *  `closed`: it is written, and the write itself ends without one. `active`: the slot reads active before it. `other`: the
- *  slot turns active for another process, and the write ends without an answer. `denied` and `refused`: the slot turns
- *  active, and the broker refuses the write. `unasked`: the slot turns active, and the attempt ends before it reads it.
+ *  slot turns active for another process, and the write ends without an answer. `denied`, `nobody`, `cancelled` and
+ *  `refused`: the slot turns active, and the write is refused or never sent. `unasked`: the slot turns active, and the attempt ends before it reads it.
  *  `overtaken`: the slot turns active, and the write loses to it. */
 type Attempt = "answered" | "unanswered" | "lost" | "late" | "closed" | "taken" | "active" | "unasked" | "overtaken" | keyof typeof writeEnds;
 /** `named`: the process has a reference, as a tmux pane has. `held`: its reference is reserved before the launch, and the runtime ends a process by it. */
@@ -150,7 +152,8 @@ try {
   }
   for (const [title, attempts] of [["reads active before the start asks", ["active"]], ["is active for another process when it is read again", ["other", "answered"]],
     ["turned active before the start could ask", ["unasked", "answered"]], ["turned active before the start's write", ["overtaken", "answered"]],
-    ["turned active before a write the start may not make", ["denied", "answered"]], ["turned active before a write the stream refuses", ["refused", "answered"]]] as const) {
+    ["turned active before a write the start may not make", ["denied", "answered"]],
+    ["turned active before a write that reaches no stream", ["nobody", "answered"]], ["turned active before a write that is cancelled", ["cancelled", "answered"]], ["turned active before a write the stream refuses", ["refused", "answered"]]] as const) {
     const manager = new TestManager([...attempts, "answered"], true, "held"), result = await manager.run("static"), slots = attempts.map((attempt) => `slot ${attempt}`);
     check(`a slot that ${title} is refused, and the process ends`, !result.ok && !!result.error?.includes("refusing to take the slot") && !result.listed
       && manager.did.slice(0, slots.length + 3).join() === ["launched", ...slots, "stopped at once", "ended"].join(), { ...result, did: manager.did });

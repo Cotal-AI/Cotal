@@ -52,7 +52,7 @@ import {
   walkKvLatest,
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
-import { PermissionViolationError, RequestError, TimeoutError } from "@nats-io/transport-node";
+import { RequestError, TimeoutError } from "@nats-io/transport-node";
 
 const enc = new TextEncoder();
 
@@ -338,9 +338,9 @@ export async function casStaticSlot(
   return t.updateRecord(staticSlotKey(row.owner, row.alias), row, revision);
 }
 
-/** Whether a write ended without an answer, so it may have been stored: its time ran out or the connection closed.
- *  Any other error is the broker's refusal, or a write that was never sent. */
-const unanswered = (e: unknown): boolean => e instanceof TimeoutError || (e instanceof RequestError && !(e.cause instanceof PermissionViolationError));
+/** Whether a write ended without an answer, so it may have been stored: its time ran out, or its connection was lost.
+ *  Any other error is a refusal, or a write that was never sent. */
+const unanswered = (e: unknown): boolean => e instanceof TimeoutError || (e instanceof RequestError && /^connection (closed|disconnected)$/.test(e.message));
 
 /** The slot of a start does not hold that start's intent, so the start may not take it. */
 class StaticSlotRefused extends Error {}

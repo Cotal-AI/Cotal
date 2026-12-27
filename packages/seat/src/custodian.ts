@@ -10,6 +10,7 @@ import { SeatHold, holdLifecycleOf, holdPath } from "./hold.js";
 import { peerCredentials } from "./peercred.js";
 import { preferSeatForOomKill } from "./oom.js";
 import { keepPtyRest } from "./pty-rest.js";
+import { awaitGroupEnd } from "./reap.js";
 import {
   DEFAULT_COLS,
   DEFAULT_ROWS,
@@ -171,6 +172,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   let rows = DEFAULT_ROWS;
   let exit: SeatExit | undefined;
   let stopRequested = false;
+  let groupStopped = false;
   const diagnostic = new ConnectorDiagnosticReader();
   const dataSubs = new Map<number, Set<Socket>>();
   const waiters = new Map<Socket, Set<number>>();
@@ -331,6 +333,9 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       armUnobservedHandoff();
       return;
     }
+    // A reap refuses a dead leader whose group has members, so the exit of a stopped group is told once its helpers are
+    // gone too. A custodian has one seat, and its program has ended, so nothing else waits meanwhile.
+    if (groupStopped) awaitGroupEnd(proc.pid, GRACE_MS);
     alive = false;
     const last = diagnostic.read();
     exit = { ...(info ?? exit ?? {}), ...(last ? { diagnostic: last } : {}), ...(stopRequested ? { requested: true } : {}) };
@@ -413,7 +418,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     if (!alive) return;
     if (mode === "hard") {
       // The child leads its process group, so its helpers end with it, as in a reap by reference.
-      try { process.kill(-proc.pid, "SIGKILL"); } catch { proc.kill("SIGKILL"); }
+      try { process.kill(-proc.pid, "SIGKILL"); groupStopped = true; } catch { proc.kill("SIGKILL"); }
       return;
     }
     proc.kill("SIGTERM");

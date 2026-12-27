@@ -72,9 +72,9 @@ try {
   // suite's whole life, so the manager's #1694 binding finds a real holder of the lease.
   daemon = await bootDeliveryDaemon({ space, servers, auth, reloadStoreIdentity: workspaceSecretStore(root).identity });
 
-  const marker = join(dir, "launched.json");
+  const marker = join(dir, "launched.json"), helperReady = join(dir, "helper.ready");
   let out = "", err = "";
-  manager = spawn(tsx, [host], { cwd: repo, env: { ...ambientEnv, REPRO_ROOT: root, REPRO_SPACE: space, REPRO_SERVERS: servers, REPRO_OBSERVER_CREDS: observerCreds, REPRO_EVICTOR_CREDS: evictorCreds, REPRO_ACCOUNT_ID: auth.account.pub, REPRO_SPAWN: "1", REPRO_ALIAS: alias, REPRO_THROW_AFTER_LAUNCH: "1", REPRO_HELPER: "1", REPRO_MARKER: marker, COTAL_SEAT_ROOT: seatRoot, COTAL_SERVER: "", COTAL_SERVERS: "", COTAL_CREDS: "", NATS_URL: "" }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  manager = spawn(tsx, [host], { cwd: repo, env: { ...ambientEnv, REPRO_ROOT: root, REPRO_SPACE: space, REPRO_SERVERS: servers, REPRO_OBSERVER_CREDS: observerCreds, REPRO_EVICTOR_CREDS: evictorCreds, REPRO_ACCOUNT_ID: auth.account.pub, REPRO_SPAWN: "1", REPRO_ALIAS: alias, REPRO_THROW_AFTER_LAUNCH: "1", REPRO_HELPER: helperReady, REPRO_MARKER: marker, COTAL_SEAT_ROOT: seatRoot, COTAL_SERVER: "", COTAL_SERVERS: "", COTAL_CREDS: "", NATS_URL: "" }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   manager.stdout?.on("data", (b) => out += String(b)); manager.stderr?.on("data", (b) => err += String(b));
   if (!(await until(() => existsSync(marker) || manager!.exitCode !== null, 120_000))) throw new Error(`manager never reached the launch hook: ${err}`);
   if (!existsSync(marker)) throw new Error(`manager exited ${manager.exitCode} before launching a seat: ${err}`);
@@ -86,7 +86,7 @@ try {
   const record = readRecord(recordPath(seatRoot, seats[0]!));
   pids.push(record.custodianPid, record.childPid);
   check("instrument: the spawn launched a real seat before it threw", live(record.custodianPid) && live(record.childPid), { custodian: state(record.custodianPid), child: state(record.childPid) });
-  const helped = await until(() => members(record.childPid).length === 2, 30_000), group = members(record.childPid);
+  const helped = await until(() => existsSync(helperReady), 30_000) && members(record.childPid).length === 2, group = members(record.childPid);
   pids.push(...group);
 
   writeFileSync(`${marker}.go`, "release\n");
