@@ -305,7 +305,7 @@ export class Spaces extends Store<SpacesState> {
 
   /** Let a space run agents on this computer. Cancel ends it. Where the space may have been added by then, the row says so. */
   add(row: SpaceRow): Promise<void> {
-    const { space, label } = row, target = this.target(row), clicked = this.meant(row);
+    const { space, label } = row, target = this.target(row);
     this.note(space);
     this.question(space);
     let late = false;
@@ -315,7 +315,7 @@ export class Spaces extends Store<SpacesState> {
       const { signal } = handle, on = { sent: false };
       try {
         await this.service.up(signal);
-        await this.setUpOnceItAnswers(row, clicked, handle, on);
+        await this.setUpOnceItAnswers(row, target, handle, on);
         on.sent = true;
         // Only the service's status can say how the space stands now.
         await this.service.answer(signal).catch(error => { throw signal.aborted ? error : new DaemonRefusal("OPERATION_UNKNOWN", `${label} was set up, but the background service doesn't answer now, so Cotal can't tell how it stands.`); });
@@ -359,28 +359,27 @@ export class Spaces extends Store<SpacesState> {
     }
   }
 
-  /** Which space of whose sign-in setup is asked for. It goes to Cotal Cloud where the row names no sign-in service. */
-  private meant({ space, provider = COTAL_CLOUD_IDP }: SpaceRow): Target { return this.target({ space, provider }); }
-
   /** Setup asks the space whether this computer may connect before it switches anything on. Where no answer comes, what the person wanted still
-   *  stands, so it asks again until one does or until Cancel, and only while it is certain that the row means the same space of the same person,
-   *  that they are signed in there, and that nobody stops the service. `clicked` is what the row meant when they turned it on. */
+   *  stands, so it asks again until one does or until Cancel. `clicked` is what the row meant when they turned it on. */
   private async setUpOnceItAnswers(row: SpaceRow, clicked: Target, handle: Handle, on: { sent: boolean; line?: string }): Promise<void> {
+    const { signal } = handle;
     // A service that was stopped at the click says only now who is signed in.
-    const meant = { ...this.meant(row), ...clicked };
-    const stands = (): boolean => {
-      const now = this.now(row.space), means = now && this.meant(now);
-      return means !== undefined && same(means, meant) && this.service.turns() !== "off" && this.signedIn().some(({ idpUrl }) => sameProvider(idpUrl, means.provider));
+    const meant = { ...this.target(row), ...clicked };
+    // It goes on only for what the service says now: it answers, nobody is stopping it, it could read the accounts, and the space's own row
+    // names the account it belongs to and means the same space of the same person, who is signed in there.
+    const stands = async (): Promise<boolean> => {
+      if (!await this.service.read({ signal }) || this.service.turns() === "off") return false;
+      const now = this.stands(row.space);
+      return now?.provider !== undefined && same(this.target(now), meant) && (this.signIns() ?? []).some(idp => sameProvider(idp, now.provider));
     };
     for (let asked = 0; ; asked++) {
       try { await this.setUp(row, handle, on); return; }
       catch (error) {
-        if (on.sent || handle.signal.aborted || codeOf(error) !== "UNREACHABLE" || !stands()) throw error;
+        if (on.sent || signal.aborted || codeOf(error) !== "UNREACHABLE" || !await stands()) throw error;
         on.line = NO_ANSWER;
         handle.update({ line: NO_ANSWER });
-        await pause(ASK_AGAIN_MS[Math.min(asked, ASK_AGAIN_MS.length - 1)]!, handle.signal);
-        await this.service.read({ signal: handle.signal });
-        if (!stands()) throw error;
+        await pause(ASK_AGAIN_MS[Math.min(asked, ASK_AGAIN_MS.length - 1)]!, signal);
+        if (!await stands()) throw error;
       }
     }
   }
