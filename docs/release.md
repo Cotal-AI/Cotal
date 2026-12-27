@@ -128,9 +128,10 @@ workflow starts at that tag and makes a draft release for it. When a draft exist
 the notes into it and publishes it, so the Release is never public before the install check has
 passed. A release that is already public is left as it is, and when none exists the job creates
 it. Its notes open with the
-install command and a restart reminder, then `## What changed`: one sentence per change, major and
-minor changes before patches. Full summaries follow in a collapsed block, then the merged pull
-requests. The summaries cover versions since the previous Release, including versions that never
+install command and a restart reminder, then `## What changed`: one sentence per change under its
+product area, major and minor changes before patches in each. The packages that a changeset names
+decide the area (`AREAS` in `scripts/release-notes-detail.mjs`), and a new released package needs an
+entry there. Full summaries follow in a collapsed block, then the merged pull requests. The summaries cover versions since the previous Release, including versions that never
 received a Release, and are deduplicated across packages. Both layers keep whole changes within
 the remaining release-body byte budget and name any omissions.
 
@@ -168,8 +169,8 @@ version has no changelog section or summaries, or the detail script fails otherw
 the diagnostic, emits a warning, and creates the release without the optional summaries. These
 steps do not add a publication gate.
 
-The Discord announcement carries only the `## What changed` bullets and an upgrade command, links
-to the Release, and drops whole bullets to stay within the embed limit. It refuses a body without
+The Discord announcement carries only the `## What changed` bullets with their areas and an
+upgrade command, links to the Release, and drops whole bullets to stay within the embed limit. It refuses a body without
 that section. The request reads the webhook credential in-process, never from a command argument,
 and prints no request error that could contain the credential. Redirects are refused and failed
 requests are not retried automatically; check Discord before retrying an unknown delivery.
