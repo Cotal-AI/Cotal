@@ -474,14 +474,18 @@ export class AgentInbox {
     this.emit("incoming", item);
   }
 
+  /** How many entries the shown inbox has room for. What a running turn holds is shown already, so it
+   *  does not use up the room of what still waits. */
+  private get room(): number {
+    return Math.min(MAX_INBOX + this.inbox.filter((p) => this.inFlightIds.has(p.item.recvKey)).length, MAX_IN_FLIGHT);
+  }
+
   /** Put one entry in the shown inbox at its arrival place, running the overflow valve. */
   private admit(pending: Pending): void {
     let at = this.inbox.length;
     while (at > 0 && this.inbox[at - 1]!.arrival > pending.arrival) at--;
     this.inbox.splice(at, 0, pending);
-    // What a running turn holds is shown already, so it does not use up the room of what still waits.
-    const held = this.inbox.filter((p) => this.inFlightIds.has(p.item.recvKey)).length;
-    const room = Math.min(MAX_INBOX + held, MAX_IN_FLIGHT);
+    const { room } = this;
     if (this.inbox.length > room) {
       // Prefer sacrificing pull-only backlog so it cannot crowd out DMs/mentions. Overflow is bounded
       // local loss for channel traffic only: an evicted channel item is acked without being marked
@@ -1413,7 +1417,7 @@ export class AgentInbox {
           continue;
         }
         // A full inbox leaves it in the stream for a later call, rather than evict something else.
-        const fresh = this.inbox.length < MAX_INBOX ? this.reserveIdless(digest, channel) : undefined;
+        const fresh = this.inbox.length < this.room ? this.reserveIdless(digest, channel) : undefined;
         if (!fresh) {
           incompleteLocal = true;
           continue;

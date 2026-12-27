@@ -39,11 +39,13 @@ function seat(name: string) {
   });
   agent.on("error", () => {});
   const received: string[] = [];
+  /** What Codex is being asked to steer in, with whether its message was held at that moment. */
+  const steered: [text: string, held: boolean][] = [];
   const state = { busy: false, takesSteer: true };
   const driver = {
     get busy() { return state.busy; },
     startTurn: async (text: string) => { received.push(text); state.busy = true; return "turn"; },
-    steer: async (text: string) => { received.push(text); return state.takesSteer; },
+    steer: async (text: string) => { received.push(text); steered.push([text, agent.inboxPreview().some((item) => text.includes(item.text) && agent.isInFlight(item.recvKey))]); return state.takesSteer; },
   };
   const surface = { driver, isStopping: () => false, isReady: () => true, log: () => {}, onLatchCleared: () => {} } as unknown as CodexSupervisorSurface;
   const loop = new CodexTurnLoop({ agent, surface, safeStatus: async () => {}, safeCondition: async () => {} });
@@ -51,7 +53,7 @@ function seat(name: string) {
   agent.on("wake", () => { if (!state.busy) void loop.drive(); });
   const row = (text: string) => agent.inboxPreview().find((item) => item.text.includes(text));
   return {
-    agent, loop, received, state,
+    agent, loop, received, steered, state,
     got: (text: string) => received.filter((input) => input.includes(text)).length,
     row,
     held: (text: string) => { const item = row(text); return item !== undefined && agent.isInFlight(item.recvKey); },
@@ -91,6 +93,8 @@ try {
   first.state.takesSteer = false;
   await op.unicast(first.agent.id, "REFUSED-STEER");
   await until(() => first.got("REFUSED-STEER") === 1);
+  const [offered, heldInSteer] = first.steered.at(-1)!;
+  check("a message is held while Codex is asked to take it into the turn", offered.includes("REFUSED-STEER") && heldInSteer, first.steered);
   check("a steer that Codex refuses ends the hold on its message alone",
     await until(() => first.row("REFUSED-STEER") !== undefined && !first.held("REFUSED-STEER")) && heldInTurn && first.held("SECOND-TURN"), first.received);
   first.end("failed");
