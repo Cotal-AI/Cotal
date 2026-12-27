@@ -1,4 +1,5 @@
 {
+  "bin/smoke/_remote-skills.ts": 1,
   "bin/daemon/manager.ts": 1,
   "bin/smoke/backup-conservation-live.smoke.ts": 1,
   "bin/smoke/backup-restore-live.smoke.ts": 1,

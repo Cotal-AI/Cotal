@@ -1449,7 +1449,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 68. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 69. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -9207,6 +9207,170 @@ request. `missing` means the executable was not found. `unreported` means the ve
 be established. The service MUST NOT run sign-in checks, inspect chats or install software for
 this read. No executable, argument, path or account detail travels in the request or reply.
 
+**Skills of an agent.** Manager revision 69 adds four ephemeral commands with which the owner
+of a computer reads and changes the skill packages of their own agents on it. The Manager keeps one
+list per agent in that agent's own store. The local command line changes the same list under the same
+rules, with the authority of the computer's user.
+
+| Command | Mode (§13.2) | Capability | Args | Output |
+| --- | --- | --- | --- | --- |
+| `skill-packages` | untargeted | `manager.skills.read` | `{ cursor? }` | `{ changes: "on" \| "off", packages: { name, version, checksum }[], nextCursor? }` |
+| `add-skill-package` | untargeted | `manager.skills.write` | `{ name, version, checksum, total, files: { path, data }[] }` | `{ state: "partial" \| "stored", have }` |
+| `agent-skills` | `owner` | `manager.skills.read` | `{}` | `{ selection, report? }` |
+| `change-agent-skills` | `owner` | `manager.skills.write` | `{ from, change }` | `{ selection, report? }` |
+
+**Who may call.** Only an explicit `agent-skills` scope on a `manager-caller` view may mint these
+commands, for that view's one instance. The view MUST come from an `interactive` ledger row. Standing
+credentials, `spawn`, `run`, `admin`, space administration and a computer shared with other members
+do not confer them. They MUST NOT be minted into a managed agent's view, a static mint, an operator
+instrument or a workflow grant.
+
+A row whose whole scope is `agent-skills` is for these four commands alone. Its `manager-caller` view
+carries `describe` and the four commands on that instance, and none of the rows §13.21 gives a
+person's view. The authority MUST refuse such a row every other view and every sign-in without a view.
+
+For all four commands the Manager MUST require the instance route, a live interactive caller with
+that scope, and its own current registration, and MUST check that the broker-authenticated caller's
+owner is the one owner it is registered for. A Manager registered for no single owner, delegated
+execution and NONE answer `unimplemented`, `not-executed`. The rule is the same for adding and for
+switching off.
+
+**The agent.** `agent-skills` and `change-agent-skills` name it with the `target` of §13.2, whose
+owner is the caller's own. The Manager resolves the target against the agents it holds now, whether
+the agent runs, sleeps or is stopped, and answers a stale or unknown one as §13.2 says: `expired`,
+`not-executed`. A retired agent has no mapping, also while files of it are left on disk. A change
+never reaches a successor of the same name. The Manager checks the caller, the scope, its
+registration, the target and that the agent's store belongs to that lifecycle again immediately
+before it writes a list and immediately before it sends a reply that shows one, also for a request
+that waited in a queue.
+
+**On from the start.** Registering a computer for oneself is what allows these commands for one's own
+agents on it. No second step on the computer is asked. `cotal` says so in one sentence when it
+registers a computer, and names the way to switch it off. A computer registered before this Manager
+revision works the same once it runs it: the update says the same sentence in its output, and
+`cotal host skills` shows the setting at any time.
+
+`cotal host skills deny` on that computer switches changes from a distance off, and
+`cotal host skills allow` switches them on again. Only the computer's user sets it, on that computer:
+no request from a distance changes it. A `deny` survives a restart, an update and a new registration
+of the same computer. A setting that is there and cannot be read counts as switched off.
+
+While it is switched off, `add-skill-package` and `change-agent-skills` are refused
+`failed-precondition`, `not-executed`, reason `switched-off`. One change is exempt: a pure subtraction,
+which only switches chosen skills off, clears the Operating Model, or both, and names nothing else.
+A change of a role, a value, a choice, a limit or a version is not a subtraction. The Manager reads
+the setting for each request and again immediately before it stores a package or writes a list, the
+last part of a package included. What is on is only that the owner's own signed-in client may choose
+the text this computer's agents work by. It gives no permission to an agent, no right to another
+member and no view of the computer's files. The local command line does not need it.
+
+**Packages.** A package is a folder in the Agent Plugins format that holds only text: `SKILL.md`
+files, their reference files and, in `ai.cotal/`, an Operating Model. `checksum` is `sha256:` and the
+lower-case hexadecimal SHA-256 over `cotal-package/v1`, a zero byte and then, for each file in
+ascending order of its UTF-8 path bytes, the path, a zero byte, its length in decimal, a zero byte
+and its bytes. A package holds at most 200 files of at most 128 KiB each and 512 KiB together. The
+Manager MUST read the package itself and refuse one with hooks, MCP servers, scripts, a field that
+lets a tool run without asking, a command that a harness would run while it reads the skill, a file
+outside the format, or a checksum that does not match. It MUST NOT rely on a check of the caller.
+
+`add-skill-package` brings the files in one or more requests of at most 192 KiB. `data` is base64.
+`total` is the number of files. The Manager keeps an unfinished package in memory for 10 minutes
+after its last request, for that caller and checksum only, and at most two for each caller. A repeat
+of a file with the same bytes is accepted, and one with other bytes is refused. When all files are
+there, the Manager checks the package, stores it under its name, version and checksum, and answers
+`stored`. A package it already holds answers `stored` at once. Storing a package offers it to no
+agent. One name and version never gets a second content: a different checksum is `already-exists`.
+
+**The list.** `selection` holds only what the owner chose or typed. It is the closed form `cotal-selection/v1`:
+
+```ts
+{
+  format: "cotal-selection/v1"; agent: string; revision: number;
+  operatingModel: { package: string; version: string; checksum: string; role: string } | null;
+  skills: { package: string; version: string; checksum: string; only?: string[] }[];  // no `only`: every skill
+  values: Record<string, string>;                       // answers to the Operating Model's questions
+  choices: Record<string, string | number | boolean>;
+  limits: { text: string; responsible?: string }[];
+}
+```
+
+`agent` is the agent's name when the list was made, a label for people. It identifies nothing: a caller
+MUST take the agent's identity from the target it asked for, never from this field.
+
+`change` names only what it changes: `add`, `remove` (`{ package, skill? }[]`), `operatingModel`,
+`values`, `choices` and `limits`. A list is at most 64 KiB. Every package in it MUST be stored
+before, and two chosen skills MUST NOT share a name. An accepted change raises `revision` by one.
+
+`from` is the revision the person saw. A `from` above the current revision is always refused. When
+the list has moved since `from`, the request is refused `failed-precondition`, `not-executed`, with
+the current revision, and nothing changes. One case is accepted: a pure subtraction whose every item
+the Manager's record shows as last chosen at or before `from`. The Manager keeps, beside the list,
+the revision that last changed each chosen skill and the Operating Model. An item with no such record
+is refused as moved. So a switch-off made while another change arrived still counts, and an old page
+never takes back a newer choice. The local command line follows the same rule. After an unanswered
+request a caller reads `agent-skills` and never repeats blindly.
+
+**What the agent then does.** A change starts no turn, interrupts none and restarts no agent. A
+running turn ends with the skills it had. Before its next turn the agent offers the new set where its
+harness can take it live. A change made while the agent sleeps or is stopped counts at its next
+start. No restart, wake or recovery brings a switched-off skill back. The text of a role in an
+Operating Model is read once, when a conversation starts, so another role or Operating Model takes
+effect in the agent's next conversation; its skills change like any other.
+
+**The report.** `report` says what the agent's harness offers. It is the closed form `{ revision,
+applied, state, reason?, harness, skills: { name, from, package?, version? }[], checkedAt }`. The
+agent's connector writes it into the agent's own store. The Manager shows it only when it belongs to
+this lifecycle and its `revision` is one this list has had, and leaves it out otherwise. `revision` is
+the revision it is about, `applied` the last one the harness runs with, `checkedAt` the time in ms at
+which the harness's list was read.
+
+| `state` | Meaning |
+| --- | --- |
+| `waiting` | The change reached the agent, which is in a turn |
+| `listed` | The harness's own list shows the change |
+| `unconfirmed` | The harness took the change, and its list could not be read or does not show it |
+| `needs-restart` | This harness version cannot make the change while it runs. The earlier set stays |
+| `failed` | The harness refused the change. The earlier set stays |
+
+`from` is `managed` for a skill of the list, `other` for a copy from elsewhere, such as the person's
+own folder, and `unknown` when the harness does not say. The reply names an `other` or `unknown`
+skill only when its name is one the list holds or held. `reason` is one of the Manager's own
+sentences, chosen by the cause, at most 300 characters. Text from a harness, a file or an error
+message MUST NOT reach a reply; the Manager keeps it in its host log. No path of the computer, file
+content, command line or account detail travels.
+
+A caller MUST NOT say that a skill is gone unless the report belongs to the list it reads now,
+`state` is `listed`, `applied` equals the list's current revision and no row has that name. A missing
+or older report, an `unknown` row and every other state show as not confirmed. When an `other` row
+has the name, the caller says that a personal copy is still there. Cotal never changes that copy.
+
+The `not-executed` outcomes below apply only before any effect. The Manager checks the caller, scope,
+instance and registration again before storing a package and before releasing any page or list. If the
+final check fails, it withholds the data, including the revision, and reports the outcome under §13.3:
+`executed` for a confirmed write, `unknown` if it may have occurred. A cursor is bound to the same
+caller and registration.
+
+| Case | Result |
+| --- | --- |
+| The caller has no scope or is another owner | `permission-denied`, `not-executed` |
+| The target is stale, retired or unknown here | `expired`, `not-executed` (§13.2) |
+| Changes are switched off on this computer, and the change is not a pure subtraction | `failed-precondition`, `not-executed`, reason `switched-off` |
+| The package is refused | `bad-request`, `not-executed`, with at most 20 problems, each a fixed sentence and the submitted relative path |
+| `from` is above the current revision | `failed-precondition`, `not-executed`, reason `revision`, with the current revision |
+| `from` is older, and the change is not a pure subtraction of items last chosen at or before it | the same |
+| The list already says what the change asks for | `ok`, with the list as it is: `revision` does not move |
+| A package of the change is not stored | `failed-precondition`, `not-executed`, reason `package` |
+| The stored list cannot be read | `internal`, `not-executed`: the agent keeps what it has, and nothing is guessed |
+| The write could not be confirmed | `internal`, `unknown` |
+
+A Manager at an earlier revision answers `unimplemented`, `not-executed`, and the caller then offers
+the commands for that computer instead.
+
+**Not part of it.** No command changes a tool, a permission, a model, a channel or another person's
+agent. No command adds hooks, MCP servers or scripts. `skill-packages` reads the Manager's own
+catalog and never looks at a person's own skill folders or at another account. The owner of an agent
+on another member's Manager can not change its skills there.
+
 **Saved sessions before launch.** A launcher lists the saved sessions a harness keeps for a directory,
 and forks one into a new agent, through the Manager that launches it. Both are part of the Manager
 contract (§13.6). A connector lists saved stores only when it implements `Connector.sessions`.
@@ -12245,6 +12409,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-27 | **The owner reads and changes the skills of their own agents through a Manager (§13.22), additive.** Manager revision 69 adds `skill-packages`, `add-skill-package`, `agent-skills` and `change-agent-skills`, minted only from an explicit `agent-skills` scope on an interactive row's `manager-caller` view. A row that holds nothing else reaches nothing else. |
 | 2026-12-25 | **A managed agent can sleep and wake (§9, §13.21, Appendix B), additive.** Manager revision 68 adds `sleep` and `wake` with the same authority as `despawn`. Sleep keeps the lifecycle so its owner can start it again. Despawn ends it for good. A forced sleep fails the interrupted turn without replaying it or undoing its effects. The `ps` and `inspect` rows carry `stopped` when the Manager keeps the agent after a forced sleep or unexpected exit. Retained-agent validation can opt in to a checked root-expiry read. |
 | 2026-12-23 | **An artifact as large as the store takes (§13.23), additive.** The `artifacts` cluster advances to revision 4, which bounds `size` and `offset` only as integers of at most 2^53 - 1. On a store that takes bytes directly, the per-artifact limit is the store's own, and the per-lifecycle bound on staged bytes does not apply. A server that holds an upload itself keeps both of its limits. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |

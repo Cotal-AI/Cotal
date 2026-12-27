@@ -1,5 +1,5 @@
 import type { FlagSpec, FlagValues, ParsedArgs } from "@cotal-ai/core";
-import { CommandFailure, FULL_ACCESS_RESET_TEXT, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, jsonFlag, mcpConsent, mcpConsentPath, plainFlag, presentationOf, readFullAccess, setFullAccess, setMcpConsent, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
+import { CommandFailure, FULL_ACCESS_RESET_TEXT, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, jsonFlag, mcpConsent, mcpConsentPath, plainFlag, presentationOf, readFullAccess, setFullAccess, setMcpConsent, setSkillsConsent, skillsBlockedBy, skillsConsentPath, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
 import { canPrompt } from "./meshes-wizard.js";
 
@@ -10,10 +10,24 @@ export async function host(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values as FlagValues<typeof hostFlags>);
   const [topic, word, extra] = args.positionals;
   if (extra === undefined && topic === "mcp" && (word === undefined || word === "allow" || word === "deny")) return mcp(presentation, word);
+  if (extra === undefined && topic === "skills" && (word === undefined || word === "allow" || word === "deny")) return skills(presentation, word);
   if (extra === undefined && topic === "full-access" && (word === undefined || word === "allow" || word === "never" || word === "reset")) return fullAccess(presentation, word);
   throw new CommandFailure("refused", "USAGE_INVALID", topic === "full-access"
     ? "usage: cotal host full-access [allow | never | reset]" : topic === "mcp"
-    ? "usage: cotal host mcp [allow | deny]" : "usage: cotal host <mcp | full-access> [choice]");
+    ? "usage: cotal host mcp [allow | deny]" : topic === "skills"
+    ? "usage: cotal host skills [allow | deny]" : "usage: cotal host <skills | mcp | full-access> [choice]");
+}
+
+function skills(presentation: Presentation, word: "allow" | "deny" | undefined): void {
+  if (word !== undefined) setSkillsConsent(word === "allow");
+  const blockedBy = skillsBlockedBy(), path = blockedBy ?? skillsConsentPath();
+  const changes = blockedBy === undefined ? "on" : "off";
+  writeResult(presentation, { command: "host skills", target: { path }, result: { changes }, completeness: "complete", warnings: [] },
+    () => ({ sections: [{ title: "Skills from Cloud", blocks: [{ kind: "lines", lines: [
+      changes === "on" ? "On. Run `cotal host skills deny` to block adding and changing." : path === skillsConsentPath() ? "Off. This blocks adding and changing. Run `cotal host skills allow` to allow them."
+        : `Off. ${path} blocks adding and changing. Run \`cotal host skills allow\` without COTAL_HOME to allow them.`,
+      "Reading and switching skills off are still possible.",
+    ] }] }] }));
 }
 
 /**

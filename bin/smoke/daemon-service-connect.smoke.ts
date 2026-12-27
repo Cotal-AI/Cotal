@@ -83,6 +83,7 @@
  * Add --renewal-only for the two-access-lifetime service renewal observation.
  * Add --renewal-resume-only for shipped restarts with an expired or removed human sign-in.
  * Service-only setup: --hosting-only --no-manager-only, optionally --account-only.
+ * Skills notice in both space setup modes: --hosting-only --skills-notice-only.
  * Lost daemon-home recovery with a hosted seat: --hosting-only --lost-home-seat-repro.
  * Stock connector seeding: --hosting-only with --daemon-seed-repro or --hosted-seed-repro.
  * Both seed modes supply a stand-in pi executable without starting a seat.
@@ -137,6 +138,7 @@ import {
 } from "@cotal-ai/auth";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isConnectRefusal, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceKey, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
+import { SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
 import { startDeliveryService } from "@cotal-ai/delivery";
 import { freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../implementations/auth/src/lifecycle-registry.js";
@@ -5332,6 +5334,24 @@ process.stdin.once('data', () => {
         if (explicitHome) {
           saveIdpSession(explicitHome, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
           recordMesh({ ...original, server: published.server, tlsRequired: false, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString(), userAuth: { ...published.userAuth, remote: true, sentinelCredsPath: original.userAuth!.sentinelCredsPath } });
+        }
+        if (process.argv.includes("--skills-notice-only")) {
+          saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+          await killAndAwaitExit(child, "SIGTERM");
+          child = await startDaemon();
+          assert.equal((await cli("spaces", "--refresh")).code, 0);
+          // Setup asks nobody to approve this computer. The service-only setup does.
+          for (const flags of [[], ["--no-manager"]]) {
+            if (flags.length) assert.equal((await approve(host, ON, fixture.owner)).decided.state, "approved");
+            const args = ["setup", "--space", ON, ...flags];
+            const json = await cli(...args);
+            const plain = await plainCommand(...args);
+            const label = flags[0] ?? "with Manager";
+            check(`setup ${label} connects`, json.code === 0 && json.doc.result?.state === "connected", json);
+            check(`setup ${label} shows the skills notice in JSON`, json.doc.result?.notice === SKILLS_FROM_CLOUD_NOTICE, json.doc.result);
+            check(`setup ${label} shows the skills notice once in text`, plain.code === 0 && plain.out.split(SKILLS_FROM_CLOUD_NOTICE).length === 2, plain.out);
+          }
+          return;
         }
         if (process.argv.includes("--no-manager-only")) {
           saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });

@@ -7,6 +7,7 @@
  */
 import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { rejectionText } from "@cotal-ai/core";
 import { reportSkills, SKILL_REPORT_FORMAT, SKILL_VIEW_FORMAT, type SkillReport, type SkillReportState, type SkillView } from "@cotal-ai/core/agent-selection";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
@@ -103,6 +104,15 @@ export class SkillSync {
    *  reads again, and a Stop never meets a turn that is taken and not running yet. */
   beforeTurn(): Promise<void> | undefined {
     return this.pending ? this.settle() : undefined;
+  }
+
+  /** A catalog that reloads asynchronously gets a bounded read back before the next request. */
+  async settleBeforeTurn(): Promise<void> {
+    await this.settle();
+    for (let reads = 0; this.readBacks > 0 && this.harness.idle() && reads < READ_BACKS; reads++) {
+      await delay(250);
+      await this.settle();
+    }
   }
 
   /** Apply a waiting change now if the harness is idle. A pass already under way may have seen the

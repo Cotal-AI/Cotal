@@ -5,7 +5,7 @@ import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-del
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
 import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream } from "./subjects.js";
 import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
-import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epReservedDescribeGrantRows, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, MANAGER_AGENT_APPS_SCOPE, type EpCapability } from "./endpoint-grants.js";
+import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epReservedDescribeGrantRows, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, MANAGER_AGENT_APPS_SCOPE, MANAGER_AGENT_SKILLS_SCOPE, isSkillsOnlyScope, MANAGER_SKILL_COMMANDS, type EpCapability } from "./endpoint-grants.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
 import { MANAGER_SET_LIMITS_COMMAND } from "./endpoint-grants.js";
@@ -95,12 +95,19 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
     ? (() => { throw new Error("permissionsFor(manager-caller): managerInstanceId is required"); })()
     : assertLifecycleToken(opts.managerInstanceId, "managerInstanceId");
   const caps = opts.capabilities ?? [];
-  const ordinary = [
-    { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "describe" },
+  const skillsOnly = isSkillsOnlyScope(caps);
+  const describe: EpCapability = { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "describe" };
+  const skills = opts.ledgerKind === "interactive" && opts.issued && caps.includes(MANAGER_AGENT_SKILLS_SCOPE)
+    ? MANAGER_SKILL_COMMANDS.map((command): EpCapability => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command,
+      ...(command === "agent-skills" || command === "change-agent-skills" ? { target: { mode: "owner", tOwner: pr.owner } } : {}) }))
+    : [];
+  const ordinary: EpCapability[] = skillsOnly ? [describe, ...skills] : [
+    describe,
     ...baselineCallerCapabilities().filter((cap) => cap.endpoint === BASELINE_LIFECYCLE_ENDPOINT),
     ...(caps.includes("spawn") ? spawnCallerCapabilities(pr.owner) : []),
     ...(caps.includes("spawn") ? SPAWN_VIEW_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command })) : []),
     ...(caps.includes(MANAGER_AGENT_APPS_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_AGENT_APPS_SCOPE }] : []),
+    ...skills,
     ...(caps.includes(MANAGER_VITALS_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_VITALS_COMMAND }] : []),
     ...(caps.includes("run") ? runCallerCapabilities(pr.owner) : []),
     ...(caps.includes("admin") ? operatorInstrumentCapabilities("admin", pr.owner) : []),
@@ -122,14 +129,14 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
   const pinned = opts.omitManagerSleepWake ? ordinary.filter((cap) => cap.command !== "sleep" && cap.command !== "wake") : ordinary;
   const rows = epCallerGrantRows(space, instanceOnlyManagerCapabilities(pinned, instanceId), caller);
   rows.pub = [...new Set(rows.pub)];
-  const listing = opts.listing ? listingGrantRows(space, caller, opts.listing) : { pub: [], sub: [] };
+  const listing = opts.listing && !skillsOnly ? listingGrantRows(space, caller, opts.listing) : { pub: [], sub: [] };
   return {
     pub: {
       allow: [
         `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`,
         ...(opts.issued ? [acceptedReadGrant(space, opts.issued.acceptedToken)] : []),
         ...rows.pub,
-        ...(opts.issued?.listing ? epRequestGrantRows(space, REGISTRY_ENDPOINTS_GRANT, caller) : []),
+        ...(opts.issued?.listing && !skillsOnly ? epRequestGrantRows(space, REGISTRY_ENDPOINTS_GRANT, caller) : []),
         ...listing.pub,
       ],
     },

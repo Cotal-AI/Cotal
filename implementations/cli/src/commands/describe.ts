@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  BASELINE_LIFECYCLE_ENDPOINT, EpEnvelopeError, assertCommandToken, assertLifecycleToken,
+  BASELINE_LIFECYCLE_ENDPOINT, EpEnvelopeError, assertCommandToken, assertLifecycleToken, MANAGER_SKILL_COMMANDS,
   epCast, invokeCommand, invokeRepairingSplit, parsePrincipalKey, resolveService, unansweredRequest,
   type CompletionResult, type EpAttributedReply, type EpVerbTarget, type FlagSpec,
   type FlagValues, type ParsedArgs, type ResolvedService,
@@ -190,6 +190,8 @@ export async function invokeCmd(args: ParsedArgs, commandName = "invoke"): Promi
     // contract is fetched with the command's.
     const commands = values.name !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT ? [...new Set([command, "inspect"])] : [command];
     const service = await resolveService(nc, space, endpoint, auth.epCaller!, { deadlineMs: budgetMs, commands, ...(instanceId === undefined ? {} : { instanceId }) }).catch((error: unknown) => {
+      if (endpoint === BASELINE_LIFECYCLE_ENDPOINT && (MANAGER_SKILL_COMMANDS as readonly string[]).includes(command) && error instanceof EpEnvelopeError && error.code === "unimplemented")
+        throw new CommandFailure("refused", "UNSUPPORTED", "Use `cotal library` or `cotal agent selection` on that computer.", { target, native: { code: "unimplemented", outcome: "not-executed" } });
       if (selectedSeat && unansweredRequest(error))
         throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `manager instance ${on} did not answer the named seat's contract read`, { target, cause: error });
       if (instanceId !== undefined && unansweredRequest(error) && error instanceof EpEnvelopeError) {
