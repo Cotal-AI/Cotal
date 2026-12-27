@@ -201,13 +201,14 @@ export class SeatStart {
   }
 
   private async recordIdleWake(managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
+    const stopped = (): boolean => managed.terminalizing === true || this.leaseStopping;
     let channelUpdate = managed.control && (startup === "ready" || startup === "confirmed")
       ? await reconcileControlWakeChannel(managed.control, startup === "confirmed").then(
           (status) => ({ status }), (error) => ({ error: rejectionText(error) }))
       : undefined;
     const reconciled = channelUpdate && "status" in channelUpdate ? channelUpdate.status : undefined;
     let wake = managed.control && startup === "ready" && reconciled && !reconciled.commandReaderAttached
-      ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS))
+      ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS), stopped)
       : reconciled ?? (managed.control ? await controlWakeStatus(managed.control).catch(() => undefined) : undefined);
     if (channelUpdate && !("error" in channelUpdate)) {
       const expected = startup === "confirmed";
@@ -217,6 +218,8 @@ export class SeatStart {
         ? `Channel state became ${wake.channelActive ? "active" : "off"} after startup established ${expected ? "active" : "off"}`
         : "the final Channel state could not be proved" };
     }
+    // A stop during these reads has its own terminal: neither a success nor a wake failure is said over it.
+    if (stopped()) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${managed.name} was stopped before its startup ended` }; }
     managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
     const updateError = channelUpdate && "error" in channelUpdate ? channelUpdate.error : undefined;
     if (updateError) managed.startupDiagnostics.commandReaderReason = updateError;

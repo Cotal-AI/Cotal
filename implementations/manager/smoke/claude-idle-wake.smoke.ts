@@ -13,7 +13,7 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type Server } from "node:net";
 import { connect } from "@nats-io/transport-node";
-import { assertControlSocketDir, CONTROL_PROTOCOL_VERSION, CotalEndpoint, createSpaceAuth, epCall, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, serverExchange, setupSpaceStreams, standaloneConnectOpts, type ControlEndpoint } from "@cotal-ai/core";
+import { assertControlSocketDir, CONTROL_PROTOCOL_VERSION, CotalEndpoint, createSpaceAuth, DEV_OWNER, epCall, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, serverExchange, setupSpaceStreams, standaloneConnectOpts, type ControlEndpoint } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import nodeAssert from "node:assert/strict";
 import { authDir, mintControlInstrument, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -74,12 +74,29 @@ function wakeControlStandIn(root: string, name: string, mode: "refused" | "lost"
   return { endpoint, server, dropReader: () => { reader = false; } };
 }
 
+type WakeCheck = { recordIdleWake(managed: unknown, startup: "ready", launchedAt: number, readinessTimeoutMs: number, hooks: SpawnHooks): Promise<{ ok: boolean; error?: string } | undefined> };
+
 /** How a start ends whose idle wake is checked against this stand-in after its startup drew the input screen. */
 async function wakeOutcome(control: ControlEndpoint): Promise<SpawnOutcome | undefined> {
   let outcome: SpawnOutcome | undefined;
-  const seat = Object.assign(Object.create(SeatStart.prototype), { watchExit() {}, stopAndTrack() {} }) as { recordIdleWake(managed: unknown, startup: "ready", launchedAt: number, readinessTimeoutMs: number, hooks: SpawnHooks): Promise<unknown> };
+  const seat = Object.assign(Object.create(SeatStart.prototype), { watchExit() {}, stopAndTrack() {}, deps: { leaseStopping: () => false } }) as WakeCheck;
   await seat.recordIdleWake({ name: "stand-in", control }, "ready", 0, 0, { onOutcome: (o) => { outcome = o; } });
   return outcome;
+}
+
+/** The same check, stopped `afterMs` into it by a despawn of the seat or by the manager's own stop,
+ *  with about ten seconds of its bound left. */
+async function stoppedWake(control: ControlEndpoint, by: "despawn" | "manager", once: boolean, afterMs: number): Promise<{ reply: unknown; tookMs: number; done: string[] }> {
+  const done: string[] = [];
+  let leaseStopping = false;
+  const managed: { name: string; control: ControlEndpoint; once?: object; terminalizing?: boolean; startupDiagnostics?: unknown } = { name: "stand-in", control, ...(once ? { once: {} } : {}) };
+  const seat = Object.assign(Object.create(SeatStart.prototype), { watchExit() {}, stopAndTrack() { done.push("stopped again"); },
+    endOnceBeforeServe() { done.push("task ended"); }, deps: { leaseStopping: () => leaseStopping } }) as WakeCheck;
+  const began = Date.now();
+  setTimeout(() => { if (by === "despawn") managed.terminalizing = true; else leaseStopping = true; }, afterMs);
+  const reply = await seat.recordIdleWake(managed, "ready", began - 25_000, 0, { onOutcome: (o) => { done.push(`outcome ${o.kind}`); }, onTerminalDeferred: () => { done.push("terminal left to the stop"); } });
+  if (managed.startupDiagnostics !== undefined) done.push("startup recorded");
+  return { reply, tookMs: Date.now() - began, done };
 }
 
 try {
@@ -90,7 +107,7 @@ try {
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
   const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel", "idle-command-pending-unproved-no-channel"];
-  const onceNames = observe ? [] : ["idle-command-once-no-channel", "idle-no-channel-once"];
+  const onceNames = observe ? [] : ["idle-command-once-no-channel", "idle-no-channel-once", "idle-command-held-once-no-channel", "idle-command-held-no-channel"];
   for (const name of [...names, ...onceNames]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -154,10 +171,25 @@ try {
           const after = await controlWakeStatus(standIn.endpoint);
           assert.equal(after.channelActive, false);
           assert.equal(after.commandReaderAttached, false, "an applied update remains proved after the reader leaves");
+          for (const [by, isOnce] of [["despawn", true], ["despawn", false], ["manager", true], ["manager", false]] as const) {
+            const stop = await stoppedWake(standIn.endpoint, by, isOnce, 700);
+            assert.deepEqual([stop.reply, stop.done], [{ ok: false, error: "stand-in was stopped before its startup ended" }, ["terminal left to the stop"]],
+              `a ${isOnce ? "once" : "standing"} seat stopped by a ${by} stop while its reader is awaited says so and nothing else`);
+            assert.ok(stop.tookMs < 5_000, `the stop ends the wait: ${stop.tookMs} ms`);
+          }
         }
       } finally { await new Promise<void>((resolve) => standIn.server.close(() => resolve())); }
     }
-    type LiveAgent = { name: string; control?: Parameters<typeof controlWakeStatus>[0] };
+    const attached = wakeControlStandIn(root, "wake-stop-attached", "lost");
+    await new Promise<void>((resolve) => attached.server.once("listening", resolve));
+    try {
+      for (const isOnce of [true, false]) {
+        const stop = await stoppedWake(attached.endpoint, "despawn", isOnce, 0);
+        assert.deepEqual([stop.reply, stop.done], [{ ok: false, error: "stand-in was stopped before its startup ended" }, ["terminal left to the stop"]],
+          `a ${isOnce ? "once" : "standing"} seat stopped while its attached reader is read is not a successful start`);
+      }
+    } finally { await new Promise<void>((resolve) => attached.server.close(() => resolve())); }
+    type LiveAgent = { name: string; id: string; lifecycleUid: string; control?: Parameters<typeof controlWakeStatus>[0]; once?: { ref: { goalId: string } } };
     const liveAgents = (manager as unknown as { agents: Map<string, LiveAgent> }).agents;
     const started = new Map<string, Awaited<ReturnType<Manager["startAgent"]>>>();
     for (const name of names.filter((item) => item !== "idle-command-late-no-channel" && !item.startsWith("idle-command-pending-")))
@@ -238,19 +270,20 @@ try {
     // A once task wakes its seat the same way, and a seat that cannot be woken is not handed one.
     const instrument = await mintControlInstrument({ server: broker.servers, space, tlsRequired: false, auth }, "admin");
     const connection = spawner = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }), maxReconnectAttempts: 0 });
-    type Reply = { ok?: boolean; error?: unknown; data?: { result?: { state?: string; data?: { error?: string; once?: { goalId?: string } } } } };
-    const call = async (command: string, args: Record<string, unknown>, id?: string): Promise<Reply> => (await epCall(connection, space, { mode: "one" },
-      { endpoint: MANAGER_ENDPOINT, command, contract: MANAGER_CONTRACTS[command], caller: instrument.epCaller, args, ...(id ? { id } : {}) }, { deadlineMs: 15_000, currentEpoch: async () => 0 })).reply as Reply;
+    type Reply = { ok?: boolean; error?: unknown; data?: { result?: { state?: string; data?: { error?: string; reason?: string; requester?: string; once?: { goalId?: string } } } } };
+    const call = async (command: string, args: Record<string, unknown>, more: { id?: string; target?: { mode: "any"; owner: string; actor: string; lifecycleUid: string } } = {}): Promise<Reply> => (await epCall(connection, space, { mode: "one" },
+      { endpoint: MANAGER_ENDPOINT, command, contract: MANAGER_CONTRACTS[command], caller: instrument.epCaller, args, ...more }, { deadlineMs: 15_000, currentEpoch: async () => 0 })).reply as Reply;
     const resultOf = async (goalId: string): Promise<NonNullable<Reply["data"]>["result"]> => {
       let result: NonNullable<Reply["data"]>["result"];
       await until(async () => (result = (await call("goal-result", { goalId })).data?.result) !== undefined, 60_000);
       return result;
     };
-    const once = async (name: string) => {
-      const id = name.padEnd(43, "x"), accepted = await call("spawn", { name, agent: "claude", cwd: root, events: false, prompt: `the one task of ${name}`, once: { deadlineMs: 120_000 } }, id);
+    const beginOnce = async (name: string): Promise<string> => {
+      const id = name.padEnd(43, "x"), accepted = await call("spawn", { name, agent: "claude", cwd: root, events: false, prompt: `the one task of ${name}`, once: { deadlineMs: 120_000 } }, { id });
       assert.notEqual(accepted.ok, false, `the once spawn of ${name} is accepted: ${JSON.stringify(accepted)}`);
-      return resultOf(id);
+      return id;
     };
+    const once = async (name: string) => resultOf(await beginOnce(name));
     const handed = (name: string) => entries().filter((entry) => entry.seat === name && entry.reply?.includes(`the one task of ${name}`));
     const task = await once("idle-command-once-no-channel");
     assert.equal(task?.state, "succeeded", `a once seat without a channel starts when its command reader is attached: ${JSON.stringify(task)}`);
@@ -263,6 +296,29 @@ try {
     assert.match(unwoken?.data?.error ?? "", /no proven idle wake.*command reader did not attach.*Enable Claude Code modules/s, "a once seat that nothing can wake names the remedy");
     assert.ok(await until(() => !liveAgents.has("idle-no-channel-once"), 20_000), "and does not keep running");
     assert.equal(handed("idle-no-channel-once").length, 0, "its task was not handed over");
+
+    // A despawn while the reader is still awaited is how the start ends, for a once seat and a standing one.
+    const stopWhileAwaited = async (name: string): Promise<LiveAgent> => {
+      assert.ok(await until(async () => {
+        const control = liveAgents.get(name)?.control;
+        const wake = control ? await controlWakeStatus(control, 250).catch(() => undefined) : undefined;
+        return wake?.channelActive === false && wake.commandReaderAttached === false;
+      }, 20_000), `${name} waits for its reader`);
+      const agent = liveAgents.get(name)!;
+      assert.equal((await call("despawn", {}, { target: { mode: "any", owner: DEV_OWNER, actor: agent.id, lifecycleUid: agent.lifecycleUid } })).ok, true, `${name} is despawned`);
+      return agent;
+    };
+    const heldOnce = await beginOnce("idle-command-held-once-no-channel");
+    const stopped = await stopWhileAwaited("idle-command-held-once-no-channel");
+    assert.equal((await resultOf(heldOnce))?.state, "cancelled", "a once spawn despawned while its reader is awaited is cancelled, not failed");
+    const heldTask = await resultOf(stopped.once!.ref.goalId);
+    assert.deepEqual([heldTask?.state, heldTask?.data?.reason, typeof heldTask?.data?.requester], ["cancelled", "despawned", "string"], `its task says who stopped it: ${JSON.stringify(heldTask)}`);
+    assert.equal(handed("idle-command-held-once-no-channel").length, 0, "its task was not handed over");
+    const heldStart = manager.startAgent({ name: "idle-command-held-no-channel", agent: "claude", events: false });
+    await stopWhileAwaited("idle-command-held-no-channel");
+    const stoppedAt = Date.now(), heldReply = await heldStart;
+    assert.deepEqual([heldReply.ok, heldReply.error], [false, "idle-command-held-no-channel was stopped before its startup ended"], "a standing start says that it was stopped");
+    assert.ok(Date.now() - stoppedAt < 5_000, `the stop ends the start: ${Date.now() - stoppedAt} ms`);
 
     type StatusRow = { name: string; startupNotice?: string; condition?: { source?: string; message?: string }; presenceIdentityVerified?: boolean; startupDiagnostics?: { startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; connectorVersion: string; commandReaderReason?: string } };
     type Managed = { control?: Parameters<typeof controlWakeStatus>[0]; lifecycleUid: string };

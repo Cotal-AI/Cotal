@@ -146,6 +146,7 @@
   "implementations/manager/smoke/boot-self-heal-gate.smoke.ts": 2,
   "implementations/manager/smoke/browser-auth-labels.smoke.ts": 1,
   "implementations/manager/smoke/browser-manager-caller.smoke.ts": 1,
+  "implementations/manager/smoke/claude-idle-wake.smoke.ts": 1,
   "implementations/manager/smoke/delegated-config.smoke.ts": 1,
   "implementations/manager/smoke/first-command-live.smoke.ts": 1,
   "implementations/manager/smoke/full-access-start.smoke.ts": 2,
