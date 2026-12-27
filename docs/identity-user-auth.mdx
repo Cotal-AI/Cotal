@@ -363,7 +363,8 @@ the name stays held. If the auth service is unreachable or the standing-authorit
 the despawn still stops the agent and *holds* the name. The manager writes the pending retirement to
 a private file and tries the whole teardown again by itself, with growing pauses of up to five
 minutes, or up to an hour while the service refuses it. A manager that restarts goes on with it and
-holds the name too, unless another agent already has it. The name also stays held while the agent's
+holds the name too, unless another agent already has it: one that runs, sleeps or was released when a
+manager stopped. The name also stays held while the agent's
 process is not proved to have ended, even when the service has confirmed the retirement.
 **A same-name `cotal spawn` re-drives the whole teardown** at once, unless the service has confirmed
 the retirement and only the process is left. While the name stays held, the

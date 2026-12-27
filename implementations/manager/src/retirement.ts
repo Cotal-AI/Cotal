@@ -71,7 +71,7 @@ export interface RetirementDeps {
   brokerTeardown<T>(task: Promise<T>, message: string): Promise<T>;
   trackLifecycle(): () => void;
   beginLifecycle(): (() => void) | undefined;
-  running(name: string): { lifecycleUid: string } | undefined;
+  running(name: string): { id: string; lifecycleUid: string } | undefined;
 }
 
 /** Builds the {@link RetirementDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -142,6 +142,7 @@ export class Retirement {
       retire: (target) => this.deprovision(target),
       exited: (target) => this.seatExited(target),
       recorded: (target) => this.dropSeatRecord(target),
+      finish: (target) => this.confirmRetirement(target),
     }, state);
   }
 
@@ -161,7 +162,7 @@ export class Retirement {
 
   hold(name: string, hold: RetirementHold): void { this.retiring.set(name, hold); }
   /** The hold on a name: the one its last despawn set, else that of a retirement still written down. */
-  held(name: string): RetirementHold | undefined { return this.retiring.get(name) ?? [...this.pending.holds()].find(({ target }) => target.name === name); }
+  held(name: string): RetirementHold | undefined { return this.retiring.get(name) ?? this.pending.held(name); }
   hasHold(name: string): boolean { return this.held(name) !== undefined; }
   /** The hold that tracks exactly this lifecycle. */
   private holdOf(a: { name: string; lifecycleUid: string }): RetirementHold | undefined {
@@ -184,11 +185,9 @@ export class Retirement {
   }
 
   membershipRefusal(caller: string): string | undefined {
-    for (const { target } of [...this.retiring.values(), ...this.pending.holds()]) {
-      const held = target.userOwner ? target.id : principalKey(DEV_OWNER, target.id).key;
-      if (held === caller)
-        return `the caller's lifecycle ${target.lifecycleUid} (name "${target.name}") is retiring; a retiring incarnation's credential holds no control authority`;
-    }
+    const held = [...this.retiring.values()].find(({ target }) => (target.userOwner ? target.id : principalKey(DEV_OWNER, target.id).key) === caller) ?? this.pending.heldPrincipal(caller);
+    if (held)
+      return `the caller's lifecycle ${held.target.lifecycleUid} (name "${held.target.name}") is retiring; a retiring incarnation's credential holds no control authority`;
     if (this.retiredPrincipals.has(caller))
       return "the caller's lifecycle is retired; a retired incarnation's credential holds no control authority";
     return undefined;
@@ -228,10 +227,10 @@ export class Retirement {
   }
 
   /** Re-drive a held name's teardown for a caller that refuses without waiting for it. An attempt
-   *  already in flight is reported by the caller that started it. One the service confirmed has only its
-   *  process left, and nothing to drive. */
+   *  already in flight is reported by the caller that started it. One the service confirmed has nothing
+   *  left to drive. */
   redrive(a: TeardownTarget): void {
-    if (this.pending.waitsForExit(a.lifecycleUid)) return;
+    if (this.pending.isConfirmed(a.lifecycleUid)) return;
     if (this.deprovisioningFlight.has(JSON.stringify([a.name, a.lifecycleUid]))) return;
     void this.deprovision(a).catch((e) => console.error(`deprovision ${a.name} (${a.id}): ${rejectionText(e)}`));
   }
@@ -498,12 +497,17 @@ export class Retirement {
    *  its exit is not proved, and the predecessor coordinate is recorded only when the answer clears this exact lifecycle's
    *  hold. The answer says nothing about another lifecycle of the same principal: neither UIDs nor answers are ordered. */
   confirmRetirement(a: { id: string; name: string; lifecycleUid: string }): void {
-    const hold = this.holdOf(a);
+    const hold = this.holdOf(a), cur = this.held(a.name);
     // INT-2: the auth-plane lifecycle retired, but the manager-side STANDING mint authority is not yet revoked. A copied
     // token could still mint, so neither free the alias nor classify its presence as a completed predecessor.
-    const unfinished = this.unrevoked.has(a.lifecycleUid)
+    let unfinished = this.unrevoked.has(a.lifecycleUid)
       ? `the auth-plane lifecycle retired, but the standing mint authority is not yet revoked; the name stays held. ${hold?.lastError ?? ""}`
       : this.pending.confirm(a);
+    if (unfinished === undefined) {
+      // The record names this incarnation only, so a confirmed retirement removes it and a successor's record stays.
+      this.dropSeatRecord(a);
+      unfinished = this.pending.settle(a.lifecycleUid);
+    }
     if (unfinished !== undefined) {
       if (hold && !this.unrevoked.has(a.lifecycleUid)) hold.lastError = unfinished;
       if (this.pending.isNew(a.lifecycleUid, unfinished)) console.error(`despawn ${a.name}: ${unfinished}`);
@@ -511,10 +515,6 @@ export class Retirement {
     }
     // CAS the hold clear (audit #1 ABA): free the alias ONLY if the current hold is still THIS
     // lifecycle's. A late reply for a retired predecessor must never clear a successor's newer hold.
-    const cur = this.held(a.name);
-    // The record names this incarnation only, so a confirmed retirement removes it and a successor's record stays.
-    this.dropSeatRecord(a);
-    this.pending.settle(a.lifecycleUid);
     if (cur && cur.target.lifecycleUid === a.lifecycleUid) {
       this.confirmedRetiredPredecessors.set(a.name, { principal: a.id, lifecycleUid: a.lifecycleUid });
       this.retiring.delete(a.name);

@@ -569,7 +569,7 @@ launch), `pending retirements` (a name held until its retirement completes), `cl
 deprovision in flight) and `reconciliation in flight` (the startup reconcile of static agents). A
 retirement that failed holds its name, and until it completes the manager does not stop itself. On a
 user-auth space the manager retries it by itself, and one that an earlier manager left holds up the stop
-only until the service has answered. On a static-auth space a spawn of that name retries it. The clock starts when the manager serves and starts again whenever it
+only until the service has answered. A finished one holds it up while its file can't be removed. On a static-auth space a spawn of that name retries it. The clock starts when the manager serves and starts again whenever it
 holds an agent. The manager checks it every 5 seconds, so it stops within 5 seconds after the
 period ends. The stop is the one `cotal manager stop` makes without `--with-agents`, so the manager
 also deregisters. The value is recorded on the instance and never in the saved definition, so a

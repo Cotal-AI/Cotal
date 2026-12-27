@@ -180,6 +180,13 @@ try {
   await retirement.deprovision(target(legacy));
   check("a grant from before grants named their holder is revoked", findManagedActor(dir, owner, "builder") === undefined);
 
+  // A holder that names no Manager is refused before anything is removed.
+  await grant("builder", legacy);
+  writeFileSync(grantFile, JSON.stringify(untagged), { mode: 0o600 });
+  const nobody = await (async () => cotalAuthProvider.revokeAgent({ dir, owner, actor: "builder", lifecycleUid: legacy, heldBy: { kind: "local-manager", instanceId: "" } }))().catch((e: unknown) => e);
+  check("a revoke for a holder that names no Manager fails and leaves such a grant", nobody instanceof Error && findManagedActor(dir, owner, "builder")?.lifecycleUid === legacy, nobody);
+  rmSync(grantFile, { force: true });
+
   // This start is refused before it writes a grant of its own.
   await grant("builder", newer);
   const refused = await manager["provisionUserAgent"]("builder", { lifecycleUid: older, specOwner: owner, spawner: `${owner}.nobody`, subscribe: [], allowSubscribe: [],
@@ -360,6 +367,9 @@ try {
     await pass(5);
     computer.answer = "unconfirmed";
     await pass(30);
+    const refusal = manager["retirement"].membershipRefusal(principalKey(owner, "builder").key);
+    check(newerOwner === owner ? "a newer agent of the same account may control the Manager" : "the earlier agent may not control the Manager while only another account's agent has its name",
+      newerOwner === owner ? refusal === undefined : !!refusal?.includes(`lifecycle ${uid}`), refusal);
     check(`${title} is not held and keeps its record and secrets`, !held && !manager["retirement"].hasHold("builder") && readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === newer
       && computer.secrets("builder", newer).every((path) => existsSync(path)) && computer.asked.every((asked) => asked.uid === uid));
     check("its presence and an answer without a confirmation do not end the earlier retirement", computer.pending(uid) !== undefined && computer.asked.length > 1, computer.files());
@@ -370,6 +380,19 @@ try {
     check(`nor does the service's confirmation for ${title}`, computer.secrets("builder", newer).every((path) => !existsSync(path)) && computer.pending(newer) === undefined
       && computer.pending(uid) !== undefined && manager["retirement"].held("builder")?.target.lifecycleUid === uid, computer.files());
     manager["retirement"].pending.stop();
+  }
+  for (const [title, state] of [["an agent that sleeps", "asleep"], ["the record of an agent that ended", "ended"], ["a damaged seat record", undefined], ["a damaged reference to a released seat", "reference"]] as const) {
+    // Beside the pending retirement lies something of another agent with the name.
+    const computer = new Computer(), other = await computer.seed("builder"), uid = computer.leave("builder"), path = join(computer.records, "builder.json");
+    const live = JSON.parse(readFileSync(path, "utf8")) as object, free = state === "asleep";
+    if (state === "asleep" || state === "ended")
+      writeFileSync(path, JSON.stringify({ ...live, version: "cotal-seat-record/v2", state, ...(free ? { sleep: { at: Date.now(), sessionId: "session", reopen: true } } : {}) }), { mode: 0o600 });
+    else if (state === undefined) writeFileSync(path, "{", { mode: 0o600 });
+    else { rmSync(path); writeFileSync(join(computer.records, "builder.runtime-ref"), "{", { mode: 0o600 }); }
+    const staged = state === "asleep" || state === "ended" ? readSeatRecord(computer.root, space, "builder")?.state === state && readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === other : true;
+    const { retirement } = computer.manager().loadPending() as unknown as { retirement: StartedManager["retirement"] };
+    const now = { held: retirement.hasHold("builder"), count: retirement.pendingCount, refusal: retirement.membershipRefusal(principalKey(owner, "builder").key) };
+    check(`${title} ${free ? "frees" : "does not free"} the name of an earlier one whose retirement is pending`, staged && now.held === !free && now.count === 1 && (now.refusal === undefined) === free, { staged, uid, ...now });
   }
   for (const answer of ["refused", "unconfirmed"] as const) {
     const computer = new Computer(), uid = computer.leave("builder");
@@ -474,16 +497,33 @@ try {
     await pass(5);
     check("a new start of the name asks the service no more, and its refusal still says what is missing", computer.asked.length === 1 && !!missing?.includes("the Manager sees that by itself") && retirement.held("builder")?.lastError === missing, retirement.held("builder")?.lastError);
     // Then the process ends, and the file cannot be removed at first.
+    const said = logs.length;
     rmSync(file);
     mkdirSync(join(file, "taken"), { recursive: true });
     end();
     await pass(60);
-    const stuck = retirement.hasHold("builder") && computer.files().join() === `${uid}.retirement`;
+    const completed = () => logs.slice(said).filter((line) => line.includes("retirement completed")).length;
+    const stuck = { held: retirement.hasHold("builder"), files: computer.files().join() === `${uid}.retirement`, count: retirement.pendingCount, completed: completed(), why: retirement.held("builder")?.lastError };
     rmSync(file, { recursive: true });
-    computer.answer = "retired";
     await pass(300);
-    check("a file that could not be removed at the exit is removed later", stuck && computer.files().length === 0 && !retirement.hasHold("builder"), { stuck, files: computer.files() });
+    check("a retirement whose file cannot be removed at the exit is not over: it holds the name and keeps the Manager from stopping", stuck.held && stuck.files && stuck.count === 1 && stuck.completed === 0 && !!stuck.why?.includes("could not be removed"), stuck);
+    check("it is over as soon as the file can be removed, without asking the service again", computer.files().length === 0 && !retirement.hasHold("builder") && retirement.pendingCount === 0 && completed() === 1 && computer.asked.length === 1, { files: computer.files(), asked: computer.asked, completed: completed() });
     retirement.pending.stop();
+  }
+  {
+    // The same for one that an earlier Manager left.
+    const computer = new Computer(), uid = computer.leave("builder"), manager = computer.manager().loadPending(), file = join(computer.records, `${uid}.retirement`);
+    rmSync(file);
+    mkdirSync(join(file, "taken"), { recursive: true });
+    computer.answer = "retired";
+    manager.startPending();
+    await pass(5);
+    const stuck = { held: manager["retirement"].hasHold("builder"), files: computer.files().length, count: manager["retirement"].pendingCount };
+    computer.answer = "away";
+    rmSync(file, { recursive: true });
+    await pass(300);
+    check("so it is for the next Manager", stuck.held && stuck.files === 1 && stuck.count === 1 && computer.asked.length === 1 && computer.files().length === 0 && !manager["retirement"].hasHold("builder") && manager["retirement"].pendingCount === 0, { stuck, asked: computer.asked, files: computer.files() });
+    manager["retirement"].pending.stop();
   }
   {
     // A runtime that cannot prove an exit.

@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay } from "./released-adoption-retry.js";
-import { readOwnedPrivateFile, readReleasedSeatReference, readSeatRecord } from "./resume.js";
+import { readOwnedPrivateFile, readSeatRecord } from "./resume.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
 import { exitProof } from "./runtime/index.js";
 
@@ -42,7 +42,7 @@ interface Entry {
   failures: number;
   /** The service answered the last attempt without confirming the retirement. */
   answered?: boolean;
-  /** The service confirmed the retirement before the exit was proved. */
+  /** The service confirmed the retirement. */
   confirmed?: boolean;
   /** The file does not say yet what `record` says. */
   unsaved?: boolean;
@@ -54,12 +54,14 @@ export interface PendingRetirementsDeps {
   /** Counts one attempt as lifecycle work, or undefined while the Manager admits none. */
   beginLifecycle(): (() => void) | undefined;
   /** The agent this Manager runs under the name. */
-  running(name: string): { lifecycleUid: string } | undefined;
+  running(name: string): { id: string; lifecycleUid: string } | undefined;
   retire(target: TeardownTarget): Promise<void>;
   /** The process of the agent ended. */
   exited(target: TeardownTarget): void;
   /** The seat record of the agent may go. */
   recorded(target: TeardownTarget): void;
+  /** The service confirmed the retirement and the process ended. */
+  finish(target: TeardownTarget): void;
 }
 
 /** The retirements this Manager still owes, on disk and in memory, and their retries. */
@@ -101,38 +103,47 @@ export class PendingRetirements {
   has(lifecycleUid: string): boolean { return this.entries.has(lifecycleUid); }
   holdOf(lifecycleUid: string): RetirementHold | undefined { return this.entries.get(lifecycleUid)?.hold; }
 
-  /** The holds of the retirements owed, without those whose name a newer agent has. */
-  *holds(): Generator<RetirementHold> {
-    for (const { hold } of this.entries.values()) if (!this.succeeded(hold.target)) yield hold;
+  /** The hold on a name, unless another agent has that name on this computer. */
+  held(name: string): RetirementHold | undefined {
+    if (this.successor(name) !== undefined) return undefined;
+    return [...this.entries.values()].find(({ target }) => target.name === name)?.hold;
+  }
+  /** The hold of a principal that retires, unless a newer agent of the same principal has the name on this computer. */
+  heldPrincipal(principal: string): RetirementHold | undefined {
+    return [...this.entries.values()].find(({ target }) => target.id === principal && this.successor(target.name) !== principal)?.hold;
   }
 
-  /** How many retirements keep the Manager from stopping: those of `retiring`, and those of the names held only here
-   *  while the service has not answered. One that waits only for its process does not: the next Manager finds its file. */
+  /** How many retirements keep the Manager from stopping: those of `retiring`, and each other one until the service has
+   *  answered. One that waits only for its process does not, since the next Manager finds its file. One that is done and
+   *  whose file is still there does. */
   count(retiring: ReadonlyMap<string, RetirementHold>): number {
-    const entry = ({ target }: RetirementHold) => this.entries.get(target.lifecycleUid);
-    return [...retiring.values()].filter((hold) => !entry(hold)?.confirmed).length
-      + [...this.holds()].filter((hold) => retiring.get(hold.target.name)?.target.lifecycleUid !== hold.target.lifecycleUid && !entry(hold)?.answered).length;
+    const waits = ({ confirmed, record }: Entry) => confirmed && !record.exited;
+    const owed = new Set([...this.entries.values()].filter((entry) => !waits(entry) && (entry.confirmed || !entry.answered)).map(({ target }) => target.lifecycleUid));
+    for (const { target: { lifecycleUid } } of retiring.values()) {
+      const entry = this.entries.get(lifecycleUid);
+      if (!entry || !waits(entry)) owed.add(lifecycleUid);
+    }
+    return owed.size;
   }
 
-  /** Whether the service confirmed the retirement and only the proof of the exit is missing. */
-  waitsForExit(lifecycleUid: string): boolean { return this.entries.get(lifecycleUid)?.confirmed === true; }
+  /** Whether the service confirmed the retirement. It is not asked again then. */
+  isConfirmed(lifecycleUid: string): boolean { return this.entries.get(lifecycleUid)?.confirmed === true; }
 
   /** The process of a lifecycle written down earlier ended. Its target, and whether its seat record may go now. */
   exitProved(lifecycleUid: string): { target: TeardownTarget; confirmed: boolean; mayGo: boolean } | undefined {
     const entry = this.entries.get(lifecycleUid);
     if (!entry || entry.record.exited) return undefined;
     entry.record.exited = true;
-    const confirmed = this.waitsForExit(lifecycleUid);
-    entry.confirmed = false; // if its file cannot be removed now, the retries ask again and remove it later
-    return { target: entry.target, confirmed, mayGo: this.save(entry) };
+    return { target: entry.target, confirmed: this.isConfirmed(lifecycleUid), mayGo: this.save(entry) };
   }
 
   /** The service confirmed the retirement. While the exit is not proved, everything stays that leads to the process, and
    *  the answer is what is missing. */
   confirm({ name, lifecycleUid }: { name: string; lifecycleUid: string }): string | undefined {
     const entry = this.entries.get(lifecycleUid);
-    if (!entry || entry.record.exited) return undefined;
+    if (!entry) return undefined;
     entry.confirmed = entry.answered = true;
+    if (entry.record.exited) return undefined;
     return `the service retired "${name}", but its process was not proved to have ended, so the name and the records of lifecycle ${lifecycleUid} stay. `
       + (entry.handle?.waitForExit ? "NEXT: end the process; the Manager sees that by itself."
         : `NEXT: use another name, or, once you know that the process of this lifecycle ended, stop the Manager, delete ${lifecycleUid}${ENDING} in .cotal/seat-records/${this.config.space}, and start it again. `
@@ -183,24 +194,19 @@ export class PendingRetirements {
     console.error(`• ${name}: the retirement of an agent stopped earlier (lifecycle ${lifecycleUid}) goes on${record.exited ? "" : "; its process was not proved to have ended"}`);
   }
 
-  private releasedSeat(name: string): string | undefined {
+  /** The principal of another agent that has the name on this computer: one that runs, or one whose record says that a
+   *  stop released it or that it sleeps. Nothing else frees the name, an ended or unreadable record included. This decides
+   *  who uses the name, and never that the earlier agent is retired. */
+  private successor(name: string): string | undefined {
+    const running = this.deps.running(name);
+    if (running) return this.entries.has(running.lifecycleUid) ? undefined : running.id;
     try {
-      return readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name)?.lifecycleUid;
+      const record = readSeatRecord(this.config.workspaceRoot, this.config.space, name), identity = record?.agent.identity;
+      if (!record || identity?.mode !== "user" || this.entries.has(identity.lifecycleUid)) return undefined;
+      return record.state === "ended" ? undefined : principalKey(identity.owner, identity.actor).key;
     } catch {
-      return "unreadable"; // the name may be in use
+      return undefined;
     }
-  }
-
-  /** Whether another agent has the name on this computer: one that runs, or one whose records say that it may. This
-   *  decides who uses the name, and never that the earlier agent is retired. */
-  private succeeded({ name }: TeardownTarget): boolean {
-    let current = this.deps.running(name)?.lifecycleUid ?? this.releasedSeat(name);
-    try {
-      current ??= readSeatRecord(this.config.workspaceRoot, this.config.space, name)?.agent.identity.lifecycleUid;
-    } catch {
-      return true;
-    }
-    return current !== undefined && !this.entries.has(current);
   }
 
   /** Begin the retries, once this Manager is registered. */
@@ -231,12 +237,13 @@ export class PendingRetirements {
     const release = this.deps.beginLifecycle();
     try {
       if (release && !entry.record.exited && entry.handle) await exitProof(entry.handle)?.then(() => this.deps.exited(entry.target), () => {});
-      const settled = this.entries.get(entry.target.lifecycleUid) !== entry; // the proof of the exit may do that
-      if (release && !settled && entry.unsaved && this.save(entry)) this.deps.recorded(entry.target);
-      // One that is confirmed waits for its process only.
-      if (release && !settled && !entry.confirmed) {
-        entry.answered = false;
-        await this.deps.retire(entry.target);
+      // The proof of the exit may have settled it.
+      if (release && this.entries.get(entry.target.lifecycleUid) === entry) {
+        if (entry.unsaved && this.save(entry)) this.deps.recorded(entry.target);
+        if (!entry.confirmed) {
+          entry.answered = false;
+          await this.deps.retire(entry.target);
+        } else if (entry.record.exited) this.deps.finish(entry.target);
       }
     } catch (e) {
       this.answeredWith(e, entry.target);
@@ -269,13 +276,15 @@ export class PendingRetirements {
     return true;
   }
 
-  /** The retirement is confirmed and cleaned up: nothing is owed for this lifecycle any more. */
-  settle(lifecycleUid: string): void {
+  /** The retirement is confirmed and cleaned up. It is over when its file is gone, and the answer is why it is not. */
+  settle(lifecycleUid: string): string | undefined {
+    if (!this.entries.has(lifecycleUid)) return undefined;
     try {
       rmSync(this.path(lifecycleUid), { force: true });
       this.entries.delete(lifecycleUid);
+      return undefined;
     } catch (e) {
-      if (this.isNew(lifecycleUid, "file")) console.error(`! pending retirement ${this.path(lifecycleUid)} could not be removed: ${rejectionText(e)}`);
+      return `the service retired the agent, but the file of its retirement could not be removed, which is tried again: ${rejectionText(e)}`;
     }
   }
 }
