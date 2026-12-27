@@ -1394,6 +1394,21 @@ test("an account is also told by an address that this window wouldn't open", asy
   assert.equal(spaces.get().notice, "");
 });
 
+test("a sign-in address counts as the same one however it is written, and as another one with another query", async context => {
+  const it = await open(context), { spaces, service } = it.app, there = "http://127.0.0.2:8080/api/auth";
+  for (const [here, failed, same] of [
+    [there, "http://127.0.0.2:8080", true], [there, "http://127.0.0.2:8080/", true], ["http://127.0.0.2/api/auth", "http://127.0.0.2:80/api/auth", true],
+    ["http://sign-in.example.com/api/auth", "HTTP://Sign-In.Example.com/api/auth/", true], [there, "http://127.0.0.2:8080/api/./auth", true],
+    [there, `${there}?for=team`, false], [there, `${there}#team`, false], [there, "http://127.0.0.2:8080/api/Auth", false],
+  ] as const) {
+    it.replies.spaces = { spaces: [], refresh: "partial", failedProviders: [failed] };
+    it.status = holding(account(), account([], { idpUrl: here }));
+    await service.read();
+    await spaces.refresh();
+    assert.equal(spaces.get().notice, same ? `Your spaces from ${new URL(failed).host} couldn't be refreshed. The list may be out of date.` : "", failed);
+  }
+});
+
 test("a refresh that failed while nobody could say who is signed in is over with the next one", async context => {
   const { account: before } = holding(account()), other = holding(account([], { idpUrl: SELF }));
   const it = await open(context, holding(account())), { spaces, service } = it.app, said = () => spaces.get().notice;
