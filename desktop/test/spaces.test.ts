@@ -1016,6 +1016,40 @@ test("a refresh that fails again by itself still ends on the page", async contex
   assert.equal(shown.at(-1), "unread");
 });
 
+test("a Refresh that finds an account nobody asked yet asks once, and its Cancel ends that", async context => {
+  const it = await started(context, nobody()), { spaces, operations, home } = it.app;
+  it.replies.spaces = ({ refresh }) => refresh ? undefined : catalog;
+  // Somebody signed in in a terminal, and Refresh is the first to hear of it.
+  it.status = holding(account());
+  void spaces.refresh();
+  await settle();
+  assert.deepEqual([refreshes(it), spaces.empty()], [2, "reading"]);
+  it.last("spaces").answer({ ...catalog, refresh: "complete" });
+  await settle();
+  assert.deepEqual([refreshes(it), spaces.get().asking, home.get().rows.length], [2, 0, 3], "it was asked by the Refresh");
+  // The same with a second account, and a Cancel.
+  it.status = holding(account(), account([], { idpUrl: "https://cotal.example/api/auth" }));
+  void spaces.refresh();
+  await settle();
+  assert.deepEqual([refreshes(it), spaces.get().asking], [3, 1]);
+  operations.end("spaces");
+  await settle();
+  assert.deepEqual([refreshes(it), spaces.get().asking, it.state("spaces")], [3, 0, undefined]);
+});
+
+test("a Refresh that is cancelled before it asked anybody leaves that to the window", async context => {
+  const it = await started(context, nobody()), { spaces, operations } = it.app;
+  it.replies.status = undefined;
+  void spaces.refresh();
+  await settle();
+  // The service names the account while Refresh still waits for its own look.
+  await it.say(holding(account()));
+  assert.equal(refreshes(it), 1);
+  operations.end("spaces");
+  await settle();
+  assert.deepEqual([refreshes(it), spaces.get().asking], [2, 0]);
+});
+
 test("a refresh that ends late changes nothing that a newer one said", async context => {
   const it = await started(context, holding(account())), { spaces } = it.app, none = { spaces: [], refresh: "complete", failedProviders: [] };
   const away = refused("UNREACHABLE"), failed = "Your spaces couldn't be refreshed. The list may be out of date.";
