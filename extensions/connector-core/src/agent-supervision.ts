@@ -192,14 +192,16 @@ export class AgentSupervision {
     };
   }
 
-  /** Send the spawn, with this agent's own capabilities when it has a file permission. A manager of an earlier
-   *  release does not take them: the call is refused here, with nothing sent, and the same spawn goes without.
-   *  A refusal that the manager returned is never asked again. */
+  /** Send the spawn, with this agent's own capabilities when it has a file permission. The same spawn goes once
+   *  more without them where nothing started: a manager of an earlier release does not take them, which is refused
+   *  here with nothing sent, and a host refuses a helper more than its spawner still holds, which is so when
+   *  this agent's file permission was withdrawn after its launch. No other refusal is asked again. */
   private async invokeSpawn(args: Record<string, unknown>, opts: Parameters<MeshAgent["managerInvoke"]>[2]): ReturnType<MeshAgent["managerInvoke"]> {
     const own = this.config.capabilities;
     if (!mayFetchArtifacts(own)) return this.managerInvoke("spawn", args, opts);
     const reply = await this.managerInvoke("spawn", { ...args, callerCapabilities: own }, opts);
-    return reply.unsentArg === "callerCapabilities" ? this.managerInvoke("spawn", args, opts) : reply;
+    const beyond = !reply.ok && reply.code === "permission-denied" && reply.outcome === "not-executed";
+    return beyond || reply.unsentArg === "callerCapabilities" ? this.managerInvoke("spawn", args, opts) : reply;
   }
 
   /** The manager's recorded model pin for a managed seat (`inspect.model`). Absence is a real

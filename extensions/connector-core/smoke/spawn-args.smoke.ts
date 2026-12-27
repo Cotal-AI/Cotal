@@ -454,7 +454,8 @@ check("an agent without a file permission does not report its capabilities", !("
       return command === "spawn" && args !== undefined && key in args ? answered.then(() => refuse(args)) as typeof answered : answered;
     };
     const reply = await asking.spawn("helper");
-    return { ok: reply.ok, spawns: sent.filter((c) => c.command === "spawn").map((c) => "callerCapabilities" in (c.args ?? {})), error: reply.error };
+    const args = sent.filter((c) => c.command === "spawn").map((c) => c.args ?? {});
+    return { ok: reply.ok, spawns: args.map((a) => "callerCapabilities" in a), args, error: reply.error };
   };
   /** Core's own check of the args against the contract of a manager that does not know `key`. It throws before it
    *  touches the connection, which is why there is none here. */
@@ -467,8 +468,13 @@ check("an agent without a file permission does not report its capabilities", !("
   const returned = () => Promise.resolve({ reply: { ok: false, error: { ...words, outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } });
   const older = await refusing("callerCapabilities", unknownTo("callerCapabilities"));
   check("a manager of an earlier release, whose contract does not know the report, is asked once more without it", older.ok && JSON.stringify(older.spawns) === "[true,false]", JSON.stringify(older));
-  const others = { anotherArg: await refusing("name", unknownTo("name")), returned: await refusing("callerCapabilities", returned), thrown: await refusing("callerCapabilities", thrown("not-executed")), unknown: await refusing("callerCapabilities", thrown("unknown")) };
-  check("another refused argument, and the same words returned by the manager or raised after the send, are not asked again",
+  const denied = (outcome: "not-executed" | "unknown") => () => Promise.resolve({ reply: { ok: false, error: { code: "permission-denied", message: "beyond the spawner's grant", outcome } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } });
+  const withdrawn = await refusing("callerCapabilities", denied("not-executed"));
+  check("an agent whose file permission was withdrawn after its launch still starts the helper, without the report", withdrawn.ok && JSON.stringify(withdrawn.spawns) === "[true,false]", JSON.stringify(withdrawn));
+  const { callerCapabilities: _report, ...firstAsk } = withdrawn.args[0]!;
+  check("and the second request is the first one without the report, with nothing added", JSON.stringify(withdrawn.args[1]) === JSON.stringify(firstAsk) && Object.keys(firstAsk).length > 0, withdrawn.args);
+  const others = { maybeStarted: await refusing("callerCapabilities", denied("unknown")), anotherArg: await refusing("name", unknownTo("name")), returned: await refusing("callerCapabilities", returned), thrown: await refusing("callerCapabilities", thrown("not-executed")), unknown: await refusing("callerCapabilities", thrown("unknown")) };
+  check("a refusal after which the helper may run, another refused argument, and the same words returned by the manager or raised after the send, are not asked again",
     Object.values(others).every((r) => !r.ok && r.spawns.length === 1), JSON.stringify(others));
 }
 const direct = new MeshAgent(reader);
@@ -611,7 +617,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 93;
+const EXPECTED_CHECKS = 95;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);
