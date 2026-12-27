@@ -1,6 +1,6 @@
 // The subscriptions, consumers and responders a CotalEndpoint holds on its connection, in one object
 // the endpoint's internal parts read by reference. Not re-exported by the index.
-import type { ConsumerMessages } from "@nats-io/jetstream";
+import type { StoppableReader } from "./inbox-reader.js";
 import type { LivenessPlane, ResponderState } from "./liveness.js";
 import type { NatsConnection, Subscription } from "@nats-io/transport-node";
 import type { PrincipalServeIntent } from "./endpoint-options.js";
@@ -25,7 +25,7 @@ export interface DeliveryState {
   /** The principal endpoints {@link servePrincipal} serves, by endpoint name: INTENT, re-bound on
    *  every replaced connection. */
   readonly principalServes: Map<string, PrincipalServeIntent>;
-  readonly streamMsgs: ConsumerMessages[];
+  readonly streamMsgs: StoppableReader[];
   /** Per-channel native core subscriptions (SPEC v0.3) — the manager-free live read path for boot +
    *  runtime channels (there is no per-instance chat durable). Keyed by channel so leave unsubscribes
    *  just one. */

@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, personalAgentOptions, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { alreadyConnected, appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, personalAgentOptions, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
 import { mayFetchArtifacts, type ConversationApprovalPending, type ConversationGrant, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
@@ -244,32 +244,11 @@ function createApprovalWatch(
   return { stopWatch, startWatch };
 }
 
-export function createAppHost(o: AppHostOptions): AppHost {
-  const held = new Map<string, Held>();
-  const bindings = new Map<string, NativeBinding>();
-  const pending = new Map<string, string>();
-  const watches = new Map<string, Watch>();
-  let compactions: { connectionId: string; detach: () => void } | undefined;
-  const detachCompactions = (connectionId: string): void => {
-    if (compactions?.connectionId !== connectionId) return;
-    compactions.detach();
-    compactions = undefined;
-  };
-  // A native refusal notice carries no server text. Reading its approval handle returns this
-  // saved explanation without issuing another request or asking for another approval.
-  const refusals = new Map<string, { name: string; id: string; error: string }>();
-  const watch = o.watch ?? WATCH;
-  let opening: Promise<unknown> = Promise.resolve();
-  /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = opening.then(fn);
-    opening = next.catch(() => {});
-    return next;
-  };
+/** Retire one identity, and clear the ones other conversations left behind. */
+function createIdentityCleanup(plumbing: (args: string[]) => Promise<Reply>): { retire: (dir?: string) => Promise<void>; reap: (space?: string) => void } {
   let reaping: Promise<void> | undefined;
   let reapAgain = false;
   let reapSpace: string | undefined;
-  const plumbing = (args: string[]) => identityCall(o, args);
   const retire = async (dir?: string): Promise<void> => {
     if (!dir) return;
     const reply = await plumbing(["retire", "--dir", dir]);
@@ -284,6 +263,33 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (reapAgain) { reapAgain = false; const next = reapSpace; reapSpace = undefined; reap(next); }
     });
   };
+  return { retire, reap };
+}
+
+export function createAppHost(o: AppHostOptions): AppHost {
+  const held = new Map<string, Held>();
+  const bindings = new Map<string, NativeBinding>();
+  const pending = new Map<string, string>();
+  const watches = new Map<string, Watch>();
+  let boundStream: { connectionId: string; detach: () => void } | undefined;
+  const detachBoundStream = (connectionId: string): void => {
+    if (boundStream?.connectionId !== connectionId) return;
+    boundStream.detach();
+    boundStream = undefined;
+  };
+  // A native refusal notice carries no server text. Reading its approval handle returns this
+  // saved explanation without issuing another request or asking for another approval.
+  const refusals = new Map<string, { name: string; id: string; error: string }>();
+  const watch = o.watch ?? WATCH;
+  let opening: Promise<unknown> = Promise.resolve();
+  /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = opening.then(fn);
+    opening = next.catch(() => {});
+    return next;
+  };
+  const plumbing = (args: string[]) => identityCall(o, args);
+  const { retire, reap } = createIdentityCleanup(plumbing);
   const { stopWatch, startWatch } = createApprovalWatch(o, watches, refusals, serial, plumbing, watch);
   /** Serve this conversation's tool permissions on a control endpoint of its own, which only this
    *  session's hook can read the key of. The desk is read when a permission opens and again when
@@ -330,7 +336,9 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (selection === undefined && watched.selection !== undefined) { selection = watched.selection; suggest = watched.suggest === true; }
     }
     const prior = context ? [...held].find(([, h]) => h.session === context) : undefined;
-    if (prior && !prior[1].stopped) throw new Error("this native conversation already has a connection; disconnect it before connecting again");
+    // With several conversations bound, only the caller's own argument says which one asks, so none is named.
+    if (prior && !prior[1].stopped) throw bindings.size === 1 ? alreadyConnected("this native conversation", prior[1].conn)
+      : new Error("this native conversation already has a connection; disconnect it before connecting again");
     // Retry the stopped connection's original cleanup without turning release into retirement.
     if (prior) await close(prior[0], !prior[1].retireRequested);
     const previous = context ? pending.get(context) : undefined;
@@ -367,6 +375,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     const dir = reply.retire?.dir;
     let agent: MeshAgent | undefined;
     let plane: ReturnType<typeof createClaudeEventPlane> | undefined;
+    let id: string | undefined;
     try {
       // Approval can take minutes. Do not publish the conversation's pre-approval transcript later.
       const transcriptBoundary = binding ? await new JsonlFileSource(binding.path).end() : undefined;
@@ -409,22 +418,25 @@ export function createAppHost(o: AppHostOptions): AppHost {
       // Only a Code conversation has a folder of its own. Claude Desktop's is no project, and it is not bound.
       const files = binding && env.COTAL_WORKSPACE_ROOT ? { save: env.COTAL_WORKSPACE_ROOT, send: o.cwd } : undefined;
       const conn: GatewayConnection = { id: randomUUID(), agent, config, tools, ...(files ? { files } : {}) };
+      id = conn.id;
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding) await offerPrompts(conn.id, binding, config.space, config.name, images);
       if (binding && hooks) await hooks.handle(agent, binding.event);
       const current = held.get(conn.id);
       if (binding && current && !current.closing && !agent.stopping) {
-        // The feed belongs to the Claude process. Only the current binding may receive its edges.
-        compactions?.detach();
-        compactions = plane && o.commands ? {
-          connectionId: conn.id, detach: o.commands.streamCompactions(binding.session, plane.compaction, plane.feedLost),
+        // The feed belongs to the Claude process. Only the current binding may receive its events.
+        boundStream?.detach();
+        boundStream = plane && o.commands ? {
+          connectionId: conn.id, detach: o.commands.streamBound(binding.session, plane.deltas, plane.compaction, plane.feedLost),
         } : undefined;
-        if (compactions) agent.once("stopping", () => detachCompactions(conn.id));
+        if (boundStream) agent.once("stopping", () => detachBoundStream(conn.id));
       }
       if (config.userAuth) reap(config.space);
       return conn;
     } catch (error) {
+      // The conversation never got this connection's id, so it could not disconnect it either.
+      if (id !== undefined) { held.get(id)?.prompts?.close(); held.delete(id); }
       await closePlane(plane);
       await agent?.stop().catch(() => {});
       try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir); }
@@ -441,7 +453,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       h.prompts?.close();
       h.prompts = undefined;
       if (!h.stopped) {
-        detachCompactions(id);
+        detachBoundStream(id);
         await closePlane(h.plane);
         await h.conn.agent.stop();
         h.stopped = true;

@@ -72,7 +72,7 @@ import { readStamp } from "./seed/authority.js";
 import { seedGeneration } from "./seed/paths.js";
 import { deferSeedToLaunch } from "./seed/launch.js";
 import { isLocalManagedLaunch, localUpLaunch } from "./seed/local-launch.js";
-import { isAuthenticSeedChild, readCursor, reconcileLockActive, recoveryPending, seedChildStatus } from "./seed/lock.js";
+import { readCursor, reconcileLockActive, recoveryPending, seedChildStatus } from "./seed/lock.js";
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
 import { HISTORY_LIMIT_FLAGS } from "./commands/history-limit.js";
@@ -234,7 +234,7 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
   // envelope cannot be written for a reason other than a closed pipe. The exit status stands either way.
   if (!json) writeReport();
   else try {
-    const recognize = cmd.name === "backup" ? typographicOptions(cmd) : undefined;
+    const recognize = cmd.name === "backup" || cmd.name === "doctor" ? typographicOptions(cmd) : undefined;
     const subcommand = cmd.name === "backup" || cmd.name === "auth" || cmd.name === "doctor" || cmd.name === "endpoint"
       ? findSubcommand(cmd, metadataPositionals(cmd, words, recognize && { optionSpelling: (word) => recognize(word)?.spelling }).positionals[0]?.value)?.name
       : undefined;
@@ -301,9 +301,7 @@ async function extSeedGate(extCmd: Command | undefined, words: string[], configF
  * first-command `ext add` still seeds, and the first command after an upgrade refreshes what is
  * installed), EXCEPT help, version, completion, a read its command declares and the cases below. A
  * read never repairs as a hidden prelude. `name` is the canonical command, `cmd` the command when it
- * resolved, and `sub` its first positional; an AUTHENTIC seed CHILD is an `ext add` whose
- * `COTAL_EXT_SEEDING` nonce + parent PID match the live reconcile lock (a forged marker no longer
- * skips, so it can't bypass the recursive-reconcile guard or the lock).
+ * resolved, and `sub` its first positional.
  */
 function skipsSeed(name: string, sub: string | undefined, argv: readonly string[], cmd?: Command, parsed?: ParsedArgs): boolean {
   const values = parsed?.values;
@@ -326,12 +324,13 @@ function skipsSeed(name: string, sub: string | undefined, argv: readonly string[
   if (name === "persona" || (name === "personas" && !argv.includes("--running"))) return true; // local files or existing native manager routes; neither installs connectors
   if (name === "telemetry") return true; // one local settings file; never installs connectors
   if (name === "trust") return true; // one local trust record; never installs connectors
+  if (name === "host") return true; // what this computer allows, in local files; taking a right away must work while a connector is broken
   if (name === "artifacts") return true; // the space's artifact store entries; never installs connectors
   if (["__service-feedback-intake", "__service-delivery", "__service-manager", "__service-auth", "__service-linear", "__service-web", "__service-exec-endpoint"].includes(name)) return true; // explicit native service child; never repairs the installation
   if (name === "team" && (sub === "deploy" || sub === "remove")) return true; // existing native manager/channel operations never install local connectors
   // `backup restore` is excluded: it starts the restored stack and resumes its seats through `up
   // --restore`, so it reconciles connectors under the same rules as that startup. Other modes stay offline.
-  if (name === "reset" || name === "down" || name === "doctor" || name === "feedback" || (name === "backup" && sub !== "restore") || name === "mint" || (name === "manager" && sub !== "start" && sub !== "restart") || name === "channel" || name === "stop" || name === "attach" || name === "input" || name === "auth" || name === "endpoint" || name === "service-endpoint" || name === "service" || name === "daemon") return true; // native maintenance and channel policy never install connector packages
+  if (name === "reset" || name === "down" || name === "doctor" || name === "feedback" || (name === "backup" && sub !== "restore") || name === "mint" || (name === "manager" && sub !== "start" && sub !== "restart") || name === "channel" || name === "stop" || name === "sleep" || name === "wake" || name === "attach" || name === "input" || name === "auth" || name === "endpoint" || name === "service-endpoint" || name === "service" || name === "daemon") return true; // native maintenance and channel policy never install connector packages
   if (name === "chat") return true; // a live session on the mesh; it neither installs, launches nor loads a connector
   if (name === "send") return true; // one message to the mesh; it neither installs, launches nor loads a connector
   if (name === "join") return true; // a terminal presence on the mesh; it never launches or attaches a harness
@@ -346,7 +345,6 @@ function skipsSeed(name: string, sub: string | undefined, argv: readonly string[
   if (process.env.COTAL_SKIP_CONNECTOR_SEED === "1") return true;
   if (name === "ext" && sub === "seed") return true; // the explicit maintenance command self-reconciles
   if (name === "ext" && sub === "remove" && extRemoveKeepsSeed(parsed?.positionals[1])) return true;
-  if (name === "ext" && sub === "add" && isAuthenticSeedChild()) return true; // a seed child must not recurse
   // `agent-bearer` is machine-facing: a spawned seat execs it on EVERY bearer refresh to read one 0600
   // token file, exchange it, print the bearer and exit. It must not depend on or mutate the
   // operator-global store — a newer store generation refused the boot before the token was ever read
@@ -393,7 +391,10 @@ function seedRefusal(error: unknown): void {
   if (error instanceof SeedChildFailure && error.lines.length > 1) {
     stderrLine("✗ ", error.summary, c.red);
     for (const line of error.lines) stderrLine("  ", line, c.red);
-  } else stderrLine("✗ ", error instanceof Error ? error.message : String(error), c.red);
+    return;
+  }
+  stderrLine("✗ ", error instanceof Error ? error.message : String(error), c.red);
+  if (isCommandFailure(error) && error.remedy) stderrLine("  ↳ ", error.remedy, c.dim);
 }
 
 /** Whether the invocation is a mode its command declares as a read ({@link Command.reads}). */
@@ -410,7 +411,7 @@ function isArgError(e: unknown): boolean {
 
 /** The managed verbs whose unpinned manager selection is asked on a terminal: each is refused
  *  before any effect when several of your managers are live. */
-const PICKS_MANAGER: ReadonlySet<string> = new Set(["spawn", "ps", "stop", "attach", "input", "models", "persona", "status"]);
+const PICKS_MANAGER: ReadonlySet<string> = new Set(["spawn", "ps", "stop", "sleep", "wake", "attach", "input", "models", "persona", "status"]);
 
 /** Whether `e` refused the unpinned manager selection of a command in {@link PICKS_MANAGER} and
  *  this terminal then picked a manager, which `parsed` now pins with `--on`. A script, `--json`,
@@ -1103,7 +1104,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   const pendingWarnings: OutputWarning[] = [];
   const builtinDuplicate = builtin && duplicate(builtin);
   if (builtinDuplicate) {
-    try { if (opts.extensions && !docsHelp) overlayExtensions(registry, collisionWarning(pendingWarnings)); }
+    try { if (opts.extensions && !docsHelp) await overlayExtensions(registry, collisionWarning(pendingWarnings)); }
     catch { /* An unreadable manifest does not replace the argument refusal. */ }
     return repeatedGlobalFlag(builtinDuplicate, builtin, ownWords(builtin), pendingWarnings);
   }
@@ -1120,7 +1121,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
         if (repeatedLeading) {
           const warnings: OutputWarning[] = [];
           let found: Command | undefined;
-          try { found = findCommand(overlayExtensions(registry, collisionWarning(warnings)), word); }
+          try { found = findCommand(await overlayExtensions(registry, collisionWarning(warnings)), word); }
           catch { /* The current manifest cannot supply refusal context. */ }
           return repeatedGlobalFlag(repeatedLeading, found, ownWords(found), warnings);
         }
@@ -1130,7 +1131,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     }
   }
   if (builtin?.name === "ext") await completeSurface();
-  let commands = surface(pendingWarnings);
+  let commands = await surface(pendingWarnings);
   let cmd = findCommand(commands, word);
   let rest = ownWords(cmd);
   const repeated = duplicate(cmd);
@@ -1190,7 +1191,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     }
     if (!deferred) {
       const warnings: OutputWarning[] = [];
-      commands = surface(warnings);
+      commands = await surface(warnings);
       cmd = findCommand(commands, word);
       if (!cmd) {
         routeCollisionWarnings(warnings, cmd, rest, wantsHelp);
@@ -1242,7 +1243,7 @@ function prepareDispatchSurface(
     ? metadataPositionals(builtin, words).positionals[0]?.value : undefined;
   const configRead = builtin?.name === "config" && !wantsHelp && (readMode === undefined || readMode === "get");
   const completionStatus = builtin?.name === "completion" && !wantsHelp && readMode === undefined;
-  let useExtensionOverlay = opts.extensions && !docsHelp && !updateCheck && !selfUpdate && !preference?.auto && !preference?.notify && builtin?.name !== "start";
+  let useExtensionOverlay = opts.extensions && !docsHelp && !updateCheck && !selfUpdate && !preference?.auto && !preference?.notify && builtin?.name !== "start" && builtin?.name !== "host";
   function skipUnreadableConnectorOverlay(error: unknown): boolean {
     if (!(error instanceof UnreadableConnectorSelection) || !builtin || !["version", "status", "down"].includes(builtin.name)) return false;
     if (builtin.name === "down") {
@@ -1256,10 +1257,10 @@ function prepareDispatchSurface(
     return true;
   }
   const configFolder = globalConfigDirProblem();
-  function surface(warnings: OutputWarning[]): Command[] {
+  async function surface(warnings: OutputWarning[]): Promise<Command[]> {
     let commands: Command[];
     try {
-      commands = useExtensionOverlay && !versionRead && !extDiagnostics && !configFolder ? overlayExtensions(registry, collisionWarning(warnings)) : registry.all<Command>("command");
+      commands = useExtensionOverlay && !versionRead && !extDiagnostics && !configFolder ? await overlayExtensions(registry, collisionWarning(warnings)) : registry.all<Command>("command");
     } catch (e) {
       const infrastructureStatus = builtin?.name === "status" && !wantsHelp && !words.includes("--components")
         && metadataPositionals(builtin, words).positionals.length === 0;

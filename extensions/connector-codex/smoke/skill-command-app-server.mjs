@@ -33,6 +33,8 @@ const journal = (entry) => {
 const argv = process.argv.slice(2);
 const tokenFile = argv.includes("--ws-token-file") ? argv[argv.indexOf("--ws-token-file") + 1] : undefined;
 const expectedToken = tokenFile ? readFileSync(tokenFile, "utf8").trim() : undefined;
+const instance = process.pid;
+journal({ ev: "child-start", pid: instance });
 let sock;
 const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 wss.on("listening", () => {
@@ -65,18 +67,18 @@ const model = (name, efforts, effort) => ({
   id: name, model: name, displayName: name, description: "", hidden: false, isDefault: name === "fake-model",
   supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e, description: e })), defaultReasoningEffort: effort,
 });
-const MODELS = [[model("fake-model", ["low", "medium", "high"], "medium")], [model("fake-next", ["low", "high"], "high"), model("fake-refused", ["low"], "low")]];
-const thread = { model: "fake-model", effort: null, mode: "default" };
+const MODELS = [[model("fake-model", ["low", "medium", "high"], "medium")], [model("fake-next", ["low", "high"], "high"), model("fake-refused", ["low"], "low"), model("fake-late", ["low"], "low")]];
+const thread = { model: "fake-model", effort: null, mode: "default", approval: "never", sandbox: "workspaceWrite" };
 const MODES = new Set(["plan", "code", "custom", "default", "execute", "pair_programming"]);
 const settingsNow = () => ({
-  model: thread.model, effort: thread.effort, approvalPolicy: "never", sandboxPolicy: { type: "workspaceWrite", networkAccess: true },
+  model: thread.model, effort: thread.effort, approvalPolicy: thread.approval, sandboxPolicy: { type: thread.sandbox, networkAccess: true },
   collaborationMode: { mode: thread.mode, settings: { model: thread.model, reasoning_effort: thread.effort, developer_instructions: null } },
 });
 
 /** What the journal keeps of a request besides its method. */
 function seen(msg) {
   if (msg.method === "turn/start")
-    return { input: msg.params?.input, model: msg.params?.model, effort: msg.params?.effort, runs: { model: msg.params?.model ?? thread.model, effort: msg.params?.effort ?? thread.effort, mode: thread.mode } };
+    return { input: msg.params?.input, model: msg.params?.model, effort: msg.params?.effort, runs: { model: msg.params?.model ?? thread.model, effort: msg.params?.effort ?? thread.effort, mode: thread.mode }, permissions: { approval: thread.approval, sandbox: thread.sandbox } };
   if (["thread/resume", "thread/settings/update", "model/list", "turn/interrupt", "thread/compact/start"].includes(msg.method)) return { params: msg.params };
   return {};
 }
@@ -87,7 +89,17 @@ function listModels(msg) {
 }
 
 function updateSettings(msg) {
-  const { model: name, effort, collaborationMode: cm } = msg.params ?? {};
+  const { model: name, effort, collaborationMode: cm, approvalPolicy, sandboxPolicy } = msg.params ?? {};
+  if ((approvalPolicy !== undefined || sandboxPolicy !== undefined) && DIE_PERMISSION && existsSync(DIE_PERMISSION)) {
+    rmSync(DIE_PERMISSION, { force: true });
+    journal({ ev: "diedPermission", params: msg.params });
+    process.exit(3);
+  }
+  if ((approvalPolicy !== undefined || sandboxPolicy !== undefined) && DIE_PERMISSION_AFTER_BOUND && existsSync(DIE_PERMISSION_AFTER_BOUND)) {
+    rmSync(DIE_PERMISSION_AFTER_BOUND, { force: true });
+    const late = setTimeout(() => { journal({ ev: "diedPermissionAfterBound", params: msg.params }); process.exit(3); }, 10_500);
+    late.unref(); return;
+  }
   if (name === "fake-refused") return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `invalid thread settings override: ${name} is not available here` } });
   if (cm) {
     if (!MODES.has(cm.mode)) return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${cm.mode}\`` } });
@@ -97,11 +109,30 @@ function updateSettings(msg) {
   }
   if (name !== undefined) thread.model = name;
   if (effort !== undefined) thread.effort = effort;
-  reply(msg.id, {});
-  notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() });
+  if (approvalPolicy !== undefined) thread.approval = approvalPolicy;
+  if (sandboxPolicy?.type !== undefined) thread.sandbox = sandboxPolicy.type;
+  const answer = () => { reply(msg.id, {}); notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() }); };
+  if (approvalPolicy === "never" && HOLD_PERMISSION_WRITE && existsSync(HOLD_PERMISSION_WRITE)) {
+    const heldWrite = setInterval(() => { if (!existsSync(HOLD_PERMISSION_WRITE)) { clearInterval(heldWrite); answer(); } }, 25);
+    heldWrite.unref(); return;
+  }
+  if (LATE_PERMISSION && existsSync(LATE_PERMISSION)) { rmSync(LATE_PERMISSION, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
+  if (LATE_MODEL && existsSync(LATE_MODEL)) { rmSync(LATE_MODEL, { force: true }); const late = setTimeout(() => reply(msg.id, {}), 10_500); late.unref(); return; }
+  if (HOLD_SETTINGS && existsSync(HOLD_SETTINGS)) {
+    const held = setInterval(() => { if (!existsSync(HOLD_SETTINGS)) { clearInterval(held); answer(); } }, 25);
+    held.unref(); return;
+  }
+  answer();
 }
 
 const CRASH = logPath ? `${logPath}.crash` : undefined;
+const HOLD_SETTINGS = logPath ? `${logPath}.hold-settings` : undefined;
+const HOLD_MCP_READY = logPath ? `${logPath}.hold-mcp-ready` : undefined;
+const HOLD_PERMISSION_WRITE = logPath ? `${logPath}.hold-permission-write` : undefined;
+const LATE_MODEL = logPath ? `${logPath}.late-model` : undefined;
+const LATE_PERMISSION = logPath ? `${logPath}.late-permission` : undefined;
+const DIE_PERMISSION = logPath ? `${logPath}.die-permission` : undefined;
+const DIE_PERMISSION_AFTER_BOUND = logPath ? `${logPath}.die-permission-after-bound` : undefined;
 if (CRASH) setInterval(() => {
   if (!existsSync(CRASH)) return;
   rmSync(CRASH, { force: true });
@@ -135,17 +166,26 @@ function compact(msg) {
 }
 
 function onMessage(msg) {
-  journal({ ev: "recv", method: msg.method, id: msg.id, ...seen(msg) });
+  journal({ ev: "recv", pid: instance, method: msg.method, id: msg.id, ...seen(msg) });
   if (msg.method === "initialize") {
     reply(msg.id, { userAgent: "fake-skills", codexHome: process.env.CODEX_HOME ?? null });
-    notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
+    const ready = () => notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
+    if (HOLD_MCP_READY && existsSync(HOLD_MCP_READY)) {
+      const heldReady = setInterval(() => { if (!existsSync(HOLD_MCP_READY)) { clearInterval(heldReady); ready(); } }, 25);
+      heldReady.unref();
+    } else ready();
   } else if (msg.method === "account/read") reply(msg.id, { account: { type: "fake" }, requiresOpenaiAuth: true });
   else if (msg.method === "thread/start" || msg.method === "thread/resume") {
     if (msg.method === "thread/resume" && msg.params?.threadId !== THREAD) {
       return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "thread not found" } });
     }
-    thread.mode = "default";
-    reply(msg.id, { thread: { id: THREAD }, model: thread.model, reasoningEffort: thread.effort, approvalPolicy: "never", sandbox: { type: "workspaceWrite", networkAccess: true } });
+    if (msg.method === "thread/start") {
+      thread.mode = "default";
+      thread.approval = msg.params?.approvalPolicy ?? "never";
+      thread.sandbox = ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[msg.params?.sandbox] ?? "workspaceWrite";
+    }
+    reply(msg.id, { thread: { id: THREAD }, model: thread.model, reasoningEffort: thread.effort, approvalPolicy: thread.approval, sandbox: { type: thread.sandbox, networkAccess: true } });
+    journal({ ev: "threadOpened", pid: instance, method: msg.method });
   }
   else if (msg.method === "skills/list") reply(msg.id, { data: [{ cwd, skills: SKILLS, errors: [] }] });
   // The native controls' reads, as codex-cli 0.172.0 answers them for this thread.

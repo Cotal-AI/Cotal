@@ -73,6 +73,8 @@ impl Run {
             "running" => stage != "lock" && changed == (if stage == "install" { "maybe" } else { "no" }),
             _ => true,
         };
+        // 12: a check ends before the install command, so no check's file is at install, whatever its outcome.
+        let by_mode = self.mode != "check" || stage != "install";
         // 4: a code iff refused or failed. 5: opted-out and held only with refused, and refused only with them. 6: each code
         // only at its stage.
         let at_stage = code.map_or(true, |code| match code {
@@ -89,18 +91,16 @@ impl Run {
             // 5 and 9.
             Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held", "unresolved"]) && stage == "check" && changed == "no",
             // 4, 5 and 7. busy is a lock refusal proven to have changed nothing, so it is always changed no; install at install
-            // may be changed no too, when the worker proved the package manager never started. A check never reaches the install
-            // command, so neither changed-no claim is a check's.
+            // may be changed no too, when the worker proved the package manager never started.
             Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held", "unresolved"])) && match code {
                 // The worker records its own end before stage install, so either word changed nothing, in every mode.
                 Some("lock-wait" | "stopped") => changed == "no",
-                Some("busy") => changed == "no" && self.mode != "check",
-                Some("install") if stage == "install" && changed == "no" => self.mode != "check",
-                Some("install") if stage == "install" => changed == "maybe",
+                Some("busy") => changed == "no",
+                Some("install") if stage == "install" => one_of(changed, &["no", "maybe"]),
                 _ => changed == (if stage == "install" { "maybe" } else { "no" }),
             },
-            // 8 and 12: installed at install, changed yes, after equal to the candidate; a check never installs.
-            Some("installed") => code.is_none() && stage == "install" && changed == "yes" && self.mode != "check"
+            // 8: installed at install, changed yes, after equal to the candidate.
+            Some("installed") => code.is_none() && stage == "install" && changed == "yes"
                 && self.installed_after.is_some() && self.installed_after == self.candidate,
             // 9.
             Some("none" | "newer-available") => code.is_none() && stage == "check" && changed == "no",
@@ -111,7 +111,7 @@ impl Run {
         // 10: resolvedBy iff interrupted, and never this run.
         let resolved = (self.resolved_by.is_some() == (self.outcome.as_deref() == Some("interrupted")))
             && self.resolved_by.as_deref() != Some(self.run.as_str());
-        unended && at_stage && by_outcome && resolved
+        unended && by_mode && at_stage && by_outcome && resolved
     }
 
     /// The file's reading: a file whose fields read but whose code is not one of the closed codes is `unrecognized`; any

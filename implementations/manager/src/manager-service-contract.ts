@@ -42,6 +42,7 @@ import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
 import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
+import { SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 import {
   RUN_START_INPUT_SCHEMA,
   RUN_RESUME_INPUT_SCHEMA,
@@ -905,6 +906,8 @@ const ROWS: CommandRow[] = [
   // is mintable only under operator policy (§13.2), so the broker grant is the tier boundary and
   // the handler maps mode `any` to its admin authorization path — no wire synonym command.
   { name: "despawn", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
+  { name: "sleep", capability: "manager.lifecycle", input: SLEEP_INPUT_SCHEMA, output: SLEEP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "sleep" },
+  { name: "wake", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: WAKE_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "wake" },
   { name: "attach", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
   // `input` rides the SAME row shape as `attach` (capability, targeted, both modes) because it
   // rides the same authorization: writing into a seat's terminal is what an attach session already
@@ -1188,9 +1191,15 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
  *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
  *
- *  66 = `agent-apps` reads installed application versions from the owning service. */
+ *  66 = `agent-apps` reads installed application versions from the owning service.
+ *
+ *  67 = `ps` and `inspect` agent rows add optional non-secret `startupDiagnostics`. The row schema
+ *  is closed, so a revision-66 contract rejects a row that carries the field.
+ *
+ *  68 = `sleep` and `wake` use the same target and authority as `despawn`. `sleep` accepts
+ *  optional `now: true`. `ps` and `inspect` accept an optional `stopped` field on asleep rows. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 68, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1256,6 +1265,8 @@ interface ManagerServiceHandlers {
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
   spawn(ctx: EpServeContext): unknown | Promise<unknown>;
   despawn(ctx: EpServeContext): unknown | Promise<unknown>;
+  sleep(ctx: EpServeContext): unknown | Promise<unknown>;
+  wake(ctx: EpServeContext): unknown | Promise<unknown>;
   attach(ctx: EpServeContext): unknown | Promise<unknown>;
   input(ctx: EpServeContext): unknown | Promise<unknown>;
   interrupt(ctx: EpServeContext): unknown | Promise<unknown>;

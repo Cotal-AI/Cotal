@@ -2,7 +2,10 @@
  * One request to a short-lived `codex app-server` over stdio, the read behind the model catalog and
  * the skill list a launcher reads before any seat exists.
  */
-import { spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { win32 } from "node:path";
+import { promisify } from "node:util";
 
 export interface AppServerAsk {
   bin: string;
@@ -72,15 +75,27 @@ export async function askAppServer(o: AppServerAsk): Promise<unknown> {
       child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized" }) + "\n");
     });
   } finally {
-    kill(child.pid);
+    await stop(child);
   }
 }
 
-function kill(pid: number | undefined): void {
-  if (pid === undefined) return;
+async function stop(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined) return;
+  if (process.platform === "win32") return stopTree(child, child.pid);
   try {
-    process.kill(process.platform === "win32" ? pid : -pid, "SIGKILL");
+    process.kill(-child.pid, "SIGKILL");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
   }
+}
+
+/** Windows has no process group to signal, and it deletes no folder a program still uses, so the server is also waited for. */
+async function stopTree(child: ChildProcess, pid: number): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  const root = process.env.SystemRoot;
+  // A child that ends by itself meanwhile makes taskkill report a failure, so its status says nothing here.
+  if (root && win32.isAbsolute(root)) await promisify(execFile)(win32.join(root, "System32", "taskkill.exe"), ["/T", "/F", "/PID", String(pid)], { windowsHide: true }).catch(() => {});
+  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  await exited;
 }

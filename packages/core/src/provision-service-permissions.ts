@@ -65,13 +65,15 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
  *  `$JS` is an ENUMERATED allow-list, never `$JS.>`: STREAM.CREATE + INFO for the space streams/buckets,
  *  DM/DLV/TASK consumer CREATE/DURABLE.CREATE/INFO — and deliberately NO `MSG.NEXT`/`MSG.GET`/`ACK` on
  *  DM/DLV (it creates the bind-only mailbox but never reads it), and NO STREAM.DELETE/PURGE/MSG.DELETE
- *  (it provisions, it does not tear down). STREAM.UPDATE is held on EXACTLY thirteen streams and no others:
+ *  (it provisions, it does not tear down). STREAM.UPDATE is held on EXACTLY sixteen streams (seventeen with
+ *  plugin channels, whose own stream joins them) and no others:
  *  the three TTL'd KV buckets (presence + the two leases, #286: an existing bucket's `max_age` cannot be
- *  fixed by `kvm.create`, so reconciling a pre-TTL deployment requires updating it), the four hardened
- *  authority stores (records, issued, accepted, admission), each updated once at creation, and the
+ *  fixed by `kvm.create`, so reconciling a pre-TTL deployment requires updating it), the four protected
+ *  authority stores (records, issued, accepted, admission; see {@link hardenedAuthorityStreamNames}), and the
  *  membership KV and artifact Object Store, whose legacy `max_bytes` values setup reconciles to -1 (the
  *  reservation a positive cap holds against the broker's `max_file_store` is what stopped a tenth space
- *  from being provisioned; `Objm.create` cannot fix an existing bucket's cap either), and the CHAT,
+ *  from being provisioned; `Objm.create` cannot fix an existing bucket's cap either), the three artifact
+ *  index buckets, whose deletion markers setup lets expire (`ensureArtifactIndexStores`), and the CHAT,
  *  INBOX, DLV and DM streams, whose history limits `cotal history limit` writes (`setHistoryLimit`).
  *  Stated positively on purpose: this docblock previously read "NO …/UPDATE", which was already untrue of
  *  the records stream and became untrue of the buckets, and a comment that denies a credential's real
@@ -110,8 +112,8 @@ export function provisionerPermissions(space: string, pr: MintPrincipal, opts: P
   // object-store client reads by creating an ephemeral PUSH consumer with a caller-chosen
   // `deliver_subject`, so a CONSUMER.CREATE here would be an exporter of every artifact in the space.
   const OBJ = objectStoreStream(artifactBucket(space));
-  // The three artifact index buckets: create-or-verify only, exactly like the object store above. The
-  // provisioner holds no value write and no read on them; the artifacts service is their only writer.
+  // The three artifact index buckets: create or verify, and the one STREAM.UPDATE below. The provisioner
+  // holds no value write and no read on them; the artifacts service is their only writer.
   const pluginStream = opts.pluginChannelsEnabled ? pluginChannelStream(space) : undefined;
   const streamSetup = [CHAT, DM, TASK, INBOX, DLV, eventPayloadStream(space), OBJ, ...artifactIndexStreamNames(space), ...endpointPlaneStreamNames(space), ...buckets, ...(pluginStream ? [pluginStream] : [])].flatMap((s) => [
     `$JS.API.STREAM.CREATE.${s}`,
@@ -143,7 +145,10 @@ export function provisionerPermissions(space: string, pr: MintPrincipal, opts: P
   // (SPEC §8). STREAM.UPDATE is a whole-config write, so the grant reaches every setting of them;
   // `setHistoryLimit` changes only `max_age` and `max_msgs_per_subject` and refuses a read back that is
   // not canonical apart from those two. TASK stays create-only.
-  const streamReconcile = [...ttlStreams, `KV_${membershipBucket(space)}`, OBJ, CHAT, INBOX, DLV, DM, ...(pluginStream ? [pluginStream] : [])]
+  // ...plus the three artifact index buckets: `ensureArtifactIndexStores` turns on `allow_msg_ttl` there, at
+  // creation and once on a bucket from before it. This too reaches every setting of the three streams; the
+  // function refuses a bucket with another shape before it writes, and reads the result back.
+  const streamReconcile = [...ttlStreams, `KV_${membershipBucket(space)}`, OBJ, ...artifactIndexStreamNames(space), CHAT, INBOX, DLV, DM, ...(pluginStream ? [pluginStream] : [])]
     .map((s) => `$JS.API.STREAM.UPDATE.${s}`);
   // #404: one EXACT reserved key on each TTL bucket is the post-update enforcement canary. The
   // provisioner still cannot write presence identities or lease keys; it can only write this fixed
@@ -183,15 +188,11 @@ export function provisionerPermissions(space: string, pr: MintPrincipal, opts: P
         `$JS.API.DIRECT.GET.KV_${aclBucket(space)}.>`, // keyed get: `.>` (the key rides the subject)
         `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`,
         `$JS.API.DIRECT.GET.KV_${channelBucket(space)}.>`, // keyed get: `.>` (the key rides the subject)
-        // The static-manager start path: `ensureAuthorityStores` UPDATEs the records store's
-        // deny-flags exactly once at fresh creation (create → update → verify), and the boot
-        // reconciliation sweep enumerates the manager's slot rows (`keys()` → an ordered consumer)
-        // then reads each slot BODY (phase/uid/actor) to plan resume — the reads ride the
-        // stream-scoped MSG.GET residual named below (records lifecycle metadata, no secrets).
-        // The issued, accepted and admission stores (SPEC 13.15, 14.8) take the same one-time
-        // hardening UPDATE at fresh creation as the records store: their rows are create-only and
-        // their markers permanent, and a holder's own key row would otherwise replace them as a
-        // value write. One list in core names the hardened stores for every seam that creates them.
+        // The static-manager start path: the boot reconciliation sweep enumerates the manager's slot
+        // rows (`keys()` → an ordered consumer) then reads each slot BODY (phase/uid/actor) to plan
+        // resume — the reads ride the stream-scoped MSG.GET residual named below (records lifecycle
+        // metadata, no secrets).
+        // One list in core names the stores these UPDATE rows cover, for every seam that creates them.
         ...hardenedAuthorityStreamNames(space).map((s) => `$JS.API.STREAM.UPDATE.${s}`),
         `$JS.API.CONSUMER.CREATE.KV_${recordsBucket(space)}.>`,
         `$JS.API.CONSUMER.INFO.KV_${recordsBucket(space)}.>`,

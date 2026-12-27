@@ -10,6 +10,7 @@ import { softInterruptWithLateReply } from "./steer-replies.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import {
   FALLBACK_INITIAL_MS,
+  arrivalRestartsPacing,
   fallbackStillOwed,
   nextFallbackAction,
   attributionBlockedByOpenRun,
@@ -41,6 +42,7 @@ export interface HostTurnState {
   historyPoints?: boolean;
   tui: ChildProcess | undefined;
   stopping: boolean;
+  isQuiesced?(): boolean;
   reconnecting: boolean;
   bridgeRecoveryUsed: boolean;
   sessionId: string | undefined;
@@ -130,6 +132,8 @@ export interface HostTurnDeps {
   sessionBusy: () => boolean;
   publishInboundHealth: () => void;
   finishHostIdleTurn: () => Promise<void>;
+  /** What a turn waits for before anything is taken for it. */
+  beforeTurn?: () => Promise<void> | undefined;
 }
 
 /** Create the turn closures of one host session over its shared state. */
@@ -180,12 +184,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   };
 
   const drive = async (): Promise<void> => {
-    if (hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive || !hostState.client || !hostState.sessionId) return;
+    if (agent.quiesced || hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive || !hostState.client || !hostState.sessionId) return;
     if (events) {
       await ensureEventsBound();
       await events.settled();
       // Another drive, or a model switch, may have claimed the session during those awaits.
-      if (hostState.stopping || hostState.driving || hostState.turnActive) return;
+      if (agent.quiesced || hostState.stopping || hostState.reconnecting || hostState.driving || hostState.turnActive) return;
     }
     hostState.driving = true;
     if (hostState.pendingKickoff !== undefined && hostState.steering)
@@ -199,6 +203,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       await agent.dispatchNextCommand();
       if (ownerTurnsStarted !== started) return;
     }
+    await deps.beforeTurn?.();
     // A role request is shown only once its take is recorded (SPEC §8.1). This turn carries every
     // unreserved automatic message, so it takes every held one here, before the session checks
     // below, which then cover this await too.
@@ -338,8 +343,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     return { dispatched, ownSend };
   };
 
-  /** Run one prompt as a host-owned turn, from its dispatch to its end. The caller holds `driving`,
-   *  and the turn's end releases it. */
+  /** Run one prompt as a host-owned turn. The caller holds `driving`, and the turn's end releases it. */
   const runPrompt = async (prompt: HostPrompt): Promise<void> => {
     const { ids, turnIds, mentionWake } = prompt;
     hostState.turnActive = true;
@@ -417,7 +421,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    * send before that is a refusal; a turn that failed or lapsed first leaves the outcome unknown.
    */
   const runOwnerTurn = (turn: AgentTurn): Promise<void> => {
-    if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId)
+    if (agent.quiesced || hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId)
       return Promise.reject(new CommandRefused("failed-precondition", "Jcode's session is not ready"));
     closeTurnBoundary();
     const parts = turn.text ? [turn.text] : [];
@@ -467,7 +471,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // other way this queue is left unserved: `scheduleErrorRetry` gives up after eight failures
       // (#790) and `hasDriveWork()` reads false for automatic items the previous turn already
       // accepted but never committed. The server re-checks the ledger itself.
-      armQueueFallback();
+      rearmQueueFallback();
     } else {
       hostState.driving = false;
     }
@@ -487,7 +491,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    *  stays buffered for the next turn. Exact-id accounting makes the accepted set independent of
    *  physical inbox order, and the containing turn's clean completion remains the only commit. */
   const steerPending = async (): Promise<void> => {
-    if (hostState.steering || !sessionBusy() || !hostState.client || !hostState.sessionId) return;
+    if (agent.quiesced || hostState.steering || !sessionBusy() || !hostState.client || !hostState.sessionId) return;
     hostState.steering = true;
     try {
       for (;;) {
@@ -566,7 +570,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.steering = false;
       // In the `finally`, so it also arms after a `return` from the loop's own guards: any exit that
       // leaves items unserved must leave the server armed, or the guard becomes the new stall.
-      armQueueFallback();
+      rearmQueueFallback();
     }
   };
 
@@ -859,24 +863,20 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     }
   };
 
-  /** Pacing for the level-triggered server. Reset whenever a delivery is accepted, so a seat that
-   *  recovers does not inherit a minute-long delay from the stall it just left. */
+  /** Pacing for the level-triggered server, reset when a message arrives and when a delivery is accepted. */
   hostState.fallbackDelayMs = FALLBACK_INITIAL_MS;
   hostState.fallbackTimer = undefined;
   hostState.fallbackRunning = false;
 
   /**
-   * Arm the level-triggered server for the automatic queue (#1233).
+   * Keep the level-triggered server for the automatic queue armed (#1233).
    *
-   * Every OTHER path that serves this queue is edge-triggered — an arriving message, an idle
-   * transition — and the defect is that both edges can be absent forever while work is owed. This
-   * one is armed by the state of the queue rather than by an event, so the question it answers is
-   * "is anything still owed", which cannot be missed the way an edge can.
-   *
+   * Every OTHER path that serves this queue is edge-triggered (an arriving message, an idle transition),
+   * and both edges can be absent forever while work is owed. This one is armed by the state of the queue.
    * At most one timer, never while stopping, and unref'd so it can never hold the process open.
    */
-  const armQueueFallback = (): void => {
-    if (hostState.stopping || hostState.fallbackTimer !== undefined) return;
+  const rearmQueueFallback = (): void => {
+    if (agent.quiesced || hostState.stopping || hostState.fallbackTimer !== undefined) return;
     if (!fallbackStillOwed(fallbackState())) return;
     const delay = hostState.fallbackDelayMs;
     hostState.fallbackDelayMs = nextFallbackDelay(hostState.fallbackDelayMs);
@@ -887,8 +887,19 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     hostState.fallbackTimer.unref?.();
   };
 
+  /** Arm for a message that just arrived, at the first delay. The pacing so far, up to a minute, belongs to
+   *  attempts made before this message; it doubles again from here if the session still takes nothing. */
+  const armQueueFallback = (): void => {
+    if (arrivalRestartsPacing(hostState.fallbackTimer !== undefined, hostState.fallbackDelayMs)) {
+      clearTimeout(hostState.fallbackTimer);
+      hostState.fallbackTimer = undefined;
+      hostState.fallbackDelayMs = FALLBACK_INITIAL_MS;
+    }
+    rearmQueueFallback();
+  };
+
   const serveQueueFallback = async (): Promise<void> => {
-    if (hostState.fallbackRunning) return;
+    if (agent.quiesced || hostState.fallbackRunning) return;
     hostState.fallbackRunning = true;
     try {
       const before = fallbackState();
@@ -897,14 +908,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       if (decision.action === "drive") await drive();
       else if (decision.action === "steer") await steerPending();
       else if (decision.action === "queue-turn") await queueTurnFallback();
-      // A tick that delivered something resets the pacing; one that could not keeps backing off.
-      // Measured on the ledger, not on the action taken: an attempt that returned without accepting
-      // anything has not served the queue, and treating the call itself as progress is how a
-      // retry loop keeps a fast cadence forever against a session that is taking nothing.
+      // A tick that delivered something resets the pacing; one that could not keeps backing off. Measured
+      // on the ledger: an attempt that returned without accepting anything has not served the queue.
       if (unservedAutomatic().length < before.unserved) hostState.fallbackDelayMs = FALLBACK_INITIAL_MS;
     } finally {
       hostState.fallbackRunning = false;
-      armQueueFallback();
+      rearmQueueFallback();
     }
   };
 

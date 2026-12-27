@@ -18,20 +18,22 @@ function file(path: string, size = 1) {
   truncateSync(path, size);
 }
 
-function sizeCheck(archiveBytes: number, runtimeBytes = 1) {
+function sizeCheck(archiveBytes: number, runtimeBytes = 1, shellBytes = 1, updaterKey = "") {
   const native = mkdtempSync(join(tmpdir(), "bundle-size-"));
   try {
     const bundle = join(native, "target", "release", "bundle");
-    for (const rel of ["usr/bin/cotal-desktop", "usr/bin/cotal-node"]) file(join(bundle, "deb", "cotal", "data", rel));
+    file(join(bundle, "deb", "cotal", "data", "usr/bin/cotal-desktop"), shellBytes);
+    file(join(bundle, "deb", "cotal", "data", "usr/bin/cotal-node"));
     file(join(bundle, "deb", "cotal", "data", "usr/lib/Cotal/runtime/cotal.js"), runtimeBytes);
-    for (const rel of ["Contents/MacOS/cotal-desktop", "Contents/MacOS/cotal-node"]) file(join(bundle, "macos", "Cotal.app", rel));
+    file(join(bundle, "macos", "Cotal.app", "Contents/MacOS/cotal-desktop"), shellBytes);
+    file(join(bundle, "macos", "Cotal.app", "Contents/MacOS/cotal-node"));
     file(join(bundle, "macos", "Cotal.app", "Contents/Resources/runtime/cotal.js"), runtimeBytes);
     file(join(native, "binaries", `node-${process.arch === "arm64" ? "aarch64" : "x86_64"}-pc-windows-msvc.exe`));
-    file(join(native, "target", "release", "cotal-desktop.exe"));
+    file(join(native, "target", "release", "cotal-desktop.exe"), shellBytes);
     file(join(native, "runtime", "cotal.js"), runtimeBytes);
     file(join(bundle, "deb", "cotal_9.9.9_amd64.deb"));
     file(join(bundle, "macos", "Cotal.app.tar.gz"), archiveBytes);
-    return spawnSync(process.execPath, [script("check-bundle-size.mjs")], { env: { ...process.env, COTAL_DESKTOP_NATIVE_DIR: native }, encoding: "utf8" });
+    return spawnSync(process.execPath, [script("check-bundle-size.mjs")], { env: { ...process.env, COTAL_DESKTOP_NATIVE_DIR: native, COTAL_UPDATER_PUBLIC_KEY: updaterKey }, encoding: "utf8" });
   } finally { rmSync(native, { recursive: true, force: true }); }
 }
 
@@ -42,6 +44,15 @@ test("the size check measures the macOS update archive against the download ceil
   const under = sizeCheck(1_000_000);
   assert.equal(under.status, 0, under.stderr);
   assert.match(under.stdout, /1\.00 MB {2}macos\/Cotal\.app\.tar\.gz \[ceiling: 75 MB\]/);
+});
+
+test("a build without the updater has a lower ceiling for the shell, so its growth shows before a tag", () => {
+  const cases: [number, string, number, string?][] = [[15_900_000, "", 0], [16_100_000, "", 1, "16.10 MB exceeds ceiling 16 MB"], [19_900_000, "key", 0], [20_100_000, "key", 1, "20.10 MB exceeds ceiling 20 MB"]];
+  for (const [bytes, key, status, refusal] of cases) {
+    const checked = sizeCheck(1_000_000, 1, bytes, key);
+    assert.equal(checked.status, status, checked.stdout + checked.stderr);
+    if (refusal) assert.ok(checked.stderr.includes(`Tauri shell size ${refusal}`), checked.stderr);
+  }
 });
 
 test("the Linux installed size is reported and does not fail the check", () => {

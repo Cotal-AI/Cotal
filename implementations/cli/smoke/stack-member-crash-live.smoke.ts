@@ -447,7 +447,7 @@ try {
   // With that process gone, the running manager and a service the user added are what the broker's
   // stop would cut off. The stop refuses naming each exact stop, and its dry run warns with the same
   // refusal. Bare `down` refuses beside that service, so the Next names its stop before bare `down`.
-  writeFileSync(join(base, "idle.json"), JSON.stringify({ schemaVersion: 1, space: "crash", launch: { type: "process", executable: process.execPath, args: ["-e", "setTimeout(() => {}, 600000)"], cwd: root }, readiness: { type: "process", timeoutMs: 10000 } }));
+  writeFileSync(join(base, "idle.json"), JSON.stringify({ schemaVersion: 1, space: "crash", launch: { type: "process", executable: "/bin/sleep", args: ["600"], cwd: root }, readiness: { type: "process", timeoutMs: 10000 } }));
   const idleAdded = cli("service", "add", "idle", "--file", join(base, "idle.json"), "--space", "crash", "--json");
   const idle = (doc(cli("service", "start", "idle", "--space", "crash", "--json"))?.result as { instanceId?: string } | undefined)?.instanceId;
   check("rig: a service the user added runs beside the manager", idleAdded.status === 0 && typeof idle === "string", idleAdded.out);

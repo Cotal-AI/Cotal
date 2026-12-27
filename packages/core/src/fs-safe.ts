@@ -19,11 +19,15 @@ export function ensureDirNoSymlink(parent: string, ...segments: string[]): strin
     try {
       st = lstatSync(dir);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      try {
         mkdirSync(dir, { mode: 0o700 });
         continue;
+      } catch (made) {
+        // Another process made it since the look above, so it is checked like any other.
+        if ((made as NodeJS.ErrnoException).code !== "EEXIST") throw made;
+        st = lstatSync(dir);
       }
-      throw e;
     }
     if (st.isSymbolicLink()) throw new Error(`refusing to write under "${dir}": it is a symlink`);
     if (!st.isDirectory()) throw new Error(`refusing to write under "${dir}": not a directory`);

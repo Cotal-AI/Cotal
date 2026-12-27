@@ -304,21 +304,26 @@ fn the_resolve_command_asks_only_for_the_administrator_install_and_takes_no_argu
     assert!(crate::linux_update_decide::prompts("admin-install"), "the administrator install always asks for an administrator");
 }
 
-/// Where Tauri decides who may call an app command: tauri 2.12.5, crates/tauri/src/webview/mod.rs:2051-2080 (on_message). With
-/// no app ACL manifest (this app has none: build.rs calls tauri_build::build()), an app command is checked against the
-/// capabilities only for a non-local origin, so any local page in any window may call it and a remote origin may not unless a
-/// capability grants `remote`. app_update_resolve is therefore reachable only from the app's own local window, as long as
-/// every fact below holds. Whoever moves Tauri, or changes one of these, re-reads that rule first.
-const ACL_RULE: &str = "tauri 2.12.5 crates/tauri/src/webview/mod.rs:2051-2080 (on_message: app commands are checked against the capabilities only for a non-local origin, when the app has no ACL manifest); re-read it before changing this";
+/// Where Tauri decides who may call an app command: tauri 2.12.5, crates/tauri/src/webview/mod.rs:2051-2080 (on_message). The
+/// file in `permissions` gives the app an ACL manifest, so every app command is checked against the capabilities, and it runs
+/// only in a window that one of them grants it to. The app's commands are therefore reachable only from its own local window,
+/// as long as every fact below holds. Whoever moves Tauri, or changes one of these, re-reads that rule first.
+const ACL_RULE: &str = "tauri 2.12.5 crates/tauri/src/webview/mod.rs:2051-2080 (on_message: with an app ACL manifest, an app command runs only in a window that a capability grants it to); re-read it before changing this";
+
+/// The file names in a folder of the crate.
+fn file_names(folder: &std::path::Path) -> Vec<String> {
+    fs::read_dir(folder).expect("the folder").map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
+}
 
 #[test]
-fn the_resolve_command_is_reachable_only_from_the_apps_own_local_window() {
+fn every_app_command_is_granted_to_the_apps_own_local_window_alone() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     // A Windows checkout has CRLF line endings.
     let lock = fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock").replace("\r\n", "\n");
     let tauri = lock.split("\n[[package]]\n").find(|entry| entry.starts_with("name = \"tauri\"\n")).expect("tauri in Cargo.lock");
     assert!(tauri.contains("\nversion = \"2.12.5\"\n"), "the Tauri version moved: {ACL_RULE}");
-    assert!(include_str!("../build.rs").contains("tauri_build::build()"), "the app gained an ACL manifest, which changes the rule: {ACL_RULE}");
+    // Plain build() takes the app's permissions from the `permissions` folder.
+    assert!(include_str!("../build.rs").contains("tauri_build::build()"), "the build reads permissions another way: {ACL_RULE}");
 
     let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
     let windows = config["app"]["windows"].as_array().expect("app.windows");
@@ -337,11 +342,12 @@ fn the_resolve_command_is_reachable_only_from_the_apps_own_local_window() {
     assert!(directives.contains(&"default-src 'self'"), "the CSP keeps default-src 'self': {ACL_RULE}");
     assert!(config["app"]["security"].get("capabilities").is_none(), "no inline capability: {ACL_RULE}");
 
-    for entry in fs::read_dir(root.join("capabilities")).expect("the capabilities folder") {
-        let path = entry.unwrap().path();
-        let capability: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).expect("a capability file is JSON");
-        assert!(capability.get("remote").is_none(), "{} grants a remote origin: {ACL_RULE}", path.display());
-    }
+    assert_eq!(file_names(&root.join("capabilities")), ["default.json"], "one capability: {ACL_RULE}");
+    let capability: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+    assert!(capability.get("remote").is_none() && capability.get("webviews").is_none(), "it grants a remote origin or a webview: {ACL_RULE}");
+    assert_eq!(capability["windows"], serde_json::json!(["main"]), "it is for main alone: {ACL_RULE}");
+    let grants = capability["permissions"].as_array().expect("permissions");
+    assert!(grants.contains(&serde_json::json!("main-window-commands")), "it grants the app's commands: {ACL_RULE}");
 
     let mut sources = Vec::new();
     for entry in fs::read_dir(root.join("src")).expect("src") {
@@ -358,5 +364,13 @@ fn the_resolve_command_is_reachable_only_from_the_apps_own_local_window() {
     let app = include_str!("app.rs");
     let handler = &app[app.find("tauri::generate_handler![").expect("generate_handler")..];
     let handler = &handler[..handler.find("])").expect("the handler list ends")];
-    assert!(handler.contains("crate::updater::app_update_resolve,"), "app_update_resolve is registered in generate_handler: {ACL_RULE}");
+    let mut registered: Vec<&str> = handler["tauri::generate_handler![".len()..].split(',').filter_map(|path| path.trim().rsplit("::").next()).filter(|name| !name.is_empty()).collect();
+    registered.sort();
+    assert_eq!(file_names(&root.join("permissions")), ["main-window.toml"], "one permission file: {ACL_RULE}");
+    let permission = include_str!("../permissions/main-window.toml");
+    assert_eq!(permission.matches("[[permission]]").count(), 1, "one permission: {ACL_RULE}");
+    let listed = permission.split("commands.allow = [").nth(1).and_then(|rest| rest.split(']').next()).expect("the command list");
+    let listed: Vec<&str> = listed.split(',').map(|name| name.trim().trim_matches('"')).filter(|name| !name.is_empty()).collect();
+    assert!(registered.contains(&"app_update_resolve") && registered.len() > 20, "the handler list was read: {registered:?}");
+    assert_eq!(listed, registered, "permissions/main-window.toml lists the registered commands in order, no more and no fewer");
 }

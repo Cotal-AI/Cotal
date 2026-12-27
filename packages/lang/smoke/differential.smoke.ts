@@ -648,6 +648,19 @@ log("rounds", rounds, r.status);`,
     'const a = await spawn("one"); const c = channel("t"); log(message(c), idle(a), down(a), replied(a));',
     {},
   ],
+  // Each of them is a function a scope can call, as any other value of the free table is.
+  [
+    "a pure primitive or an event constructor as the function of a scope",
+    `const a = await spawn("one"); const c = channel("t");
+log(await fanOut(["x", "y"], channel, { name: "channels", key: (x) => x }));
+log(await fanOut([a], replied, { name: "replies", key: (m) => m.agent }), await fanOut([a], down, { name: "downs", key: (m) => m.agent }));
+log(await fanOut([c], idle, { name: "idles", key: (x) => x.channel }), await fanOut([c], message, { name: "messages", key: (x) => x.channel }));
+const both = await parallel({ here: run, there: run }, { name: "runs" });
+const first = await race({ only: run }, { name: "first" });
+log(both.here.id === both.there.id, first.index, first.value.id === both.here.id);`,
+    {},
+  ],
+  ["refusals: an event constructor over a value that is no agent", 'await fanOut(["x", 5], replied, { name: "f", key: (x) => `${x}` });', {}, "L3050"],
   // A RECORD HAS NO PROTOTYPE TO REACH, so these three are undefined rather than refused - measured,
   // because the cell that assumed a refusal here was the one a mutation walked straight past.
   ["a record has no prototype to reach", "const o = { a: 1 }; log(o.constructor, o.toString, o.__proto__);", {}],

@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -22,7 +23,8 @@ import {
 } from "@cotal-ai/core";
 import { codexConnector } from "@cotal-ai/connector-codex";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
-import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
+import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, OFFICIAL_CONNECTORS, readSeatCheckpoint, seatCheckpointDir, setFullAccess } from "@cotal-ai/workspace";
+import { changeSeatSkills, prepareSeatSkills, seatSkillsDir } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
 // is a dev-only smoke import from source, the same way attach.smoke.ts reads the CLI's ws client.
@@ -32,7 +34,7 @@ import { restoreSeatCheckpoints } from "../../cli/src/lib/seat-restore.js";
 import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js";
 import { resolveUpMaxAgents } from "../../cli/src/commands/up-args.js";
 import { Manager, type ManagerResumeIdentity, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
-import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatReference, seatRecordPath } from "../src/resume.js";
+import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatReference, seatRecordPath, writeSeatRecord } from "../src/resume.js";
 
 let failures = 0;
 function check(label: string, condition: boolean, extra?: unknown): void {
@@ -199,6 +201,7 @@ function managerWith(
       card: { id: a.userOwner ? a.id : principalKey(DEV_OWNER, a.id).key, name: a.displayName ?? a.name },
       lifecycleUid: a.lifecycleUid,
       status: "idle",
+      ts: Date.now(),
     })),
     waitForPresenceSnapshot: async () => {},
     // The CHAT stream frontier this fake mesh has reached, for the preservation cut to record as
@@ -254,7 +257,7 @@ const control = async (manager: Manager, _tier: string, op: string, args: Record
 // A deterministic valid incarnation uid ([a-z0-9]{26,32}) per agent, so preserved inventory carries
 // the exact value a real ManagedAgent would (spawn mints it, resume recovers it) and the smoke can
 // assert it threads inventory -> LaunchOpts unchanged.
-const uidFor = (name: string): string => (name.replace(/[^a-z0-9]/g, "") + "0".repeat(26)).slice(0, 26);
+const uidFor = (name: string): string => (name.replace(/[^a-z0-9]/g, "") + "z" + "0".repeat(26)).slice(0, 26);
 
 function managed(name: string, id: string, handle: AgentHandle, source: "manifest" | "persona" = "manifest") {
   return {
@@ -291,6 +294,7 @@ const resetCapturedLaunch = () => { capturedLaunch = undefined; };
 const connector: Connector = {
   kind: "connector",
   name: "preserve-connector",
+  staticManagerInstanceRoutes: true,
   supportsModes: true,
   fixedOptions: ["approval-policy", "sandbox"],
   buildLaunch: (opts) => {
@@ -352,7 +356,9 @@ registry.register(preserveAuth as unknown as AuthProvider);
   const manager = managerWith((name) => fakeHandle(name));
   const handle = fakeHandle("worker");
   const map = (manager as unknown as { agents: Map<string, unknown> }).agents;
-  map.set("worker", managed("worker", "open_principal_1", handle));
+  const baseRetained = managed("worker", "open_principal_1", handle);
+  const retained = { ...baseRetained, launch: { ...baseRetained.launch, staticManagerInstanceRoutes: true as const } };
+  map.set("worker", retained);
   let deprovisions = 0;
   (manager as unknown as {
     retirement: {
@@ -388,6 +394,8 @@ registry.register(preserveAuth as unknown as AuthProvider);
     result.inventory.agents.length === 1 && result.inventory.agents.every((entry) => !Object.hasOwn(entry, "agentUid")));
   check("inventory records the exact same principal", result.inventory.agents[0]?.identity.mode === "open" && result.inventory.agents[0].identity.id === "open_principal_1", result.inventory.agents[0]);
   check("inventory records effective connector/runtime/cwd references", result.inventory.agents[0]?.launch.connector === "preserve-connector" && result.inventory.agents[0]?.launch.runtime === "fake" && result.inventory.agents[0]?.launch.cwd === root, result.inventory.agents[0]?.launch);
+  check("inventory records the connector build's static Manager instance-route support",
+    result.inventory.agents[0]?.launch.staticManagerInstanceRoutes === true, result.inventory.agents[0]?.launch);
   check("inventory preserves .cotal/run dependencies", result.inventory.agents[0]?.dependencies.includes(join(runDir, "r1.json")) === true && result.inventory.agents[0]?.dependencies.includes(runPersonaPath) === true, result.inventory.agents[0]?.dependencies);
   check("inventory excludes seed and control token values", !json.includes("TOP-SECRET-SEED") && !json.includes("TOP-SECRET-CONTROL"), json);
   check("inventory records the chat frontier as the seat's backfill floor", result.inventory.agents[0]?.backfillFloor === 4242, result.inventory.agents[0]?.backfillFloor);
@@ -617,6 +625,34 @@ let openInventory: ManagerResumeAgent;
 }
 
 {
+  const entry: ManagerResumeAgent = {
+    ...openInventory, name: "retained_skills", identity: { mode: "open", id: "retained_skills", lifecycleUid: uidFor("retained_skills") },
+  };
+  const seat = { workspaceRoot: root, lifecycleUid: entry.identity.lifecycleUid, agent: entry.name, space: entry.space, choice: { skills: ["general-skills", "coding-skills"] } };
+  const before = prepareSeatSkills(seat);
+  const dir = before.dir!;
+  const file = join(dir, "selection.json");
+  const manager = managerWith((name) => fakeHandle(name));
+  const checkBefore = readFileSync(file, "utf8");
+  const preflight = await manager["resumePreservedAgent"](entry, true);
+  check("checking a retained launch writes nothing to its selection", preflight.ok && readFileSync(file, "utf8") === checkBefore, preflight);
+  const changed = changeSeatSkills(dir, before.view.revision, { remove: [{ package: "general-skills" }] });
+  check("skills can be removed while a preserved agent is stopped", changed.ok, changed);
+  resetCapturedLaunch();
+  const resumed = await manager.resumePreserved(inventoryOf(entry));
+  check("the batch relaunch uses the stored selection, including removals made while stopped",
+    resumed.ok && capturedLaunch?.skills?.dir === dir && capturedLaunch.skills.view.skills.length > 0 && capturedLaunch.skills.view.skills.every((skill) => skill.package === "coding-skills"), resumed);
+
+  const damaged: ManagerResumeAgent = { ...entry, name: "damaged_skills", identity: { mode: "open", id: "damaged_skills", lifecycleUid: uidFor("damaged_skills") } };
+  prepareSeatSkills({ ...seat, agent: damaged.name, lifecycleUid: damaged.identity.lifecycleUid });
+  const damagedFile = join(seatSkillsDir(root, damaged.identity.lifecycleUid), "selection.json");
+  writeFileSync(damagedFile, '{"selection":null}');
+  resetCapturedLaunch();
+  const refused = await managerWith((name) => fakeHandle(name)).resumePreserved(inventoryOf(damaged));
+  check("a damaged selection refuses the retained agent by name before it starts", !refused.ok && capturedLaunch === undefined && JSON.stringify(refused).includes("damaged_skills") && JSON.stringify(refused).includes("selection.json"), refused);
+}
+
+{
   const attemptId = "resume-held-seat";
   const started: string[] = [];
   const manager = managerWith((name) => { started.push(name); return fakeHandle(name); }, { resumeAttemptId: attemptId });
@@ -829,6 +865,155 @@ let openInventory: ManagerResumeAgent;
     JSON.stringify({ started, result }));
 }
 
+// The Claude desktop app replaces its own copy of Claude Code when it updates. Where no `claude` is installed, agents run that copy, so
+// each seat of a batch runs the one that is there when it launches, not the one that was there at preflight.
+{
+  const kept = Object.fromEntries(["HOME", "LOCALAPPDATA", "XDG_CONFIG_HOME", "PATH"].map((name) => [name, process.env[name]]));
+  const home = join(root, "claude-app-home"), store = join(process.platform === "win32" ? join(home, "Claude-Data")
+    : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(home, "Claude"), "claude-code");
+  const copy = (version: string): string => {
+    const folder = join(store, version, "0123456789ab");
+    const program = join(folder, ...(process.platform === "win32" ? ["claude.exe"] : process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
+    mkdirSync(dirname(program), { recursive: true });
+    writeFileSync(program, "", { mode: 0o700 });
+    writeFileSync(join(folder, ".verified"), "");
+    return program;
+  };
+  const claude: Connector = { kind: "connector", name: "claude", requires: ["claude"], buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.claude ?? "none", args: [] }) };
+  registry.register(claude);
+  try {
+    Object.assign(process.env, { HOME: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home, PATH: join(home, "bin") });
+    const first = copy("2.1.340"), ran: string[] = [];
+    let second = "";
+    const manager = managerWith((name, spec) => {
+      ran.push(spec.command);
+      if (name === "copy_first") { rmSync(join(store, "2.1.340"), { recursive: true }); second = copy("2.1.341"); }
+      return fakeHandle(name);
+    });
+    const { connectorInventory: inventory } = manager as unknown as { connectorInventory: {
+      connectorStatuses: unknown[]; connectorRequirements: Map<string, unknown>; pinnedBinaries: Map<string, unknown>;
+    } };
+    // What boot leaves for a connector whose program only the app brings: a row with that program, and no pin.
+    inventory.connectorRequirements.set("claude", { requires: ["claude"], needsClaudeWake: false, pkg: OFFICIAL_CONNECTORS.claude });
+    inventory.pinnedBinaries.set("claude", {});
+    inventory.connectorStatuses = [{ agent: "claude", state: "available", binaries: { claude: first }, eventPlane: false, prompts: false, askPermissions: false, reasoningEvents: false }];
+    const entry = (name: string): ManagerResumeAgent => ({
+      ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) }, launch: { ...openInventory.launch, connector: "claude" },
+    });
+    const result = await manager.resumePreserved(inventoryOf(entry("copy_first"), entry("copy_second")));
+    check("a seat of a batch runs the Claude app's new copy when the app replaced it while an earlier seat started",
+      result.ok && second !== "" && ran.join() === [first, second].join(), { ran, result });
+  } finally {
+    registry.unregister("connector", "claude");
+    for (const [name, value] of Object.entries(kept)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
+}
+
+// Nobody asks for a resume, so an agent that needs Full access comes back only where this computer allows
+// it. A cut that could not bring it back is refused before it stops anything. What the agent needs is read
+// from its own source, because an agent taken over from an earlier manager holds no record of its launch.
+{
+  const previous = process.env.COTAL_HOME, sandbox = mkdtempSync(join(tmpdir(), "cotal-preserve-full-"));
+  process.env.COTAL_HOME = sandbox;
+  try {
+    const given: unknown[] = [];
+    const full: Connector = {
+      kind: "connector", name: "preserve-full", needsFullAccess: (opts) => opts.launchOptions?.["permission-mode"] === "bypassPermissions",
+      buildLaunch: (opts) => { given.push(opts.fullAccess); return { command: "true", args: [] }; },
+    };
+    registry.register(full);
+    const personaIn = (file: string, mode: string): string => {
+      const path = join(root, "personas", file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `---\nname: worker\nlaunchOptions:\n  permission-mode: ${mode}\n---\nworker persona\n`);
+      return path;
+    };
+    const fullPersona = personaIn("full.md", "bypassPermissions"), askPersona = personaIn("full-asks.md", "default");
+    const runFile = join(runDir, "full.json"), runPersona = join(runDir, "full", "agents", "worker.md");
+    mkdirSync(dirname(runPersona), { recursive: true });
+    writeFileSync(runPersona, "---\nname: worker\n---\nworker persona\n");
+    const manifestOf = (mode: string) => {
+      writeFileSync(runFile, JSON.stringify({
+        apiVersion: "cotal-launch/v1", space: "preserve-smoke", runId: "full",
+        agents: [{ name: "worker", agent: "preserve-full", subscribe: ["general"], allowSubscribe: ["general"], allowPublish: [], hash: "full123", launchOptions: { "permission-mode": mode } }],
+      }));
+      return { kind: "manifest", runId: "full", requested: "worker", hash: "full123", configPath: runPersona, configSha256: digest(runPersona), manifestSha256: digest(runFile) };
+    };
+    const personaOf = (configPath: string) => ({ kind: "persona", ref: "worker", configPath, configSha256: digest(configPath) });
+    const cut = async (source: object, extra: object = {}) => {
+      const manager = managerWith((name) => fakeHandle(name)), handle = fakeHandle("worker"), seat = managed("worker", "open_principal_full", handle, "persona");
+      (manager as unknown as { agents: Map<string, unknown> }).agents.set("worker", { ...seat, agent: "preserve-full", launch: { ...seat.launch, source }, ...extra });
+      const plan = await manager.preparePreservation("full-cut");
+      manager.abortPreservation("full-cut");
+      return { ok: plan.ok, stops: handle.stops, said: plan.failures.map(({ name, error }) => `${name}: ${error}`) };
+    };
+    // The person takes the yes back once the plan is made. The cut is finished all the same, also by a repeat of it.
+    const taken = async (choice: "never" | "undecided", repeat: boolean) => {
+      const manager = managerWith((name) => fakeHandle(name)), handle = fakeHandle("worker"), seat = managed("worker", "open_principal_full", handle, "persona");
+      (manager as unknown as { agents: Map<string, unknown> }).agents.set("worker", { ...seat, agent: "preserve-full", launch: { ...seat.launch, source: personaOf(fullPersona) } });
+      setFullAccess("allowed");
+      const plan = await manager.preparePreservation("full-taken");
+      setFullAccess(choice);
+      const again = repeat ? await manager.preparePreservation("full-taken") : plan;
+      const done = await manager.commitPreservation("full-taken");
+      return { planned: plan.ok, again: again.ok && again.inventory === plan.inventory, ok: done.ok, state: done.state, stops: handle.stops, inventory: done.inventory };
+    };
+    const back = async (inventory: ManagerResumeInventory) => {
+      const started: string[] = [];
+      const result = await managerWith((name) => { started.push(name); return fakeHandle(name); }).resumePreserved(inventory);
+      return { ok: result.ok, started: started.join(), said: JSON.stringify(result.agents) };
+    };
+    const refusedCut = (plan: Awaited<ReturnType<typeof cut>>): boolean => !plan.ok && plan.stops === 0 && plan.said.length === 1 && /^worker: it needs Full access.*cotal host full-access allow/.test(plan.said[0]!);
+    const byPersona = await cut(personaOf(fullPersona)), byManifest = await cut(manifestOf("bypassPermissions"));
+    check("where nobody allowed Full access, a cut that holds such an agent is refused before it stops anything, and names the command", refusedCut(byPersona), byPersona);
+    check("and so is one whose manifest names Full access", refusedCut(byManifest), byManifest);
+    const asking = [await cut(personaOf(askPersona)), await cut(manifestOf("default"))];
+    check("control: the same cuts go ahead for an agent that asks", asking.every(({ ok }) => ok), asking);
+    const once = await cut(personaOf(fullPersona), { once: true });
+    check("an agent that no later manager starts again is refused for that reason alone", !once.ok && once.said.length === 1 && /a once seat runs its one task/.test(once.said[0]!), once);
+    setFullAccess("allowed");
+    const permitted = [await cut(personaOf(fullPersona)), await cut(manifestOf("bypassPermissions"))];
+    check("and they go ahead with Full access where it is allowed", permitted.every(({ ok }) => ok), permitted);
+    const strange = [await cut({ ...manifestOf("default"), hash: "other" }), await cut(personaOf(askPersona), { agent: "preserve-unknown" })];
+    setFullAccess("undecided");
+    const unread = [await cut({ ...manifestOf("default"), hash: "other" }), await cut(personaOf(askPersona), { agent: "preserve-unknown" })];
+    check("a cut that holds an agent whose need can't be read is refused where nobody allowed it", unread.every((plan) => !plan.ok && plan.stops === 0 && plan.said.length === 1 && /^worker: the Manager can't tell whether it needs Full access/.test(plan.said[0]!)), unread);
+    check("control: where it is allowed, that is no reason", strange.every(({ ok }) => ok), strange);
+    for (const [choice, repeat] of [["never", false], ["undecided", true]] as const) {
+      const late = await taken(choice, repeat);
+      check(`a cut planned while it was allowed is finished after the choice became ${choice}${repeat ? ", though its plan is asked for again" : ""}`, late.planned && late.again && late.ok && late.state === "preserved" && late.stops === 1, late);
+      const held = await back(late.inventory);
+      check("…the agent it kept doesn't start again", !held.ok && held.started === "" && /Full access/.test(held.said), held);
+      setFullAccess("allowed");
+      const freed = await back(late.inventory);
+      check("…and starts once it is allowed again", freed.ok && freed.started === "worker", freed);
+    }
+    const entry = (name: string): ManagerResumeAgent => ({
+      ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) },
+      launch: { ...openInventory.launch, connector: "preserve-full", source: { kind: "persona", ref: "worker", configPath: fullPersona, configSha256: digest(fullPersona) } },
+      dependencies: [fullPersona],
+    });
+    const resume = async (onStart?: () => void) => {
+      const started: string[] = [];
+      given.length = 0;
+      const result = await managerWith((name) => { started.push(name); onStart?.(); return fakeHandle(name); }).resumePreserved(inventoryOf(entry("full_first"), entry("full_second")));
+      return { ok: result.ok, started: started.join(), given: given.join(), said: JSON.stringify(result.agents) };
+    };
+    const allowed = await resume();
+    check("a resume starts each such agent with the decision of that moment", allowed.ok && allowed.started === "full_first,full_second" && allowed.given === "true,true", allowed);
+    setFullAccess("undecided");
+    const undecided = await resume();
+    check("where nobody allowed it, a resume starts none of the batch", !undecided.ok && undecided.started === "" && undecided.given === "" && /Nobody has allowed Full access/.test(undecided.said), undecided);
+    setFullAccess("allowed");
+    const changed = await resume(() => setFullAccess("never"));
+    check("a Never that arrives during a resume stops the agents that did not start yet", !changed.ok && changed.started === "full_first" && changed.given === "true" && /set to Never/.test(changed.said), changed);
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previous;
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+}
+
 // Use Codex's real launch builder and pointer path. The smoke runtime stands in for the host at the
 // spawn boundary and writes the new proof only after receiving the real, materialized launch spec.
 {
@@ -887,6 +1072,56 @@ let openInventory: ManagerResumeAgent;
   } finally {
     server?.close();
     discardLaunchArtifacts(actualSpec?.artifacts);
+  }
+}
+
+// The batch's launches come from a cache and don't ask `launchUnavailable` again. Codex's own launch
+// asks what it asked: here Windows allows its sign-in link while the batch is checked, and refuses it at the launch.
+{
+  const codexHome = join(root, "linked-codex-home"), platform = process.platform, spawnSync = childProcess.spawnSync;
+  const saved = { CODEX_HOME: process.env.CODEX_HOME, SystemRoot: process.env.SystemRoot };
+  mkdirSync(codexHome);
+  writeFileSync(join(codexHome, "auth.json"), "{}");
+  const put = (target: object, key: string, value: unknown) => {
+    Object.defineProperty(target, key, { value, configurable: true, enumerable: true, writable: true });
+    syncBuiltinESMExports();
+  };
+  const calls: string[] = [];
+  const onWindows = <T>(developerMode: "on" | "off", body: () => T): T => {
+    put(process, "platform", "win32");
+    put(childProcess, "spawnSync", (program: string) => ({ status: 0, stdout: program.endsWith("whoami.exe")
+      ? '"SeChangeNotifyPrivilege","","Enabled"\r\n'
+      : `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock\r\n    AllowDevelopmentWithoutDevLicense    REG_DWORD    ${developerMode === "on" ? "0x1" : "0x0"}\r\n` }));
+    try { return body(); }
+    finally { put(process, "platform", platform); put(childProcess, "spawnSync", spawnSync); }
+  };
+  const codex: Connector = { ...codexConnector, name: "preserve-codex-link", requires: [],
+    launchUnavailable: (opts) => { calls.push("asked"); return onWindows("on", () => codexConnector.launchUnavailable!(opts)); },
+    buildLaunch: (opts) => {
+      calls.push(opts.validateOnly ? "checked" : "launched");
+      return onWindows(opts.validateOnly ? "on" : "off", () => codexConnector.buildLaunch(opts));
+    } };
+  registry.register(codex);
+  const name = "linked_codex", lifecycleUid = uidFor(name);
+  const { sessionStatePath, artifacts } = codexConnector.buildLaunch({ space: openInventory.space, name, lifecycleUid, workspaceRoot: root, events: false });
+  discardLaunchArtifacts(artifacts);
+  const pointer = `${JSON.stringify({ version: 1, sessionId: "01999999-9999-7999-8999-000000000124", status: "quit" })}\n`;
+  mkdirSync(dirname(sessionStatePath!), { recursive: true });
+  writeFileSync(sessionStatePath!, pointer);
+  process.env.CODEX_HOME = codexHome;
+  process.env.SystemRoot = "C:\\Windows";
+  let spawns = 0;
+  const manager = managerWith((seat) => { spawns++; return fakeHandle(seat); });
+  try {
+    const result = await manager.resumePreserved(inventoryOf({ ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid },
+      launch: { ...openInventory.launch, connector: codex.name, sessionStatePath } }));
+    const error = result.agents[0]?.reply.error ?? result.error;
+    check("a resume that passed the batch is refused at its launch when Codex's sign-in can't be linked there",
+      !result.ok && spawns === 0 && error?.startsWith("Codex agents can't run on this computer yet.") === true, JSON.stringify({ spawns, result }));
+    check("the batch asked once and was allowed, and its launch came without another question", calls.join() === "asked,checked,launched", calls.join());
+    check("and the record of its conversation stays as it was", readFileSync(sessionStatePath!, "utf8") === pointer);
+  } finally {
+    for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
 }
 
@@ -1449,6 +1684,143 @@ let openInventory: ManagerResumeAgent;
   check("commit refuses a wrong-incarnation presence under the reused alias", !commit.ok && /is not exactly present/.test(commit.error ?? ""), commit.error);
 }
 
+// The startup sweep brings back the seats a crashed manager left, one after another. A cut asked for during
+// it waits for every one of them before it closes the fence, so none is retired for the cut.
+{
+  const auth = await createSpaceAuth("preserve-smoke");
+  const instanceId = "m".repeat(26), credsDir = agentCredsDir(root, "preserve-smoke");
+  mkdirSync(credsDir, { recursive: true });
+  const seats = await Promise.all(["crashed-one", "crashed-two"].map(async (name) => {
+    const identity = newIdentity(), lifecycleUid = uidFor(identity.id), path = join(credsDir, `${name}.creds`);
+    writeFileSync(path, await mintCreds(auth, identity, "agent", { lifecycleUid }), { mode: 0o600 });
+    const [base] = retainedSeatInventory("preserve-smoke", root, lifecycleUid, { configPath: personaPath, configSha256: digest(personaPath) }).agents;
+    const agent: ManagerResumeAgent = { ...base!, name, dependencies: [personaPath], identity: { mode: "static", id: identity.id, lifecycleUid, credential: { kind: "file", path, sha256: digest(path) } } };
+    return { name, agent, row: { owner: DEV_OWNER, alias: name, actor: identity.id, lifecycleUid, phase: "active", credentialIds: [], managerInstance: "crashed", ownerInstanceId: instanceId, runtime: { kind: "fake", id: name } } };
+  }));
+  /** A manager whose sweep finds both seats. `pause` runs where a test wants the sweep to wait, and the
+   *  process of `dead` ends as soon as it starts. */
+  const recovering = (pause: { read?: () => Promise<void>; reap?: () => Promise<void>; spawn?: () => Promise<void> }, dead?: string) => {
+    const handles = new Map<string, FakeHandle>(), retired: string[] = [];
+    for (const { agent } of seats) writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [], agent, supervise: { restarts: 3, windowMs: 60_000 } });
+    const manager = managerWith((async (name: string) => {
+      await pause.spawn?.();
+      const handle = fakeHandle(name);
+      handles.set(name, handle);
+      if (name === dead) handle.stop();
+      return handle;
+    }) as unknown as () => AgentHandle);
+    const inner = manager as unknown as {
+      auth: unknown; managerInstanceId: string; runtime: { reapWork?: () => Promise<void> };
+      withProvisioner: (read: (prov: { chatFrontier: () => Promise<number> }) => Promise<unknown>) => Promise<unknown>;
+      staticLifecycle: { readSlotRows: () => Promise<unknown[]>; attemptStaticReconcile: (key: string, item: unknown, row: { alias: string }) => Promise<{ succeeded: boolean }>; reconcileStaticLifecycles: () => Promise<void> };
+    };
+    inner.auth = auth;
+    inner.managerInstanceId = instanceId;
+    inner.runtime.reapWork = async () => { await pause.reap?.(); };
+    inner.withProvisioner = (read) => read({ chatFrontier: async () => 4242 });
+    inner.staticLifecycle.readSlotRows = async () => { await pause.read?.(); return seats.map(({ row }) => row); };
+    inner.staticLifecycle.attemptStaticReconcile = async (_key, _item, row) => { retired.push(row.alias); return { succeeded: true }; };
+    return { manager, handles, retired, sweep: () => inner.staticLifecycle.reconcileStaticLifecycles() };
+  };
+  const gate = () => {
+    let open!: () => void, arrived!: () => void;
+    const opened = new Promise<void>((resolve) => { open = resolve; }), reached = new Promise<void>((resolve) => { arrived = resolve; });
+    return { open, reached, wait: () => { arrived(); return opened; } };
+  };
+  const recordKept = (name: string) => existsSync(seatRecordPath(root, "preserve-smoke", name));
+
+  for (const [where, at] of [["the seats are being looked up", "read"], ["the first seat's old work is being ended", "reap"], ["the first seat's process is starting", "spawn"]] as const) {
+    const held = gate(), { manager, handles, retired, sweep } = recovering({ [at]: held.wait });
+    const sweeping = sweep();
+    await held.reached;
+    const preserving = manager.preserveState({ attemptId: `recovering-${at}`, persistInventory: async () => {} });
+    let settled = false;
+    void preserving.then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    check(`a cut waits for the startup recovery while ${where}`, !settled);
+    held.open();
+    await sweeping;
+    const result = await preserving, recorded = result.inventory.agents.map((agent) => agent.name);
+    check("...then records and stops both seats, and retires neither", result.ok && retired.length === 0 && isDeepStrictEqual(recorded, seats.map(({ name }) => name)) &&
+      seats.every(({ name }) => handles.get(name)?.stops === 1 && recordKept(name)), { state: result.state, recorded, retired, stops: seats.map(({ name }) => handles.get(name)?.stops), kept: seats.map(({ name }) => recordKept(name)) });
+  }
+
+  {
+    const held = gate(), { manager, retired, sweep } = recovering({ spawn: held.wait }, "crashed-one");
+    const sweeping = sweep();
+    await held.reached;
+    const preserving = manager.preserveState({ attemptId: "recovering-dead", persistInventory: async () => {} });
+    held.open();
+    await sweeping;
+    const result = await preserving, recorded = result.inventory.agents.map((agent) => agent.name);
+    check("a seat that ends while it starts is retired as without a cut, and the cut records the other one", result.ok && isDeepStrictEqual(retired, ["crashed-one"]) && isDeepStrictEqual(recorded, ["crashed-two"]), { state: result.state, recorded, retired });
+  }
+  {
+    const held = gate(), { manager, handles, retired, sweep } = recovering({ reap: held.wait });
+    const sweeping = sweep();
+    await held.reached;
+    const preparing = manager.preparePreservation("recovering-given-up").then(() => "prepared", (error: Error) => error.message);
+    manager.abortPreservation("recovering-given-up");
+    held.open();
+    await sweeping;
+    const outcome = await preparing, admitted = (manager as unknown as { beginLifecycle: () => (() => void) | undefined }).beginLifecycle();
+    check("a cut given up while it waits never closes the fence, and both seats run on", /was abandoned/.test(outcome) && admitted !== undefined && retired.length === 0 && seats.every(({ name }) => handles.get(name)?.status() === "running"), { outcome, admitted: admitted !== undefined, retired });
+    admitted?.();
+  }
+  for (const [how, reason] of [["its lookup of the seats fails", "no answer"], ["the manager is stopped", "the manager is stopping"]] as const) {
+    const held = gate(), stops = reason !== "no answer";
+    const { manager, sweep } = recovering(stops ? { spawn: held.wait } : { read: async () => { await held.wait(); throw new Error(reason); } });
+    const sweeping = sweep().catch(() => {});
+    await held.reached;
+    const preparing = manager.preparePreservation("recovering-cut-short").then(() => "prepared", (error: Error) => error.message);
+    const stopping = stops ? manager.stop().catch(() => {}) : undefined;
+    held.open();
+    const outcome = await preparing, state = (manager as unknown as { maintenanceState: string }).maintenanceState;
+    check(`a cut is refused, with the fence open, when the startup recovery ends early because ${how}`, outcome.includes(`did not bring back every agent the previous one left (${reason})`) && state === "active", { outcome, state });
+    await Promise.all([sweeping, stopping]);
+  }
+  {
+    const first = gate(), second = gate();
+    let reads = 0;
+    const { manager, sweep } = recovering({ read: async () => { if (++reads > 1) return second.wait(); await first.wait(); throw new Error("no answer"); } });
+    const failing = sweep().catch(() => {});
+    await first.reached;
+    const sweeping = sweep();
+    await second.reached;
+    first.open();
+    await failing;
+    const preserving = manager.preserveState({ attemptId: "recovering-again", persistInventory: async () => {} });
+    let settled = false;
+    void preserving.then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const waited = !settled;
+    second.open();
+    await sweeping;
+    const recorded = (await preserving).inventory.agents.map((agent) => agent.name);
+    check("a cut waits for the later of two recoveries, also after the earlier one failed", waited && isDeepStrictEqual(recorded, seats.map(({ name }) => name)), { waited, recorded });
+  }
+  for (const end of ["complete", "cutShort"] as const) {
+    const { manager } = recovering({});
+    const inner = manager as unknown as { maintenanceState: string; staticLifecycle: { beginStartupRecovery: () => Record<typeof end, (reason?: unknown) => void> } };
+    inner.staticLifecycle.beginStartupRecovery()[end](new Error("no answer"));
+    const preparing = manager.preparePreservation(`recovered-${end}`), state = inner.maintenanceState;
+    check(`a cut right after the recovery ended (${end}) closes the fence at once`, state === "preserving", state);
+    await preparing;
+  }
+  {
+    const held = gate(), { manager, handles, retired, sweep } = recovering({ reap: held.wait });
+    const sweeping = sweep();
+    await held.reached;
+    const stopping = manager.stop().then(() => undefined, (error: Error) => error.message);
+    held.open();
+    await sweeping;
+    const failure = await stopping;
+    check("a manager that is stopped during the startup recovery leaves the seats it did not start to the next one", failure === undefined && handles.size === 0 && retired.length === 0 && seats.every(({ name }) => recordKept(name)),
+      { failure, started: [...handles.keys()], retired, kept: seats.map(({ name }) => recordKept(name)) });
+  }
+  for (const { name } of seats) rmSync(seatRecordPath(root, "preserve-smoke", name), { force: true });
+}
+
 // Static resume validates the credential's embedded nkey against inventory and never mints another.
 {
   const auth = await createSpaceAuth("preserve-smoke");
@@ -1467,15 +1839,21 @@ let openInventory: ManagerResumeAgent;
     ...openInventory,
     name: "static-worker",
     identity: { mode: "static", id: identity.id, lifecycleUid: uidFor(identity.id), credential: { kind: "file", path: credsPath, sha256: digest(credsPath) } },
-    launch: { ...openInventory.launch, source: { kind: "persona", ref: "worker", configPath: personaPath, configSha256: digest(personaPath) }, endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] },
+    launch: { ...openInventory.launch, staticManagerInstanceRoutes: true, source: { kind: "persona", ref: "worker", configPath: personaPath, configSha256: digest(personaPath) }, endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] },
     dependencies: [personaPath],
   };
   resetCapturedLaunch();
+  (manager as unknown as { managerInstanceId: string }).managerInstanceId = "m".repeat(26);
   const ok = await manager.resumePreserved(inventoryOf(entry));
   check("static resume hands the session the endpoint commands its record carries",
     JSON.stringify(capturedLaunch?.endpoints) === JSON.stringify([{ endpoint: "com.example.orders", commands: ["list"] }]), capturedLaunch?.endpoints);
   check("static resume accepts matching retained credential", ok.ok && capturedLaunch?.id === identity.id && capturedLaunch?.creds === credsPath, ok);
   check("static resume threads the recovered incarnation uid into launch", capturedLaunch?.lifecycleUid === uidFor(identity.id), capturedLaunch?.lifecycleUid);
+  check("static resume restores the recorded Manager instance route for the connector",
+    capturedLaunch?.managerInstanceId !== undefined, capturedLaunch?.managerInstanceId);
+  const resumedStatic = (manager as unknown as { agents: Map<string, { launch: { staticManagerInstanceRoutes?: true } }> }).agents.get("static-worker");
+  check("static resume keeps the recorded connector support with the managed lifecycle",
+    resumedStatic?.launch.staticManagerInstanceRoutes === true, resumedStatic?.launch);
 
   const mismatchManager = managerWith((name) => fakeHandle(name));
   (mismatchManager as unknown as { auth: unknown }).auth = auth;

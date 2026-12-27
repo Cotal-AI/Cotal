@@ -1,10 +1,4 @@
 {
-  "bin/smoke/verify-shard-inputs.sh": {
-    "home-path": {
-      "count": 2,
-      "reason": "CI runner home path fixtures"
-    }
-  },
   "claude-plugin/cotal/dist/mcp.cjs": {
     "home-path": {
       "count": 2,

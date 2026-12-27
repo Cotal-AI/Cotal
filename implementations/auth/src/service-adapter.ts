@@ -7,8 +7,7 @@ import {
   validateServiceStartupPath, type LocalProcess, type ServicePreset,
 } from "@cotal-ai/workspace";
 import { authServiceFlags } from "./daemon-flags.js";
-import { authServiceConfiguration } from "./service.js";
-import { runAuthService } from "./service-host.js";
+import { authServiceConfiguration } from "./service-config.js";
 
 const daemonOptions = authServiceFlags.filter((flag) => flag.name !== "space");
 const portOptions = new Set(["port", "exchange-public-port"]);
@@ -93,6 +92,7 @@ const nativeAuthServiceCommand: Command = {
     const values = nativeValues(target.space, target.server, args.values);
     const instanceId = serviceOperationId(args.values["service-instance"]), launchRequestId = serviceOperationId(args.values["launch-request"]), path = String(args.values["ready-file"]);
     validateServiceStartupPath(path, instanceId, launchRequestId);
+    const { runAuthService } = await import("./service-host.js");
     const release = claimServicePid({ root: target.root, space: target.space }, AUTH_PIDFILE);
     try {
       await runAuthService({ ...args, values }, undefined, {

@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
+import { npmProgram } from "@cotal-ai/connector-core";
 import { writePrivateRecord, type ResumeTranscriptLocator, type McpServerSpec } from "@cotal-ai/core";
 
 /** The project directory name a carried seat's transcripts live under (`CLAUDE_CODE_PROJECT_DIR_NAME`). */
@@ -104,7 +105,7 @@ function versionAtLeast(text: string): boolean {
  * `CLAUDE_CODE_PROJECT_DIR_NAME`, or a seat environment with no credential a fresh home can use.
  */
 export function refuseCarriedLaunch(binary: string, seatEnv: Record<string, string>): void {
-  const version = execFileSync(binary, ["--version"], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+  const version = execFileSync(npmProgram(binary, process.env), ["--version"], { encoding: "utf8", timeout: 10_000, windowsHide: true });
   if (!versionAtLeast(version))
     throw new Error(`claude connector: a carried resume needs Claude ${MIN_VERSION.join(".")} or later (CLAUDE_CODE_PROJECT_DIR_NAME); this host runs ${version.trim()}`);
   const provider = Object.keys(seatEnv).some((k) => k.startsWith("CLAUDE_CODE_USE_") && seatEnv[k] !== "" && seatEnv[k] !== "0");

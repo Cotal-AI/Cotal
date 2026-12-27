@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { Bucket, KvWatchInclude } from "@nats-io/kv/internal";
 import type { KV, KvEntry, KvWatchEntry } from "@nats-io/kv";
-import { DeliverPolicy, JetStreamApiError, type ConsumerAPI, type ConsumerInfo, type MsgRequest, type NextMsgRequest } from "@nats-io/jetstream";
-import type { NatsConnection } from "@nats-io/nats-core";
+import { AckPolicy, DeliverPolicy, JetStreamApiError, type ConsumerAPI, type ConsumerInfo, type MsgRequest, type NextMsgRequest } from "@nats-io/jetstream";
+import { ClosedConnectionError, type NatsConnection } from "@nats-io/nats-core";
 import { isPublishPermissionDenied, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { isConsumerNotFound } from "./jetstream-missing.js";
 
@@ -55,7 +56,9 @@ import { isConsumerNotFound } from "./jetstream-missing.js";
  *     principal as having no row, and a durable join was refused as "not provisioned".
  *   - COMPLETE means a delivered message reported nothing behind it. An idle heartbeat is NOT
  *     accepted as completion, unlike `history()`, whose "a heartbeat means we got all the keys"
- *     shortcut is how a stalled pass returns a short list wearing a clean end.
+ *     shortcut is how a stalled pass returns a short list wearing a clean end. When nothing arrives
+ *     for a while, the broker is asked: an entry can expire before it is delivered, and then no
+ *     message reports that. Nothing pending, and everything delivered has arrived, is COMPLETE too.
  *
  * Anything else raises {@link IncompleteKvScan}. Treat it as retryable: it says this read did not
  * finish, never that data was lost.
@@ -83,7 +86,8 @@ import { isConsumerNotFound } from "./jetstream-missing.js";
  *
  * Same broker authority as the `keys()` + `get()` pair it replaces: one ordered/push consumer over
  * `$KV.<bucket>.>`, differing only in `deliver_policy`. Values are not new authority — the existing
- * `keys()` consumer grant could already request bodies. No ACL widening anywhere.
+ * `keys()` consumer grant could already request bodies. The question after a silence is a
+ * CONSUMER.INFO of the scan's own consumer, which every profile that may create one holds too.
  */
 
 /** Thrown when a pass ends without reaching its terminal message. The caller decides whether to
@@ -158,6 +162,46 @@ export async function liveKvEntries(
   return entries.filter((e) => e.operation !== "DEL" && e.operation !== "PURGE");
 }
 
+/** How long a scan hears nothing before it asks the broker whether anything is left. */
+const QUIET_SCAN_MS = 2_000;
+/** How long a scan hears nothing before it gives up, once the broker has refused that question. */
+const REFUSED_SCAN_MS = 10_000;
+
+/** A family count or stream head from a consumer bind, without delivering any messages. */
+export async function kvScanPosition(kv: Bucket, filter: string, policy: DeliverPolicy, start?: number): Promise<number> {
+  const { name, num_pending, delivered } = await kv.jsm.consumers.add(kv.stream, {
+    name: `kv_scan_${randomUUID()}`,
+    filter_subject: `${kv.prefix}.${filter}`, deliver_policy: policy, ack_policy: AckPolicy.None,
+    inactive_threshold: 5_000_000_000, mem_storage: true,
+    ...(start === undefined ? {} : { opt_start_seq: start }),
+  });
+  await kv.jsm.consumers.delete(kv.stream, name);
+  if (delivered.consumer_seq !== 0) throw new Error("family scan metadata consumer delivered messages");
+  return policy === DeliverPolicy.New ? delivered.stream_seq : num_pending;
+}
+
+/**
+ * Record every consumer that one scan creates. nats.js rebuilds the consumer after a stall or a sequence gap as
+ * `<prefix>_<serial + 1>` and sends that create without awaiting it, so a delete the broker answers first lets the
+ * consumer land after cleanup. The client's consumer API is shared by every scan, so this consumer gets its own view of
+ * it. `answered` holds only for the broker's own reply: a timeout or a closed connection rejects the request without
+ * saying whether the create landed.
+ */
+function recordCreates(oc: object): { own: { readonly name: string }; owned: { name: string; answered: Promise<boolean> }[] } {
+  // The client sets `api` and `name` on every push consumer it returns; the cast only hides them from the type.
+  const own = oc as { api: ConsumerAPI; name: string };
+  const api = own.api;
+  const owned = [{ name: own.name, answered: Promise.resolve(true) }];
+  own.api = Object.assign(Object.create(api) as ConsumerAPI, {
+    add: (...args: Parameters<ConsumerAPI["add"]>) => {
+      const created = api.add(...args);
+      owned.push({ name: args[1].name!, answered: created.then(() => true, (e) => e instanceof JetStreamApiError) });
+      return created;
+    },
+  });
+  return { own, owned };
+}
+
 /** Complete ordered KV pass including deletion markers, optionally starting at a stream revision. */
 export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: LiveKvEntriesOptions, from?: number): Promise<{ entries: KvEntry[]; lastDelivered: number }> {
   if (opts?.signal?.aborted) {
@@ -187,22 +231,7 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
   // an interrupted pass still has to prove completeness or throw before returning any result.
   cc.mem_storage = true;
   const oc = await bucket.js.consumers.getPushConsumer(bucket.stream, cc);
-  // nats.js rebuilds the consumer after a stall or a sequence gap as `<prefix>_<serial + 1>` and sends
-  // that create without awaiting it, so a delete the broker answers first lets the consumer land after
-  // cleanup. The client's consumer API is shared by every scan, so this consumer gets its own view of
-  // it that records each create. `answered` holds only for the broker's own reply: a timeout or a closed
-  // connection rejects the request without saying whether the create landed.
-  // The client sets `api` and `name` on every push consumer it returns; the cast only hides them from the type.
-  const own = oc as unknown as { api: ConsumerAPI; name: string };
-  const api = own.api;
-  const owned = [{ name: own.name, answered: Promise.resolve(true) }];
-  own.api = Object.assign(Object.create(api) as ConsumerAPI, {
-    add: (...args: Parameters<ConsumerAPI["add"]>) => {
-      const created = api.add(...args);
-      owned.push({ name: args[1].name!, answered: created.then(() => true, (e) => e instanceof JetStreamApiError) });
-      return created;
-    },
-  });
+  const { own, owned } = recordCreates(oc);
 
   // THE BIND-TIME PROOF: `num_pending` is how many messages this consumer will deliver, read before
   // a single one arrives. Zero means the bucket (or the filtered subset) really is empty; it is
@@ -231,7 +260,10 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
 
     // Keep the empty path inside this try/finally too. Returning here would commit [] before
     // cleanup finishes, even if a caller aborts while the consumer delete is pending.
-    if (expected !== 0) {
+    // On a closed or draining connection consume() throws and leaves its heartbeat timer running. Without it this pass
+    // is an incomplete one.
+    const nc = (bucket.jsm as unknown as { getConnection(): NatsConnection }).getConnection();
+    if (expected !== 0 && !nc.isClosed() && !nc.isDraining()) {
       // Greatest revision per key, markers INCLUDED — see the header. Collapsing after the fact is
       // what makes concurrent rewrites and drifted `history` settings both correct.
       const iter = await oc.consume();
@@ -239,22 +271,51 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
         iter.stop(opts?.signal?.reason ?? new Error("scan aborted"));
       };
       opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      if (opts?.signal?.aborted) onAbort();
+
+      // An entry with a lifetime of its own can end before it is delivered, and then no message says that nothing is
+      // left behind it. So after a silence the broker is asked. Nothing pending, and everything that this consumer was
+      // delivered has arrived here, proves the same.
+      let heard = { consumer: "", sequence: 0 }, heardAt = Date.now(), asking = false, refused = false;
+      const quiet = setInterval(() => {
+        const silence = Date.now() - heardAt;
+        // Without an answer nothing proves that the pass is whole, so it ends as an incomplete one.
+        if (refused && silence >= REFUSED_SCAN_MS) iter.stop();
+        if (refused || asking || silence < QUIET_SCAN_MS) return;
+        asking = true;
+        oc.info().then((info) => {
+          asking = false;
+          if (info.num_pending !== 0 || info.delivered.consumer_seq !== (heard.consumer === info.name ? heard.sequence : 0)) return;
+          sawTerminal = true;
+          iter.stop();
+        }, (e: unknown) => {
+          asking = false;
+          refused = isPublishPermissionDenied(e);
+          // nats.js never ends a subscription made while its connection closes, so nothing else ends this pass.
+          if (e instanceof ClosedConnectionError) iter.stop();
+        }); // Any other failure: asked again.
+      }, QUIET_SCAN_MS);
 
       try {
         for await (const m of iter) {
-          if (opts?.signal?.aborted) break;
+          // The native consumer queues its stop behind buffered messages. Keep reading until
+          // that stop settles, without applying the buffered messages after cancellation.
+          if (opts?.signal?.aborted) continue;
+          heard = { consumer: m.info.consumer, sequence: m.info.deliverySequence };
+          heardAt = Date.now();
           const e = bucket.jmToWatchEntry(m, false);
           received++; opts?.onProgress?.({ received, expected });
           lastDelivered = e.revision;
           bucketName = e.bucket;
           const prior = latest.get(e.key);
           if (prior === undefined || e.revision >= prior.revision) latest.set(e.key, e);
-          // The ONLY completion signal accepted: a delivered message that says nothing is left behind
-          // it. Unlike `history()`, an idle heartbeat is NOT treated as "we got everything" — that
-          // shortcut is precisely how a stalled pass returns a short list wearing a clean end.
+          // The completion signal: a delivered message that says nothing is left behind it. Unlike
+          // `history()`, an idle heartbeat is NOT treated as "we got everything" — that shortcut is
+          // precisely how a stalled pass returns a short list wearing a clean end.
           if (m.info.pending === 0) { sawTerminal = true; break; }
         }
       } finally {
+        clearInterval(quiet);
         opts?.signal?.removeEventListener("abort", onAbort);
         await iter.close();
       }

@@ -27,7 +27,7 @@
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
@@ -292,12 +292,12 @@ const retryScopes: string[] = [];
  *  scope loaded, and the retry still gets a scope of its own. */
 function checkRetryScope(): void {
   const ids = { space: "scope-retry", instanceId: randomUUID(), launchRequestId: randomUUID() };
-  const first = inOwnScope({ program: "/bin/sh", args: ["-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 & exit 1"], cwd: root }, env, ids);
+  const first = inOwnScope({ program: "/bin/sh", args: ["-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 & exit 1"], cwd: root }, env, ids, "0::/");
   retryScopes.push(unitOf(first));
   const failed = spawnSync(first.program, [...first.args], { cwd: first.cwd, env, encoding: "utf8" });
   const held = spawnSync("systemctl", ["--user", "show", "--property=ActiveState", "--value", unitOf(first)], { env, encoding: "utf8" }).stdout.trim();
   check("an attempt that exits and leaves a descendant keeps its scope loaded", failed.status === 1 && held === "active", { status: failed.status, held, unit: unitOf(first) });
-  const retry = inOwnScope({ program: "/bin/true", args: [], cwd: root }, env, ids);
+  const retry = inOwnScope({ program: "/bin/true", args: [], cwd: root }, env, ids, "0::/");
   retryScopes.push(unitOf(retry));
   const again = spawnSync(retry.program, [...retry.args], { cwd: retry.cwd, env, encoding: "utf8" });
   check("  and a retry under its instance and launch IDs starts in a scope of its own, named for the same IDs",
@@ -443,9 +443,12 @@ try {
 
     const helloLog = JSON.parse(cotal(["service", "logs", "hello", "--json"]).stdout) as { result: { path: string } };
     const helloPath = helloLog.result.path;
-    const foregroundScript = join(root, "foreground.mjs");
+    // A service refuses a program that other accounts can write, which is what a hosted runner's own Node is.
+    const foregroundNode = join(root, "node"), foregroundScript = join(root, "foreground.mjs");
+    copyFileSync(process.execPath, foregroundNode);
+    chmodSync(foregroundNode, 0o700);
     writeFileSync(foregroundScript, "process.on('SIGTERM', () => process.exit(0));\nsetInterval(() => {}, 1_000);\n");
-    const foregroundAdd = cotal(["service", "add", "foreground", "--exec", `${process.execPath} ${foregroundScript}`]);
+    const foregroundAdd = cotal(["service", "add", "foreground", "--exec", `${foregroundNode} ${foregroundScript}`]);
     check("the graceful foreground service is saved", foregroundAdd.status === 0, out(foregroundAdd));
     const foreground = spawn(process.execPath, ["--import", TSX_LOADER, BIN, "service", "start", "foreground", "--foreground"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     let foregroundOutput = "";

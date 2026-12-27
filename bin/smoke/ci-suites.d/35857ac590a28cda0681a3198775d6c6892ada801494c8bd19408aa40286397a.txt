@@ -1,0 +1,2 @@
+# An agent started from a file is listed by its name.
+smoke:agent-file-label

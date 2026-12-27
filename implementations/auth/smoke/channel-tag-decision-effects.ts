@@ -187,7 +187,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
     assert.equal(after.position - before.position, scenario.stop ? 2 : 0, "only the optional Stop and its marker append after gate preparation");
     const streamAfter = (await f.manager.streams.info(f.stream)).state;
     assert.equal(streamAfter.messages, streamBefore.messages + (scenario.stop ? 2 : 0), "no extra audit, charge or effect records");
-    assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
+    assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.auditStream, f.stream].sort());
   } finally { await f.close(); }
 }
 

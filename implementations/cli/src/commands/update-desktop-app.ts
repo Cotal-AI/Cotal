@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, lstatSync, readFileSync, renameSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { CommandFailure, recoveryProcessStartToken } from "@cotal-ai/workspace";
@@ -34,7 +34,8 @@ export interface DesktopUpdateHost {
   launch(file: string): Launched;
   /** The start token of a process, or undefined once it has ended. */
   ownerStart(pid: number): string | undefined;
-  serviceVersion(): Promise<string | undefined>;
+  /** The version the background service runs, null when none is set up, or undefined when it does not answer. */
+  serviceVersion(): Promise<string | null | undefined>;
   limits: { start: number; run: number; service: number; poll: number };
 }
 
@@ -59,6 +60,13 @@ function launchApp(file: string, args: readonly string[] = ["--update"]): Launch
   return { exit: () => ended, release() { child.stderr!.destroy(); child.unref(); } };
 }
 
+/** The start token of a running process. Windows still answers for an ended one while another process holds it, so ask first whether it runs. */
+function runningStart(pid: number): string | undefined {
+  try { process.kill(pid, 0); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return undefined; }
+  return recoveryProcessStartToken(pid);
+}
+
 export function desktopUpdateHost(root: string, overrides: Partial<DesktopUpdateHost> & { out: (line: string) => void }): DesktopUpdateHost {
   const platform = overrides.platform ?? process.platform;
   return {
@@ -69,7 +77,7 @@ export function desktopUpdateHost(root: string, overrides: Partial<DesktopUpdate
     now: Date.now,
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     launch: launchApp,
-    ownerStart: pid => recoveryProcessStartToken(pid),
+    ownerStart: runningStart,
     serviceVersion: async () => undefined,
     limits: { start: 60_000, run: 30 * 60_000, service: 120_000, poll: 250 },
     ...overrides,
@@ -121,8 +129,10 @@ function alive(h: DesktopUpdateHost, run: Run): boolean {
   try { return h.ownerStart(run.pid) === run.start; } catch { return true; }
 }
 
-function setAside(path: string): void {
-  try { renameSync(path, `${path}.reported`); } catch { /* another caller already did */ }
+/** Remembers that the end of this run was told, so the next call starts a new update. Only the app moves a record aside: it does that alone,
+ *  behind a lock, and a rename here could take away a run that the app began meanwhile. */
+function told(path: string, run: Run): void {
+  try { writeFileSync(`${path}.reported`, JSON.stringify(run), { mode: 0o600 }); } catch { /* the next call tells it once more */ }
 }
 
 function unconfirmed(message: string, remedy?: string): CommandFailure {
@@ -145,6 +155,7 @@ async function confirmService(h: DesktopUpdateHost, target: string | undefined):
   const deadline = h.now() + h.limits.service;
   for (;;) {
     const seen = await h.serviceVersion();
+    if (seen === null) return h.out(`Updated Cotal to ${target}. No background service is set up.`);
     if (seen === target) break;
     if (h.now() >= deadline) throw unconfirmed(`Cotal ${target} is installed, but the background service ${seen ? `still runs ${seen}` : "did not answer"}; the update is not confirmed`,
       "run `cotal daemon status`; a service that waits for running agents switches to the new version when they stop");
@@ -186,7 +197,7 @@ function appReceipt(h: DesktopUpdateHost, run: Run): Run | undefined {
 async function reportHandedOff(h: DesktopUpdateHost, path: string, run: Run): Promise<void> {
   if (alive(h, run)) return handedOff(h, run);
   const settled = installerResult(h, run) ?? appReceipt(h, run);
-  setAside(path);
+  told(path, run);
   if (!settled) throw unconfirmed(`the installer was started for Cotal${run.target ? ` ${run.target}` : ""} but no result was recorded; the update is not confirmed`, "open the Cotal app to see its update result");
   await finish(h, settled);
 }
@@ -216,7 +227,7 @@ async function waitForRecord(h: DesktopUpdateHost, path: string, joined: Run | u
       shown(h, run, last);
       last = run.phase;
       if (TERMINAL.includes(run.phase)) return run;
-      if (!alive(h, run)) { setAside(path); throw unconfirmed("the update stopped before it finished, so its outcome is unconfirmed; nothing restarted it", "run `cotal update --self` again to start a new update"); }
+      if (!alive(h, run)) { told(path, run); throw unconfirmed("the update stopped before it finished, so its outcome is unconfirmed; nothing restarted it", "run `cotal update --self` again to start a new update"); }
       if (h.now() - began > h.limits.run) throw unconfirmed("the update is still running after 30 minutes; it is not confirmed");
     }
     await h.sleep(h.limits.poll);
@@ -230,14 +241,14 @@ export async function updateDesktopApp(h: DesktopUpdateHost, stopAgents: boolean
   if (stopAgents) throw new CommandFailure("refused", "UNSUPPORTED", "the app update never stops agents, so --stop-agents does not apply; nothing was changed");
   if (!h.configDir) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the Cotal app config folder cannot be located; nothing was changed");
   const path = join(h.configDir, RUN_FILE);
-  const prior = readRun(path);
+  const found = readRun(path), prior = found && readJson(`${path}.reported`, 8192)?.id === found.id ? undefined : found;
   if (prior?.phase === "handed-off") return reportHandedOff(h, path, prior);
   const live = prior !== undefined && !TERMINAL.includes(prior.phase) ? prior : undefined;
   if (live && !alive(h, live)) {
-    setAside(path);
+    told(path, live);
     throw unconfirmed("the update that was running stopped before it finished, so its outcome is unconfirmed; nothing restarted it", "run `cotal update --self` again to start a new update");
   }
   const launched = live ? undefined : h.launch(appExecutable(h));
-  try { await finish(h, await waitForRecord(h, path, live, prior?.id, launched)); }
+  try { await finish(h, await waitForRecord(h, path, live, found?.id, launched)); }
   finally { launched?.release(); }
 }

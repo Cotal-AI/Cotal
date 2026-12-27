@@ -1,6 +1,6 @@
 /**
  * Build the Discord webhook payload that announces a GitHub Release. The embed carries the
- * `## What changed` layer of the release body (one sentence per change, as
+ * `## What changed` layer of the release body (one sentence per change under its product area, as
  * `scripts/release-notes-detail.mjs` writes it) under the upgrade command, with a link to the
  * Release for everything else. It never carries the full changeset text: Discord caps an embed
  * description at 4096 characters and a wall of text is not an announcement.
@@ -16,19 +16,25 @@ import { Readable } from "node:stream";
 
 const DESCRIPTION_LIMIT = 4096;
 
-/** The bullet lines of the `## What changed` section, up to the next header or collapsed block. */
+/** The changes of the `## What changed` section, up to the next header or collapsed block, each with the area line above it. */
 export const whatChanged = (body) => {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   const start = lines.indexOf("## What changed");
   if (start === -1) throw new Error("release body has no `## What changed` section");
   const bullets = [];
+  let area;
   for (const line of lines.slice(start + 1)) {
     if (line.startsWith("## ") || line.startsWith("<details>")) break;
-    if (line.startsWith("- ")) bullets.push(line);
+    if (/^\*\*.+\*\*$/.test(line)) area = line;
+    if (line.startsWith("- ")) bullets.push({ area, line });
   }
   if (bullets.length === 0) throw new Error("the `## What changed` section lists no change");
   return bullets;
 };
+
+/** The bullets as text, with each area once above its first one. */
+const listed = (bullets) => bullets.flatMap(({ area, line }, at) =>
+  area && area !== bullets[at - 1]?.area ? [...(at ? [""] : []), area, line] : [line]).join("\n");
 
 export const payload = (tag, url, body) => {
   const version = tag.replace(/^v/, "");
@@ -36,10 +42,10 @@ export const payload = (tag, url, body) => {
   const head = `Upgrade: \`npm i -g cotal-ai@${version}\`\n\n`;
   const more = (n) => `\n…and ${n} more on the release page.`;
   let shown = bullets.length;
-  let description = head + bullets.join("\n");
+  let description = head + listed(bullets);
   while (description.length > DESCRIPTION_LIMIT && shown > 0) {
     shown -= 1;
-    description = head + bullets.slice(0, shown).join("\n") + more(bullets.length - shown);
+    description = head + listed(bullets.slice(0, shown)) + more(bullets.length - shown);
   }
   if (description.length > DESCRIPTION_LIMIT) throw new Error("release heading exceeds the Discord description limit");
   return {
@@ -91,6 +97,13 @@ const selfTest = async () => {
   check.throws(() => payload(`v${"x".repeat(5000)}`, "u", body), /release heading exceeds/);
   check.ok(payload("v1.0.0", "u", `## What changed\n- ${"x".repeat(5000)}`).embeds[0].description.includes("1 more"));
 
+  const areas = "## What changed\n\n**Agents and the Manager**\n\n- One.\n- Two.\n\n**Desktop app and command line**\n\n- Three.\n\n<details>\n**Not an area**\n- hidden\n</details>";
+  check.equal(payload("v1.0.0", "u", areas).embeds[0].description,
+    "Upgrade: `npm i -g cotal-ai@1.0.0`\n\n**Agents and the Manager**\n- One.\n- Two.\n\n**Desktop app and command line**\n- Three.",
+    "each area stands once above its changes");
+  const cut = payload("v1.0.0", "u", `${areas.split("\n\n<details>")[0]}\n- ${"x".repeat(5000)}\n\n**Spaces, sign-in and messages**\n\n- Four.`).embeds[0].description;
+  check.ok(cut.endsWith("- Three.\n…and 2 more on the release page."), "an area whose changes are all left out is left out too");
+
   const long = ["## What changed", "", ...Array.from({ length: 60 }, (_, i) => `- Change number ${i} ${"x".repeat(90)}.`)].join("\n");
   const capped = payload("v1.0.0", "u", long).embeds[0].description;
   check.ok(capped.length <= DESCRIPTION_LIMIT, "the description stays within Discord's limit");
@@ -103,9 +116,9 @@ const selfTest = async () => {
 
   const text = "## What changed\n- Safe reconnect \u{1F504}.\n";
   const bytes = Buffer.from(text, "utf8");
-  const cut = bytes.indexOf(Buffer.from([0xf0, 0x9f, 0x94, 0x84])) + 2;
+  const split = bytes.indexOf(Buffer.from([0xf0, 0x9f, 0x94, 0x84])) + 2;
   // Readable.from hands the consumer one chunk per item, so the split lands on the decoder for sure.
-  const chunks = [bytes.subarray(0, cut), bytes.subarray(cut)];
+  const chunks = [bytes.subarray(0, split), bytes.subarray(split)];
   check.equal(await readText(Readable.from(chunks, { objectMode: false })), text, "a code point split across stdin chunks decodes whole");
   check.equal(payload("v1.0.0", "u", await readText(Readable.from(chunks, { objectMode: false }))).embeds[0].description, "Upgrade: `npm i -g cotal-ai@1.0.0`\n\n- Safe reconnect \u{1F504}.");
   console.log(`release-announcement self-test: ${checks} checks passed`);

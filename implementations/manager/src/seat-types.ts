@@ -2,6 +2,7 @@ import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef,
 import type { AgentHandle } from "./runtime/index.js";
 import type { ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
+import type { StartFailureCause } from "./start-failure.js";
 import type { OnceStopper } from "./turn-relay.js";
 
 /** A spawn request, typed. The control-plane `start` op parses one of these out of an
@@ -141,6 +142,8 @@ export interface ManagedLaunch {
   source: ManagerResumeAgent["launch"]["source"];
   /** The runtime kind this seat was launched on. Absent means the manager's own runtime. */
   runtime?: string;
+  /** Manager-recorded declaration of the exact connector build launched for this lifecycle. */
+  staticManagerInstanceRoutes?: true;
   cwd: string;
   model?: string;
   variant?: string;
@@ -174,6 +177,8 @@ export interface ManagedLaunch {
 }
 
 export interface ManagedAgent {
+  lastStoppedAt?: number;
+  keepAfterHostRestart?: true;
   name: string;
   /** The display name the seat last showed in its own presence, when `set-name` made it differ from
    *  {@link name}, the alias every manager key and, in user mode, the actor stay on. Kept with the
@@ -257,6 +262,15 @@ export interface ManagedAgent {
   /** The connector's clause when this seat's startup ended `ready` on a connector whose idle wake
    *  needs a confirmed startup: mesh traffic does not wake the seat. On the spawn reply and the ps row. */
   startupNotice?: string;
+  /** Non-secret connector diagnostics retained from launch or the live seat's status. */
+  startupDiagnostics?: {
+    connectorVersion: string;
+    startupOutcome?: "pending" | "confirmed" | "ready" | "failed" | "exited";
+    promptMatched?: boolean;
+    commandReaderAttached: boolean;
+    harnessVersion?: string;
+    commandReaderReason?: string;
+  };
   /** Preservation and a not-yet-confirmed resume retain broker/auth state if the process exits. */
   suppressCleanup?: boolean;
   /** The TERMINALIZING latch: flipped SYNCHRONOUSLY before the first await on every
@@ -275,6 +289,11 @@ export interface ManagedAgent {
    *  cleanup; callers arriving after the latch never join it. */
   staticCredentialRenewal?: Promise<void>;
 }
+
+/** How an accepted start ended. A failed one names its cause where one is known. */
+export type SpawnOutcome =
+  | { kind: "succeeded" | "uncertain"; data?: unknown }
+  | { kind: "failed"; cause?: StartFailureCause; data: { error: string; details?: unknown } };
 
 /** Runtime hooks the spawn-as-action serve path injects into {@link Manager.startAgent}.
  *  Roster boot and the blocking callers pass none (unchanged behavior). */
@@ -298,7 +317,7 @@ export interface SpawnHooks {
    *  terminal + emits the final progress event here. Awaited, but the caller swallows its own errors
    *  so a terminal-commit failure never disrupts the (already-replied) spawn. Resolves true only
    *  when this call committed the terminal; a once task is served only after that. */
-  onOutcome?: (outcome: { kind: "succeeded" | "failed" | "uncertain"; data?: unknown }) => Promise<boolean | void> | boolean | void;
+  onOutcome?: (outcome: SpawnOutcome) => Promise<boolean | void> | boolean | void;
   /** Fires when this spawn ends with its goal's terminal owned by ANOTHER path — today only a
    *  despawn/stop that lands inside the readiness window, whose own handler commits `cancel`.
    *  It commits nothing; it only claims the terminal so the post-accept fallback does not

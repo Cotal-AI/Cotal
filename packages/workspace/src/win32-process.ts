@@ -4,6 +4,9 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { copyVerifiedBinding } from "./win32-binding-copy.js";
 
+/** One running process. Windows keeps the number of an ended parent on its children, and may give it to another process. */
+export interface Win32ProcessRow { readonly pid: number; readonly parent: number; readonly name: string }
+
 /** What one job launch starts: an absolute executable, its full command line (see
  *  {@link windowsCommandLine}), its directory, its environment block (see
  *  {@link windowsEnvironmentBlock}) and the existing log file its output appends to. */
@@ -14,21 +17,36 @@ export interface Win32ProcessPin { readonly token: string; exited(): boolean; cl
 /** One retained member of the subtree captured at stop time, not historical custody. */
 export interface Win32TreePin extends Win32ProcessPin { readonly pid: number; terminate(): void }
 
+export interface Win32WorkHolder { pid: bigint; token: bigint; handle: bigint }
+export interface Win32WorkJobCounts { active: number; assigned: number; listed: number }
+export interface Win32WorkJobPin { counts(): Win32WorkJobCounts; terminate(): void; close(): void }
+
 /** The shipped Windows binding. `launch` starts one process inside a new job that kills every
  *  member when its last handle closes and allows no breakaway; the job and the launched process
  *  stay held until this process exits, so a process launches at most once. */
 export interface Win32ProcessBinding {
   creationToken(pid: number): string | undefined;
   pinProcess(pid: number): Win32ProcessPin;
+  processes(): Win32ProcessRow[];
   processTree(pid: number, token: string): Win32TreePin[];
   userSid(): string;
   /** One path's owner and access list, read on the entry itself without following a link. */
   securityInfo(path: string): import("./windows-writer-gap.js").WindowsSecurity;
+  /** The PATH Windows keeps for the computer and for this account, read where it is stored. */
+  accountPath(): { machine?: string; user?: string };
   /** Windows' system ID for this app's publisher, as hex, and its SystemIdentificationSource:
    *  0 none, 1 TPM, 2 UEFI, 3 registry. */
   systemId(): { id: string; source: number };
   /** OS-loader boot sequence, independent of wall-clock changes. Unknown readers throw. */
   bootId(): number;
+  createWorkJob(name: string, userSid: string): bigint;
+  joinWorkJob(name: string, keeper: Win32WorkHolder): bigint;
+  openWorkJob(name: string, keeper: Win32WorkHolder, launcher: Win32WorkHolder): Win32WorkJobPin;
+  ownedWorkJobCounts(): Win32WorkJobCounts;
+  runWorkCommand(application: string, commandLine: string, cwd: string, environment: string): number;
+  exitWorkLauncher(code: number): never;
+  workParentPid(): number;
+  publishWorkRecord(source: string, dest: string): boolean;
   /** Exact retained-job accounting and complete native process-list counts. */
   accounting(): { active: number; assigned: number; count: number };
   /** Terminate this job and release root references, then require accounting/list zero by deadline. */
@@ -50,6 +68,9 @@ export function withWindowsUpdateIdentity<T>(run: () => T): T {
   return process.platform === "win32" ? outsideInstall.run(true, run) : run();
 }
 
+/** Whether this call may load the installed binding: never while it may be about to be replaced. */
+export const installedBindingMayLoad = (): boolean => outsideInstall.getStore() === undefined;
+
 /** Load the shipped Node-API binding once. A broken installation is a loud failure, not an unreadable process. */
 export function win32ProcessBinding(): Win32ProcessBinding {
   if (process.platform !== "win32" || (process.arch !== "x64" && process.arch !== "arm64"))
@@ -66,7 +87,7 @@ export function win32ProcessBinding(): Win32ProcessBinding {
 }
 
 function checkedBinding(loaded: unknown): Win32ProcessBinding {
-  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processes", "processTree", "userSid", "securityInfo", "accountPath", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
     throw new Error("the shipped Windows creation identity binding is missing a reader");
   return loaded as Win32ProcessBinding;
 }
@@ -104,6 +125,16 @@ export function windowsHolderEvidence(pid: number): { boot: number; start: strin
   }, pid);
 }
 
+/** Every running process. None is opened for it, so other accounts' processes are listed too. */
+export function windowsProcesses(): Win32ProcessRow[] {
+  return readWindowsBinding((binding) => binding.processes(), null);
+}
+
+/** The PATH Windows keeps for the computer and for this account, each with the variables in it filled in. */
+export function windowsAccountPath(): { machine?: string; user?: string } {
+  return readWindowsBinding((binding) => binding.accountPath(), null);
+}
+
 /** A self-contained native call. Self-update runs it in a helper so npm can replace the addon.
  * The callback must close over no values and return JSON data. */
 export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
@@ -139,7 +170,8 @@ export function endProcessTreeWith(binding: Pick<Win32ProcessBinding, "creationT
   }
   if (tree === undefined) return false;
   try {
-    for (const member of [...tree].reverse()) if (!member.exited()) member.terminate();
+    // Windows refuses to end a process that is already ending, so what counts is whether it is gone below.
+    for (const member of [...tree].reverse()) try { if (!member.exited()) member.terminate(); } catch { continue; }
     const end = Date.now() + deadlineMs;
     while (!tree.every((member) => member.exited()) && Date.now() < end) pause(20);
     return tree.every((member) => member.exited());

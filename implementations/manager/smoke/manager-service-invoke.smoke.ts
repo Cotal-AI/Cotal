@@ -109,7 +109,7 @@ try {
 
   console.log("1. resolveService: describe + fetch + recompile the full surface (no hand-imported schemas)");
   const service = await resolveService(nc, space, MANAGER_ENDPOINT, caller, { deadlineMs: 10_000 });
-  check("revision 66 keeps the saved-session read and the existing commands", shipped.revision === 66 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
+  check("revision 68 keeps the saved-session read and the existing commands", shipped.revision === 68 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
   const spawnInput = service.commands.get("spawn")!.contract.input;
   check("resolved spawn contract accepts both payload policies and omission", [undefined, true, false].every((eventPayloads) => spawnInput.validate({ name: "payload-probe", ...(eventPayloads === undefined ? {} : { eventPayloads }) })));
   check("resolved spawn contract refuses a nonboolean payload policy", !spawnInput.validate({ name: "payload-probe", eventPayloads: "false" }));
@@ -117,6 +117,26 @@ try {
     spawnInput.validate({ name: "fields-probe", askPermissions: true, reasoningEvents: false }) === true &&
     !spawnInput.validate({ name: "fields-probe", askPermissions: "true" }) && !spawnInput.validate({ name: "fields-probe", reasoningEvents: 1 }));
   check("the resolved surface matches the shipped cluster document", service.commands.size === shipped.commandCount && shipped.names.every((n) => service.commands.has(n)) && service.commands.has("status") && service.commands.has("spawn") && service.commands.has("despawn"), [...service.commands.keys()].sort());
+  check("revision 68 serves both lifecycle commands", shipped.commandCount === 51 && ["sleep", "wake"].every((name) => {
+    const command = service.commands.get(name);
+    return command?.capability === "manager.lifecycle" && command.targeted && command.modes.join(",") === "owner,any";
+  }));
+  const sleepContract = service.commands.get("sleep")!.contract;
+  const wakeContract = service.commands.get("wake")!.contract;
+  check("only sleep takes the optional true flag", sleepContract.input.validate({}) && sleepContract.input.validate({ now: true }) &&
+    !sleepContract.input.validate({ now: false }) && wakeContract.input.validate({}) && !wakeContract.input.validate({ now: true }));
+  const receipt = { name: "worker", lifecycleUid: mintLifecycleUid(), asleepForMs: 1 };
+  const conversations = ["same", "fresh", "copy"].map((conversation) => wakeContract.output.validate({ ...receipt, conversation }));
+  check("wake reports a same or fresh conversation", conversations[0] === true && conversations[1] === true && conversations[2] === false, conversations);
+  const sleptReceipt = { name: receipt.name, lifecycleUid: receipt.lifecycleUid, asleepAt: 1 };
+  check("lifecycle receipts exclude session IDs", sleepContract.output.validate(sleptReceipt) &&
+    !sleepContract.output.validate({ ...sleptReceipt, sessionId: "saved" }) &&
+    !wakeContract.output.validate({ ...receipt, conversation: "same", sessionId: "saved" }));
+  const asleep = { name: "worker", id: "worker", lifecycleUid: receipt.lifecycleUid, agent: "fixture", space, mode: "local", status: "asleep", uptimeMs: 1, mesh: "asleep" };
+  const inspectOutput = service.commands.get("inspect")!.contract.output;
+  const stopped = { at: 1, reason: "requested" };
+  check("only an asleep row admits closed stopped metadata", inspectOutput.validate(asleep) && inspectOutput.validate({ ...asleep, stopped }) &&
+    !inspectOutput.validate({ ...asleep, stopped: { ...stopped, extra: true } }) && !inspectOutput.validate({ ...asleep, stopped, status: "running" }));
   const personaInput = service.commands.get("define-persona")!.contract.input;
   for (const field of ["model", "role", "agent"] as const) {
     for (const value of ["", "   ", "\t\n", "  "])
@@ -335,8 +355,9 @@ try {
   }
 }
 
-const EXPECTED = 45;
-check("every declared manager service invoke cell ran", pass + fail === EXPECTED, { ran: pass + fail, expected: EXPECTED });
+const EXPECTED = 51;
+const totalWithCountCheck = pass + fail + 1;
+check("every declared manager service invoke cell ran", totalWithCountCheck === EXPECTED, { ran: totalWithCountCheck, expected: EXPECTED });
 console.log(`\n${fail === 0 ? "MANAGER SERVICE INVOKE SMOKE OK ✅" : "MANAGER SERVICE INVOKE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 emitSentinel({ passed: pass, failed: fail });
 process.exit(fail === 0 ? 0 : 1);

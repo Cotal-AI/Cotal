@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -28,11 +28,18 @@ for (const name of ["systemctl", "loginctl", "launchctl", "schtasks"]) {
   writeFileSync(join(native, name), `#!${process.execPath}\n${name === "systemctl" ? `if (process.argv.slice(2).join(' ') === '--user show-environment') { console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)}); process.exit(0); }` : ""}\nprocess.exit(99);\n`, { mode: 0o700 });
 }
 
+// This service manager accepts an install. A start asks the suite to run the daemon and waits for it.
+const working = join(root, "working");
+mkdirSync(working, { mode: 0o700 });
+
 let polls = 0, approved = false, holdPrompt = false;
+/** Runs when the working service manager starts the service. */
+let startService: (() => Promise<void>) | undefined;
 let releasePrompt: (() => void) | undefined;
 let codeRequests = 0;
 const token = "signal-smoke-session-marker";
-const idp = createServer(async (req, res) => {
+const approval = "sign-in: approve this machine on another device", stays = ". The background service is installed and stays if you stop here";
+const answer = async (req: IncomingMessage, res: ServerResponse) => {
   const route = new URL(req.url!, "http://127.0.0.1").pathname;
   const send = (status: number, body: unknown) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   if (route.endsWith("/device/code")) {
@@ -45,17 +52,34 @@ const idp = createServer(async (req, res) => {
     polls++;
     return void (approved ? send(200, { access_token: token, expires_in: 3600 }) : send(400, { error: "authorization_pending" }));
   }
+  if (route === "/start-service") {
+    await startService?.();
+    return void send(startService ? 200 : 500, {});
+  }
   if (route === "/api/auth/token") {
     const jwt = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from('{"sub":"signal-smoke-user"}').toString("base64url")}.sig`;
     return void send(200, { token: jwt });
   }
   send(404, {});
-});
-await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
-const url = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`;
+};
+const idp = createServer(answer);
+// These two sign a person in and then fail the service: one ends every call about a computer, one answers 503.
+const silent = createServer((req, res) => void (req.url!.startsWith("/api/cli/machines/") ? req.socket.destroy() : answer(req, res)));
+const failing = createServer((req, res) => void (req.url!.startsWith("/api/cli/machines/") ? res.writeHead(503).end() : answer(req, res)));
+const [url, silentUrl, failingUrl] = await Promise.all([idp, silent, failing].map(async (server) => {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/auth`;
+}));
+writeFileSync(join(working, "loginctl"), `#!${process.execPath}\nif (process.argv[2] === "show-user") console.log("Linger=yes");\n`, { mode: 0o700 });
+writeFileSync(join(working, "systemctl"), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes("show-environment")) console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});
+else if (args.includes("--property=UnitFileState")) console.log("enabled");
+else if (args.includes("start")) fetch(${JSON.stringify(new URL("/start-service", url).href)}).then(reply => { process.exitCode = reply.ok ? 0 : 1; }, () => { process.exitCode = 1; });
+`, { mode: 0o700 });
 const children = new Set<ChildProcess>();
-function run(args: string[]) {
-  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", daemonHome], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"] });
+function run(args: string[], home = daemonHome, services = native, limitMs = 20_000) {
+  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", home], { cwd: root, env: { ...smokeTelemetryEnv(env), PATH: env.PATH!.replace(native, services) }, stdio: ["ignore", "pipe", "pipe"] });
   children.add(child);
   let out = "", err = "";
   child.stdout.on("data", (b) => { out += String(b); });
@@ -64,7 +88,7 @@ function run(args: string[]) {
     child.once("error", reject);
     child.once("close", (code, signal) => { children.delete(child); resolve({ code, signal, out, err }); });
   });
-  const timer = args[0] === "serve" ? undefined : setTimeout(() => child.kill("SIGKILL"), 20_000);
+  const timer = args[0] === "serve" ? undefined : setTimeout(() => child.kill("SIGKILL"), limitMs);
   void done.finally(() => { if (timer) clearTimeout(timer); });
   return { child, done, stderr: () => err, stdout: () => out };
 }
@@ -124,6 +148,7 @@ try {
           assert.equal(existsSync(sessionFile), false, "no session saved");
           assert.equal(result.code, 1);
           assert.equal(result.signal, null);
+          assert.equal(result.err.includes(stays), false, "this command installed no service");
           if (presentation === "json") {
             const doc = JSON.parse(result.out);
             assert.equal(doc.outcome, "refused");
@@ -159,6 +184,90 @@ try {
       } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
     });
   }
+  // The desktop app stops the same sign-in with a line on its bridge's input.
+  for (const when of ["after", "before"] as const) {
+    await cell(`the desktop app's stop ${when} the prompt`, async () => {
+      holdPrompt = when === "before";
+      const before = { codeRequests, polls };
+      const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "ignore"] });
+      children.add(child);
+      let out = "";
+      child.stdout.on("data", (b) => { out += String(b); });
+      const done = new Promise<void>((resolve) => child.once("close", () => { children.delete(child); resolve(); }));
+      try {
+        child.stdin.write(`${JSON.stringify({ op: "login", idp: url })}\n`);
+        await until(() => when === "before" ? codeRequests > before.codeRequests : out.includes("login-prompt") && polls > before.polls, "the sign-in to wait");
+        child.stdin.write('{"cancel":true}\n');
+        await done;
+        const atEnd = polls;
+        const end = JSON.parse(out.trim().split("\n").at(-1)!);
+        console.log(JSON.stringify({ desktop: when, code: end.error?.code, native: end.error?.native?.code, pollsAtEnd: atEnd }));
+        assert.equal(end.ok, false);
+        assert.equal(end.error.code, "USAGE_INVALID");
+        assert.equal(end.error.native.code, "CANCELLED");
+        await sleep(1100);
+        assert.equal(polls, atEnd, "provider polling stopped before the answer");
+        assert.equal(existsSync(sessionFile), false, "no session saved");
+      } finally { holdPrompt = false; releasePrompt?.(); releasePrompt = undefined; }
+    });
+  }
+  // Setup of a space installs the service before it asks for the approval, and says beside it that the service stays.
+  for (const { name, args } of [
+    { name: "a space to discover", args: ["--space", "discovery-smoke"] },
+    { name: "a registered space", args: ["--space", "signal-smoke", "--no-manager", "--wait", "0"] },
+  ]) {
+    await cell(`setup with no service of ${name}: the approval says that the installed service stays`, async () => {
+      const home = mkdtempSync(join(root, "left-")), before = polls;
+      let service: ReturnType<typeof run> | undefined;
+      startService = async () => {
+        service = run(["serve"], home);
+        await until(() => service!.stdout().includes("daemon ready at "), "the installed service answers");
+      };
+      try {
+        const attempt = run(["setup", ...args, "--idp", url, "--json"], home, working);
+        await until(() => attempt.child.exitCode !== null || polls > before, "the sign-in to wait");
+        assert.equal(attempt.child.exitCode, null, `the approval is asked for: ${attempt.stdout()}`);
+        assert.ok(attempt.stderr().includes(`${approval}${stays}\n`), attempt.stderr());
+        attempt.child.kill("SIGINT");
+        const result = await attempt.done, { error } = JSON.parse(result.out);
+        assert.equal(error.cause?.code, "CANCELLED");
+        assert.ok(existsSync(join(home, "service-unit.json")), "the service stays installed");
+        assert.equal(existsSync(join(home, "idp-sessions.json")), false);
+      } finally {
+        startService = undefined;
+        service?.child.kill("SIGTERM");
+        await service?.done;
+      }
+    });
+  }
+  // `--no-input` never waits for a person, so it refuses where the command would ask for an approval.
+  const freshHome = join(root, "fresh");
+  mkdirSync(freshHome, { mode: 0o700 });
+  for (const { name, args, home } of [...commands.map(command => ({ ...command, home: daemonHome })),
+    { name: "setup account", args: ["setup", "--idp", url], home: daemonHome }, { name: "setup account with no service", args: ["setup", "--idp", url], home: freshHome }]) {
+    await cell(`${name} --no-input refuses before the provider is asked`, async () => {
+      const before = codeRequests, units = readdirSync(unitDir).join();
+      const result = await run([...args, "--no-input", "--json"], home).done;
+      const doc = JSON.parse(result.out);
+      assert.equal(result.code, 2);
+      assert.equal(doc.error.code, "AUTH_REQUIRED");
+      assert.match(doc.error.message, /--no-input/);
+      assert.match(doc.error.remedy, /without --no-input/);
+      assert.equal(codeRequests, before, "no device request");
+      assert.doesNotMatch(result.err, /approve this machine/i);
+      assert.equal(readdirSync(unitDir).join(), units, "no service was installed");
+      assert.equal(existsSync(join(home, "idp-sessions.json")), false);
+    });
+  }
+  await cell("bare setup on a signed-out service names both ways to sign in", async () => {
+    const before = codeRequests;
+    const result = await run(["setup", "--json"]).done;
+    const { error } = JSON.parse(result.out);
+    assert.equal(result.code, 2);
+    assert.equal(error.code, "AUTH_REQUIRED");
+    assert.match(error.message, /not signed in.*--cloud.*--idp <url>/);
+    assert.equal(codeRequests, before);
+  });
   await cell("unknown login flag still prints usage", async () => {
     const result = await run(["login", "--signal-smoke-unknown"]).done;
     assert.equal(result.code, 1);
@@ -193,6 +302,26 @@ try {
     assert.ok(existsSync(sessionFile));
     assert.doesNotMatch(result.out + result.err, new RegExp(token));
   });
+  await cell("a saved sign-in needs no approval, so --no-input goes on", async () => {
+    const before = codeRequests;
+    const result = await run(["setup", "--idp", url, "--no-input", "--json"]).done;
+    assert.notEqual(JSON.parse(result.out).error?.code, "AUTH_REQUIRED");
+    assert.match(result.err, /already signed in; no approval was needed/);
+    assert.equal(codeRequests, before);
+  });
+  for (const [name, account, code, message, remedy] of [
+    ["ends the service's calls", silentUrl, "ACCOUNT_UNREACHABLE", /signed in, but its background service could not reach http.* within 60 seconds/, /NODE_EXTRA_CA_CERTS.*`cotal daemon status/],
+    ["answers the service with 503", failingUrl, "ACCOUNT_REFUSED", /signed in, but http.* did not accept its registration for 60 seconds/, /asks again by itself.*`cotal daemon status/],
+  ] as const) {
+    await cell(`setup says why the computer is not in the account when the host ${name}`, async () => {
+      assert.equal((await run(["login", "--idp", account]).done).code, 0);
+      const { error } = JSON.parse((await run(["setup", "--idp", account, "--no-input", "--json"], daemonHome, native, 90_000).done).out);
+      assert.equal(error.code, "DEPENDENCY_UNAVAILABLE");
+      assert.equal(error.cause?.code, code);
+      assert.match(error.message, message);
+      assert.match(error.remedy, remedy);
+    });
+  }
 } finally {
   releasePrompt?.();
   for (const child of children) child.kill("SIGTERM");
@@ -200,7 +329,7 @@ try {
     const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
     child.once("close", () => { clearTimeout(timer); resolve(); });
   })));
-  await new Promise<void>((resolve) => idp.close(() => resolve()));
+  await Promise.all([idp, silent, failing].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
   console.log(`signal smoke root: ${root}`);
   if (!keep) rmSync(root, { recursive: true, force: true });
 }

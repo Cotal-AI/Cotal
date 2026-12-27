@@ -27,7 +27,7 @@
  * Run: pnpm smoke:service-target-hint
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -41,7 +41,11 @@ if (!existsSync(BIN)) {
 
 const { check, finish } = createSuite();
 const home = mkdtempSync(join(tmpdir(), "cotal-service-hint-"));
-const node = realpathSync(process.execPath);
+// A service refuses a program that other accounts can write, which is what a hosted runner's own Node is.
+const bin = join(realpathSync(home), "bin"), node = join(bin, "node");
+mkdirSync(bin);
+copyFileSync(process.execPath, node);
+chmodSync(node, 0o700);
 const neutral = join(home, "neutral");
 mkdirSync(neutral);
 mkdirSync(join(home, ".cotal"), { mode: 0o700 });
@@ -49,7 +53,7 @@ process.on("exit", (code) => { if (code === 0) rmSync(home, { recursive: true, f
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 // pnpm can prepend a relative bin directory, which service add refuses for bare executable names.
-const path = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute).join(delimiter);
+const path = [bin, ...(process.env.PATH ?? "").split(delimiter)].filter(isAbsolute).join(delimiter);
 const env = { ...HOST_ENV, PATH: path, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
 const run = (args: string[], cwd = neutral) => {
   const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });

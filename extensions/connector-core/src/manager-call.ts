@@ -25,6 +25,7 @@ import {
   replyRefusedBeforeEffect,
   resolveService,
   standaloneConnectOpts,
+  unansweredDial,
   type EpAttributedReply,
   type EpCaller,
   type EpVerbTarget,
@@ -34,6 +35,7 @@ import {
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
+import { invokeWithStaticManagerRoute, staticSelfManagerInstance } from "./static-manager-route.js";
 
 type ManagerConfig = Pick<AgentConfig, "space" | "servers" | "tls" | "lifecycleUid" | "userAuth" | "managerInstanceId">;
 type UserAuth = NonNullable<AgentConfig["userAuth"]>;
@@ -98,6 +100,31 @@ export class AgentManagerCalls {
 
   clear(): void {
     this.managerBearers.clear();
+  }
+
+  invokeStaticRoute(
+    endpoint: string,
+    command: string,
+    args: Record<string, unknown> | undefined,
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
+  ): Promise<EpAttributedReply> {
+    return invokeWithStaticManagerRoute(this.config, (routed) => this.invokeEndpoint(endpoint, command, args, routed), endpoint, command, opts);
+  }
+
+  async staticSelfInvoke(
+    command: string,
+    args: Record<string, unknown> | undefined,
+    opts: NonNullable<Parameters<CotalEndpoint["invokeService"]>[3]>,
+  ): Promise<EpAttributedReply> {
+    const pinnedInstanceId = staticSelfManagerInstance(this.config, BASELINE_LIFECYCLE_ENDPOINT, command, opts.target, opts.instanceId);
+    const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
+    const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined && pinnedInstanceId === undefined
+      ? this.config.managerInstanceId : undefined;
+    return this.invokeStaticRoute(BASELINE_LIFECYCLE_ENDPOINT, command, args, {
+      ...opts,
+      ...(pinnedInstanceId !== undefined ? { instanceId: pinnedInstanceId } : {}),
+      ...(classInstanceId !== undefined ? { classInstanceId } : {}),
+    });
   }
 
   /** The control credential is independent of the bearer used by the standing connection. */
@@ -237,15 +264,7 @@ export class AgentManagerCalls {
           }) : undefined,
         });
       } else {
-        // Static launches keep their class-only grants. Resolve the launching manager's
-        // attributed describe, then use the existing bind fence to refuse sibling deliveries
-        // before effects. An explicit instance retains its existing route and grant rules.
-        const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
-        const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined
-          ? this.config.managerInstanceId : undefined;
-        r = await this.invokeEndpoint(BASELINE_LIFECYCLE_ENDPOINT, command, input, {
-          ...opts, ...(classInstanceId !== undefined ? { classInstanceId } : {}),
-        });
+        r = await this.staticSelfInvoke(command, input, opts);
       }
     } catch (e) {
       // The verdict "nobody answered" comes from core's answer-provenance marker, NEVER from the
@@ -424,8 +443,10 @@ export async function invokeUserManager(
       return resolve(signal, remaining());
     }
   };
-  const connect = async (signal = opts.signal, deadline = Date.now() + (opts.deadlineMs ?? 10_000)) => {
+  const connect = async (signal = opts.signal, deadline = opts.deadlineMs === undefined ? undefined : Date.now() + opts.deadlineMs) => {
     const token = await bearer(signal);
+    // The credential may take longer than a connection has. Only a deadline that the caller names covers both.
+    const until = deadline ?? Date.now() + 10_000;
     let credentialId: string | undefined;
     try {
       ({ caller, instanceId, credentialId } = managerCallerBinding(token, {
@@ -436,7 +457,7 @@ export async function invokeUserManager(
     }
     const connectOpts = standaloneConnectOpts({ bearer: token, sentinelCreds: user.sentinelCreds, tls: config.tls });
     signal?.throwIfAborted();
-    const left = deadline - Date.now();
+    const left = until - Date.now();
     if (left <= 0) throw new EpEnvelopeError("deadline-exceeded",
       "the deadline passed before the manager was connected; the manager request WAS NOT RUN", undefined, "not-executed");
     try {
@@ -450,7 +471,8 @@ export async function invokeUserManager(
       signal?.throwIfAborted();
       if (error instanceof EpEnvelopeError) throw error;
       throw new EpEnvelopeError(isAuthRejection(error) ? "permission-denied" : "unavailable",
-        error instanceof Error ? error.message : String(error), undefined, "not-executed");
+        unansweredDial(error) === "timeout" ? "the message server did not answer in time; the manager request WAS NOT RUN"
+          : error instanceof Error ? error.message : String(error), undefined, "not-executed");
     }
     // An in-flight dial has no connection handle to close yet. A late result never publishes, and
     // it is closed here because a follow that stopped or reached its deadline has already returned.

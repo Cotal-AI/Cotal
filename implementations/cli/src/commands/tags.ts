@@ -63,8 +63,7 @@ function failure(error: unknown, target: { space: string; channel: string }, act
   if (native?.code === "unavailable" && native.outcome === "not-executed")
     return new CommandFailure("failed", "OPERATION_FAILED", native.message, { target, native: detail });
   if (!invoked || native?.outcome === "not-executed") {
-    const code = native?.code === "resource-exhausted" ? "LIFECYCLE_BLOCKED"
-      : native?.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(native?.code);
+    const code = nativeEndpointRefusal(native?.code);
     if (code) return new CommandFailure("refused", code, native!.message, { target, native: detail,
       ...(code === "PERMISSION_DENIED" && !reply ? { remedy: DISPLAY_LABEL_UPGRADE } : {}) });
   }

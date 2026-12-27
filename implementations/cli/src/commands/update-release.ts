@@ -8,12 +8,13 @@ import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recor
 import { displayRemedy } from "../lib/self-exec.js";
 import { releaseArchiveMetadata } from "../lib/release-archive.js";
 import { readUpdatePending } from "../lib/update-pending.js";
+import { leaveOutUnusedPrograms } from "../lib/unused-programs.js";
 import { readStamp } from "../seed/authority.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
 import { failUpdate } from "./update-failure-note.js";
-import { recordUpdateStop } from "./update-refusal-record.js";
+import { recordUpdateStop, updateStopReason } from "./update-refusal-record.js";
 import { type CommandResult, FORWARDED_SIGNALS, RegistryUnavailable, StagingTimeout, finishInterrupt, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
@@ -78,7 +79,7 @@ export function reportRestartAdmission(error: unknown, targetVersion: string, rt
     rt.out(reason);
     return 0;
   }
-  recordUpdateStop(targetVersion, "waiting for agents to stop", error);
+  recordUpdateStop(targetVersion, updateStopReason("the service restart check", error), error);
   failUpdate(rt, "update admission refused", `update admission refused: ${message(error)}`);
   return 1;
 }
@@ -196,6 +197,7 @@ async function checkInstalledClosure(version: string, releasePackages: ReadonlyS
     writeFileSync(join(staging, "package.json"), JSON.stringify({
       overrides: Object.fromEntries([...releasePackages, ...names].map(name => [name, version])),
     }));
+    leaveOutUnusedPrograms(staging);
     const specs = names.map(name => `${name}@${version}`);
     const args = ["install", "--prefix", staging, "--cache", join(staging, ".npm-cache"), "--json", "--logs-max=0", "--update-notifier=false", "--ignore-scripts", "--package-lock=false", "--no-audit", "--no-fund", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--prefer-online", ...specs];
     const install = updateCacheInstallKey();

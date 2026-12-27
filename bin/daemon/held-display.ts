@@ -4,9 +4,9 @@ import { readHeldAgents, type HeldAgents } from "./held-agents.js";
 const UNKNOWN: HeldAgents = { state: "unknown" };
 
 /**
- * The held-agents member of a stopped service's portrait. Only this daemon decides unknown: any failure of the read is unknown and never a count.
+ * The display-only held-agents member, counted over every space of this home. Any failure of the read is unknown and never a count.
  */
-export async function heldAgentsOfStoppedService(home: string | undefined): Promise<HeldAgents> {
+export async function heldAgentsForDisplay(home: string | undefined): Promise<HeldAgents> {
   // `readHeldSeats` throws `unsupportedTransport` off Linux (packages/seat/src/held-seats.ts), so no custodian holds a seat there and no read is made.
   if (process.platform !== "linux") return { state: "known", count: 0 };
   try {
@@ -16,6 +16,12 @@ export async function heldAgentsOfStoppedService(home: string | undefined): Prom
     console.error(`The held agents could not be read: ${error instanceof Error ? `${error.constructor.name}: ${error.message}` : "a value that is not an Error was thrown"}`);
     return UNKNOWN;
   }
+}
+
+export function runningHeldSentence(held: HeldAgents | undefined): string | undefined {
+  if (held?.state !== "known" || held.count === 0) return;
+  return held.count === 1 ? "1 agent is running, but Cotal isn’t managing it right now."
+    : `${held.count} agents are running, but Cotal isn’t managing them right now.`;
 }
 
 /** A plain Remove asks first beside a held seat or a held state that could not be read. Only known 0 or no member skips the question. */

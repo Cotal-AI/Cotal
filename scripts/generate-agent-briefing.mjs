@@ -48,16 +48,23 @@ const metadata = [
 ].join("\n");
 
 const markdown = `Every connector hands its agent one briefing when the session starts: who it is, to orient
-first, to use its mesh tools rather than the command line, when to send feedback, to keep multi-agent
-work on the mesh, when a durable workflow run is the right tool, where to talk, how a peer message
-reaches it, how to reply, and the reply etiquette. Connector core renders the guidance from the tools
-the connection can call. Each harness adds how a peer message appears in its model's context.
+first, to use its mesh tools rather than the command line, when to send feedback, how a Cotal peer
+differs from a private subagent, what a durable workflow run does, whose rule on where to report comes
+first and what to do without one, how a peer message reaches it, how to reply, and what a message can
+cost. Connector core renders the guidance from the tools the connection can call. Each harness adds how a peer message appears in its model's context.
 This page is rendered from that module for an agent named \`alice\` with the role \`reviewer\`
 in the space \`main\`, so a wording change shows up here as a diff of what each harness will read.
 
 The briefing is the ambient text. The live facts (identity, access, who is present, unread
 count) are the orientation card, which \`cotal_orientation\` returns at any time and which the
 connect result and the Claude Code session-start hook hand over without being asked.
+
+For a static credential, the card reports the channel rights of the accepted connection. A
+renewal or reconnect can change which channels the agent may join or post to. If the connector
+cannot verify the current rights, it marks them last known or unknown. The broker still checks
+each operation. If the channel permissions of the accepted credential cannot be read, the rights
+stay unknown: the connector refuses channel posts and joins, and stored channel copies wait until
+the agent connects with a credential it can read.
 
 ${sections.join("\n")}
 Generated from [\`briefing.ts\`](../extensions/connector-core/src/briefing.ts) by \`pnpm gen:briefingdoc\`.

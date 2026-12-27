@@ -390,6 +390,10 @@ console.log("capabilities");
   ok("artifacts from an artifacts-read holder is refused", same(wider, ["capabilities:artifacts"]), wider);
   const none = names(over(evidence({ capabilities: ["spawn", "run"] }), { capabilities: ["artifacts-read"] }));
   ok("artifacts-read from a spawner with neither token is refused", same(none, ["capabilities:artifacts-read"]), none);
+  const launcher = "managerinstance000000000000001";
+  const pinned = evidence({ capabilities: ["spawn"], managerInstanceId: launcher });
+  ok("launcher-pinned baseline rows do not widen delegated spawn authority",
+    over(pinned, { capabilities: ["spawn"] }).length === 0 && over(evidence({ capabilities: ["spawn"] }), { capabilities: ["spawn"] }).length === 0);
 }
 
 console.log("ceiling modes");

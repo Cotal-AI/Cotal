@@ -45,6 +45,7 @@ const server = createServer(async (req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/api/auth/token") {
     tokenRequests++;
+    if (mode === "token-5xx") { res.writeHead(500).end("{}"); return; }
     const token = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub: "fixture", exp: Math.floor(Date.now() / 1000) + 600 })).toString("base64url")}.fixture`;
     const body = JSON.stringify({ token });
     if (mode === "token-headers") return;
@@ -89,6 +90,9 @@ async function refused(home: string): Promise<void> {
   assert.ok(elapsed >= 4900 && elapsed < 7000, `${mode}: one five-second budget, observed ${elapsed}ms`);
 }
 try {
+  mode = "token-5xx";
+  await assert.rejects(authorize(session("token-5xx").home), (error: unknown) =>
+    error instanceof Error && (error as { code?: string }).code === "unavailable" && error.message.includes("HTTP 500"));
   for (const arm of ["token-headers", "token-body", "sequential", "admin-headers", "admin-body"]) {
     const { home } = session(arm);
     mode = "prompt";

@@ -24,10 +24,12 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { caughtEnvelope } from "./turn-relay.js";
 import { lifecycleBlocked, lifecycleBlockedFrom } from "@cotal-ai/core";
-import { REMOTE_STANDING_BUDGET_MS, remoteStandingTimeLeft } from "./credential-renewal.js";
+import { OVER_STANDING_BUDGET, REMOTE_STANDING_BUDGET_MS, remoteStandingTimeLeft } from "./credential-renewal.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { managerFamilyCopyFile } from "./family-copy-file.js";
+import { logCredentialHistory } from "./registration-progress.js";
 
 /** The serve connection's ping, the same as every agent connection's (CotalEndpoint's default), so a
  *  Manager and its agents judge one outage alike: every 10 s, stale after 2 unanswered. */
@@ -204,7 +206,7 @@ export class ServePlane {
       // A subscribed replacement must be visible to the broker before the old rails retire.
       if (deadline === undefined) await nc.flush();
       else await this.deps.withTimeout(nc.flush(), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager standing serve flush exceeded its 10000ms aggregate budget");
+        `remote manager standing serve flush ${OVER_STANDING_BUDGET}`);
     } catch (e) {
       await this.parts.brokerTransport.discardServeCandidate(nc, handle);
       throw e;
@@ -272,10 +274,10 @@ export class ServePlane {
       // Let an admitted renewal finish owning its candidate before recovery opens another.
       if (deadline === undefined) await this.parts.credentialRenewal.remoteBundleRenewal;
       else await this.deps.withTimeout(Promise.resolve(this.parts.credentialRenewal.remoteBundleRenewal), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager closed-serve renewal wait exceeded its 10000ms aggregate budget");
+        `remote manager closed-serve renewal wait ${OVER_STANDING_BUDGET}`);
       if (this.leaseStopping || this.serviceServe !== s || s.nc !== closed) return true;
       if (deadline !== undefined) await this.deps.withTimeout(this.deps.renewRemoteBeforeRedial("serve", () => s.creds), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager closed-serve renewal wait exceeded its 10000ms aggregate budget");
+        `remote manager closed-serve renewal wait ${OVER_STANDING_BUDGET}`);
       else if (inspectCredHealth(s.creds ?? "").state !== "healthy" && s.creds !== undefined) {
         s.creds = await this.remintServeCreds(s);
         this.parts.credentialRenewal.scheduleServeRenewal(s.creds);
@@ -450,6 +452,8 @@ export class ServePlane {
       // error text - a crash-restart never silently skips eviction (no-fallbacks).
       const barrier = endpointRegistrationBarrier(authKv, this.config.space, {
         endpoint: MANAGER_ENDPOINT, instanceId: iid, opId: registrationOpId,
+        familyCopy: managerFamilyCopyFile(this.config.workspaceRoot, { space: this.config.space, endpoint: MANAGER_ENDPOINT, instanceId: iid }),
+        onFamilyReadComplete: logCredentialHistory,
         evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
       });
       const spec = { endpoint: MANAGER_ENDPOINT, owner: DEV_OWNER, clusterDigests: [artifacts.closureDigest], protocol: { v: 1 as const } };

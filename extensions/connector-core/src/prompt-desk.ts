@@ -58,6 +58,15 @@ export interface PromptSpec {
   settleMs: number;
 }
 
+const TITLE_MAX = 200;
+
+/** `text` as a prompt's title: one line, cut to the desk's limit and never inside an emoji, since the
+ *  desk refuses a title that ends in half of one. */
+export function promptTitle(text: string, fallback = ""): string {
+  const line = text.replace(/[\r\n]+/g, " ").trim() || fallback;
+  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : line;
+}
+
 /** The accepted answer, as the adapter hands it to its harness. `by` comes from the request subject. */
 export interface PromptVerdict {
   option: string;

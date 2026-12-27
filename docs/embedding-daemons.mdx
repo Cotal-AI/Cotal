@@ -267,7 +267,7 @@ bounded by the JetStream request timeout. A watch that finishes binding to a ret
 connection is deleted instead of installed. A connection that already closed cannot
 carry the delete, so the broker reclaims its consumer after five minutes of inactivity.
 A failed delete emits a warning and also leaves reclamation to the broker.
-[`watchDeliveryLease` in endpoint.ts](../packages/core/src/endpoint.ts) owns this behavior.
+[`watchDeliveryLease` in endpoint-delivery-lease.ts](../packages/core/src/endpoint-delivery-lease.ts) owns this behavior.
 
 ## Daemon credential renewal
 

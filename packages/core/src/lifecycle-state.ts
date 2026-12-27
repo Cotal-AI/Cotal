@@ -235,10 +235,13 @@ export function parseSourceMember(member: unknown): { kind: "root" } | { kind: "
   throw new EpEnvelopeError("failed-precondition", `sourceChain member ${JSON.stringify(member)} is not root | handle.<issuerKeyId>.<id> | session.<sessionId> (SPEC 13.1)`);
 }
 
+/** Validate a whole sourceChain: the root alone, handles alone with none twice, or one session (SPEC 13.1). */
 export function assertSourceChain(v: unknown, what: string): string[] {
   if (!Array.isArray(v) || v.length === 0)
     throw new EpEnvelopeError("failed-precondition", `${what} must be a non-empty sourceChain (SPEC 13.1: the FULL verified lineage, never absent)`);
-  for (const m of v) parseSourceMember(m);
+  const kinds = v.map((m) => parseSourceMember(m).kind);
+  if (kinds.length > 1 && (kinds.some((kind) => kind !== "handle") || new Set(v).size !== v.length))
+    throw new EpEnvelopeError("failed-precondition", `${what} ${JSON.stringify(v)} is none of ["root"], a duplicate-free handle chain or ["session.<sessionId>"] (SPEC 13.1)`);
   return v as string[];
 }
 

@@ -196,6 +196,9 @@ try {
     () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00001", holderPrincipal: "not-a-principal", sourceChain: ["root"], exp: NOW + 60_000 }), "failed-precondition");
   await rejects("an empty sourceChain refuses (the FULL lineage is required)",
     () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00002", holderPrincipal: "local.victim", sourceChain: [], exp: NOW + 60_000 }), "failed-precondition");
+  for (const sourceChain of [["root", "root"], ["root", "handle.k1.h1"], ["root", "session.s1"], ["handle.k1.h1", "session.s1"], ["session.s1", "session.s2"], ["handle.k1.h1", "handle.k1.h1"]])
+    await rejects(`a mint with the sourceChain ${JSON.stringify(sourceChain)} refuses (none of the three SPEC 13.1 lineages)`,
+      () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00004", holderPrincipal: "local.victim", sourceChain, exp: NOW + 60_000 }), "failed-precondition");
   // holderPrincipal is BOUND to the uid's reserved identity (the barrier evicts it, so a trusted
   // caller cannot ledger a row naming a FOREIGN principal to KICK).
   await rejects("a mint whose holderPrincipal is a valid-but-FOREIGN principal (not the uid's reserved identity) refuses",
@@ -215,6 +218,14 @@ try {
     const idx = await authKv.get(`bysrc.k1.h1.${uid1}.hcred001`);
     c("a handle mint writes its per-ancestor lineage index row (bysrc.<kid>.<id>.<uid>.<credId>)",
       idx !== null && idx.operation === "PUT" && (JSON.parse(dec.decode(idx.value)) as { ref: string }).ref === credRowKey(uid1, "hcred001"));
+  }
+  {
+    // The control for the refused mixes above: a full chain of two handles mints, and each handle gets its index row.
+    await createSourceGateOpen(reg, { issuerKeyId: "k1", id: "h3" });
+    const both = await stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "hcred004", holderPrincipal: "local.victim", sourceChain: ["handle.k1.h1", "handle.k1.h3"], exp: NOW + 60_000 });
+    await finalizeAgentMint(reg, both);
+    const indexed = await Promise.all(["h1", "h3"].map(async (id) => (await authKv.get(`bysrc.k1.${id}.${uid1}.hcred004`))?.operation));
+    c("a mint with a chain of two different handles succeeds and writes an index row for each", indexed.every((op) => op === "PUT"), indexed);
   }
   {
     // THE RACE: stage observes the gates, then the source gate freezes (a revocation's fence),
@@ -595,6 +606,54 @@ try {
       const answered = await scans();
       c("the next ledger scan succeeds on the same scanner", answered[0].status === "fulfilled", answered[0]);
       c("the next records scan succeeds on the same scanner", answered[1].status === "fulfilled", answered[1]);
+    } finally {
+      await relayed.close();
+      relay.close();
+    }
+  }
+
+  console.log("O. a scan whose connection breaks after the broker sent the rows is refused, and the next one is whole");
+  {
+    // The relay lets one row of a scan through, loses the others and breaks the connection a moment later.
+    let armed = false, fired = 0, connections = 0;
+    const relay = createServer((client) => {
+      connections++;
+      const upstream = connectTcp(PORT, "127.0.0.1");
+      let held: Buffer = Buffer.alloc(0), rows = 0, losing = false;
+      client.on("data", (chunk) => upstream.write(chunk)).on("error", () => upstream.destroy()).on("close", () => upstream.destroy());
+      upstream.on("error", () => client.destroy()).on("close", () => client.destroy()).on("data", (chunk: Buffer) => {
+        held = Buffer.concat([held, chunk]);
+        for (let eol = held.indexOf("\r\n"); eol >= 0; eol = held.indexOf("\r\n")) {
+          const line = held.subarray(0, eol).toString("latin1"), message = /^H?MSG /.test(line);
+          const whole = eol + 2 + (message ? Number(line.split(" ").at(-1)) + 2 : 0);
+          if (held.length < whole) return;
+          const row = message && line.includes("$JS.ACK.");
+          if (armed && row && ++rows === 2) {
+            armed = false; fired++; losing = true;
+            setTimeout(() => { client.destroy(); upstream.destroy(); }, 400);
+          }
+          if (!(losing && row)) client.write(held.subarray(0, whole));
+          held = held.subarray(whole);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = await connect({ servers: `nats://127.0.0.1:${(relay.address() as AddressInfo).port}`, user: "auth", pass: "pw", reconnectTimeWait: 100, maxReconnectAttempts: -1 });
+    try {
+      const scanner = makeLedgerScannerOverConnection(relayed, SPACE);
+      // The broker's own list of the family's subjects, each with its last revision, is what a whole scan has to return.
+      const prefix = `$KV.${epAuthBucket(SPACE)}.`, jsm = await jetstreamManager(nc), stream = `KV_${epAuthBucket(SPACE)}`;
+      const { state } = await jsm.streams.info(stream, { subjects_filter: `${prefix}cred.>` });
+      const kept = await Promise.all(Object.keys(state.subjects ?? {}).map(async (subject) => `${subject} ${(await jsm.streams.getMessage(stream, { last_by_subj: subject }))?.seq}`));
+      const scan = async () => (await scanner.scanCredentialRoots()).map(({ key, seq }) => `${prefix}${key} ${seq}`).sort().join("\n");
+      const rows = kept.sort().join("\n");
+      c("control: over a whole link a scan returns the broker's rows, of which there are several", kept.length >= 3 && await scan() === rows, kept.length);
+      armed = true;
+      const refusal = await scan().then(() => "no throw", (e: unknown) => e instanceof EpEnvelopeError ? `${e.code}: ${e.message}` : String(e));
+      c("the scan that lost rows is refused because of them", /^unavailable: .*lost rows the broker had sent/.test(refusal), refusal);
+      c("control: the connection broke once, after the first row", fired === 1 && connections === 2, { fired, connections });
+      const again = await scan();
+      c("the next scan over the same connection returns the broker's rows", again === rows, { again, rows });
     } finally {
       await relayed.close();
       relay.close();

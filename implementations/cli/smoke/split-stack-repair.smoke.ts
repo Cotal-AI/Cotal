@@ -34,7 +34,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type SpaceAuth } from "@cotal-ai/core";
-import { createSuite, freePort } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import {
   authDir,
   assertRecordIdentity,
@@ -309,10 +309,13 @@ async function openControllerStack(
   const cotalHome = join(root, label, "home");
   mkdirSync(ws, { recursive: true, mode: 0o700 });
   mkdirSync(cotalHome, { recursive: true, mode: 0o700 });
+  const sandbox = recordSmokeSandbox({ root: ws, cotalHome, xdgConfigHome: sharedXdgHome });
   const server = `nats://127.0.0.1:${await freePort()}`;
   const env = sandboxedCliEnv(cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" });
-  const cli = async (args: readonly string[], timeoutMs = 180_000) =>
-    await runCliAsync([distCli, ...args], { cwd: ws, env, timeoutMs });
+  const cli = async (args: readonly string[], timeoutMs = 180_000) => {
+    assertSmokeSandboxDown(sandbox, args, { cwd: ws, env });
+    return await runCliAsync([distCli, ...args], { cwd: ws, env, timeoutMs });
+  };
   const tail = (r: CliRun) => oneLine(`${r.stdout}\n${r.stderr}`).slice(-220);
   // The product's own Manager, not a stand-in: the update's continuity check asks it for its status
   // over the mesh and fails the whole command when nothing answers.

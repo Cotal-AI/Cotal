@@ -35,6 +35,16 @@ A connector gives an application such as OpenCode or Claude Code its Cotal tools
 
 `cotal spawn --detach` starts the agent on the Manager's host, where the application and working directory must exist. The broker can run elsewhere. The Manager lists processes it owns. The roster also includes agents you start directly in a terminal.
 
+On Linux, the built-in PTY runtime gives each launch its own cgroup when the unified cgroup v2
+hierarchy is mounted and the user service manager answers. User lingering must be enabled or the
+Manager must already run under the user service. Ordinary launches remain available if these
+requirements are not met. On macOS each launch is a launchd job of its own, and on Windows it runs
+in a job object of its own.
+
+Each of the three includes descendants that detach. It excludes work handed to another service, such as a
+container engine, a separately started service unit, or a remote machine. This is insufficient for
+[automatic supervision](workflow-effects.mdx#supervision).
+
 ## The delivery service handles missed channel messages
 
 A live channel reaches current listeners. In an authenticated space, a direct `@mention` can also queue a copy for a recipient with read access. Retained channel history is available separately.

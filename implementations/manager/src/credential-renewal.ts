@@ -1,9 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { accountFromCreds, credsClaims, credsRenewalDelayMs, DEFAULT_SERVER, divergentSecretStoreNotice, EpEnvelopeError, inspectCredHealth, mintCreds, parseDaemonStoreAnswer, parseSecretStoreIdentity, rejectionText, REMOTE_MANAGER_IDENTITY_NAMES, ReconnectBusyError, requestSafeReconnect, sameSecretStoreIdentity, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, type ControlReply, type CredHealth, type DaemonStoreAnswer, type DeliveryLeaseInfo, type EpServeHandle, type SecretStoreIdentity } from "@cotal-ai/core";
-import { agentSecretKeyForFile, DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, getSpaceAuth, MEMBERSHIP_RW_CREDS_KIND, readDaemonEndpointInstanceId, remintDaemonCreds, renewDaemonEndpoint, spaceMaterialKey, SYSTEM_CREDS_FILES, writeRenewalRecord, type RemintResult, type RenewalRecord } from "@cotal-ai/workspace";
+import { agentSecretKeyForFile, DAEMON_ENDPOINT_BOOTSTRAPS, daemonEndpointAnswer, daemonEndpointRegistration, DELIVERY_CREDS_KIND, getSpaceAuth, isDaemonNotReady, MEMBERSHIP_RW_CREDS_KIND, readDaemonEndpointInstanceId, remintDaemonCreds, renewDaemonEndpoint, spaceMaterialKey, SYSTEM_CREDS_FILES, writeRenewalRecord, type RemintResult, type RenewalRecord } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { credsAuthenticator, RequestError, type NatsConnection } from "@nats-io/transport-node";
+import { DAEMON_ENDPOINT_CHECK_MS, DaemonEndpointCheck } from "./daemon-endpoint-check.js";
 import { isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers } from "./endpoint-evict.js";
 import { STATIC_RECONCILE_RETRY_DELAYS_MS } from "./managed-static-lifecycle.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -49,12 +50,18 @@ export function credRenewIntervalMs(ttlSeconds: number): number {
   return Math.max(1, Math.floor((ttlSeconds / 4) * 1000));
 }
 
-export const REMOTE_STANDING_BUDGET_MS = 10_000;
+/** Long enough for a slow path, where one answer or one dial can take many seconds. A renewal pass comes at most 75 seconds
+ *  after the last, sooner for a short standing lifetime, and one that finds a renewal in flight joins it. */
+export const REMOTE_STANDING_BUDGET_MS = 30_000;
+/** How long a stopping Manager that has started waits for a renewal in flight. After it, the renewal's own stop check refuses
+ *  adoption. A stop during the start waits for the start itself, with its first renewal. */
+export const REMOTE_STANDING_STOP_WAIT_MS = 10_000;
+export const OVER_STANDING_BUDGET = `exceeded its ${REMOTE_STANDING_BUDGET_MS}ms aggregate budget`;
 
 /** One absolute budget across authority, preflight and adoption waits, or one closed-serve attempt. */
 export function remoteStandingTimeLeft(deadline: number): number {
   const left = deadline - performance.now();
-  if (left <= 0) throw new Error("remote manager standing operation exceeded its 10000ms aggregate budget");
+  if (left <= 0) throw new Error(`remote manager standing operation ${OVER_STANDING_BUDGET}`);
   return Math.ceil(left);
 }
 
@@ -383,6 +390,8 @@ export class CredentialRenewal {
   }
 
   stopRetries(): void {
+    clearInterval(this.endpointCheckTimer);
+    this.endpointCheckTimer = undefined;
     clearTimeout(this.credentialPushRetry);
     this.credentialPushRetry = undefined;
     clearTimeout(this.remoteStandingRetry);
@@ -471,6 +480,46 @@ export class CredentialRenewal {
     return false;
   }
 
+  /** Asks the daemon between two passes whether it serves each registered endpoint, and renews one it stopped serving. */
+  private readonly endpointCheck = new DaemonEndpointCheck({
+    endpoints: Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS),
+    registration: (endpoint) => daemonEndpointRegistration(this.config.secrets, this.config.space, endpoint),
+    // One unanswered question says nothing, and the next check asks again.
+    ask: async (endpoint) => daemonEndpointAnswer(await this.ep.requestDeliveryAdmin("serveState", { endpoint }).catch((e: unknown): ControlReply => ({ ok: false, error: rejectionText(e) }))),
+    begin: () => this.beginLifecycle(),
+    owns: () => this.ownsDaemonRenewalNow(),
+    renew: async (endpoint) => {
+      const auth = await getSpaceAuth(this.config.secrets, this.config.space);
+      if (!auth) throw new Error(`no signing authority for space "${this.config.space}"`);
+      await renewDaemonEndpoint({
+        auth, servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, store: this.config.secrets,
+        log: (line) => console.error(line),
+      }, DAEMON_ENDPOINT_BOOTSTRAPS[endpoint]!());
+    },
+    notReady: isDaemonNotReady,
+    log: (line) => console.error(line),
+  });
+  private endpointCheckTimer?: ReturnType<typeof setInterval>;
+
+  /** Start the endpoint check. {@link stopRetries} ends it. */
+  startEndpointCheck(): void {
+    this.endpointCheckTimer ??= setInterval(() => { void this.checkDaemonEndpoints(); }, DAEMON_ENDPOINT_CHECK_MS);
+    this.endpointCheckTimer.unref?.();
+  }
+
+  /** One round of the endpoint check. Only the renewal owner asks. */
+  async checkDaemonEndpoints(): Promise<void> {
+    if (this.auth && this.daemonRenewalOwner && !this.leaseStopping) await this.endpointCheck.run();
+    else this.endpointCheck.reset();
+  }
+
+  /** Both conditions of {@link claimDaemonRenewalOwnership}, read again without changing either: a claim gives the
+   *  lease up when one challenge goes unanswered, and nothing would take it again before the next pass. */
+  private async ownsDaemonRenewalNow(): Promise<boolean> {
+    if (await this.daemonStoreRelation(STORE_CHALLENGE_TIMEOUT_MS) !== "shared") return false;
+    return (await this.ep.readDaemonRenewalLease())?.instanceId === this.managerInstanceId && this.daemonRenewalOwner;
+  }
+
   /** Renew each registered delivery-served endpoint (A1). An endpoint this space never registered (no
    *  persisted instance id) is skipped, so a daemon not asked to serve it is left alone. Never throws:
    *  each outcome is one record row, and a failure is logged loudly. */
@@ -480,20 +529,19 @@ export class CredentialRenewal {
     try { auth = await getSpaceAuth(this.config.secrets, this.config.space); }
     catch (e) { return [{ file: "endpoints", ok: false, error: rejectionText(e) }]; }
     if (!auth) return [];
-    for (const [name, spec] of Object.entries(DAEMON_ENDPOINT_BOOTSTRAPS)) {
-      const file = `endpoints/${name}`;
-      try {
-        if (await readDaemonEndpointInstanceId(this.config.secrets, this.config.space, name) === undefined) continue;
-        await renewDaemonEndpoint({
-          auth, servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, store: this.config.secrets,
-          log: (line) => console.error(line),
-        }, spec());
-        out.push({ file, ok: true });
-      } catch (e) {
-        console.error(`! credential renewal: endpoint ${name} was not renewed (${rejectionText(e)}); what still serves it does so until its credentials expire`);
-        out.push({ file, ok: false, error: rejectionText(e) });
+    await this.endpointCheck.exclusive(async () => {
+      for (const name of Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS)) {
+        const file = `endpoints/${name}`;
+        try {
+          if (await readDaemonEndpointInstanceId(this.config.secrets, this.config.space, name) === undefined) continue;
+          await this.endpointCheck.renew(name);
+          out.push({ file, ok: true });
+        } catch (e) {
+          console.error(`! credential renewal: endpoint ${name} was not renewed (${rejectionText(e)}); what still serves it does so until its credentials expire`);
+          out.push({ file, ok: false, error: rejectionText(e) });
+        }
       }
-    }
+    });
     return out;
   }
 
@@ -728,7 +776,7 @@ export class CredentialRenewal {
       // Only this continuation can adopt. A host operation may still issue after this wait times
       // out, but its late result cannot re-enter preflight or change any Manager holder.
       candidate = await withTimeout(remote.renewStandingBundle(processEpoch), remoteStandingTimeLeft(deadline),
-        "remote manager standing authority exceeded its 10000ms aggregate budget; issuance outcome is unknown");
+        `remote manager standing authority ${OVER_STANDING_BUDGET}; issuance outcome is unknown`);
       if (Object.keys(candidate).sort().join(",") !== [...REMOTE_MANAGER_IDENTITY_NAMES].sort().join(","))
         throw new Error("host returned an incomplete or widened standing credential family");
       for (const name of REMOTE_MANAGER_IDENTITY_NAMES) {
@@ -786,7 +834,7 @@ export class CredentialRenewal {
         })().catch((e) => console.error(`! remote manager retired serve drainage after renewal: ${rejectionText(e)}`)),
         ...(this.parts.goalWriter.goalWriter ? [this.pushRenewedCreds(this.parts.goalWriter.goalWriter.nc, "goal-writer")] : []),
         ...(this.parts.servePlane.sessionLedgerConn ? [this.pushRenewedCreds(this.parts.servePlane.sessionLedgerConn.nc, "session-ledger")] : []),
-      ]), remoteStandingTimeLeft(deadline), "remote manager standing reconnect exceeded its 10000ms aggregate budget; adopted transports keep their native reconnect ownership");
+      ]), remoteStandingTimeLeft(deadline), `remote manager standing reconnect ${OVER_STANDING_BUDGET}; adopted transports keep their native reconnect ownership`);
     } catch (e) {
       if (replacement) {
         await this.parts.brokerTransport.discardServeCandidate(replacement.nc, replacement.handle);

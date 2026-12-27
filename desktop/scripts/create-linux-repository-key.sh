@@ -91,7 +91,7 @@ kept=1
 printf 'The key is ready in %s.\n\nSigning fingerprint: %s\n\n' "$out" "$subkey"
 if [[ -z $backup ]]; then
   cat <<'TEXT'
-Set these together with the storage settings, as desktop/README.md describes:
+Set these together with the repository address, as desktop/README.md describes:
 1. The GitHub variable COTAL_LINUX_REPOSITORY_PUBLIC_KEY: the whole text of public-key.asc.
 2. The GitHub variable COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT: the fingerprint above.
 3. The secret COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY in the GitHub environment linux-repository: the whole text of signing-subkey.asc. Then delete signing-subkey.asc.

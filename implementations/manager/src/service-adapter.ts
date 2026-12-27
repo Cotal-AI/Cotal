@@ -15,7 +15,7 @@ import {
 } from "@cotal-ai/workspace";
 import { managerServiceLaunchSpec, managerServicePreservedExitScope, managerServiceStopScope } from "./service-child.js";
 import { managerServiceReadiness, observeManagerService } from "./service-observation.js";
-import { ptyPlatformRefusal } from "./runtime/index.js";
+import { ptyPlatformRefusal } from "./runtime/pty-platform.js";
 
 const managerPreset: ServicePreset = {
   kind: "service-preset", name: "manager", adapter: "manager-service", timeoutMs: 60000,

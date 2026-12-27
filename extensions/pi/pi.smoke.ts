@@ -1443,6 +1443,7 @@ for (const assistant of [
     );
     ok(env.COTAL_PI_FRESH_SESSION === "1", "fresh managed Pi seat carries explicit native freshness marker");
     ok(env.COTAL_PI_SUPERVISED_CWD === root, "managed Pi marks its authorized cwd for native project-trust handling");
+    ok(env.COTAL_SEAT_CWD === root && withoutEvents.env?.COTAL_SEAT_CWD === undefined, "the folder a managed Pi seat starts in rides too, and a launch without one names none");
     ok(
       typeof launch.sessionStatePath === "string" && env.COTAL_PI_SESSION_STATE === launch.sessionStatePath,
       "managed Pi launch env carries the exact session-state path",

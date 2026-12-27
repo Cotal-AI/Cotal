@@ -7,7 +7,9 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { skipSuite } from "@cotal-ai/smoke-kit";
 
+if (process.platform === "win32") skipSuite("reads Windows records from a POSIX host");
 const home = mkdtempSync(join(tmpdir(), "service-host-record-"));
 process.env.COTAL_HOME = join(home, ".cotal");
 const { observeServiceProcess, processServiceHost, requireProcessIdentity, serviceInstanceStore } = await import("../src/lib/service-instances.js");
@@ -21,7 +23,6 @@ const check = (name: string, condition: boolean, detail?: unknown): void => {
 const refused = (fn: () => unknown) => { try { fn(); return false; } catch (error) { return (error as { code?: string }).code === "SCHEMA_INVALID"; } };
 
 try {
-  assert.notEqual(process.platform, "win32", "this suite reads Windows records from a POSIX host");
   const space = "hostrecords", ts = new Date().toISOString(), self = requireProcessIdentity(process.pid);
   const custody = { custodian: self, pipe: `\\\\.\\pipe\\cotal-custody-${"a".repeat(32)}`, capability: `custody-${randomUUID()}.key` };
   const windowsHost = { platform: "win32" as const, machine: "b".repeat(64), machineSource: "uefi" as const, sid: "S-1-5-21-1004336348-1177238915-682003330-1001", name: "winhost" };

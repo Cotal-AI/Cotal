@@ -79,8 +79,8 @@ test('connector file loads are classified only in their own bundle', () => {
     ['@cotal-ai/connector-codex', 'host.js', 'pathToFileURL(privateCopy).href', 'pathToFileURL(otherCopy).href'],
     ['@cotal-ai/connector-codex', 'host.js', 'devUrl', 'otherUrl'],
     ['@cotal-ai/connector-opencode', 'personal/index.js', 'pathToFileURL(join(dir,"current","plugin.js")).href', 'pathToFileURL(join(dir,"next","plugin.js")).href'],
-    ['@cotal-ai/connector-opencode', 'plugin/shared-seat.mjs', 'new URL("./index.js", import.meta.url).href', 'new URL("../plugin/index.js", import.meta.url).href'],
-    ['@cotal-ai/connector-opencode', 'shared/index.js', 'new URL("../plugin/index.js", import.meta.url).href', 'new URL("./index.js", import.meta.url).href'],
+    ['@cotal-ai/connector-opencode', 'plugin/shared-seat.mjs', 'new URL("./index.js",import.meta.url).href', 'new URL("../plugin/index.js",import.meta.url).href'],
+    ['@cotal-ai/connector-opencode', 'shared/index.js', 'new URL("../plugin/index.js",import.meta.url).href', 'new URL("./index.js",import.meta.url).href'],
   ]) {
     const root = mkdtempSync(join(tmpdir(), 'runtime-deps-'));
     try {

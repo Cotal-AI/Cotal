@@ -9,7 +9,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { EpEnvelopeError, LOCAL_FORK_SNAPSHOT_MAX_BYTES, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type ControlEndpoint, type EpCaller, type SavedSessionInfo, type SavedSessionListOpts, type SavedSessionSource, type SeatModeInfo } from "@cotal-ai/core";
-import { isCommandFailure, isTrustedProject } from "@cotal-ai/workspace";
+import { isCommandFailure, isTrustedProject, openFolderWriterGap } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ExecutionRuntime } from "./runtime/index.js";
 import { readLocalForkSource, type LiveForkPin } from "./control-fork-source.js";
@@ -199,7 +199,7 @@ export class HarnessSessions {
     if (!capture || !opts.caller) return { refusal: "resume: the Manager requires the authenticated host owner to read a native session ID" };
     this.admit(opts.caller);
     try {
-      const source = await capture({ id, cwd: opts.cwd, resolvedBinaries: opts.resolvedBinaries, resolvedPath: opts.resolvedPath, envAllow: opts.envAllow });
+      const source = await capture({ id, cwd: opts.cwd, folderWriterGap: openFolderWriterGap, resolvedBinaries: opts.resolvedBinaries, resolvedPath: opts.resolvedPath, envAllow: opts.envAllow });
       if (source.cwd !== opts.cwd || !nativeKey(source.store) || !nativeKey(source.revision) ||
           !(source.snapshot instanceof Uint8Array) || source.snapshot.byteLength < 1 || source.snapshot.byteLength > LOCAL_FORK_SNAPSHOT_MAX_BYTES)
         throw new Error("the connector did not capture a bounded snapshot for this launch directory");
@@ -253,7 +253,7 @@ export class HarnessSessions {
     }
     let listed;
     try {
-      listed = await connector.sessions.list({ cwd, resolvedBinaries: harness.binaries, ...(harness.path !== undefined ? { resolvedPath: harness.path } : {}), ...(envAllow ? { envAllow } : {}) });
+      listed = await connector.sessions.list({ cwd, folderWriterGap: openFolderWriterGap, resolvedBinaries: harness.binaries, ...(harness.path !== undefined ? { resolvedPath: harness.path } : {}), ...(envAllow ? { envAllow } : {}) });
     } catch (e) {
       logLocal(agent, "listing failed", e);
       throw new EpEnvelopeError("unavailable", `${agent} did not list its saved sessions; the reason is in this Manager's log (harness-sessions)`, undefined, "not-executed");
@@ -387,7 +387,7 @@ export class HarnessSessions {
     // or a listing from another store, is refused rather than forked as it is today.
     let current;
     try {
-      current = await opts.connector.sessions!.list({ cwd: opts.cwd, ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.resolvedPath !== undefined ? { resolvedPath: opts.resolvedPath } : {}), ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
+      current = await opts.connector.sessions!.list({ cwd: opts.cwd, folderWriterGap: openFolderWriterGap, ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.resolvedPath !== undefined ? { resolvedPath: opts.resolvedPath } : {}), ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
     } catch (e) {
       logLocal(opts.connector.name, "listing to check a handle failed", e);
       if (claimedNow && this.handles.get(handle) === bound && bound.boundTo === requestId) bound.boundTo = undefined;
@@ -413,7 +413,7 @@ export class HarnessSessions {
     // seat forks the conversation as it was listed and the record keeps no source id.
     let snapshot: unknown;
     try {
-      snapshot = await capture({ cwd: opts.cwd, id: bound.sessionId, store: bound.store, revision: bound.revision,
+      snapshot = await capture({ cwd: opts.cwd, folderWriterGap: openFolderWriterGap, id: bound.sessionId, store: bound.store, revision: bound.revision,
         ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.resolvedPath !== undefined ? { resolvedPath: opts.resolvedPath } : {}),
         ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
     } catch (e) {

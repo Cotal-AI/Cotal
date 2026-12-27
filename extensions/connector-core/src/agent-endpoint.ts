@@ -25,6 +25,12 @@ export interface AgentEndpoint {
   /** Where a connector reports, late, the run an owner's turn shows in and a command's answer, for
    *  the read-back store `sent` lists. A report for an id the store has evicted is dropped. */
   readonly sent: SentReports;
+  /** Whether the settings lane has admitted a write that has not definitively settled. */
+  hasPendingOptionWrite(): boolean;
+  /** Fence new settings admissions while the worker prepares a live handoff. */
+  pauseOptionAdmissions(): void;
+  /** Remove a handoff fence after a cancelled drain. */
+  resumeOptionAdmissions(): void;
   /** Close every prompt and reply to every caller still waiting, refuse every queued command and
    *  every later `set-name`, `set-label` and `set-model`, then stop serving and wait for the handlers
    *  in flight.
@@ -104,7 +110,10 @@ async function prepareContracts(): Promise<void> {
  * `"owner"` serves the prompt commands to caller authority `owner` only, for a personally connected
  * conversation; the default also serves a `grant` caller. MCP changes are served only while it is
  * authenticated and the endpoint's live connection is protected (TLS on the socket, or a loopback
- * server), read on each request.
+ * server), read on each request. While `asleep` answers true the agent agreed to sleep: a new command,
+ * turn or change is refused `unavailable`, since the next start would not have it. `watchChanges`
+ * receives a check for the other side of that: whether an owner's change of the model, the name, a
+ * setting, a native resource or an MCP server is unanswered or has not settled. It must not throw.
  *
  * Rejects without a lifecycle UID, when the broker refuses the subscription (a credential minted
  * before the rows existed), and when the connection's
@@ -115,7 +124,7 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; onOptionPendingChanged?(pending: boolean): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent; asleep?(): boolean; watchChanges?(changing: () => boolean): void },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   if (opts.dispatcher?.steer && opts.dispatcher.sessionSteer) throw new TypeError("a connector serves at most one of steer and session-steer");
@@ -142,14 +151,15 @@ export async function openAgentEndpoint(
       showSent();
     },
   });
-  const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first, store.serves ? store : undefined);
-  const naming = createNameLane(ep, warn, opts.onNamed);
+  const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first, store.serves ? store : undefined, opts.asleep);
+  const naming = createNameLane(ep, warn, opts.onNamed, opts.asleep);
   // The settings lane is the runtime's, and `set-model` runs through it. A serve attaches only once
   // `servePrincipal` accepted it, so a second serve this endpoint refuses leaves the first serve's
   // connector in place, and detaches when the close starts.
   let showOptions = (): void => {};
   const options = optionLaneFor(ep.runtimeId, { warn });
-  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, authed, exclusive: (fn) => options.runExclusive(fn) });
+  const stopPendingWatch = opts.onOptionPendingChanged ? options.onPendingChanged(opts.onOptionPendingChanged) : undefined;
+  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, authed, exclusive: (fn) => options.runExclusive(fn), asleep: opts.asleep });
   // The steer lane is the runtime's: attach once the serve is accepted, detach when the close starts,
   // so no steer is handed over while the serve drains.
   const steerLane = steerLaneFor(ep.runtimeId, warn);
@@ -170,12 +180,14 @@ export async function openAgentEndpoint(
     ...store.handlers, steerHandler(steerFor), sessionSteerHandler(() => sessionSteer ?? sessionSteerLane.attach(undefined, authed)),
     ...optionHandlers(options), ...nativeHandlers(native), ...mcpHandlers(mcp),
   ] });
+  // After the serve is accepted, so a refused second serve leaves the first check, and before any request.
+  opts.watchChanges?.(() => model.busy || naming.busy || options.unanswered || native.changing || mcp.changing);
   steer = steerLane.attach(opts.dispatcher?.steer, store.serves ? store : undefined);
   sessionSteer = sessionSteerLane.attach(opts.dispatcher?.sessionSteer, authed);
-  const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
-  const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
+  const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions(), opts.asleep);
+  const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative(), opts.asleep);
   // The live connection decides, read on each request: a reconnect can move it to another server.
-  const detachMcp = mcp.attach(opts.dispatcher?.mcp, () => authed && ep.connectionProtected());
+  const detachMcp = mcp.attach(opts.dispatcher?.mcp, () => authed && ep.connectionProtected(), opts.asleep);
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
@@ -219,6 +231,7 @@ export async function openAgentEndpoint(
     steerFor.detach();
     sessionSteer?.detach();
     detachOptions();
+    stopPendingWatch?.();
     detachNative();
     detachMcp();
     desk.close();
@@ -251,5 +264,11 @@ export async function openAgentEndpoint(
     void close();
     throw e;
   }
-  return { prompts: desk, commands: lane, sent: store, close };
+  return {
+    prompts: desk, commands: lane, sent: store,
+    hasPendingOptionWrite: () => options.hasPendingWrite,
+    pauseOptionAdmissions: () => options.pauseAdmissions(),
+    resumeOptionAdmissions: () => options.resumeAdmissions(),
+    close,
+  };
 }

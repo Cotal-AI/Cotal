@@ -111,9 +111,8 @@ function filesUnder(dir) {
   return { count, bytes };
 }
 
-// The Linux runtime carries no npm manual pages.
+// The runtime carries no npm manual pages.
 function checkNpmManualPagesAbsent() {
-  if (process.platform !== 'linux') { console.log('SKIP npm manual pages are checked on the Linux runtime only'); return; }
   const npmDir = join(relocated, 'node_modules', 'npm');
   const prefixes = ['node_modules/npm/docs/output', 'node_modules/npm/man'];
   for (const prefix of prefixes) {

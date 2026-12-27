@@ -53,7 +53,7 @@ try {
   writeFileSync(preferenceFile, malformedPreference, { mode: 0o600 });
   try {
     const read = await desktopPolicy(undefined);
-    check(!read.ok && read.error.code === "OPERATION_FAILED", "an unreadable desktop policy read refuses, never showing a choice the person did not make");
+    check(read.ok && read.result.auto === "unknown" && read.result.notify === false, "a damaged desktop policy read names the lost choice as unknown, never one the person did not make");
     check(readFileSync(preferenceFile, "utf8") === malformedPreference, "a policy read does not rewrite malformed state");
     const chosen = await desktopPolicy(true);
     check(chosen.ok && chosen.result.auto === true && chosen.result.notify === false, "an explicit choice over malformed state is saved and keeps the known sibling");

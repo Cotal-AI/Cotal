@@ -15,7 +15,7 @@ import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type La
 import { approvedForkLaunch } from "./approved-fork2.js";
 import { captureOpenCodeResume, captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
 import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
-import { aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
+import { skillsEnv, aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
 import { runCatalogCommand } from "./catalog-command.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
@@ -137,6 +137,7 @@ async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCat
 export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
+  staticManagerInstanceRoutes: true,
   setup: { kind: "connector-setup", name: "opencode" },
   async startManagerHost({ workspace, space, owner, binaries, settings }) {
     const { headless, mode, admission, directories, model, ...extra } = settings;
@@ -333,7 +334,7 @@ export async function withSharedOpenCode<T>(options: SharedOpenCodeOptions, run:
   }
 }
 
-function buildLaunch(opts: LaunchOpts): LaunchSpec {
+export function buildLaunch(opts: LaunchOpts): LaunchSpec {
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.
     assertContinuationLaunch(opts);
@@ -358,7 +359,7 @@ function buildLaunch(opts: LaunchOpts): LaunchSpec {
       ...seatProviderEnv(opts.envAllow),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
-      ...nameEnv(opts),
+      ...nameEnv(opts), ...skillsEnv(opts.skills),
     };
     // Preserve an operator's machine-wide COTAL_OPENCODE_BIN pin from launchEnv. The manager's
     // boot-resolved executable is a fallback, not permission to overwrite that explicit choice.
@@ -387,9 +388,12 @@ function buildLaunch(opts: LaunchOpts): LaunchSpec {
     }
     // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
+    // The folder this seat was started in: the send tool also takes files from there.
+    if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     if (opts.backfillFloor !== undefined) env.COTAL_BACKFILL_FLOOR = String(opts.backfillFloor);
     if (opts.acceptedToken) env.COTAL_ACCEPTED_TOKEN = opts.acceptedToken;
     // The auto-submitted first turn (`cotal spawn --prompt`). It rides the child ENV, the same

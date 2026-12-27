@@ -468,6 +468,7 @@ try {
   const prompts2: { session: string; text: string; system?: string }[] = [];
   const instructions2 = `/api/experimental/session/${SID2}/instructions/entries`;
   let instructionValue: string | undefined;
+  let instructionsHeld: Promise<void> | undefined;
   let instructionsRead = false;
   let firstPromptFails = false;
   let firstPromptFailed = false;
@@ -569,7 +570,7 @@ try {
       }
       if (req.method === "PUT" && req.url === `${instructions2}/cotal-persona`) {
         instructionValue = (JSON.parse(raw) as { value: string }).value;
-        return void res.writeHead(204).end();
+        return void Promise.resolve(instructionsHeld).then(() => res.writeHead(204).end());
       }
       if (req.method === "GET" && req.url === instructions2) {
         instructionsRead = true;
@@ -702,12 +703,29 @@ try {
     delete process.env.COTAL_OPENCODE_PROMPT;
     process.env.COTAL_NAME = "Quiety2";
     process.env.COTAL_ID = "quiety2";
+    // This agent has no persona. Its owner's standing guidance still has to reach it.
+    delete process.env.COTAL_AGENT_FILE;
+    process.env.COTAL_SKILLS_DIR = join(dir2, "seat-skills");
+    mkdirSync(process.env.COTAL_SKILLS_DIR);
+    writeFileSync(join(process.env.COTAL_SKILLS_DIR, "guidance.md"), "Ask Ada before you publish.\n");
+    instructionValue = undefined;
     const before2 = prompts2.length;
     clearSetupGuard();
     const ctxB = fakeOpenCode2Context();
+    let releaseInstructions = () => {};
+    instructionsHeld = new Promise<void>((resolve) => { releaseInstructions = resolve; });
     dispose2 = await bootPlugin2(ctxB);
+    for (let i = 0; i < 100 && instructionValue === undefined; i++) await sleep(50);
+    const early = await Promise.resolve().then(() => ctxB.sessionHooks.get("prompt")?.({ sessionID: "ses_native", prompt: { text: "typed at once" } } as never)).then(() => "taken", (error: Error) => error.message);
+    check("on 2.x a prompt typed before the standing guidance is in place is refused", early.includes("still preparing the agent's instructions"), early);
+    releaseInstructions();
+    instructionsHeld = undefined;
     await sleep(1500);
     check("on 2.x a boot with no prompt drives no turn until a peer speaks (before a DM)", prompts2.length === before2, prompts2.slice(before2));
+    const given = instructionValue as string | undefined;
+    check("on 2.x standing guidance reaches an agent without a persona", given?.startsWith("You are connected to the Cotal mesh") === true && given.endsWith("Ask Ada before you publish."), given);
+    delete process.env.COTAL_SKILLS_DIR;
+    process.env.COTAL_AGENT_FILE = agentFile;
     for (let i = 0; i < 50; i++) {
       if (watcher2.getRoster().some((p) => p.card.name === "Quiety2")) break;
       await sleep(100);

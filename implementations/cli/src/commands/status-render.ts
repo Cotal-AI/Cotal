@@ -25,7 +25,7 @@ import { homeHoldsStack } from "../lib/paths.js";
 import { channelSeedRestartBlock } from "../lib/channel-seed.js";
 import { rootStoreProblem } from "../lib/store-dir.js";
 import { natsServerLabel } from "../lib/nats-bin.js";
-import { defaultLaunchBlock } from "../lib/status.js";
+import { defaultLaunchBlock, harnessText } from "../lib/status.js";
 import { readCursor } from "../seed/lock.js";
 import { responderText } from "./status-delivery.js";
 import { usesRecordedBroker } from "./status-legacy.js";
@@ -85,7 +85,7 @@ function machineSection(m: StatusResult["machine"]): Section {
   if (m.connectors === null) rows.push(["Connectors", cell("unreadable - see the warning below", "failed")]);
   else if (!m.connectors.length) rows.push(["Connectors", cell(`none installed · \`${displayCmd()} setup\``, "hint")]);
   for (const h of m.connectors ?? [])
-    rows.push([h.name, h.missing.length ? cell(`${h.missing.join(", ")} not on PATH`, "hint") : cell(h.requires.length ? `${h.requires.join(", ")} on PATH` : "in-process", "ok")]);
+    rows.push([h.name, cell(harnessText(h), h.missing.length ? "hint" : "ok")]);
   rows.push(["Skills (.agents)", skillsCell(m.skills)]);
   rows.push(["Web extension", m.web.installed === null ? cell(m.web.installedError ?? "unreadable", "failed") : m.web.installed ? cell("installed", "ok") : cell("not installed", "hint")]);
   // An install state that could not be read reads `down`, since only a known absence is `not installed`.
@@ -240,8 +240,8 @@ function stateCell(text: string, tone: Tone): Cell {
   return { text, tone, mark: tone === "hint" ? "○" : "●" };
 }
 
-/** The agent applications this machine has set up: those whose required executables are all on PATH,
- *  and the ones that run in this process. The rest are what `cotal setup` adds. */
+/** The agent applications this machine has set up: those whose required executables are all there,
+ *  on PATH or inside a desktop app, and the ones that run in this process. The rest are what `cotal setup` adds. */
 function setUpApplications(m: StatusResult["machine"]): string[] {
   return (m.connectors ?? []).filter((connector) => !connector.missing.length).map((connector) => connector.name);
 }
@@ -302,7 +302,8 @@ function machineOverview(r: StatusResult, wide: boolean, interactive: boolean, s
   if (wide)
     for (const connector of m.connectors ?? []) {
       if (m.integrations.some((item) => item.name.toLowerCase().includes(connector.name.toLowerCase()))) continue;
-      rows.push([connector.name, stateCell(connector.missing.length ? `${connector.missing.join(", ")} not on PATH` : connector.requires.length ? "available on PATH" : "in-process", connector.missing.length ? "waiting" : "ok")]);
+      const found = connector.requires.length > 0 && !connector.missing.length && !connector.desktop;
+      rows.push([connector.name, stateCell(found ? "available on PATH" : harnessText(connector), connector.missing.length ? "waiting" : "ok")]);
     }
   // A remote registration uses the broker elsewhere. Keep executable readiness in the full
   // diagnostics, without making a hosted client repair a binary it does not need to run.
@@ -573,7 +574,7 @@ function nextActions(r: StatusResult, seedFailed: boolean, interactive: boolean,
     if (interactive) items.push({ command: `${cmd} setup`, description: !s.resolved && s.code !== "not-started" ? "Set up an agent application and a space" : "Set up an agent application" });
     else if (connector && !s.resolved && s.code === "not-started" && s.root && s.space && !s.recordedRoot) {
       const guide = Object.hasOwn(OFFICIAL_CONNECTORS, connector.name) ? `connect-${connector.name}` : "connectors";
-      extra.push(`Install ${connector.missing.join(", ")} on PATH first. See https://docs.cotal.ai/docs/${guide}/.`);
+      extra.push(`Install ${[`${connector.missing.join(", ")} on PATH first`, ...connector.unread ?? []].join(". ")}. See https://docs.cotal.ai/docs/${guide}/.`);
       items.push({ command: `${cmd} setup --destination local --harness ${shellWord(connector.name)} --project ${shellWord(s.root)} --space ${shellWord(s.space)} --configure-only --no-input`, description: "" });
     } else items.push({ command: `${cmd} setup --help`, description: "See setup flags for scripts. Bare setup needs a terminal." });
   }

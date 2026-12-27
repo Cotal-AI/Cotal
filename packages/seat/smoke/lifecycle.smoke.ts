@@ -337,6 +337,50 @@ try {
   }
 
   {
+    // The child prints and exits while its custodian is not running, as on a busy machine, so the
+    // custodian's first read comes after the exit. One read of a Linux pty returns 4095 bytes at most.
+    // That cuts a four-byte character here, so a reader that decodes each part alone damages the text.
+    // The attach comes after the custodian reported the exit, so what arrives is what it kept.
+    const text = "\u{1f642}".repeat(2100), want = `${text}\r\nLATE_MARK=1\r\n`;
+    const rounds: Array<{ custodian: string; child: string; reported: boolean; length: number; whole: boolean; code?: number }> = [];
+    for (let round = 0; round < 8; round++) {
+      const go = join(root, `late-read-go-${round}`);
+      const rec = launchSeat({
+        root,
+        name: `late-read-${round}`,
+        spec: {
+          command: process.execPath,
+          args: ["-e", `const t = setInterval(() => { if (!require("node:fs").existsSync(${JSON.stringify(go)})) return; clearInterval(t); process.stdout.write(${JSON.stringify(`${text}\nLATE_MARK=1\n`)}, () => process.exit(3)); }, 10)`],
+          env: { PATH: process.env.PATH ?? "" },
+        },
+        cwd: process.cwd(),
+      });
+      const h = adoptSeatSync(rec);
+      handles.push(h);
+      await h.attach().backlog();
+      process.kill(rec.custodianPid, "SIGSTOP");
+      let custodian: string, child: string;
+      try {
+        await until(() => state(rec.custodianPid) === "T", 5_000);
+        custodian = state(rec.custodianPid);
+        writeFileSync(go, "");
+        await until(() => state(rec.childPid) === "Z", 5_000);
+        child = state(rec.childPid);
+      } finally {
+        process.kill(rec.custodianPid, "SIGCONT");
+      }
+      const reported = await until(() => h.status() === "exited", 5_000);
+      let buf = "";
+      h.attach().onData((b) => {
+        buf += b.toString("utf8");
+      });
+      await until(() => buf.length >= want.length, 5_000);
+      rounds.push({ custodian, child, reported, length: buf.length, whole: buf === want, code: h.exitInfo()?.code });
+    }
+    check("the custodian keeps all the output an exited child left in its terminal", rounds.every((r) => r.custodian === "T" && r.child === "Z" && r.reported && r.whole && r.code === 3), rounds);
+  }
+
+  {
     const leakRoot = makeSeatRoot("sl-");
     try {
       const here = dirname(fileURLToPath(import.meta.url));

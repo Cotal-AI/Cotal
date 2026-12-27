@@ -4,7 +4,7 @@ import { readLocalRecordSource, removeCatalogAccount } from "@cotal-ai/workspace
 import { readdirSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
+import { applyOwnedFileAccess, planOwnedFileAccess, type PlannedFileAccess } from "./logout-entry-permissions.js";
 
 interface PendingCleanup { idp: string; sub: string; credentialsKept?: true }
 const folder = (home: string) => join(home, "daemon", "sign-out-cleanup");
@@ -21,7 +21,16 @@ export function pendingLogoutCleanups(home: string): string[] {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
 }
 
-export function finishLogoutCleanup(home: string, id: string): void {
+export function planLogoutCleanupAccess(home: string): PlannedFileAccess | undefined {
+  const path = join(home, "space-catalogs.json");
+  try { readLocalRecordSource(path); }
+  catch (probe) {
+    if (["EACCES", "EPERM"].includes(((probe as Error).cause as NodeJS.ErrnoException | undefined)?.code ?? ""))
+      return planOwnedFileAccess(home, path, 0o600, false);
+  }
+}
+
+export function finishLogoutCleanup(home: string, id: string, access?: { planned: PlannedFileAccess; changed: boolean }): void {
   if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("invalid sign-out cleanup record");
   const path = join(folder(home), `${id}.json`);
   const lock = acquireLock(join(home, "idp-sessions.lock"), { label: "IdP session cache", waitMs: 5000 });
@@ -33,7 +42,11 @@ export function finishLogoutCleanup(home: string, id: string): void {
       throw new Error("invalid sign-out cleanup record");
     if (item.credentialsKept) throw new Error("Cotal couldn't remove some space credentials.");
     if (loadIdpSession(home, item.idp)?.sub !== item.sub) {
-      const owner = cleanCatalog(home, item);
+      if (access && !access.changed) {
+        if (applyOwnedFileAccess(home, access.planned) !== "changed") throw new Error("Cotal couldn't confirm access to the saved space catalog.");
+        access.changed = true;
+      }
+      const owner = deleteIdpSpaceCatalog(home, item.idp, item.sub);
       const prior = process.env.COTAL_HOME;
       try {
         process.env.COTAL_HOME = resolve(home);
@@ -46,18 +59,4 @@ export function finishLogoutCleanup(home: string, id: string): void {
     }
     rmSync(path);
   } finally { lock.release(); }
-}
-
-function cleanCatalog(home: string, item: PendingCleanup): string {
-  try { return deleteIdpSpaceCatalog(home, item.idp, item.sub); }
-  catch (error) {
-    // The catalog reader wraps read errors. Probe the owned file before making any permission change.
-    const path = join(home, "space-catalogs.json");
-    try { readLocalRecordSource(path); }
-    catch (probe) {
-      if (["EACCES", "EPERM"].includes(((probe as Error).cause as NodeJS.ErrnoException | undefined)?.code ?? "") && fixSingleOwnedEntryMode(home, path, 0o600, false, process.platform))
-        return deleteIdpSpaceCatalog(home, item.idp, item.sub);
-    }
-    throw error;
-  }
 }

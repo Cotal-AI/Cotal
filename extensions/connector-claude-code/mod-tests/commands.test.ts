@@ -2,7 +2,7 @@
 // `pnpm smoke:claude-command-mod` runs them and checks the count.
 import { describe, expect, mock, test, type Engine } from 'claude-code/testing'
 import type { On, SessionCompactResult, SessionMessage } from 'claude-code'
-import { rejected, STEER_AT_END, STEER_NOTE, STEER_SECTION } from '../hooks/commands.js'
+import { rejected, STEER_AT_END, STEER_NOTE, STEER_SECTION, wakePrompt } from '../hooks/commands.js'
 
 type Source = 'builtin' | 'user' | 'plugin' | 'mcp'
 type Entry = { name: string; description: string; source: Source }
@@ -707,6 +707,16 @@ describe('prompt', () => {
   })
 })
 
+describe('wake', () => {
+  test('submits connector-authored text without owner attribution', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    expect(wakePrompt('Cotal messages are waiting.')).toEqual({ text: 'Cotal messages are waiting.', asUser: false })
+    expect(await ask({ op: 'wake', text: 'Cotal messages are waiting.' })).toEqual({ id: 'r1', op: 'wake', outcome: 'submitted' })
+    expect(record.prompts).toEqual([{ text: 'Cotal messages are waiting.', origin: { kind: 'plugin', name: 'cotal' } }])
+  })
+})
+
 describe('steer', () => {
   const STOP = { session_id: 'sdk-session', transcript_path: '/work/session.jsonl', cwd: '/work', hook_event_name: 'Stop' as const, stop_hook_active: false }
   const note = (text: string) => ({ name: 'cotal.steer', data: { text }, content: [{ type: 'text', text: `${STEER_NOTE}\n\n${text}` }] })
@@ -982,6 +992,16 @@ describe('policy', () => {
       servers: [{ name: 'cotal', scope: 'dynamic', state: 'connected' }, { name: 'docs', scope: 'user', state: 'needs-auth' }],
       plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
     })
+  })
+  test('a skill of a plugin whose name is loaded twice is marked, and no plugin is named for it', async ($, on) => {
+    const from = (name: string, plugin: string) => ({ name: `${plugin}:${name}`, source: 'plugin', plugin }) as Entry
+    const { ask } = seat(on, { version: '2.1.358', list: [from('one', 'chosen'), from('two', 'twice'), from('three', 'own')], engine: {
+      plugins: [{ name: 'chosen', scope: 'session', state: 'enabled' }, { name: 'twice', scope: 'session', state: 'enabled' }, { name: 'twice', scope: 'user', state: 'enabled' }, { name: 'own', scope: 'user', state: 'enabled' }],
+    } })
+    await start($)
+    expect((await ask({ op: 'skills' })).skills).toEqual([
+      { name: 'chosen:one', source: 'plugin', plugin: 'chosen' }, { name: 'twice:two', source: 'plugin', ambiguous: true }, { name: 'own:three', source: 'plugin' },
+    ])
   })
   test('a server list that kept every engine row says it is complete', async ($, on) => {
     const full = seat(on, { version: '2.1.346', engine: { servers: [{ name: 'docs', scope: 'user', state: 'connected' }] } })

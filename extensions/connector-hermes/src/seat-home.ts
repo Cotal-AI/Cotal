@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { namedSeatHomeDir } from "@cotal-ai/core";
 
 const ILLEGAL = /[^A-Za-z0-9_-]/g;
 const tok = (s: string): string => s.trim().replace(ILLEGAL, "_").slice(0, 40) || "_";
@@ -31,6 +32,11 @@ export function hermesSeatHome(space: string, name: string): { root: string; hom
   const id = seatId(space, name);
   const root = join(tmpdir(), `cotal-hermes-${id}`);
   return { root, home: join(root, "profiles", `cotal-${id}`) };
+}
+
+export function durableHermesHome(workspace: string, space: string, name: string) {
+  const root = namedSeatHomeDir(workspace, "hermes", space, name);
+  return { root, home: join(root, "profiles", `cotal-${seatId(space, name)}`) };
 }
 
 /**

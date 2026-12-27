@@ -483,8 +483,12 @@ export interface MintOpts {
    *  caller's own reply-rail read row. Requires {@link MintOpts.lifecycleUid} — the rows pin
    *  the full caller triple. Default-deny when absent. */
   endpointCapabilities?: EpCapability[];
-  /** `manager-caller` profile only: the one manager instance every request row pins. */
+  /** `manager-caller` profile: the one manager instance every request row pins. On a static
+   *  `agent` mint, the trusted launcher-selected instance that replaces the six baseline self
+   *  lifecycle class routes with exact instance routes. Ignored by every other profile. */
   managerInstanceId?: string;
+  /** Omit these rows when a local instrument narrows a standing credential that lacks them. */
+  omitManagerSleepWake?: boolean;
   /** The caller's lifecycle UID (SPEC §13.1), minted by the managing authority BEFORE the
    *  entity is reachable. REQUIRED with `endpointCapabilities` — every endpoint-rail row
    *  forge-locks it as the third caller token. */

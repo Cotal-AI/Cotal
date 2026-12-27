@@ -142,11 +142,11 @@ export interface EndpointOptions {
    *  empty ⇒ NO channels: the endpoint joins nothing, and {@link CotalEndpoint.multicast} refuses
    *  a call with no explicit channel rather than picking one. */
   channels?: string[];
-  /** The credential's complete channel read ACL when the composition has it. An explicit empty list
-   * means provisioning omitted the DLV durable. When omitted, static credentials select the optional
-   * bind from their presented publish permissions; bearer callers need the resolved ACL. A denied
-   * bind still refuses startup. */
+  /** Launch-time read ACL. An explicit empty list reports that launch omitted the DLV durable.
+   * An accepted static credential supplies its own channel access and delivery eligibility. */
   allowSubscribe?: string[];
+  /** Launch-time post ACL, used as last-known when the current transport gives no channel view. */
+  allowPublish?: string[];
   /** Presence heartbeat interval (ms). */
   heartbeatMs?: number;
   /** Presence liveness window (ms); a peer is considered gone after this. */
@@ -339,7 +339,8 @@ export function resolveEndpointSettings(opts: EndpointOptions, identity: Endpoin
   identity.transportConnectTimeoutMs = opts.transportConnectTimeoutMs;
   // No implicit channel: an endpoint reads exactly what its caller lists. Omitted means none.
   identity.channels = opts.channels ?? [];
-  identity.allowSubscribe = opts.allowSubscribe;
+  identity.allowSubscribe = opts.allowSubscribe?.slice();
+  identity.allowPublish = opts.allowPublish?.slice();
   identity.heartbeatMs = opts.heartbeatMs ?? 2000;
   identity.ttlMs = opts.ttlMs ?? 6000;
   identity.doRegister = opts.registerPresence ?? true;

@@ -21,12 +21,12 @@ on:
       source:
         description: Optional published legacy source for a bridge build
         type: choice
-        options: [fixture, '0.192.0', '0.193.1']
+        options: [fixture, '0.192.0', '0.193.1', '0.224.7']
         default: fixture
       method:
         description: Update trigger for the live case
         type: choice
-        options: [manual, automatic, renewal-control]
+        options: [manual, automatic, renewal-control, move, move-equal, move-late, move-restore, move-killed, move-app]
         default: manual
 
 permissions:
@@ -85,7 +85,7 @@ jobs:
           (Join-Path $env:RUNNER_TEMP "nats/nats-server-v$version-windows-amd64") >> $env:GITHUB_PATH
       - name: Pack two complete npm releases
         run: |
-          if ($env:SOURCE -ne 'fixture') { $env:COTAL_TEST_UPGRADE_FIXTURE_VERSIONS = '0.193.1000,0.193.1001' }
+          if ($env:SOURCE -ne 'fixture') { $minor = $env:SOURCE.Split('.')[1]; if ([int]$minor -lt 193) { $minor = 193 }; $env:COTAL_TEST_UPGRADE_FIXTURE_VERSIONS = "0.$minor.1000,0.$minor.1001" }
           node bin/smoke/build-daemon-upgrade-fixture.mjs "$env:RUNNER_TEMP/hosted-update-pack" --workspace-source
       - name: Exercise the installed scheduled task and update
         run: pnpm exec tsx bin/smoke/windows-hosted-update.mjs "$env:RUNNER_TEMP/hosted-update-pack" "$env:VERDICT" "$env:RUNNER_TEMP/hosted-update.json" "$env:SOURCE" "$env:METHOD"

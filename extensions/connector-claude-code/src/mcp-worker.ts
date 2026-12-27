@@ -17,11 +17,13 @@ import { openCommandFeed, type CommandFeed } from "./command-feed.js";
 import type { ModDelta } from "./command-frames.js";
 import { claudeForkSource, type ClaudeTurnState } from "./fork-source.js";
 import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.js";
+import { armManagedWakeReport, managedWake, watchManagedWake } from "./managed-wake.js";
 import { claudeNaming } from "./naming.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
 import { claudeLocalStore } from "./saved-session-record.js";
 import { claudeSessionCommands } from "./session-commands.js";
 import { createSessionGate } from "./session-gate.js";
+import { terminalSkills } from "./terminal-skills.js";
 import type { ClaudeHandoffState, ClaudeSupervisorSurface, ClaudeWorkerHandle } from "./seat-surface.js";
 
 export const WORKER_API_VERSION = 1;
@@ -53,6 +55,39 @@ function buildWorkerFork(
   });
 }
 
+function stopManagedWake(stopReport: (() => void) | undefined, stopWatch: (() => void) | undefined): void {
+  stopReport?.();
+  stopWatch?.();
+}
+
+/** Open the command feed, attach its managed wake watch, and stream its event deltas. */
+async function openManagedCommandFeed(
+  claudePid: number | undefined,
+  warn: (message: string) => void,
+  managed: ReturnType<typeof managedWake>,
+  wake: () => WakePolicy | undefined,
+  plane: () => ClaudeEventPlane | undefined,
+  env: NodeJS.ProcessEnv,
+  idle: () => boolean,
+): Promise<[CommandFeed?, (() => void)?, ReturnType<typeof terminalSkills>?]> {
+  if (claudePid === undefined) {
+    const skills = startTerminalSkills(env, undefined, idle);
+    return [undefined, () => skills?.stop(), skills];
+  }
+  const feed = await openCommandFeed(claudePid, { warn });
+  const stop = watchManagedWake(feed, wake, managed.report);
+  const eventPlane = plane();
+  if (eventPlane) feed.stream((list: ModDelta[]) => eventPlane.deltas(list), (edge) => eventPlane.compaction(edge), () => eventPlane.feedLost());
+  const skills = startTerminalSkills(env, feed, idle);
+  return [feed, () => { skills?.stop(); stop?.(); }, skills];
+}
+
+function startTerminalSkills(env: NodeJS.ProcessEnv, feed: CommandFeed | undefined, idle: () => boolean): ReturnType<typeof terminalSkills> {
+  const skills = terminalSkills(env, feed, idle);
+  skills?.start();
+  return skills;
+}
+
 export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: ClaudeHandoffState): ClaudeWorkerHandle {
   const { env, config, warn } = surface;
   let channelActive = handoff ? handoff.negotiated.claudeChannel : surface.negotiated.claudeChannel;
@@ -61,6 +96,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   let feed: CommandFeed | undefined;
   let plane: ClaudeEventPlane | undefined;
   let swapDraining = false;
+  let commandReaderWatchStop: (() => void) | undefined, stopWakeReport: (() => void) | undefined;
+  let skills: ReturnType<typeof terminalSkills>;
 
   const claude = createClaudeHandle({
     env,
@@ -81,6 +118,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     interrupting: () => claude.interrupting(agent),
     publishes: () => events !== undefined,
     openTurn: () => plane?.openTurn(),
+    settleSkills: () => skills?.beforeTurn(),
   });
 
   const agent = new MeshAgent(config, env, {
@@ -93,6 +131,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     ...(handoff ? { handoff: handoff.agent } : {}),
   });
   const turns = commandTurns(agent);
+  const managed = managedWake(agent, surface.claudePid, () => channelActive, () => feed, () => skills?.beforeTurn());
   plane = armed ? createClaudeEventPlane(agent, config, env) : undefined;
   events = plane?.events;
 
@@ -107,7 +146,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     handoff ? { session: handoff.session, turnOpen: handoff.turnOpen } : undefined,
   );
 
-  wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn);
+  wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, managed.commandWake);
   wake.setChannelActive(channelActive);
 
   const specs = cotalToolSpecs(config, "claude-code", env, undefined, claude.inboxDeliveryNote);
@@ -115,23 +154,24 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   const fork = buildWorkerFork(env, surface.claudePid, config.lifecycleUid, () => feed);
 
   const openCommandSocket = async (): Promise<void> => {
-    if (surface.claudePid === undefined) return;
-    feed = await openCommandFeed(surface.claudePid, { warn });
-    if (plane) feed.stream((list: ModDelta[]) => plane.deltas(list), (edge) => plane.compaction(edge), () => plane.feedLost());
+    [feed, commandReaderWatchStop, skills] = await openManagedCommandFeed(surface.claudePid, warn, managed, () => wake, () => plane, env, () => !gate.exportState().turnOpen && !agent.stopping);
   };
 
   return {
     version: connectorVersion(),
     get capabilities() { return { claudeChannel: channelActive }; },
     agent,
+    wakeStatus: managed.status,
     async start(): Promise<void> {
       await openCommandSocket();
       void agent.start().catch((error) => surface.startRefused(error));
+      stopWakeReport = armManagedWakeReport(managed.report);
     },
     async startFromHandoff(): Promise<void> {
       await openCommandSocket();
       void agent.start().catch(() => {}); // The readiness wait below reports the refusal.
       await agent.waitUntilConnected(15_000);
+      stopWakeReport = armManagedWakeReport(managed.report);
     },
     async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
       const spec = byName.get(name);
@@ -154,12 +194,15 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     setChannelActive: (active: boolean) => {
       channelActive = active;
       wake?.setChannelActive(active);
+      managed.report();
+      return channelActive;
     },
     hasActiveLatch: () => agent.queuedCommands > 0 || agent.quiesced || agent.inboxPreview().some((i) => i.id === ""),
     async beginSwapDrain(): Promise<void> { swapDraining = true; },
     cancelSwapDrain(): void { swapDraining = false; },
     async suspendForHandoff(): Promise<ClaudeHandoffState> {
       prompts.sessionEnd();
+      stopManagedWake(stopWakeReport, commandReaderWatchStop);
       plane?.stop();
       feed?.close();
       wake?.stop();
@@ -177,6 +220,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     },
     async abortSwap(): Promise<void> {
       prompts.sessionEnd();
+      stopManagedWake(stopWakeReport, commandReaderWatchStop);
       plane?.stop();
       feed?.close();
       wake?.stop();
@@ -185,6 +229,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     },
     async close(): Promise<void> {
       prompts.sessionEnd();
+      stopManagedWake(stopWakeReport, commandReaderWatchStop);
       plane?.stop();
       feed?.close();
       wake?.stop();

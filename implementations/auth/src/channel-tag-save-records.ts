@@ -60,11 +60,24 @@ export function proposeTagSave(head: RegistrationHead, row: Registration, at: nu
 }
 
 function readDonorAssignment(item: AssignmentRecord, owner: PersonId): TagAssignment | undefined {
-  const raw = JSON.parse(item.record) as { v: 1; addedBy: unknown; addedAt: number; writerOwner?: PersonId };
+  let raw: { v: 1; object?: unknown; tag?: unknown; addedBy: unknown; addedAt: number; writerOwner?: PersonId };
+  try { raw = JSON.parse(item.record) as typeof raw; } catch { return undefined; }
   const actor = recordedTagActor(raw.addedBy);
   if (raw.v !== 1 || !Number.isSafeInteger(raw.addedAt) || raw.addedAt < 0 || !actor
-    || raw.writerOwner !== undefined && !isDeepStrictEqual(owner, raw.writerOwner) || item.object.kind !== "channel") return undefined;
+    || raw.writerOwner !== undefined && !isDeepStrictEqual(owner, raw.writerOwner) || item.object.kind !== "channel"
+    || !isDeepStrictEqual(raw.object, item.object) || raw.tag !== item.tag) return undefined;
   return { v: 1, object: { kind: "channel", id: item.object.id }, tag: item.tag, addedBy: actor, addedAt: raw.addedAt, writerOwner: owner };
+}
+
+export function publicTagSaveAudit(row: Registration) {
+  const terminal = row.terminal;
+  if (terminal?.kind !== "stored" || !row.writer || !isChannelTagTuple(row.input)) return undefined;
+  const owner = row.writer.kind === "person" ? row.writer.id : row.writer.member;
+  const form = (item: AssignmentRecord | null) => item === null ? null : readDonorAssignment(item, owner);
+  const before = form(terminal.audit.before), after = form(terminal.audit.after);
+  if (before === undefined || !after || !isDeepStrictEqual(terminal.audit.after.object, { kind: "channel", id: row.input[1] })
+    || terminal.audit.after.tag !== row.input[2] || !isDeepStrictEqual(terminal.audit.after.owner, owner)) return undefined;
+  return { ...terminal.audit, before, after };
 }
 
 export function tagSaveHead(previous: RegistrationHead, key: string, terminal: StoredTagTerminal) {

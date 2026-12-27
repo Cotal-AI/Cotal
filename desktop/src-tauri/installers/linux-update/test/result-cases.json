@@ -30,7 +30,9 @@
   "install",
   "busy",
   "unsupported",
-  "refused",
+  "opted-out",
+  "held",
+  "unresolved",
   "locked",
   "interrupted",
   "unreadable-result",
@@ -44,12 +46,24 @@
   "ready": "Cotal {version} is installed.",
   "current": "You are up to date.",
   "idle": "Updates have not been checked yet.",
-  "unsupported": "Automatic updates aren’t available on this Linux system.",
   "setup-incomplete": "Cotal’s updater isn’t set up.",
   "setup-unreadable": "Cotal couldn’t check the updater.",
   "unconfirmed": "Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal.",
   "partial": "Cotal’s installation is incomplete.",
   "unconfigured": "existing"
+ },
+ "unsupportedSentences": {
+  "image-based": "This Linux system is updated as one image, so Cotal can’t update itself. Update it with your system’s own update tool.",
+  "no-systemd": "Cotal needs systemd and its systemctl tool to update itself, but couldn’t find both on this computer. To update, install the newest Cotal package.",
+  "no-polkit": "Cotal needs polkit to update itself, and didn’t find it on this computer. An administrator can install it.",
+  "no-apt": "Cotal needs APT to update itself, and didn’t find it on this computer. An administrator can install it.",
+  "no-dnf": "Cotal needs DNF to update itself, and didn’t find it on this computer. An administrator can install it.",
+  "unknown-format": "Cotal couldn’t tell how it was installed, so it can’t update itself. Install the newest Cotal package for this system."
+ },
+ "pausedSentences": {
+  "on": "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.",
+  "off": "Updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.",
+  "unknown": "Updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue."
  },
  "failureSentences": {
   "signature": "Cotal couldn’t verify the update.",
@@ -58,7 +72,9 @@
   "install": "Cotal couldn’t install the update.",
   "busy": "Another software update was running, so Cotal didn’t update.",
   "unsupported": "The update didn’t start.",
-  "refused": "The update didn’t start.",
+  "opted-out": "Automatic updates were off, so Cotal didn’t update. To update now, check for updates, then choose Update.",
+  "held": "This computer’s package settings blocked this version of Cotal. An administrator has to change those settings before Cotal can install it.",
+  "unresolved": "The update didn’t start because Cotal couldn’t confirm the result of an earlier update. Check for updates to try again.",
   "locked": null,
   "interrupted": null,
   "unreadable-result": "Cotal couldn’t check the updater.",
@@ -3262,6 +3278,87 @@
    }
   },
   {
+   "name": "rule check-never-at-install: breach while running",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "check",
+     "started": 1000,
+     "state": "running",
+     "stage": "install",
+     "outcome": null,
+     "code": null,
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": null
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule check-never-at-install: breach that failed",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "check",
+     "started": 1000,
+     "state": "ended",
+     "stage": "install",
+     "outcome": "failed",
+     "code": "install",
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule check-never-at-install: breach that was interrupted",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "check",
+     "started": 1000,
+     "state": "ended",
+     "stage": "install",
+     "outcome": "interrupted",
+     "code": null,
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "ended": 3000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
    "name": "rule resolved-by-only-with-interrupted: breach",
    "kind": "parse",
    "input": {
@@ -4677,8 +4774,8 @@
      "sentence": "check-incomplete"
     },
     "window": {
-     "phase": "unconfirmed",
-     "reason": null,
+     "phase": "failed",
+     "reason": "unreadable-result",
      "unresolved": null
     }
    }

@@ -14,6 +14,7 @@ import {
   type LaunchSpec,
 } from "@cotal-ai/core";
 import { controlEndpoint, startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
+import { changeSeatSkills, prepareSeatSkills } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 
 /** The control sockets' per-launch directories, removed at the end. */
@@ -30,6 +31,8 @@ interface CrashHandle extends AgentHandle {
 }
 
 const workspaceRoot = mkdtempSync(join(tmpdir(), "cotal-pi-recovery-"));
+process.env.COTAL_HOME = join(workspaceRoot, "home");
+mkdirSync(join(workspaceRoot, ".cotal"), { mode: 0o700 });
 const stateDir = join(workspaceRoot, ".cotal", "pi-sessions");
 mkdirSync(stateDir, { recursive: true });
 const sessionId = "01999999-9999-7999-8999-000000000123";
@@ -142,7 +145,7 @@ const manager = new Manager({ space: "smoke", workspaceRoot, runtime: "pty" });
   writeFileSync(statePath, JSON.stringify({ version: 1, sessionId, status: "running" }) + "\n");
 }
 
-const initialOpts: LaunchOpts = {
+const initialOpts = {
   space: "smoke",
   name: "pi-seat",
   id: "seatid",
@@ -150,7 +153,9 @@ const initialOpts: LaunchOpts = {
   prompt: "must not replay",
   resume: "source-fork",
   workspaceRoot,
-};
+} satisfies LaunchOpts;
+const skills = prepareSeatSkills({ workspaceRoot, lifecycleUid: initialOpts.lifecycleUid, agent: initialOpts.name, space: initialOpts.space, choice: { skills: ["general-skills", "coding-skills"] } });
+const expectedSkills = skills.view.skills.filter((skill) => skill.package === "coding-skills");
 const initial = makeHandle("pi-seat", { command: "true", args: [], env: {}, sessionStatePath: statePath });
 const managed = {
   name: "pi-seat",
@@ -167,7 +172,7 @@ const managed = {
     events: false,
   },
   restart: {
-    opts: initialOpts,
+    opts: { ...initialOpts, skills },
     sessionStatePath: statePath,
     crashes: [],
     recovering: false,
@@ -188,6 +193,8 @@ const waitFor = async (predicate: () => boolean, label: string, ms = 5_000): Pro
 };
 
 // Three unexpected exits recover in place.
+check(skills.view.skills.some((skill) => skill.package === "general-skills"), "the original session has general skills");
+check(changeSeatSkills(skills.dir!, skills.view.revision, { remove: [{ package: "general-skills" }] }).ok, "the running seat's selection can switch general skills off");
 for (let attempt = 1; attempt <= 3; attempt++) {
   handles.at(-1)!.crash();
   await waitFor(() => spawnedOpts.length === attempt && managed.restart.recovering === false, `recovery ${attempt}`);
@@ -195,6 +202,9 @@ for (let attempt = 1; attempt <= 3; attempt++) {
   check(managed.id === "seatid" && managed.lifecycleUid === initialOpts.lifecycleUid, `crash ${attempt} keeps identity and lifecycle`);
   const opts = spawnedOpts.at(-1)!;
   check(opts.continueSession === sessionId, `crash ${attempt} reopens the exact Pi session`);
+  assert.equal(opts.skills?.dir, skills.dir);
+  assert.deepEqual(opts.skills?.view.skills, expectedSkills, `crash ${attempt} keeps general skills off in the recovered session`);
+  checks++;
   check(opts.resume === undefined && opts.prompt === undefined, `crash ${attempt} never replays fork source or initial prompt`);
 }
 
@@ -292,8 +302,11 @@ writeFileSync(statePath, JSON.stringify({ version: 1, sessionId, status: "runnin
 }
 
 // Fourth crash in the rolling window is a loop: no fourth spawn and normal terminal cleanup runs.
+const errors: string[] = [], print = console.error;
+console.error = (...args: unknown[]) => { errors.push(args.join(" ")); print(...args); };
 handles.at(-1)!.crash();
 await waitFor(() => !agents.has(managed.name), "crash-loop retirement");
+check(errors.some((line) => line.startsWith("! pi-seat: crash loop (4 crashes in ")), "the log names the crash loop and no agent program");
 check(spawnedOpts.length === 3, "the fourth crash starts no replacement process");
 check(!agents.has(managed.name), "crash-loop exhaustion retires the seat");
 check(!existsSync(statePath), "terminal cleanup removes the managed session-state carrier");
@@ -314,6 +327,18 @@ const before = spawnedOpts.length;
 (manager as unknown as { onAgentExit(agent: typeof deliberate): void }).onAgentExit(deliberate);
 check(spawnedOpts.length === before, "a deliberate terminal starts no replacement");
 check(!agents.has(deliberate.name), "a deliberate terminal follows normal cleanup");
+
+// A seat whose session state cannot be read is retired, and the log blames no agent program.
+rmSync(statePath, { force: true });
+const unread = {
+  ...managed, name: "unread-state", id: "unreadid", handle: makeHandle("unread-state", { command: "true", args: [], env: {} }), terminalizing: false,
+  restart: { ...managed.restart, crashes: [], recovering: false, armed: true },
+};
+agents.set(unread.name, unread);
+(manager as unknown as { onAgentExit(agent: typeof unread): void }).onAgentExit(unread);
+check(!agents.has(unread.name) && errors.some((line) => line.startsWith("! unread-state: cannot tell from its session state whether to recover it: ")), "an unreadable session state is named without an agent program");
+check(errors.every((line) => !/\bPi\b/.test(line)), "no line of the Manager's log about a lost seat names Pi");
+console.error = print;
 
 // The same recovery entry refuses missing/failed proof without declaring outstanding work done.
 for (const mode of ["absent", "rejected", "pending", "retired", "timeout"] as const) {
@@ -362,4 +387,5 @@ check((await recover.restartSupervisedSeat({ alias: "orphan", runtime: { kind: "
 
 for (const server of servers) try { server.close(); } catch { /* already closed */ }
 for (const dir of controlDirs) rmSync(dir, { recursive: true, force: true });
+rmSync(workspaceRoot, { recursive: true, force: true });
 console.log(`pi session recovery smoke: ${checks} checks passed`);

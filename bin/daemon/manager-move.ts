@@ -6,6 +6,7 @@ import { loadIdpSession } from "@cotal-ai/auth";
 import { findMesh, isDiskFull, seatRecordPath } from "@cotal-ai/workspace";
 import type { ConnectorWriter } from "./connector-writer.js";
 import type { GenerationRetries } from "./generation-retry.js";
+import { heldStart } from "./hosting.js";
 import type { HostedGenerationWork, HostedManagerChildren } from "./manager-children.js";
 import type { Live } from "./manager.js";
 import type { HostedManager } from "./protocol.js";
@@ -92,6 +93,8 @@ export async function movePrerequisites(home: string, writer: ConnectorWriter, s
   if (!entry) throw new Error("this space is no longer registered on this machine");
   if (entry.mode !== "user" || entry.userAuth?.remote !== true) throw new Error("hosted Managers require a registered user-auth participant space");
   if (!loadIdpSession(home, entry.userAuth.idp.url)) throw new Error("the daemon has no sign-in for this space's provider");
+  const held = await heldStart(space, home);
+  if (held) throw new Error(held.reason);
   await writer.reconcile(space);
 }
 

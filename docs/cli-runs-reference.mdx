@@ -104,7 +104,8 @@ its budget may miss it again. `cotal run --page --on <instance>` reads one page.
 `cotal ps` names, and a page needs a manager at contract revision 29 or later. The suggested command keeps
 `--space`, `--server`, `--endpoint`, and `--json` when the caller passed it. A page is JSON and takes no
 `--plain`, so that flag is not kept. `--creds` prints as `<file>`.
-A server address that carries credentials is left out. When no manager answered before
+A server address that carries credentials is left out. A list too long for one reply is refused with
+`UNSUPPORTED`, exit 2, and names the same page. When no manager answered before
 the request went out, or none was subscribed to receive it, the verb refuses `TARGET_UNAVAILABLE`,
 exit 2. The suggested read checks the same space and broker in the requested format. With `--on`, it checks only that Manager.
 `resume` asks the manager to take an existing run back and continue it from its step journal; the

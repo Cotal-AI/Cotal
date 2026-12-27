@@ -533,6 +533,12 @@ try {
   const offlineRoot = join(scratch, "offline-project");
   const prepared = native(["space", "create", "offline-audit", "--root", offlineRoot, "--plain"], CWD);
   check("a separate project is prepared without starting a broker", prepared.status === 0, prepared.stdout + prepared.stderr);
+  for (const flags of [["--plain"], []]) {
+    const show = native(["persona", "show", "default", "--space", "offline-audit", ...flags], offlineRoot);
+    check("persona show says both channel lists come from the starter", show.status === 0
+      && /Read:?\s+from the starter/.test(show.stdout) && /Post:?\s+from the starter/.test(show.stdout)
+      && !show.stdout.includes("no channels"), show.stdout + show.stderr);
+  }
   const help = [native(["persona", "--help"]), native(["persona", "create", "--help"])];
   const emptyExample = /persona create <name> --prompt "<text>" (--subscribe=) +save a persona from a prompt, reading no channels/;
   const makeEmpty = ["persona", "create", "empty-read-set", "--prompt", "Review the patch."];
@@ -1122,7 +1128,7 @@ try {
     writeFileSync(path, `---\nname: blank-agent\nagent: ${JSON.stringify(pin)}\n---\nBody.\n`);
     const show = native(["persona", "show", "blank-agent", "--plain"]);
     check(`persona show treats ${JSON.stringify(pin)} as no application pin`,
-      show.status === 0 && show.stdout.includes("Application: user default"), show.stdout + show.stderr);
+      show.status === 0 && /^\s*Application:\s+user default$/m.test(show.stdout), show.stdout + show.stderr);
     for (const [want, flags] of [["claude", []], ["jcode", ["--harness", "jcode"]]] as const) {
       const spawn = native(["spawn", "blank-agent", "--foreground", "--dry-run", "--json", ...flags],
         MESH, { ...childEnv, COTAL_DEFAULT_AGENT: "claude" });

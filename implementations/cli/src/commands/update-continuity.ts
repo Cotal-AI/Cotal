@@ -41,7 +41,7 @@ import { assertRecordIdentity, brokerAddressKey, brokerUrlKey } from "@cotal-ai/
 import { registryFailure } from "../lib/registry-errors.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { failUpdate } from "./update-failure-note.js";
-import { recordUpdateStop } from "./update-refusal-record.js";
+import { recordUpdateStop, updateStopReason } from "./update-refusal-record.js";
 import { message } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
@@ -145,7 +145,7 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       }
     }
   } catch (e) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "waiting for agents to stop", e);
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, updateStopReason("the running Manager check", e), e);
     failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);

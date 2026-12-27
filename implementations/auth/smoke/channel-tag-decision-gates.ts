@@ -115,7 +115,7 @@ async function checkedFormGeneration(broker: HostedAuthFixture, account: HostedA
       assert.deepEqual(f.projections, []);
       assert.equal(f.releases(), 1);
       assert.equal(f.terminalSends(), 1);
-      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
+      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.auditStream, f.stream].sort());
       assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, selected.position);
     });
   }
@@ -361,15 +361,16 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(await f.call(agent, "submit", "full"), reply("full", "V"));
     assert.deepEqual(await f.read(), before);
   });
-  await scenario(broker, account, { capacity: 2, maxHeadBytes: 4096 }, async (f) => {
+  const checkpointHeadBytes = 5313;
+  await scenario(broker, account, { capacity: 2, maxHeadBytes: checkpointHeadBytes }, async (f) => {
     const original = await f.register(person, previousRevision);
     const before = await f.read();
     const row = before.head.registrations[original.key];
     assert(row);
-    const room = 4096 - Buffer.byteLength(JSON.stringify(before.head)) - 1024 - revision.length;
+    const room = checkpointHeadBytes - Buffer.byteLength(JSON.stringify(before.head)) - 1024 - revision.length;
     assert(room > 0);
     f.routeTo(agent);
-    assert.deepEqual(await f.call(agent, "submit", "byte-full", undefined, revision, "x".repeat(Math.min(room, 4096))), reply("byte-full", "V"));
+    assert.deepEqual(await f.call(agent, "submit", "byte-full", undefined, revision, "x".repeat(Math.min(room, checkpointHeadBytes))), reply("byte-full", "V"));
     assert.deepEqual(await f.read(), before);
     f.routeTo(person);
     const payload = { kind: "stop", phase: "projected", reason: "S", at: before.head.now, predecessor: before.position + 1, revision, ceiling: decisionCap };

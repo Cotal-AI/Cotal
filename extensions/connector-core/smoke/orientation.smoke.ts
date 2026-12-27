@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { declaredChannelAccess } from "@cotal-ai/core";
+import { isAuthed } from "../src/config.js";
 import {
   configFromEnv,
   cotalToolSpecs,
@@ -20,6 +22,8 @@ import {
   aclEnv,
   type AgentConfig,
 } from "../src/index.js";
+import { channelAccessLine } from "../src/channel-access.js";
+import { hostedOverview } from "../src/tool-overview.js";
 // RELATIVE, not the package specifier. `@cotal-ai/connector-core` resolves to `dist/`, so this
 // suite used to assert against the last build rather than the tree: it passes on a stale `dist`,
 // and `mutation-proof` cannot grade it at all, because a mutation applied to `src/` is invisible
@@ -40,11 +44,10 @@ function cfg(over: Partial<AgentConfig> = {}): AgentConfig {
   } as AgentConfig;
 }
 
-// A minimal MeshAgent stub — buildOrientation only reads id/displayName/status/attention/inboxCount
-// and the roster read it is handed; cotal_roster reads it through readRoster (since #1229 a failed read
-// is part of the rendering).
+// The card reads channel rights and session state from this stand-in. The roster tool uses readRoster.
 function agentStub(
   over: { id?: string; displayName?: string; roster?: any[]; unread?: number; presenceWriteFailure?: unknown; readFailure?: Error; connected?: boolean; notes?: Record<string, string> } = {},
+  config: AgentConfig = cfg(),
 ): MeshAgent {
   return {
     id: over.id ?? "ALICEID0000000000000000000000000000000000000",
@@ -57,6 +60,7 @@ function agentStub(
     presenceWriteFailure: over.presenceWriteFailure,
     readRoster: async () => ({ roster: over.roster ?? [], ...(over.readFailure ? { failure: over.readFailure } : {}) }),
     inboxCount: () => over.unread ?? 0,
+    channelAccess: () => declaredChannelAccess(config.allowSubscribe, config.allowPublish, isAuthed(config) ? "last-known" : "open"),
     // The registry note of a channel, as the card reads it for the channels the seat is not on yet.
     channelInfo: (channel: string) => ({ replay: false, registered: over.notes?.[channel] !== undefined, description: over.notes?.[channel] }),
   } as unknown as MeshAgent;
@@ -103,6 +107,30 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.match(bound, /one — idle[\s\S]*two — idle/);
   assert.doesNotMatch(await roster(cfg({ userAuth, capabilities: ["spawn"] })), /launching Manager/);
   assert.doesNotMatch(await roster(cfg({ userAuth, managerInstanceId: launcher, capabilities: ["run"] })), /cotal_spawn/);
+}
+
+// Rights with an excluded channel, unknown rights and confirmed-empty rights read apart in the card and in a connect result.
+{
+  const c = cfg({ creds: "CREDS", subscribe: [], allowSubscribe: [], allowPublish: [] });
+  const empty = declaredChannelAccess([], [], "last-known");
+  const shown = async (access: typeof empty) => {
+    const agent = { ...agentStub({}, c), channelAccess: () => access, joinedChannels: () => [] } as unknown as MeshAgent;
+    const card = (await cotalToolSpecs(c).find((spec) => spec.name === "cotal_orientation")!.run(agent, c, {})).text.split("\n");
+    return { join: card.find((l) => l.includes("may join (read ACL):")), post: card.find((l) => l.includes("• post:")), line: channelAccessLine([], access).split("\n")[0] };
+  };
+  assert.deepEqual(await shown({ ...empty, state: "current", partialRead: ["access.>"], partialPost: ["access.>"] }), {
+    join: "  • may join (read ACL): #access.> (partly)", post: "  • post: #access.> (partly)", line: "Reads none; may join #access.> (partly); may post to #access.> (partly).",
+  });
+  assert.deepEqual(await shown({ ...empty, state: "unknown" }), {
+    join: undefined, post: "  • post: unknown", line: "Reads none; may join unknown; may post to unknown.",
+  });
+  // A followed family with an excluded channel is still followed, and one the rights no longer reach is not.
+  const partly = { ...empty, state: "current" as const, partialRead: ["access.>"], knownRead: (channel: string) => channel === "access.>" };
+  const following = { ...agentStub({}, c), channelAccess: () => partly, joinedChannels: () => ["access.>", "gone"] } as unknown as MeshAgent;
+  assert.deepEqual((await orient(following, c, [], 1)).access.read, ["access.>"]);
+  assert.deepEqual(await shown({ ...empty, state: "current" }), {
+    join: undefined, post: "  • post: — (read-only; no post channels)", line: "Reads none; may join none; may post to none.",
+  });
 }
 
 // 4b — a stuck presence writer makes orientation and roster say the view is not live.
@@ -194,7 +222,7 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
 {
   const authCfg = cfg({ creds: "CREDS", subscribe: ["general"], allowSubscribe: ["general", "incident"], allowPublish: [] });
   const visible = cotalToolSpecs(authCfg).map((s) => ({ name: s.name, title: s.title }));
-  const o = await orient(agentStub(), authCfg, visible, 1_700_000_000_000);
+  const o = await orient(agentStub({}, authCfg), authCfg, visible, 1_700_000_000_000);
 
   assert.deepEqual(o.identity, {
     state: "bound",
@@ -212,6 +240,7 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.deepEqual(o.access.read, ["general"]);
   assert.deepEqual(o.access.readAcl, ["general", "incident"]); // read ACL wider than active read
   assert.deepEqual(o.access.post, []); // default-deny ⇒ read-only
+  assert.equal(o.access.state, "last-known");
   assert.equal(o.generatedAt, 1_700_000_000_000);
 
   const openO = await orient(agentStub(), cfg({ creds: undefined }), [], 1);
@@ -230,11 +259,12 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   // seat knows where its team lives before its first send; a seat on everything it may read gets no line.
   assert.deepEqual(o.access.joinable, [{ channel: "incident" }], "a channel without a registry note is listed bare");
   assert.match(text, /not on yet: #incident · join one with cotal_join/);
-  const noted = await orient(agentStub({ notes: { incident: "live incidents, post the pager link" } }), authCfg, [], 1);
+  const noted = await orient(agentStub({ notes: { incident: "live incidents, post the pager link" } }, authCfg), authCfg, [], 1);
   assert.deepEqual(noted.access.joinable, [{ channel: "incident", note: "live incidents, post the pager link" }]);
   assert.match(renderOrientation(noted), /not on yet: #incident \(live incidents, post the pager link\)/);
   assert.doesNotMatch(renderOrientation(noted), /\bcotal_[a-z][a-z_]*\b/, "a card with no served tools names no tools");
-  const onAll = await orient(agentStub(), cfg({ creds: "CREDS" }), [], 1);
+  const allCfg = cfg({ creds: "CREDS" });
+  const onAll = await orient(agentStub({}, allCfg), allCfg, [], 1);
   assert.deepEqual(onAll.access.joinable, []);
   assert.doesNotMatch(renderOrientation(onAll), /not on yet/);
 
@@ -271,7 +301,7 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   });
 
   await cell("structured identity", async () => {
-    const orientation = await orient(agentStub({ id: "u_abcdefghijklmnopqrstuvwxyz.actor_name", displayName: "display-name" }), identityCfg, [], 1);
+    const orientation = await orient(agentStub({ id: "u_abcdefghijklmnopqrstuvwxyz.actor_name", displayName: "display-name" }, identityCfg), identityCfg, [], 1);
     const identity = orientation.identity as unknown as Record<string, unknown>;
     assert.equal(identity.state, "bound", "a connected endpoint reports a bound identity state");
     assert.deepEqual(identity.display, { name: "display-name", role: "worker" }, "display identity is explicitly labelled");
@@ -281,7 +311,7 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   });
 
   await cell("structured unbound tool result", async () => {
-    const agent = agentStub({ id: "u_abcdefghijklmnopqrstuvwxyz.actor_name", connected: false });
+    const agent = agentStub({ id: "u_abcdefghijklmnopqrstuvwxyz.actor_name", connected: false }, identityCfg);
     const orientation = await orient(agent, identityCfg, [], 1);
     const identity = orientation.identity as unknown as Record<string, unknown>;
     assert.equal(identity.state, "unbound", "a not-yet-bound endpoint reports an unbound identity state");
@@ -381,7 +411,7 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   const names = (c: AgentConfig) => cotalToolSpecs(c).map((s) => s.name);
   const cardTools = (c: AgentConfig) => {
     const visible = cotalToolSpecs(c).map((s) => ({ name: s.name, title: s.title }));
-    const o = buildOrientation(agentStub(), c, visible, 1, { roster: [] });
+    const o = buildOrientation(agentStub({}, c), c, visible, 1, { roster: [] });
     return [...o.tools.core, ...o.tools.more].map((t) => t.name);
   };
 
@@ -584,6 +614,35 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
     },
     { participantPlacement: "none", emptyRosterNamesLauncher: true, failedReadNamesLauncher: true },
   );
+}
+
+// The overview finds every participant the roster lists, by name and by id, and says what one is that is no agent.
+{
+  const row = (id: string, name: string, kind: string, status = "idle", meta?: object) => ({ card: { id, name, kind, ...(meta ? { meta } : {}) }, status });
+  const chat = { sessionKind: "chat" };
+  const roster = [row("local.b1", "builder", "agent", "working"), row("local.c1", "sam", "endpoint", "idle", chat), row("local.m1", "manager", "endpoint"),
+    row("local.t1", "twin", "agent"), row("local.t2", "Twin", "endpoint", "waiting", chat), row("local.g1", "gone", "endpoint", "offline", chat)];
+  const agent = Object.assign(agentStub({ roster }), { overviewInbox: () => ({ items: [], heldRoles: 0 }) });
+  const overview = async (target?: string, over = agent) => (await cotalToolSpecs(cfg()).find((s) => s.name === "cotal_overview")!.run(over, cfg(), target === undefined ? {} : { agent: target })).text;
+  const only = (...ids: string[]) => Object.assign(agentStub({ roster: roster.filter((p) => ids.includes(p.card.id)) }), { overviewInbox: () => ({ items: [], heldRoles: 0 }) });
+  assert.deepEqual(
+    { agent: await overview("Builder"), chat: await overview("sam"), endpoint: await overview("manager"), id: await overview("local.c1"), away: await overview("gone"), unknown: await overview("nobody") },
+    { agent: "builder: working, progress unknown", chat: "sam (chat session): idle", endpoint: "manager (endpoint): idle", id: "sam (chat session): idle", away: "gone (chat session): offline", unknown: "No agent named nobody is present." },
+  );
+  assert.equal(await overview("twin"), "2 participants are named twin. Use an instance ID to check one.\ntwin: idle [local.t1]\nTwin (chat session): waiting [local.t2]");
+  assert.deepEqual([await overview("local.t1"), await overview("local.t2")], ["twin: idle", "Twin (chat session): waiting"]);
+  // Someone present has the instance ID of a participant that left as a name.
+  const named = Object.assign(agentStub({ roster: [...roster, row("local.x1", "Local.G1", "agent"), row("local.x2", "local.g1", "agent")] }), { overviewInbox: () => ({ items: [], heldRoles: 0 }) });
+  assert.equal(await overview("local.g1", named), "gone (chat session): offline");
+  // A gateway host answers without a connection. One that gives no IDs is not promised any.
+  const hosted = async (target: string, ids: boolean) => (await hostedOverview(async () => roster.map(({ card, status }) => ({ name: card.name, status: status as "idle", ...(ids ? { id: card.id } : {}) })), target)).text;
+  assert.deepEqual([await hosted("twin", true), await hosted("twin", false), await hosted("builder", false)],
+    ["2 participants are named twin. Use an instance ID to check one.\ntwin: idle [local.t1]\nTwin: waiting [local.t2]", "More than one participant is named twin.", "builder: working, progress unknown"]);
+  const summary = (await overview()).split("\n");
+  assert.equal(summary[0], "2 agents and 2 chat sessions present.");
+  assert.ok(summary.includes("sam (chat session): idle") && !summary.some((line) => line.startsWith("manager") || line.startsWith("gone")), summary.join("\n"));
+  assert.equal((await overview(undefined, only("local.b1", "local.c1"))).split("\n")[0], "1 agent and 1 chat session present.");
+  assert.equal((await overview(undefined, only("local.b1", "local.m1"))).split("\n")[0], "1 agent present.", "without a chat session the first line is as before");
 }
 
 console.log("✓ orientation smoke passed");

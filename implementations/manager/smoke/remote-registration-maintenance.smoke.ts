@@ -106,6 +106,33 @@ try {
     gates.every(gate => gate?.state === "open" && gate.processEpoch === 0 && gate.registrationRevision > 0) &&
       (gates[1]?.generation ?? 0) > 1, gates);
 
+  // Another Manager registers between this one's read of the governance head and its write to it.
+  const racers = await Promise.all(pair.map(({ owner }) => registrationFixture({ owner, instanceId: mintLifecycleUid() })));
+  let winner: ReturnType<typeof registerRemoteManagerAuthority> | undefined;
+  let loserReads = 0, raceRepairs = 0;
+  Kvm.prototype.open = async function (this: Kvm, ...args: Parameters<typeof open>) {
+    const kv = await open.apply(this, args);
+    if (args[0] !== recordsBucket(space) || winner) return kv;
+    const get = kv.get.bind(kv);
+    kv.get = async (...query) => {
+      const entry = await get(...query);
+      if (query[0] === "govern.manager" && ++loserReads === 1) await (winner = registerRemoteManagerAuthority(racers[0]!));
+      return entry;
+    };
+    return kv;
+  };
+  try {
+    const [loser] = await Promise.allSettled([registerRemoteManagerAuthority({ ...racers[1]!,
+      reconcileForeignRegistration: async () => { raceRepairs++; } })]);
+    const won = await winner!;
+    suite.check("lost governance slot: the Manager reads the head again and registers beside the winner",
+      loser.status === "fulfilled" && loser.value.serveGrant.instanceId === racers[1]!.instanceId && loser.value.processEpoch === 0 &&
+        won.serveGrant.instanceId === racers[0]!.instanceId && loserReads > 1 && raceRepairs === 0,
+      { loser: loser.status === "rejected" ? String(loser.reason) : loser.value.registrationRevision, loserReads, raceRepairs });
+  } finally {
+    Kvm.prototype.open = open;
+  }
+
   const statusRaceId = mintLifecycleUid();
   const statusRaceActors = remoteManagerActors(statusRaceId);
   const statusRaceGate = serveIssuanceGateKv(await openAuth(statusRaceId), space, { endpoint: "manager", instanceId: statusRaceId });

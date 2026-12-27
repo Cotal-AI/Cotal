@@ -13,6 +13,7 @@ import { skipSuite } from "@cotal-ai/smoke-kit";
 import { meshFile, recordMesh, spaceKey, spaceSegment, type ConversationSignOut } from "@cotal-ai/workspace";
 import { runDesktopBridge } from "../daemon/desktop.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
+import type { LogoutReview } from "../daemon/protocol.js";
 import { serveDaemon } from "../daemon/server.js";
 
 if (process.platform !== "linux") skipSuite("daemon-local-signout smoke: Linux only");
@@ -49,17 +50,27 @@ function fixture() {
   const paths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime });
   saveIdpSession(home, idp, own);
   saveIdpSession(home, otherIdp, other);
-  async function request(options: Record<string, unknown> = {}) {
+  async function bridge(body: Record<string, unknown>) {
     const output = new PassThrough();
     let text = "";
     output.setEncoding("utf8").on("data", chunk => { text += chunk; });
     await runDesktopBridge({ version: "0.188.0", resolveTarget: () => ({ paths, home }), peerUid: socket => peerCredentials(socket).uid,
-      input: Readable.from([`${JSON.stringify({ op: "logout", idp, ...options })}\n`]), output });
+      input: Readable.from([`${JSON.stringify({ idp, ...body })}\n`]), output });
     return JSON.parse(text.trim().split("\n").at(-1)!) as {
       ok: boolean;
       result?: { serverRevoked?: boolean; disconnectedSpaces?: string[]; removedRegistrations?: string[]; localLoginCleared?: boolean; conversationCheck?: "unavailable" };
       error?: { code?: string; message?: string; detail?: { file?: string; fix?: string; stateChanged?: boolean; disconnectedSpaces?: string[] } };
     };
+  }
+  async function request(options: Record<string, unknown> = {}) {
+    if (options.stopAgents === true) {
+      const read = await bridge({ op: "logout-review", localOnly: options.localOnly });
+      if (!read.ok) return read;
+      const { idp, mode, account, spaces } = read.result as unknown as LogoutReview;
+      const reviewed = { idp, mode, account, spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(agent => agent.id) ?? null })) };
+      return bridge({ op: "logout", ...options, reviewed });
+    }
+    return bridge({ op: "logout", ...options });
   }
   function space(name: string, url: string, session: typeof own) {
     const owner = createHash("sha256").update(`${new URL(url).origin}\0${session.sub}`).digest("hex");

@@ -32,10 +32,13 @@ import { briefing } from "./briefing.js";
 import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortfall.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
+import { channelAccessLine } from "./channel-access.js";
 import type { AttachmentFolders } from "./tool-specs-artifacts.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
+import { GATEWAY_READ_TOOLS, gatewayReadHelp, gatewayReadParent } from "./tool-specs-gateway-reads.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
+export { GATEWAY_READ_TOOLS } from "./tool-specs-gateway-reads.js";
 
 /** Thrown by {@link GatewayHost.open} when, and only when, the issuer reports that the name already
  *  exists. It is the one failure that moves `cotal_connect` to the next candidate name. An auth,
@@ -46,6 +49,13 @@ export class NameTaken extends Error {
     super(`name ${JSON.stringify(taken)} is taken`);
     this.name = "NameTaken";
   }
+}
+
+/** Refuses a second connection and names the one this conversation has. It may never have seen that id: an
+ *  interrupted `cotal_connect` finishes without a reader. Only for a host that knows which conversation asks. */
+export function alreadyConnected(who: string, { id, agent, config }: GatewayConnection): Error {
+  return new Error(`${who} already has a connection as ${JSON.stringify(agent.displayName)} in space ${JSON.stringify(config.space)}, with connection_id ${id}. ` +
+    "Use that connection_id, or pass it to cotal_disconnect before connecting again");
 }
 
 const SPACE_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -68,7 +78,7 @@ export interface GatewayConnection {
   readonly agent: MeshAgent;
   readonly config: AgentConfig;
   /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
-   *  Only tools the embedder registers count (see {@link GatewayOptions.tools}). */
+   *  Only tools the embedder registers count; opt-in reads use the parent tool's entry. */
   readonly tools?: ReadonlySet<string>;
   /** Where this connection's {@link GATEWAY_FILE_TOOLS} work, set only by a host that runs on the
    *  computer the conversation works on. Without it those tools are not offered, whatever `tools`
@@ -117,8 +127,9 @@ export interface GatewayHost {
    *  disconnected connection whose cleanup is unfinished. */
   find(account: string, id: string): Promise<GatewayConnection | undefined>;
   /** Read presence visible to this authenticated account without opening or selecting a connection.
-   *  Return only agent display fields and throw if a live read cannot be made. The name is an
-   *  untrusted filter, never a credential or workspace selector. Inbox data belongs to a connection. */
+   *  Return only the fields of {@link OverviewPresence} for each participant and throw if a live read
+   *  cannot be made. `agent` is a display name or an instance ID. It is an untrusted filter, never a
+   *  credential or workspace selector. Inbox data belongs to a connection. */
   overview?(account: string, agent?: string): Promise<readonly OverviewPresence[]>;
   /** Stop and release one connection `account` owns. False when it owns no such connection. */
   close(account: string, id: string): Promise<boolean>;
@@ -192,13 +203,15 @@ const EXTERNAL = { readOnlyHint: false, destructiveHint: true, openWorldHint: tr
 // and disconnect, leave and channel mode can remove a connection or subscription. None of those are
 // read-only queries. Sends cannot be recalled, and spawn starts a process on the person's behalf.
 const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
-  cotal_connect: ADDITIVE,
+  // A new request can replace a pending one or lead the host to close an older idle connection.
+  cotal_connect: UPDATING,
   cotal_disconnect: UPDATING,
   cotal_wait: UPDATING,
   cotal_orientation: READ_ONLY,
   cotal_connection_status: READ_ONLY,
   cotal_roster: READ_ONLY,
-  cotal_docs: READ_ONLY,
+  // Refreshing a page can fetch it from the public documentation site.
+  cotal_docs: { ...READ_ONLY, openWorldHint: true },
   cotal_inbox: UPDATING,
   cotal_send: UPDATING,
   cotal_dm: UPDATING,
@@ -209,11 +222,13 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   cotal_channel_mode: UPDATING,
   cotal_join: ADDITIVE,
   cotal_leave: UPDATING,
-  cotal_spawn: UPDATING,
+  // Spawned agents can act outside the mesh with the access their host allows.
+  cotal_spawn: EXTERNAL,
   cotal_persona: UPDATING,
   cotal_personas: READ_ONLY,
   cotal_despawn: UPDATING,
-  cotal_run: UPDATING,
+  // Workflow runs can start agents that act with the access their host allows.
+  cotal_run: EXTERNAL,
   cotal_turn_participate: UPDATING,
   cotal_yield: UPDATING,
   cotal_reconnect: ADDITIVE,
@@ -223,7 +238,7 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
 };
 
 function gatewayAnnotations(name: string): ToolAnnotations {
-  const annotations = GATEWAY_ANNOTATIONS[name];
+  const annotations = GATEWAY_READ_TOOLS.has(name) ? READ_ONLY : GATEWAY_ANNOTATIONS[name];
   if (!annotations) throw new Error(`Missing gateway tool annotations for ${name}`);
   return annotations;
 }
@@ -303,7 +318,7 @@ export interface GatewayOptions {
   /** A native embedder binds the connect call to a host-observed conversation. The value is only
    * a routing key, never authentication; the host must validate its own binding before issue. */
   connectContext?: boolean;
-  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS} and {@link GATEWAY_ENDPOINT_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
+  /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS}, {@link GATEWAY_ENDPOINT_TOOLS} and {@link GATEWAY_READ_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
    *  Registering a tool offers it to no connection by itself: see {@link GatewayConnection.tools}. */
   tools?: ReadonlySet<string>;
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
@@ -413,13 +428,6 @@ export const WAIT_REPORT_NOW =
 /** A ChatGPT tool call, by the conversation id ChatGPT documents on every call: `_meta["openai/session"]`. */
 const fromChatGpt = (meta: unknown): boolean =>
   typeof meta === "object" && meta !== null && typeof (meta as Record<string, unknown>)["openai/session"] === "string";
-
-/** What a new connection may read and post, from the configuration its grant produced, so the
- *  conversation learns its real access before it tries a channel. */
-function accessLine(config: AgentConfig): string {
-  const list = (cs: readonly string[]) => (cs.length ? cs.map((c) => `#${c}`).join(", ") : "none");
-  return `Reads ${list(config.subscribe)}; may join ${list(config.allowSubscribe)}; may post to ${list(config.allowPublish)}.`;
-}
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -542,7 +550,7 @@ function registerRoutedGatewayTools(
       {
         title: spec.title,
         annotations: spec.annotations ?? gatewayAnnotations(spec.name),
-        description: `${spec.description} ${overview && host.overview ? "Omit connection_id for presence and activity only." : "Requires this conversation's connection_id from cotal_connect."}`,
+        description: `${spec.description}${gatewayReadHelp(spec.name, offered)} ${overview && host.overview ? "Omit connection_id for presence and activity only." : "Requires this conversation's connection_id from cotal_connect."}`,
         inputSchema: shape.extend({ connection_id: overview && host.overview ? CONNECTION_ID.optional() : CONNECTION_ID }),
       },
       async (args: Record<string, unknown>, extra) => {
@@ -571,8 +579,8 @@ function registerRoutedGatewayTools(
           }
         };
         const result = spec.name === "cotal_inbox" ? await holdFor(c, run) : await run();
-        // Inbox and overview describe their own unread counts.
-        const notice = overview || spec.name === "cotal_inbox" ? undefined : waitingNotice(c.agent, wake?.inboxNotice?.(c) === false);
+        // The opt-in reads must stay passive; waitingNotice can prune lapsed inbox copies.
+        const notice = overview || spec.name === "cotal_inbox" || GATEWAY_READ_TOOLS.has(spec.name) ? undefined : waitingNotice(c.agent, wake?.inboxNotice?.(c) === false);
         return notice ? { ...result, content: [...result.content, notice] } : result;
       },
     );
@@ -607,10 +615,10 @@ export function registerCotalGatewayTools(
   }
   const offered = options.tools ?? GATEWAY_TOOLS;
   for (const name of offered)
-    if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
+    if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name) && !GATEWAY_READ_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
   // What one connection may call: what is registered and what its host granted it.
   const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) =>
-    (c.tools ?? GATEWAY_TOOLS).has(name) && (c.files !== undefined || !GATEWAY_FILE_TOOLS.has(name))));
+    (c.tools ?? GATEWAY_TOOLS).has(gatewayReadParent(name) ?? name) && (c.files !== undefined || !GATEWAY_FILE_TOOLS.has(name))));
   const wake = options.wake;
   // Connections signalled and not read since, how many waits and reads hold each one, those that
   // got something while held, the check each one's last hold runs, and the check for each watched
@@ -757,9 +765,10 @@ export function registerCotalGatewayTools(
               // is where it is handed its bearings: the orientation card, then the shared briefing.
               const tools = toolsOf(c);
               const card = await orientationCard(c.agent, c.config, source, undefined, tools);
-              const missing = leftOut(selection, c.config);
+              const access = c.agent.channelAccess();
+              const missing = leftOut(selection, c.config, access);
               return toContent({
-                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${renderLeftOut(missing, annotate(missing, selection, c.outcome))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
+                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${channelAccessLine(c.agent.joinedChannels?.() ?? c.config.subscribe, access)}${renderLeftOut(missing, annotate(missing, selection, c.outcome))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
               });
             } catch (e) {
               if (!(e instanceof ApprovalRequired)) throw e;

@@ -5,13 +5,19 @@ use url::{Host, Url};
 #[cfg(feature = "desktop")]
 pub mod app;
 #[cfg(feature = "desktop")]
+mod announcement;
+#[cfg(feature = "desktop")]
 mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
 #[cfg(any(test, feature = "desktop"))]
+mod full_access;
+#[cfg(any(test, feature = "desktop"))]
 mod read_limit;
 #[cfg(any(test, feature = "desktop"))]
 mod request_slots;
+#[cfg(any(test, feature = "desktop"))]
+mod running_requests;
 #[cfg(any(test, feature = "desktop"))]
 mod update_view;
 pub mod linux_package;
@@ -42,6 +48,8 @@ pub mod update_receipt;
 pub mod presence;
 pub mod first_paint;
 pub mod setup_state;
+#[cfg(all(windows, feature = "desktop"))]
+mod setup_finish;
 
 /// The bundled Node executable name, without the platform extension.
 pub const NODE_SIDECAR: &str = if cfg!(windows) { "node" } else { "cotal-node" };
@@ -81,10 +89,18 @@ pub enum DesktopRequest {
     Status {},
     #[serde(rename = "status-watch")]
     StatusWatch {},
+    /// The end of the background service's own log, or of one space's agent host.
     #[serde(rename = "log")]
-    Log {},
-    #[serde(rename = "install")]
-    Install {},
+    Log {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+    },
+    /// `acceptsPending`: the window can say that a service of another version changes over once its agents have finished.
+    #[serde(rename = "install", rename_all = "camelCase")]
+    Install {
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        accepts_pending: Option<bool>,
+    },
     #[serde(rename = "start")]
     Start {},
     #[serde(rename = "service")]
@@ -95,6 +111,8 @@ pub enum DesktopRequest {
         confirm: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         agents: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        run: Option<AskedRun>,
     },
     #[serde(rename = "remove-service")]
     RemoveService {
@@ -102,6 +120,8 @@ pub enum DesktopRequest {
         confirm: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         agents: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        run: Option<AskedRun>,
     },
     #[serde(rename = "stop")]
     Stop {
@@ -122,13 +142,21 @@ pub enum DesktopRequest {
     },
     #[serde(rename = "login")]
     Login { idp: String },
+    #[serde(rename = "logout-review", rename_all = "camelCase")]
+    LogoutReview {
+        idp: String,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        local_only: Option<bool>,
+    },
+    #[serde(rename = "logout-repair")]
+    LogoutRepair { idp: String, targets: Vec<AccessTarget> },
     #[serde(rename = "logout", rename_all = "camelCase")]
     Logout {
         idp: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_agents: Option<bool>,
-        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
-        fix_permissions: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        reviewed: Option<ReviewedLogout>,
         #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
         local_only: Option<bool>,
     },
@@ -151,7 +179,15 @@ pub enum DesktopRequest {
     #[serde(rename = "service-connect")]
     Connect { space: String },
     #[serde(rename = "service-disconnect")]
-    Disconnect { space: String },
+    Disconnect {
+        space: String,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        reviewed: Option<ReviewedDisconnect>,
+    },
+    #[serde(rename = "service-disconnect-review")]
+    DisconnectReview { space: String },
     #[serde(rename = "service-status")]
     ServiceStatus { space: String },
     #[serde(rename = "manager-start")]
@@ -167,6 +203,10 @@ pub enum DesktopRequest {
         #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
         replace: Option<bool>,
     },
+    #[serde(rename = "agent-app-update")]
+    AgentAppUpdate { name: String },
+    #[serde(rename = "agent-app-remove")]
+    AgentAppRemove { name: String },
     #[serde(rename = "agent-app-sign-in")]
     AgentAppSignIn { name: String },
     /// Cancels a waiting service sign-in by the attempt the service named on its first progress frame.
@@ -185,6 +225,15 @@ pub enum DesktopRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handover: Option<Handover>,
     },
+    /// The choice about Full access for Claude Code: a look, Never, or the end of the Allowed decision that `record` names. A form that would
+    /// allow anything doesn't exist here. The window's own question does that (`full_access.rs`).
+    #[serde(rename = "full-access")]
+    FullAccess {
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        record: Option<String>,
+    },
     #[serde(rename = "repair-apply")]
     RepairApply {
         digest: String,
@@ -202,6 +251,143 @@ pub enum DesktopRequest {
 pub struct Handover {
     pub target: String,
     pub until: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AccessKind { File, Folder }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessTarget {
+    path: String,
+    kind: AccessKind,
+    from: String,
+    to: String,
+}
+
+impl AccessTarget {
+    fn valid(&self) -> bool {
+        let path = &self.path;
+        if path.is_empty() || path.len() > 4096 || path.chars().any(|c| c.is_control() || c == '\\')
+            || matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+            || path != "." && path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return false;
+        }
+        let mode = |value: &str| {
+            if value.len() != 4 || !value.bytes().all(|c| (b'0'..=b'7').contains(&c)) { return None; }
+            u16::from_str_radix(value, 8).ok()
+        };
+        matches!((mode(&self.from), mode(&self.to)), (Some(from), Some(to))
+            if from != to && (from & to) == from && ((from ^ to) & !0o700) == 0)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum LogoutMode { Ordinary, Local, LocalOnly }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum LogoutAccount { SignedIn { owner: String }, Absent {} }
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedLogout {
+    idp: String,
+    mode: LogoutMode,
+    account: LogoutAccount,
+    spaces: Vec<ReviewedSpace>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedSpace {
+    space: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    agents: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedDisconnect {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    agents: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+    custody: Option<String>,
+}
+
+/// Which run of the background service the person was asked about: the one that answered then, or none.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AskedRun {
+    Run(ServiceRun),
+    None(NoRun),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceRun {
+    version: String,
+    pid: u32,
+    started_at: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum NoRun {
+    #[serde(rename = "none")]
+    None,
+}
+
+impl AskedRun {
+    fn valid(&self) -> bool {
+        match self {
+            Self::None(_) => true,
+            Self::Run(run) => !run.version.is_empty() && run.version.len() <= 64 && run.pid > 0 && !run.started_at.is_empty() && run.started_at.len() <= 40,
+        }
+    }
+}
+
+fn validate_reviewed_agents(agents: &[String]) -> Result<(), String> {
+    let mut ids = std::collections::HashSet::new();
+    if agents.iter().any(|id| id.is_empty() || id.len() > 128
+        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') || !ids.insert(id)) {
+        return Err("Invalid agent ids in review.".into());
+    }
+    Ok(())
+}
+
+impl ReviewedLogout {
+    fn validate(&self) -> Result<(), String> {
+        let provider = browser_url(&self.idp)?;
+        let normalized = provider.origin().ascii_serialization() + provider.path().trim_end_matches('/');
+        if self.idp != normalized || provider.query().is_some() || provider.fragment().is_some() {
+            return Err("Invalid provider in sign-out review.".into());
+        }
+        match &self.account {
+            LogoutAccount::SignedIn { owner } if owner.len() != 64 || !owner.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) => {
+                return Err("Invalid account in sign-out review.".into());
+            }
+            _ => {}
+        }
+        let mut spaces = std::collections::HashSet::new();
+        for row in &self.spaces {
+            DesktopRequest::ConnectCheck { space: row.space.clone() }.validate()?;
+            if !spaces.insert(&row.space) { return Err("Duplicate space in sign-out review.".into()); }
+            if let Some(agents) = &row.agents {
+                validate_reviewed_agents(agents)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 // Omission means no option was sent. An explicit null is not a boolean.
@@ -224,8 +410,8 @@ impl DesktopRequest {
             Self::CommandLine {} => "command-line",
             Self::Status {} => "status",
             Self::StatusWatch {} => "status-watch",
-            Self::Log {} => "log",
-            Self::Install {} => "install",
+            Self::Log { .. } => "log",
+            Self::Install { .. } => "install",
             Self::Start {} => "start",
             Self::Service {} => "service",
             Self::Restart { .. } => "restart",
@@ -234,6 +420,8 @@ impl DesktopRequest {
             Self::Name { .. } => "name",
             Self::Spaces { .. } => "spaces",
             Self::Login { .. } => "login",
+            Self::LogoutReview { .. } => "logout-review",
+            Self::LogoutRepair { .. } => "logout-repair",
             Self::Logout { .. } => "logout",
             Self::Setup { .. } => "setup",
             Self::SpaceRecover { .. } => "space-recover",
@@ -245,28 +433,43 @@ impl DesktopRequest {
             Self::RegisterAgain { .. } => "register-again",
             Self::Connect { .. } => "service-connect",
             Self::Disconnect { .. } => "service-disconnect",
+            Self::DisconnectReview { .. } => "service-disconnect-review",
             Self::ServiceStatus { .. } => "service-status",
             Self::ManagerStart { .. } => "manager-start",
             Self::AgentApps { .. } => "agent-apps",
             Self::AgentAppInstall { .. } => "agent-app-install",
+            Self::AgentAppUpdate { .. } => "agent-app-update",
+            Self::AgentAppRemove { .. } => "agent-app-remove",
             Self::AgentAppSignIn { .. } => "agent-app-sign-in",
             Self::AgentAppSignInCancel { .. } => "agent-app-sign-in-cancel",
             Self::AgentAppSetup { .. } => "agent-app-setup",
             Self::RepairPlan { .. } => "repair-plan",
             Self::RepairApply { .. } => "repair-apply",
+            Self::FullAccess { .. } => "full-access",
         }
     }
 
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Stop { confirm, agents } | Self::Restart { confirm, agents } => match (confirm, agents) {
+            Self::Stop { confirm, agents } => match (confirm, agents) {
                 (None, None) => {},
                 (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
                 _ => return Err("Invalid background service confirmation.".into()),
             },
-            Self::RemoveService { confirm, agents } => match (confirm, agents) {
-                (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
+            // The yes names the run it is for, so that the service can tell another one that took its place.
+            Self::Restart { confirm, agents, run } => match (confirm, agents, run) {
+                (None, None, None) => {},
+                (Some(true), Some(names), Some(run)) if run.valid() && names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
+                _ => return Err("Invalid background service confirmation.".into()),
+            },
+            Self::RemoveService { confirm, agents, run } => match (confirm, agents, run) {
+                (Some(true), Some(names), Some(run)) if run.valid() && names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
                 _ => return Err("Invalid background service removal confirmation.".into()),
+            },
+            Self::FullAccess { choice, record } => match (choice.as_deref(), record) {
+                (None | Some("never"), None) => {},
+                (Some("undecided"), Some(record)) if record.len() == 64 && record.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) => {},
+                _ => return Err("Invalid Full access choice.".into()),
             },
             Self::SpaceRecover { space, candidate, holder } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
@@ -275,6 +478,7 @@ impl DesktopRequest {
                 }
                 browser_url(holder)?;
             }
+            Self::Install { accepts_pending: Some(false) } => return Err("Invalid install request.".into()),
             Self::UpdatePolicy { auto: Some(_), notify: Some(_) } => {
                 return Err("Update one preference at a time.".into());
             }
@@ -284,13 +488,13 @@ impl DesktopRequest {
                     return Err("Invalid release version.".into());
                 }
             }
-            Self::Login { idp } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
+            Self::Login { idp } | Self::LogoutReview { idp, .. } | Self::LogoutRepair { idp, .. } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
                 let u = browser_url(idp)?;
                 if u.query().is_some() || u.fragment().is_some() {
                     return Err("A provider URL cannot contain a query or fragment.".into());
                 }
             }
-            Self::RepairPlan { space: Some(space), .. } | Self::RepairApply { space: Some(space), .. } => {
+            Self::Log { space: Some(space) } | Self::RepairPlan { space: Some(space), .. } | Self::RepairApply { space: Some(space), .. } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
             }
             Self::SpaceIntent { space, .. }
@@ -300,7 +504,8 @@ impl DesktopRequest {
             | Self::Register { space }
             | Self::RegisterAgain { space }
             | Self::Connect { space }
-            | Self::Disconnect { space }
+            | Self::Disconnect { space, .. }
+            | Self::DisconnectReview { space }
             | Self::ServiceStatus { space }
             | Self::ManagerStart { space } => {
                 if space.is_empty()
@@ -317,8 +522,39 @@ impl DesktopRequest {
         if let Self::Setup { space, .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
+        if let Self::Disconnect { reviewed: Some(reviewed), .. } = self {
+            if serde_json::to_vec(self).map_err(|_| "The removal request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("The removal request is too large.".into());
+            }
+            if let Some(agents) = &reviewed.agents { validate_reviewed_agents(agents)?; }
+            if let Some(custody) = &reviewed.custody {
+                if custody.len() != 64 || !custody.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+                    return Err("Invalid custody in space removal review.".into());
+                }
+            }
+        }
+        if let Self::Disconnect { provider: Some(provider), .. } = self {
+            let url = browser_url(provider)?;
+            if provider.len() > 2048 || url.query().is_some() || url.fragment().is_some() {
+                return Err("Invalid provider in space removal request.".into());
+            }
+        }
+        if let Self::Logout { reviewed: Some(reviewed), .. } = self {
+            // Same line limit as the bundled command's stdin reader, including its newline.
+            if serde_json::to_vec(self).map_err(|_| "The sign-out request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("The sign-out request is too large.".into());
+            }
+            reviewed.validate()?;
+        }
+        if let Self::LogoutRepair { targets, .. } = self {
+            let mut paths = std::collections::HashSet::new();
+            if targets.is_empty() || targets.iter().any(|target| !target.valid() || !paths.insert(&target.path))
+                || serde_json::to_vec(self).map_err(|_| "The file access request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("Invalid file access request.".into());
+            }
+        }
         // The bridge owns installer selection; the webview can only name an app and consent to replacing Codex.
-        if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } | Self::AgentAppSetup { name, .. } = self {
+        if let Self::AgentAppInstall { name, .. } | Self::AgentAppUpdate { name } | Self::AgentAppRemove { name } | Self::AgentAppSignIn { name } | Self::AgentAppSetup { name, .. } = self {
             let bytes = name.as_bytes();
             if bytes.is_empty()
                 || bytes.len() > 64
@@ -345,8 +581,8 @@ impl DesktopRequest {
         if let Self::RepairApply { digest, consent, .. } = self {
             if digest.len() != 64
                 || !digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                || consent.len() > 4
-                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"))
+                || consent.len() > 4 + (consent.iter().any(|item| item == "fix-file-access") as usize)
+                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration" | "fix-file-access"))
             {
                 return Err("Invalid repair approval.".into());
             }
@@ -363,9 +599,38 @@ impl DesktopRequest {
         matches!(self, Self::About { ownership: Some(true) })
     }
 
+    /// Reads answer quickly and share a few slots. Everything else is something the person started: it runs in the background for
+    /// as long as it needs, and holds nothing that a read or another action waits for.
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn is_read(&self) -> bool {
+        matches!(self, Self::UpdatePolicy { .. } | Self::UpdateRelease { .. } | Self::UpdateLatest {} | Self::UpdateSettings { .. } | Self::About { .. }
+            | Self::CommandLine {} | Self::Status {} | Self::StatusWatch {} | Self::Log { .. } | Self::Service {} | Self::Name { .. } | Self::Spaces { .. }
+            | Self::FullAccess { choice: None, .. } | Self::LogoutReview { .. } | Self::ConnectCheck { .. } | Self::DisconnectReview { .. } | Self::ServiceStatus { .. } | Self::AgentApps { .. } | Self::RepairPlan { .. })
+    }
+
+    /// Reads that leave everything as it was, so one that is given up is as good as never sent.
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn changes_nothing(&self) -> bool {
+        match self {
+            Self::UpdatePolicy { auto, notify } | Self::UpdateSettings { auto, notify } => auto.is_none() && notify.is_none(),
+            Self::Name { name } => name.is_none(),
+            Self::AgentApps { refresh } | Self::Spaces { refresh } => *refresh != Some(true),
+            Self::CommandLine {} => false,
+            _ => self.is_read(),
+        }
+    }
+
+    /// The bridge ends these itself when the person stops them: an installer or a sign-in page is still running elsewhere, or a
+    /// fresh check of the agent apps may be restarting the service. Stopping any other request ends the bridge.
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn stops_itself(&self) -> bool {
+        matches!(self, Self::Install { .. } | Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. }
+            | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::AgentApps { refresh: Some(true) })
+    }
+
     pub fn timeout_seconds(&self) -> u64 {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
-        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
+        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. } | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
         } else if matches!(self, Self::Stop { .. }) {
             300
@@ -433,6 +698,16 @@ pub fn daemon_env_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_app_version_uses_the_package_info_without_the_bridge() {
+        // Windows checks the source out with CRLF line ends.
+        let source = include_str!("app.rs").replace("\r\n", "\n");
+        assert!(source.contains("fn app_version(app: AppHandle) -> String {\n    app.package_info().version.to_string()\n}"));
+        assert!(source.contains("            app_version,"));
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["version"], "../../bin/package.json");
+    }
     #[test]
     fn runtime_sidecar_matches_bundle_configuration() {
         let config: serde_json::Value = serde_json::from_str(if cfg!(windows) {
@@ -486,7 +761,35 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"log"}"#).is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"log","path":"/foreign"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"log","limit":1000000}"#).is_err());
-        assert!(DesktopRequest::Log {}.validate().is_ok());
+        assert!(DesktopRequest::Log { space: None }.validate().is_ok());
+        assert_eq!(serde_json::to_value(DesktopRequest::Log { space: None }).unwrap(), serde_json::json!({"op": "log"}));
+        let space_log = serde_json::from_str::<DesktopRequest>(r#"{"op":"log","space":"team"}"#).unwrap();
+        assert!(space_log.validate().is_ok());
+        assert_eq!(serde_json::to_value(space_log).unwrap(), serde_json::json!({"op": "log", "space": "team"}));
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"log","space":"../team"}"#).unwrap().validate().is_err());
+        // The window's own tests hold every request it sends against the same list (test/stage.ts).
+        let sent: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../test/window-requests.json")).unwrap();
+        assert!(sent.len() > 40, "{}", sent.len());
+        // Its stand-in answers a stopped request by these two lists.
+        let stops: serde_json::Value = serde_json::from_str(include_str!("../../test/window-stops.json")).unwrap();
+        let listed = |list: &str, body: &serde_json::Value| stops[list].as_array().unwrap().contains(body);
+        assert_eq!(sent.iter().filter(|body| listed("reads", body) || listed("stopsItself", body)).count(), stops["reads"].as_array().unwrap().len() + stops["stopsItself"].as_array().unwrap().len());
+        for body in sent {
+            let request: DesktopRequest = serde_json::from_value(body.clone()).unwrap_or_else(|error| panic!("{body}: {error}"));
+            request.validate().unwrap_or_else(|error| panic!("{body}: {error}"));
+            assert_eq!((request.changes_nothing(), request.stops_itself()), (listed("reads", &body), listed("stopsItself", &body)), "{body}");
+            assert_eq!(serde_json::to_value(request).unwrap(), body);
+        }
+        let record = "a".repeat(64);
+        for allows in [r#"{"op":"full-access","choice":"allowed"}"#.to_string(), format!(r#"{{"op":"full-access","choice":"allowed","record":"{record}"}}"#), r#"{"op":"full-access","choice":"undecided"}"#.into(), format!(r#"{{"op":"full-access","choice":"never","record":"{record}"}}"#), format!(r#"{{"op":"full-access","record":"{record}"}}"#)] {
+            assert!(serde_json::from_str::<DesktopRequest>(&allows).unwrap().validate().is_err(), "{allows}");
+        }
+        assert!(serde_json::from_str::<DesktopRequest>(&format!(r#"{{"op":"full-access","choice":"undecided","record":"{record}","ticket":"any"}}"#)).is_err());
+        for nothing in [r#"{"op":"full-access","choice":null}"#, r#"{"op":"full-access","choice":"never","record":null}"#] {
+            assert!(serde_json::from_str::<DesktopRequest>(nothing).is_err(), "{nothing}: a field that is there says something");
+        }
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"install","acceptsPending":false}"#).unwrap().validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"install","acceptsPending":null}"#).is_err());
         let start = serde_json::from_str::<DesktopRequest>(r#"{"op":"start"}"#).unwrap();
         assert!(start.validate().is_ok());
         assert_eq!(serde_json::to_value(start).unwrap(), serde_json::json!({"op": "start"}));
@@ -497,10 +800,22 @@ mod tests {
         assert!(service.validate().is_ok());
         let remove = serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service"}"#).unwrap();
         assert!(remove.validate().is_err());
-        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart"}"#).unwrap().validate().is_ok());
-        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":["alpha"]}"#).unwrap().validate().is_ok());
-        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());
+        for op in ["restart", "remove-service"] {
+            let asked = |run: &str| serde_json::from_str::<DesktopRequest>(&format!(r#"{{"op":"{op}","confirm":true,"agents":["alpha"]{run}}}"#)).map(|request| (request.validate().is_ok(), serde_json::to_value(request).unwrap()));
+            for run in [r#","run":"none""#, r#","run":{"version":"0.231.0","pid":7,"startedAt":"2026-12-25T20:00:00.000Z"}"#] {
+                let (valid, forwarded) = asked(run).unwrap();
+                assert!(valid, "{op}{run}");
+                assert_eq!(forwarded, serde_json::from_str::<serde_json::Value>(&format!(r#"{{"op":"{op}","confirm":true,"agents":["alpha"]{run}}}"#)).unwrap());
+            }
+            // A yes that names no run, or not a whole one, goes no further.
+            for run in ["", r#","run":null"#, r#","run":{"version":"0.231.0","pid":0,"startedAt":"2026-12-25T20:00:00.000Z"}"#] {
+                assert!(!asked(run).unwrap().0, "{op}{run}");
+            }
+            for run in [r#","run":"any""#, r#","run":{"version":"0.231.0","pid":7}"#, r#","run":{"version":"0.231.0","pid":7,"startedAt":"","more":1}"#] {
+                assert!(asked(run).is_err(), "{op}{run}");
+            }
+        }
         for input in [
             r#"{"op":"remove-service","path":"/tmp/foreign"}"#,
             r#"{"op":"service","path":"/tmp/foreign"}"#,
@@ -594,19 +909,58 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-latest","url":"https://evil.example"}"#).is_err(), "the feed address is never supplied by the window");
         // Names are stdin JSON values, never concatenated into argv or interpreted by a shell.
     }
-    fn assert_native_logout_forwards(option: &str, value: bool) {
-        let input = format!(
-            r#"{{"op":"logout","idp":"https://example.com/api/auth","{option}":{value}}}"#
-        );
-        let request = serde_json::from_str::<DesktopRequest>(&input)
-            .unwrap_or_else(|error| panic!("native logout rejected {option}: {error}"));
+    fn assert_native_logout_forwards(input: serde_json::Value) {
+        let request = serde_json::from_value::<DesktopRequest>(input.clone()).unwrap();
         request.validate().unwrap();
         let forwarded = serde_json::to_vec(&request).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&forwarded).unwrap(),
-            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
-            "native logout must forward {option} without adding fields"
+            input,
+            "native logout must forward the request without adding fields"
         );
+    }
+
+    #[test]
+    fn service_disconnect_accepts_only_a_closed_review_and_forwards_it() {
+        use serde_json::json;
+        assert_native_logout_forwards(json!({"op":"service-disconnect-review","space":"team"}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team"}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","provider":"https://cotal.cloud/api/auth","reviewed":{"agents":[]}}));
+        assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","provider":"https://cotal.cloud/api/auth","reviewed":{"agents":[],"custody":"a".repeat(64)}}));
+        for agents in [json!(null), json!([]), json!(["uid_writer"])] {
+            assert_native_logout_forwards(json!({"op":"service-disconnect","space":"team","reviewed":{"agents":agents}}));
+        }
+        for input in [
+            json!({"op":"service-disconnect-review","space":"team","reviewed":{}}),
+            json!({"op":"service-disconnect","space":"team","reviewed":null}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{}}),
+            json!({"op":"service-disconnect","space":"team","provider":null}),
+            json!({"op":"service-disconnect-review","space":"team","provider":"https://cotal.cloud/api/auth"}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{"agents":null,"space":"team"}}),
+            json!({"op":"service-disconnect","space":"team","reviewed":{"agents":[],"custody":null}}),
+        ] {
+            assert!(serde_json::from_value::<DesktopRequest>(input).is_err());
+        }
+        for agents in [json!(["uid_writer","uid_writer"]), json!(["bad/id"]), json!(["a".repeat(129)])] {
+            let request = serde_json::from_value::<DesktopRequest>(json!({"op":"service-disconnect","space":"team","reviewed":{"agents":agents}})).unwrap();
+            assert!(request.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn a_request_that_is_given_up_is_called_stopped_only_if_it_changes_nothing() {
+        let request = |body: &str| serde_json::from_str::<DesktopRequest>(body).unwrap();
+        for body in [r#"{"op":"agent-apps"}"#, r#"{"op":"status-watch"}"#, r#"{"op":"about","ownership":true}"#, r#"{"op":"status"}"#, r#"{"op":"log"}"#,
+            r#"{"op":"update-policy"}"#, r#"{"op":"update-settings"}"#, r#"{"op":"name"}"#, r#"{"op":"spaces"}"#] {
+            assert!(request(body).changes_nothing() && !request(body).stops_itself(), "{body}");
+        }
+        for body in [r#"{"op":"update-policy","auto":true}"#, r#"{"op":"update-settings","notify":false}"#, r#"{"op":"name","name":"desk"}"#, r#"{"op":"spaces","refresh":true}"#,
+            r#"{"op":"command-line"}"#, r#"{"op":"stop"}"#, r#"{"op":"start"}"#, r#"{"op":"restart"}"#, r#"{"op":"manager-start","space":"team"}"#] {
+            assert!(!request(body).changes_nothing() && !request(body).stops_itself(), "{body}");
+        }
+        // A fresh check of the agent apps may restart the service, so its bridge ends it and not the app.
+        let fresh = request(r#"{"op":"agent-apps","refresh":true}"#);
+        assert!(!fresh.changes_nothing() && fresh.stops_itself());
     }
 
     #[test]
@@ -623,23 +977,34 @@ mod tests {
     }
 
     #[test]
-    fn logout_fix_permissions_crosses_native_request_boundary() {
-        assert_native_logout_forwards("fixPermissions", true);
-        assert_native_logout_forwards("fixPermissions", false);
+    fn logout_review_and_reviewed_cross_the_native_request_boundary() {
+        let idp = "https://example.com/api/auth";
+        assert_native_logout_forwards(serde_json::json!({"op":"logout-review","idp":idp}));
+        for flag in [true, false] {
+            assert_native_logout_forwards(serde_json::json!({"op":"logout-review","idp":idp,"localOnly":flag}));
+        }
+        assert_native_logout_forwards(serde_json::json!({"op":"logout","idp":idp,"stopAgents":true,"reviewed":{
+            "idp":idp,"mode":"ordinary","account":{"kind":"signed-in","owner":"a".repeat(64)},
+            "spaces":[{"space":"team","agents":["uid_123"]},{"space":"research","agents":null},{"space":"empty","agents":[]}]
+        }}));
+        assert_native_logout_forwards(serde_json::json!({"op":"logout","idp":idp,"localOnly":true,"stopAgents":true,"reviewed":{
+            "idp":idp,"mode":"local-only","account":{"kind":"absent"},"spaces":[]
+        }}));
     }
 
     #[test]
     fn logout_local_only_crosses_native_request_boundary() {
-        assert_native_logout_forwards("localOnly", true);
-        assert_native_logout_forwards("localOnly", false);
+        for flag in [true, false] {
+            assert_native_logout_forwards(serde_json::json!({"op":"logout","idp":"https://example.com/api/auth","localOnly":flag}));
+        }
     }
 
     #[test]
     fn logout_recovery_rejects_non_boolean_and_unknown_fields() {
         for (field, value, reason) in [
-            ("fixPermissions", r#""yes""#, "invalid type"),
+            ("fixPermissions", "true", "unknown field"),
             ("localOnly", "1", "invalid type"),
-            ("fixPermissions", "null", "invalid type"),
+            ("fixPermissions", "false", "unknown field"),
             ("localOnly", "null", "invalid type"),
             ("setAsideSession", "true", "unknown field"),
             ("path", r#""other""#, "unknown field"),
@@ -650,6 +1015,67 @@ mod tests {
             let error = serde_json::from_str::<DesktopRequest>(&input).unwrap_err();
             assert!(error.to_string().contains(reason), "{field}: {error}");
         }
+    }
+
+    #[test]
+    fn logout_review_requests_are_closed_and_bounded() {
+        use serde_json::json;
+        let idp = "https://example.com/api/auth";
+        for extra in [json!({"local":true}), json!({"localOnly":null}), json!({"stopAgents":true}), json!({"reviewed":{}})] {
+            let mut input = json!({"op":"logout-review","idp":idp});
+            input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(serde_json::from_value::<DesktopRequest>(input).is_err());
+        }
+        let base = json!({"idp":idp,"mode":"ordinary","account":{"kind":"absent"},"spaces":[]});
+        for reviewed in [
+            json!(null),
+            json!({"idp":idp,"mode":"local-only","account":{"kind":"unreadable"},"spaces":[]}),
+            json!({"idp":idp,"mode":"other","account":{"kind":"absent"},"spaces":[]}),
+            json!({"idp":idp,"mode":"ordinary","account":{"kind":"absent","owner":"extra"},"spaces":[]}),
+            json!({"idp":idp,"mode":"ordinary","account":{"kind":"absent"},"spaces":[{"space":"team"}]}),
+            json!({"idp":idp,"mode":"ordinary","account":{"kind":"absent"},"spaces":[{"space":"team","agents":null,"extra":true}]}),
+        ] {
+            assert!(serde_json::from_value::<DesktopRequest>(json!({"op":"logout","idp":idp,"stopAgents":true,"reviewed":reviewed})).is_err());
+        }
+        for (field, invalid) in [
+            ("idp", json!("https://example.com/api/auth/")),
+            ("account", json!({"kind":"signed-in","owner":"short"})),
+            ("spaces", json!([{"space":"team","agents":["a","a"]}])),
+            ("spaces", json!([{"space":"team","agents":null},{"space":"team","agents":[]}])),
+            ("spaces", json!([{"space":"team","agents":["a".repeat(129)]}])),
+            ("spaces", json!([{"space":"team","agents":(0..600).map(|id| format!("{id:0128}")).collect::<Vec<_>>()}])),
+        ] {
+            let mut reviewed = base.clone();
+            reviewed[field] = invalid;
+            let request = serde_json::from_value::<DesktopRequest>(json!({"op":"logout","idp":idp,"stopAgents":true,"reviewed":reviewed})).unwrap();
+            assert!(request.validate().is_err(), "invalid {field}");
+        }
+    }
+
+    #[test]
+    fn logout_repair_forwards_only_a_closed_list_of_relative_targets() {
+        use serde_json::json;
+        let target = json!({"path":".","kind":"folder","from":"2010","to":"2510"});
+        let input = json!({"op":"logout-repair","idp":"https://example.com/api/auth","targets":[target]});
+        assert_native_logout_forwards(input.clone());
+        let mut extra = input.clone();
+        extra["localOnly"] = json!(true);
+        assert!(serde_json::from_value::<DesktopRequest>(extra).is_err());
+        let mut extra = input.clone();
+        extra["targets"][0]["owner"] = json!(true);
+        assert!(serde_json::from_value::<DesktopRequest>(extra).is_err());
+        for path in ["", "/etc/a", "a/../b", "..", "a\nb", "C:/a", "a\\b"] {
+            let mut invalid = input.clone();
+            invalid["targets"][0]["path"] = json!(path);
+            assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err(), "{path:?}");
+        }
+        let mut invalid = input.clone();
+        invalid["targets"][0]["to"] = json!("2800");
+        assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err());
+        let mut invalid = input.clone();
+        invalid["targets"] = json!([target, target]);
+        assert!(serde_json::from_value::<DesktopRequest>(invalid).unwrap().validate().is_err());
+        assert!(serde_json::from_value::<DesktopRequest>(json!({"op":"repair-apply","digest":"a".repeat(64),"consent":["fix-file-access"]})).unwrap().validate().is_ok());
     }
 
     #[test]

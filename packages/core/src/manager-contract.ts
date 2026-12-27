@@ -10,6 +10,15 @@ import { AGENT_COMMAND_INPUT_SCHEMA } from "./agent-endpoint.js";
  *  the canonical serializer refuses a shared reference as circular. */
 const nonBlank = () => ({ type: "string", pattern: "^\\s*\\S" }) as const;
 
+const STOPPED_REASONS = ["exited", "killed", "out-of-memory", "host-restarted", "requested"] as const;
+
+export interface AgentStopped {
+  at: number;
+  reason: typeof STOPPED_REASONS[number];
+  exitCode?: number;
+  signal?: string;
+}
+
 /** One managed-agent row (`ps`/`inspect`), the ctl `list()` shape plus `lifecycleUid` — the
  *  coordinate an ep caller needs to build a targeted (`despawn`/`attach`) request. The two
  *  auth-health fields appear only on a user-mode agent whose bearer refresh is unhealthy; `role`
@@ -19,6 +28,8 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
   type: "object",
   additionalProperties: false,
   required: ["name", "id", "agent", "space", "mode", "status", "uptimeMs", "mesh", "lifecycleUid"],
+  if: { required: ["stopped"] },
+  then: { properties: { status: { const: "asleep" } } },
   properties: {
     name: { type: "string" },
     id: { type: "string" },
@@ -27,6 +38,15 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
     space: { type: "string" },
     mode: { type: "string" },
     status: { type: "string" },
+    stopped: {
+      type: "object", additionalProperties: false, required: ["at", "reason"],
+      properties: {
+        at: { type: "integer", minimum: 0 },
+        reason: { enum: STOPPED_REASONS },
+        exitCode: { type: "integer" },
+        signal: { type: "string" },
+      },
+    },
     uptimeMs: { type: "integer", minimum: 0 },
     mesh: { type: "string" },
     // A bounded launch wait elapsed without the exact incarnation joining. Process status stays
@@ -54,6 +74,18 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
     // The connector's clause when the seat's startup showed that mesh traffic does not wake it while
     // idle (SPEC §13.6 item 6). Optional: absent when it does, or when the manager could not tell.
     startupNotice: { type: "string", minLength: 1, maxLength: 1024 },
+    startupDiagnostics: {
+      type: "object", additionalProperties: false,
+      required: ["connectorVersion", "commandReaderAttached"],
+      properties: {
+        connectorVersion: { type: "string", minLength: 1, maxLength: 64 },
+        startupOutcome: { type: "string", enum: ["pending", "confirmed", "ready", "failed", "exited"] },
+        promptMatched: { type: "boolean" },
+        commandReaderAttached: { type: "boolean" },
+        harnessVersion: { type: "string", minLength: 1, maxLength: 64 },
+        commandReaderReason: { type: "string", minLength: 1, maxLength: 1024 },
+      },
+    },
     // The roster's `activeAt` (SPEC §6): epoch ms of the seat's last harness-reported work progress.
     // Optional: absent when the connector reports none, and on rows from managers that predate it.
     activeAt: { type: "number" },

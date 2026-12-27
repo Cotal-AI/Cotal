@@ -1,12 +1,15 @@
 /** `daemon-retain-stop`: a stop that keeps the hosted Managers running. The first request checks and holds the hosted
  *  handoff on its own connection; the commit on that same connection re-verifies it and closes the service with the
  *  Managers retained. Any refusal leaves the service running, and nothing falls back to a plain close. */
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { openVerified, readLine } from "../daemon/client.js";
 import { parseRequest, type DaemonStatus } from "../daemon/protocol.js";
+import { holdLifetime } from "../daemon/lifetime.js";
+import { planRetainedMove } from "../daemon/retained-service-move.js";
 import { serveDaemon, type DaemonRequestWorker } from "../daemon/server.js";
 import { createSuite } from "./sentinel.mjs";
 
@@ -25,6 +28,9 @@ const probe = accepted({ id: "p1", op: "daemon-retain-stop" });
 const commit = accepted({ id: "p2", op: "daemon-retain-stop", commit: true });
 check("p1: daemon-retain-stop parses with no fields and with an optional boolean commit",
   probe?.op === "daemon-retain-stop" && probe.commit === undefined && commit?.commit === true);
+check("p1: daemon-retain-stop parses holdChanges: true, and refuses another value or one beside a commit",
+  accepted({ id: "p8", op: "daemon-retain-stop", holdChanges: true })?.holdChanges === true && refusal({ id: "p9", op: "daemon-retain-stop", holdChanges: false }) === "BAD_FIELD"
+  && refusal({ id: "p10", op: "daemon-retain-stop", holdChanges: true, commit: true }) === "BAD_FIELD" && refusal({ id: "p11", op: "daemon-stop", holdChanges: true }) === "UNKNOWN_FIELD");
 // An unknown op takes no field either, so the refusal alone would pass before the op exists; the bare op must also parse.
 check("p1: daemon-retain-stop takes no other field",
   probe?.op === "daemon-retain-stop" && refusal({ id: "p3", op: "daemon-retain-stop", force: true }) === "UNKNOWN_FIELD");
@@ -83,7 +89,51 @@ async function harness(label: string, handoffAnswer: () => Promise<boolean>, rev
   return { calls, closed: () => closedWith, connect, alive, settle, stop: () => daemon.close() };
 }
 
+/** What Repair plans when the service gives this answer, or closes the connection without one. */
+async function planAgainst(answer?: { code: string; message: string }) {
+  const root = mkdtempSync(join(tmpdir(), "retain-plan-")), cotal = join(root, "cotal");
+  mkdirSync(cotal, { mode: 0o700 });
+  const paths = daemonPathsFor(cotal, { XDG_RUNTIME_DIR: mkdtempSync("/tmp/retain-rt-") });
+  for (const dir of [paths.parent!, paths.dir!]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lock = holdLifetime(paths.lock), asked: string[] = [];
+  const service = createServer(socket => socket.setEncoding("utf8").on("error", () => {}).on("data", (line: string) => {
+    const { id, op } = JSON.parse(line) as { id: string; op: string };
+    asked.push(op);
+    if (answer) socket.write(`${JSON.stringify({ v: 1, id, ok: false, error: answer })}\n`); else socket.destroy();
+  }));
+  await new Promise<void>(resolve => service.listen(paths.socket, resolve));
+  chmodSync(paths.socket, 0o600);
+  try { return { plan: await planRetainedMove(paths, cotal), asked }; }
+  finally { service.close(); lock.release(); }
+}
+
+/** What Repair finds when nothing listens. `holder` is the process the service's lifetime record names. */
+async function planUnanswered(holder: "none" | "ended" | "live") {
+  const cotal = join(mkdtempSync(join(tmpdir(), "retain-quiet-")), "cotal");
+  mkdirSync(cotal, { mode: 0o700 });
+  const paths = daemonPathsFor(cotal, { XDG_RUNTIME_DIR: mkdtempSync(process.platform === "win32" ? join(tmpdir(), "retain-rt-") : "/tmp/retain-rt-") });
+  for (const dir of [paths.parent, paths.dir]) if (dir) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (holder === "ended") writeFileSync(paths.lock, JSON.stringify({ v: 1, pid: process.pid, start: "an earlier process", startedAt: "2026-12-20T00:00:00.000Z" }), { mode: 0o600 });
+  const lock = holder === "live" ? holdLifetime(paths.lock) : undefined;
+  try { return await planRetainedMove(paths, cotal); } finally { lock?.release(); }
+}
+
+{
+  const none = await planUnanswered("none"), ended = await planUnanswered("ended"), starting = await planUnanswered("live");
+  const isStopped = (plan: typeof none) => !!plan && "busy" in plan && plan.stopped === true;
+  check("r4: a service that isn't running is reported as stopped, also when it ended without clearing its record", isStopped(none) && isStopped(ended), { none, ended });
+  check("r5: a service process that is alive but doesn't listen yet makes Repair wait, and is not taken for a stopped one",
+    !!starting && "busy" in starting && !isStopped(starting), starting);
+}
+
 if (process.platform === "linux") {
+  const lost = await planAgainst(), older = await planAgainst({ code: "UNKNOWN_FIELD", message: 'unknown request field "holdChanges"' }), busy = await planAgainst({ code: "HANDOFF_BUSY", message: "The background service is syncing account spaces." });
+  check("r1: a service that closes the connection without an answer makes Repair wait, and never plans a move that stops agents",
+    !!lost.plan && "busy" in lost.plan && /didn't answer/.test(lost.plan.busy) && lost.asked.join() === "daemon-retain-stop", lost);
+  check("r2: a service that refuses the request gets the plan without kept agents, asked once",
+    older.plan === undefined && older.asked.join() === "daemon-retain-stop", older);
+  check("r3: a busy service makes Repair wait with the service's own words",
+    !!busy.plan && "busy" in busy.plan && busy.plan.busy === "The background service is syncing account spaces.", busy);
   {
     const h = await harness("l1", async () => true);
     try {

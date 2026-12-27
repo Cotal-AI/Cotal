@@ -118,8 +118,8 @@ export function readLifetimeRecord(path: string): LockRecord | undefined {
 }
 
 /** Exclude new starters during uninstall without writing or clearing the holder's record. */
-export function excludeLifetime(path: string): { release(): void } {
-  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT, 0o600);
+export function excludeLifetime(path: string, create = true): { release(): void } {
+  const fd = openSync(path, constants.O_RDWR | (create ? constants.O_CREAT : 0), 0o600);
   try {
     if (!lockExclusiveNb(fd)) throw new EndpointRefusal("LOCK_HELD", "the daemon lifetime is still held; uninstall retained its source and receipt");
   } catch (error) { closeSync(fd); throw error; }

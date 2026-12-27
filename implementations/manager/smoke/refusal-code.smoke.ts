@@ -46,6 +46,20 @@ registry.register({
   buildLaunch() { throw new Error("a refused reservation must not build a launch"); },
 } as Connector);
 
+// A harness that needs Full access without a terminal, as Claude Code does on Windows: where its seat
+// mode says so, and by default in a managed folder. And a runtime that starts its seats on another computer.
+registry.register({
+  kind: "connector", name: "refusal-full", requires: ["node"],
+  seatModes: () => [{ id: "structured", label: "Structured" }, { id: "interactive", label: "Interactive" }],
+  needsFullAccess: (opts) => opts.launchOptions?.["seat-mode"] === "structured" || (opts.launchOptions?.["seat-mode"] === undefined && opts.cwd !== undefined),
+  buildLaunch() { throw new Error("a refused start must not build a launch"); },
+} as Connector);
+const elsewhere = (): never => { launches++; throw new Error("a refused enrollment must not launch"); };
+registry.register({
+  kind: "runtime", name: "refusal-elsewhere", available: () => true,
+  create: () => ({ kind: "refusal-elsewhere", streamsTerminal: false, spawn: elsewhere, spawnDelegated: elsewhere }),
+} as RuntimeProvider);
+
 const port = await freePort();
 const servers = `nats://127.0.0.1:${port}`;
 const space = "refusal-code";
@@ -122,6 +136,7 @@ try {
   const hostState = manager as unknown as {
     userMode: boolean;
     config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(): Promise<never> } | undefined };
+    userProvision: { delegatedMeshRecord(): unknown };
   };
   const savedMode = hostState.userMode;
   const savedAuthority = hostState.config.remoteAuthority;
@@ -189,6 +204,22 @@ try {
         });
       }
     }
+
+    // On another computer the seat starts through `cotal spawn`, which names no managed folder and asks
+    // nobody about Full access. So one without a terminal can't start there, and one that opens in a
+    // terminal needs nobody's yes. Nobody has decided here.
+    refusal = new EpEnvelopeError("permission-denied", "enrollment retired", enrollmentDetails, "not-executed");
+    hostState.userProvision.delegatedMeshRecord = () => ({});
+    for (const [runtime, mode, what, reaches, says] of [
+      ["refusal-elsewhere", "structured", "without a terminal on another computer is refused before enrollment, with the reason", 0, /runtime "refusal-elsewhere" starts agents on another computer, where an agent with Full access needs a terminal/],
+      ["refusal-elsewhere", undefined, "that opens in a terminal there goes on to enrollment", 1, /enrollment retired/],
+      ["refusal-code", undefined, "here is refused by this computer's choice before enrollment", 0, /Nobody has allowed Full access/],
+    ] as const) await cell(`a Full access seat ${what}`, async () => {
+      const name = freshEnrollmentPersona(), before = enrollments;
+      const reply = await manager.startAgent({ name, agent: "refusal-full", runtime, events: false, ...(mode && { launchOptions: { "seat-mode": mode } }) });
+      assert.deepEqual([reply.ok, enrollments - before], [false, reaches], reply.error);
+      assert.match(reply.error ?? "", says);
+    });
   } finally {
     hostState.userMode = savedMode;
     // Restores the config of the manager built without a hosting authority.

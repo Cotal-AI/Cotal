@@ -425,6 +425,15 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
     c("a page that itself drew no reply keeps the retry a read of one run gets",
       paged.outcome === "failed" && paged.code === "OPERATION_FAILED" && paged.remedy === "a read changes nothing, so it is safe to run again", paged.remedy);
   }
+  {
+    const tooLong = { code: "resource-exhausted", message: "the broker's payload limit is too small: the serialized reply is 1310720 bytes and the broker's max_payload is 1048576" };
+    const list = managerRefusal("run-ps", "s", {}, tooLong, { space: "s", json: true });
+    c("a list too long for one reply is refused, exit 2, and names a page of the same list",
+      list.outcome === "refused" && list.code === "UNSUPPORTED" && exitCode(list.outcome, list.code) === 2 && list.message === tooLong.message
+      && String(list.remedy).startsWith("the whole list does not fit in one reply, and it only grows; `cotal run --page --on <instance> --space s --json` reads one page."), list);
+    const page = managerRefusal("run-ps", "s", { page: {} }, tooLong, { page: true });
+    c("a page that does not fit does not name a page", page.outcome === "failed" && page.remedy === undefined, page);
+  }
   const noDescribeReply = new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
     [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]);
   const readDescribed = unansweredHostFailure("run-ps", "s", noDescribeReply);

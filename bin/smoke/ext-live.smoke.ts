@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { hostPackageDir, recordMesh } from "@cotal-ai/workspace";
-import { assertSmokeSandboxDown, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, privateUserHome, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 
 // macOS commonly exposes tmpdir() through /var -> /private/var (and this harness may add another
@@ -295,12 +295,14 @@ writeFileSync("package.json", "{ bad metadata");\n`);
   const files = [manifestPath, installedPkg, installedIndex, join(damaged, "package.json")];
   const before = files.map((file) => readFileSync(file));
   const intake = await openTelemetryIntake();
+  const telemetryEnv: NodeJS.ProcessEnv = {
+    ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+    npm_config_offline: "true", npm_config_legacy_peer_deps: "true", npm_config_ignore_scripts: "false",
+  };
+  privateUserHome(telemetryEnv); // `COTAL_HOME` does not move the telemetry settings.
   try {
     const r = await promisify(execFile)(realNode, [tsxCli, binCotal, "ext", "add", damaged], {
-      cwd: sandbox, timeout: 180_000, env: {
-        ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
-        npm_config_offline: "true", npm_config_legacy_peer_deps: "true", npm_config_ignore_scripts: "false",
-      },
+      cwd: sandbox, timeout: 180_000, env: telemetryEnv,
     }).then(({ stderr }) => ({ code: 0, stderr }), (error: { code: number; stderr: string }) => error);
     await intake.waitForCommand();
     const event = intake.received.find((row) => row.event === "command" && row.command === "ext" && row.subcommand === "add");

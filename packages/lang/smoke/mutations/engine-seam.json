@@ -241,8 +241,8 @@
     {
       "name": "free() does not serve the pure primitives or the event constructors",
       "file": "packages/lang/src/engine/ctx.ts",
-      "find": "    freeNames.set(name, ((_frame, a) => impl(a)) as Callable);",
-      "replace": "    if (name === \"\") freeNames.set(name, ((_frame, a) => impl(a)) as Callable);",
+      "find": "    freeNames.set(name, (async (_frame, a) => impl(a)) as Callable);",
+      "replace": "    if (name === \"\") freeNames.set(name, (async (_frame, a) => impl(a)) as Callable);",
       "expectRed": "free() serves the pure primitives and the event constructors",
       "completionMarker": "ok the step COUNTS differ, which is the declared v2 pin-unit divergence",
       "cell": "free() serves the pure primitives and the event constructors",
@@ -990,7 +990,7 @@
     {
       "name": "the host answers an append before the store has recorded it",
       "file": "packages/lang/src/engine/bridge.ts",
-      "find": "      void seam.store.append(m.entry).then(\n        () => toThread({ kind: \"answer\", seq: m.seq, ok: true, value: undefined } satisfies ToThread),\n        (e: unknown) => toThread({ kind: \"answer\", seq: m.seq, ok: false, error: flatten(e) } satisfies ToThread),\n      );",
+      "find": "      void seam.store.append(m.entry).then(\n        () => toThread({ kind: \"answer\", seq: m.seq, ok: true, value: undefined } satisfies ToThread),\n        (e: unknown) => {\n          refused.set(m.seq, { entry: m.entry, reason: e as Error });\n          toThread({ kind: \"answer\", seq: m.seq, ok: false, error: flatten(e) } satisfies ToThread);\n        },\n      );",
       "replace": "      void seam.store.append(m.entry).catch(() => {});\n      toThread({ kind: \"answer\", seq: m.seq, ok: true, value: undefined } satisfies ToThread);",
       "expectRed": "a step's pending half is durable in the host BEFORE its effect fires, and its settled half after",
       "completionMarker": "ok every effect was serviced by the host's own handler instance",

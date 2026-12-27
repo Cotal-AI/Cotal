@@ -1,7 +1,8 @@
 import type { HostedManagerChildren } from "./manager-children.js";
 import type { ManagerChild } from "./manager-unit.js";
 
-type Kept = { attemptId: string; space: string; failures: number; dueAt: number; asking: boolean };
+type Retry = { abort: () => Promise<void>; ended: () => void };
+type Kept = { attemptId: string; space: string; failures: number; dueAt: number; asking: boolean; retry?: Retry };
 
 /** Rollbacks a hosted Manager did not confirm. Each is asked again on its own backoff, outside the
  *  health check and the pending gate, one request at a time, and is bound to its Manager occurrence and
@@ -18,6 +19,7 @@ export function generationRetries(attempts: Map<ManagerChild, string>, generatio
     const entry = kept.get(child);
     if (entry?.attemptId !== attemptId) return;
     kept.delete(child);
+    entry.retry?.ended();
     if (confirmed) console.log(`machine daemon: the hosted Manager for ${entry.space} confirmed the rollback`);
   };
   const ask = (child: ManagerChild, entry: Kept) => {
@@ -26,9 +28,10 @@ export function generationRetries(attempts: Map<ManagerChild, string>, generatio
     void queue(async () => {
       if (kept.get(child) !== entry) return;
       // The entry ended another way (its Manager exited, or a newer attempt replaced it): only this entry is dropped.
-      if (attempts.get(child) !== entry.attemptId) { kept.delete(child); settled(); return; }
+      if (attempts.get(child) !== entry.attemptId) { settle(child, entry.attemptId, false); settled(); return; }
       try {
-        await generationCall(child, entry.attemptId, "abort");
+        if (entry.retry) await entry.retry.abort();
+        else await generationCall(child, entry.attemptId, "abort");
         settle(child, entry.attemptId);
         settled();
       } catch { entry.dueAt = Date.now() + backoff(++entry.failures); }
@@ -39,10 +42,10 @@ export function generationRetries(attempts: Map<ManagerChild, string>, generatio
     for (const [child, entry] of kept) if (!entry.asking && now >= entry.dueAt) ask(child, entry);
   }, 1000);
   timer.unref();
-  const keep = (child: ManagerChild, attemptId: string, error?: unknown) => {
+  const keep = (child: ManagerChild, attemptId: string, error?: unknown, retry?: Retry) => {
     const space = spaceOf(child);
     if (space === undefined || attempts.get(child) !== attemptId || kept.get(child)?.attemptId === attemptId) return;
-    kept.set(child, { attemptId, space, failures: 0, dueAt: Date.now() + backoff(0), asking: false });
+    kept.set(child, { attemptId, space, failures: 0, dueAt: Date.now() + backoff(0), asking: false, retry });
     console.log(`machine daemon: the hosted Manager for ${space} did not confirm a rollback${error === undefined ? "" : ` (${describe(error)})`}; the background service asks it again`);
   };
   return {

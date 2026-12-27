@@ -237,7 +237,7 @@ on the new agent reads how far it got. What each harness lists is in the
 ## Saved sessions before launch [#harness-sessions]
 
 The Manager's `harness-sessions` command lists the saved sessions a harness keeps for a directory
-on its host and the seat modes its launch offers. On Linux, Claude Code 2.1.332 and 2.1.333 list saved sessions for the exact directory in their local
+on its host and the seat modes its launch offers. On Linux, Claude Code 2.1.332 or later lists saved sessions for the exact directory in its local
 interactive launch profile. It uses a generic title instead of prompt or transcript text. A
 supported profile with no matching sessions returns an empty list. A connector that does not list
 sessions returns `supported: false` and can still list its seat modes.
@@ -353,12 +353,19 @@ epoch its own registration committed, never at the epoch of a later start of the
 On a static mesh or from an unbound open caller, an untargeted spawn rides class anycast
 (any manager may accept, and the acceptance records which one did). An open managed seat's
 persona definition, list, show and spawn tools default to its launching manager. Its generic
-manager describe and self-targeted invoke use that launch address too. An explicit existing
-persona or spawn selector still selects that instance. Static credential grants and user-auth
-issuer selection are unchanged. For self-stop, persona definition and direct spawn, a static managed
-seat keeps its class-only credential and accepts only its launching manager's attributed describe
-reply. These commands retain that bind on the class rail, so a sibling refuses before effects and
-the existing bounded split repair asks again. An absent launching manager never selects a replacement.
+manager describe and self-targeted invoke use that launch address too. A newly issued static
+managed seat's six baseline self commands also have only the launching manager's instance route:
+`stop`, `turn-participate`, `turn-pending`, `turn-yield`, `turn-unconfirmed` and `run-answer`.
+Their command calls and the Manager describe used to resolve them do not fall back to a sibling. A
+separate explicit Manager describe keeps its selected route. Existing class-only static
+credentials keep their class route across renewal. The Manager records support from the connector
+build it launched for that lifecycle; it does not infer support from presence or a seat claim. An
+explicit conflicting instance on one of those six self commands refuses before dispatch. An
+explicit manager describe lets the credential authorize or refuse its selected route. An
+explicit existing persona or spawn selector still selects that instance. User-auth issuer selection is unchanged. For persona
+definition and direct spawn, a static managed seat keeps its class credential and accepts only its
+launching manager's attributed describe reply. These commands retain that bind on the class rail,
+so a sibling refuses before effects and the existing bounded split repair asks again.
 Named seat inspection and attachment instead select the holding manager from live presence,
 under the [named read contract](control-lifecycle.mdx#inspecting-a-managed-name).
 The library's `describeService` accepts an optional `instanceId`;
@@ -379,7 +386,7 @@ the reads a launch needs, subject to the execution-mode limit above. It may also
 list the caller's own agents. An `admin` actor's view carries the operator reads there, `slots`
 included. A `run`-only or no-scope agent view gets none of them. A
 person's own view, minted from their sign-in, calls `inspect` and `ps` there whatever its scope,
-with owner-mode `despawn`, `attach`, `input` and `interrupt`
+with owner-mode `despawn`, `sleep`, `wake`, `attach`, `input` and `interrupt`
 ([your own agents](identity-user-auth.mdx#delegation)). When that person's grant holds `spawn`, their
 own view also calls [`harness-sessions`](#harness-sessions) there. No managed agent, static or
 operator view holds it. A user
@@ -409,8 +416,10 @@ checks the resolved instance and epoch, and never retries an ambiguous mutation 
 
 The reference `cotal_spawn` tool retains the published request id when its submission wait
 ends before acceptance is observed. That id is the manager's goal id if the submission is
-accepted later. The tool reports an unknown outcome with the id and a same-caller
-`goal-result` read, without claiming that acceptance occurred. Do not repeat the spawn.
+accepted later. The tool reports an unknown outcome with the id, without claiming that acceptance
+occurred. When the connection offers `cotal_invoke`, the result points to a same-caller `goal-result`
+read; otherwise, the roster can show the seat if it joins and the operator can check the manager.
+Do not repeat the spawn.
 An unanswered describe or a broker-attested no-responder refusal does not create a goal
 handle. A missing readback is inconclusive while the original submission may still arrive.
 
@@ -657,8 +666,11 @@ not distinguish the two states either. Each of these refusals carries
 `unreadable`, `garbled` or `behind` when the registration could not read that gate or read it below
 the stamp. A remote Manager briefly retries registration on `in-flight` using exponential backoff
 with jitter. Each attempt reads the governance head again. If the holder is still in flight when
-the retry budget runs out, the Manager can ask its host for a guarded gate reconciliation. A
-definite governance-slot CAS loss still reports a conflict.
+the retry budget runs out, the Manager can ask its host for a guarded gate reconciliation.
+
+A registration that loses the write of the slot to another one refuses with `conflict`, and core
+throws it as `GovernanceSlotCasLost`. A remote Manager that loses the slot before it publishes its spec
+reads the head again and retries within the same budget. Any other Manager stops with the refusal.
 
 For the instance that cannot cooperate, an operator names it:
 `cotal endpoint deregister <endpoint> <full-instance-id>`

@@ -13,7 +13,8 @@ export interface ExecutionIdentity {
   readonly retainedPnpmRoot?: string;
 }
 
-function privateWindowsHostedDirectories(dirs: readonly string[]): boolean {
+/** Whether only this account, the system and administrators can use each of these real folders. */
+export function privateWindowsHostedDirectories(dirs: readonly string[]): boolean {
   const native = win32ProcessBinding();
   const trusted = new Set([native.userSid(), "S-1-5-18", "S-1-5-32-544"]);
   return dirs.every(dir => {
@@ -60,7 +61,7 @@ export function executionIdentity(): ExecutionIdentity | undefined {
   }
   const logical = dirname(dirname(record.logicalEntry)), loaded = dirname(dirname(record.loadedEntry));
   if (record.retainedPnpmRoot !== undefined && typeof record.retainedPnpmRoot !== "string") throw new Error("invalid retained pnpm runtime root");
-  const hosted = (typeof record.hostedManagerHome === "string" && privateRuntime(record.hostedManagerHome, loaded, "app-manager-runtimes", record.retainedPnpmRoot))
+  const hosted = (typeof record.hostedManagerHome === "string" && ["app-manager-runtimes", "daemon-runtimes"].some(store => privateRuntime(record.hostedManagerHome!, loaded, store, record.retainedPnpmRoot)))
     || (typeof record.daemonRuntimeHome === "string" && privateRuntime(record.daemonRuntimeHome, loaded, "daemon-runtimes", record.retainedPnpmRoot));
   if (record.retainedPnpmRoot !== undefined && !hosted) throw new Error("loaded pnpm runtime is outside the owning generation store");
   for (const entry of [record.logicalEntry, record.loadedEntry]) {

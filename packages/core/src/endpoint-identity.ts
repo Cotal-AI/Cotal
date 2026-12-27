@@ -35,6 +35,7 @@ export interface EndpointIdentity {
   /** True when {@link actor} was self-minted at construction (see `CotalEndpoint.actorIsEphemeral`). */
   actorIsEphemeral: boolean;
   allowSubscribe?: string[];
+  allowPublish?: string[];
   servers: string;
   token?: string;
   user?: string;

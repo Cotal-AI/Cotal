@@ -125,7 +125,6 @@ import {
   ledgerAuthorizeGrant,
 } from "./ledger.js";
 import {
-  AUTH_PROVIDER_NAME,
   dataAccountAuth,
   type ServiceKeys,
 } from "./store.js";
@@ -133,6 +132,7 @@ import { managedRetirementAuthority } from "./service-managed-retirement.js";
 export { authServiceConfiguration, parseAuthHostManifest, checkAdvertisedServer, checkAgentProvisioningUrl } from "./service-config.js";
 export type { AuthHostEntry, PublicFaceInput } from "./service-config.js";
 export type { AuthAuthorityPlane } from "./service-plane-types.js";
+export { composeUserBundle, finalizeUserBundleEndpoint } from "./user-bundle.js";
 import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import { managerIssuanceAuthority } from "./service-manager-issuance.js";
 export { authorizeRemoteManagerRetirement } from "./service-manager-issuance.js";
@@ -1405,56 +1405,6 @@ function observeHostedSpawnRequests(nc: AuthorityClient["nc"], dir: string, spac
   };
 }
 
-/** Compose the user bundle the public face serves at /.well-known/cotal-mesh. ONE producer,
- *  exported so the consumer contract (`checkUserBundle` in the CLI) can be asserted against the
- *  real composition rather than a copy. The trust pins ride a `userAuth` arm because that is the
- *  shape the consumer records: registration passes it through `assertUserAuthInfo` and lands it
- *  in the registry entry (plus `remote: true` and the sentinel PATH). `endpoints.url` starts
- *  empty — the daemon finalizes it with {@link finalizeUserBundleEndpoint} after the public
- *  listener binds. */
-export function composeUserBundle(args: {
-  eventPayloadsWithheld?: boolean;
-  space: string;
-  server: string;
-  idp: { url: string; issuer: string; audience: string };
-  sentinelCreds: string;
-  /** The deployment's remote agent-provisioning endpoint (U6): where `cotal spawn` POSTs the
-   *  login bearer to mint a managed agent in the owner's envelope. Optional — a mesh without one
-   *  simply has no self-service remote spawn, and the client refuses with a named message. */
-  agentProvisioningUrl?: string;
-}): Record<string, unknown> {
-  return {
-    space: args.space,
-    server: args.server,
-    tlsRequired: true,
-    cloudCapabilities: { conversationResume: { version: 1 } },
-    ...(args.eventPayloadsWithheld === true ? { policy: { eventPayloads: "withheld" } } : {}),
-    userAuth: {
-      // The same provider name the LOCAL arm records — one exported constant rather than a
-      // literal repeated here and in provider.ts, so a remote entry cannot come to name a
-      // different provider than the one that serves it.
-      provider: AUTH_PROVIDER_NAME,
-      idp: args.idp,
-      endpoints: {
-        url: "",
-        managerAuthorityUrl: "",
-        ...(args.agentProvisioningUrl ? { agentProvisioningUrl: args.agentProvisioningUrl } : {}),
-      },
-    },
-    sentinelCreds: args.sentinelCreds,
-  };
-}
-
-/** Pin the bundle's exchange endpoint once the public listener is bound (with `--port 0` the
- *  pre-bind port would advertise an address nothing listens on). Mutates `url` IN PLACE rather
- *  than replacing the endpoints object — replacement once silently dropped every sibling field
- *  the composer had set (agentProvisioningUrl). */
-export function finalizeUserBundleEndpoint(bundle: Record<string, unknown>, publicUrl: string): void {
-  const endpoints = (bundle.userAuth as { endpoints: { url: string; managerAuthorityUrl: string } }).endpoints;
-  endpoints.url = publicUrl;
-  endpoints.managerAuthorityUrl = `${publicUrl.replace(/\/$/, "")}/manager-service-authority`;
-}
-
 /** Build the PUBLIC listener's request handler: its own closed route table (/health, /jwks,
  *  /exchange and /manager-service-authority under the public policy, /.well-known/cotal-mesh — 404
  *  everything else), behind a
@@ -1499,20 +1449,31 @@ export function makePublicHandler(
       },
     ],
   ]);
-  let inFlight = 0;
+  // Oldest first.
+  const admitted = new Set<{ req: IncomingMessage; cut(error: string): void }>();
   return (req, res) => {
     // Global concurrent-admission cap: total public work is bounded regardless of source — and
-    // (its own counter) can never consume the loopback face's capacity.
-    if (inFlight >= PUBLIC_MAX_IN_FLIGHT) return send(res, 503, { error: "busy - retry shortly" });
-    inFlight++;
+    // (its own set) can never consume the loopback face's capacity. At the cap, the request that has
+    // been arriving longest gives its place: only a request that is here whole is work to protect.
+    if (admitted.size >= PUBLIC_MAX_IN_FLIGHT) {
+      const slowest = [...admitted].find((other) => !other.req.complete);
+      if (!slowest) return send(res, 503, { error: "busy - retry shortly" });
+      slowest.cut("busy - retry shortly");
+    }
+    const place = {
+      req,
+      cut: (error: string): void => {
+        admitted.delete(place);
+        if (!res.headersSent) send(res, 503, { error });
+        req.destroy();
+      },
+    };
+    admitted.add(place);
     // Hard request deadline: a stalled or slow-dripping request is answered and cut, never held.
-    const deadline = setTimeout(() => {
-      if (!res.headersSent) send(res, 503, { error: "request deadline exceeded" });
-      req.destroy();
-    }, PUBLIC_DEADLINE_MS);
+    const deadline = setTimeout(() => place.cut("request deadline exceeded"), PUBLIC_DEADLINE_MS);
     res.on("close", () => {
       clearTimeout(deadline);
-      inFlight--;
+      admitted.delete(place);
     });
     void (async () => {
       try {

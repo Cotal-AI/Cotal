@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
-import { recoverChannelTagEntries, type RegistrationSnapshot } from "../src/channel-tag-store.js";
+import { liveFloor, recoverChannelTagEntries, type RegistrationSnapshot } from "../src/channel-tag-store.js";
 import { decide, fixture, openConnection, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -304,7 +304,7 @@ async function outsideSuffixRestored() {
 }
 
 async function lostRecoveryAck(broker: HostedAuthFixture, account: HostedAuthAccount, lost: "recovery" | "terminal") {
-  for (const limit of [{ maxRetainedMessages: 7 }, { maxRetainedBytes: 49000 }]) {
+  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedBytes: 66000 }]) {
     const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
       const original = await f.register();
@@ -345,7 +345,7 @@ async function lostRecoveryAck(broker: HostedAuthFixture, account: HostedAuthAcc
 }
 
 async function sharedBerth(broker: HostedAuthFixture, account: HostedAuthAccount, expired: boolean) {
-  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 7 });
+  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
   try {
     assert(policyModule);
     const original = await f.register();
@@ -363,9 +363,25 @@ async function sharedBerth(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.equal(before.position, registered.position + 1);
     assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(original.transportId, "U") });
     if (expired) {
-      assert.deepEqual(await f.read(), before, "the expired close finds no berth and appends nothing");
+      const checkpointed = await f.read();
+      assert.deepEqual(checkpointed, { ...before, position: before.position + 1 }, "the expired close checkpoints but changes no head");
+      const state = (await f.manager.streams.info(f.stream)).state;
+      assert.deepEqual({ first: state.first_seq, last: state.last_seq, messages: state.messages },
+        { first: checkpointed.position, last: checkpointed.position, messages: 1 });
+      const checkpoint = await f.manager.streams.getMessage(f.stream, { seq: checkpointed.position });
+      assert(checkpoint?.header);
+      assert.equal(checkpoint.header.get(eventHeader)?.split(":", 1)[0], "checkpoint");
+      assert.equal(checkpoint.header?.get("Nats-Rollup"), "sub");
       assert.equal(await recoverChannelTagEntries(f.authority.store, { owner: f.authority.owner }), "owed");
-      assert.deepEqual(await f.read(), before);
+      assert.deepEqual(await f.read(), checkpointed);
+      const snapshot = await f.authority.store.read();
+      assert(snapshot);
+      const floor = liveFloor(snapshot.head);
+      assert.equal(floor, 1001);
+      assert.equal(await f.authority.store.append(snapshot, { ...snapshot.head, floor }), "landed");
+      const stored = await f.read();
+      assert.equal(stored.head.floor, 1001);
+      assert.deepEqual(stored.head.registrations[original.key], snapshot.head.registrations[original.key]);
     } else {
       assert.deepEqual(await f.read(), before);
       // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
@@ -389,7 +405,7 @@ export function joinedRestoreCells(broker: HostedAuthFixture, account: HostedAut
       await lostRecoveryAck(broker, account, "recovery");
       await lostRecoveryAck(broker, account, "terminal");
     }],
-    ["P4 a control that took the shared berth does not stop bounded recovery; an expired close with no berth stays unresolved (current behaviour)", async () => {
+    ["P4 a control that took the shared berth does not stop bounded recovery; an expired close checkpoints unchanged and a fresh floor control lands", async () => {
       await sharedBerth(broker, account, false);
       await sharedBerth(broker, account, true);
     }],
