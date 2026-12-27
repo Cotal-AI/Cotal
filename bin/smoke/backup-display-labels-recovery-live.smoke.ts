@@ -585,6 +585,12 @@ async function namedFailures(): Promise<void> {
   const saved = join(root, "label-stream.saved");
   cpSync(labelDir, saved, { recursive: true });
   rmSync(labelDir, { recursive: true });
+  writeFileSync(labelDir, "not a directory");
+  const unreadable = invoke(["up"]);
+  const reason = `${name}: could not establish read-only restore storage: the stopped label store could not be read: display label store could not be read: expected a directory at ${labelDir}; nothing was started`;
+  assert.ok(unreadable.status !== 0 && output(unreadable).includes(reason), output(unreadable));
+  unlinkSync(labelDir);
+  pass("the refusal to read the stopped label store names the stream once and gives the cause");
   const preload = join(root, "fail-stop.cjs");
   writeFileSync(preload, `
     const fs = require('node:fs');
@@ -1168,7 +1174,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-watchdog-only": [orderWatchdogAlive, 1],
   "--degraded-only": [degradedRestores, 2],
   "--active-restart-only": [activeRestarts, 2],
-  "--named-failures-only": [namedFailures, 2],
+  "--named-failures-only": [namedFailures, 3],
   "--adoption-receipt-only": [adoptionReceipt, 1],
   "--adopted-owes-seal-only": [adoptedOwesSeal, 2],
   "--adopted-unsealed-empty-only": [adoptedUnsealedEmpty, 2],

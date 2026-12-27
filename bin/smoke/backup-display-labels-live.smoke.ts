@@ -662,7 +662,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--order-watchdog-only"], 1, RECOVERY_SMOKE],
   [["--degraded-only"], 2, RECOVERY_SMOKE],
   [["--active-restart-only"], 2, RECOVERY_SMOKE],
-  [["--named-failures-only"], 2, RECOVERY_SMOKE],
+  [["--named-failures-only"], 3, RECOVERY_SMOKE],
   [["--adoption-receipt-only"], 1, RECOVERY_SMOKE],
   [["--adopted-owes-seal-only"], 2, RECOVERY_SMOKE],
   [["--degraded-cleanup-only"], 1, RECOVERY_SMOKE],

@@ -206,7 +206,7 @@ async function startTargetBroker(root: string, journal: RecoverableRestoreRecord
  *  every failure names the label stream and ends with what the caller's command did not do (`ending`). */
 export async function onTargetBroker(root: string, journal: RecoverableRestoreRecord, ending: "started" | "removed", work: (broker: IsolatedBroker, labelFiles: boolean) => Promise<void>): Promise<void> {
   const stream = displayLabelStream(journal.space);
-  const named = (what: string, error: unknown) => new Error(`${stream}: could not establish read-only restore storage: ${what}: ${(error as Error).message}; nothing was ${ending}`, { cause: error });
+  const named = (what: string, error: unknown) => new Error(`${stream}: could not establish read-only restore storage: ${what}: ${withoutStreamName((error as Error).message, stream)}; nothing was ${ending}`, { cause: error });
   let broker: IsolatedBroker;
   let labelFiles: boolean;
   let auth: Awaited<ReturnType<typeof getSpaceAuth>> | undefined;
