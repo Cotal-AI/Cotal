@@ -11,13 +11,14 @@
  * Run: tsx extensions/connector-claude-code/smoke/live-fork.smoke.ts
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOCAL_FORK_SNAPSHOT_MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
 import { claudeForkSource, type ClaudeTurnState } from "../src/fork-source.js";
+import { retainClaudePickerFork } from "../src/retained-picker-fork.js";
 import { captureClaudeSavedSessionFork } from "../src/saved-session-fork.js";
 import { claudeLocalStore } from "../src/saved-session-record.js";
 
@@ -99,6 +100,19 @@ try {
   const foreign = Buffer.from(row("user", dir, session, "elsewhere"));
   check("a snapshot recorded in another folder is refused", /does not match this launch/.test(
     refusal({ ...base, resumeSource: { cwd, store: "live:rt-1", revision: sha(foreign), snapshot: foreign } })));
+
+  // The reader as npm leaves it where it can't get the package that the reader loads. It writes down that it was started.
+  const alone = join(dir, "alone"), reader = join(alone, "dist", "reader.mjs"), started = join(alone, "started");
+  mkdirSync(join(alone, "dist"), { recursive: true });
+  writeFileSync(reader, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(started)}, ""); await import("claude-agent-sdk-files");\n`);
+  const fork = () => { try { retainClaudePickerFork({ ...base, lifecycleUid: "a".repeat(26) }, env, reader, body); return ""; } catch (e) { return (e as Error).message; } };
+  const missing = fork();
+  check("a fork without the package that reads Claude's sessions names it and the repair, and starts nothing",
+    /package that Cotal could not get from the npm registry.*`cotal ext seed --repair`/.test(missing) && !existsSync(started), missing);
+  mkdirSync(join(alone, "node_modules", "claude-agent-sdk-files"), { recursive: true });
+  writeFileSync(join(alone, "node_modules", "claude-agent-sdk-files", "package.json"), JSON.stringify({ name: "claude-agent-sdk-files", version: "0.0.1", exports: "./index.mjs" }));
+  const broken = fork();
+  check("with the package in place the reader is started", existsSync(started) && /could not retain/.test(broken), broken);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

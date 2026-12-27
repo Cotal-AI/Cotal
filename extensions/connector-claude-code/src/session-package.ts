@@ -1,7 +1,16 @@
-import { createRequire } from "node:module";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 
-/** Whether the package that reads Claude's saved chats is there for `reader`, which loads it. It is optional: npm leaves it out where it
- *  can't reach a registry, and everything else of this connector works without it. */
+/** What the person reads where that package is missing. */
+export const NO_SESSION_PACKAGE = "a package that Cotal could not get from the npm registry when it was set up. Run `cotal ext seed --repair` there to try again";
+
+/** Whether `reader` finds the package that it loads. The list of saved chats, the history of a structured agent and a fork need it. npm leaves
+ *  it out where it can't reach a registry. The readers are ES modules, so Node looks for it only in the `node_modules` of the folders above them. */
 export function hasSessionPackage(reader: string): boolean {
-  try { createRequire(reader).resolve("claude-agent-sdk-files"); return true; } catch { return false; }
+  let dir: string;
+  try { dir = dirname(realpathSync(reader)); } catch { return false; }
+  for (;; dir = dirname(dir)) {
+    if (existsSync(join(dir, "node_modules", "claude-agent-sdk-files", "package.json"))) return true;
+    if (dir === dirname(dir)) return false;
+  }
 }

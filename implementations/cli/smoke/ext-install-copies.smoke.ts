@@ -347,16 +347,24 @@ async function checkSeedWithoutRegistry(
       check(`a registry that ${what}: every built-in of ${version} is installed, and the one package that needs a registry is named and left out`,
         seeded.code === 0 && await inPlace() && !without && /Could not get @anthropic-ai\/claude-agent-sdk@\S+ from the npm registry\. @cotal-ai\/connector-claude-code is installed without it\./.test(seeded.stderr) && seeded.seconds < 90, seeded);
       if (registry === unanswered) check("a registry that never answers is asked once", asked.join() === "/@anthropic-ai/claude-agent-sdk", asked);
-      // pnpm names its own packages in NODE_PATH, and Node finds a package there too.
+      // The reader is an ES module, so a package that only NODE_PATH names isn't there for it.
+      const elsewhere = join(dir, "elsewhere");
+      mkdirSync(join(elsewhere, "claude-agent-sdk-files"), { recursive: true });
+      writeFileSync(join(elsewhere, "claude-agent-sdk-files", "package.json"), JSON.stringify({ name: "claude-agent-sdk-files", version: "0.0.1", main: "index.js" }));
+      writeFileSync(join(elsewhere, "claude-agent-sdk-files", "index.js"), "");
       const chats = await execFileAsync(process.execPath, ["--input-type=module", "-e",
         "const { claudeConnector } = await import(process.argv[1]); console.log(JSON.stringify(await claudeConnector.sessions.list({ cwd: process.argv[2], resolvedBinaries: { claude: process.execPath } })));",
-        pathToFileURL(join(await modules(), "@cotal-ai", "connector-claude-code", "dist", "index.js")).href, dir], { cwd: dir, env: { ...env, NODE_PATH: "" }, timeout: 60_000 });
+        pathToFileURL(join(await modules(), "@cotal-ai", "connector-claude-code", "dist", "index.js")).href, dir], { cwd: dir, env: { ...env, NODE_PATH: elsewhere }, timeout: 60_000 });
       check("the Claude connector loads without it, and says why it has no saved chats", process.platform !== "linux" || /"supported":false.*npm registry/.test(chats.stdout), chats);
       const again = await run(["update"], registry);
       check("an update there leaves the built-ins as they are", again.code === 0 && !/reinstalling every built-in|Reconciling built-in/.test(again.stdout + again.stderr), again);
-      const repaired = await run(["ext", "seed", "--repair"], reachable), whole = await session(), second = await run(["ext", "seed", "--repair"], registry);
+      const repaired = await run(["ext", "seed", "--repair"], reachable), whole = await session(), before = asked.length, second = await run(["ext", "seed", "--repair"], registry);
       check("a repair gets the package once a registry answers, and the next repair asks nobody for it",
-        repaired.code === 0 && whole && await inPlace() && second.code === 0 && await session() && !second.stderr.includes("Could not get"), { repaired, whole, second });
+        repaired.code === 0 && whole && await inPlace() && second.code === 0 && await session() && !second.stderr.includes("Could not get") && asked.length === before, { repaired, whole, second, asked });
+      rmSync(join(await modules(), "claude-agent-sdk-files"), { recursive: true });
+      const cached = await run(["ext", "seed", "--repair"], registry);
+      check("a package that npm still has in its cache is installed without the registry, and nothing says that it is missing",
+        cached.code === 0 && await session() && await inPlace() && !cached.stderr.includes("Could not get"), cached);
     }
   } finally {
     for (const socket of open) socket.destroy();
@@ -675,7 +683,7 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 60 : 54, "all expected copy/rollback checks ran");
+  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 62 : 56, "all expected copy/rollback checks ran");
   console.log(`ext-install-copies smoke: ${passed} passed, ${failed} failed`);
   emitSentinel({ passed, failed });
   process.exit(failed ? 1 : 0);

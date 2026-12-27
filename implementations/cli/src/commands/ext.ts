@@ -435,17 +435,19 @@ function missingEntryReason(pkg: string, entry: string, operand: string | undefi
 /** How long one look at a registry may take, with the start of npm on a slow computer. */
 const REGISTRY_LOOK_MS = 15_000;
 
+/** The packages that these built-ins can do without and that `prefix` doesn't hold. */
+function leftOut(prefix: string, requests: readonly ExtensionInstallRequest[]): { pkg: string; missing: string }[] {
+  return requests.flatMap(({ pkg, spec }) => missingOptional(manifestIn(spec), join(prefix, "node_modules")).map((missing) => ({ pkg, missing })));
+}
+
 /** The built-ins come with this program, and need a registry only for a package that they can do without. One that never answers holds npm up
  *  for minutes, whatever limits npm is given, so npm works from its cache where a look at that package fails. */
 async function seedRegistryFlags(prefix: string, requests: readonly ExtensionInstallRequest[]): Promise<readonly string[]> {
-  const [first] = requests.flatMap(({ pkg, spec }) => missingOptional(manifestIn(spec), join(prefix, "node_modules")).map((missing) => ({ pkg, missing })));
+  const [first] = leftOut(prefix, requests);
   if (first) {
     const look = await runNpmAsync(["view", first.missing, "version", "--prefix", prefix, "--fetch-retries=0", "--fetch-timeout=10000", "--logs-max=0", "--update-notifier=false"],
       undefined, false, AbortSignal.timeout(REGISTRY_LOOK_MS));
-    if (look.status !== 0) {
-      console.error(c.yellow(`! Could not get ${first.missing} from the npm registry. ${first.pkg} is installed without it.`));
-      return cacheOnly;
-    }
+    if (look.status !== 0) return cacheOnly;
   }
   return ["--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--update-notifier=false"];
 }
@@ -530,7 +532,7 @@ async function installExtensionSetOnCopy(
       .finally(() => { if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg, interrupted); });
     const specs = requests.map(({ pkg, spec }) => archives.get(pkg)?.path ?? (isPathSpec(spec) ? realpathSync(spec) : spec));
     // npm's own update notifier can query the registry even in offline mode.
-    const registryFlags = offline ? cacheOnly : opts?.seeding ? await seedRegistryFlags(npmPrefix, requests) : opts?.automatic ? ["--update-notifier=false"] : [];
+    const registryFlags = offline ? cacheOnly : opts?.seeding ? await seedRegistryFlags(npmPrefix, requests).finally(() => { if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg, interrupted); }) : opts?.automatic ? ["--update-notifier=false"] : [];
     const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...registryFlags, ...specs], npmPrefix, opts?.seeding === true);
     const pendingMutation = existsSync(mutationPath);
     if (pendingMutation) stage.retain();
@@ -613,6 +615,7 @@ async function installExtensionSetOnCopy(
     if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg, interrupted);
     stage.promote();
     for (const line of closing) announce(line);
+    if (opts?.seeding) for (const { pkg, missing } of leftOut(livePrefix, requests)) console.error(c.yellow(`! Could not get ${missing} from the npm registry. ${pkg} is installed without it.`));
   } finally {
     endVerify();
     process.off("SIGINT", interrupt); process.off("SIGTERM", interrupt);
