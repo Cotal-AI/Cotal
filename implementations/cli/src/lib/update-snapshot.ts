@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureDirNoSymlink, globalConfigDir } from "@cotal-ai/core";
-import { assertUpdateRecoveryFits, claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, updateSnapshotEntries, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { assertUpdateRecoveryFits, claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, localWriterGapWin32, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, updateSnapshotEntries, windowsTreeWriterGap, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { acquireReconcileLock } from "../seed/lock.js";
 
@@ -44,7 +44,21 @@ export function checkSnapshotFolder(existing?: string): SnapshotFolder {
   }
   protectedResolvedDirectory(config, "the Cotal config folder");
   if (existing && (dirname(resolve(existing)) !== resolve(config) || !basename(existing).startsWith(".update-snapshot-") || !lstatSync(existing).isDirectory() || lstatSync(existing).isSymbolicLink())) throw new Error("invalid update snapshot directory");
+  if (existing) assertPrivateSnapshot(existing);
   return { existing, config };
+}
+
+/** A restore puts the saved extensions back, and Cotal then runs them. So nobody else may be able to write them, the rule the retained
+ *  copy also holds. Elsewhere the folder's mode is private to this account and nothing under it can be reached. */
+function assertPrivateSnapshot(snapshot: string): void {
+  if (process.platform !== "win32") return;
+  for (const path of [snapshot, join(snapshot, "seed"), join(snapshot, "extensions")]) {
+    if (!lstatSync(path, { throwIfNoEntry: false })) continue;
+    refuseSnapshotGap(localWriterGapWin32(path, true));
+  }
+}
+function refuseSnapshotGap(gap: { path: string; reason: string } | undefined): void {
+  if (gap) throw new Error(`the copy saved before the update is not private: ${gap.path} ${gap.reason}. This attempt restored nothing. Remove that access, then run the update again`);
 }
 
 /** Take the seed reconcile lock and then the extension writer of a checked folder. The only failures are those of the two claims. */
@@ -119,6 +133,8 @@ export function snapshotUpdateClosure(locks: SnapshotLocks): UpdateSnapshot {
         releaseWriter = claimWriter(restoreRoot);
         const recovery = readUpdateRecovery();
         if (!recovery || recovery.snapshot !== path) throw new Error("update snapshot does not match its recovery journal");
+        // A file can carry its own access list, so every entry this restore would move is read before the first one moves.
+        if (process.platform === "win32") for (const name of present) refuseSnapshotGap(windowsTreeWriterGap(join(path, name)));
         const renames = recovery.renames ? [...recovery.renames] : [];
         if (!recovery.renames) {
           const destination = join(config, "extensions");

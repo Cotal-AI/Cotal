@@ -14,6 +14,9 @@ export type CommandAsk =
   /** With `prompt`, the id of the prompt the turn to stop began with: the mod stops that turn only. */
   | { op: "interrupt"; prompt?: string }
   | { op: "prompt"; text: string }
+  /** Wake an idle managed session with connector-authored text. The following prompt hook injects
+   *  the attributed inbox; this text is never an owner's turn. */
+  | { op: "wake"; text: string }
   /** The owner's words for the turn that is running (SPEC 13.22 `steer`). `prompt` is the id of the
    *  prompt the displayed run began with, which the mod checks against the prompt the session is on. */
   | { op: "steer"; text: string; prompt: string }
@@ -27,6 +30,7 @@ export type CommandAsk =
   | { op: "model"; model?: string; effort?: string }
   /** Whether a main turn is running, for a live fork's read of the session's transcript. */
   | { op: "state" }
+  | { op: "skills"; reload?: true }
   /** The session's effective preferences, permission rules and hook events, for native reads. */
   | { op: "policy" }
   /** The prompts a rewind can return to. */
@@ -39,8 +43,8 @@ export type CommandAsk =
 export type CommandRequest = CommandAsk & { id: RequestId };
 
 /** Without a binding, relay reply deltas and compaction edges for a launched seat. With a binding,
- *  relay only compaction edges from that conversation. The binding id lives across reader reconnects
- *  but changes on a new mesh connection. `unstream` releases the matching request. */
+ *  relay them only from that conversation. The binding id lives across reader reconnects but changes
+ *  on a new mesh connection. `unstream` releases the matching request. */
 export type StreamRequest =
   | { id: RequestId; op: "stream"; binding?: { session: string; id: RequestId } }
   | { id: RequestId; op: "unstream" };
@@ -74,6 +78,8 @@ export type ModAnswer =
   | { id: RequestId; op: "interrupt"; outcome: "interrupted" | "idle"; reason?: string }
   | { id: RequestId; op: "prompt"; outcome: "submitted" }
   | { id: RequestId; op: "prompt"; outcome: "refused"; reason: string }
+  | { id: RequestId; op: "wake"; outcome: "submitted" }
+  | { id: RequestId; op: "wake"; outcome: "refused"; reason: string }
   /** `queued`: the mod holds the words for the running turn, which takes them after its next tool
    *  call, or they become the next turn's prompt. `refused`: it holds nothing. */
   | { id: RequestId; op: "steer"; outcome: "queued" }
@@ -92,6 +98,7 @@ export type ModAnswer =
   /** `turns` counts the main turns that started in the session, so two idle answers with the same
    *  count saw no turn between them. */
   | { id: RequestId; op: "state"; running: boolean; turns: number; session: string }
+  | { id: RequestId; op: "skills"; skills: { name: string; source: string; plugin?: string; ambiguous?: true }[] }
   /** Each rule and hook names the settings source it came from, as Claude Code's control reply does.
    *  `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none.
    *  `serversComplete` says `servers` holds every server the engine named. */
@@ -279,6 +286,15 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     }
     matches(f.id, ID, "id");
   },
+  wake(f) {
+    if (f.outcome === "submitted") only(f, ["id", "op", "outcome"]);
+    else {
+      only(f, ["id", "op", "outcome", "reason"]);
+      oneOf(f.outcome, ["refused"], "outcome");
+      text(f.reason, "reason", 1, MAX_REASON);
+    }
+    matches(f.id, ID, "id");
+  },
   steer(f) {
     if (f.outcome === "queued") only(f, ["id", "op", "outcome"]);
     else {
@@ -317,6 +333,20 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     if (typeof f.running !== "boolean") refuse("running is not a boolean");
     if (!Number.isSafeInteger(f.turns) || (f.turns as number) < 0) refuse("turns is not a whole number");
     matches(f.session, SESSION, "session");
+  },
+  skills(f) {
+    only(f, ["id", "op", "skills"]);
+    matches(f.id, ID, "id");
+    if (!Array.isArray(f.skills) || f.skills.length > MAX_COMMANDS) refuse("invalid skill list");
+    for (const row of f.skills) {
+      if (!isFields(row)) refuse("a skill is not an object");
+      only(row, ["name", "source", "plugin", "ambiguous"]);
+      matches(row.name, NAME, "name");
+      matches(row.source, NAME, "source");
+      if (Object.hasOwn(row, "plugin")) matches(row.plugin, NAME, "plugin");
+      if (Object.hasOwn(row, "ambiguous") && row.ambiguous !== true) refuse("ambiguous is not true");
+      if (Object.hasOwn(row, "ambiguous") && Object.hasOwn(row, "plugin")) refuse("an ambiguous skill names a plugin");
+    }
   },
   checkpoints(f) {
     only(f, ["id", "op", "points"]);

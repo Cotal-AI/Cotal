@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchEnv, type AgentNaming, type NameFromMessage } from "@cotal-ai/connector-core";
+import { launchEnv, npmProgram, type AgentNaming, type NameFromMessage } from "@cotal-ai/connector-core";
 import type { LaunchOpts } from "@cotal-ai/core";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 
@@ -43,7 +43,7 @@ function claudeNameFromMessage(env: NodeJS.ProcessEnv, model: string | undefined
     try {
       return await new Promise<string>((resolve, reject) => {
         const args = [...NAME_ARGS, "--system-prompt", system, ...(model ? ["--model", model] : [])];
-        const child = spawn(binary, args, { cwd, env: childEnv, signal, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+        const child = spawn(npmProgram(binary, childEnv), args, { cwd, env: childEnv, signal, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
         let out = "";
         let err = "";
         child.stdout.setEncoding("utf8").on("data", (d: string) => (out += d));

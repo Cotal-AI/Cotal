@@ -16,14 +16,15 @@ const failures = {
   "space-unavailable": { message: "Cotal cannot use this space from this computer right now.", action: "none" },
   "permission-denied": { message: "This space has not allowed this computer to start a Manager.", action: "none" },
   "local-state-error": { message: "Cotal cannot use its saved setup for this space on this computer.", action: "none" },
-  "manager-cleanup-repair-required": { message: "This space's agent host can't start until Repair removes an old registration.", action: "repair" },
+  "manager-cleanup-repair-required": { message: "This space's agent host can't start until an old registration is removed.", action: "repair" },
   "start-failed": { message: "Cotal could not start the Manager on this computer.", action: "repair" },
   "service-manager-silent": { message: (computer: string) => `${computer}'s service manager didn't answer in time, so Managers can't start there yet.`, action: "none" },
 } as const;
 
 export type ManagerStartFailureCode = keyof typeof failures;
 
-export const repairConnectorGeneration = "Choose Repair in Background service in the app.";
+/** Starting the service again leaves this as it is. Only setting the connectors up once more settles it, which the app offers. */
+export const repairConnectorGeneration = "Open the Cotal app on this computer and choose Set up agent apps again.";
 
 export function isManagerStartFailureCode(code: unknown): code is ManagerStartFailureCode {
   return typeof code === "string" && Object.hasOwn(failures, code);
@@ -36,7 +37,14 @@ export function managerStartFailure(spaceId: string, code: ManagerStartFailureCo
 }
 
 export class ManagerStartupError extends Error {
-  constructor(readonly code: ManagerStartFailureCode, message: string) { super(message); }
+  constructor(readonly code: ManagerStartFailureCode, message: string, readonly next?: string) { super(message); }
+}
+
+/** The reason and next step of a launch refused at its connectors. An unfinished update is not a connector
+ *  failure, and names its own next step. */
+export function connectorRefusal(error: unknown, reason: string): [reason: string, next: string] {
+  return error instanceof ManagerStartupError && error.next ? [error.message, error.next]
+    : [reason, "correct the connector failure and retry setup; the daemon will also retry automatically"];
 }
 
 export function managerStartupCode(error: unknown, fallback: ManagerStartFailureCode = "start-failed"): ManagerStartFailureCode {
@@ -50,7 +58,7 @@ export function managerStartupCode(error: unknown, fallback: ManagerStartFailure
 
 export function startupPrerequisiteCode(outcome: string): ManagerStartFailureCode {
   switch (outcome) {
-    case "not-registered": case "not-user-auth": case "unreachable": case "account-mismatch": return "space-unavailable";
+    case "not-registered": case "not-user-auth": case "unreachable": case "account-mismatch": case "unsupported-by-space": return "space-unavailable";
     case "not-signed-in": case "credential-expired": return "sign-in-required";
     case "local-state-error": return "local-state-error";
     default: return "start-failed";

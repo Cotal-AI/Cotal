@@ -122,7 +122,7 @@ export function laterState(held: PromptState | undefined, next: PromptState): Pr
   return held !== undefined && rank(held) >= rank(next) ? held : next;
 }
 
-/** What a reader shows for a prompt it can no longer reach: presence stopped showing the agent's
+/** What a reader shows for a prompt it cannot reach: presence stopped showing the agent's
  *  prompts, or a call answered `unavailable`. Neither says anything about the agent's process, and
  *  the same runtime may come back with the prompt still open. The words are the same on every harness. */
 export const PROMPT_UNREACHABLE_LABEL = "This agent's prompts can't be reached right now. If it is still asking, answer where it runs.";
@@ -288,7 +288,7 @@ export class PromptList {
 
   /** Record what presence shows now; `cursor` is undefined while the seat serves no prompts, and
    *  `runtime` is the runtime presence shows whether or not it serves prompts. Presence that shows no
-   *  prompts, or another runtime, drops the list on hand: the reader can no longer reach those
+   *  prompts, or another runtime, drops the list on hand: the reader cannot reach those
    *  prompts (SPEC 13.22). */
   presence(cursor: PromptCursor | undefined, runtime: string | undefined = cursor?.runtime): void {
     this.shown = cursor;

@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { LOCAL_FORK_SNAPSHOT_MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
 import { isClaudePickerForkRef } from "./retained-picker-fork.js";
 import { claudeLocalStore, exactClaudeTranscript, isClaudeSessionId, readClaudeForkSnapshot } from "./saved-session-record.js";
+import { claudeSeatMode } from "./structured-launch.js";
 
 /** A live seat's store, as the Manager names it for a fork of that seat. */
 const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
@@ -25,8 +26,8 @@ export function assertClaudeSavedSessionFork(opts: LaunchOpts): void {
   if (opts.resumeFromHandle !== true && !retained) return;
   if ((opts.resumeFromHandle ? !isClaudeSessionId(opts.resume) : opts.resumeSource !== undefined) || opts.carried || opts.continueSession || opts.reopenSession)
     throw new Error("A Claude saved-session handle can only fork its local source session.");
-  const mode = opts.launchOptions?.["seat-mode"];
-  if (mode !== undefined && mode !== "interactive")
+  // The mode the seat gets, also where its launch names none.
+  if (claudeSeatMode(opts) !== "interactive")
     throw new Error("A Claude saved-session handle requires an interactive seat.");
   if (Object.keys(opts.launchOptions ?? {}).some((key) => key !== "seat-mode"))
     throw new Error("A Claude saved-session handle cannot be combined with raw native launch options.");

@@ -45,7 +45,14 @@ import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
-privateUserHome();
+const claudeHome = privateUserHome().dir;
+// The Claude profile a user has after a first `claude` start and `cotal setup`. Without it the connector refuses
+// the launch, or Claude stops on a screen only its user may answer.
+writeFileSync(join(claudeHome, ".claude.json"), JSON.stringify({
+  hasCompletedOnboarding: true, theme: "dark", bypassPermissionsModeAccepted: true, mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
+}));
+mkdirSync(join(claudeHome, ".claude"));
+writeFileSync(join(claudeHome, ".claude", "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true }));
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 
 const home = mkdtempSync(join(tmpdir(), "cotal-downf-home-"));

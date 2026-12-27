@@ -6,6 +6,7 @@ export { nativeCredsAuthenticator } from "./creds-authenticator.js";
 export { retryAfterSeconds } from "./deadline.js";
 export * from "./advisory-lock.js";
 export { runningTimer, WaitBudget, type RunningTimer } from "./wait-budget.js";
+export { slowConnectWithin } from "./slow-connects.js";
 export * from "./local-consumer-custody.js";
 export * from "./subjects.js";
 export * from "./dm-address-fence.js";
@@ -118,6 +119,8 @@ export * from "./evict.js";
 export * from "./lease.js";
 export * from "./liveness.js";
 export * from "./agent-file.js";
+export * from "./agent-selection.js";
+export * from "./skill-package.js";
 export * from "./launch.js";
 export * from "./fs-safe.js";
 // Explicit, NOT `export *`, and deliberately so: a star export would put the test-only seam

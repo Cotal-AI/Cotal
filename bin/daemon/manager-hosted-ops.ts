@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { retainManagerAuthorityRoute } from "@cotal-ai/auth";
 import { mkSecretDir } from "@cotal-ai/core";
+import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
 import { writeDefaultPersonaForLaunch } from "@cotal-ai/cli/default-persona";
 import { join } from "node:path";
 import { isDiskFull, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -13,12 +14,18 @@ import { existsSync, rmSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
 import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors } from "./agents.js";
 import { verifyHostedHandoff } from "./manager-adoption.js";
-import type { hostedManagerChildren } from "./manager-children.js";
+import { HostedWorkflowsActive, type hostedManagerChildren } from "./manager-children.js";
+import type { GenerationRetries } from "./generation-retry.js";
+import { ownStart } from "./manager-status.js";
 import type { Live } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
-import { ManagerStartupError, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import type { HostedAgents, HostedManager } from "./protocol.js";
+
+export class HostedManagerRefusal extends Error {
+  constructor(readonly code: "SEATS_ACTIVE" | "GENERATION_PENDING" | "MANAGER_UNAVAILABLE", message: string, readonly remedy: string) { super(message); }
+}
 
 export async function retainedManagerSpaces(login: { owner: string } | undefined, attachingUnits: Promise<void> | undefined, blockedUnits: ReadonlyMap<string, string>, live: ReadonlyMap<string, Live>): Promise<string[]> {
   await attachingUnits;
@@ -33,13 +40,13 @@ export async function retainedManagerSpaces(login: { owner: string } | undefined
   return spaces;
 }
 
-export async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Parameters<typeof verifyHostedHandoff>[0], blockedUnits: Parameters<typeof verifyHostedHandoff>[1]): Promise<boolean> {
+export async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Parameters<typeof verifyHostedHandoff>[0], blockedUnits: Parameters<typeof verifyHostedHandoff>[1], ahead: Parameters<typeof verifyHostedHandoff>[2]): Promise<boolean> {
   const layout = await import("./runtime-layout.js");
   if (!independentUnits || layout.linkedLinuxRuntime() || layout.linkedCheckout()) return false;
   if (generationPending()) throw new Error("another generation transition is in progress");
   begin();
   try {
-    if (await verifyHostedHandoff(live, blockedUnits)) return true;
+    if (await verifyHostedHandoff(live, blockedUnits, ahead)) return true;
   } catch (error) { abort(); throw error; }
   abort(); return false;
 }
@@ -68,35 +75,121 @@ export async function refreshHostedConnectors(live: ReadonlyMap<string, Live>, s
   if (changed.some(Boolean)) notify();
 }
 
-export async function hostedAgentInventory(cachedOnly: boolean, attachingUnits: Promise<void> | undefined, live: ReadonlyMap<string, Live>, blockedUnits: ReadonlyMap<string, string>): Promise<HostedAgents[]> {
+type ApplicationRefresh = {
+  command: (text: string) => string;
+  generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"];
+  generationAttempts: Map<ManagerChild, string>;
+  retries: GenerationRetries;
+  pending: () => boolean;
+  refusal: (space: string) => Error;
+  stopChild: (l: Live) => Promise<unknown>;
+  launch: (l: Live) => Promise<HostedManager>;
+  observe: (l: Live) => void;
+};
+
+export async function refreshHostedApplications(l: Live, child: ManagerChild, deps: ApplicationRefresh): Promise<HostedManager> {
+  const { command, generationCall, generationAttempts, retries, pending, refusal, stopChild, launch, observe } = deps;
+  const { space } = l.view;
+  const work = await generationCall(child, randomUUID(), "inspect");
+  const changed = () => new Error("the hosted Manager changed before its applications could be refreshed");
+  if (work === undefined || l.child !== child) throw changed();
+  if (work.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, work.runId).message };
+  if (work.seats > 0) throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${work.seats} active seat(s); its applications cannot be refreshed`, command(`stop the seats through Manager ${l.view.instanceId} in space ${space}, then run \`cotal daemon setup --space ${space}\``));
+  if (pending() || generationAttempts.has(child) || l.refreshingApplications) throw refusal(space);
+  l.stopping = true;
+  if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
+  // Restart preparation waits for this attempt's rollback or retirement before using the child.
+  return l.refreshingApplications = (async () => {
+    let attempt: string | undefined;
+    try {
+      await l.healthTask;
+      if (pending() || generationAttempts.has(child)) throw refusal(space);
+      if (l.child !== child) throw changed();
+      attempt = randomUUID();
+      retries.local(attempt); generationAttempts.set(child, attempt); // Holds this space's Manager only.
+      const prepared = await generationCall(child, attempt, "prepare");
+      if (prepared?.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, prepared.runId).message };
+      if (pending()) throw refusal(space);
+      if (l.child !== child) throw changed();
+      await stopChild(l);
+      generationAttempts.delete(child);
+      l.stopping = false;
+      l.view = { ...l.view, state: "starting", restarts: l.view.restarts + 1 };
+      l.starting = ownStart(l, launch(l).catch((error: unknown) => { l.startupFailure = managerStartupCode(error); throw error; }));
+      return await l.starting;
+    } finally {
+      l.stopping = false;
+      if (l.child === child) {
+        try {
+          if (attempt !== undefined) {
+            try { await generationCall(child, attempt, "abort"); retries.settle(child, attempt); }
+            catch (error) { retries.keep(child, attempt, error); throw error; }
+          }
+        } finally { observe(l); }
+      }
+    }
+  })().finally(() => { l.refreshingApplications = undefined; });
+}
+
+/** No child alone is insufficient: an earlier or unverified host can leave agents behind. */
+function refusedWithoutHost(home: string, row: Live): boolean {
+  const { space, state, instanceId, registrationCleanup, lastExit } = row.view;
+  if (state !== "refused" || row.child || row.exited || row.stopping || row.moving || instanceId || registrationCleanup || lastExit) return false;
+  try {
+    const cleanup = readManagerCleanup(home, space);
+    return !existsSync(daemonManagerIntentFile(space, home)) && (!cleanup || cleanup.phase === "hosted" && !cleanup.instanceId)
+      && !loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space);
+  } catch { return false; }
+}
+
+/** Reserve the size of the short fallback rows so replacing one never consumes the space for a later small list. */
+function limitAgentInventory(observations: HostedAgents[]): HostedAgents[] {
+  const encoded = (row: HostedAgents) => Buffer.byteLength(JSON.stringify(row));
+  const bounded = observations.map(row => {
+    const fallback: HostedAgents = row.state === "read" && row.agents.length ? {
+      space: row.space, observedAt: row.observedAt, state: "unreadable", reason: "list-too-long", message: "The agent list is too long to show.",
+    } : row;
+    return { row, fallback, size: encoded(row), fallbackSize: encoded(fallback) };
+  });
+  let bytes = 2 + Math.max(0, bounded.length - 1) + bounded.reduce((sum, item) => sum + item.fallbackSize, 0);
+  return bounded.map(({ row, fallback, size, fallbackSize }) => {
+    const next = bytes + size - fallbackSize;
+    if (next > HOSTED_AGENT_INVENTORY_BYTES && size > fallbackSize) return fallback;
+    bytes = next;
+    return row;
+  });
+}
+
+export async function hostedAgentInventory(home: string, cachedOnly: boolean, attachingUnits: Promise<void> | undefined, live: ReadonlyMap<string, Live>, blockedUnits: ReadonlyMap<string, string>): Promise<HostedAgents[]> {
   if (attachingUnits) await attachingUnits;
   const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
-    if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
+    // Until a started Manager answers, the kept list is the one of the Manager before it.
+    const unanswered = l.starting !== undefined && l.view.state !== "answering";
+    if (cachedOnly && l.agents && l.child && !l.stopping && !unanswered) return l.agents;
     const child = l.child;
     const space = l.view.space;
+    if (!blockedUnits.has(space) && refusedWithoutHost(home, l)) return { space, observedAt: new Date().toISOString(), state: "read" as const, agents: [] };
     // A host that is being started has no inventory to read yet, which is not the same as a running host that did not answer.
     const notRunning = (l.view.state === "starting" || l.view.state === "restarting") && (!child || l.starting !== undefined);
     try {
       // The launch already reads inventory after readiness. A booting child does not
       // answer this IPC, so status must not wait for its inventory timeout.
-      if (!child || (l.starting && l.view.state !== "answering")) throw new Error("Manager unavailable");
+      if (!child || unanswered) throw new Error("Manager unavailable");
       const agents = await readHostedAgents(child);
       if (l.child !== child || l.stopping) throw new Error("Manager changed");
       const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "read" as const, agents };
       l.agents = row;
       return row;
     } catch {
-      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const, message: "Could not read agents for this space.", ...(notRunning ? { starting: true as const } : {}) };
-      l.agents = row;
+      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const,
+        ...(notRunning ? { message: "The Manager of this space is starting. Its agents are listed once it answers.", starting: true as const } : { message: "Could not read agents for this space." }) };
+      // Kept only while it says something about this child. A move that gives up leaves the child and its last list in place.
+      if (l.child === child && !l.stopping) l.agents = row;
       return row;
     }
   }));
   for (const space of blockedUnits.keys()) if (!observations.some(row => row.space === space)) observations.push({ space, observedAt: new Date().toISOString(), state: "unreadable", message: "Could not verify the retained Manager for this space." });
-  let bytes = 0;
-  return observations.map(row => {
-    bytes += Buffer.byteLength(JSON.stringify(row));
-    return bytes <= HOSTED_AGENT_INVENTORY_BYTES ? row : { space: row.space, observedAt: row.observedAt, state: "unreadable" as const, message: "Could not read agents within the local response limit." };
-  });
+  return limitAgentInventory(observations);
 }
 
 export async function preparedEvidence(generationPrepared: () => boolean, live: ReadonlyMap<string, Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"], generationAttempts: ReadonlyMap<ManagerChild, string>): Promise<{ prepared: boolean; managers: { space: string; seats: number; fenced: boolean }[] }> {
@@ -172,7 +265,7 @@ export async function repairHostedManagerCleanup({ home, space, options, attachi
   if (blockedUnits.has(space) || live.get(space)?.child) return { ...status(space), repair: { state: "kept", reason: "liveness-uncertain", message: "The hosted Manager must be verified dead before repairing its registration" } };
   if (!options?.expected && status(space).registrationCleanup === "pending" && !status(space).hostingIntent) {
     try { await disconnect(space); }
-    catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Repair could not finish this step.", detail: safeDiagnostic(String(error)) } }; }
+    catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Cotal couldn't finish this step.", detail: safeDiagnostic(String(error)) } }; }
     return { ...status(space), repair: { state: "removed", message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
   }
   const deps = staleCleanupDeps(home, space);

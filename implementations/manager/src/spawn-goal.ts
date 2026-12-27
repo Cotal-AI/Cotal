@@ -1,7 +1,8 @@
 import { bindGoal, canonicalJson, clearGoalIndex, commitGoalResult, createGoal, DEV_OWNER, EpEnvelopeError, firstCommandId, goalAlreadyTerminal, goalRefOf, oneLine, parsePrincipalKey, readGoalIndex, readGoalResult, readGoalSpec, recordGoalIndex, rejectionText, settleGoalUncertain, submissionFingerprint } from "@cotal-ai/core";
 import type { ControlReply, EpErrorCode, EpServeContext, GoalIndexEntry, GoalRef } from "@cotal-ai/core";
 import type { Manager } from "./manager.js";
-import type { SpawnAcceptance, SpawnHooks } from "./seat-types.js";
+import type { SpawnAcceptance, SpawnHooks, SpawnOutcome } from "./seat-types.js";
+import { failedStartData } from "./start-failure.js";
 import { caughtEnvelope, goalKey } from "./turn-relay.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -168,7 +169,7 @@ export class SpawnGoal {
     // Named rather than inlined into the hooks below so the H1 post-accept fallback drives THIS
     // path — one commit site, so the progress event, the index clear and the `agentGoals` cleanup
     // cannot drift between a normal outcome and a recovered one.
-    const onOutcome = async (o: { kind: "succeeded" | "failed" | "uncertain"; data?: unknown }): Promise<boolean> => {
+    const onOutcome = async (o: SpawnOutcome): Promise<boolean> => {
       // THE AUTHORITY CHECK, and the only one. An attempt that never won the bind provisioned
       // nothing and has no outcome to report: the goal belongs to whoever won it, in this
       // incarnation or a sibling. Refusing here rather than at each unwind site is the point --
@@ -191,7 +192,10 @@ export class SpawnGoal {
           this.emitGoalProgress(ref, epoch, { phase: "presence" });
           ({ fact } = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "complete", state: "succeeded", data: o.data, committer: { instanceId: this.managerInstanceId, epoch } }));
         } else if (o.kind === "failed") {
-          ({ fact } = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "complete", state: "failed", data: o.data, committer: { instanceId: this.managerInstanceId, epoch } }));
+          const now = Date.now();
+          const committer = { instanceId: this.managerInstanceId, epoch };
+          const data = failedStartData({ v: 1, goalId, fingerprint, state: "failed", committer, ts: now }, o.data, o.cause);
+          ({ fact } = await commitGoalResult(gw.ctx, { ref, now, cause: "complete", state: "failed", data, committer }));
         } else {
           // Forward the readiness detail as the terminal's reason: this manager owns the deadline,
           // so it owns what elapsing it MEANS. Absent, core commits its own generic line (#605).
@@ -293,7 +297,7 @@ export class SpawnGoal {
           return accepted;
         } catch (e) {
           // The spawn goal is already bound, so its refusal is a terminal: nothing has launched.
-          await onOutcome({ kind: "failed", data: { error: `the once task was not accepted: ${rejectionText(e)}` } });
+          await onOutcome({ kind: "failed", cause: "launch-error", data: { error: `the once task was not accepted: ${rejectionText(e)}` } });
           throw e;
         }
       },
@@ -315,12 +319,12 @@ export class SpawnGoal {
       // the caller follows epe to a terminal that never comes, and the reconcile index that would
       // settle it is only swept at BOOT, so a manager that stays up never converges it.
       if (reply.ok === false && !terminalEntered)
-        return onOutcome({ kind: "failed", data: failedTerminal(reply.error ?? "spawn failed after accept", reply) });
+        return onOutcome({ kind: "failed", cause: "launch-error", data: failedTerminal(reply.error ?? "spawn failed after accept", reply) });
     }).catch((e) => {
       if (acceptance === undefined) { rejectAccept(e); return; }
       // Same obligation for a genuine rejection (one that escaped `run`'s own catch).
       if (!terminalEntered)
-        return onOutcome({ kind: "failed", data: failedTerminal(rejectionText(e), caughtEnvelope(e)) });
+        return onOutcome({ kind: "failed", cause: "launch-error", data: failedTerminal(rejectionText(e), caughtEnvelope(e)) });
       console.error(`! spawn-as-action async body for ${goalId}: ${rejectionText(e)}`);
     }).catch((e) => console.error(`! goal terminal fallback for ${goalId}: ${rejectionText(e)}`));
     return acceptP.then((a) => ({ ...a, ...first }));

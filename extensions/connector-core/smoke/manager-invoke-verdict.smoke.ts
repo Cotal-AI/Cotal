@@ -27,7 +27,7 @@
  * No broker: the MeshAgent constructor builds an endpoint but never connects, so `ep` is swapped for
  * one that throws. Run: pnpm smoke:manager-invoke-verdict
  */
-import { EpEnvelopeError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_UNDECLARED_ARG, managerCallerBinding, submitAndFollowGoal } from "@cotal-ai/core";
+import { declaredChannelAccess, EpEnvelopeError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_UNDECLARED_ARG, managerCallerBinding, submitAndFollowGoal } from "@cotal-ai/core";
 import { MeshAgent } from "../src/agent.js";
 import { DOCS_VERSION } from "../src/docs.js";
 import type { AgentConfig } from "../src/config.js";
@@ -49,6 +49,9 @@ const cfg: AgentConfig = {
   subscribe: [], allowSubscribe: [], allowPublish: [],
 };
 
+const openChannelAccess = () => declaredChannelAccess([], [], "open");
+const legacyChannelRoute = () => "legacy" as const;
+
 /** Render one failure through the real `managerInvoke`. `purgeHistory` is the shortest public path
  *  to it: no target block, no goal follow, so nothing between the throw and the rendering. */
 async function render(thrown: unknown): Promise<string> {
@@ -57,7 +60,7 @@ async function render(thrown: unknown): Promise<string> {
     invokeService: () => Promise.reject(thrown),
     principal: { owner: "local", actor: "caller" },
   };
-  (a as unknown as { _connected: boolean })._connected = true;
+  Object.assign(a, { _connected: true, _transportConnected: true });
   const r = await a.purgeHistory();
   return r.ok === false ? (r.error ?? "") : `UNEXPECTED ok:true`;
 }
@@ -135,6 +138,8 @@ check("manager control refuses an unparseable bearer", malformedRefused);
 const spawning = new MeshAgent(managerConfig);
 let followedOnMain = false;
 const standing = {
+  channelAccess: () => declaredChannelAccess([], [], "last-known"),
+  channelRoutingMode: legacyChannelRoute,
   principal: { owner, actor: "caller" },
   followServiceGoal: async (endpoint: string, submit: unknown, deadlineMs: number) => {
     followedOnMain = endpoint === "manager" && typeof submit === "function" && deadlineMs >= 40_000;
@@ -142,7 +147,7 @@ const standing = {
   },
 };
 (spawning as unknown as { ep: unknown }).ep = standing;
-(spawning as unknown as { _connected: boolean })._connected = true;
+Object.assign(spawning, { _connected: true, _transportConnected: true });
 const spawned = await spawning.spawn("reviewer");
 check("user spawn delegates follow to its standing endpoint before executing the bearer helper",
   followedOnMain && spawned.ok && (spawned.data as { name?: string })?.name === "followed" &&
@@ -153,13 +158,15 @@ const selfCalls: Array<{ command: string; args: unknown; opts: { instanceId?: st
 function selfAgent(config: AgentConfig): MeshAgent {
   const agent = new MeshAgent(config);
   (agent as unknown as { ep: unknown }).ep = {
+    channelAccess: () => declaredChannelAccess(config.allowSubscribe, config.allowPublish, config.creds ? "last-known" : "open"),
+    channelRoutingMode: legacyChannelRoute,
     principal: { owner: "local", actor: "caller" },
     invokeService: async (_endpoint: string, command: string, args: unknown, opts: { instanceId?: string; target?: unknown }) => {
       selfCalls.push({ command, args, opts });
       return { reply: { ok: true, data: { stopped: true } } };
     },
   };
-  (agent as unknown as { _connected: boolean })._connected = true;
+  Object.assign(agent, { _connected: true, _transportConnected: true });
   return agent;
 }
 const openSelf = selfAgent({ ...cfg, managerInstanceId: instanceId });
@@ -169,8 +176,10 @@ check("self-stop retains its self authorization mode", selfCalls.at(-1)?.command
 check("self-stop preserves explicit hard-stop selection", JSON.stringify(selfCalls.at(-1)?.args) === '{"graceful":false}');
 await selfAgent(cfg).despawn();
 check("an unbound open caller retains the class route", selfCalls.at(-1)?.opts.instanceId === undefined);
+await selfAgent({ ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" }).despawn();
+check("static self-stop pins the launching manager", selfCalls.at(-1)?.opts.instanceId === instanceId);
 await selfAgent({ ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" }).despawn();
-check("static self-stop preserves its class-only credential grants", selfCalls.at(-1)?.opts.instanceId === undefined);
+check("an old static class-only credential keeps its class route", selfCalls.at(-1)?.opts.instanceId === undefined);
 const beforeRefusals = selfCalls.length;
 const conversation = await selfAgent({ ...cfg, managerInstanceId: instanceId, turnRelay: false }).despawn();
 check("conversation self-stop refuses without dispatch", !conversation.ok && selfCalls.length === beforeRefusals);
@@ -181,7 +190,7 @@ check("a self-stop instance override still refuses without dispatch", !overrideS
 for (const [label, config, expected] of [
   ["open managed", { ...cfg, managerInstanceId: instanceId }, instanceId],
   ["open unbound", cfg, undefined],
-  ["static managed", { ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" }, undefined],
+  ["static managed", { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" }, undefined],
 ] as const) {
   const agent = selfAgent(config);
   await agent.definePersona({ name: "owned", prompt: "Owned fixture" });
@@ -197,10 +206,30 @@ const explicit = selfAgent({ ...cfg, managerInstanceId: instanceId });
 await explicit.listPersonas("b".repeat(26));
 check("an existing explicit open persona selector stays explicit", selfCalls.at(-1)?.opts.instanceId === "b".repeat(26));
 
+{
+  const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
+  const agent = selfAgent(config) as unknown as {
+    managerCalls: { managerInvoke(command: string, args: Record<string, unknown> | undefined, opts: { target: { mode: "self" }; instanceId?: string }): Promise<{ ok: boolean; error?: string }> };
+  };
+  for (const command of ["stop", "turn-participate", "turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"]) {
+    await agent.managerCalls.managerInvoke(command, undefined, { target: { mode: "self" } });
+    check(`managerInvoke pins static self ${command} to the launching manager`, selfCalls.at(-1)?.opts.instanceId === instanceId);
+  }
+  await agent.managerCalls.managerInvoke("turn-pending", undefined, { target: { mode: "self" }, instanceId });
+  check("managerInvoke accepts the matching launcher instance", selfCalls.at(-1)?.opts.instanceId === instanceId);
+  const beforeMismatch = selfCalls.length;
+  const mismatch = await agent.managerCalls.managerInvoke("turn-pending", undefined, { target: { mode: "self" }, instanceId: "b".repeat(26) });
+  check("managerInvoke refuses a conflicting explicit instance before dispatch",
+    !mismatch.ok && mismatch.error?.includes("conflicts with this static seat's launching Manager") === true && selfCalls.length === beforeMismatch, mismatch);
+  await (agent as unknown as MeshAgent).run("answer", { runId: "run-1", stepKey: "/ask#0", value: "yes" });
+  check("the run-answer convenience path pins the launching manager", selfCalls.at(-1)?.command === "run-answer" && selfCalls.at(-1)?.opts.instanceId === instanceId);
+}
+
 for (const [label, config, expected] of [
   ["open managed", { ...cfg, managerInstanceId: instanceId }, instanceId],
   ["open unbound", cfg, undefined],
-  ["static managed", { ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" }, undefined],
+  ["static managed", { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" }, instanceId],
+  ["static class-only", { ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" }, undefined],
   ["user managed", managerConfig, undefined],
 ] as const) {
   const calls: Array<{ endpoint: string; opts: { instanceId?: string; target?: { mode: string } } }> = [];
@@ -235,8 +264,66 @@ for (const [label, config, expected] of [
   check(`${label} an explicit instance pins a third-party describe`, calls.at(-1)?.endpoint === "com.example.orders" && calls.at(-1)?.opts.instanceId === pin);
   await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "com.example.orders", command: "list", instance: pin });
   check(`${label} an explicit instance pins a third-party invoke`, calls.at(-1)?.opts.instanceId === pin);
-  await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: pin });
-  check(`${label} an explicit instance wins over the manager pin`, calls.at(-1)?.opts.instanceId === pin && calls.at(-1)?.opts.target?.mode === "self");
+  const callsBeforeSelfPin = calls.length;
+  const selfPin = await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: pin });
+  if ("staticManagerInstancePinned" in config && config.staticManagerInstancePinned === true) {
+    check(`${label} a conflicting explicit self instance is refused before dispatch`,
+      selfPin.isError === true && selfPin.text.includes("conflicts with this static seat's launching Manager") && calls.length === callsBeforeSelfPin, selfPin);
+  } else {
+    check(`${label} an explicit self instance follows its credential routing`, calls.at(-1)?.opts.instanceId === pin && calls.at(-1)?.opts.target?.mode === "self");
+  }
+}
+{
+  const calls: Array<{ command: string; opts: { instanceId?: string; target?: { mode: string } } }> = [];
+  const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
+  const agent = new MeshAgent(config);
+  (agent as unknown as { ep: unknown }).ep = {
+    principal: { owner: "local", actor: "caller" },
+    discoverService: async (_endpoint: string, opts: { instanceId?: string }) => {
+      calls.push({ command: "describe", opts });
+      return { endpoint: "manager", owner: "local", responder: { instanceId, epoch: 0 }, commands: new Map() };
+    },
+    invokeService: async (_endpoint: string, command: string, _args: unknown, opts: { instanceId?: string; target?: { mode: string } }) => {
+      calls.push({ command, opts });
+      return { reply: { ok: true, data: {} }, responder: { instanceId, epoch: 0 } };
+    },
+  };
+  Object.assign(agent, { _connected: true, _transportConnected: true });
+  const tool = cotalToolSpecs(config).find(t => t.name === "cotal_invoke")!;
+  const describe = cotalToolSpecs(config).find(t => t.name === "cotal_describe")!;
+  const explicitInstance = "p".repeat(26);
+  await describe.run(agent, config, { endpoint: "manager", refresh: true });
+  check("cotal_describe without an instance uses the credential's launcher", calls.at(-1)?.opts.instanceId === instanceId);
+  await describe.run(agent, config, { endpoint: "manager", instance: instanceId, refresh: true });
+  check("cotal_describe accepts the matching launcher instance", calls.at(-1)?.opts.instanceId === instanceId);
+  await describe.run(agent, config, { endpoint: "manager", instance: explicitInstance, refresh: true });
+  check("cotal_describe keeps a conflicting explicit instance on its own route", calls.at(-1)?.opts.instanceId === explicitInstance);
+  for (const command of ["stop", "turn-participate", "turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"]) {
+    await tool.run(agent, config, { endpoint: "manager", command, self: true });
+    check(`cotal_invoke pins static self ${command} to the launching manager`,
+      calls.at(-1)?.command === command && calls.at(-1)?.opts.instanceId === instanceId && calls.at(-1)?.opts.target?.mode === "self");
+  }
+  await tool.run(agent, config, { endpoint: "manager", command: "status" });
+  check("cotal_invoke leaves unrelated static manager commands on their existing route", calls.at(-1)?.opts.instanceId === undefined);
+  await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: instanceId });
+  check("cotal_invoke accepts the matching launcher instance", calls.at(-1)?.command === "turn-pending" && calls.at(-1)?.opts.instanceId === instanceId);
+  const beforeMismatch = calls.length;
+  const mismatch = await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: explicitInstance });
+  check("cotal_invoke refuses a conflicting explicit instance before dispatch",
+    mismatch.isError === true && mismatch.text.includes("conflicts with this static seat's launching Manager") && calls.length === beforeMismatch, mismatch);
+}
+{
+  const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
+  const agent = new MeshAgent(config);
+  (agent as unknown as { ep: unknown }).ep = {
+    principal: { owner: "local", actor: "caller" },
+    invokeService: async () => { throw new EpEnvelopeError("unavailable", "no responder", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "turn-pending" }], "not-executed"); },
+  };
+  Object.assign(agent, { _connected: true, _transportConnected: true });
+  const tool = cotalToolSpecs(config).find(t => t.name === "cotal_invoke")!;
+  const result = await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true });
+  check("a gone static launcher is reported unavailable without a class fallback",
+    result.isError === true && result.text.includes(`TARGET_UNAVAILABLE: manager instance ${instanceId}`));
 }
 {
   const schema = cotalToolSpecs(cfg).find(t => t.name === "cotal_invoke")!.schema;
@@ -254,9 +341,11 @@ for (const [label, config, expected] of [
     const agent = new MeshAgent(cfg);
     let calls = 0;
     (agent as unknown as { ep: unknown }).ep = {
+      channelAccess: openChannelAccess,
+      channelRoutingMode: legacyChannelRoute,
       invokeService: async () => { calls++; throw error; }, principal: { owner: "local", actor: "caller" },
     };
-    (agent as unknown as { _connected: boolean })._connected = true;
+    Object.assign(agent, { _connected: true, _transportConnected: true });
     const result = await spawnTool.run(agent, cfg, { name: "reviewer", ...(model ? { model } : {}) });
     return { result, calls };
   };
@@ -276,7 +365,7 @@ for (const [label, config, expected] of [
   const composed = await unknown(fromCore!);
   check("core unknown-submission guidance in cotal_spawn stays neutral beside goal-result",
     composed.result.text.includes("do NOT retry without first checking the goal's result or whether the requested change took effect (SPEC 13.6) Next: cotal_invoke")
-      && !composed.result.text.includes("without inspecting 'ps'/'inspect' first"), composed);
+      && !composed.result.text.includes("'ps'/'inspect'"), composed);
   for (const [label, error] of [
     ["describe deadline", new EpEnvelopeError("deadline-exceeded", "no describe reply", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", requestId: goalId }])],
     ["broker no responder", new EpEnvelopeError("unavailable", "no responder", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "spawn", requestId: goalId }], "not-executed")],
@@ -299,7 +388,7 @@ for (const [label, config, expected] of [
     (agent as unknown as { ep: unknown }).ep = {
       invokeService: async () => { calls++; throw error; }, principal: { owner: "local", actor: "caller" },
     };
-    (agent as unknown as { _connected: boolean })._connected = true;
+    Object.assign(agent, { _connected: true, _transportConnected: true });
     const active = (agent as unknown as { activeTurns: Map<string, unknown> }).activeTurns;
     active.set(goalId, { goalId, payload: "owned diagnostic", acceptedAt: Date.now(), deadlineAt: Date.now() + 60_000, surfaced: true });
     const result = await yieldTool.run(agent, cfg, { status: "blocked", turn: goalId });
@@ -347,7 +436,7 @@ for (const [label, config, expected] of [
       },
       principal: { owner: "local", actor: "caller" },
     };
-    (agent as unknown as { _connected: boolean })._connected = true;
+    Object.assign(agent, { _connected: true, _transportConnected: true });
     const r = await agent.purgeHistory();
     return { text: r.ok === false ? (r.error ?? "") : "UNEXPECTED ok:true", calls };
   };
@@ -372,6 +461,8 @@ for (const [label, config, expected] of [
   let launches = 0;
   let state: "starting" | "unavailable" | "joined" = "starting";
   (agent as unknown as { ep: unknown }).ep = {
+    channelAccess: openChannelAccess,
+    channelRoutingMode: legacyChannelRoute,
     principal: { owner: "local", actor: "caller" },
     invokeService: async (_endpoint: string, command: string) => {
       if (command === "ps") {
@@ -476,7 +567,7 @@ for (const [label, config, expected] of [
   );
 }
 
-const EXPECTED_CELLS = 99;
+const EXPECTED_CELLS = 129;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

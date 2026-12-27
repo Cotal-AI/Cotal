@@ -1,4 +1,3 @@
-import { progressCopy } from "./action-progress";
 import { agentInventory } from "./agents";
 import { launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
@@ -272,6 +271,11 @@ export function serviceNotConfirmed(receipt: AppUpdateReceipt | undefined): bool
   return receipt?.phase === "installed" && receipt.outcome === SERVICE_NOT_CONFIRMED.outcome && receipt.code === SERVICE_NOT_CONFIRMED.code;
 }
 
+/** Windows setup updated the app and found no background service, so there is none to wait for. */
+export function appOnlyUpdate(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "installed" && receipt.code === 0 && receipt.outcome === "updated-app-only";
+}
+
 export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | undefined {
   if (receipt?.phase !== "installed" || receipt.outcome !== "updated-with-loss" || receipt.continuity?.state !== "lost") return;
   const lost = receipt.continuity.lost ?? [];
@@ -291,7 +295,7 @@ export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | 
   }
 }
 
-/** What Repair is told while an installed update may still be handing the service over, or nothing. */
+/** What a fix is told while an installed update may still be handing the service over, or nothing. */
 export function handoverFact(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, now: number): { target: string; until: number } | undefined {
   if (receipt?.phase !== "installed" || receipt.target !== appVersion || typeof receipt.handoverUntil !== "number" || !Number.isSafeInteger(receipt.handoverUntil) || receipt.handoverUntil <= now) return undefined;
   return { target: receipt.target, until: receipt.handoverUntil };
@@ -318,6 +322,9 @@ export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boo
   return receipt?.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "");
 }
 
+const stoppedPartwaySentence = (target: string): string =>
+  `Cotal ${target} stopped partway through installing, so its background service is off. Install again finishes the update.`;
+
 /** The interrupted-setup card after setup stopped partway: one in-app button, Install again, which
  *  checks for an update if the updater holds none, then downloads, verifies and applies the verified
  *  version it offers (the stopped one or a newer one). While that runs the card shows its progress with
@@ -333,7 +340,7 @@ export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, up
   const progress = update && ["checking", "downloading", "installing"].includes(update.phase) ? appUpdateSummary(update, true) : "Checking for the update…";
   return {
     title,
-    description: working ? progress : `Cotal ${receipt!.target} stopped partway through installing, so its background service is off. Install again finishes the update.`,
+    description: working ? progress : stoppedPartwaySentence(receipt!.target),
     action: "reinstall", label: "Install again", busy: working,
   };
 }
@@ -343,7 +350,7 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
-  if (updateStoppedPartway(receipt)) return `Cotal ${receipt.target} stopped partway through installing, so its background service is off. Choose Install again to finish.`;
+  if (updateStoppedPartway(receipt)) return stoppedPartwaySentence(receipt.target);
   if (receipt.phase === "failed" && (receipt.code === 20 || receipt.code === undefined && /^Setup code 20:/.test(receipt.reason ?? ""))) {
     if (receipt.outcome === "agents-unreadable") return "This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.";
     if (receipt.outcome === "agents-not-kept") return `Cotal ${receipt.target} wasn't installed because the update couldn't keep your running agents going. ${automatic === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running."}`;
@@ -425,9 +432,9 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
  *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
 export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed" || continuityLoss(receipt)) return;
-  if (!statusRead && !status) return { text: progressCopy.readService };
+  if (!statusRead && !status) return { text: "Checking the background service…" };
   if (serviceNotConfirmed(receipt) && !status) {
-    return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
+    return { text: `Cotal ${receipt.target} is installed, but its background service has not answered.`, failed: true };
   }
   const progress = appliedUpdateProgress(receipt, status);
   if (!status && progress && !progress.failed && waitedMs !== undefined && waitedMs >= 30_000) {
@@ -438,7 +445,8 @@ export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, statu
   return progress;
 }
 
-export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
+/** "unreadable" is a read that failed. "unknown" is a read that answered: the saved settings lost the choice, and a new one can be saved. */
+export type AutomaticUpdatePreference = boolean | "unreadable" | "unknown" | undefined;
 
 function linuxPhaseSummary(state: AppUpdate): string {
   switch (state.phase) {
@@ -467,21 +475,6 @@ export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePre
   return automatic === "unreadable" && !["checking", "downloading", "download-failed", "installing", "unconfigured"].includes(state.phase)
     ? `${summary} Could not read the automatic update preference.`
     : summary;
-}
-
-export function homeAppUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference, action: string, platform?: string): string | undefined {
-  if (platform === "linux") {
-    if (state.phase !== "available" || action !== "Update") return;
-    return appUpdateSummary(state, automatic, "linux");
-  }
-  if (state.moveRequired || (state.phase !== "available" && state.phase !== "ready")) return;
-  const expectedAction = state.phase === "available" ? "Download update" : "Restart to update";
-  if (action !== expectedAction) return;
-  const otherAction = state.phase === "available" ? /\bRestart to update\b/i : /\bDownload update\b/i;
-  const reason = state.reason ?? "";
-  // Native reasons can direct the person to actions outside the banner.
-  if (otherAction.test(reason) || /\b(?:Settings|installer|Repair|Try again|Install again|Retry download|Check now|Check again|Move to Applications|Open Cotal from Applications|stop them|stop the seats|stop the agents)\b/i.test(reason)) return;
-  return appUpdateSummary(state, automatic);
 }
 
 function appUpdateResult(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
@@ -531,10 +524,4 @@ export function appUpdateNotice(state: AppUpdate, dismissed?: string, platform?:
     return state.phase === "available" && state.version && state.version !== dismissed ? state.version : undefined;
   }
   return state.version && state.version !== dismissed && ["available", "downloading", "download-failed", "ready", "preparing", "failed"].includes(state.phase) ? state.version : undefined;
-}
-
-export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying = false, platform?: string): void {
-  const message = retrying ? "Trying the update again…" : appUpdateSummary(state, automatic, platform);
-  if (node.textContent !== message) node.textContent = message;
-  node.dataset.updateState = retrying ? "retrying" : state.phase;
 }

@@ -13,11 +13,11 @@ import {
   createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid,
   epRequestGrantRows, epJournalGrantRow, epCallerReplyGrantRow, epGoalProgressGrantRow,
   epCallerGrantRows, epServeSubscribeRows, epServePublishRows, epServeGrantRows,
-  epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, operatorInstrumentCapabilities, instancePinnedInstrumentCapabilities, baselineCallerCapabilities, permissionsFor,
+  epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, operatorInstrumentCapabilities, instancePinnedInstrumentCapabilities, baselineCallerCapabilities, hasPinnedBaselineTurnPendingRoute, permissionsFor,
   SPAWN_CREATE_COMMANDS,
   MAX_CONTROL_LINE_BYTES, CONNECT_ENVELOPE_OVERHEAD_BYTES, MAX_MINTED_JWT_BYTES,
   ARTIFACTS_CAPABILITY, isDelegableCapability, spacePrefix,
-  type EpCapability, type EpCaller,
+  type EpCapability, type EpCaller, type Connector,
 } from "../src/index.js";
 
 let ok = 0, fail = 0;
@@ -27,6 +27,10 @@ const throws = (n: string, fn: () => unknown) => { try { fn(); c(n, false); } ca
 const UID = "u".repeat(26);
 const IID = "i".repeat(26);
 const caller: EpCaller = { owner: "u_abc", actor: "cli", uid: UID };
+const currentConnector: Connector = { kind: "connector", name: "current", staticManagerInstanceRoutes: true, buildLaunch: () => ({ command: "true", args: [] }) };
+const legacyConnector: Connector = { kind: "connector", name: "legacy", buildLaunch: () => ({ command: "true", args: [] }) };
+c("connector instance-route support is explicit and defaults unknown to legacy",
+  currentConnector.staticManagerInstanceRoutes === true && legacyConnector.staticManagerInstanceRoutes === undefined);
 
 // ── caller rows against the §13.9 matrix forms ──
 const spawnCap: EpCapability = { endpoint: "manager", command: "spawn", target: { mode: "owner", tOwner: "u_abc" }, journal: true };
@@ -95,6 +99,20 @@ c("issued journal row is the plain triple: the same subject a legacy caller subm
 c("issued per-goal progress row is the plain triple: the subject the endpoint publishes progress on",
   epGoalProgressGrantRow("demo", "manager", issued) === epGoalProgressGrantRow("demo", "manager", caller));
 
+const OTHER_IID = "j".repeat(26);
+const turnPendingRows = (forCaller: EpCaller, instanceId?: string): string[] =>
+  baselineCallerCapabilities(instanceId).filter((cap) => cap.command === "turn-pending")
+    .flatMap((cap) => epRequestGrantRows("demo", cap, forCaller));
+for (const [rail, forCaller] of [["legacy", caller], ["issued", issued]] as const) {
+  const instance = turnPendingRows(forCaller, IID);
+  const classRoute = turnPendingRows(forCaller);
+  c(`${rail} instance form only pins this Manager instance`, hasPinnedBaselineTurnPendingRoute(instance, IID));
+  c(`${rail} class form only does not pin this Manager instance`, !hasPinnedBaselineTurnPendingRoute(classRoute, IID));
+  c(`${rail} instance and class forms together do not pin this Manager instance`, !hasPinnedBaselineTurnPendingRoute([...instance, ...classRoute], IID));
+  c(`${rail} with neither form does not pin this Manager instance`, !hasPinnedBaselineTurnPendingRoute([], IID));
+  c(`${rail} another instance form does not pin this Manager instance`, !hasPinnedBaselineTurnPendingRoute(turnPendingRows(forCaller, OTHER_IID), IID));
+}
+
 // ── the Appendix-B baseline set ──
 const baseline = epBaselineGrantRows("demo", caller);
 c("baseline: the ONE wildcard-endpoint form is describe-only, caller pinned, nonce-tailed",
@@ -122,10 +140,47 @@ c("baseline: the reply rail is ALWAYS granted (no capability required)",
   baseline.sub.length === 1 && baseline.sub[0] === epCallerReplyGrantRow("demo", caller));
 c("baseline: no journal rows (the baseline is ephemeral request forms only)",
   baseline.pub.every((r) => !r.includes(".epj.")));
+const pinnedBaseline = epBaselineGrantRows("demo", caller, undefined, IID);
+c("a managed static baseline replaces all six self class routes with the launcher's exact instance routes",
+  ["stop", "turn-participate", "turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"].every((command) =>
+    pinnedBaseline.pub.includes(`cotal.demo.ep.inst.manager.${IID}.${command}.self.u_abc.cli.${UID}.*`) &&
+    !pinnedBaseline.pub.includes(`cotal.demo.ep.one.manager.${command}.self.u_abc.cli.${UID}.*`)), pinnedBaseline.pub);
+c("a managed static baseline adds exact-instance manager describe without removing class describe for unrelated endpoints",
+  pinnedBaseline.pub.includes(`cotal.demo.ep.inst.manager.${IID}.describe.u_abc.cli.${UID}.*`) &&
+  pinnedBaseline.pub.includes(`cotal.demo.ep.one.*.describe.u_abc.cli.${UID}.*`), pinnedBaseline.pub);
+c("a managed static baseline changes no delivery, store-fetch, or reply row",
+  JSON.stringify(pinnedBaseline.pub.filter((row) => !row.includes(".manager."))) === JSON.stringify(baseline.pub.filter((row) => !row.includes(".manager."))) &&
+  JSON.stringify(pinnedBaseline.sub) === JSON.stringify(baseline.sub));
+const pinnedPermissions = permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+  lifecycleUid: caller.uid, managerInstanceId: IID,
+}) as { pub: { allow: string[] }; sub: { allow: string[] } };
+c("a static agent mint applies the launcher instance pin",
+  pinnedPermissions.pub.allow.includes(`cotal.demo.ep.inst.manager.${IID}.turn-pending.self.u_abc.cli.${UID}.*`));
+const pinnedRunPermissions = permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+  lifecycleUid: caller.uid, managerInstanceId: IID, capabilities: ["run"],
+}) as { pub: { allow: string[] } };
+c("run capability does not restore a class run-answer beside the pinned baseline",
+  pinnedRunPermissions.pub.allow.includes(`cotal.demo.ep.inst.manager.${IID}.run-answer.self.u_abc.cli.${UID}.*`) &&
+  !pinnedRunPermissions.pub.allow.includes(`cotal.demo.ep.one.manager.run-answer.self.u_abc.cli.${UID}.*`));
+const explicitCap: EpCapability = { endpoint: "com.example.orders", command: "list" };
+const pinnedExplicitPermissions = permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+  lifecycleUid: caller.uid, managerInstanceId: IID, endpointCapabilities: [explicitCap],
+}) as { pub: { allow: string[] } };
+c("a launcher pin leaves unrelated explicit endpoint capabilities unchanged",
+  pinnedExplicitPermissions.pub.allow.includes(`cotal.demo.ep.one.com_example_orders.list.u_abc.cli.${UID}.*`) &&
+  !pinnedExplicitPermissions.pub.allow.some((row) => row.includes(`.inst.com_example_orders.${IID}.`)));
+c("the launcher pin adds one publish row overall: six instance self rows and exact describe replace six class self rows",
+  pinnedPermissions.pub.allow.length === (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, {
+    lifecycleUid: caller.uid,
+  }) as { pub: { allow: string[] } }).pub.allow.length + 1,
+  { before: (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid }, { lifecycleUid: caller.uid }) as { pub: { allow: string[] } }).pub.allow.length, after: pinnedPermissions.pub.allow.length });
+c("a callout agent ignores the static launcher pin and retains its class baseline",
+  (permissionsFor("agent", "demo", { owner: caller.owner, actor: caller.actor, connId: "callerconn", lifecycleUid: caller.uid, readerId: "readerconn" }, { managerInstanceId: IID }) as { pub: { allow: string[] } }).pub.allow
+    .includes(`cotal.demo.ep.one.manager.turn-pending.self.u_abc.cli.${UID}.*`));
 c("the spawn set: spawn and resolve-agent are UNTARGETED (virgin child); despawn/attach ride owner-mode (no owner-stop synonym of despawn); define/remove persona + inspect + list-personas + show-persona + goal-result ride untargeted (the 1c table's connector reads)",
-  spawnCallerCapabilities("u_abc").length === 10
+  spawnCallerCapabilities("u_abc").length === 12
   && epCallerGrantRows("demo", spawnCallerCapabilities("u_abc"), caller).pub.join("|")
-  === `cotal.demo.ep.one.manager.spawn.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.resolve-agent.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.despawn.owner.u_abc.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.attach.owner.u_abc.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.define-persona.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.remove-persona.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.inspect.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.list-personas.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.show-persona.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.goal-result.u_abc.cli.${UID}.*`);
+  === `cotal.demo.ep.one.manager.spawn.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.resolve-agent.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.despawn.owner.u_abc.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.sleep.owner.u_abc.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.wake.owner.u_abc.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.attach.owner.u_abc.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.define-persona.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.remove-persona.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.inspect.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.list-personas.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.show-persona.u_abc.cli.${UID}.*|cotal.demo.ep.one.manager.goal-result.u_abc.cli.${UID}.*`);
 // THE REGRESSION GUARD FOR THE `input` PLACEMENT, and it is a cell rather than a comment because
 // the mistake it stops is a ONE-WORD edit that reads as tidying: adding "input" to
 // SPAWN_OWNER_LIFECYCLE_COMMANDS beside its two obvious siblings. That edit hands every
@@ -196,15 +251,15 @@ c("the instrument's `ps` and `slots` rows are the only reads minted on the scatt
 // nothing targeted beyond what spawn already carries. The implication is one-way: a spawn-only
 // caller gains no run row.
 c("the run capability set: run-start/run-resume/run-start-keyed/run-submission-status/run-cancel/run-status/run-ps untargeted, run-answer self-targeted + the spawn set",
-  runCallerCapabilities("u_abc").length === 18
+  runCallerCapabilities("u_abc").length === 20
   && runCallerCapabilities("u_abc").slice(0, 8).map((cap) => cap.command).join(",") === "run-start,run-resume,run-start-keyed,run-submission-status,run-cancel,run-answer,run-status,run-ps"
   && runCallerCapabilities("u_abc").slice(0, 8).every((cap) => cap.command === "run-answer" ? cap.target?.mode === "self" : cap.target === undefined)
   && JSON.stringify(runCallerCapabilities("u_abc").slice(8)) === JSON.stringify(spawnCallerCapabilities("u_abc"))
   && !spawnCallerCapabilities("u_abc").some((cap) => cap.command.startsWith("run-")));
 const adminCaps = operatorInstrumentCapabilities("admin", "u_abc");
 c("the admin instrument set adds any-mode despawn/attach + BOTH modes of input, interrupt and turn + the manager.admin family",
-  adminCaps.length === 42
-  && adminCaps.filter((cap) => cap.target?.mode === "any").map((cap) => cap.command).join(",") === "despawn,attach,input,interrupt,turn"
+  adminCaps.length === 44
+  && adminCaps.filter((cap) => cap.target?.mode === "any").map((cap) => cap.command).join(",") === "despawn,sleep,wake,attach,input,interrupt,turn"
   && adminCaps.filter((cap) => cap.target?.mode === "owner").map((cap) => cap.command).join(",") === "input,interrupt,turn"
   && adminCaps.filter((cap) => cap.target?.mode === "owner").every((cap) => (cap.target as { tOwner?: string }).tOwner === "u_abc")
   && adminCaps.filter((cap) => cap.target?.mode === "any").every((cap) => (cap.target as { tOwner?: string }).tOwner === "*")
@@ -355,7 +410,7 @@ c("no-capability mint carries NO journal rows and NO owner/child/ledger-mode row
 const withSpawn = decode(await mintCreds(auth, newIdentity(), "agent", { principal: { owner: "u_abc", actor: "cli" }, lifecycleUid: UID, capabilities: ["spawn"] }));
 c("the spawn capability adds UNTARGETED manager.spawn + owner-mode despawn/attach to the minted JWT (no owner-stop synonym, and NO input in either mode)",
   withSpawn.pub.allow.includes(`cotal.epg.ep.one.manager.spawn.u_abc.cli.${UID}.*`)
-  && ["despawn", "attach"].every((cmd) => withSpawn.pub.allow.includes(`cotal.epg.ep.one.manager.${cmd}.owner.u_abc.u_abc.cli.${UID}.*`))
+  && ["despawn", "sleep", "wake", "attach"].every((cmd) => withSpawn.pub.allow.includes(`cotal.epg.ep.one.manager.${cmd}.owner.u_abc.u_abc.cli.${UID}.*`))
   && !withSpawn.pub.allow.includes(`cotal.epg.ep.one.manager.stop.owner.u_abc.u_abc.cli.${UID}.*`)
   // The MINTED-JWT half of the placement guard: the capability-list cell above proves the builder
   // omits it, this proves the credential a real agent actually connects with carries no such row.

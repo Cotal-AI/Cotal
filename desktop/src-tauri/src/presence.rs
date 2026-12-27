@@ -202,6 +202,8 @@ where
 
 /// A verified inventory retains login startup during a manager restart, not after disconnect.
 pub fn has_connected_space(result: &serde_json::Value) -> Option<bool> {
+    // The accounts saved on this computer can't be read, so this status changes nothing.
+    if result["account"]["unread"].is_string() { return None; }
     if let Some(connected) = account_connected(result) { return Some(connected); }
     let managers = result.get("managers")?.as_array()?;
     Some(managers.iter().any(|manager| {
@@ -226,6 +228,15 @@ pub fn tray_word(label: &str) -> &str {
 pub fn tray_menu(label: &str, agents: &str) -> String {
     let word = tray_word(label);
     if agents.is_empty() { word.into() } else { format!("{word} · {agents}") }
+}
+
+/// Whether the tray offers to stop the background service. Only a service that is known not to run has nothing to stop: one that
+/// answers with an error, or not at all, is the one a person most wants to stop.
+pub fn can_stop(frame: &serde_json::Value) -> bool {
+    let error = &frame["error"];
+    if frame["ok"] == true || error["native"]["code"] != "NOT_RUNNING" && error["code"] != "NOT_RUNNING" { return true; }
+    let detail = if error["detail"].is_object() { &error["detail"] } else { &error["native"]["detail"] };
+    detail["installed"] == true && detail["stopped"] != "by-you"
 }
 
 pub fn agent_count(frame: &serde_json::Value) -> String {
@@ -328,6 +339,25 @@ mod tests {
         assert_eq!(tray_menu("Working", &agent_count(&frame(json!([{"state":"unreadable"}])))), "Working · Agents unavailable");
     }
     #[test]
+    fn tray_offers_stop_unless_the_service_is_known_not_to_run() {
+        let refused = |code: &str, detail: serde_json::Value| serde_json::json!({"ok":false,"error":{"code":code,"detail":detail}});
+        for frame in [
+            serde_json::json!({"ok":true,"result":{"state":"ready"}}),
+            serde_json::json!({"ok":true,"result":{"state":"starting"}}),
+            refused("DEPENDENCY_UNAVAILABLE", serde_json::Value::Null),
+            refused("VERSION_MISMATCH", serde_json::Value::Null),
+            refused("NOT_RUNNING", serde_json::json!({"installed":true})),
+            serde_json::json!({"ok":false,"error":{"code":"DEPENDENCY_UNAVAILABLE","native":{"code":"NOT_RUNNING","detail":{"installed":true}}}}),
+        ] { assert!(can_stop(&frame), "{frame}"); }
+        for frame in [
+            refused("NOT_RUNNING", serde_json::json!({"installed":false})),
+            refused("NOT_RUNNING", serde_json::json!({"installed":true,"stopped":"by-you"})),
+            refused("NOT_RUNNING", serde_json::Value::Null),
+            serde_json::json!({"ok":false,"error":{"code":"DEPENDENCY_UNAVAILABLE","native":{"code":"NOT_RUNNING"}}}),
+        ] { assert!(!can_stop(&frame), "{frame}"); }
+    }
+
+    #[test]
     fn tray_uses_the_window_word_even_when_the_poll_fails() {
         let failed = serde_json::json!({"ok":false,"error":{"code":"NOT_RUNNING"}});
         for word in ["Working", "Reconnecting", "Needs you"] {
@@ -360,6 +390,11 @@ mod tests {
         use serde_json::json;
         assert_eq!(has_connected_space(&json!({})), None);
         assert_eq!(has_connected_space(&json!({"managers": []})), Some(false));
+        for account in [json!({"mode": "unavailable", "hostSupport": "unknown", "unread": "why"}), json!({"mode": "sign-in-required", "hostSupport": "supported", "unread": "why"})] {
+            assert_eq!(has_connected_space(&json!({"account": account})), None);
+            assert_eq!(has_connected_space(&json!({"account": account, "managers": []})), None);
+            assert_eq!(has_connected_space(&json!({"account": account, "managers": [{"state": "answering"}]})), None);
+        }
         assert_eq!(has_connected_space(&json!({"managers": [{"state":"stopped"}]})), Some(false));
         for state in ["starting", "answering", "restarting", "refused"] {
             assert_eq!(has_connected_space(&json!({"managers": [{"state":"stopped"}, {"state": state}]})), Some(true));

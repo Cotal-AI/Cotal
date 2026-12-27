@@ -96,6 +96,18 @@ test('welcome page comes forward when the app window is already open', () => {
   assert.equal(source.split('MUI_PAGE_CUSTOMFUNCTION_SHOW').length, 3);
 });
 
+test('setup says in Cotal\'s own words that the app is running, and every text the pinned template reads is there', () => {
+  const texts = new Map([...readText('English.nsh').matchAll(/^LangString (\w+) \$\{LANG_ENGLISH\} "(.+)"$/gm)].map(([, name, text]) => [name, text]));
+  // Tauri's utils.nsh reads the three about the running app. The template itself sets the empty one with the old spelling.
+  const read = new Set([...readText('tauri-2.12.4.nsi').matchAll(/\$\((\w+)\)/g)].map(([, name]) => name!).filter(name => !/^\^|^MUI_|^choow/.test(name)));
+  assert.ok(read.size > 15, `the template reads ${read.size} texts`);
+  assert.deepEqual([...read, 'appRunning', 'appRunningOkKill', 'failedToKillApp'].filter(name => !texts.has(name)), []);
+  assert.equal(texts.get('appRunningOkKill'), '{{product_name}} is running.$\\nChoose OK to quit it and continue.');
+  assert.deepEqual([...texts.values()].filter(text => /\bkill\b/i.test(text)), []);
+  const { nsis } = JSON.parse(readText('../tauri.conf.json')).bundle.windows;
+  assert.deepEqual([nsis.languages, nsis.customLanguageFiles], [['English'], { English: 'installers/English.nsh' }]);
+});
+
 test('pinned installer guard precedes the old uninstaller without changing update mode', () => {
   execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/prepare-installer.mjs', import.meta.url))]);
   const source = readText('installer.nsi');
@@ -109,6 +121,25 @@ test('pinned installer guard precedes the old uninstaller without changing updat
   assert.ok(source.indexOf('StrCpy $CotalCopying 1') > source.indexOf('!insertmacro CheckIfAppIsRunning', pre));
   assert.ok(pre < source.indexOf('File "${MAINBINARYSRCPATH}"'));
 });
+test('the installed app carries the last step of setup, and gives it as long as setup does', () => {
+  const { resources } = JSON.parse(readText('../tauri.windows.conf.json')).bundle;
+  assert.equal(resources['installers/service-update.mjs'], 'setup/service-update.mjs');
+  assert.equal(resources['installers/service-task.ps1'], 'setup/service-task.ps1', 'the helper looks for it beside itself');
+  const finish = readText('../src/setup_finish.rs');
+  assert.match(finish, /directory\.join\("setup"\)\.join\("service-update\.mjs"\)\)\n\s*\.args\(\["finish", folder, version\]\)/);
+  const limit = /const LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish);
+  const setups = /TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" finish/.exec(readText('hooks.nsh'));
+  assert.ok(limit && setups, 'both limits are found');
+  assert.equal(Number(limit[1]) * 1000, Number(setups[1]));
+  assert.ok(finish.includes('w!("Local\\\\CotalDesktopSetup")') && readText('hooks.nsh').includes('w "Local\\CotalDesktopSetup"'), 'both hold the same mutex');
+  const app = readText('../src/app.rs'), setup = app.indexOf('.setup(|app| {'), begin = app.indexOf('crate::setup_finish::begin(', setup);
+  assert.ok(setup > 0 && begin > setup && begin < app.indexOf('crate::updater::load(', setup), 'before the updater reads the result');
+  const taken = finish.indexOf('SetupMutex::take()'), away = finish.indexOf('std::thread::spawn(');
+  assert.ok(taken > 0 && away > taken, 'the mutex is held before the window goes on');
+  const helper = readText('service-update.mjs'), body = helper.slice(helper.indexOf('async function finish('), helper.indexOf("\ntry {\n  if (mode === 'drain')"));
+  const reopened = body.indexOf("if (!rollback && state.phase === 'ready') { state.phase = 'copying'; write(stateFile, state); }"), looked = body.search(/task\(|join\(root/);
+  assert.ok(reopened > 0 && looked > reopened, 'files that an earlier run checked are closed again before anything about them is read');
+});
 test('setup owns task suppression without task termination and persists caller-readable results', () => {
   const hooks = readText('hooks.nsh');
   const task = readText('service-task.ps1');
@@ -120,6 +151,8 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.ok(task.indexOf("Write-SetupStep 'start'") < task.indexOf("$ErrorActionPreference = 'Stop'"));
   assert.ok(task.indexOf("Write-SetupStep 'scheduler-connect'") < task.indexOf('$scheduler.Connect()'));
   assert.ok(task.indexOf("Write-SetupStep 'module-management'") < task.indexOf('  Import-Module'));
+  const start = task.slice(0, task.indexOf("Write-SetupStep 'module-management'")).replace(/^function [\s\S]*?^\}/gm, '').replace(/^#.*$/gm, '');
+  assert.deepEqual([...new Set(start.match(/\b[A-Z][a-z]+-[A-Z]\w+/g))], ['Write-SetupStep'], 'PowerShell searches every module for a command that runs before its module is loaded');
   assert.match(hooks, /TIMEOUT=120000[^\n]*-Action recover/);
   assert.match(hooks, /Function CotalSetupMessage\n  ClearErrors\n  FileOpen/);
   assert.match(task, /parent \$\(\$row\.ParentProcessId\), created \$created/);
@@ -150,8 +183,8 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.match(helper, /rmSync\(stateFile\);\n    outcome\(23/);
   assert.doesNotMatch(helper, /outcome\(0,.*'prepared'/);
   const app = readText('../src/app.rs');
-  assert.ok(app.indexOf('setup_state::interrupted') < app.indexOf('.sidecar(NODE_SIDECAR)'));
-  assert.match(app, /SETUP_INTERRUPTED/);
+  const closed = app.indexOf('setup_state::closed(');
+  assert.ok(closed > 0 && closed < app.indexOf('.sidecar(NODE_SIDECAR)'), 'an unfinished setup is looked for before the runtime starts');
   const roots = helper.indexOf('// GUI launchers and their bounded bridge children');
   assert.ok(roots < helper.indexOf('  let changed;', roots));
   assert.match(task, /\$state.targetVersion=\$env:COTAL_SETUP_VERSION/);
@@ -165,6 +198,11 @@ test('setup owns task suppression without task termination and persists caller-r
   for (const phase of ['recover', 'prepare', 'finish', 'abort']) assert.ok(hooks.includes(`StrCpy $CotalPhase "${phase}"`));
   for (const field of ['helperExit', 'phase']) assert.ok(hooks.includes(field));
   assert.match(hooks, /TIMEOUT=360000[^\n]*finish/);
+  // Each of the two long steps says what it does right before it begins.
+  assert.match(hooks, /DetailPrint "Waiting for Cotal to close before replacing its files\."\n(?: *;.*\n)* *nsExec::ExecToLog [^\n]* drain /);
+  assert.match(hooks, /DetailPrint "Checking the new files and the background service\."\n *nsExec::ExecToLog [^\n]* finish /);
+  // An exit code of 0 counts only with the result that the helper leaves. Without one the last step runs once more, and then setup refuses.
+  assert.match(hooks, /finish "\$INSTDIR" "\$\{VERSION\}"'\n *Pop \$CotalCode\n(?: *;.*\n)* *\$\{IfNot\} \$\{FileExists\} "\$LOCALAPPDATA\\CotalSetup\\result\.json"\n *\$\{If\} \$CotalFinishRun < 2\n[^\n]*"timeout"\n *Goto cotal_finish\n *\$\{EndIf\}\n *\$\{If\} \$CotalCode == "0"\n *StrCpy \$CotalCode "0 without a result"\n *\$\{EndIf\}\n *\$\{EndIf\}\n *Call CotalHelperExit\n/);
   assert.match(task, /'preparing','copying','ready'/);
   assert.match(task, /An unreadable or invalid setup handover was repaired/);
   assert.match(task, /installation folder that no longer exists/);
@@ -173,10 +211,20 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.match(hooks, /\$CotalFresh/);
   assert.match(hooks, /StrCpy \$CotalUpdateMode \$UpdateMode/);
   assert.match(hooks, /Another Cotal setup is running\.[\s\S]*Call CotalSetupRefused/);
-  assert.match(hooks, /\$\{If\} \$CotalUpdateMode = 1[\s\S]*nsis_tauri_utils::RunAsUser "\$INSTDIR\\cotal-desktop\.exe" "\$0"/);
+  assert.match(hooks, /\$\{If\} \$CotalUpdateMode = 1[\s\S]*nsis_tauri_utils::RunAsUser "\$INSTDIR\\cotal-desktop\.exe" "\$R0"/);
   assert.doesNotMatch(hooks.slice(0, hooks.indexOf('Function CotalSetupAbort')), /\$CotalCopying/);
   assert.match(helper, /'started-unconfirmed'/);
   for (const field of ['schema', 'outcome', 'code', 'message', 'activeAgents', 'fromVersion', 'toVersion', 'completedAt']) assert.ok(helper.includes(field));
+});
+
+test('setup never starts the app again with the argument that begins an update', () => {
+  execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/prepare-installer.mjs', import.meta.url))]);
+  const hooks = readText('hooks.nsh'), source = readText('installer.nsi');
+  const start = hooks.indexOf('Function CotalRelaunchArguments');
+  assert.match(hooks.slice(start, hooks.indexOf('FunctionEnd', start)), /\$\{GetOptions\} \$CMDLINE "\/ARGS" \$R0\n  \$\{If\} \$R0 S== "--update"\n    StrCpy \$R0 "--background"\n  \$\{EndIf\}/);
+  assert.equal((hooks + source).split('"/ARGS"').length, 2, 'only that function reads the arguments the app had');
+  assert.equal((hooks + source).split('Call CotalRelaunchArguments\n').length, 3, 'a refusal and a finished setup both use it');
+  assert.match(source, /Call CotalRelaunchArguments\n      Call CotalCloseSetupMutex\n      nsis_tauri_utils::RunAsUser "\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe" "\$R0"/);
 });
 
 test('helper exit diagnostics retain only 200 private-safe run summaries and preserve exit status', () => {
@@ -345,6 +393,8 @@ test('nothing from the installation runs when setup replaces files, and a copy e
 });
 test('the app ends its bridges with it on Windows', () => {
   const app = readText('../src/app.rs');
+  // The program behind the question about Full access is given to the same job. This holds the order in the source, not that Windows takes it.
+  assert.match(readText('../src/full_access.rs'), /\.spawn\(\)[^\n]*\n[^\n]*map_err[^\n]*\n *#\[cfg\(windows\)\]\n *app::bridge_job::adopt\(program\.pid\(\)\);\n[\s\S]*frame\(&mut says\)/);
   const spawn = app.indexOf('.args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])');
   const adopt = app.indexOf('bridge_job::adopt(watch_pid);', spawn);
   const contained = app.indexOf('let (read, cancelled)', spawn);
@@ -360,7 +410,7 @@ test('the app ends its bridges with it on Windows', () => {
   assert.match(app.slice(installer, input), /if read\.is_none\(\) \{ bridge_job::adopt\(watch_pid\)/);
   assert.match(app.slice(installer, input + 19), /read\.while_live\(\|\| child\.write\(&input\)/);
   assert.match(app.slice(installer, adopt), /child\.kill\(\)[\s\S]*return Ok\(serde_json::json!\([\s\S]*"ok":false[\s\S]*"message":"Cotal couldn’t start a Windows process group for the Codex installer\. Choose Check again\."[\s\S]*"native":\{"code":"CODEX_REPLACE_FAILED","detail":\{"recovery":"check-again"\}\}[\s\S]*Some\(job\)/);
-  const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn stop_watch'));
+  const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn end_own_programs'));
   assert.match(job, /LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/);
   assert.match(job, /if allow_breakaway \{[^}]*JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK/);
   assert.match(job, /BRIDGE_JOB\.get_or_init\(\|\| new_job\(true\)\)/);
@@ -432,6 +482,18 @@ test('drain may end only the app window\'s own bridge children, never the servic
   assert.ok(order.every((at, index) => at > 0 && (index === 0 || at > order[index - 1])), `checks, then end, then wait, on one handle: ${order}`);
   assert.match(endBody, /\$creationTime\.ToString\(\) -cne \[string\]\$target\.birth\) \{ \$left \+= \[int\]\$target\.pid; continue \}/);
   assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','recover'\)/);
+});
+
+test('setup goes on when either the service record or its task is gone', () => {
+  const task = readText('service-task.ps1');
+  const owned = task.slice(task.indexOf('function Get-OwnedTask'), task.indexOf('\ntry {'));
+  const deletedTask = owned.indexOf('if ($tasks.Count -eq 0) { return $null }', owned.indexOf("Write-SetupStep 'receipt-read'"));
+  // The record is checked before the missing task is accepted, so a changed record still refuses.
+  assert.ok(owned.indexOf("throw 'The recorded task source changed.'") < deletedTask && deletedTask < owned.indexOf('$task = $tasks[0]'));
+  // A task of another program was set apart before, so an unrecorded one here starts this installation's app.
+  assert.ok(owned.indexOf('return @{foreign=$true') < owned.indexOf('if (!$recorded) { return Get-UnrecordedTask $tasks[0] }'));
+  const unrecorded = task.slice(task.indexOf('function Get-UnrecordedTask'), task.indexOf('function Get-OwnedTask'));
+  for (const check of ["Arguments -cne '--daemon'", '-cne $sid', 'LogonType -ne 3', 'RunLevel -ne 0']) assert.ok(unrecorded.includes(check), check);
 });
 
 test('close-app never refuses the update: a census or end failure is reported and the copy goes on', () => {

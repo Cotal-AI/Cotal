@@ -173,7 +173,7 @@ function canReconcile(after: StartObservation["after"], run: RunFile): boolean {
     && (file.run === run.run || file.mode !== run.mode || file.state === "ended"));
 }
 
-/** Read the matching record after the unit answers, when this invocation can no longer advance. */
+/** Read the matching record after the unit answers, once this invocation has stopped advancing. */
 function reconcileStopped(run: RunFile, unit: UnitRead, mode: PackageUpdateMode, before: StartObservation["before"],
   attribute: (after: StartObservation["after"]) => LinuxUpdateReading, io: AttributionReads): {
     reading: LinuxUpdateReading; after?: StartObservation["after"]; retry?: boolean;

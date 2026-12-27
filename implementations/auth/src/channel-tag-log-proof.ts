@@ -1,5 +1,5 @@
 import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
-import type { Registration } from "./channel-tag-store.js";
+import type { Registration, RegistrationAudit } from "./channel-tag-store.js";
 
 export type RequestLogLimits = Readonly<{ maxMessages: number; maxBytes: number; maxMessageSize: number; duplicateWindow?: number }>;
 export type RequestLogPlacement = Readonly<{ account: string; space: string; incarnation: string }>;
@@ -19,11 +19,12 @@ export interface RequestLogWitness {
 }
 
 export type RequestLogCut = Readonly<{
-  kind: "genesis" | "registration" | "prepare" | "prepare-save" | "terminal" | "save" | "recovery" | "abort" | "cleanup" | "control";
+  kind: "genesis" | "registration" | "prepare" | "prepare-save" | "terminal" | "save" | "recovery" | "abort" | "cleanup" | "control" | "checkpoint";
   epoch: number; at: number | null; floor: number; row?: Readonly<Registration>; checked?: Readonly<TagPrerequisiteGenerations>;
+  audit?: RegistrationAudit;
 }>;
 
-/** STAND-IN: hold the promised space, timing, standing and epoch through native acceptance. */
+/** STAND-IN: hold the promised space, timing, standing, epoch, and a removal's archive prefix through native acceptance. */
 export interface RequestLogAuthority {
   read(): { epoch: number; now: number } | null;
   budget(limits: RequestLogLimits): boolean;

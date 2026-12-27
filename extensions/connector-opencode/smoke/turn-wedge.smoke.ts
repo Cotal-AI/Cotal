@@ -611,7 +611,7 @@ try {
   const pub2 = new CotalEndpoint({ space: space2, servers: servers2, card: { name: "Pubby2", kind: "agent", id: "pubby2" }, channels: ["team", "quiet"] });
   pub2.on("error", () => {});
   let originalStderrWrite2: typeof process.stderr.write | undefined;
-  let sessionLine = "";
+  let sessionLine = "", unbuiltAsk = "";
   let dispose2: (() => Promise<void>) | void = undefined;
   // The host closes its event subscription on abort. Close the fake stream as well so
   // an expected startup refusal can finish asynchronous teardown before the next arm.
@@ -762,6 +762,7 @@ try {
     process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
       const line = String(chunk);
       if (line.includes("[cotal-session]")) sessionLine = line;
+      if (line.includes("no prompt for ask per_half")) unbuiltAsk = line;
       return originalStderrWrite2!.call(process.stderr, chunk, ...(args as [BufferEncoding, (error?: Error | null) => void]));
     }) as typeof process.stderr.write;
     // #3848: another session's execution starts before the adapter's own session id is known and
@@ -831,9 +832,34 @@ try {
     ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 6 }, data: { sessionID: SID2 } });
     await sleep(300);
 
+    // An ask Cotal cannot build, here for a command cut in the middle of an emoji, stays with
+    // OpenCode. The turn it belongs to still ends, and the DM that waited for that end is driven.
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 7 }, data: { sessionID: SID2 } });
+    await ctx2.toolHooks.get("execute.before")!({ tool: "shell", id: "call_half", sessionID: SID2, input: { command: "echo 😀".slice(0, -1) } } as never);
+    ctx2.feed({
+      type: "permission.asked",
+      data: { id: "per_half", sessionID: SID2, action: "shell", resources: ["echo"], source: { type: "tool", messageID: "msg_half", id: "call_half" } },
+    });
+    await pub2.unicast(otto2Id!, "after the ask via 2.x");
+    const waiting = async () => JSON.stringify(await ctx2.addedTools.find((t) => t.name === "cotal_inbox")!.execute({ peek: true })).includes("after the ask via 2.x");
+    let waited = false;
+    for (let i = 0; i < 50 && !(waited = await waiting()); i++) await sleep(100);
+    const duringAsk = prompts2.length;
+    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 8 }, data: { sessionID: SID2 } });
+    for (let i = 0; i < 50 && prompts2.length < 4; i++) await sleep(100);
+    check(
+      "2.x: a DM waiting while OpenCode asks what Cotal cannot build is driven once the turn ends",
+      waited && duringAsk === 3 && prompts2.length === 4 && prompts2[3]?.body.text?.includes("after the ask via 2.x") === true && unbuiltAsk.includes("surrogate"),
+      { waited, duringAsk, prompts2, unbuiltAsk },
+    );
+    await reply2();
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 9 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 10 }, data: { sessionID: SID2 } });
+    await sleep(300);
+
     // A native turn with no batch open: the DM it buffers is carried by the next native prompt, and
     // that batch is open until the turn ends, so a second native prompt carries it no second time.
-    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 7 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 11 }, data: { sessionID: SID2 } });
     await sleep(200);
     await pub2.unicast(otto2Id!, "fourth via 2.x");
     await sleep(500);
@@ -846,29 +872,29 @@ try {
     );
     const again = { sessionID: SID2, prompt: { text: "typed again" } };
     await prompt2(again);
-    check("2.x: a second native prompt does not carry the open batch again", again.prompt.text === "typed again" && prompts2.length === 3, { again, prompts2 });
-    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 8 }, data: { sessionID: SID2 } });
+    check("2.x: a second native prompt does not carry the open batch again", again.prompt.text === "typed again" && prompts2.length === 4, { again, prompts2 });
+    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 12 }, data: { sessionID: SID2 } });
     await sleep(300);
 
     // #3859: a focus @mention wake that fires while a turn runs is acked at ingest, so nothing but
     // the nudge carries it. The turn's end must deliver that nudge.
     const focusTool = ctx2.addedTools.find((t) => t.name === "cotal_status");
     await focusTool?.execute({ attention: "focus" });
-    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 9 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 13 }, data: { sessionID: SID2 } });
     await sleep(200);
     const beforeMention = prompts2.length;
     await pub2.multicast("@Otto2 look at this mid-turn", { channel: "team", mentions: ["Otto2"] });
     await sleep(500);
     const midTurn = prompts2.length;
-    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 10 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 14 }, data: { sessionID: SID2 } });
     for (let i = 0; i < 30 && prompts2.length === midTurn; i++) await sleep(100);
     check(
       "2.x: a focus @mention wake that fires mid-turn is delivered when the turn ends",
       midTurn === beforeMention && prompts2.length === midTurn + 1 && String(prompts2.at(-1)?.body.text).includes("You were mentioned"),
       prompts2.slice(beforeMention).map((p) => String(p.body.text).slice(0, 80)),
     );
-    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 11 }, data: { sessionID: SID2 } });
-    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 12 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 15 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 16 }, data: { sessionID: SID2 } });
     await sleep(300);
 
     const names1x = cotalToolSpecs(configFromEnv(), "opencode").map((s) => s.name).sort();

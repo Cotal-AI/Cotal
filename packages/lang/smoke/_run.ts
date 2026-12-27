@@ -32,6 +32,7 @@ const FILES = [
   "engine",
   "worker-errors",
   "root-cancellation",
+  "before-effect",
 ].map((n) => `${n}.smoke.ts`);
 
 const { ok } = await runFiles({

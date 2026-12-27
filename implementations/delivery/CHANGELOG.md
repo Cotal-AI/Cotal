@@ -1,5 +1,232 @@
 # @cotal-ai/delivery
 
+## 0.239.1
+
+### Patch Changes
+
+- Updated dependencies [5fc407d]
+- Updated dependencies [24e3da3]
+- Updated dependencies [93c79cb]
+- Updated dependencies [b608a24]
+- Updated dependencies [d6cb005]
+  - @cotal-ai/core@0.239.1
+  - @cotal-ai/workspace@0.239.1
+
+## 0.239.0
+
+### Patch Changes
+
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [9d0fc8d]
+- Updated dependencies [b5d5e5d]
+- Updated dependencies [013ec99]
+  - @cotal-ai/workspace@0.239.0
+  - @cotal-ai/core@0.239.0
+
+## 0.238.0
+
+### Patch Changes
+
+- Updated dependencies [5c8b17f]
+- Updated dependencies [a8130b6]
+- Updated dependencies [15a432d]
+- Updated dependencies [de95c84]
+  - @cotal-ai/workspace@0.238.0
+  - @cotal-ai/core@0.238.0
+
+## 0.237.0
+
+### Patch Changes
+
+- Updated dependencies [e7b2833]
+- Updated dependencies [fbc869c]
+- Updated dependencies [91197f6]
+- Updated dependencies [d2c72bd]
+- Updated dependencies [760c568]
+- Updated dependencies [e910333]
+- Updated dependencies [039c4e5]
+  - @cotal-ai/core@0.237.0
+  - @cotal-ai/workspace@0.237.0
+
+## 0.236.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.236.1
+  - @cotal-ai/workspace@0.236.1
+
+## 0.236.0
+
+### Patch Changes
+
+- Updated dependencies [e9965e6]
+- Updated dependencies [a5cdbd9]
+- Updated dependencies [436444d]
+- Updated dependencies [90ed26d]
+- Updated dependencies [3978317]
+  - @cotal-ai/workspace@0.236.0
+  - @cotal-ai/core@0.236.0
+
+## 0.235.0
+
+### Patch Changes
+
+- Updated dependencies [db33f59]
+- Updated dependencies [ea3c496]
+- Updated dependencies [120f035]
+- Updated dependencies [ea289f5]
+- Updated dependencies [49349e7]
+- Updated dependencies [6b64741]
+- Updated dependencies [f4006bb]
+  - @cotal-ai/core@0.235.0
+  - @cotal-ai/workspace@0.235.0
+
+## 0.234.0
+
+### Patch Changes
+
+- Updated dependencies [fd4f16e]
+- Updated dependencies [026ce86]
+- Updated dependencies [0dfd0fd]
+- Updated dependencies [d5f1bfd]
+  - @cotal-ai/workspace@0.234.0
+  - @cotal-ai/core@0.234.0
+
+## 0.233.0
+
+### Patch Changes
+
+- Updated dependencies [cafb738]
+- Updated dependencies [5ad5d54]
+  - @cotal-ai/core@0.233.0
+  - @cotal-ai/workspace@0.233.0
+
+## 0.232.1
+
+### Patch Changes
+
+- Updated dependencies [882eac8]
+- Updated dependencies [ca3528d]
+  - @cotal-ai/core@0.232.1
+  - @cotal-ai/workspace@0.232.1
+
+## 0.232.0
+
+### Patch Changes
+
+- Updated dependencies [737ed99]
+- Updated dependencies [e9fdbc0]
+  - @cotal-ai/core@0.232.0
+  - @cotal-ai/workspace@0.232.0
+
+## 0.231.0
+
+### Patch Changes
+
+- Updated dependencies [b4c93cc]
+- Updated dependencies [2be9634]
+  - @cotal-ai/workspace@0.231.0
+  - @cotal-ai/core@0.231.0
+
+## 0.230.0
+
+### Patch Changes
+
+- Updated dependencies [1575ff8]
+  - @cotal-ai/workspace@0.230.0
+  - @cotal-ai/core@0.230.0
+
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- @cotal-ai/core@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
+## 0.229.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/workspace@0.228.1
+
+## 0.228.0
+
+### Patch Changes
+
+- Updated dependencies [ee2389d]
+- Updated dependencies [f974793]
+  - @cotal-ai/workspace@0.228.0
+  - @cotal-ai/core@0.228.0
+
+## 0.227.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.227.1
+  - @cotal-ai/workspace@0.227.1
+
+## 0.227.0
+
+### Patch Changes
+
+- Updated dependencies [e212804]
+- Updated dependencies [3dd94b1]
+- Updated dependencies [0ceaf10]
+- Updated dependencies [7c58647]
+  - @cotal-ai/workspace@0.227.0
+  - @cotal-ai/core@0.227.0
+
+## 0.226.0
+
+### Patch Changes
+
+- Updated dependencies [9f4407f]
+- Updated dependencies [b559c93]
+  - @cotal-ai/core@0.226.0
+  - @cotal-ai/workspace@0.226.0
+
+## 0.225.0
+
+### Patch Changes
+
+- Updated dependencies [cb082b4]
+  - @cotal-ai/workspace@0.225.0
+  - @cotal-ai/core@0.225.0
+
+## 0.224.7
+
+### Patch Changes
+
+- ccfecbc: The records of deleted artifact rows no longer stay for good. Each deleted row of the artifact index left a small marker behind, and nothing removed it. The markers now expire after a day, and the delivery daemon gives the markers from before a lifetime too. A new or restored space has the setting for this from the start. In a space that exists already, `cotal up` turns it on when it starts the space's broker, except where it resumes a preserved stop such as `cotal down --preserve-state` makes, and on a running mesh that no service stack manages. Until then a space works as before and its markers stay. A bucket scan also no longer waits for good when the last entry it was to read expires first.
+- Updated dependencies [ccfecbc]
+  - @cotal-ai/core@0.224.7
+  - @cotal-ai/workspace@0.224.7
+
+## 0.224.6
+
+### Patch Changes
+
+- Updated dependencies [6d074e1]
+  - @cotal-ai/core@0.224.6
+  - @cotal-ai/workspace@0.224.6
+
 ## 0.224.5
 
 ### Patch Changes

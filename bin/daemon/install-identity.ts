@@ -1,6 +1,12 @@
 import { readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { CommandFailure } from "@cotal-ai/workspace/local-observation";
 import type { ServiceMechanism, UnitReceipt } from "./install.js";
+
+/** The package folder of the installation an entry starts. The app's Windows task starts its launcher, which stands beside that folder. */
+export function installationRoot(entry: string): string {
+  return basename(entry).toLowerCase() === "cotal-desktop.exe" ? join(dirname(entry), "runtime") : dirname(dirname(entry));
+}
 
 export function recordedSystemdArgv(source: string): string[] {
   const lines = [...source.matchAll(/^ExecStart=(.*)$/gm)];

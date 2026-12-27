@@ -26,6 +26,7 @@ import assert from "node:assert/strict";
 import {
   FALLBACK_INITIAL_MS,
   FALLBACK_MAX_MS,
+  arrivalRestartsPacing,
   fallbackStillOwed,
   nextFallbackAction,
   nextFallbackDelay,
@@ -198,6 +199,9 @@ console.log("\n11. pacing grows, is ceilinged, and starts short");
   for (let i = 0; i < 40; i++) d = nextFallbackDelay(d);
   check("the delay never exceeds the ceiling", d === FALLBACK_MAX_MS, { d });
   check("so a stalled seat is still re-attempted at least once a minute", FALLBACK_MAX_MS <= 60_000, { FALLBACK_MAX_MS });
+  check("a new message does not wait for a tick paced by earlier failures", arrivalRestartsPacing(true, FALLBACK_MAX_MS));
+  check("a new message leaves a pending first tick alone, so steady traffic cannot postpone it", !arrivalRestartsPacing(true, d1), { d1 });
+  check("a new message with no tick scheduled starts at the first delay", arrivalRestartsPacing(false, d1), { d1 });
 }
 
 console.log("\n12. NO branch drops a delivery");
@@ -335,7 +339,7 @@ console.log("\n13. the two measured failure modes, and the state that separates 
   );
 }
 
-const EXPECTED_CELLS = 49;
+const EXPECTED_CELLS = 52;
 console.log(`\nSUITE COMPLETE: ${pass + failures.length} cells`);
 console.log(`jcode queue fallback policy: ${pass} cells OK, ${failures.length} failed`);
 if (pass + failures.length !== EXPECTED_CELLS) {

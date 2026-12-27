@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,6 +23,8 @@ function supportedNode(version = process.versions.node): boolean {
 if (supportedNode()) {
   setFlagsFromString("--no-maglev");
   setFlagsFromString("--no-concurrent-sparkplug");
+  // Like core's allowSlowConnects, for the requests of this process. No package is loaded this early.
+  if (net.getDefaultAutoSelectFamilyAttemptTimeout() === 250) net.setDefaultAutoSelectFamilyAttemptTimeout(1000);
 }
 
 /** Refuse runtimes below the Node floor before touching V8 flags, retained stores, or package code. */

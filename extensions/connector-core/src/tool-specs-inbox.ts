@@ -87,6 +87,8 @@ export function renderInbox(opts: {
   /** The line above the messages, given whatever ends up being shown. */
   head: (shown: readonly InboxItem[]) => string;
   peek?: boolean;
+  /** What a read without peek takes, where the host delivers the automatic messages itself. */
+  readTakes?: string;
   /** A rider the response must carry, such as the focus branch's recall warning. */
   warning?: string;
   budget?: number;
@@ -146,7 +148,7 @@ export function renderInbox(opts: {
   );
 
   const assemble = (shown: InboxItem[], held: InboxItem[], tier: NoteTier): string => {
-    const note = heldNote(held, peek, stuck, tier);
+    const note = heldNote(held, peek, stuck, tier, opts.readTakes);
     const parts: string[] = [];
     if (shown.length) parts.push(`${opts.head(shown)}\n${shown.map(fmtDeliveryItem).join("\n")}${note}`);
     else if (held.length) parts.push(`Nothing could be delivered in this response.${note}`);
@@ -314,6 +316,7 @@ function heldNote(
   peek = false,
   stuckIds: ReadonlySet<string> = new Set(),
   tier: NoteTier = "full",
+  readTakes?: string,
 ): string {
   if (!held.length || tier === "none") return "";
   const stuck = held.filter((i) => stuckIds.has(i.recvKey));
@@ -324,7 +327,9 @@ function heldNote(
     if (stuck.length) bits.push(`${stuck.length} too large for any response to carry`);
     const next = waiting
       ? peek
-        ? " A peek clears nothing, so read without peek to take this window."
+        ? readTakes
+          ? ` A peek clears nothing; a read without peek takes only ${readTakes}.`
+          : " A peek clears nothing, so read without peek to take this window."
         : " Call cotal_inbox again for the next batch."
       : "";
     return `\n\n… ${bits.join(", ")}. Nothing held was cleared.${next}`;
@@ -338,7 +343,7 @@ function heldNote(
     // caller to call again for the next batch is a promise the read cannot keep, and an obedient
     // caller loops on it forever.
     const next = peek
-      ? "A peek clears nothing, so calling again returns this same window; read without peek to take it and see the next."
+      ? `A peek clears nothing, so calling again returns this same window${readTakes ? "." : "; read without peek to take it and see the next."}`
       : "Call cotal_inbox again for the next batch.";
     parts.push(
       `${waiting} more message${waiting === 1 ? "" : "s"} held (${dms} direct${mentions ? `, ${mentions} mentioning you` : ""}). This response was capped at the receivable window, and nothing held was cleared. ${next}`,
@@ -351,9 +356,10 @@ function heldNote(
       .join(", ");
     const rest = stuck.length - Math.min(NAMED_STUCK, stuck.length);
     parts.push(
-      `${stuck.length} message${stuck.length === 1 ? " is" : "s are"} larger than one response can carry: ${named}${rest ? `, and ${rest} more` : ""}. ${stuck.length === 1 ? "It stays" : "They stay"} buffered and uncleared, and once no smaller mail is waiting, each call delivers the next part of one of them; a message is cleared only after its last part goes out.`,
+      `${stuck.length} message${stuck.length === 1 ? " is" : "s are"} larger than one response can carry: ${named}${rest ? `, and ${rest} more` : ""}. ${stuck.length === 1 ? "It stays" : "They stay"} buffered and uncleared${peek && readTakes ? "." : ", and once no smaller mail is waiting, each call delivers the next part of one of them; a message is cleared only after its last part goes out."}`,
     );
   }
+  if (peek && readTakes) parts.push(`A read without peek takes only ${readTakes}; your connector delivers the others.`);
   return `\n\n… ${parts.join(" ")}`;
 }
 
@@ -412,6 +418,9 @@ function renderPart(opts: {
   stuck: ReadonlySet<string>;
   warning?: string;
   budget?: number;
+  readTakes?: string;
+  /** This message is one the host delivers itself. */
+  automatic?: boolean;
 }): { text: string; end: number; done: boolean } {
   const budget = opts.budget ?? INBOX_WINDOW_CHARS;
   const full = fmtDeliveryItem(opts.item);
@@ -420,12 +429,14 @@ function renderPart(opts: {
   const assemble = (end: number, tier: NoteTier): string => {
     const done = end >= total;
     const next = opts.peek
-      ? "A peek advances nothing, so read without peek to take this part."
+      ? opts.automatic
+        ? "A peek advances nothing; your connector delivers this message."
+        : "A peek advances nothing, so read without peek to take this part."
       : done
         ? "This was its last part, so it is now cleared."
         : "It stays buffered and uncleared until its last part goes out; call cotal_inbox again for the next part.";
     const head = `Part of a message larger than one response, from ${fmtFrom(opts.item, 40)}: characters ${fmt(opts.offset + 1)}-${fmt(end)} of ${fmt(total)}${opts.peek ? " (peek: nothing cleared)" : ""}. ${next}`;
-    const body = `${head}\n  ${full.slice(opts.offset, end)}${heldNote(opts.others, opts.peek, opts.stuck, tier)}`;
+    const body = `${head}\n  ${full.slice(opts.offset, end)}${heldNote(opts.others, opts.peek, opts.stuck, tier, opts.readTakes)}`;
     return opts.warning ? `${body}\n\n${opts.warning}` : body;
   };
   for (const tier of NOTE_TIERS) {
@@ -455,6 +466,7 @@ function partReply(opts: {
   offered: readonly InboxItem[];
   stuck: ReadonlySet<string>;
   peek: boolean;
+  readTakes: string | undefined;
   last: (item: InboxItem) => void;
   warning?: string;
 }): string | undefined {
@@ -468,6 +480,8 @@ function partReply(opts: {
     others: opts.offered.filter((i) => i !== item),
     stuck: opts.stuck,
     warning: opts.warning,
+    readTakes: opts.readTakes,
+    automatic: opts.readTakes !== undefined && agent.inboxScope(item.recvKey) === "automatic",
   });
   if (!peek) {
     if (part.done) {
@@ -523,6 +537,48 @@ export function aheadNote(items: readonly InboxItem[]): string {
 /** How many oversized messages the note names before it starts counting them instead. */
 const NAMED_STUCK = 3;
 
+/** The recall items this read may show, in the two lanes a recall walk has, and those it must withhold.
+ *
+ * A SENDER'S CLOCK DOES NOT GET TO MOVE THIS SESSION'S MARK. `ts` is stamped by the sending
+ * endpoint, so one peer running ahead, or one peer writing whatever it likes, otherwise parks
+ * the mark in the future and every ordinary message after it is filtered out of recall for the
+ * rest of the session, under a reply saying there is no chatter. So the walk splits: items at
+ * or behind the clock are ordered by timestamp and move the mark, and items ahead of it are
+ * handed over once, tracked by id, and never move it. The ahead lane needs no gap rule for the
+ * same reason it needs no mark, since each of its items is accounted for on its own.
+ */
+function splitRecall(agent: MeshAgent, items: readonly InboxItem[]): { clocked: InboxItem[]; aheadFresh: InboxItem[]; aheadWithheld: InboxItem[] } {
+  // Ties break by receive key (#624): an empty wire id cannot order two distinct id-less
+  // recall items, while a minted key can, and a minted key never equals a real wire id.
+  const byTsThenId = (a: InboxItem, b: InboxItem): number =>
+    a.ts !== b.ts ? a.ts - b.ts : a.recvKey < b.recvKey ? -1 : a.recvKey > b.recvKey ? 1 : 0;
+  const clocked: InboxItem[] = [];
+  const aheadFresh: InboxItem[] = [];
+  const aheadWithheld: InboxItem[] = [];
+  let aheadRoom = agent.recallAheadRoom();
+  for (const i of items) {
+    if (!agent.recallAhead(i)) {
+      // AN ITEM CAN CROSS BETWEEN THE LANES, because the local clock eventually passes a stamp
+      // that was ahead of it. It was handed over by id while it was ahead, and the mark never
+      // moved for it, so the mark alone would offer it a second time the moment it decays into
+      // this lane. The record it was handed over under is what closes that.
+      if (agent.recallAheadSeen(i.recvKey)) continue;
+      if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);
+      continue;
+    }
+    if (agent.recallAheadSeen(i.recvKey)) continue;
+    // Never show what cannot be recorded: an unrecorded item comes back on every call forever.
+    if (aheadRoom <= 0) aheadWithheld.push(i);
+    else {
+      aheadRoom--;
+      aheadFresh.push(i);
+    }
+  }
+  clocked.sort(byTsThenId);
+  aheadFresh.sort(byTsThenId);
+  return { clocked, aheadFresh, aheadWithheld };
+}
+
 /** The `cotal_inbox` tool spec. `emptyInboxNote` is `cotalToolSpecs`'s parameter of that name. */
 export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): CotalToolSpecDecl[] {
   return [
@@ -541,7 +597,9 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // nothing, so it may show that queue too: the host still delivers and acks it at the boundary.
         const pulls = scope !== undefined && peek !== true;
         const inboxScope = pulls ? scope : "all";
-        const stillDelivered = scope ? "; connector-managed messages still arrive at your turn's end" : "";
+        const focused = agent.attention === "focus";
+        const readTakes = scope ? `pull-only messages${focused ? " and the channel posts held since you entered focus" : ""}` : undefined;
+        const stillDelivered = readTakes ? "; connector-managed messages are still delivered to you" : "";
         // Asked at each clear, not once: the caller can go while this read waits for the one before
         // it or for focus recall, and what it never receives must stay for the next read.
         const keeps = () => peek === true || call?.signal?.aborted === true;
@@ -564,10 +622,11 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
           if (omittedSeen && !keeps()) agent.clearOmittedChannelPosts(omittedSeen);
           return ok(text);
         };
-        if (agent.attention !== "focus") {
+        if (!focused) {
           // A peek shows bodies too, so a peek takes what it shows like any read.
           const { reply: rendered, offered, buffered, part: taken } = await takeForReply(agent, inboxScope, {
             peek,
+            readTakes,
             warning: () => [inboxConnectionWarning(agent), lossNotes].filter(Boolean).join("\n"),
             signal: call?.signal,
             head: (s) =>
@@ -595,6 +654,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
               offered,
               stuck,
               peek: keeps(),
+              readTakes,
               warning,
               last: (i) => agent.drainInboxDeliveries([i.recvKey]),
             });
@@ -619,41 +679,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // prefix forever while the reply promised a next batch: measured as three identical replies
         // where fifteen of thirty messages never appeared. The cursor is this session's own mark of
         // how far it has read, and it moves only when a call actually delivered them.
-        // A SENDER'S CLOCK DOES NOT GET TO MOVE THIS SESSION'S MARK. `ts` is stamped by the sending
-        // endpoint, so one peer running ahead, or one peer writing whatever it likes, otherwise parks
-        // the mark in the future and every ordinary message after it is filtered out of recall for the
-        // rest of the session, under a reply saying there is no chatter. So the walk splits: items at
-        // or behind the clock are ordered by timestamp and move the mark, and items ahead of it are
-        // handed over once, tracked by id, and never move it. The ahead lane needs no gap rule for the
-        // same reason it needs no mark, since each of its items is accounted for on its own.
-        // Ties break by receive key (#624): an empty wire id cannot order two distinct id-less
-        // recall items, while a minted key can, and a minted key never equals a real wire id.
-        const byTsThenId = (a: InboxItem, b: InboxItem): number =>
-          a.ts !== b.ts ? a.ts - b.ts : a.recvKey < b.recvKey ? -1 : a.recvKey > b.recvKey ? 1 : 0;
-        const clocked: InboxItem[] = [];
-        const aheadFresh: InboxItem[] = [];
-        const aheadWithheld: InboxItem[] = [];
-        let aheadRoom = agent.recallAheadRoom();
-        for (const i of recall.items) {
-          if (!agent.recallAhead(i)) {
-            // AN ITEM CAN CROSS BETWEEN THE LANES, because the local clock eventually passes a stamp
-            // that was ahead of it. It was handed over by id while it was ahead, and the mark never
-            // moved for it, so the mark alone would offer it a second time the moment it decays into
-            // this lane. The record it was handed over under is what closes that.
-            if (agent.recallAheadSeen(i.recvKey)) continue;
-            if (afterRecallMark({ ts: i.ts, id: i.recvKey }, agent.recallCursor)) clocked.push(i);
-            continue;
-          }
-          if (agent.recallAheadSeen(i.recvKey)) continue;
-          // Never show what cannot be recorded: an unrecorded item comes back on every call forever.
-          if (aheadRoom <= 0) aheadWithheld.push(i);
-          else {
-            aheadRoom--;
-            aheadFresh.push(i);
-          }
-        }
-        clocked.sort(byTsThenId);
-        aheadFresh.sort(byTsThenId);
+        const { clocked, aheadFresh, aheadWithheld } = splitRecall(agent, recall.items);
         const fresh = [...clocked, ...aheadFresh];
         const aheadIds = new Set(aheadFresh.map((i) => i.recvKey));
         // ONLY the sequence-gap reason is throttled. A channel recall could not read, or whose copy
@@ -676,6 +702,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // Taken after recall, which can hand an id-less message back into the buffer (#662).
         const { reply: rendered, offered, buffered, part: taken } = await takeForReply(agent, inboxScope, {
           peek,
+          readTakes,
           warning: focusWarning,
           signal: call?.signal,
           strictIds: new Set(clocked.map((i) => i.recvKey)),
@@ -710,6 +737,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
             offered: [...offered, ...fresh],
             stuck,
             peek: keeps(),
+            readTakes,
             warning,
             last: (i) => {
               if (bufferedIds.has(i.recvKey)) agent.drainInboxDeliveries([i.recvKey]);

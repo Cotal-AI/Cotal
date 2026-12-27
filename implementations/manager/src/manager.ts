@@ -39,7 +39,7 @@ import { PreservedResume, preservedResumeDeps } from "./preserved-resume.js";
 export { PASTE_END, PASTE_START, RUNTIME_NO_TERMINAL_DETAIL } from "./terminal-input.js";
 import { CredentialRenewal, credentialRenewalDeps, REMOTE_STANDING_STOP_WAIT_MS } from "./credential-renewal.js";
 import { SeatLaunch, seatLaunchDeps, type SpawnRun, type StaticSpawnBound } from "./seat-launch.js";
-import { ManagerSleep, type SleepCaller } from "./sleep.js";
+import { ManagerSleep, type FailedReplacement, type SleepCaller } from "./sleep.js";
 import { ManagerBoot, bootDeps } from "./boot.js";
 import { withTimeout } from "./manager-timeout.js";
 import { inlineSnapshotPath } from "./launch.js";
@@ -282,6 +282,7 @@ export interface ManagerOptions {
       lifecycleUid: string;
       actorToken: string;
       sentinelCreds: string;
+      includeRootExpiresAt?: boolean;
     }) => Promise<import("@cotal-ai/core").RetainedAgentAuthority>;
     /** Host-owned boot enumeration. It returns parsed, owner-scoped manager goal-index entries and
      * never hands the participant records-stream consumer authority. */
@@ -356,6 +357,7 @@ export type FreeSlotCause =
   | "supervise-crash-loop"
   | "supervise-recovery-failed"
   | "session-bind-failed"
+  | "idle-wake-unavailable"
   | "resume-session-rebind-failed"
   | "carried-fork-refused"
   | "resume-custody-unrecorded"
@@ -397,7 +399,7 @@ export interface ManagerResumeAgent {
   role?: string;
   identity: ManagerResumeIdentity;
   launch: {
-    connector: string;
+    connector: string; staticManagerInstanceRoutes?: true;
     runtime: string;
     cwd: string;
     source:
@@ -454,6 +456,8 @@ export interface SupervisedRestart {
   policy: { restarts: number; windowMs: number };
   crashes: number[];
   joinedAfter: number;
+  /** What this restart may have started. If it fails, a later start must prove that this ended too. */
+  attempt?: FailedReplacement;
 }
 
 export interface ManagerResumeInventory {
@@ -619,6 +623,7 @@ export class Manager {
       readinessTimeoutMs: () => this.config.readinessTimeoutMs,
       adoptsSeats: () => this.auth !== undefined && !this.userMode,
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),
+      lastStoppedAt: (seat) => this.sleepComponent.lastStoppedAt(seat),
       assertGoalWriterEpochCurrent: (epoch) => this.assertGoalWriterEpochCurrent(epoch),
       emitGoalProgress: (ref, epoch, event) => this.emitGoalProgress(ref, epoch, event),
       noticeSeatTurns: (seat) => this.noticeSeatTurns(seat),
@@ -707,7 +712,7 @@ export class Manager {
   private readonly idleExit: IdleExit | undefined;
   private lifecycleDrainWaiters: Array<() => void> = [];
   protected preservationGeneration = 0;
-  protected preservationAttemptId?: string;
+  preservationAttemptId?: string;
   protected unverifiedStops: Array<{ name: string; id: string; handle: AgentHandle; authoritative?: boolean; error?: string }> = [];
   protected preservationInventory?: ManagerResumeInventory;
   protected resumeRequired = false;
@@ -904,7 +909,8 @@ export class Manager {
       opts.attachHost ?? "127.0.0.1",
     );
     this.connectorInventory = new ConnectorInventory(
-      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath },
+      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath,
+        startsElsewhere: () => this.execution === "runtime" && this.requiredRuntime.spawnDelegated !== undefined },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );
@@ -1257,6 +1263,7 @@ export class Manager {
     this.idleExit?.disarm();
     this.config.shutdownReadiness.abort();
     this.credentialRenewal.stopRetries();
+    this.retirement.pending.stop();
     this.transcripts?.stop();
     this.staticLifecycle.stop();
     const starting = this.startTask;
@@ -1858,7 +1865,7 @@ export class Manager {
 
 
   /** {@link ManagerSleep.sleep}. */
-  sleep(name: string, callerOpts?: SleepCaller): Promise<ControlReply> { return this.sleepComponent.sleep(name, callerOpts); }
+  sleep(...args: Parameters<ManagerSleep["sleep"]>): Promise<ControlReply> { return this.sleepComponent.sleep(...args); }
 
   /** {@link ManagerSleep.wake}. */
   wake(name: string, callerOpts?: SleepCaller): Promise<ControlReply> { return this.sleepComponent.wake(name, callerOpts); }
@@ -2096,7 +2103,7 @@ export class Manager {
     const cause = { kind: "stopped-once", reason } as const;
     this.stopHandle(a, true, cause);
     this.seatStopComponent.trackStoppedHandle(a, false, cause);
-    void this.seatStopComponent.cancelAgentGoal(a.name, "graceful");
+    void this.seatStopComponent.cancelAgentGoal(a.name, "graceful", cause);
   }
 
   /** Stop a seat this spawn just placed and track its exit: the stop first, so the terminalizing
@@ -2182,19 +2189,17 @@ export class Manager {
     return this.seatCustody.refreshSeatRecord(a);
   }
 
-  protected dropSeatRecord(a: { name: string; lifecycleUid: string }): void {
-    return this.seatCustody.dropSeatRecord(a);
+  protected dropSeatRecord(a: { name: string; lifecycleUid: string }, asleep?: boolean): void {
+    return this.seatCustody.dropSeatRecord(a, asleep);
   }
 
-  /** True when a default stop wrote a runtime reference for this exact lifecycle and it is still
-   *  there. That file is what a later manager adopts, so a slot free must not remove it before the
-   *  retirement that confirms the lifecycle is gone. */
+  /** True when a default stop wrote a runtime reference for this exact lifecycle and it is still there. A later
+   *  manager adopts that file, so a slot free must not remove it before the retirement that confirms the lifecycle
+   *  is gone. Once that retirement is pending, a later manager goes on with it and adopts no seat of the lifecycle. */
   protected releasedSeatPending(a: { name: string; lifecycleUid: string }): boolean {
     try {
-      return readReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name)?.lifecycleUid === a.lifecycleUid;
-    } catch {
-      return false;
-    }
+      return !this.retirement.pending.has(a.lifecycleUid) && readReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name)?.lifecycleUid === a.lifecycleUid;
+    } catch { return false; }
   }
 
   protected seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | "asleep" | undefined {

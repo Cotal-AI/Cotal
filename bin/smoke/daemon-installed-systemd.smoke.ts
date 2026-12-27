@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -116,7 +116,7 @@ async function runCell(label: Cell, registry: string) {
   const cotal = async <T>(verb: string, args: string[] = [], startMayStillBePending = false): Promise<T | undefined> => {
     const result = await exec(cli, ["daemon", verb, "--daemon-home", daemonHome, ...args, "--json"], { cwd: root, env, timeout: 160_000 })
       .then(({ stdout }) => ({ stdout, code: 0 }), error => ({ stdout: String(error.stdout ?? ""), code: error.code as string | number | undefined }));
-    const doc = JSON.parse(result.stdout || "{}") as { result: T; outcome?: string; error?: { code?: string; cause?: { code?: string } } };
+    const doc = JSON.parse(result.stdout || "{}") as { result: T; outcome?: string; error?: { code?: string; message?: string; cause?: { code?: string } } };
     if (startMayStillBePending && doc.error?.code === "OPERATION_UNKNOWN" && existsSync(source)) {
       // The client has a shorter deadline than Type=notify. Observe the submitted job without starting it again.
       const deadline = Date.now() + 40_000;
@@ -127,7 +127,7 @@ async function runCell(label: Cell, registry: string) {
         await delay(500);
       }
     }
-    assert.equal(result.code, 0, `${manager} daemon ${verb}: ${doc.error?.code ?? "no result"}/${doc.error?.cause?.code ?? ""}`);
+    assert.equal(result.code, 0, `${manager} daemon ${verb}: ${doc.error?.code ?? "no result"}/${doc.error?.cause?.code ?? ""}: ${doc.error?.message ?? ""}`);
     assert.equal(doc.outcome, "ok", `${manager} daemon ${verb}: ${doc.error?.code ?? "no result"}/${doc.error?.cause?.code ?? ""}`);
     return doc.result;
   };
@@ -164,6 +164,24 @@ async function runCell(label: Cell, registry: string) {
     assert.equal(status.hostedHandoff, true, `${manager} uses a rolling worker`);
     return status.pid;
   }
+  /** pnpm can leave an installed folder open to every account. The status names the command that fixes it. */
+  async function openFolder() {
+    const argv = recordedSystemdArgv(readFileSync(source, "utf8"));
+    const folder = join(dirname(dirname(dirname(realpathSync(argv[argv.indexOf("daemon") - 1]!)))), "@cotal-ai");
+    const mode = lstatSync(folder).mode & 0o777;
+    assert.ok(lstatSync(folder).isDirectory() && (mode & 0o022) === 0, `expected a protected dependency folder, got mode ${mode.toString(8)}`);
+    chmodSync(folder, 0o777);
+    await systemctl(["restart", unit]);
+    const open = (await cotal<DaemonStatus>("status"))!;
+    assert.ok(open.runtimeNotice?.includes(`unprotected execution entry: ${folder}. Other accounts can write to it.`), `the status names the open folder: ${open.runtimeNotice}`);
+    const { stdout } = await exec(cli, ["daemon", "status", "--daemon-home", daemonHome], { cwd: root, env, timeout: 60_000 });
+    const command = /Run\s+`(chmod [^`]+)`/.exec(stdout)?.[1];
+    assert.ok(command, `the status shows the command: ${stdout}`);
+    await exec("/bin/sh", ["-c", command]);
+    assert.equal(lstatSync(folder).mode & 0o777, 0o755);
+    await systemctl(["restart", unit]);
+    console.log(`PASS ${label}: the status named the folder others can write to, and its command brought the rolling worker back`);
+  }
   console.log(`${label}: owns planned unit ${unit} for ${daemonHome}`);
   assert.equal(await nativeState(), "not-found", "fixture service name is unused");
   assert.ok(!existsSync(source) && !existsSync(override), "fixture service source is unused");
@@ -179,6 +197,7 @@ async function runCell(label: Cell, registry: string) {
     writeFileSync(join(override, "fixture.conf"), `[Service]\n${isolated.map(([key, value]) => `Environment=${JSON.stringify(`${key}=${value}`)}`).join("\n")}\n`);
     const installed = await cotal<{ unit: string }>("install", [], true);
     if (installed) assert.equal(installed.unit, unit);
+    if (label === "pnpm") await openFolder();
     const ownerBefore = await status(versions[0]);
     await withInstalledServiceSpace(`fx7404-${label}`, daemonHome, root, superviseOnly ? ["supervise"] : ["supervise", "spawn"], async name => {
       space = name;
@@ -362,9 +381,23 @@ async function runCell(label: Cell, registry: string) {
       await install(versions[1]);
       if (manager === "pnpm") {
         // pnpm can move the CLI to a new physical global-store path; Repair rebinds the installed unit.
-        const plan = (await cotal<{ digest: string; steps: { step: string; consent?: string }[] }>("repair"))!;
-        assert.equal(plan.steps.find(step => step.step === "service-owner")?.consent, "takeover");
-        await cotal("repair", ["--apply", plan.digest, "--yes"]);
+        const moveHere = async () => {
+          const plan = (await cotal<{ digest: string; steps: { step: string; consent?: string; keepsAgents?: true }[] }>("repair"))!;
+          const takeover = plan.steps.find(step => step.step === "service-owner");
+          assert.equal(takeover?.consent, "takeover", `Repair's plan: ${JSON.stringify(plan.steps)}`);
+          // This unit has a systemd override, so the plan must be the one that can run: it stops the Manager and says so.
+          assert.equal(takeover?.keepsAgents, undefined, "a service with a systemd override can't be moved in place");
+          await cotal("repair", ["--apply", plan.digest, "--yes"]);
+        };
+        // The service checks for an update about half a minute after it starts. Repair then changes nothing and asks to try again.
+        for (let tries = 0; ; tries++) {
+          try { await moveHere(); break; }
+          catch (error) {
+            if (tries === 5 || !String(error).includes("Wait for it to finish, then try again.")) throw error;
+            console.log(`pnpm Repair, try ${tries + 1}: the service is busy`);
+            await delay(1000);
+          }
+        }
       } else {
         await systemctl(["restart", unit]);
       }

@@ -81,9 +81,8 @@ export function reconcileCursorPath(): string {
   return join(seedDir(), "reconcile.cursor.json");
 }
 
-/** The seed-child liveness marker `{pid, start, ts}`: a validated `ext add` seed child writes it
- *  before it mutates the prefix and clears it on exit, so a reclaim/repair after a parent SIGKILL can
- *  refuse to race an orphaned child that is still installing. */
+/** The liveness marker of an earlier release's seed child. A seed reads it so it never races an orphaned
+ *  child that is still installing. */
 export function reconcileChildPath(): string {
   return join(seedDir(), "reconcile.child.json");
 }

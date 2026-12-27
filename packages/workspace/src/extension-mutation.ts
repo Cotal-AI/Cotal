@@ -4,7 +4,10 @@ import { dirname, join } from "node:path";
 import { acquireLock, acquireLockAsync, inspectLock, processStartToken, WaitBudget, type AcquireOptions, type HeldLock } from "./advisory-lock.js";
 import { extensionMutationLockPath } from "./extensions.js";
 import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync } from "./update-closure.js";
+import { readWindowsBinding, windowsProcesses } from "./win32-process.js";
 
+/** What npm does to the folder with the connectors, as its record names it. */
+const EXTENSION_NPM = "extension npm mutation";
 /** The lock waits' default poll interval, and so the grace of a budget they share. */
 const LOCK_POLL_MS = 200;
 
@@ -18,7 +21,7 @@ export function extensionNpmMutationPath(): string {
 
 /** Check a retained connector prefix under its caller-held writer before copying its npm-owned state. */
 export function assertExtensionPrefixIdle(config: string): void {
-  assertNoProcessMutation(join(config, ".extensions.lock.npm-child"), "extension npm mutation");
+  assertNoProcessMutation(join(config, ".extensions.lock.npm-child"), EXTENSION_NPM);
 }
 
 function canonicalGlobalRoot(root: string): string {
@@ -143,7 +146,7 @@ function* updatePassPolicy(waitMs: number | undefined, writer = extensionMutatio
     },
   };
   try {
-    assertNoProcessMutation(`${writer}.npm-child`, "extension npm mutation");
+    assertNoProcessMutation(`${writer}.npm-child`, EXTENSION_NPM);
     return () => held.release();
   } catch (e) {
     held.release();
@@ -161,7 +164,7 @@ function* mutationPolicy(opts: ExtensionMutationOptions, writer = extensionMutat
     const pass = inspectLock(`${writer}.update`);
     if (pass.state !== "active" || pass.owner.pid !== opts.borrowUpdateParent)
       throw new Error("the extension update parent no longer owns its pass lock");
-    assertNoProcessMutation(`${writer}.npm-child`, "extension npm mutation");
+    assertNoProcessMutation(`${writer}.npm-child`, EXTENSION_NPM);
     releasePass = () => {};
   }
   try {
@@ -280,7 +283,7 @@ export function processExitIsAmbiguous(
 
 export function beginExtensionNpmMutation(intermediary = process.platform === "win32", seedGroup = false): ProcessMutation {
   if (seedGroup && (process.platform !== "linux" || intermediary)) throw new Error("a seed npm process group requires direct Linux execution");
-  return beginProcessMutation(extensionNpmMutationPath(), "extension npm mutation", intermediary, false, seedGroup);
+  return beginProcessMutation(extensionNpmMutationPath(), EXTENSION_NPM, intermediary, false, seedGroup);
 }
 
 export function beginGlobalUpdateChild(root: string, operation: "install" | "reconcile", gated = false): ProcessMutation {
@@ -449,6 +452,16 @@ function assertNoProcessMutation(path: string, operation: string, budget?: WaitB
     marker = readMarker(path);
   }
   if (!marker) return;
+  const windowsConnectors = operation === EXTENSION_NPM && process.platform === "win32";
+  // Written once npm's output had ended. npm keeps that open until it ends itself, so it was over by then.
+  if (windowsConnectors && marker.phase === "ambiguous" && /^Windows npm intermediary exited \d+; descendant completion is unproved$/.test(marker.reason))
+    return removeMarker(path, marker.nonce);
+  if (windowsConnectors && marker.phase !== "ambiguous") {
+    const written = lstatSync(path, { throwIfNoEntry: false })?.mtimeMs;
+    if (written !== undefined && windowsNpmRuns(marker, written))
+      throw new Error(`${EXTENSION_NPM} is still running (pid ${marker.phase === "live" ? marker.pid : marker.owner}) - retry once it finishes`);
+    return removeMarker(path, marker.nonce);
+  }
   if (marker.phase === "ambiguous") {
     if (marker.custody) throw new Error(`${marker.operation ?? operation} ended ambiguously (${marker.reason}; ${path}). Run \`cotal update --self\` after its processes exit`);
     throw new Error(`${marker.operation ?? operation} ended ambiguously (${marker.reason}; ${path}) - if no descendant process is running, remove the marker and retry`);
@@ -472,6 +485,31 @@ function assertNoProcessMutation(path: string, operation: string, budget?: WaitB
     );
   }
   removeMarker(path, marker.nonce);
+}
+
+/** The programs that an npm run on Windows consists of. */
+const NPM_PROGRAM = /^(?:cmd|npm|node|cotal-node)\.exe$/i;
+/** How far the clock may be off between the birth of a process and the record that is written right after it. */
+const RECORD_LAG_MS = 5_000;
+/** Windows counts from 1601 in steps of 100 nanoseconds, the time of a file here from 1970 in milliseconds. */
+const birthMs = (token: string): number => Number(BigInt(token) / 10_000n) - 11_644_473_600_000;
+
+/** Whether the npm run of this record still goes on: the process that began it, the one that it started, or a child of that one, which keeps the number
+ *  of its parent when that has ended. Windows gives a number away again, and no record there holds a start time. So the time at which the record was
+ *  written decides: what has a recorded number was born before it, and a child was not. That is the time of its file, which only Cotal writes. A field
+ *  for it would make an older Cotal refuse the record. */
+function windowsNpmRuns(marker: Extract<ProcessMutationRecord, { phase: "pending" | "live" }>, written: number): boolean {
+  const first = marker.phase === "live" ? marker.pid : marker.owner;
+  const recorded = (pid: number): boolean => pid === marker.owner || pid === first;
+  const listed = windowsProcesses().filter(({ pid, parent, name }) => recorded(pid) || parent === first && NPM_PROGRAM.test(name));
+  const births = readWindowsBinding((binding, pids: number[]) => pids.map((pid) => binding.creationToken(pid) ?? null), listed.map(({ pid }) => pid));
+  // The list still has a process for a moment after it has ended. One that runs and has no birth is one that Windows doesn't let this process look
+  // at. Its name decides then: a program of another account that only got the number seldom has one of npm's.
+  const rows = listed.flatMap(({ pid, name }, at) => { const token = births[at]; return sameProcessAlive(pid, undefined) ? [{ pid, name, born: token ? birthMs(token) : undefined }] : []; });
+  if (rows.some(({ name, born }) => born === undefined && NPM_PROGRAM.test(name))) return true;
+  // Another program can have the number that npm was started with. The children born after that one are its own.
+  const reused = rows.find(({ pid }) => pid === first)?.born ?? Infinity;
+  return rows.some(({ pid, born }) => born !== undefined && (recorded(pid) ? born <= written + RECORD_LAG_MS : born >= written - RECORD_LAG_MS && born < reused));
 }
 
 function sameProcessAlive(pid: number, start: string | undefined): boolean {
@@ -547,7 +585,7 @@ function validMarker(value: unknown): value is ProcessMutationRecord {
   if (marker.phase === "live") {
     return positiveInteger(marker.pid) && optionalString(marker.ownerStart) && optionalString(marker.start) &&
       typeof marker.intermediary === "boolean" &&
-      (marker.seedGroup === undefined || marker.seedGroup === true && marker.intermediary === false && marker.operation === "extension npm mutation") &&
+      (marker.seedGroup === undefined || marker.seedGroup === true && marker.intermediary === false && marker.operation === EXTENSION_NPM) &&
       exactKeys(marker, ["phase", "owner", "ownerStart", "pid", "start", "intermediary", "nonce", "operation", "seedGroup"]);
   }
   if (marker.phase === "ambiguous") {

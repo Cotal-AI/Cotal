@@ -80,7 +80,11 @@ async function awaitChildExit(exited: Promise<void>, ms: number): Promise<boolea
 export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedManagerChildren {
   const { home, notify } = deps;
   const generationCall: HostedManagerChildren["generationCall"] = (child, attemptId, op, reason) => new Promise((resolve, reject) => {
-    if (child instanceof ManagerUnit ? !child.connected : child.exitCode !== null || child.signalCode !== null) { resolve(undefined); return; }
+    if (child instanceof ManagerUnit ? !child.connected : child.exitCode !== null || child.signalCode !== null) {
+      if (op === "hold-service") reject(new Error("the hosted Manager disconnected before confirming its seat hold"));
+      else resolve(undefined);
+      return;
+    }
     const finish = (error?: Error) => {
       clearTimeout(timer);
       child.off("message", receive);
@@ -135,6 +139,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     return l.stopTask ??= stopChildOnce(l, deadline).finally(() => { l.stopTask = undefined; });
   }
   async function stopChildOnce(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
+    l.asking?.abort();
     closeProbeSession(l);
     const child = l.child;
     if (!child) return;

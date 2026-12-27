@@ -315,6 +315,7 @@ export class AgentOwner {
         deliveryLeaseHolder: (shard) => ep().deliveryLeaseHolder(shard),
         chatFrontier: () => ep().chatFrontier(),
         channelRoutingMode: () => ep().channelRoutingMode(),
+        channelAccess: () => ep().channelAccess(),
         channelFrontier: (channel) => ep().channelFrontier(channel),
         recallChannel: (channel, sinceSeq) => ep().recallChannel(channel, sinceSeq),
         maxPayload: () => ep().maxPayload,

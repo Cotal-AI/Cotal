@@ -57,6 +57,10 @@ Read that file only for the persona text.
 Throw when the application cannot honor a launch option.
 The caller reports the thrown value's `message`, or its text representation when no message exists.
 
+### Apply an agent's skill selection
+
+Use the selection supplied in `LaunchOpts.skills`. Keep managed skills in the agent's own folders and leave personal skills alone. The shared `SkillSync` watches the selection and reads the application's list back. Supply an idle check, an apply function and a list function. Wait for `settle()` before starting a turn. If the application cannot apply the change while it runs, throw `SkillsNeedRestart`, and the report asks for a restart of the agent. See [Skills and Operating Models](skills-and-operating-models.mdx).
+
 ### Declare supported features
 
 Declare only the features your connector implements:
@@ -83,6 +87,9 @@ Declare only the features your connector implements:
 - Implement `launchUnavailable(opts)` to return a host-specific refusal, or `undefined` when the launch is supported.
   Take no action and write nothing. A defined `opts.cwd` means a supervised Manager launch.
   `buildLaunch` must refuse the same conditions even if the caller skips preflight.
+- Implement `launchObstacle()` when something on the computer can keep every agent of this type from starting, whatever the launch asks for.
+  The desktop app shows its `reason` before the person starts an agent. It asks only a connector that declares `setup`, once Cotal has set up its connectors. Name the `setting` only when the system itself said that it is in the way. Without it, the app shows the `reason` alone.
+  It reads for the current account and changes nothing. No answer is no permission, so `launchUnavailable` and `buildLaunch` still decide.
 - Declare `install` so the desktop app can install what `requires` names for the person.
   It is data: the application's `title` and `maker`, and for each of `darwin`, `linux` and `win32` the maker's https installer `script`, the `shell` a POSIX script is piped to, documented `env` for a run without a terminal, the `binDir` it installs into (`~/…` with folder names made of letters, digits, `.`, `_` and `-`, or `%LOCALAPPDATA%\…`, `%APPDATA%\…`, `%USERPROFILE%\…`) and any executables it `needs` first.
   Add `signIn` with a `status` command that exits 0 when signed in and a `login` command that signs in through the browser, each starting with an executable from `requires`.

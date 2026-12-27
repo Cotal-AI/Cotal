@@ -39,10 +39,13 @@ export interface RegistrationHead {
   registrations: Record<string, Registration>;
   fence: number;
   auditSeq?: number;
+  audit?: RegistrationAudit;
   /** Space owners, keyed like `members`. Nothing reads it: `members` and its readers are unchanged. */
   owners?: Record<string, true>;
   cut?: PolicyHeadState;
 }
+
+export type RegistrationAudit = Readonly<{ created: string; last: number; digest: string }>;
 
 export interface RegistrationSnapshot { head: RegistrationHead; revision: number; indexProved: boolean }
 export type ChannelTagAppendResult = "landed" | "moved" | "unavailable" | "unknown";
@@ -114,8 +117,19 @@ function provedIndex(head: RegistrationHead): boolean {
 
 function readHead(raw: unknown, space: string): RegistrationHead | undefined {
   if (!object(raw) || raw.v !== 1 || raw.space !== space || !integer(raw.fence)
-    || !object(raw.members) || !object(raw.agents) || !policyFieldsReadable(raw)) return undefined;
+    || !object(raw.members) || !object(raw.agents) || !policyFieldsReadable(raw)
+    || raw.audit !== undefined && !registrationAudit(raw.audit)) return undefined;
   return raw as unknown as RegistrationHead;
+}
+
+export function registrationAudit(value: unknown): value is RegistrationAudit {
+  return object(value) && Object.keys(value).length === 3 && auditCreated(value.created)
+    && integer(value.last) && typeof value.digest === "string" && /^[a-f0-9]{64}$/.test(value.digest);
+}
+
+/** Read the broker's UTC creation text without reducing its nanosecond fraction through `Date`. */
+export function auditCreated(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/.test(value);
 }
 
 export function decodeRegistrationHead(bytes: Uint8Array, space: string, revision: number): RegistrationSnapshot | undefined {

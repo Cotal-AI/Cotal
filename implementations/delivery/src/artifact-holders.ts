@@ -13,7 +13,7 @@
  * expired or not (its confirmer can still pin it back), a reservation before its deadline, a direct
  * upload that has not ended and its pending marker, and a kept pointer that a removal has claimed but
  * not finished. An ended upload that left bytes in the store (`left`) is not live: nobody can open them, and a
- * store that no longer lets go of bytes must not keep the space from leaving it. They stay in that store with
+ * store that does not let go of bytes must not keep the space from leaving it. They stay in that store with
  * the rest of the generation, which the store change names for the operator.
  *
  * A refused value is no row of any store: it names no owner, is not counted as live and is never removed

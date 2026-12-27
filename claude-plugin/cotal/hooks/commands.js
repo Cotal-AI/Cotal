@@ -295,6 +295,15 @@ async function prompt($, { text }) {
   return { op: 'prompt', outcome: 'submitted' };
 }
 
+// Connector-authored notice that starts an idle turn. The UserPromptSubmit hook carries the
+// attributed inbox; unlike an owner `prompt`, this is not stored as the person's words.
+export const wakePrompt = (text) => ({ text, asUser: false });
+async function wake($, { text }) {
+  const submitted = await $.prompt.submit(wakePrompt(text));
+  if (submitted.drop !== undefined) return { op: 'wake', outcome: 'refused', reason: submitted.drop || 'Claude Code dropped the wake notice' };
+  return { op: 'wake', outcome: 'submitted' };
+}
+
 // The owner's words for the turn that is running. Claude Code takes a person's prompt only between
 // turns (a prompt submitted from a `tool.call` hook is refused, and one submitted outside a hook
 // waits for the turn to end), so they join as this plugin's note: after the turn's next tool call,
@@ -383,6 +392,30 @@ async function switchModel($, { model, effort }) {
 // fork reads the session's transcript only between two answers that agree it is idle.
 async function state($) {
   return { op: 'state', running: turnId !== undefined, turns, session: await $.session.id() };
+}
+
+async function skills($, { reload }) {
+  if (reload) {
+    const { state } = await $.session.info();
+    if (turnId !== undefined || state?.status !== 'idle') return { op: 'error', reason: 'Claude Code is not idle.' };
+    const commands = await $.command.list();
+    if (commands.filter(c => c.name === 'reload-plugins').map(c => c.source).join(',') !== 'builtin')
+      return { op: 'error', reason: 'Claude Code does not offer its own reload command.' };
+    const result = await $.command.run({ command: 'reload-plugins' });
+    if (!result?.text?.startsWith('Reloaded:')) return { op: 'error', reason: 'Claude Code did not confirm plugin reload. Restart the agent to use the new list.' };
+  }
+  const commands = await $.command.list();
+  const plugins = (await $.state.get({ plugin: 'engine', key: 'plugins' })).value;
+  if (!Array.isArray(plugins)) return { op: 'error', reason: 'Claude Code did not report the loaded plugins.' };
+  const sources = new Set(['plugin', 'user', 'project', 'local']);
+  const rows = commands.filter(({ name, source }) => NAME.test(name) && sources.has(source));
+  if (rows.length > MAX_COMMANDS) return { op: 'error', reason: 'Claude Code listed too many commands to confirm the skill list.' };
+  const scopes = new Map();
+  for (const p of plugins) if (p.state === 'enabled') scopes.set(p.name, [...(scopes.get(p.name) ?? []), p.scope]);
+  return { op: 'skills', skills: rows.map(({ name, source, plugin }) => {
+    const from = scopes.get(plugin) ?? [];
+    return { name, source, ...(from.includes('session') && NAME.test(plugin) ? from.length === 1 ? { plugin } : { ambiguous: true } : {}) };
+  }) };
 }
 
 // The settings sources an interactive session reads, as Claude Code's own control reply names them.
@@ -530,11 +563,13 @@ async function answerFor($, request) {
     if (request.op === 'run') return await run($, request);
     if (request.op === 'interrupt') return await interrupt($, request);
     if (request.op === 'prompt') return await prompt($, request);
+    if (request.op === 'wake') return await wake($, request);
     if (request.op === 'steer') return await steer($, request);
     if (request.op === 'settle') return await settle($, request);
     if (request.op === 'usage') return await usage($);
     if (request.op === 'model') return await switchModel($, request);
     if (request.op === 'state') return await state($);
+    if (request.op === 'skills') return await skills($, request);
     return { op: 'error', reason: `unknown request op ${JSON.stringify(request.op)}` };
   } catch (error) {
     return { op: 'error', reason: messageOf(error) };

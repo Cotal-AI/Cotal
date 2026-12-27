@@ -110,6 +110,7 @@ const navigation = [
     ]),
     group('Configuration', [
       page('docs/agent-files.mdx'),
+      page('docs/skills-and-operating-models.mdx'),
       page('docs/manifest.mdx'),
       page('docs/channels-and-permissions.mdx'),
       page('docs/config.mdx'),

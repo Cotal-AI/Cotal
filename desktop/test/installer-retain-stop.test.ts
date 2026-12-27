@@ -186,6 +186,7 @@ test('s12 guard: with no live seats, a program running from the installation kee
   assert.equal(run.result?.code, 21);
   assert.equal(run.result?.outcome, 'refused');
   assert.match(String(run.result?.message), /^Close programs using this installation before retrying: node\.exe \(999\)\. No files were replaced\./);
+  assert.deepEqual(run.result?.blocking, [{ kind: 'program', name: 'node.exe', pid: 999, birth: 'b999' }], 'the app can tell when it has closed');
   assert.deepEqual(run.requests.map(r => r.op), ['status', 'managers-prepare-restart', 'managers-abort-restart']);
 });
 

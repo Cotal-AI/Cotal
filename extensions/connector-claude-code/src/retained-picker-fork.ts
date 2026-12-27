@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, ope
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly, type LaunchOpts } from "@cotal-ai/core";
-import { claudeLocalStore, isClaudeSessionId, MAX_CLAUDE_FORK_BYTES, ownsClaudeProject } from "./saved-session-record.js";
+import { claudeLocalStore, claudeProjectGap, ClaudeProjectRefused, isClaudeSessionId, launchFolderRule, MAX_CLAUDE_FORK_BYTES, openClaudeProject } from "./saved-session-record.js";
 
 const RETAINED_REF = /^cfr1_[A-Za-z0-9_-]{24}$/;
 const MARKER_FILE = /^\.cotal-cfr1_[A-Za-z0-9_-]{24}\.json$/;
@@ -57,9 +57,10 @@ function withProject<T>(opts: LaunchOpts, env: NodeJS.ProcessEnv,
   if (!cwd || realpathSync(cwd) !== cwd) throw new Error("noncanonical directory");
   const store = claudeLocalStore(cwd, env);
   if (!store?.initialized) throw new Error("missing Claude project store");
-  const fd = openSync(store.project, READ_FLAGS | constants.O_DIRECTORY);
+  const fd = openClaudeProject(store.project);
   try {
-    if (!ownsClaudeProject(fstatSync(fd, { bigint: true }))) throw new Error("unowned Claude project store");
+    const gap = claudeProjectGap(fd, launchFolderRule(opts.folderWriterGap));
+    if (gap !== undefined) throw new ClaudeProjectRefused(gap);
     const pinned = `/proc/self/fd/${fd}`;
     const assertCurrent = () => {
       if (realpathSync(pinned) !== store.project || realpathSync(cwd) !== cwd || claudeLocalStore(cwd, env)?.identity !== store.identity)
@@ -111,7 +112,8 @@ export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv,
         throw error;
       }
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof ClaudeProjectRefused) throw error;
     throw new Error("Claude could not retain the approved saved-session fork; list the saved sessions again.");
   }
 }
@@ -132,7 +134,8 @@ export function reopenClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv)
       assertCurrent();
       return join(project, name);
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof ClaudeProjectRefused) throw error;
     throw new Error(RETAINED_CHANGED);
   }
 }
@@ -169,8 +172,11 @@ export function assertRetainedForkKept(opts: LaunchOpts, env: NodeJS.ProcessEnv,
       assertCurrent();
     });
   } catch (error) {
-    // A project folder that cannot be pinned is refused by the continue check, by name.
-    if (!inProject) return;
+    if (error instanceof ClaudeProjectRefused) throw error;
+    // The continue check took this folder a moment ago, so one that cannot be pinned now has changed since.
+    // Two go on, as their records cannot be found by name: a folder this account may search but not list,
+    // and a system without /proc.
+    if (!inProject && ["EACCES", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
     if (retained) throw new Error(RETAINED_CHANGED);
     throw new Error(`Claude could not read the retained fork records of this folder: ${(error as Error).message}`);
   }

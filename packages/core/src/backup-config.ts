@@ -306,8 +306,8 @@ export function canonicalBackupStreamConfig(
   if (target === "plugin-history") return { ...baseConfig(stream, [pluginChannelFilter(space)]), ...limits };
   if (stream === displayLabelStream(space)) return displayLabelStreamConfig(space);
   if (stream === wfjStreamName(space)) return baseConfig(stream, [`${p}.wfj.*`]);
-  // The records and admission stores are KV buckets hardened after creation, as their own
-  // definitions say.
+  // The records and admission stores are KV buckets created with the protections their own
+  // definitions name.
   if (stream === recordsKvStreamName(space))
     return { ...kvStoreConfig(stream, recordsBucket(space)), allow_direct: true, ...endpointAuthorityStoreDefinitions(space).records.hardenAfterCreate };
   if (stream === `KV_${admissionBucket(space)}`)

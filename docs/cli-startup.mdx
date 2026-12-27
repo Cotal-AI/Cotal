@@ -189,7 +189,7 @@ cotal ext seed [--repair|--reset|--force]
 | Command | Usage | Description |
 |---|---|---|
 | `update` | `cotal update [--self [--stop-agents]] [--space <s>]` | Reconcile first-party extensions and check for a coherent `cotal-ai` upgrade. |
-| `doctor` | `cotal doctor auth [--fix] [--space <s>]` | Check local credential expiry and health. `--fix` requests guarded daemon repair. |
+| `doctor` | `cotal doctor [auth [--fix]] [--space <s>]` | Check local credential expiry and health. `auth --fix` requests guarded daemon repair. |
 | `telemetry` | `cotal telemetry [off\|minimal\|regular]` | Show or change anonymous CLI telemetry level. |
 | `completion` | `cotal completion [script <shell> \| install \| uninstall]` | Print or install shell completion scripts for `bash`, `zsh`, `fish`, or `powershell`. |
 | `version` | `cotal version` | Print the CLI version and each installed extension version. |

@@ -61,9 +61,10 @@ try {
     assert(existsSync(join(cppwinrt, "winrt", "base.h")), `C++/WinRT headers not found at ${cppwinrt}`);
     const compile = ["/nologo", "/c", "/O2", "/MT", "/W4", "/WX"];
     execFileSync("cl.exe", [...compile, "/std:c11", `/I${include}`, `/Fo${join(buildDir, "creation.obj")}`, join(root, "native/win32-process.c")], { cwd: buildDir, stdio: "inherit" });
+    execFileSync("cl.exe", [...compile, "/std:c11", `/I${include}`, `/Fo${join(buildDir, "work-job.obj")}`, join(root, "native/win32-work-job.c")], { cwd: buildDir, stdio: "inherit" });
     execFileSync("cl.exe", [...compile, "/std:c++20", "/EHsc", "/permissive-", "/external:anglebrackets", "/external:W0", `/I${cppwinrt}`,
       `/Fo${join(buildDir, "system-id.obj")}`, join(root, "native/win32-system-id.cpp")], { cwd: buildDir, stdio: "inherit" });
-    execFileSync("link.exe", ["/nologo", "/DLL", "/Brepro", `/OUT:${output}`, join(buildDir, "creation.obj"), join(buildDir, "system-id.obj"),
+    execFileSync("link.exe", ["/nologo", "/DLL", "/Brepro", `/OUT:${output}`, join(buildDir, "creation.obj"), join(buildDir, "system-id.obj"), join(buildDir, "work-job.obj"),
       library, "kernel32.lib", "advapi32.lib", "windowsapp.lib"], { cwd: buildDir, stdio: "inherit" });
     if (process.argv.includes("--test-controls")) {
       const testDir = join(root, "build/test", `win32-${arch}`);
@@ -77,7 +78,7 @@ try {
     // linker signs it ad hoc, as macOS requires of native code there.
     execFileSync("xcrun", ["clang", "-bundle", "-undefined", "dynamic_lookup", "-arch", arch === "x64" ? "x86_64" : "arm64",
       `-mmacosx-version-min=${darwinTarget}`, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
-      `-I${include}`, "-o", output, join(root, "native/darwin-process.c")], { cwd: buildDir, stdio: "inherit" });
+      `-I${include}`, "-o", output, ...["darwin-process.c", "darwin-coalition.c", "darwin-work-io.c"].map((file) => join(root, "native", file))], { cwd: buildDir, stdio: "inherit" });
   }
   const bytes = readFileSync(output);
   const tool = (args) => execFileSync("xcrun", args, { encoding: "utf8" }).trim();

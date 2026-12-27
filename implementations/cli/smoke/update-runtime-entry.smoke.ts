@@ -280,7 +280,7 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     closure = thirdPartyRoutes(repo, home, () => origin);
     // The seed installs the built-in connectors' own dependencies, so it reads this registry too, not the public one.
     const seeded = await success("ext", "seed");
-    assert.match(seeded.output, /built-in claude reconciled/);
+    assert.match(seeded.output, /7 built-ins reconciled/);
     await success("ext", "add", `${pkg}@latest`);
     await new Promise<void>(close => registry.close(() => close()));
     env.npm_config_offline = "true";
@@ -431,7 +431,7 @@ if (args[0] === 'mcp' && args[1] === 'add') {
   const packages = inventory.extensions.map(entry => entry.pkg);
   assert.ok(packages.includes(jcodePkg) && packages.indexOf(jcodePkg) < packages.indexOf(piPkg), packages.join(", "));
   rmSync(jcode(), { recursive: true });
-  rmSync(join(root(), "node_modules/@1jehuang/jcode-sdk"), { recursive: true });
+  rmSync(join(root(), "node_modules/semver"), { recursive: true });
   rmSync(pi(), { recursive: true });
   env.npm_config_cache = join(home, "empty-cache");
   const partial = await update();

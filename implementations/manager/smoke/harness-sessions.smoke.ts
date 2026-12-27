@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 66 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 68 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -25,7 +25,7 @@ const assert: typeof import("node:assert/strict") = (await import("node:assert/s
 const { createServer } = await import("node:http");
 const { createRequire } = await import("node:module");
 const { createHash } = await import("node:crypto");
-const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
+const { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
 const { join, resolve } = await import("node:path");
 const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
 const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor } = core;
@@ -65,6 +65,10 @@ writeFileSync(join(a.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${ori
 const root = join(fx.dir, "participant"), controlRoot = join(fx.dir, "control"), otherRoot = join(fx.dir, "other-participant");
 const project = join(fx.dir, "project"), elsewhere = join(fx.dir, "elsewhere"), store = join(fx.dir, "native-store");
 for (const dir of [join(root, ".cotal", "agents"), controlRoot, join(otherRoot, ".cotal", "agents"), project, elsewhere, store]) mkdirSync(dir, { recursive: true });
+const openToAll = join(fx.dir, "open-to-all");
+mkdirSync(openToAll);
+chmodSync(openToAll, 0o777);
+chmodSync(project, 0o755);
 const cwd = realpathSync(project);
 const claudeFork = "claude_fork", claudeFresh = "claude_fresh";
 const hermesFork = "hermes_saved_fork";
@@ -133,11 +137,14 @@ const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "se
 const savedListing = (dir: string) => ({ supported: true as const, store: storeId, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt, revision }) => ({ id, title, updatedAt, revision, state: "saved" as const })) });
 // It cannot read its store at launch, so the Manager hands it the captured bytes.
 let captureFailure = false;
-const captures: { id: string; store: string; revision: string; cwd: string }[] = [];
+const captures: { id: string; store: string; revision: string; cwd: string; folderRule: (string | undefined)[] }[] = [];
 const approvedLaunches: { resume?: string; snapshot?: string; store?: string; fromHandle?: true }[] = [];
 const approvedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-approved", requires: ["node"], supportsSnapshotFork: true,
-  sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir }) => {
-    captures.push({ id, store, revision, cwd: dir });
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir, folderWriterGap }) => {
+    captures.push({ id, store, revision, cwd: dir, folderRule: [project, openToAll].map((folder) => {
+      const fd = openSync(folder, "r");
+      try { return folderWriterGap?.(fd); } finally { closeSync(fd); }
+    }) });
     if (captureFailure) throw new Error("fixture capture refusal");
     return new TextEncoder().encode(`snapshot of ${id} at ${revision}`);
   } },
@@ -149,11 +156,11 @@ const closedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name
   sessions: { list: async ({ cwd: dir }) => savedListing(dir) }, buildLaunch: (o) => childLaunch(o) };
 const namedSource: import("@cotal-ai/core").Connector = {
   ...approvedOnly, name: "sessions-named", supportsResume: true,
-  sessions: { ...approvedOnly.sessions!, async captureResume({ id, cwd: dir }) {
+  sessions: { ...approvedOnly.sessions!, async captureResume({ id, cwd: dir, folderWriterGap }) {
     const listing = savedListing(dir);
     const row = listing.sessions.find(s => s.id === id);
     if (!row) throw new Error("missing fixture source in private store");
-    const snapshot = await approvedOnly.sessions!.capture!({ id, cwd: dir, store: listing.store, revision: row.revision });
+    const snapshot = await approvedOnly.sessions!.capture!({ id, cwd: dir, folderWriterGap, store: listing.store, revision: row.revision });
     return { cwd: dir, store: listing.store, revision: row.revision, snapshot };
   } },
 };
@@ -261,8 +268,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 66 under manager.sessions.read",
-    managerClusterDocument().revision === 66 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 68 under manager.sessions.read",
+    managerClusterDocument().revision === 68 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -413,8 +420,8 @@ try {
   };
   const capturedFork = await call(launcher, "spawn", { name: "capturer", cwd: project, events: false, resume: (await capturedRows())[0]?.handle ?? missing }, 60000);
   const capturedLaunch = approvedLaunches.at(-1);
-  cell("capture: redeeming a handle captures the listed row at its store and revision and hands the bytes to the launch",
-    capturedFork.kind === "answered" && JSON.stringify(captures.at(-1)) === JSON.stringify({ id: "native-session-alpha", store: storeId, revision: "rev-1", cwd }) &&
+  cell("capture: redeeming a handle captures the listed row at its store and revision, with the Manager's folder rule, and hands the bytes to the launch",
+    capturedFork.kind === "answered" && JSON.stringify(captures.at(-1)) === JSON.stringify({ id: "native-session-alpha", store: storeId, revision: "rev-1", cwd, folderRule: [undefined, "is writable by every local account"] }) &&
     capturedLaunch?.resume === "native-session-alpha" && capturedLaunch.store === storeId && capturedLaunch.snapshot === "snapshot of native-session-alpha at rev-1",
     { capturedFork, captures: captures.at(-1), capturedLaunch });
   const capturedSeat = await call(launcher, "inspect", { name: "capturer" });
@@ -521,11 +528,21 @@ try {
     const c = current.get(name);
     // `run-status` gained an optional `outline` request field and the reply fields it asks for.
     return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation" || name === "run-status")
-      || (c.outputDigest !== d.output) !== (name === "status" || name === "run-status" || name === "show-persona") || c.capability !== d.capability;
+      || (c.outputDigest !== d.output) !== (name === "status" || name === "ps" || name === "inspect" || name === "run-status" || name === "show-persona") || c.capability !== d.capability;
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
-  cell("old clients: only the preservation and run-status inputs and the status, run-status and show-persona outputs change, and new commands are additive",
-    drifted.length === 0 && added.join(",") === "agent-apps,harness-sessions,set-limits", { drifted, added });
+  cell("old clients: only the preservation and run-status inputs and the status, ps, inspect, run-status and show-persona outputs change, and new commands are additive",
+    drifted.length === 0 && added.join(",") === "agent-apps,harness-sessions,set-limits,sleep,wake", { drifted, added });
+  const shippedR67 = {
+    ps: "sha256:a21067b1c73eeb5993406580b6c63dfdaec322cec194f673dfc6ed32e3454fe1",
+    inspect: "sha256:c8b1d108756dd6072ded85a86cfa3a77758bf828ceef65b63e8d27cbf90aa153",
+  } as const;
+  const ps68 = current.get("ps")?.outputDigest;
+  const inspect68 = current.get("inspect")?.outputDigest;
+  cell("revision 68 changes the closed ps and inspect row outputs from revision 67",
+    managerClusterDocument().revision === 68 && typeof ps68 === "string" && typeof inspect68 === "string" &&
+      ps68 !== shippedR67.ps && inspect68 !== shippedR67.inspect,
+    { revision: managerClusterDocument().revision, shippedR67, current: { ps: ps68, inspect: inspect68 } });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });
@@ -535,8 +552,8 @@ try {
   if (nativeClaude) {
     const fixture = nativeClaude;
     const requests = fixture.requestCount();
-    const unsafe = await fixture.withGroupWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
-    cell("Claude owner: a group-writable project does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
+    const unsafe = await fixture.withWorldWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
+    cell("Claude owner: a project every account can write does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
     const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
     const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
     const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];

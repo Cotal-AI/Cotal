@@ -3,6 +3,7 @@ import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rej
 import { SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace";
 import type { ManagedAgent, FreeSlotCause, StartAgentOpts } from "./manager.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
+import { saysExited, type AgentHandle } from "./runtime/index.js";
 import type { AttachEndReason } from "./session/index.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -30,6 +31,7 @@ const FREE_SLOT_ATTACH_END: Record<Exclude<FreeSlotCause, FreeSlotStopCause>, At
   "pi-recovery-failed": "target-despawn",
   "supervise-recovery-failed": "target-despawn",
   "session-bind-failed": "target-despawn",
+  "idle-wake-unavailable": "target-despawn",
   "resume-session-rebind-failed": "target-despawn",
   "carried-fork-refused": "target-despawn",
   "resume-custody-unrecorded": "target-despawn",
@@ -60,6 +62,7 @@ export interface NamesCapacityDeps {
   endSessionsForTarget(name: string, lifecycleUid: string, reason: AttachEndReason): void;
   logSeatReaped: (agent: ManagedAgent, cause: FreeSlotCause) => void;
   recordContinuityAtStop: (agent: ManagedAgent, boundary: string) => void;
+  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle) => boolean;
   releasedSeatPending: (agent: ManagedAgent) => boolean;
   dropSeatRecord: (agent: ManagedAgent) => void;
   failSeatTurns: (name: string, lifecycleUid: string) => void;
@@ -86,6 +89,7 @@ export function namesCapacityDeps(m: Manager): NamesCapacityDeps {
     endSessionsForTarget: (...args) => { m["servePlane"].sessionPlane?.endForTarget(...args); },
     logSeatReaped: (...args) => m["logSeatReaped"](...args),
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
+    recordPendingRetirement: (...args) => m["retirement"].pending.record(...args),
     releasedSeatPending: (...args) => m["releasedSeatPending"](...args),
     dropSeatRecord: (...args) => m["dropSeatRecord"](...args),
     failSeatTurns: (...args) => m["failSeatTurns"](...args),
@@ -210,10 +214,17 @@ export class NamesCapacity {
     this.deps.removeAgent(a.name);
     this.deps.recordContinuityAtStop(a, "stop");
     if (a.restart?.sessionStatePath) rmSync(a.restart.sessionStatePath, { force: true });
-    // A released seat's record is the next manager's only pointer to it. It stays until the
-    // retirement is confirmed. Dropping it here let a refused retirement leave the lifecycle active
-    // with nothing left for that manager to adopt.
-    if (!this.deps.releasedSeatPending(a)) this.deps.dropSeatRecord(a);
+    // The departed agent's own custody reference rides the teardown: the exit that freed this slot
+    // is usually the seat ending, but a stop that could not prove the process gone leaves one the
+    // terminal must still address before it frees the alias.
+    const target = this.parts.seatStop.teardownTarget(a);
+    const tearsDown = !a.suppressCleanup && (this.deps.maintenanceActive() || acceptedBeforeFence);
+    // The retirement is written down before the seat's record goes, and then it is what the next manager
+    // finds. Where none is written down, a released seat's record is that manager's only pointer to it, so
+    // it stays until the retirement is confirmed. Dropping it here let a refused retirement leave the
+    // lifecycle active with nothing left for that manager to adopt.
+    const mayGo = !tearsDown || this.deps.recordPendingRetirement(target, saysExited(a.handle), a.handle);
+    if (mayGo && !this.deps.releasedSeatPending(a)) this.deps.dropSeatRecord(a);
     if (a.seatHome) {
       try {
         rmSync(a.seatHome, { recursive: true, force: true, maxRetries: 3 });
@@ -231,10 +242,6 @@ export class NamesCapacity {
     // and no successor may answer for it; the terminal is still the deadline's, not a new reason.
     this.deps.failSeatTurns(a.name, a.lifecycleUid);
     if (floor && Date.now() - a.startedAt < MIN_LIFETIME) this.cooling.push(a.startedAt + MIN_LIFETIME);
-    // The departed agent's own custody reference rides the teardown: the exit that freed this slot
-    // is usually the seat ending, but a stop that could not prove the process gone leaves one the
-    // terminal must still address before it frees the alias.
-    const target = this.parts.seatStop.teardownTarget(a);
     // On a USER mesh the name is RESERVED PENDING RETIREMENT - despawn started this
     // lifecycle's FULL teardown (footprint + standing-authority revoke + the auth-side retirement),
     // and the alias frees only when all of it completes (not the retirement alone). The detached
@@ -255,9 +262,10 @@ export class NamesCapacity {
     }
     // Auth mode: tear down the departed agent's minted broker footprint + creds file (#159 B2). The
     // process is already gone, so this must never block the slot free or throw into the caller - it runs
-    // detached, and a failure is logged loudly (never swallowed), not retried. The `agents` guard above
-    // makes this fire exactly once per agent across every free path (despawn / self-stop / reap / exit).
-    if (!a.suppressCleanup && (this.deps.maintenanceActive() || acceptedBeforeFence)) {
+    // detached, and a failure is logged loudly (never swallowed). On a user mesh the pending retirement
+    // written above is what tries it again. The `agents` guard above makes this fire exactly once per
+    // agent across every free path (despawn / self-stop / reap / exit).
+    if (tearsDown) {
       // An inline seat's snapshot goes with the seat on every mesh. An open mesh runs no teardown
       // below, and a preservation cut suppresses this, so a resumed seat still finds its snapshot.
       // Settled means the file is gone or the seat never had one. A removal that failed is left to

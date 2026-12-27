@@ -612,6 +612,54 @@ try {
     }
   }
 
+  console.log("O. a scan whose connection breaks after the broker sent the rows is refused, and the next one is whole");
+  {
+    // The relay lets one row of a scan through, loses the others and breaks the connection a moment later.
+    let armed = false, fired = 0, connections = 0;
+    const relay = createServer((client) => {
+      connections++;
+      const upstream = connectTcp(PORT, "127.0.0.1");
+      let held: Buffer = Buffer.alloc(0), rows = 0, losing = false;
+      client.on("data", (chunk) => upstream.write(chunk)).on("error", () => upstream.destroy()).on("close", () => upstream.destroy());
+      upstream.on("error", () => client.destroy()).on("close", () => client.destroy()).on("data", (chunk: Buffer) => {
+        held = Buffer.concat([held, chunk]);
+        for (let eol = held.indexOf("\r\n"); eol >= 0; eol = held.indexOf("\r\n")) {
+          const line = held.subarray(0, eol).toString("latin1"), message = /^H?MSG /.test(line);
+          const whole = eol + 2 + (message ? Number(line.split(" ").at(-1)) + 2 : 0);
+          if (held.length < whole) return;
+          const row = message && line.includes("$JS.ACK.");
+          if (armed && row && ++rows === 2) {
+            armed = false; fired++; losing = true;
+            setTimeout(() => { client.destroy(); upstream.destroy(); }, 400);
+          }
+          if (!(losing && row)) client.write(held.subarray(0, whole));
+          held = held.subarray(whole);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = await connect({ servers: `nats://127.0.0.1:${(relay.address() as AddressInfo).port}`, user: "auth", pass: "pw", reconnectTimeWait: 100, maxReconnectAttempts: -1 });
+    try {
+      const scanner = makeLedgerScannerOverConnection(relayed, SPACE);
+      // The broker's own list of the family's subjects, each with its last revision, is what a whole scan has to return.
+      const prefix = `$KV.${epAuthBucket(SPACE)}.`, jsm = await jetstreamManager(nc), stream = `KV_${epAuthBucket(SPACE)}`;
+      const { state } = await jsm.streams.info(stream, { subjects_filter: `${prefix}cred.>` });
+      const kept = await Promise.all(Object.keys(state.subjects ?? {}).map(async (subject) => `${subject} ${(await jsm.streams.getMessage(stream, { last_by_subj: subject }))?.seq}`));
+      const scan = async () => (await scanner.scanCredentialRoots()).map(({ key, seq }) => `${prefix}${key} ${seq}`).sort().join("\n");
+      const rows = kept.sort().join("\n");
+      c("control: over a whole link a scan returns the broker's rows, of which there are several", kept.length >= 3 && await scan() === rows, kept.length);
+      armed = true;
+      const refusal = await scan().then(() => "no throw", (e: unknown) => e instanceof EpEnvelopeError ? `${e.code}: ${e.message}` : String(e));
+      c("the scan that lost rows is refused because of them", /^unavailable: .*lost rows the broker had sent/.test(refusal), refusal);
+      c("control: the connection broke once, after the first row", fired === 1 && connections === 2, { fired, connections });
+      const again = await scan();
+      c("the next scan over the same connection returns the broker's rows", again === rows, { again, rows });
+    } finally {
+      await relayed.close();
+      relay.close();
+    }
+  }
+
   await nc.drain().catch(() => {});
 } catch (e) {
   fail++;

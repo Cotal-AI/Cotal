@@ -12,7 +12,7 @@
  * Run: pnpm smoke:manager-supervise-restart   (needs nats-server + node on PATH)
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +23,7 @@ import {
   type Connector, type EpCaller, type IssuedCaller, type LaunchOpts, type LaunchSpec,
 } from "@cotal-ai/core";
 import {
-  authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, recordMesh, removeMesh, resolveSkillStacks, userAuthStateDir, workspaceSecretStore,
+  authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, recordMesh, removeMesh, changeSeatSkills, userAuthStateDir, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { childlessRuntime } from "./_childless-runtime.js";
@@ -191,11 +191,9 @@ try {
 
   // What the manager keeps once the seat's own presence marks an owner's `set-model` switch.
   if (row) Object.assign(row.launch, { model: "switched-model", variant: "high" });
-  // A recorded bundle root that no longer exists: the restart must resolve the name again, not reuse it.
-  const shippedStacks = resolveSkillStacks("supervise-stub", ["coding"]);
-  const recordedStacks = row?.restart?.opts.stacks;
-  if (row?.restart && recordedStacks)
-    row.restart.opts = { ...row.restart.opts, stacks: recordedStacks.map((stack) => ({ ...stack, root: join(workspaceRoot, "no-such-bundle") })) };
+  const launchSkills = row?.restart?.opts.skills;
+  const removed = launchSkills?.dir && changeSeatSkills(launchSkills.dir, launchSkills.view.revision, { remove: [{ package: "coding" }] });
+  c("the coding package is switched off while the process runs", !!removed && removed.ok);
   if (typeof firstPid === "number") {
     try { process.kill(firstPid, "SIGKILL"); } catch (e) { c("SIGKILL the live pid", false, e); }
   }
@@ -210,11 +208,9 @@ try {
   c("the replacement process has a different pid", typeof after?.handle.pid === "number" && after.handle.pid !== firstPid, { firstPid, next: after?.handle.pid });
   c("a restart launches on the model and variant the seat was switched to, not its launch model",
     spawnedOpts[1]?.model === "switched-model" && spawnedOpts[1]?.variant === "high", { model: spawnedOpts[1]?.model, variant: spawnedOpts[1]?.variant });
-  c("the first launch carries the persona's resolved skill stack",
-    JSON.stringify(spawnedOpts[0]?.stacks) === JSON.stringify(shippedStacks) && JSON.stringify(recordedStacks) === JSON.stringify(shippedStacks),
-    { launched: spawnedOpts[0]?.stacks, recorded: recordedStacks });
-  c("a restart resolves the recorded stack name again and does not reuse the recorded root",
-    JSON.stringify(spawnedOpts[1]?.stacks) === JSON.stringify(shippedStacks), spawnedOpts[1]?.stacks);
+  c("the first launch carries all 17 coding skills", spawnedOpts[0]?.skills?.view.skills.length === 17, spawnedOpts[0]?.skills);
+  c("a restart uses the changed selection for the same lifecycle",
+    spawnedOpts[1]?.skills?.dir === launchSkills?.dir && spawnedOpts[1]?.skills?.view.skills.length === 0, spawnedOpts[1]?.skills);
   c("a restart never replays fork source or initial prompt",
     spawnedOpts.length >= 2 && spawnedOpts[1]?.resume === undefined && spawnedOpts[1]?.prompt === undefined, spawnedOpts[1]);
   c("a pending turn is not stamped dead across a restart", pendingOf(manager) !== undefined && pendingOf(manager)?.seatDiedAt === undefined, pendingOf(manager));
@@ -247,6 +243,7 @@ try {
   }
   await waitFor(() => !M.agents.has("seat"), "spent budget");
   c("spending the restart budget starts no further replacement", spawnedOpts.length === launchesBeforeSpend, spawnedOpts.length);
+  c("retiring the agent removes its skill list", launchSkills?.dir !== undefined && !existsSync(launchSkills.dir));
   c("a spent supervise budget retires the seat", !M.agents.has("seat"));
 
   writeFileSync(join(workspaceRoot, ".cotal", "agents", "fail.md"), "---\nname: fail\n---\n");
@@ -373,7 +370,7 @@ try {
   else process.env.COTAL_HOME = prevHome;
 }
 
-const EXPECTED = 37;
+const EXPECTED = 39;
 const ran = ok + fail;
 console.log(`supervise restart smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED) {

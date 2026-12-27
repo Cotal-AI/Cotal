@@ -45,6 +45,7 @@ export interface LaunchSeatOpts {
    *  wrapper that execs the custodian hands it the same environment. Omitted, the custodian is
    *  spawned directly, as before. */
   wrapper?: { program: string; args: readonly string[]; env?: Readonly<Record<string, string>> };
+  workScope?: import("./work-scope.js").WorkScopeRunner;
 }
 
 /** The wrapper as given, or a refusal naming what is wrong with it. Nothing is resolved or rewritten. */
@@ -230,6 +231,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
     confirmBefore: opts.spec.confirmBefore,
     confirmReady: opts.spec.confirmReady,
     confirmBlockers: opts.spec.confirmBlockers,
+    workScope: opts.workScope && { runner: opts.workScope, root: opts.root },
     ...(opts.spec.artifacts?.length ? { artifacts: opts.spec.artifacts, artifactRoot } : {}),
     run,
     ...assignment,

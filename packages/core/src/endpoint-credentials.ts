@@ -466,7 +466,7 @@ export class EndpointCredentials {
    *  reconnect the live connection onto an unproven cred. */
   async refreshCreds(initial = false): Promise<void> {
     try {
-      await this.fetchFreshCreds();
+      await this.runCredsTxn(() => this.fetchFreshCreds());
     } catch (e) {
       if (initial) throw e;
       this.emitRecoverable(new Error(`creds refresh failed (${e instanceof Error ? e.message : String(e)}) - retrying; this connection dies at its current JWT's expiry if renewal keeps failing`));

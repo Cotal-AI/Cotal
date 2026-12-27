@@ -21,7 +21,7 @@ import { loadManagerInstanceIdentity, userAuthStateDir } from "@cotal-ai/workspa
 import { calloutReplicaGrants, openAuthorityClient, openAuthorityClientInternal, type AuthorityClient, type AuthorityClientOpts, type AuthorityRenewalProbe } from "./authority-client.js";
 import { makeDeliveryAdminEvictor } from "./barrier-evict.js";
 import { calloutAuthority, managerGateReads, serveCallout } from "./callout-authority.js";
-import type { AuthCalloutLimits } from "./callout.js";
+import { flushDrainingCallout, type AuthCalloutLimits } from "./callout.js";
 import { chatConnectAuthority } from "./chat-session-authority.js";
 import { authConnectReaderGrants, openConnectReader, type ConnectReader } from "./connect-reader.js";
 import { openLifecycleRegistry, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
@@ -36,8 +36,8 @@ export interface CalloutLane {
   /** Settles with what this lane lost once it stops answering, by {@link close} or by a loss. It
    *  never rejects: a holder distinguishes the two by whether it asked for the close. */
   readonly lost: Promise<string>;
-  /** Stop answering and release every connection, the callout connection first so the broker routes
-   *  this space around the lane before its authority reads go. Safe to call more than once. */
+  /** Withdraw from the queue, drain accepted connects within the stop budget, and close.
+   * Safe to call more than once. */
   close(): Promise<void>;
 }
 
@@ -122,8 +122,11 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
   let stopping = false;
   let settle!: (what: string) => void;
   const lost = new Promise<string>((resolve) => { settle = resolve; });
+  let markUnavailable!: () => void;
+  const unavailable = new Promise<void>(resolve => { markUnavailable = resolve; });
   const clients: AuthorityClient[] = [];
   let calloutNc: NatsConnection | undefined;
+  let calloutService: ReturnType<typeof serveCallout>;
   let stopSessionSweep: (() => Promise<void>) | undefined;
   let startupLoss: string | undefined;
   let serving = false;
@@ -138,13 +141,11 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
   // account, space and authority plane, private to this lane and never shared with another space's.
   const issuerSession = holdIssuerSession({ servers: server, space, auth: dataAccountAuth(space, dataAccount), tls: false, name: `cotal:auth-replica-issuer:${space}` });
   const closeAll = async (): Promise<void> => {
-    // The callout connection goes first: from then on the queue group routes around this lane.
     await calloutNc?.close().catch(() => {});
     await stopSessionSweep?.();
     await issuerSession.close();
     for (const client of clients) await client.close().catch(() => {});
   };
-  /** The one path off the answering state, for a loss and for a deliberate close alike. */
   const end = (what: string): void => {
     if (stopping) return;
     rejectProof?.(new Error("the connect-credential reader stopped before proving its bind"));
@@ -153,6 +154,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
       return;
     }
     stopping = true;
+    markUnavailable();
     void closeAll().then(() => settle(what));
   };
   try {
@@ -228,8 +230,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
       authenticator: nativeCredsAuthenticator(callout.calloutCreds),
       name: `cotal:auth-callout-replica:${space}`,
     });
-    // This space's signing material enters the request path here and nowhere else.
-    serveCallout(calloutNc as never, { space, dir, callout, dataAccount, issuer, hooks, beforeRelease: () => {
+    calloutService = serveCallout(calloutNc as never, { space, dir, callout, dataAccount, issuer, hooks, beforeRelease: () => {
       currentReader();
       if (!storesProved) throw new EpEnvelopeError("unavailable", "the callout stores are not currently bound and shape-proved");
     }, eventPayloadsWithheld: options.eventPayloadsWithheld, ...(options.limits !== undefined ? { limits: options.limits } : {}) });
@@ -248,15 +249,16 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
     await closeAll();
     throw e;
   }
-
   void calloutNc.closed().then(() => end("its broker connection"));
 
-  return {
-    space,
-    lost,
-    close: async () => {
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= (async () => {
+    if (!stopping) {
+      // Keep authority live while draining, but never let a long broker deadline hold shutdown.
+      await flushDrainingCallout(calloutService, calloutNc, unavailable, Math.min(options.limits?.authTimeoutMs ?? 2000, 2000), log, space);
       end("a deliberate close");
-      await lost;
-    },
-  };
+    }
+    await lost;
+  })();
+  return { space, lost, close };
 }

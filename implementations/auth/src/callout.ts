@@ -706,6 +706,24 @@ async function drainCalloutSubscription(sub: { drain?(): Promise<void> }, done: 
   await done;
 }
 
+/** Withdraw the subscription while its reply transport is live, up to the shutdown budget. */
+export async function flushDrainingCallout(
+  service: { drain(): Promise<void> }, connection: { flush(): Promise<void> }, unavailable: Promise<unknown>,
+  timeoutMs: number, log: (line: string) => void, space: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const flushed = await Promise.race([
+      service.drain().then(() => connection.flush()).then(() => true),
+      unavailable.then(() => false),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+    if (!flushed) log(`auth callout for ${space} stopped before its replies finished draining`);
+  } catch {
+    log(`auth callout for ${space} could not drain before close`);
+  } finally { clearTimeout(timer); }
+}
+
 function sendTimeoutDenial(
   c: Callout, outcome: "timeout" | "shed", extra: string,
   seal: (c: Callout, data: { error: string }) => Promise<Uint8Array>,

@@ -85,6 +85,9 @@ const agent = z.strictObject({
   identity,
   launch: z.strictObject({
     connector: label,
+    // Manager-recorded declaration of the exact connector build launched for this lifecycle.
+    // Absent on old records means unknown and must not authorize instance-only credentials.
+    staticManagerInstanceRoutes: z.literal(true).optional(),
     runtime: label,
     cwd: path,
     source,

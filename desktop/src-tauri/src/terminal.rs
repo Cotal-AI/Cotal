@@ -40,9 +40,49 @@ fn answers_in_time(file: &Path) -> bool {
     }
 }
 
+/// The last answer of a check that can be slow. A read gives it at once and asks again behind it, one check at a time.
+/// Only the first read waits, since there is no answer yet.
+#[cfg(any(target_os = "linux", test))]
+struct LastAnswer { answer: std::sync::Mutex<Option<bool>>, checking: std::sync::atomic::AtomicBool }
+
+#[cfg(any(target_os = "linux", test))]
+impl LastAnswer {
+    const fn new() -> Self {
+        Self { answer: std::sync::Mutex::new(None), checking: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<bool>> {
+        self.answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn read(&'static self, check: fn() -> bool) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut held = self.held();
+        let Some(last) = *held else {
+            let first = check();
+            *held = Some(first);
+            return first;
+        };
+        drop(held);
+        if !self.checking.swap(true, Ordering::AcqRel) {
+            let started = std::thread::Builder::new().spawn(move || {
+                let next = check();
+                *self.held() = Some(next);
+                self.checking.store(false, Ordering::Release);
+            });
+            // With no thread to ask on, the next read tries again.
+            if started.is_err() { self.checking.store(false, Ordering::Release); }
+        }
+        last
+    }
+}
+
 pub(crate) fn available() -> bool {
     #[cfg(target_os = "linux")]
-    { linux_terminal().is_some() }
+    {
+        static TERMINAL: LastAnswer = LastAnswer::new();
+        TERMINAL.read(|| linux_terminal().is_some())
+    }
     #[cfg(not(target_os = "linux"))]
     { cfg!(target_os = "macos") }
 }
@@ -143,12 +183,41 @@ mod tests {
         let path = std::env::var_os("PATH");
         std::env::set_var("PATH", format!("{}:/usr/bin:/bin", dir.display()));
         let started = Instant::now();
-        let found = available();
+        let found = linux_terminal().is_some();
         let elapsed = started.elapsed();
         match path { Some(path) => std::env::set_var("PATH", path), None => std::env::remove_var("PATH") }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(elapsed < Duration::from_secs(5), "the check took {elapsed:?}");
         assert!(!found, "a check that does not answer is not a terminal");
+    }
+
+    #[test]
+    fn a_slow_check_costs_only_the_first_read_and_runs_once_at_a_time() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+        static SLOW: LastAnswer = LastAnswer::new();
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FOUND: AtomicBool = AtomicBool::new(false);
+        fn check() -> bool {
+            CALLS.fetch_add(1, SeqCst);
+            std::thread::sleep(Duration::from_millis(600));
+            FOUND.load(SeqCst)
+        }
+        let first = Instant::now();
+        assert!(!SLOW.read(check));
+        assert!(first.elapsed() >= Duration::from_millis(600), "the first read has no answer to give, so it waits for one");
+        FOUND.store(true, SeqCst);
+        for _ in 0..5 {
+            let started = Instant::now();
+            assert!(!SLOW.read(check), "the last answer is given while the next check runs");
+            assert!(started.elapsed() < Duration::from_millis(300), "a later read took {:?}", started.elapsed());
+        }
+        assert!(CALLS.load(SeqCst) <= 2, "five reads during one check start no second one");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !SLOW.read(check) {
+            assert!(Instant::now() < deadline, "the new answer never arrived");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

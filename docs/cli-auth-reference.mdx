@@ -155,15 +155,17 @@ valid refuses `CONFLICT`, naming its expiry, and so does one that is not a nativ
 `--profile` still defaults to `agent`, so a replacement of an observer or admin credential needs
 `--profile observer` or `--profile admin`; a replacement with another profile than the one it
 replaced warns `REPLACED_PROFILE_CHANGED`. A replacement holds only the grants its persona file,
-`--identity` or grant flags name, not those of the agent credential it replaced. When both are
-agent-profile credentials, the old one names this space's account as issuer, and their ordinary
-grants differ, the receipt warns `REPLACED_GRANTS_CHANGED`, naming those channels and the
-`--allow-subscribe`, `--allow-publish` and
-`--role` flags that name the replaced ones. A standing credential with plugin-channel rows refuses
-replacement before its bytes change. With no standing credential under the label, `--replace`
-mints a new one and warns `NOTHING_REPLACED`. Exported files stay unchanged; the warning names
+`--identity` or grant flags name, not those of the agent credential it replaced. The receipt compares
+the two when both are agent credentials of this space's account. It warns `REPLACED_GRANTS_CHANGED`
+when their ordinary grants differ, naming those channels and the `--allow-subscribe`,
+`--allow-publish` and `--role` flags that name the replaced ones. The same warning names each deny
+row the old credential has and the replacement does not have, also with unchanged grants. A standing
+credential with plugin-channel rows refuses replacement before its bytes change. With no standing
+credential under the label, `--replace` mints a new one and warns `NOTHING_REPLACED`. Exported files stay unchanged; the warning names
 `doctor auth --space <space>` to inspect their state and the guidance for each file, and the
-space's root to run it in, since `doctor auth` reads the root it runs in.
+space's root to run it in, since `doctor auth` reads the root it runs in. The run
+gives these warnings once it has read the new file back and confirmed it. It still gives them when a
+later step fails, such as removing the old no-expiry record, and then ends partial.
 `--replace` takes no `--out`. To re-mint an existing export in place, omit `--replace` and pass
 the same file to `--out` and `--identity`. An exported file stays outside
 managed `.cotal` and workstation state. Its path, label, profile, public key and whether `--provision` ran, without the
@@ -349,7 +351,9 @@ grants against. When the trusted
 spaces immediately and lists them under `Your spaces`. If no space is already selected,
 login selects the personal space, or the only space. Several team spaces prompt in a terminal;
 otherwise use `cotal use <name>` to select one. An existing selection stays unchanged, and
-switching accounts does not select a replacement automatically. A
+switching accounts does not select a replacement automatically. When only the refresh of the spaces
+fails, login gives the reason, says that the sign-in was saved, and exits 4 (`OPERATION_PARTIAL`).
+`cotal sync` tries the refresh again without another approval. A
 space registered from elsewhere that has not granted your account refuses with those discovered
 spaces as its remedy, because only that space's operator can grant you. On the root that holds the
 space's grant ledger, the refusal names the operator's `cotal actor grant` command instead.
@@ -436,7 +440,9 @@ input that is not valid refuses the same way, naming each field and why: the act
 `artifacts-read`, `run`, `spawn`, `supervise`, `tags` and `role:<r>`. Nothing is written. A channel needs no creation, so a grant may name one
 that has no message or registry entry yet.
 You can grant `tags` to an agent. A started agent can use it to add, set and remove one channel's display labels with its own credential when every start in its chain is an issued spawn up to a person's own signed-in session and each link holds `tags` and covers that channel. Agents cannot use it to list display labels in this release.
-`grant --full` includes all channels and scope `spawn,run,tags,role:default`, covering the shipped default persona, which does not itself include `tags`, and workflow runs where the mesh supports them. An explicit `--scope` still overrides that default, including `--scope ''`. Existing grants are unchanged until the operator grants them again. A
+`grant --full` includes all channels and scope `spawn,run,tags,role:default`, covering the shipped default persona, which does not itself include `tags`, and workflow runs where the mesh supports them.
+The default persona can also start with narrower channel lists when the starter has the required scope and the launcher can read the grant.
+An explicit `--scope` still overrides that default, including `--scope ''`. Existing grants are unchanged until the operator grants them again. A
 `grant` that leaves off `--scope`, `--allow-subscribe` or `--allow-publish` without `--full` is
 refused and writes nothing. A re-grant **replaces the whole row**, not the one field you name, so to add a capability spell
 every field out: the new scope plus the row's current read set, post set, role and label
@@ -470,24 +476,28 @@ and the grant does not expire. See [identity & auth](identity-authority.mdx).
 ## doctor [#doctor]
 
 ```bash
-cotal doctor auth [--space <space>] [--fix] [--json|--plain]
+cotal doctor [auth] [--space <space>] [--json|--plain]
+cotal doctor auth --fix [--space <space>] [--json|--plain]
 ```
+
+`cotal doctor` runs the same check as `cotal doctor auth`. `--fix` needs the word `auth`.
 
 This inspects the current root's local credential claims and recorded renewal state. It does not
 prove current broker authorization, daemon adoption, connected agents or task progress. The shared
 report keeps full credential paths and public issue/expiry metadata; JSON retains all diagnostic
-rows without JWTs, seeds, fingerprints or raw parser/renewal error bodies. JSON reports, including
-refusals, set `command` to `doctor auth`. On a root that holds several
-spaces, `--space` names one; it defaults to the sole space. An invalid `--space` value such as `.`
-refuses with `USAGE_INVALID` (exit 1) before reading local signing trust. Run `cotal space` to
-find the registered name. If a damaged registration prevents the diagnostic from determining the
-space's mode, it refuses with `SCHEMA_INVALID` (exit 1) with or without `--space`. The refusal
-names the file and provides a recovery step.
+rows without JWTs, seeds, fingerprints or raw parser/renewal error bodies. JSON reports set
+`command` to `doctor auth`. A refusal sets it to the command you typed, `doctor` or `doctor auth`.
+On a root that holds several spaces, `--space` names one; it defaults to the sole space. An invalid
+`--space` value such as `.` refuses with `USAGE_INVALID` (exit 1) before reading local signing
+trust. Run `cotal space` to find the registered name. If a damaged registration prevents the
+diagnostic from determining the space's mode, it refuses with `SCHEMA_INVALID` (exit 1) with or
+without `--space`. The refusal names the file and provides a recovery step.
 
 Without `--space`, a root with several
-spaces refuses with `TARGET_AMBIGUOUS` (exit 2) and names them. This includes multiple open spaces
-registered at the same root. With or without `--fix`, stay in that folder and pass `--space` with
-one of the listed names. The suggested command for an open space keeps `--json` or `--plain` and accepts names that start with a dash. In a folder whose root holds no space,
+spaces refuses with `TARGET_AMBIGUOUS` (exit 2) and names them. It counts the spaces whose signing
+trust the root holds and the open spaces registered at it. With or without `--fix`, stay in that folder and pass `--space` with
+one of the listed names. The suggested command keeps `--json` or `--plain`. Write a name that
+starts with a dash as `--space=<name>`. In a folder whose root holds no space,
 the report is partial (exit 4) and its next step is to run it in a space's root, which `cotal space`
 lists. If the diagnostic cannot establish the project's space and finds unreadable prepared records,
 it names those records and their recovery steps without assuming which folder they belong to.
@@ -525,8 +535,12 @@ changing permissions.
 
 ### Diagnosis limits
 
-Plain diagnosis starts no repair or connection. A required legacy credential or user-auth directory
+Plain diagnosis starts no repair. A required legacy credential or user-auth directory
 migration refuses instead of silently moving files or reading canonical absence as an empty scope.
+When the folder holds signing trust, the report also asks the recorded Managers of the spaces registered on
+this computer which seats their next stop ends, as
+[`cotal manager seats`](cli-agents-reference.mdx#seats) does. It connects to those spaces for that, and a Manager
+that does not answer or whose record is damaged is listed as unknown.
 A credential file that other accounts can open is a finding that names its mode, with `chmod 600`
 on the file as its repair. That includes the space's own store credentials, and the other files are
 still checked. Each file is also parsed the way `--creds` checks one, so a file the NATS
@@ -735,8 +749,8 @@ capability-gated loopback service. A remotely enrolled, already-granted agent in
 `--exchange-url <https://base>` in its launch argv: that arm sends `{owner, actor, actorToken}` to the
 pinned public exchange with no local capability, follows no redirects, and refuses every non-HTTPS
 URL because the actor token is the credential in the request body. Both arms send the request once more,
-unchanged and to the same address, when the first attempt gets no answer within 15 seconds or is
-answered 503 with a `Retry-After` of 1 to 10 whole seconds, which they wait out. The two attempts and
+unchanged and to the same address, when the first attempt gets no answer within 15 seconds, when nobody
+answers its connection, or when it is answered 503 with a `Retry-After` of 1 to 10 whole seconds, which they wait out. The two attempts and
 the pause between them take at most 28 seconds, and any other failure or answer is not retried. Because a seat execs it on every
 bearer refresh, it skips the connector-seed boot gate entirely: it reads one 0600 token file,
 exchanges it and prints the bearer without consulting or writing the operator-global seed store, so

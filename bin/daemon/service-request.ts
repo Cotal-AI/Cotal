@@ -1,13 +1,17 @@
 import { withIdpSessionDir } from "@cotal-ai/auth";
 import { findMesh, isDiskFull, isMeshRegistryError, meshFile, readMeshRegistry, spaceSegment } from "@cotal-ai/workspace";
 import { join } from "node:path";
+import { runningTimer } from "@cotal-ai/core";
 import type { createAccountComputer } from "./account.js";
-import type { createAccountReconciler } from "./account-reconcile.js";
+import { accountProviderKey, type createAccountReconciler } from "./account-reconcile.js";
 import { diskFullRefusal } from "./disk-state.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
+import { pause, unlessStopped } from "./cancelled.js";
 import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import type { createHostedManagers } from "./manager.js";
-import type { DaemonRequest, ServiceConnectionResult } from "./protocol.js";
+import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
+import { reviewAgentRows } from "./logout-computer.js";
+import type { DaemonRequest, HostedManager, ReviewedServiceDisconnect, ServiceConnectionResult, ServiceDisconnectReview } from "./protocol.js";
 import type { createServiceConnections } from "./service.js";
 
 type Request = Extract<DaemonRequest, { op: "service-connect" | "service-disconnect" | "service-status" }>;
@@ -20,7 +24,69 @@ type Dependencies = {
   observeDiskFull: ObserveWrite;
 };
 
-export async function serviceRequest({ op, space }: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {
+export async function serviceDisconnectReview(space: string, managers: Dependencies["managers"], reconciler: Dependencies["reconciler"]): Promise<ServiceDisconnectReview> {
+  const { custody } = reconciler.disconnectCustody(space);
+  let timer: ReturnType<typeof runningTimer> | undefined;
+  const unavailable = new Promise<null>(resolve => { timer = runningTimer(1500, () => resolve(null)); });
+  try {
+    const agents = await Promise.race([reviewAgentRows([space], managers).then(rows => rows[0]?.agents ?? null, () => null), unavailable]);
+    return { kind: "service-disconnect-review", space, agents, ...(custody === undefined ? {} : { custody }) };
+  } finally { timer?.clear(); }
+}
+
+export class ServiceDisconnectReviewRequired extends Error {
+  constructor(readonly review: ServiceDisconnectReview, hadReview: boolean) {
+    super(hadReview ? "The running agents changed. Check the list again." : "Review which agents will stop before you remove this space. Nothing was stopped or removed.");
+  }
+}
+
+export class ServiceDisconnectAccountChanged extends Error {
+  constructor() { super("This space is no longer confirmed for the selected account. Nothing was stopped or removed. Check your spaces again."); }
+}
+
+function disconnectReviewMatches({ agents }: ServiceDisconnectReview, reviewed?: ReviewedServiceDisconnect): boolean {
+  if (!reviewed) return agents?.length === 0;
+  if (agents === null || reviewed.agents === null) return agents === reviewed.agents;
+  const ids = new Set(reviewed.agents);
+  return ids.size === agents.length && agents.every(agent => ids.has(agent.id));
+}
+
+/** How long a Cancel waits at the end for the space's removal here. */
+const REMOVED_HERE_MS = 2_000;
+
+/** Cancel of the request that turned this space on. It goes off again if that request is what turned it on in the account or on this computer,
+ *  nothing has changed it since and its agent host wasn't launched yet, so no agent runs there. Otherwise it stays on, and only the person
+ *  turns it off. What turns a space on or starts it waits for the queue too, so nothing comes between the account and the removal here. */
+export async function takeBackSpace(space: string, request: string, { home, managers, reconciler }: Pick<Dependencies, "home" | "managers" | "reconciler">): Promise<void> {
+  let turnedOff = () => {};
+  const off = new Promise<void>(resolve => { turnedOff = resolve; });
+  const removed = reconciler.switches.cancel(space, request, reconciler.serial, async takeBack => {
+    await managers.takeBack(space, takeBack);
+    turnedOff();
+    await withIdpSessionDir(home, () => managers.disconnect(space)).then(() => {}, () => {});
+  });
+  // What its removal here leaves behind, its own row says.
+  await Promise.race([removed, off.then(() => pause(REMOVED_HERE_MS))]);
+}
+
+/** Start the space's agent host when its turn in the queue comes. One that only waits for its next try has its place already: the queue can be
+ *  held for as long as another space takes to connect. Where what turned the space on was cancelled since, or the request that this start belongs
+ *  to, it starts nothing and says how the space stands. Where the Cancel leaves the space on, the account's next list starts it. */
+export function startInTurn<T>({ space, id }: { readonly space: string; readonly id: string }, admitted: (start: () => HostedManager | Promise<HostedManager>) => Promise<T>, { home, managers, reconciler }: Pick<Dependencies, "home" | "managers" | "reconciler">): Promise<T> {
+  const asked = reconciler.switches.signal(space, id);
+  const unlessCancelled = (start: () => Promise<HostedManager>) => admitted(async () => {
+    const cancelled = asked?.aborted ? asked : reconciler.switches.signal(space, id);
+    if (cancelled?.aborted) return managers.status(space);
+    try { return await unlessStopped(start(), cancelled); }
+    catch (error) { if (cancelled?.aborted) return managers.status(space); throw error; }
+  });
+  // The space can be turned off before this one is admitted. Then it starts nothing either.
+  if (managers.status(space).nextTryAt !== undefined) return unlessCancelled(async () => await managers.startWaiting(space) ?? managers.status(space));
+  return reconciler.serial(() => unlessCancelled(() => { clearCompletedLocalWithdrawal(home, space); return managers.start(space); }));
+}
+
+export async function serviceRequest(request: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {
+  const { op, space } = request;
   const notRegistered = {
     space, state: "not-registered" as const, message: `Space ${space} is not registered on this machine.`,
     remedy: missingSpaceRemedy(home),
@@ -31,25 +97,47 @@ export async function serviceRequest({ op, space }: Request, { home, services, m
       const entry = findMesh(space);
       if (!entry) return notRegistered;
       if (entry.mode !== "user") return { space, state: "unsupported", message: NON_USER_AUTH_MESSAGE, remedy: NON_USER_AUTH_REMEDY };
-      if (await account.intent(space, true)) return services.status(space);
+      // Where an account manages the space, it is turned on there first. The account connects the agent host only; the registration is connected below.
+      await account.intent(space, true);
     }
     // Disconnect retires local authority even when sign-in or the account host is gone.
     // The local removal revision fences account reconciliation until a fresh enable.
-    const disconnect = op === "service-disconnect" ? services.disconnect(space) : undefined;
+    const removing = request.op === "service-disconnect" ? request : undefined;
+    const review = removing && await serviceDisconnectReview(space, managers, reconciler);
+    if (removing && removing.provider === undefined && review && !disconnectReviewMatches(review, removing.reviewed)) {
+      throw new ServiceDisconnectReviewRequired(review, removing.reviewed !== undefined);
+    }
+    // Keep the existing early cancellation for unscoped removal. A scoped removal must first
+    // reach the head of the account queue and read custody again, after the agent review's awaits.
+    const disconnect = removing && removing.provider === undefined ? services.disconnect(space) : undefined;
     void disconnect?.catch(() => {});
+    // The account queue may be waiting for this very space to start. The person doesn't want it any more, so that start ends now.
+    if (disconnect) void managers.endStart(space).catch(() => {});
     return reconciler.serial(() => withIdpSessionDir(home, async () => {
       if (op === "service-connect") {
         reconciler.localAddition(space);
         return services.connect(space);
       }
+      let removal = disconnect;
+      if (removing?.provider !== undefined && review) {
+        const wantedProvider = accountProviderKey(removing.provider);
+        const current = reconciler.disconnectCustody(space);
+        if (!wantedProvider || current.provider !== wantedProvider || removing.reviewed?.custody !== current.custody || review.custody !== current.custody) {
+          throw new ServiceDisconnectAccountChanged();
+        }
+        if (!disconnectReviewMatches(review, removing.reviewed)) throw new ServiceDisconnectReviewRequired(review, removing.reviewed !== undefined);
+        removal = services.disconnect(space);
+        void removal.catch(() => {});
+      }
       let disconnected: ServiceConnectionResult;
       reconciler.localRemoval(space);
       try { await managers.disconnect(space); }
-      finally { disconnected = await disconnect!; }
+      finally { disconnected = await removal!; }
       return disconnected;
     }));
   };
   const result = await run().catch((error: unknown): ServiceConnectionResult => {
+    if (error instanceof ServiceDisconnectReviewRequired || error instanceof ServiceDisconnectAccountChanged) throw error;
     if (op === "service-status") throw error;
     if (isDiskFull(error)) {
       observeDiskFull(error, writeDirectory(error, join(home, "daemon", spaceSegment(space))));

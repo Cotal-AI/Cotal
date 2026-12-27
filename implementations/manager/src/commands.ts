@@ -482,6 +482,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       const registered = await registerRemoteManagerAuthority({
         space,
         server,
+        workspaceRoot: root,
         owner: material.owner,
         instanceId: state.instanceId,
         serveActor: actors.serve,
@@ -652,7 +653,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           const result = await provider.prepareRemoteManagedAgentRetirement({ ...providerCall, request });
           remoteManagedAgentRetirementPrepared(result, request);
         },
-        validateRetainedAgent: async ({ owner: targetOwner, actor, lifecycleUid, actorToken, sentinelCreds }) => {
+        validateRetainedAgent: async ({ owner: targetOwner, actor, lifecycleUid, actorToken, sentinelCreds, includeRootExpiresAt }) => {
           const request = remoteRetainedAgentValidationRequest(
             state,
             "cli",
@@ -661,6 +662,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
             { owner: targetOwner, actor, lifecycleUid },
             actorToken,
             sentinelCreds,
+            includeRootExpiresAt,
           );
           const result = await provider.validateRemoteRetainedAgent!({ ...providerCall, request });
           return retainedAgentAuthority(result, request);

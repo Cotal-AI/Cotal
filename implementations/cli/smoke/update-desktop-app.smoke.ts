@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { countedAssert } from "@cotal-ai/smoke-kit";
+import { desktopUpdateHost, updateDesktopApp } from "../src/commands/update-desktop-app.js";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 
@@ -22,12 +23,14 @@ const run = { schema: 1, id: "run-" + process.pid, pid: process.pid, start: "tok
 const staged = file + "." + process.pid;
 fs.writeFileSync(staged, JSON.stringify(run));
 const terminal = ["installed", "current", "failed", "handed-off"];
+const runs = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const claim = () => {
   for (let attempt = 0; attempt < 3; attempt++) {
     try { fs.linkSync(staged, file); return true; }
     catch (error) {
       if (error.code !== "EEXIST") throw error;
-      if (!terminal.includes(JSON.parse(fs.readFileSync(file, "utf8")).phase)) return false;
+      const held = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!terminal.includes(held.phase) && runs(held.pid)) return false;
       fs.renameSync(file, path.join(dir, "desktop-update-run.previous"));
     }
   }
@@ -120,6 +123,17 @@ try {
   assert.match(flat(late.stderr), /background service still runs 9\.9\.8/);
   assert.doesNotMatch(flat(late.stdout), /Updated Cotal/);
 
+  // A service that never answers is not a success either.
+  const quiet = run({ ...tree("quiet", "darwin"), platform: "darwin", service: "" });
+  assert.equal(quiet.status, 3, quiet.stderr);
+  assert.match(flat(quiet.stderr), /the background service did not answer; the update is not confirmed/);
+  assert.doesNotMatch(flat(quiet.stdout), /Updated Cotal/);
+
+  // With no service set up there is nothing to wait for: the installed app is the result.
+  const alone = run({ ...tree("alone", "darwin"), platform: "darwin", service: "none" });
+  assert.equal(alone.status, 0, alone.stderr);
+  assert.match(flat(alone.stdout), /Updated Cotal to 9\.9\.9\. No background service is set up\./);
+
   // Two callers at once run one update and both report it.
   const pair: Cell = { ...tree("pair", "darwin"), platform: "darwin", hold: join(root, "pair-release") };
   const callers = [start(pair), start(pair)];
@@ -155,14 +169,29 @@ try {
   assert.match(flat(lost.stderr), /outcome is unconfirmed/);
   assert.doesNotMatch(flat(lost.stdout), /Updated Cotal/);
 
-  // A record left by a dead owner is reported and set aside; nothing restarts it.
+  // A record left by a dead owner is reported once, and nothing restarts it. The command leaves the record where it is, because the app
+  // may have begun a new one there by then. The next call starts an update.
   const stale: Cell = { ...tree("stale", "darwin"), platform: "darwin" };
   record(stale, { pid: ended(), phase: "installing", target: "9.9.9" });
   const left = run(stale);
   assert.equal(left.status, 3, left.stderr);
   assert.match(flat(left.stderr), /nothing restarted it/);
   assert.deepEqual(log(stale), [], "no app was started over a stale run");
-  assert.equal(existsSync(join(stale.config, "desktop-update-run.json")), false, "the stale record was set aside");
+  assert.equal(JSON.parse(readFileSync(join(stale.config, "desktop-update-run.json"), "utf8")).id, "earlier", "the command moved no record");
+  const after = run(stale);
+  assert.equal(after.status, 0, after.stderr);
+  assert.match(flat(after.stdout), /Updated Cotal to 9\.9\.9/);
+  assert.deepEqual(log(stale), ["launch --update", "owner"], "the next call started one update");
+  assert.equal(JSON.parse(readFileSync(join(stale.config, "desktop-update-run.previous"), "utf8")).id, "earlier", "the app moved the old record aside");
+
+  // The app begins an update after the command read the old record and before it speaks of it. The new record stays where it is.
+  for (const phase of ["installing", "handed-off"]) {
+    const both = { ...tree(`both-${phase}`, "darwin"), platform: "darwin" };
+    record(both, { pid: ended(), phase, target: "9.9.9" });
+    const host = desktopUpdateHost(both.config, { platform: "darwin", configDir: both.config, out: () => {}, ownerStart() { record(both, { id: "new", pid: process.pid, phase: "starting" }); return undefined; } });
+    await assert.rejects(updateDesktopApp(host, false), /its outcome is unconfirmed|the update is not confirmed/, phase);
+    assert.equal(JSON.parse(readFileSync(join(both.config, "desktop-update-run.json"), "utf8")).id, "new", `${phase}: the record of the app's new update`);
+  }
 
   // A refusal from the app keeps its reason and names the blocking agent.
   const blocked: Cell = { ...tree("blocked", "darwin"), platform: "darwin", mode: "blocked" };
@@ -170,6 +199,22 @@ try {
   assert.equal(refused.status, 2, refused.stderr);
   assert.match(flat(refused.stderr), /1 agent is running from this installation/);
   assert.match(flat(refused.stderr), /Nothing was changed/);
+
+  // `cotal update --auto` from the app's own copy sets the choice the app reads, except on Linux.
+  for (const [platform, effective] of [["darwin", true], ["win32", true], ["linux", false]] as const) {
+    const cell: Cell = { ...tree(`choice-${platform}`, platform === "win32" ? "win32" : "darwin"), platform };
+    const { env } = command(cell), choiceHome = join(root, `choice-home-${platform}`);
+    mkdirSync(choiceHome, { mode: 0o700 });
+    const choice = (...args: string[]) => spawnSync(process.execPath, [...process.execArgv, cell.entry, "update", "--auto", ...args], { env: { ...env, COTAL_HOME: choiceHome }, encoding: "utf8", timeout: 30_000 });
+    const on = choice("on");
+    assert.equal(on.status, 0, on.stderr);
+    if (effective) assert.match(flat(on.stdout), /Automatic updates: on Cotal Desktop uses this choice for its own updates\./);
+    else assert.match(flat(on.stdout), /On Linux, Cotal Desktop doesn't use this choice\. Turn automatic updates on or off in the app's Settings\./);
+    const result = JSON.parse(choice("--json").stdout).result;
+    assert.deepEqual([result.enabled, result.effective], [true, effective], `${platform}: ${JSON.stringify(result)}`);
+    assert.equal(JSON.parse(choice("off", "--json").stdout).result.effective, false);
+    assert.deepEqual(log(cell), [], "a choice starts no update");
+  }
 
   // Linux packages have no updater: refuse with the package manager as the remedy, and start nothing.
   const linux: Cell = { ...tree("linux", "darwin"), platform: "linux" };
@@ -195,6 +240,10 @@ try {
   assert.equal(next.status, 0, next.stderr);
   assert.match(flat(next.stdout), /Updated Cotal to 9\.9\.9/);
   assert.deepEqual(log(win), ["launch --update", "owner"], "the app was not started again to read the result");
+  const newer = run({ ...win, mode: "handoff" });
+  assert.equal(newer.status, 0, newer.stderr);
+  assert.match(flat(newer.stdout), /installer is replacing Cotal with 9\.9\.9/, "a result is told once, and the next call starts an update");
+  assert.deepEqual(log(win), ["launch --update", "owner", "launch --update", "owner"]);
 
   // An installer that left no result is unconfirmed.
   const silent: Cell = { ...tree("silent", "win32"), platform: "win32" };

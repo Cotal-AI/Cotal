@@ -30,6 +30,12 @@ const LaunchAgentSchema = z.strictObject({
   model: z.string().refine((s) => s.trim() !== "", "must not be empty").optional(),
   variant: z.string().refine((s) => s.trim() !== "", "must not be empty").optional(),
   launchOptions: z.record(z.string(), z.unknown()).optional(),
+  skills: z.array(z.string().trim().min(1)).optional(),
+  operatingModel: z.strictObject({
+    use: z.string().trim().min(1), role: z.string().trim().min(1),
+    values: z.record(z.string(), z.string()).optional(),
+    choices: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+  }).optional(),
   description: z.string().optional(),
   body: z.string().optional(),
   prompt: z.string().min(1).optional(),
@@ -61,11 +67,13 @@ const LaunchSpecSchema = z.strictObject({
 /** Parse + strictly validate a launch spec from untrusted JSON (a file OR an inline control-op
  *  payload). Throws on any deviation — including an agent name that isn't a safe mesh/file token
  *  (no path traversal). */
-export function parseLaunchSpec(json: unknown, label: string): MeshLaunchSpec {
+export function parseLaunchSpec(json: unknown, label: string, local = false): MeshLaunchSpec {
   const r = LaunchSpecSchema.safeParse(json);
   if (!r.success)
     throw new Error(`${label}: ${r.error.issues.map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`).join("; ")}`);
   for (const a of r.data.agents) {
+    if (!local && (a.skills !== undefined || a.operatingModel !== undefined))
+      throw new Error(`${label}: the remote launch contract does not carry skills or operatingModel (${a.name}); use a local launch file`);
     assertValidName(a.name); // names the transient file → must be safe
     validateLaunchPolicy(a); // don't let --launch be a looser second manifest format
   }
@@ -80,7 +88,7 @@ export function loadLaunchSpec(path: string): MeshLaunchSpec {
   } catch (e) {
     throw new Error(`launch spec ${path}: ${(e as Error).message}`);
   }
-  return parseLaunchSpec(json, `launch spec ${path}`);
+  return parseLaunchSpec(json, `launch spec ${path}`, true);
 }
 
 /** Persist a PUSHED (inline) launch spec under this manager's own `.cotal/run/<runId>.json`, so a
@@ -160,8 +168,8 @@ export function materializePersona(root: string, runId: string, a: MeshLaunchAge
   const dir = ensureDirNoSymlink(root, ".cotal", "run", runId, "agents");
   const path = resolve(dir, `${a.name}.md`);
   if (dirname(path) !== dir) throw new Error(`unsafe agent name "${a.name}" - persona path escapes ${dir}`);
-  const { name, role, model, variant, description } = a;
-  const fm = stringifyYaml({ name, role, model, variant, description }, {
+  const { name, role, model, variant, description, skills, operatingModel } = a;
+  const fm = stringifyYaml({ name, role, model, variant, description, skills, operatingModel }, {
     defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN", lineWidth: 0, doubleQuotedMinMultiLineLength: Infinity,
   });
   const src = a.personaPath ?? "the manifest";

@@ -71,6 +71,16 @@ seat used stays launchable. Jcode itself gets the home by its real path as `JCOD
 alias names only its runtime directory and sockets, because from Jcode 1.1 a shell command fails
 when any part of its home's path is a symlink.
 
+On Linux and macOS a managed seat reports its session ID to the Manager over its authenticated
+control socket. It also writes an owner-only session record inside its private home for that
+lifecycle. A once seat has no session record. Wake and crash recovery name the session to attach.
+Jcode must list it in that seat's private home for the same working directory. A missing, archived,
+or mismatched session refuses the launch. The launch applies its model and reasoning effort without
+sending the briefing or first prompt again.
+
+Ordinary sleep requires an idle host with no pending deliveries, recovery, or open Jcode terminal.
+After the host accepts quiesce, mesh deliveries cannot start a turn until the Manager lifts the gate.
+
 `cotal spawn --resume <id>` forks session `<id>` from your own Jcode home (`JCODE_HOME`, or the
 default Jcode home) into the seat's private home before the seat's instance starts. The Harness API
 has no fork call, so the connector does what Jcode's own split does: it writes a new session whose
@@ -484,9 +494,6 @@ authentication details and response text remain private.
 The following fail loud before a new session is provisioned where the manager can preflight them,
 or at connector launch as a backstop:
 
-- **Exact-session continuation:** a Cotal seat owns a new private Jcode instance. Attaching it to
-  a session an operator or another seat still owns would violate that ownership boundary. Use
-  `--resume`, which gives the seat its own fork.
 - **Tool sharing:** Jcode resolves its MCP configuration from several global and project sources.
   The connector owns a private configuration containing only `cotal`, rather than claim a chosen
   subset can be safely merged.

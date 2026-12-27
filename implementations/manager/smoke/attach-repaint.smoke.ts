@@ -21,6 +21,9 @@ import { attachClient, type TerminalTransport } from "../../../packages/workspac
 import { PtyRuntime } from "../src/runtime/pty.js";
 import type { LaunchSpec } from "@cotal-ai/core";
 
+// The key these tests press, whatever key the person running them has saved.
+process.env.COTAL_DETACH_KEY = "ctrl-]";
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Poll `read` until `done`, or throw naming what was still missing. A fixed sleep is a race against
  *  the child's render; this is the same shape the detach leg already uses, and its timeout message
@@ -110,8 +113,6 @@ async function driveDetach(snapshot: string, marker: string): Promise<string> {
   let captured = "";
   const realWrite = process.stdout.write;
   const realTTY = process.stdout.isTTY;
-  const realDetach = process.env.COTAL_DETACH_KEY;
-  delete process.env.COTAL_DETACH_KEY;
   Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
   process.stdout.write = ((chunk: string | Buffer): boolean => {
     captured += Buffer.isBuffer(chunk) ? chunk.toString("latin1") : String(chunk);
@@ -128,8 +129,6 @@ async function driveDetach(snapshot: string, marker: string): Promise<string> {
   } finally {
     process.stdout.write = realWrite;
     Object.defineProperty(process.stdout, "isTTY", { value: realTTY, configurable: true });
-    if (realDetach === undefined) delete process.env.COTAL_DETACH_KEY;
-    else process.env.COTAL_DETACH_KEY = realDetach;
   }
   return captured;
 }
@@ -161,8 +160,6 @@ async function testWheelCoalescing(): Promise<void> {
   let captured = "";
   const realWrite = process.stdout.write;
   const realTTY = process.stdout.isTTY;
-  const realDetach = process.env.COTAL_DETACH_KEY;
-  delete process.env.COTAL_DETACH_KEY;
   Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
   process.stdout.write = ((chunk: string | Buffer): boolean => {
     captured += Buffer.isBuffer(chunk) ? chunk.toString("latin1") : String(chunk);
@@ -187,8 +184,6 @@ async function testWheelCoalescing(): Promise<void> {
   } finally {
     process.stdout.write = realWrite;
     Object.defineProperty(process.stdout, "isTTY", { value: realTTY, configurable: true });
-    if (realDetach === undefined) delete process.env.COTAL_DETACH_KEY;
-    else process.env.COTAL_DETACH_KEY = realDetach;
   }
   console.log("  ✓ rapid wheel reports coalesce across stdin reads without reordering keyboard input");
 }
@@ -233,9 +228,6 @@ async function main(): Promise<void> {
   console.log("\nATTACH REPAINT SMOKE OK ✅  (4 tests)");
 }
 
-main()
-  .then(() => process.exit(0))
-  .catch((e) => {
-    console.error(e);
-    process.exit(1);
-  });
+// Awaited at the top level, so a test that never ends exits with code 13 when nothing is left to run.
+await main();
+process.exit(0);

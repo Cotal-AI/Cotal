@@ -80,7 +80,7 @@ async function until(predicate: () => boolean): Promise<void> {
   for (let n = 0; n < 50 && !predicate(); n++) await tick();
   assert.ok(predicate());
 }
-async function fixture(managed = false) {
+async function fixture(managed = false, chatNode = false) {
   const hooks = new Map<string, Handler>();
   const matchers = new Map<string, Record<string, string | RegExp>>();
   const feed = new Feed();
@@ -88,6 +88,7 @@ async function fixture(managed = false) {
   const appended: Array<{ message: { type: string; content: Array<{ type: string; text: string }> } }> = [];
   const commands: string[][] = [];
   const relayed: string[][] = [];
+  const programs = new Set<string>();
   const inlineOffers = new Map<string, Record<string, any>>();
   const receipts: Array<Record<string, any>> = [];
   let recordPrompt = true;
@@ -118,9 +119,10 @@ async function fixture(managed = false) {
     fs: { async read(path) {
       reads++;
       assert.equal(path, "/cotal-plugin/dist/cli.json");
-      return JSON.stringify({ argv: ["/node", "/cotal"] });
+      return JSON.stringify({ argv: ["/node", "/cotal"], ...(chatNode ? { node: "/chat-node" } : {}) });
     } },
-    process: { spawn({ argv }) { commands.push(argv); return feed; }, async run(argv, options) {
+    process: { spawn({ argv }) { commands.push(argv); programs.add(argv[0]!); return feed; }, async run(argv, options) {
+      programs.add(argv[0]!);
       if (argv.includes("--native-delivery")) {
         const value = JSON.parse(options?.stdin ?? "null");
         assert(!argv.some((part) => part.includes(value.receipt)), "receipt capabilities never enter argv");
@@ -176,7 +178,7 @@ async function fixture(managed = false) {
     }
     return result ?? event;
   };
-  return { feed, submitted, appended, commands, relayed, fire, hooks, matchers, receipts, logs,
+  return { feed, submitted, appended, commands, relayed, programs, fire, hooks, matchers, receipts, logs,
     rewrite: () => { rewriteStored = true; },
     holdClaim() { claimGate = new Promise<void>((resolve) => { releaseClaim = resolve; });
       return () => { releaseClaim?.(); claimGate = undefined; }; },
@@ -393,6 +395,19 @@ assert.equal(lifecycle.relayed.length, 1, "foreign sessions and subagents cannot
 await lifecycle.fire("session.end", { reason: "resume" });
 assert(lifecycle.feed.ended, "clear/resume ends the prior conversation reader");
 console.log("  ✓ explicit native session binding, prompt privacy and an unchanged connect call");
+assert.deepEqual([...lifecycle.programs], ["/node"], "without a separate chat Node every helper runs on the CLI's");
+const separate = await fixture(false, true);
+await separate.fire("session.start");
+await until(() => separate.commands.length === 1);
+separate.bind({ session_id: "native-session", transcript_path: "/sessions/native-session.jsonl", hook_event_name: "UserPromptSubmit" });
+await separate.fire("tool.call", { tool: "mcp__plugin_cotal_cotal__cotal_connect" });
+assert.equal(separate.relayed.length, 1);
+separate.feed.push(`Cotal inline delivery: ${JSON.stringify({ id: "inline-connection", route: "/private/feed.sock", inline: {
+  v: 1, receipt: "receipt-separate", session: "native-session", count: 1, remaining: 0, text: "Cotal: inline messages for connection_id inline-connection.\n[DM from peer] Complete message" } })}\n`);
+await until(() => separate.receipts.length > 0);
+assert.deepEqual([...separate.programs], ["/chat-node"], "the reader, binding, lifecycle and receipt helpers all run on the separate chat Node");
+await separate.fire("session.end");
+console.log("  ✓ a separate chat Node runs every helper");
 const inlineOffer = (receipt: string, session = "native-session") => ({
   id: "inline-connection", route: "/private/feed.sock", inline: {
     v: 1, receipt, session, count: 1, remaining: 0,

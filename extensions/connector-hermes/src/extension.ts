@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,11 +13,12 @@ import {
   type LaunchOpts,
   type LaunchSpec,
 } from "@cotal-ai/core";
-import { aclEnv, nameEnv, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv, refuseStacks, stackSkillsEnv } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv, refuseSkills, launchSkillLinks, seatGuidance, skillsEnv, SKILLS_DIR_ENV } from "@cotal-ai/connector-core";
 import { findWindowsUv } from "./binary.js";
 import { HERMES_PROVIDER_KEYS, listHermesModels } from "./models.js";
 import { hermesSourceHome, listHermesSavedSessions } from "./saved-sessions.js";
 import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef } from "./seat-home.js";
+import { profileLaunch, supportsHermesProfile } from "./profile-session.js";
 
 // Part of the package's public exports, through index.ts.
 export { HERMES_PROVIDER_KEYS };
@@ -85,9 +86,13 @@ export function hermesLaunchUnavailable(opts: Pick<LaunchOpts, "cwd" | "resume">
 export const hermesConnector: Connector = {
   kind: "connector",
   name: "hermes",
+  staticManagerInstanceRoutes: true,
   setup: { kind: "connector-setup", name: "hermes" },
   supportsFreshStart: true,
   supportsResume: true,
+  get supportsSessionContinuation() { return supportsHermesProfile(); },
+  get supportsSessionReopen() { return supportsHermesProfile(); },
+  get supportsSleep() { return supportsHermesProfile(); },
   sessions: { list: listHermesSavedSessions },
   // A running seat exports its operator session to the Manager's live fork (src/fork-source.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
@@ -95,6 +100,7 @@ export const hermesConnector: Connector = {
   // `uv` is the external harness. It provisions the project-pinned `hermes` command below, so a
   // separately installed `hermes` on PATH is neither required nor sufficient to launch this seat.
   requires: ["uv"],
+  unmanagedOn: { win32: "terminal" },
   launchUnavailable: hermesLaunchUnavailable,
   // Installing Hermes for Cotal means installing uv, which provisions the pinned Hermes at launch.
   install: {
@@ -121,9 +127,9 @@ export const hermesConnector: Connector = {
   // checks it against the efforts the installed Hermes takes (launchEffort in src/launch.ts).
   supportsModelVariant: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
+    const profile = profileLaunch(opts);
     const unavailable = hermesLaunchUnavailable(opts);
     if (unavailable) throw new Error(unavailable);
-    if (opts.continueSession) throw new Error("the Hermes connector does not support exact-session continuation");
     checkResumeSource(opts);
     const liveSource = opts.resumeSource?.snapshot
       ? approvedHermesSnapshot(opts.resumeSource.snapshot, opts.resumeSource.revision, opts.cwd!, opts.resume!)
@@ -143,11 +149,13 @@ export const hermesConnector: Connector = {
     }
     if (opts.variant && process.env.COTAL_HERMES_ADOPT_HOME?.trim())
       throw new Error("the Hermes connector cannot apply a variant to COTAL_HERMES_ADOPT_HOME: that profile's own config.yaml sets the reasoning effort, and this mode does not edit it");
-    // A managed profile is regenerated from scratch each launch, which is where the stack's skill
+    // A managed profile is regenerated from scratch each launch, which is where the chosen skills'
     // folders are declared. An adopted profile is the person's own and this mode does not edit its
-    // config.yaml, so a launch that asks for a stack there is refused rather than started without it.
-    if (opts.stacks?.length && process.env.COTAL_HERMES_ADOPT_HOME?.trim())
-      refuseStacks("hermes", opts.stacks, "COTAL_HERMES_ADOPT_HOME runs your own profile, whose config.yaml declares its skill folders and which this mode does not edit; drop COTAL_HERMES_ADOPT_HOME to run a managed profile, or take the stack off the persona");
+    // config.yaml, so a launch that chooses skills there is refused rather than started without them.
+    if (opts.skills?.view.skills.length && process.env.COTAL_HERMES_ADOPT_HOME?.trim())
+      refuseSkills("hermes", opts.skills.view, "COTAL_HERMES_ADOPT_HOME runs your own profile, whose config.yaml declares its skill folders and which this mode does not edit; drop COTAL_HERMES_ADOPT_HOME to run a managed profile, or take the skills off the persona");
+    if (process.env.COTAL_HERMES_ADOPT_HOME?.trim() && (opts.skills?.guided || (opts.skills?.dir !== undefined && seatGuidance({ [SKILLS_DIR_ENV]: opts.skills.dir }))))
+      throw new Error("the Hermes connector cannot give the agent its Operating Model or limits: COTAL_HERMES_ADOPT_HOME runs your own profile, whose SOUL.md this mode does not edit; drop COTAL_HERMES_ADOPT_HOME to run a managed profile, or take them off the agent");
     // The initial prompt becomes the gateway's first turn (see submitTurn in bridge.ts). An empty one
     // would start no turn while the operator waits on it.
     const prompt = opts.prompt?.trim();
@@ -163,9 +171,10 @@ export const hermesConnector: Connector = {
       ...launchEnv({ providerKeys: HERMES_PROVIDER_KEYS, envAllow: opts.envAllow }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
-      ...nameEnv(opts),
+      ...nameEnv(opts), ...skillsEnv(opts.skills),
+      ...profile?.env,
     };
-    if (prompt) env.COTAL_HERMES_PROMPT = prompt;
+    if (prompt && opts.continueSession === undefined && opts.reopenSession === undefined) env.COTAL_HERMES_PROMPT = prompt;
     const uv = process.platform === "win32" ? findWindowsUv() : opts.resolvedBinaries?.uv;
     if (uv) env.COTAL_HERMES_UV_BIN = uv;
     // Adopt-home is a machine-wide operator decision ("put MY Hermes on the mesh"), not a
@@ -186,10 +195,11 @@ export const hermesConnector: Connector = {
     }
     // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
-    // The skill stacks the managed profile declares. Its config.yaml is regenerated by the launcher,
-    // in the seat's process, so the folders cross on the env and `setupProfile` writes them. A name
-    // this build does not ship refuses here, above the validate-only answer and any file write.
-    Object.assign(env, stackSkillsEnv(opts.stacks));
+    // The folder this seat was started in: the send tool also takes files from there.
+    if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
+    // The folder of chosen skills the managed profile declares. Its config.yaml is regenerated by the
+    // launcher, in the seat's process, which finds the folder through the env.
+    if (!adoptHome) launchSkillLinks("hermes", opts.skills);
     if (opts.validateOnly) {
       if (!adoptHome && !opts.model)
         throw new Error("A managed Hermes profile needs a model. Set one with --model or the agent file's model: field" +
@@ -199,7 +209,7 @@ export const hermesConnector: Connector = {
     if (adoptHome) env.COTAL_HERMES_ADOPT_HOME = adoptHome;
     // The fork's provenance is the seat's own record of it, which the launcher writes into the seat's
     // profile when it forks. The launcher refuses a profile that is not where this names it.
-    const resumeRecordPath = opts.resume !== undefined ? join(hermesSeatHome(opts.space, opts.name).home, HERMES_FORK_RECORD) : undefined;
+    const resumeRecordPath = opts.resume !== undefined ? join((profile ?? hermesSeatHome(opts.space, opts.name)).home, HERMES_FORK_RECORD) : undefined;
     const resumeRecordSource = opts.resumeSource ? `hfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (opts.resume !== undefined) {
       env.COTAL_HERMES_RESUME = opts.resume;
@@ -209,6 +219,7 @@ export const hermesConnector: Connector = {
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
+    if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
     if (opts.backfillFloor !== undefined) env.COTAL_BACKFILL_FLOOR = String(opts.backfillFloor);
     if (opts.acceptedToken) env.COTAL_ACCEPTED_TOKEN = opts.acceptedToken;
     // An agent file carries identity + persona; the launcher applies the persona as
@@ -240,7 +251,7 @@ export const hermesConnector: Connector = {
         });
       }
       const seat = hermesSeatHome(opts.space, opts.name);
-      if (!adoptHome && !opts.resume && (process.platform === "win32" || !existsSync(join(seat.home, HERMES_FORK_RECORD)))) {
+      if (!profile && !adoptHome && !opts.resume) {
         const root = mkdtempSync(join(tmpdir(), "cotal-hermes-"));
         artifacts.push(root);
         env.COTAL_HERMES_SEAT_HOME = join(root, "profiles", basename(seat.home));
@@ -255,6 +266,7 @@ export const hermesConnector: Connector = {
       env,
       // The Manager reads a live fork source through it (src/fork-source.ts).
       control,
+      ...(profile && { sessionStatePath: profile.sessionStatePath }),
       ...(resumeRecordPath ? { resumeRecordPath } : {}),
       ...(resumeRecordSource ? { resumeRecordSource } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),

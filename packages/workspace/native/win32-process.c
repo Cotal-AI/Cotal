@@ -149,6 +149,37 @@ static napi_value pin_process(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// Every running process: its number, the number of the process that started it and its file name. No process is opened.
+static napi_value process_rows(napi_env env, napi_callback_info info) {
+  (void)info;
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return fail(env, "CreateToolhelp32Snapshot");
+  napi_value result = NULL;
+  uint32_t count = 0;
+  const char *error = NULL;
+  PROCESSENTRY32W entry = {0};
+  entry.dwSize = sizeof(entry);
+  if (napi_create_array(env, &result) != napi_ok) error = "process list";
+  else if (!Process32FirstW(snapshot, &entry)) error = "Process32FirstW";
+  if (error == NULL) {
+    do {
+      // One without a thread has ended. Somebody only holds a handle to it.
+      if (entry.cntThreads == 0) continue;
+      napi_value row, pid, parent, name;
+      if (napi_create_object(env, &row) != napi_ok || napi_create_uint32(env, entry.th32ProcessID, &pid) != napi_ok ||
+          napi_create_uint32(env, entry.th32ParentProcessID, &parent) != napi_ok ||
+          napi_create_string_utf16(env, (const char16_t *)entry.szExeFile, NAPI_AUTO_LENGTH, &name) != napi_ok ||
+          napi_set_named_property(env, row, "pid", pid) != napi_ok || napi_set_named_property(env, row, "parent", parent) != napi_ok ||
+          napi_set_named_property(env, row, "name", name) != napi_ok || napi_set_element(env, result, count++, row) != napi_ok) { error = "process row"; break; }
+    } while (Process32NextW(snapshot, &entry));
+    if (error == NULL && GetLastError() != ERROR_NO_MORE_FILES) error = "Process32NextW";
+  }
+  DWORD code = GetLastError();
+  CloseHandle(snapshot);
+  if (error != NULL) { SetLastError(code); return fail(env, error); }
+  return result;
+}
+
 // Snapshot only the subtree that exists now. Retained handles keep these kernel
 // objects alive across PID reuse. Parent creation order rejects stale ancestry.
 static napi_value process_tree(napi_env env, napi_callback_info info) {
@@ -354,11 +385,11 @@ static HANDLE job = NULL;
 static HANDLE root = NULL;
 static int draining = 0;
 
-static wchar_t *string_property(napi_env env, napi_value object, const char *name, int block) {
-  napi_value value;
+// Copy one Win32 string or environment block, with no truncation at embedded NULs.
+wchar_t *cotal_win32_string(napi_env env, napi_value value, int block) {
   napi_valuetype type;
   size_t length, copied;
-  if (napi_get_named_property(env, object, name, &value) != napi_ok || napi_typeof(env, value, &type) != napi_ok ||
+  if (napi_typeof(env, value, &type) != napi_ok ||
       type != napi_string || napi_get_value_string_utf16(env, value, NULL, 0, &length) != napi_ok || length == 0 || length > (block ? 1048576u : 32767u)) return NULL;
   wchar_t *buffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (length + 1) * sizeof(wchar_t));
   if (buffer == NULL) return NULL;
@@ -376,6 +407,11 @@ static wchar_t *string_property(napi_env env, napi_value object, const char *nam
     return NULL;
   }
   return buffer;
+}
+
+static wchar_t *string_property(napi_env env, napi_value object, const char *name, int block) {
+  napi_value value;
+  return napi_get_named_property(env, object, name, &value) == napi_ok ? cotal_win32_string(env, value, block) : NULL;
 }
 
 static void free_strings(wchar_t **strings, int count) {
@@ -560,16 +596,16 @@ static napi_value terminate(napi_env env, napi_callback_info info) {
 }
 
 // Query the same retained job, including nested members. No PID snapshot supplies authority.
-static int job_empty(DWORD *active, DWORD *assigned, DWORD *count) {
+int cotal_job_counts(HANDLE job_handle, DWORD *active, DWORD *assigned, DWORD *count) {
   JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
-  if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL)) return 0;
+  if (!QueryInformationJobObject(job_handle, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL)) return 0;
   *active = accounting.ActiveProcesses;
   DWORD capacity = 64;
   for (int attempt = 0; attempt < 8; attempt++) {
     DWORD bytes = (DWORD)(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + (capacity - 1) * sizeof(ULONG_PTR));
     JOBOBJECT_BASIC_PROCESS_ID_LIST *list = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes);
     if (list == NULL) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    BOOL ok = QueryInformationJobObject(job, JobObjectBasicProcessIdList, list, bytes, NULL);
+    BOOL ok = QueryInformationJobObject(job_handle, JobObjectBasicProcessIdList, list, bytes, NULL);
     DWORD error = GetLastError();
     if ((ok || error == ERROR_MORE_DATA) && list->NumberOfProcessIdsInList < list->NumberOfAssignedProcesses) {
       capacity = list->NumberOfAssignedProcesses + 16;
@@ -590,7 +626,7 @@ static napi_value accounting(napi_env env, napi_callback_info info) {
   (void)info;
   if (!launched(env)) return NULL;
   DWORD active, assigned, count;
-  if (!job_empty(&active, &assigned, &count)) return fail(env, "job accounting");
+  if (!cotal_job_counts(job, &active, &assigned, &count)) return fail(env, "job accounting");
   napi_value result, a, b, c;
   if (napi_create_object(env, &result) != napi_ok || napi_create_uint32(env, active, &a) != napi_ok ||
       napi_create_uint32(env, assigned, &b) != napi_ok || napi_create_uint32(env, count, &c) != napi_ok ||
@@ -616,7 +652,7 @@ static napi_value drain(napi_env env, napi_callback_info info) {
   DWORD active = 0, assigned = 0, count = 0;
   const char *state;
   for (;;) {
-    if (!job_empty(&active, &assigned, &count)) return fail(env, "job drain accounting");
+    if (!cotal_job_counts(job, &active, &assigned, &count)) return fail(env, "job drain accounting");
     if (active == 0 && assigned == 0 && count == 0) { state = "drained"; break; }
     if (GetTickCount64() >= deadline) { state = "timeout"; break; }
     SwitchToThread();
@@ -646,7 +682,8 @@ static int set_bool(napi_env env, napi_value object, const char *name, int flag)
 
 // One path's owner and access list, read from a handle opened on the entry itself, never through a
 // link or junction it may be. Returns { owner, dacl: [{ sid, type, mask, flags }] | null, directory,
-// reparse }. A missing entry or one this account cannot read throws; the caller refuses on any doubt.
+// reparse, inherits }. `inherits` says whether the list takes on entries of the folder above, also while
+// it holds none. A missing entry or one this account cannot read throws; the caller refuses on any doubt.
 static napi_value security_info(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1], holder;
@@ -666,6 +703,9 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   DWORD status = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &dacl, NULL, &descriptor);
   CloseHandle(handle);
   if (status != ERROR_SUCCESS) { SetLastError(status); return fail(env, "GetSecurityInfo"); }
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) { DWORD code = GetLastError(); LocalFree(descriptor); SetLastError(code); return fail(env, "GetSecurityDescriptorControl"); }
   napi_value result = NULL, list = NULL, value = NULL;
   // Every failure below throws: either a Windows error, or a Node-API error if one is pending, never
   // a silent undefined that a caller could mistake for an answer.
@@ -675,6 +715,7 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   ok = ok && owner_text != NULL && napi_set_named_property(env, result, "owner", owner_text) == napi_ok;
   ok = ok && set_bool(env, result, "directory", basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
   ok = ok && set_bool(env, result, "reparse", basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+  ok = ok && set_bool(env, result, "inherits", !(control & SE_DACL_PROTECTED));
   if (ok && dacl == NULL) ok = napi_get_null(env, &value) == napi_ok && napi_set_named_property(env, result, "dacl", value) == napi_ok;
   else if (ok) {
     ok = napi_create_array_with_length(env, dacl->AceCount, &list) == napi_ok;
@@ -710,13 +751,49 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   return refuse(env, "securityInfo could not build its answer");
 }
 
+// One stored PATH, with the variable names in it filled in from this process's environment, as Windows does for a new process.
+// False with a pending exception; a value that is not there leaves *result NULL.
+static bool stored_path(napi_env env, HKEY hive, const wchar_t *key, napi_value *result) {
+  *result = NULL;
+  for (DWORD capacity = 8192; capacity <= 1u << 20; capacity *= 2) {
+    wchar_t *text = HeapAlloc(GetProcessHeap(), 0, capacity);
+    if (text == NULL) { refuse(env, "account PATH allocation failed"); return false; }
+    DWORD size = capacity;
+    // RRF_RT_REG_SZ also takes a value that names other variables and expands it. The text it returns is always ended.
+    LSTATUS status = RegGetValueW(hive, key, L"Path", RRF_RT_REG_SZ, NULL, text, &size);
+    bool made = status != ERROR_SUCCESS || napi_create_string_utf16(env, (const char16_t *)text, NAPI_AUTO_LENGTH, result) == napi_ok;
+    HeapFree(GetProcessHeap(), 0, text);
+    if (!made) return false;
+    if (status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND) return true;
+    if (status != ERROR_MORE_DATA) { SetLastError((DWORD)status); fail(env, "RegGetValueW(Path)"); return false; }
+  }
+  refuse(env, "the stored PATH is longer than Windows allows");
+  return false;
+}
+
+// The PATH Windows keeps for the computer and for this account. A new process gets both, the computer's first.
+static napi_value account_path(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value result, machine, user;
+  if (!stored_path(env, HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", &machine) ||
+      !stored_path(env, HKEY_CURRENT_USER, L"Environment", &user) ||
+      napi_create_object(env, &result) != napi_ok ||
+      (machine != NULL && napi_set_named_property(env, result, "machine", machine) != napi_ok) ||
+      (user != NULL && napi_set_named_property(env, result, "user", user) != napi_ok)) return NULL;
+  return result;
+}
+
+napi_value cotal_work_job_init(napi_env env, napi_value exports);
+
 NAPI_MODULE_INIT() {
   napi_property_descriptor properties[] = {
     { "creationToken", NULL, creation_token, NULL, NULL, NULL, napi_enumerable, NULL },
     { "pinProcess", NULL, pin_process, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "processes", NULL, process_rows, NULL, NULL, NULL, napi_enumerable, NULL },
     { "processTree", NULL, process_tree, NULL, NULL, NULL, napi_enumerable, NULL },
     { "userSid", NULL, user_sid, NULL, NULL, NULL, napi_enumerable, NULL },
     { "securityInfo", NULL, security_info, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "accountPath", NULL, account_path, NULL, NULL, NULL, napi_enumerable, NULL },
     { "systemId", NULL, system_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "bootId", NULL, boot_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accounting", NULL, accounting, NULL, NULL, NULL, napi_enumerable, NULL },
@@ -728,5 +805,5 @@ NAPI_MODULE_INIT() {
     { "terminate", NULL, terminate, NULL, NULL, NULL, napi_enumerable, NULL },
   };
   if (napi_define_properties(env, exports, sizeof(properties) / sizeof(properties[0]), properties) != napi_ok) return NULL;
-  return exports;
+  return cotal_work_job_init(env, exports);
 }

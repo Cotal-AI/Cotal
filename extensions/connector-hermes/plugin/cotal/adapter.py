@@ -29,7 +29,7 @@ from gateway.platforms.base import (
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
 
-from . import approvals, clarify, hooks, journal, mcp_control, model_switch, models, native, replies, session_controls, streams
+from . import approvals, clarify, hooks, journal, mcp_control, model_switch, models, native, replies, session_controls, skills, sleep_check, streams
 from .bridge_client import get_client
 from .commands import operator_commands
 from .permissions import widening_turn
@@ -101,6 +101,7 @@ class CotalAdapter(BasePlatformAdapter):
         self._operator_resumed = False
         self._listing_models = False
         self._session_control = asyncio.Lock()
+        self._skill_prompts_ready = False
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect the bridge and start receiving.
@@ -217,6 +218,15 @@ class CotalAdapter(BasePlatformAdapter):
             _target_for(chat_id), content.strip(), answered, self._answering.get(answered) if answered else None
         )
         return SendResult(success=True, message_id=uuid.uuid4().hex)
+
+    async def send_or_update_status(self, chat_id: str, status_key: str, content: str, metadata: Any = None) -> SendResult:
+        """A line about the gateway's own state, such as a provider retry or a compressed context. A peer
+        or a channel gets the turn's reply, which says so when the model could not answer. A status line
+        there is one more message that wakes whoever reads it, so it goes to the gateway log."""
+        if chat_id == OPERATOR_CHAT:
+            return await self.send(chat_id, content, metadata=metadata)
+        logger.info("cotal: status for %s kept off the mesh (%s): %s", chat_id, status_key, content)
+        return SendResult(success=True)
 
     def supports_draft_streaming(self, chat_type: Any = None, metadata: Any = None, **_: Any) -> bool:
         """Hermes streams a reply here as drafts when its streaming is on (streams.py). Hermes 0.21
@@ -339,6 +349,21 @@ class CotalAdapter(BasePlatformAdapter):
             chat_id=OPERATOR_CHAT, chat_name=OPERATOR_CHAT, chat_type="dm", user_id=OPERATOR_CHAT, user_name=OPERATOR_CHAT
         )
 
+    def _prepare_skill_prompts(self) -> None:
+        if self._skill_prompts_ready or not skills.live():
+            return
+        skills.refresh(self.gateway_runner)
+        self._skill_prompts_ready = True
+
+    async def _skill_request(self, kind: str) -> dict:
+        if kind == "skills_apply":
+            if self._busy or self._session_control.locked():
+                raise native.NativeRefused("failed-precondition", "Wait for the Hermes turn to finish.")
+            skills.refresh(self.gateway_runner)
+            self._skill_prompts_ready = True
+            return {}
+        return skills.listed(self._operator_source())
+
     async def _inject_turn(self, text: str, images: list) -> None:
         # The base adapter drops a message it has no handler for yet, and a dropped turn would hold
         # the seat busy for good.
@@ -356,7 +381,7 @@ class CotalAdapter(BasePlatformAdapter):
         source = self._operator_source()
         fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
         if fork and not self._operator_resumed:
-            seed_chat(getattr(self, "_session_store", None), source, fork)
+            self._seed_chat(source, fork)
         event = MessageEvent(
             text=text,
             message_type=MessageType.PHOTO if paths else MessageType.TEXT,
@@ -365,6 +390,8 @@ class CotalAdapter(BasePlatformAdapter):
             media_types=[i["mimeType"] for i in images],
         )
         # Busy from here, so the sidecar holds the next turn until this one is done.
+        if fork:
+            self._prepare_skill_prompts()
         self._set_busy(event, None)
         try:
             await self.handle_message(event)
@@ -391,12 +418,24 @@ class CotalAdapter(BasePlatformAdapter):
             work = lambda: self._fork_source(frame)  # noqa: E731
         elif frame.get("t") in ("session_command", "busy_mode"):
             work = lambda: self._session_request(frame)  # noqa: E731
+        elif frame.get("t") in ("skills_apply", "skills_list"):
+            work = lambda: self._skill_request(str(frame["t"]))  # noqa: E731
+        elif frame.get("t") == "sleep_check":
+            work = self._sleep_check
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
             return
         fut = asyncio.run_coroutine_threadsafe(work(), loop)
         fut.add_done_callback(lambda f: self._client.answer(request_id, *_outcome(f)))
+
+    async def _sleep_check(self) -> dict:
+        return sleep_check.gateway_idle(self)
+
+    def _seed_chat(self, source: Any, fork: str) -> None:
+        seed_chat(getattr(self, "_session_store", None), source, fork,
+                  preserve_existing=os.environ.get("COTAL_HERMES_EXACT_PROFILE") == "1",
+                  key=self._session_key(source))
 
     async def _interrupt(self) -> dict:
         """Stop every session that has a Cotal message in progress with the gateway's own ``/stop``,
@@ -492,7 +531,7 @@ class CotalAdapter(BasePlatformAdapter):
                 raise native.NativeRefused("failed-precondition", "Hermes does not authorize the operator chat")
             fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
             if fork and not self._operator_resumed:
-                seed_chat(getattr(self, "_session_store", None), source, fork)
+                self._seed_chat(source, fork)
             before = native.current_session(runner, source)
             result = await session_controls.run(runner, source, frame)
             after = native.current_session(runner, source)
@@ -638,7 +677,8 @@ class CotalAdapter(BasePlatformAdapter):
         # check and the switch inside seed_chat, so a second message for the same chat sees it done.
         fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
         if fork:
-            seed_chat(getattr(self, "_session_store", None), source, fork)
+            self._seed_chat(source, fork)
+            self._prepare_skill_prompts()
         await self.handle_message(event)
 
 

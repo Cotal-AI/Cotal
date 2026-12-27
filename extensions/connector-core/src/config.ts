@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
+import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, hasPinnedBaselineTurnPendingRoute, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
 import { readMaterial } from "./session-env.js";
+import { seatGuidance } from "./skill-sync.js";
 
 /** Keyed beta intake — used when a `COTAL_FEEDBACK_KEY` is configured. */
 export const FEEDBACK_URL = "https://broker.cotal.ai/v1/feedback";
@@ -35,6 +36,9 @@ export interface AgentConfig {
   acceptedToken?: string;
   /** Manager selected by the launcher. User-mode control calls request authority for this instance. */
   managerInstanceId?: string;
+  /** The loaded static credential carries the launcher-pinned baseline self routes. Absent and false
+   *  keep class-only credentials on their existing route. */
+  staticManagerInstancePinned?: boolean;
   /** USER-MODE launch (a spawned agent on a user-auth mesh): the agent's owner+actor principal,
    *  the sentinel creds content it presents alongside its bearers, and the argv it EXECS for a
    *  fresh bearer (initial connect + every refresh — the exchange protocol stays behind that
@@ -63,6 +67,9 @@ export interface AgentConfig {
   role?: string;
   description?: string;
   tags?: string[];
+  /** The guidance of the agent's Operating Model for its role, and the owner's limits. Absent when the
+   *  owner chose neither, and then no text about how to work reaches the agent from its list. */
+  guidance?: string;
   /** Display-only metadata from unmodelled agent-file frontmatter keys (for example `theme`).
    *  Connector-owned keys such as `connector` and `model` are overlaid later and cannot be spoofed here. */
   meta?: Record<string, string>;
@@ -260,6 +267,19 @@ function backfillFloorFromEnv(env: NodeJS.ProcessEnv): number | undefined {
   return backfillFloor;
 }
 
+/** Read the launcher address and choose routing from the credential's claims. The broker's verified
+ * rows remain the authority: this bit only chooses an attempted route, never authorizes or retries it. */
+function staticManagerRouteFromEnv(
+  env: NodeJS.ProcessEnv,
+  initialCreds: string | undefined,
+): Pick<AgentConfig, "managerInstanceId" | "staticManagerInstancePinned"> {
+  const managerInstanceId = env.COTAL_MANAGER_INSTANCE?.trim() || undefined;
+  if (managerInstanceId !== undefined) assertLifecycleToken(managerInstanceId, "COTAL_MANAGER_INSTANCE");
+  const rows = initialCreds === undefined ? [] : credsClaims(initialCreds).nats?.pub?.allow ?? [];
+  const pinned = managerInstanceId !== undefined && hasPinnedBaselineTurnPendingRoute(rows, managerInstanceId);
+  return { managerInstanceId, ...(pinned ? { staticManagerInstancePinned: true } : {}) };
+}
+
 /** Build an {@link AgentConfig} from `COTAL_*` environment variables. Two refs
  *  fill many fields at once: `COTAL_LINK` (cotal://token@host/space) supplies the
  *  *where* (server, auth, space); `COTAL_AGENT_FILE` (.cotal/agents/<name>.md)
@@ -361,8 +381,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
   const lifecycleUid = env.COTAL_LIFECYCLE_UID?.trim() || undefined;
   const backfillFloor = backfillFloorFromEnv(env);
   const acceptedToken = env.COTAL_ACCEPTED_TOKEN?.trim() || undefined;
-  const managerInstanceId = env.COTAL_MANAGER_INSTANCE?.trim() || undefined;
-  if (managerInstanceId !== undefined) assertLifecycleToken(managerInstanceId, "COTAL_MANAGER_INSTANCE");
+  // The credential, not the environment variable, selects the static seat's route. The broker still
+  // enforces its signed rows; refusal stays on that route and never falls back to the class rail.
+  const { managerInstanceId, staticManagerInstancePinned } = staticManagerRouteFromEnv(env, initialCreds);
   if (acceptedToken && !credsPath)
     throw new Error("COTAL config: COTAL_ACCEPTED_TOKEN names a static issuance and needs COTAL_CREDS beside it (a broken launcher, not a mode)");
   if ((credsPath || userSet === 4) && !lifecycleUid)
@@ -409,6 +430,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     backfillFloor,
     acceptedToken,
     managerInstanceId,
+    ...(staticManagerInstancePinned ? { staticManagerInstancePinned: true } : {}),
     creds: boundedCreds ? async () => readFileSync(credsPath!, "utf8") : initialCreds,
     userAuth,
     name,
@@ -418,6 +440,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     role: env.COTAL_ROLE || def?.role || undefined,
     description: def?.description,
     tags: def?.tags,
+    guidance: seatGuidance(env),
     meta: def?.meta,
     capabilities: splitList(env.COTAL_CAPABILITIES).length ? splitList(env.COTAL_CAPABILITIES) : def?.capabilities,
     endpoints: env.COTAL_ENDPOINTS !== undefined ? endpointsEnv(env.COTAL_ENDPOINTS) : def?.endpoints,

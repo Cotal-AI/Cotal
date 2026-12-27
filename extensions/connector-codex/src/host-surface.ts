@@ -45,6 +45,8 @@ export interface CodexSupervisorSurface {
   feed(line: string): void;
   isStopping(): boolean;
   isReady(): boolean;
+  isPermissionRecoveryHeld?(): boolean;
+  watchPermissionRecoveryHeld?(listener: (held: boolean) => void): () => void;
   setReady(value: boolean): void;
   getCheckpointedThread(): string | undefined;
   setCheckpointedThread(threadId: string | undefined): void;
@@ -77,6 +79,7 @@ export interface CodexWorkerHandle {
   onAppServerRestarted(threadId: string, gen: number): Promise<void>;
   hasPendingPrompts(): boolean;
   hasEmptyIdSurfaced(): boolean;
+  hasOutstandingCommandWork(): boolean;
   hasQueuedCommandsOrQuiesce(): boolean;
   beginSwapDrain(): Promise<void>;
   cancelSwapDrain(): void;

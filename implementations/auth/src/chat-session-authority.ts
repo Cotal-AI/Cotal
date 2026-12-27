@@ -59,6 +59,7 @@ import {
   assertChatListsContained,
   assertChatParentPinCurrent,
   buildChatParentPin,
+  chatParentPinProblem,
   chatParentPinDigest,
   readChatParentHeadLeader,
   readChatParentRow,
@@ -205,7 +206,7 @@ function holderMatches(holderProof: string, holderHash: string): boolean {
 type ChatConnectDeps = Pick<ChatSessionAuthorityDeps, "space" | "dir" | "registry" | "now">;
 
 /** The chat checks a connect runs, over reads only, with the helpers the session authority shares. */
-function chatConnectChecks(deps: ChatConnectDeps) {
+export function chatConnectChecks(deps: ChatConnectDeps) {
   const { space, dir, registry } = deps;
   const { authKv, jsm } = registryStores(registry);
   const store: ChatAuthorityStore = openChatAuthorityStore(authKv, jsm, space);
@@ -229,16 +230,21 @@ function chatConnectChecks(deps: ChatConnectDeps) {
 
   /** The pin CHECK on fresh reads (a5 re-check, exchange pre and post, connect). Containment runs under the
    *  space's plugin-channel state. */
-  const assertPinCurrent = async (owner: string, pin: ChatParentPin, lists: { read: string[]; post: string[] }): Promise<void> => {
+  const readParent = async (owner: string, pin: ChatParentPin) => {
     const enabled = await pluginChannelsEnabled();
-    assertChatParentPinCurrent(pin, findInteractiveActor(dir, owner, CHAT_PARENT_ACTOR), await parentHead(owner), lists, enabled, await pinnedRoot(owner, pin));
+    return { enabled, parent: findInteractiveActor(dir, owner, CHAT_PARENT_ACTOR), head: await parentHead(owner), root: await pinnedRoot(owner, pin) };
+  };
+  const assertPinCurrent = async (owner: string, pin: ChatParentPin, lists: { read: string[]; post: string[] }): Promise<void> => {
+    const { enabled, parent, head, root } = await readParent(owner, pin);
+    assertChatParentPinCurrent(pin, parent, head, lists, enabled, root);
   };
 
   /** A leader read of the holder index that must be `active` at the UID. */
-  const assertIndexActive = async (owner: string, holderHash: string, lifecycleUid: string): Promise<void> => {
+  const assertIndexActive = async (owner: string, holderHash: string, lifecycleUid: string) => {
     const idx = await store.readHolder(owner, holderHash);
     if (idx === undefined || idx.value.state !== "active" || idx.value.lifecycleUid !== lifecycleUid)
       throw new EpEnvelopeError("permission-denied", `the chat session at ${lifecycleUid} is not active in its holder index (${idx === undefined ? "absent" : `${idx.value.state} at ${String(idx.value.lifecycleUid)}`}); open a new session`);
+    return idx;
   };
 
   /** A full (not tombstoned) active, unexpired row at the principal. */
@@ -255,24 +261,42 @@ function chatConnectChecks(deps: ChatConnectDeps) {
 
   const isChatPrincipal = (owner: string, actor: string): boolean => chatSessionAliasPresent(dir, owner, actor);
 
+  const currentChat = (owner: string, actor: string, lifecycleUid: string | undefined) => {
+    findActorUnified(dir, owner, actor);
+    const row = activeRow(owner, actor);
+    if (lifecycleUid !== row.lifecycleUid)
+      throw new EpEnvelopeError("permission-denied", `bearer lifecycle ${String(lifecycleUid)} is not this chat session's ${row.lifecycleUid}`);
+    return row;
+  };
+
+  const observeReads = async (owner: string, actor: string, lifecycleUid: string | undefined, observePinChange = false) => {
+    const row = currentChat(owner, actor, lifecycleUid);
+    const { enabled, parent, head, root } = await readParent(owner, row.parentPin);
+    const pinProblem = chatParentPinProblem(row.parentPin, parent, head, root);
+    if (pinProblem && !observePinChange)
+      throw new EpEnvelopeError("permission-denied", `the chat session's parent moved (${pinProblem.message}); this session has ended - open a new one`);
+    const lists = { read: row.allowSubscribe, post: row.allowPublish };
+    if (!pinProblem) assertChatListsContained(parent!, lists, enabled);
+    const index = await assertIndexActive(owner, row.holderHash, row.lifecycleUid);
+    if (observePinChange && (index.value.actor !== actor || index.value.expiresAt !== row.expiresAt ||
+        index.value.parentPinDigest !== chatParentPinDigest(row.parentPin) ||
+        !sameLists(index.value.ceiling, lists))) {
+      throw new EpEnvelopeError("permission-denied", "the chat holder index does not match the session row");
+    }
+    return { row, parent, head, root, index, enabled, pinProblem };
+  };
+
   const authorizeConnect = async (t: ValidatedUserToken): Promise<void> => {
     const owner = assertDerivedOwnerToken(t.owner);
     const actor = t.act.actor;
-    // The three-space read: a chat alias also present as a grant is a broken ledger and denies.
-    findActorUnified(dir, owner, actor);
     if (t.act.view !== undefined)
       throw new EpEnvelopeError("permission-denied", "a chat session connects only as its own agent leaf, never with a view");
     if (t.scope.length !== 0 || (t.act.scope ?? []).length !== 0)
       throw new EpEnvelopeError("permission-denied", "a chat session bearer carries no capability scope");
-    const row = activeRow(owner, actor);
-    if (t.act.lifecycleUid !== row.lifecycleUid)
-      throw new EpEnvelopeError("permission-denied", `bearer lifecycle ${String(t.act.lifecycleUid)} is not this chat session's ${row.lifecycleUid}`);
-    // The connect pin check: the parent head at the pinned UID and revision, the digest, containment.
-    await assertPinCurrent(owner, row.parentPin, { read: row.allowSubscribe, post: row.allowPublish });
-    await assertIndexActive(owner, row.holderHash, row.lifecycleUid);
+    await observeReads(owner, actor, t.act.lifecycleUid);
   };
 
-  return { authKv, store, parentHead, pluginChannelsEnabled, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect };
+  return { authKv, store, parentHead, pluginChannelsEnabled, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect, observeReads };
 }
 
 /** The callout's chat checks alone, for a callout that admits, exchanges and retires nothing. */

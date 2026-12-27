@@ -6,6 +6,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from "node:os";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
@@ -210,6 +211,7 @@ try {
     }
     return clone;
   };
+  const { sourceHashes } = await import(pathToFileURL(join(repo, "packages", "workspace", "scripts", "native-contract.mjs")).href) as { sourceHashes: () => Record<string, string> };
   const workspacePackRoot = (dir: string): string => {
     const cloneRoot = join(base, "workspace-pack");
     const clone = join(cloneRoot, "packages", "workspace");
@@ -244,17 +246,6 @@ try {
       headers: string;
       libraries: Record<"x64" | "arm64", string>;
     };
-    const sourceFiles = [
-      "native/win32-process.c",
-      "native/win32-system-id.cpp",
-      "native/darwin-process.c",
-      "native/node-sdk.json",
-      "scripts/build-native.mjs",
-      "scripts/native-contract.mjs",
-    ];
-    const sourceHashes = Object.fromEntries(
-      sourceFiles.map((p) => [p, createHash("sha256").update(readFileSync(join(clone, p))).digest("hex")]),
-    );
     for (const platform of ["win32", "darwin"] as const) {
       for (const arch of ["x64", "arm64"] as const) {
         const nativeDir = join(clone, "build", "Release", `${platform}-${arch}`);
@@ -280,7 +271,7 @@ try {
           arch,
           nodeApi: 8,
           source: "0".repeat(40),
-          sourceHashes,
+          sourceHashes: sourceHashes(),
           nodeHeaders: sdk.version,
           compiler: "fixture",
           headersSha256: sdk.headers,
@@ -424,9 +415,8 @@ setInterval(() => {}, 1000);
   assert.deepEqual({ code: event?.errorCode, message: event?.errorMessage }, {
     code: "LIFECYCLE_BLOCKED", message: "legacy manager custody: PTY continuity is impossible; this update is not a hot update",
   }, "a legacy Manager refusal reports the report's headline, which the person saw");
-  // Jcode supports fork-resume into a private seat home, not exact-session continuation. Claude Code
-  // and OpenCode reopen their recorded sessions, so they declare exact-session continuation like Pi.
-  for (const [name, continuity] of [["pi_seat", "exact"], ["claude_seat", "exact"], ["open_seat", "exact"], ["jcode_seat", "fork"]]) assert.match(output, new RegExp(`${name}: ${continuity}`), output);
+  // The installed connectors can reopen their recorded sessions, including Jcode in its private home.
+  for (const name of ["pi_seat", "claude_seat", "open_seat", "jcode_seat"]) assert.match(output, new RegExp(`${name}: exact`), output);
   assert.ok(alive(ids.managerPid) && alive(ids.childPid), "legacy report killed neither the old manager nor its counter child");
   console.log("LEGACY PACKAGED MANAGER: 1 checks passed");
   assert.deepEqual(

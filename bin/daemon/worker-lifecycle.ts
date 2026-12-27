@@ -5,12 +5,14 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { automaticUpdateOutsideDaemon } from "./update-scope.js";
 import { readWorkerTicket, serveWorkerProcess } from "./worker-process.js";
 import type { DaemonPaths } from "./endpoint.js";
+import { holdUpdateForRetainStop } from "./retain-admission.js";
 
 export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | undefined, version: string, unit: string): Promise<void> {
   const ticket = readWorkerTicket(unit, version);
   const log = (line: string) => process.stderr.write(`${line}\n`);
   let updates: ReturnType<typeof automaticUpdates> | undefined;
   let stopWatching: (() => void) | undefined;
+  const retainUpdate = holdUpdateForRetainStop(() => updates);
   try {
     await serveWorkerProcess({ paths, sessionDir: home, version, independentManagerUnits: true, log,
       updateStatus: () => updates?.status() ?? { current: version, automatic: false, failures: 0, lastResult: "starting" },
@@ -28,8 +30,9 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
           if (!await verifyOwner()) throw new Error("no verified native launch marker; automatic activation is unavailable");
           if (updates?.updating() && !automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");
           await activate(next);
-        }, log, (next, reason, meta) => worker.generationPending(next, reason, meta), true, workflowWait);
+        }, log, (next, reason, meta) => worker.generationPending(next, reason, meta), true, workflowWait, retainUpdate.held);
       },
+      holdRetainStop: retainUpdate.hold,
       async pause() { stopWatching?.(); stopWatching = undefined; await updates?.close(); updates = undefined; },
     });
   } finally { stopWatching?.(); await updates?.close(); }

@@ -49,7 +49,7 @@ const ANNOTATIONS = {
     effect: "read-only",
     availability: "always with an active connection, or for presence only on a gateway with a host viewer",
     notes:
-      "Shows up to five agents and up to three one-line previews, without internal IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.",
+      "Shows up to five agents and `cotal chat` sessions and up to three one-line previews, without internal IDs. With `agent` it finds any participant `cotal_roster` lists, and says when one is a chat session or another endpoint. When several share the name, the reply lists up to five of them with their instance IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.",
   },
   cotal_docs: {
     effect: "read-only",
@@ -61,7 +61,7 @@ const ANNOTATIONS = {
     effect: "clears only the messages it returns (nothing at all when peek is true)",
     availability: "always",
     notes:
-      "One call carries at most a receivable window; what does not fit stays buffered, is named in the reply, and comes back on the next call. A message larger than the window comes back in parts, one per call, and is cleared with its last part. A message with an empty id is tracked as itself, so it is held, named and read in parts like any other. OpenCode, Codex, Hermes, and Pi expose no arguments, and Jcode exposes only `peek`: automatic traffic remains connector-owned, while buffered quiet ambient is what this call returns and clears. In focus mode, normal channel recall is also shown read-only (replay-gated) and is never cleared by the read; an oversized recall message comes back in parts the same way, and later recall waits behind it until its last part goes out. When `reply_to` names a recent message this session sent, the delivery can show an excerpt and the original send time. For a DM, only a DM from the original recipient shows the excerpt.",
+      "One call carries at most a receivable window; what does not fit stays buffered, is named in the reply, and comes back on the next call. A message larger than the window comes back in parts, one per call, and is cleared with its last part. A message with an empty id is tracked as itself, so it is held, named and read in parts like any other. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent, automatic traffic remains connector-owned: without `peek`, the call returns and clears only buffered quiet ambient. In focus mode, normal channel recall is also shown read-only (replay-gated) and is never cleared by the read; an oversized recall message comes back in parts the same way, and later recall waits behind it until its last part goes out. When `reply_to` names a recent message this session sent, the delivery can show an excerpt and the original send time. For a DM, only a DM from the original recipient shows the excerpt.",
   },
   cotal_send: {
     effect: "publishes to a channel",
@@ -183,7 +183,7 @@ const ANNOTATIONS = {
   cotal_artifact_send: {
     effect: "uploads a file, and posts it to a channel or shares it with one peer in a direct message",
     availability: "requires the `artifacts` capability, a workspace root, and, for a channel, permission to post there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "Paths that resolve outside the workspace are refused, including symlink escapes. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case. For a peer, nothing is uploaded until the peer is found. If the direct message has no receipt, the share stands and the peer may have the message. If the peer was started again in the meantime, or was away and its address changed, the share stands and no message was sent. If the share's own answer was lost, no message was sent and the share may stand. Each of these errors gives the `ref` that ends the share. Sending again makes a new share.",
+    notes: "Paths that resolve outside the workspace and the folder the agent was started in are refused, including symlink escapes. So is a file in a `.cotal` folder, except in `.cotal/attachments` of the workspace, where fetched attachments are saved. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case. For a peer, nothing is uploaded until the peer is found. If the direct message has no receipt, the share stands and the peer may have the message. If the peer was started again in the meantime, or was away and its address changed, the share stands and no message was sent. If the share's own answer was lost, no message was sent and the share may stand. Each of these errors gives the `ref` that ends the share. Sending again makes a new share.",
   },
   cotal_artifact_unshare: {
     effect: "ends one share of a file",
@@ -247,15 +247,15 @@ lines.push(
 );
 lines.push("");
 lines.push(
-  "The conversation MCP gateway, including the personal Codex plugin, declares `openWorldHint: false` for every tool it lists. The annotations below apply when the gateway offers the tool.",
+  "These annotations apply when the conversation MCP gateway offers the tool, including in the personal Codex plugin. The gateway marks `cotal_docs`, `cotal_spawn`, `cotal_run` and `cotal_invoke` with `openWorldHint: true`. Docs refresh reaches the public documentation site, spawned agents and workflow runs can act with the access their host allows, and endpoint commands can act outside the mesh.",
   "",
-  "| Tools | `readOnlyHint` | `destructiveHint` |",
-  "|---|---|---|",
-  "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
-  "| `cotal_connect`, `cotal_join`, `cotal_reconnect` | `false` | `false` |",
-  "| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false` | `true` |",
+  "* Read-only: `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`, `cotal_endpoints` and `cotal_describe`.",
+  "* Non-destructive writes: `cotal_join` and `cotal_reconnect`.",
+  "* Destructive writes: `cotal_connect`, `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` and `cotal_invoke`.",
   "",
   "With default Codex MCP approval mode (`auto`), the last group requires a Codex prompt unless an approval already applies. Channel posts and direct messages cannot be unsent, and spawning starts a process on the person's behalf. A signed-in space still asks the person to approve its Cotal connection separately.",
+  "",
+  "A [gateway host](embedding-remote-clients.mdx#host-contract) can also offer `cotal_inbox_peek`, `cotal_run_status`, `cotal_run_list`, `cotal_anycast_status` and `cotal_get_status` by name. These are read-only, non-destructive and closed-world. Each requires the connection to have access to its parent tool.",
 );
 lines.push("");
 lines.push(
@@ -290,7 +290,7 @@ for (const s of specs) {
   lines.push("");
   if (s.name === "cotal_inbox") {
     lines.push(
-      "**Connector variants:** Claude Code exposes the `peek` argument and otherwise reads the whole local inbox, one receivable window per call. OpenCode, Codex, Hermes, and Pi expose no arguments: the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. Jcode also pulls only buffered quiet ambient but keeps the `peek` argument. On every variant the call clears only what that response actually carried.",
+      "**Connector variants:** Claude Code reads the whole local inbox, one receivable window per call. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. With `peek`, it shows the queued automatic messages there too and clears nothing. On every variant the call clears only what that response actually carried.",
     );
     lines.push("");
   }
@@ -316,7 +316,7 @@ for (const s of specs) {
   }
   if (s.name === "cotal_dm") {
     lines.push(
-      "On success the tool answers `Sent to <name>. Other agents can't read it. If others could use it, post it on the task's channel.`, appending ` duplicate publication.` when the publish was a duplicate. The broker stored the DM. The answer does not confirm delivery. When the recipient was `offline`, the answer says so and explains that only the original lifecycle can receive the message, and only if its inbox still exists. A new session with the same name does not inherit that inbox ([SPEC §8](../SPEC.md#8-nats--jetstream-binding)). When `to` names a peer with no roster row that sent you a DM or anycast, such as a one-shot [`cotal send`](cli-messaging.mdx#cotal-send), the DM goes to that sender's id and the answer says it has no roster row. The space's DM history keeps the DM, so an operator's DM view shows it, but it may never reach an inbox. A name that two such senders share is refused with their ids.",
+      "On success the tool answers `Sent to <name>. Other agents can't read it. If others could use it, post it on the task's channel.`, appending ` duplicate publication.` when the publish was a duplicate. The broker stored the DM. The answer does not confirm delivery. When the recipient was `offline`, the answer says so and explains that only the original lifecycle can receive the message, and only if its inbox still exists. A new session with the same name does not inherit that inbox ([SPEC §8](../SPEC.md#8-nats--jetstream-binding)). When `to` names a peer with no roster row that sent you a DM or anycast, such as a one-shot [`cotal send`](cli-messaging.mdx#cotal-send), the DM goes to that sender's id and the answer says it has no roster row. The space's DM history keeps the DM, so an operator's DM view shows it, but it may never reach an inbox. When several such senders share a name, or one shares it with a peer on the roster, a DM to that name is refused with their ids. With `replyTo` it goes to the sender of the message it names, and with `newConversation` to the peer on the roster.",
     );
     lines.push("");
   }

@@ -86,7 +86,7 @@ const INVOCATION_ID = /^[0-9a-f]{32}$/;
 const EXIT_NOPERMISSION = 4;
 const isFile = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
 
-/** Only these states prove that a successfully read unit is no longer running its invocation. */
+/** Only these states prove that a successfully read unit has stopped running its invocation. */
 export const unitStopped = (unit: UnitRead): boolean => !unit.readFailed && (unit.activeState === "failed" || unit.activeState === "inactive");
 
 /** A file that has not ended, against its own mode's unit. The caller must reread the file after the unit answers before drawing

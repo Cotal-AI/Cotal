@@ -26,7 +26,8 @@ function pending<T>() {
   return { promise, resolve };
 }
 
-async function fixture(home: string, version: number) {
+/** `waiting` is a Manager that ended and waits for its next try. */
+async function fixture(home: string, version: number, waiting: boolean) {
   const boot = pending<void>();
   const bootEntered = pending<void>();
   const running = pending<HostedManager>();
@@ -38,6 +39,7 @@ async function fixture(home: string, version: number) {
   };
   const noop = () => {};
   const launchedSpaces: string[] = [];
+  let turnedOff = false;
   const worker = await createDaemonWorker(DAEMON_OWNER_PROTOCOLS, {
     opts: { paths: { socket: join(home, "daemon.sock"), lock: join(home, "daemon.lock"), state: home }, sessionDir: home, version: "1.0.0" }, machineHome: home,
     services, counters, diskFull: createDiskFullState(noop), notifyStatusWatchers: noop,
@@ -45,6 +47,10 @@ async function fixture(home: string, version: number) {
       ...createHostedManagers(...args),
       async resume() { bootEntered.resolve(); await boot.promise; },
       async start(space) { launchedSpaces.push(space); return { ...await running.promise, space }; },
+      ...(waiting ? {
+        status: (space: string): HostedManager => turnedOff ? { space, state: "stopped", restarts: 0 } : { space, state: "restarting", restarts: 1, nextTryAt: new Date(Date.now() + 30_000).toISOString() },
+        startWaiting(space: string) { if (turnedOff) return undefined; launchedSpaces.push(space); return running.promise.then(answer => ({ ...answer, space })); },
+      } : {}),
     }),
   });
   type Peer = NonNullable<ReturnType<Parameters<typeof routeRequests>[0]["active"]>>;
@@ -85,6 +91,7 @@ async function fixture(home: string, version: number) {
   const answer: HostedManager = { space: "alpha", state: "answering", restarts: 0 };
   return { start, replies, counters, decisions, launches: () => launchedSpaces.length, launchedSpaces, boot, running, answer, worker, route,
     advanceClock(ms: number) { now += ms; },
+    turnOff() { turnedOff = true; },
     atAdmission(deliver: typeof deliverAtHead) { deliverAtHead = deliver; }, async close() {
     boot.resolve(); running.resolve(answer);
     await worker.settled();
@@ -96,13 +103,13 @@ async function fixture(home: string, version: number) {
 
 let cellsRun = 0;
 
-async function cell(runCell: (run: Awaited<ReturnType<typeof fixture>>) => Promise<void>, version = MANAGER_START_ADMISSION_PROTOCOL, mockTimeouts = true): Promise<void> {
+async function cell(runCell: (run: Awaited<ReturnType<typeof fixture>>) => Promise<void>, version = MANAGER_START_ADMISSION_PROTOCOL, mockTimeouts = true, waiting = false): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), "manager-start-admission-"));
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = home;
   if (mockTimeouts) mock.timers.enable({ apis: ["setTimeout"] });
   try {
-    const run = await fixture(home, version);
+    const run = await fixture(home, version, waiting);
     try { await runCell(run); cellsRun++; } finally { await run.close(); }
   } finally {
     if (mockTimeouts) mock.timers.reset();
@@ -262,6 +269,25 @@ for (const disconnectFirst of [true, false]) await cell(async run => {
   assert.equal(run.launches(), disconnectFirst ? 0 : 1, "only a recorded grant can launch");
   if (disconnectFirst) assert.deepEqual(run.replies, [], "a withdrawn start writes no reply");
 });
+
+// The queue is still held by what else starts here, and the person asked for this one.
+await cell(async run => {
+  run.start();
+  await flush();
+  assert.deepEqual([run.decisions, run.launches()], [[true], 1], "a Manager that waits for its next try starts without waiting for the queue");
+  run.running.resolve(run.answer);
+  await flush();
+  assert.deepEqual(run.replies, [{ v: DAEMON_PROTOCOL_VERSION, id: "start", ok: true, result: run.answer }]);
+}, MANAGER_START_ADMISSION_PROTOCOL, true, true);
+
+// Somebody turned the space off while the owner was asked about this start.
+await cell(async run => {
+  run.atAdmission(deliver => { run.turnOff(); deliver(); });
+  run.start();
+  await flush();
+  assert.deepEqual([run.decisions, run.launches()], [[true], 0], "a start that was asked for before that starts nothing any more");
+  assert.deepEqual(run.replies, [{ v: DAEMON_PROTOCOL_VERSION, id: "start", ok: true, result: { space: "alpha", state: "stopped", restarts: 0 } }]);
+}, MANAGER_START_ADMISSION_PROTOCOL, true, true);
 
 async function socketDisconnectCell(run: Awaited<ReturnType<typeof fixture>>, inProcess: boolean): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), "mq-"));

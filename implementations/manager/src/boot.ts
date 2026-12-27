@@ -58,6 +58,7 @@ export interface ManagerBootDeps {
   logSeatMeshTransitions: (...args: Parameters<Manager["logSeatMeshTransitions"]>) => ReturnType<Manager["logSeatMeshTransitions"]>;
   reconcileGoalIndex: (...args: Parameters<Manager["reconcileGoalIndex"]>) => ReturnType<Manager["reconcileGoalIndex"]>;
   reconcileStaticLifecycles: (...args: Parameters<Manager["reconcileStaticLifecycles"]>) => ReturnType<Manager["reconcileStaticLifecycles"]>;
+  pendingRetirements: () => Manager["retirement"]["pending"];
   recoverBootSleepers: () => Promise<void>;
   registerManagerService: (...args: Parameters<Manager["registerManagerService"]>) => ReturnType<Manager["registerManagerService"]>;
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
@@ -99,6 +100,7 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     logSeatMeshTransitions: (...args) => m["logSeatMeshTransitions"](...args),
     reconcileGoalIndex: (...args) => m["reconcileGoalIndex"](...args),
     reconcileStaticLifecycles: (...args) => m["reconcileStaticLifecycles"](...args),
+    pendingRetirements: () => m["retirement"].pending,
     recoverBootSleepers: () => m["sleepComponent"].recoverBootSleepers(),
     registerManagerService: (...args) => m["registerManagerService"](...args),
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
@@ -233,6 +235,14 @@ export class ManagerBoot {
     if (!this.userMode) return this.auth ? {} : undefined;
     const owner = this.remoteAuthority?.owner;
     return owner ? { owner } : undefined;
+  }
+
+  /** Take up what the last stop left in user mode. The retirements it owes hold their names first. A default stop
+   *  also records a seat it released while the seat was still running: this start adopts that seat, or retires
+   *  it when the runtime proves it gone. Static seats stay on the startup sweep. */
+  private resumeStopped(): void {
+    this.deps.pendingRetirements().load();
+    void this.parts.preservation.adoptReleasedSeats().catch((e) => console.error(`! a released seat was not adopted: ${rejectionText(e)}`));
   }
 
   async runStart(): Promise<void> {
@@ -426,11 +436,7 @@ export class ManagerBoot {
     const startupReconcile = this.auth && !this.userMode ? this.reconcileStaticLifecycles() : undefined;
     if (startupReconcile)
       void startupReconcile.catch((e) => console.error(`! ${STARTUP_RECONCILING}: ${rejectionText(e)} - no per-alias retry could be planned; a later manager start re-reads unfinished durable terminals`));
-    // A default stop records a user-mode seat it released while the seat was still running. This
-    // start adopts that seat, or retires it when the runtime proves it gone. Static seats stay on
-    // the sweep above.
-    if (this.userMode)
-      void this.parts.preservation.adoptReleasedSeats().catch((e) => console.error(`! a released seat was not adopted: ${rejectionText(e)}`));
+    if (this.userMode) this.resumeStopped();
     // The manager serves NO ctl tiers - its whole control surface is the v0.4
     // service endpoint registered below. The old three-tier rail (self/manager/admin) is deleted;
     // `ctl.delivery`/`ctl.delivery-admin` (the delivery daemon) and `ctl.auth-admin` (the auth
@@ -454,8 +460,8 @@ export class ManagerBoot {
       this.daemonRenewalLeaseTimer = setInterval(() => { void this.parts.credentialRenewal.keepDaemonRenewalLease(); }, MANAGER_LEASE_RENEW_MS);
       this.daemonRenewalLeaseTimer.unref?.();
       await this.renewDaemonCreds();
-      this.credRenewTimer = setInterval(() => { void this.renewDaemonCreds(); }, credRenewIntervalMs(STANDING_RENEWABLE_TTL_SEC));
-      this.credRenewTimer.unref?.();
+      this.credRenewTimer = setInterval(() => { void this.renewDaemonCreds(); }, credRenewIntervalMs(STANDING_RENEWABLE_TTL_SEC)).unref();
+      this.parts.credentialRenewal.startEndpointCheck();
     } else if (this.remoteAuthority) {
       if (this.remoteAuthority.renewStandingBundle) await this.renewRemoteStandingBundle();
       else await this.renewRemoteExecutor();
@@ -502,6 +508,7 @@ export class ManagerBoot {
     console.error("manager startup: binding the service endpoint");
     await this.registerManagerService();
     if (this.staticLifecycle.stopping) return;
+    this.deps.pendingRetirements().start();
     await this.deps.recoverBootSleepers();
     if (this.staticLifecycle.stopping) return;
     // Stand up the standing goal-writer connection for spawn-as-action — AFTER

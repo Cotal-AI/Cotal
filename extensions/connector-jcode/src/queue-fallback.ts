@@ -224,6 +224,16 @@ export function nextFallbackDelay(current: number): number {
 }
 
 /**
+ * Whether an arriving message starts the pacing over at the first delay, replacing a tick already
+ * scheduled. `nextDelay` is the delay that would follow that tick.
+ *
+ * A pending first tick stays: replacing it on every message would let steady traffic postpone it forever.
+ */
+export function arrivalRestartsPacing(tickPending: boolean, nextDelay: number): boolean {
+  return !tickPending || nextDelay > nextFallbackDelay(FALLBACK_INITIAL_MS);
+}
+
+/**
  * Whether the loop must stay armed.
  *
  * Deliberately NOT the same question as {@link nextFallbackAction}. A tick that can do nothing right

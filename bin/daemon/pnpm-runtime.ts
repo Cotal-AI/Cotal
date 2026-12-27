@@ -1,4 +1,4 @@
-import { cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { constants, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { executionSha256, protectedExecutionEntry, type ExecutionInventoryEntry } from "../cotal.js";
 
@@ -117,11 +117,17 @@ export function readPnpmRuntime(root: string, source: string): { instances: stri
   return { instances, inventory: JSON.stringify(rows) };
 }
 
+/** Clone files where the file system can and copy them elsewhere. Never hard links: each copy has to stay as it was made.
+ *  The filter is there because Node's copy without one ignores the clone mode. */
+export function cloneTree(source: string, target: string): void {
+  cpSync(source, target, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE, filter: () => true });
+}
+
 export function copyPnpmRuntime(root: string, target: string, instances: readonly string[]): void {
   mkdirSync(target, { mode: 0o700 });
   for (const instance of instances) {
     const destination = join(target, relative(root, instance));
     mkdirSync(dirname(destination), { recursive: true });
-    cpSync(instance, destination, { recursive: true, verbatimSymlinks: true });
+    cloneTree(instance, destination);
   }
 }

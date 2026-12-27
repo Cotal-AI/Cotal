@@ -1,7 +1,7 @@
 import { registry, type Connector, type ConnectorSetupProvider } from "@cotal-ai/core";
 import { connectorInstallHint, manifestExtensionNames, materializeFromManifest } from "@cotal-ai/workspace";
 
-type ExecutionHooks = "buildLaunch" | "launchUnavailable" | "seatModes" | "eventChannel" | "waitsForOperator";
+type ExecutionHooks = "buildLaunch" | "needsFullAccess" | "launchUnavailable" | "seatModes" | "eventChannel" | "waitsForOperator";
 
 type AwaitableHooks<T> = {
   [K in keyof T]: NonNullable<T[K]> extends (...args: infer Args) => infer Result

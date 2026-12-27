@@ -200,7 +200,7 @@ export const TAKE_RETRY_MS = 10_000;
  *  its own verdict, even on entries an overlapping frame has already committed. */
 export const MAX_IN_FLIGHT = MAX_INBOX * 2;
 /** How many future-stamped recall ids one session will remember having handed over. See
- *  {@link AgentInbox.recallAheadRoom}. */
+ *  {@link RecallWalk.aheadRoom}. */
 export const MAX_AHEAD = 256;
 /** How many overflow-evicted ambient messages {@link AgentInbox.evictedClassifications} remembers
  *  the class of. */
