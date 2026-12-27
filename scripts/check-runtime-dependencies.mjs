@@ -83,6 +83,8 @@ function isClassifiedComputedLoad(prefix, expression) {
 export function runtimeDependencyExemption(name, file, specifier) {
   if (name === '@cotal-ai/connector-jcode' && file === 'dist/index.js' && specifier === 'tsx')
     return 'The source-launch branch resolves the TypeScript loader; published dist selects host.js without evaluating that branch.';
+  if (name === '@cotal-ai/connector-claude-code' && ['dist/saved-session-reader.mjs', 'dist/structured-session-reader.mjs'].includes(file) && specifier === 'claude-agent-sdk-files')
+    return 'npm leaves this optional package out where it cannot reach a registry. The connector looks for it before it starts one of these readers.';
   return undefined;
 }
 
