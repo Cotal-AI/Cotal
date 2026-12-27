@@ -20,7 +20,7 @@ a lane.
    temporary files, copies, worktrees and processes. Check it. If a worker has already ended, remove the
    leftovers yourself, but only things that clearly belong to this lane.
 5. **Stop workers that are no longer needed,** after their results are safe.
-6. **Remove your reminder** and tell the orchestrator.
+6. **Remove your reminder,** tell the orchestrator, and leave the lane's channel. The workers leave it too.
 
 **If the lane is cancelled,** do steps 3 to 6 and write down why it ended and what remains.
 
