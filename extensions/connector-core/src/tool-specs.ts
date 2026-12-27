@@ -741,10 +741,14 @@ export function cotalToolSpecs(
           .describe(
             "The id of the peer's message this DM answers. Several DMs can answer the same message. Omit it to answer the peer's oldest unanswered message; when that peer's waiting messages belong to more than one conversation, the DM is refused with their ids.",
           ),
+        newConversation: z
+          .boolean()
+          .optional()
+          .describe("Set true when this DM answers none of the peer's messages. Those messages keep waiting for an answer. Don't combine it with replyTo."),
       },
-      async run(agent, _config, { to, text: msg, replyTo }: { to: string; text: string; replyTo?: string }) {
+      async run(agent, _config, { to, text: msg, replyTo, newConversation }: { to: string; text: string; replyTo?: string; newConversation?: boolean }) {
         try {
-          const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo });
+          const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo, newConversation });
           const dup = ack.duplicate ? " duplicate publication." : "";
           const who = recipient.name.trim() ? recipient.name : shownParticipant(recipient.name, recipient.id);
           const unrostered = recipientStatusAtSend === "unrostered"

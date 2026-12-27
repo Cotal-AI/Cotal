@@ -52,6 +52,8 @@ export interface AgentHandle {
   readonly headless?: true;
   /** A local durable reference for a runtime that can later adopt this handle. */
   readonly reference?: RuntimeReference;
+  /** A local durable reference for closing the launch's work scope independently of terminal custody. */
+  readonly workReference?: RuntimeReference;
   /** OS pid of the spawned child, when the backend owns a real process (pty/host); absent for
    *  backends that don't (tmux/cmux attach to an externally-owned process). */
   readonly pid?: number;
@@ -137,14 +139,19 @@ export interface Runtime {
    * that hold no process-owning PTY master. */
   readonly supportsRelease?: boolean;
   /** True only when every spawned handle supplies authoritative waitForWorkExit. A requested
-   *  restart policy is refused before launch when absent or false. Built-in PTY does not provide
-   *  descendant containment and must not declare this. */
+   *  restart policy is refused before launch when absent or false. Built-in PTY scopes do not
+   *  contain work handed to other services and do not provide this proof. */
   readonly supportsWorkClosure?: boolean;
   /** Prove all local work for this durable launch reference ended before a successor manager
    *  restarts it. Requires the same ownership and closure guarantees as waitForWorkExit, including
    *  detached descendants. An absent record is unknown, never proof. Missing means restart across
    *  a manager crash is unsupported, even when ordinary seat-process reap is available. */
   reapWork?(reference: RuntimeReference): Promise<void>;
+  /** Whether new launches get a work scope, or why the runtime launches without one. */
+  readonly workScope?: { readonly available: true } | { readonly available: false; readonly reason: string };
+  /** End and verify the processes inside the scope addressed by a handle's workReference. This
+   *  does not prove that work handed to another service or machine has ended. */
+  closeWorkScope?(reference: RuntimeReference): Promise<void>;
   /** True when every handle this runtime spawns reports {@link AgentHandle.startupOutcome}. A `once`
    *  spawn on a connector with {@link Connector.onceNeedsConfirmed} is refused without it. */
   readonly reportsStartupOutcome?: boolean;

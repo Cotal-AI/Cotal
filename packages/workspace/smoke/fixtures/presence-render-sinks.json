@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1299,
+    "total": 1304,
     "honest-text": 77,
-    "presence-only-glyph/count": 143,
+    "presence-only-glyph/count": 146,
     "command-ack": 26,
-    "non-render/control": 1053
+    "non-render/control": 1055
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -73,16 +73,37 @@
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
-      "anchor": "`${lastKnown}${present.length} ${present.length === 1 ? \"agent\" : \"agents\"} present.`",
+      "anchor": "`${lastKnown}${counted(shown.length - chats, \"agent\")}${chats ? ` and ${counted(chats, \"chat session\")}` : \"\"} present.`",
       "class": "presence-only-glyph/count",
-      "rationale": "Counts present agents and labels a last-known snapshot without making a progress claim."
+      "rationale": "Counts present agents and chat sessions and labels a last-known snapshot without making a progress claim."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
-      "anchor": "matches(present)",
+      "anchor": "` and ${counted(chats, \"chat session\")}`",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present chat sessions without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "counted(chats, \"chat session\")",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present chat sessions without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${lastKnown}${candidates.length} participants are named ${name}. Use an instance ID to check one.`",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts the participants that share a requested name without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "named(present)",
       "class": "non-render/control",
-      "rationale": "Resolves the requested display name among the present agents."
+      "rationale": "Resolves the requested display name among the present participants."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
@@ -6908,6 +6929,13 @@
       "rationale": "The status variable holds command guidance for inspecting the manager, not an agent's presence or reported progress."
     },
     {
+      "path": "implementations/cli/src/commands/agents.ts",
+      "kind": "status-token",
+      "anchor": "eason === \"requested\" ? \"waiting\" : \"failed\" };\n  }\n  if ",
+      "class": "non-render/control",
+      "rationale": "\"waiting\" is the color tone of a stopped agent's process column; the text beside it says when and why the agent stopped."
+    },
+    {
       "path": "implementations/cli/src/commands/service-registry.ts",
       "kind": "status-token",
       "anchor": "w.state === \"stopped\" ? \"waiting\" : \"failed\" }, next: { t",
@@ -9128,6 +9156,13 @@
       "anchor": "\"waiting\"",
       "class": "non-render/control",
       "rationale": "A state of the skill report the selection command reads ('waiting': the change waits for the turn to end), not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/sleep-wake.ts",
+      "kind": "derived-output",
+      "anchor": "pin.beforeTargetSubmit = (row) => {\n    inspected = true;\n    // A waking row hides the stopped marker, including after an interrupted wake.\n    if (row.stopped || row.status === \"waking\") warn(t.space, on);\n  }",
+      "class": "non-render/control",
+      "rationale": "Reads the Manager's row to decide whether to print the wake warning; the status itself is not rendered."
     },
     {
       "path": "implementations/cli/src/commands/update-linux-package.ts",

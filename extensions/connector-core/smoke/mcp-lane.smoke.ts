@@ -116,14 +116,14 @@ function fake(): Fake {
   };
   return f;
 }
-function open(o: { consent?: McpConsent; sealed?: boolean; d?: Fake } = {}) {
+function open(o: { consent?: McpConsent; sealed?: boolean; d?: Fake; asleep?: () => boolean } = {}) {
   let consent: McpConsent = o.consent ?? "allowed";
   const rows = { mcpRow: (revision: string, id: string) => (revision !== "v".repeat(16) ? "stale" as const : id === ROW ? "ok" as const : "not-found" as const) };
   const d = o.d ?? fake();
   const l = new McpLane(rows, { consent: () => consent, warn: (m) => logs.push(m) });
   l.bindRuntime(RT);
   const sealed = o.sealed ?? true;
-  const detach = l.attach(d, () => sealed);
+  const detach = l.attach(d, () => sealed, () => o.asleep?.() === true);
   const tpl = () => { const a = l.templates({ runtimeId: RID }, caller()); if (!a.ok) throw new Error(a.reason); return a.data; };
   return { l, d, detach, tpl, setConsent: (a: McpConsent) => { consent = a; } };
 }
@@ -133,6 +133,30 @@ const change = (templates: string, k: number, op: "enable" | "disable" | "remove
   ({ runtimeId: RID, key: key(k), templates, op, persistence: "session", revision: "v".repeat(16), resourceId }) as McpChangeInput;
 const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { state: { status: string } } }) =>
   a.ok ? a.data!.state.status : `${a.code}/${a.reason}`;
+
+{
+  let asleep = true;
+  const { l, d, tpl } = open({ asleep: () => asleep });
+  const late = verdict(await l.change(create(tpl().revision, 900), budget(), caller()) as never);
+  check("a change after the agent agreed to sleep is unavailable, stopping, and reaches no harness", late === "unavailable/stopping" && d.calls.length === 0, late);
+  const both = verdict(await l.change(create(tpl().revision + 1, 901), budget(), caller()) as never);
+  check("the sleep comes before a stale page in the order of the refusals", both === "unavailable/stopping", both);
+  const during = tpl();
+  asleep = false;
+  const after = tpl();
+  const off = open({ asleep: () => true, consent: "off" }).tpl();
+  check("a cell that stays locked after the sleep keeps its own reason",
+    off.templates.every((c) => typeof c.availability === "object" && !c.availability.locked.includes("about to sleep")), off.templates);
+  check("the page shows every cell locked while the agent is about to sleep, under a revision of its own",
+    [...during.templates, ...during.changes].every((c) => typeof c.availability === "object")
+    && [...after.templates, ...after.changes].some((c) => c.availability === "enabled") && during.revision !== after.revision, { during, after });
+  const taken = verdict(await l.change(create(tpl().revision, 900), budget(), caller()) as never);
+  check("control: the same key is taken once the agent goes on", taken === "applied" && d.calls.length === 1 && !l.changing, taken);
+  d.next = async (r) => { asleep = true; r.fence(); return { durable: "not-applicable", live: "proved" }; };
+  const caught = await l.change(create(tpl().revision, 902, { definition: defn({ name: "late" }) }), budget(), caller());
+  check("a sleep agreed after admission is caught by the fence before the write: refused stopping, not executed",
+    JSON.stringify(caught).includes('"reason":"stopping","executed":false'), caught);
+}
 
 {
   // The agent endpoint asks the live connection on each request (Z2): an encrypted remote transport
@@ -262,12 +286,14 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   mock.timers.tick(10_000); await flush();
   const a = await first;
   check("a call past the hand-over bound answers applying", JSON.stringify(a).includes('"applying"'));
+  const held = l.changing;
   check("while it is with the harness a second change is busy",
     verdict(await l.change(create(t.revision, 2, { definition: defn({ name: "two" }) }), budget(), caller()) as never) === "unavailable/busy");
   const before = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
   mock.timers.tick(AGENT_MCP_STUCK_MS); await flush();
   check("after 60 s every cell is locked with the restart reason", tpl().templates.every((x) => typeof x.availability === "object" && /restart/.test(x.availability.locked)));
   const after = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
+  check("only a restart helps then, so the change no longer keeps the agent from sleeping", held && !l.changing);
   check("the watchdog ends a hung change past its fence as a final unknown (control: it read applying before the watchdog)",
     before.includes('"applying"') && after.includes('"status":"unknown","final":true'), { before, after });
   mock.timers.reset();

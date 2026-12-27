@@ -11,8 +11,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { namedSeatHomeDir } from "@cotal-ai/core";
+import { isJcodeSessionId } from "./managed-session.js";
 
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/;
 const MARKER = "cotal-resume.json";
 /** Reads of a session that keeps changing under the fork before it is refused as unstable. */
 const STABLE_READ_ATTEMPTS = 5;
@@ -23,9 +24,7 @@ const TITLE_MAX = 1024;
 /** The seat's private Jcode home under `root` (the launch's COTAL_JCODE_HOME), keyed by space and
  *  name. host.ts claims it; buildLaunch reads it to see whether the seat already owns its fork. */
 export function jcodeSeatHome(root: string, space: string, name: string): string {
-  const slug = `${space}-${name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-  const key = createHash("sha256").update(`${space}\0${name}`).digest("hex").slice(0, 12);
-  return join(root, ".cotal", "jcode", `${slug || "agent"}-${key}`);
+  return namedSeatHomeDir(root, "jcode", space, name);
 }
 
 /** The seat's record of its fork (source, fork, title, transcript hash), which the manager reads
@@ -157,7 +156,7 @@ function readOptional(path: string, refuse: (why: string) => never): Buffer | un
  * snapshot and adds no message it already holds, and refused as unstable when that does not happen.
  */
 export function readJcodeForkSource(sourceHome: string, sessionId: string): JcodeForkSource {
-  if (!SESSION_ID.test(sessionId) || sessionId.includes(".."))
+  if (!isJcodeSessionId(sessionId))
     throw new Error(`jcode connector: cannot resume ${JSON.stringify(sessionId)}: not a Jcode session id`);
   const snapshotPath = join(sourceHome, "sessions", `${sessionId}.json`);
   const journalPath = join(sourceHome, "sessions", `${sessionId}.journal.jsonl`);
@@ -305,7 +304,7 @@ export function readJcodeLiveSnapshot(bytes: Buffer, sessionId: string, cwd: str
   const refuse = (why: string): never => {
     throw new Error(`jcode connector: the approved live session does not match this launch: ${why}`);
   };
-  if (!SESSION_ID.test(sessionId) || sessionId.includes("..")) refuse("not a Jcode session id");
+  if (!isJcodeSessionId(sessionId)) refuse("not a Jcode session id");
   let text = "";
   try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { refuse("it is not UTF-8"); }
   let header: Record<string, unknown> | undefined;
@@ -360,7 +359,7 @@ export function ownedJcodeFork(seatHome: string, sessionId: string): ForkMarker 
     throw new Error(`jcode connector: ${markerPath} is not valid JSON (${(error as Error).message}); remove it to fork session ${sessionId} again`);
   }
   if (!isRecord(marker)) throw new Error(`jcode connector: ${markerPath} is not a fork record; remove it to fork session ${sessionId} again`);
-  if (marker.source !== sessionId || typeof marker.fork !== "string" || !SESSION_ID.test(marker.fork) ||
+  if (marker.source !== sessionId || !isJcodeSessionId(marker.fork) ||
       !existsSync(join(seatHome, "sessions", `${marker.fork}.json`)))
     return undefined;
   return { source: marker.source, fork: marker.fork, ...(typeof marker.title === "string" ? { title: marker.title } : {}),

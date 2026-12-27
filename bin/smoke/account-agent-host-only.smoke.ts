@@ -42,11 +42,13 @@ const asked: string[] = [];
 /** The spaces that were asked which account they are, and how the ones answer that don't say: an error, that they have no such question, or
  *  nothing at all. */
 const looked: string[] = [], silent = new Map<string, "error" | "unknown" | "nothing">();
+/** What a space says of itself, and the questions that still wait for that. */
+const authority = (space: string): string => JSON.stringify({ v: 1, kind: "service-endpoint-authority-info", space, accountPublicKey: answers[space] ?? FIRST }), unanswered: (() => void)[] = [];
 const server = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/api/auth/token") { res.end(JSON.stringify({ token: `${encode({ alg: "EdDSA", typ: "JWT" })}.${encode({ sub: "person", exp: Math.floor(Date.now() / 1000) + 3600 })}.${encode("signature")}` })); return; }
   const space = /^\/exchange\/([a-z-]+)\/service-endpoint-authority$/.exec(req.url ?? "")?.[1];
-  if (space && req.method === "GET") { looked.push(space); const how = silent.get(space); if (how === "nothing") return; if (how) { res.writeHead(how === "error" ? 503 : 404); res.end("{}"); return; } res.end(JSON.stringify({ v: 1, kind: "service-endpoint-authority-info", space, accountPublicKey: answers[space] ?? FIRST })); return; }
+  if (space && req.method === "GET") { looked.push(space); const how = silent.get(space); if (how === "nothing") { unanswered.push(() => res.end(authority(space))); return; } if (how) { res.writeHead(how === "error" ? 503 : 404); res.end("{}"); return; } res.end(authority(space)); return; }
   // It takes the request and doesn't say how it stands, as while its owner has not decided.
   if (space && req.method === "POST") { asked.push(space); req.resume(); res.writeHead(503); res.end("{}"); return; }
   res.writeHead(404); res.end("{}");
@@ -134,6 +136,7 @@ try {
   await apply(third.reconciler, "fresh", "waits");
   assert.deepEqual([asked, records("waits")], [["waits", "waits"], saved]);
   assert.deepEqual([seen(third.reconciler, "waits")[0], typeof seen(third.reconciler, "waits")[1]], ["connected", "string"], "and it is shown beside the space");
+  await third.services.close(); // It would go on asking which account that space is, in the middle of the counts below.
   ok("a saved connection comes back after a restart, and the account neither asks for it nor removes it");
 
   assert.equal((await connectCheck("fresh", home)).outcome, "ready-to-register");
@@ -188,6 +191,32 @@ try {
   assert.deepEqual([launched(), real.status("fresh").state], [["fresh"], "stopped"]);
   silent.delete("fresh");
   ok("turning the space off ends the question at once, and nothing starts afterwards");
+
+  // An update begins while a start still asks, and is given up later.
+  const during = async (answer: string) => {
+    silent.set("fresh", "nothing");
+    const before = looked.length, begun = real.start("fresh");
+    await until("the question", () => looked.length > before);
+    const update = real.prepareGenerationRestart("fixture");
+    silent.delete("fresh"); answers.fresh = answer; unanswered.pop()!();
+    await update;
+    return (await begun).state;
+  };
+  assert.equal(await during(FIRST), "restarting", "the update holds the start back");
+  answers.fresh = OTHER;
+  const again = looked.length;
+  await real.abortGenerationRestart("fixture");
+  await until("the start that goes on", () => real.status("fresh").state === "refused");
+  assert.deepEqual([looked.length, launched()], [again + 1, ["fresh"]], "it asks once more, and that answer counts");
+  assert.equal(await during(OTHER), "restarting");
+  await real.abortGenerationRestart("fixture");
+  await until("the start that goes on", () => real.status("fresh").state === "refused");
+  const settled = looked.length;
+  await real.prepareGenerationRestart("fixture"); await real.abortGenerationRestart("fixture");
+  await pause(2_500);
+  assert.deepEqual([looked.length, real.status("fresh").state, launched()], [settled, "refused", ["fresh"]], "a space that was refused isn't tried again after an update");
+  await real.disconnect("fresh", { local: true });
+  ok("a start that an update held back asks again before it launches, and a refused one doesn't go on");
 
   const count = looked.length, plain = real.start("waits");
   await until("the start", () => launched().includes("waits"));

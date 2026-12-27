@@ -123,6 +123,9 @@ export const ROW_COPY = {
   updatingConnected: "Cotal is updating. This space is connected.",
   updatingSpace: "Cotal is updating this space. It connects again by itself.",
   unlisted: "The background service doesn't say whether this space is on this computer. Restart it to find out.",
+  waitsForService: "Waiting for the background service.",
+  serviceStopped: "No agent can run here while the background service is stopped.",
+  serviceNotSetUp: "No agent can run here until the background service is set up.",
   unnamedHost: "Connected. This computer isn't known in the space yet, so no agent can start here.",
   unsaidApps: "Connected. Cotal doesn't know yet which agent apps it can use here.",
   noApp: "Connected. Install an agent app to run agents here.",
@@ -134,16 +137,18 @@ export const ROW_COPY = {
 const CONNECTING: Record<string, string> = {
   asking: "Asking the space to let this computer in…",
   checking: "Checking the space…",
-  clearing: "Clearing this computer's old sign-ins…",
+  clearing: "Tidying up after last time…",
   joining: "Almost there…",
   resuming: "Picking up earlier work…",
   apps: "Setting up your agent apps…",
+  program: "Getting Cotal ready for your agents. This takes longer the first time…",
 };
 /** How far a space is with connecting. Where its part can be counted, it says how much of it is done. `again` is a start after one that failed. */
 export function connectingCopy(step?: unknown, done?: unknown, total?: unknown, again = false): string {
   const what = typeof step === "string" && Object.hasOwn(CONNECTING, step) ? CONNECTING[step]! : undefined, lead = again ? "Trying again" : "Connecting";
   if (!what) return `${lead}…`;
-  return typeof done === "number" && typeof total === "number" && total > 0 && step !== "checking" ? `${lead}. ${what.slice(0, -1)} (${Math.min(100, Math.floor(100 * done / total))}%)…` : `${lead}. ${what}`;
+  const counted = typeof done === "number" && typeof total === "number" && Number.isFinite(total) && done >= 0 && done < total;
+  return counted && step !== "checking" ? `${lead}. ${what.slice(0, -1)} (${Math.floor(100 * done / total)}%)…` : `${lead}. ${what}`;
 }
 
 export const AGENT_ACTION_COPY = {

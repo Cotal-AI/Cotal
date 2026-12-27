@@ -1122,7 +1122,7 @@ try {
     writeFileSync(path, `---\nname: blank-agent\nagent: ${JSON.stringify(pin)}\n---\nBody.\n`);
     const show = native(["persona", "show", "blank-agent", "--plain"]);
     check(`persona show treats ${JSON.stringify(pin)} as no application pin`,
-      show.status === 0 && show.stdout.includes("Application: user default"), show.stdout + show.stderr);
+      show.status === 0 && /^\s*Application:\s+user default$/m.test(show.stdout), show.stdout + show.stderr);
     for (const [want, flags] of [["claude", []], ["jcode", ["--harness", "jcode"]]] as const) {
       const spawn = native(["spawn", "blank-agent", "--foreground", "--dry-run", "--json", ...flags],
         MESH, { ...childEnv, COTAL_DEFAULT_AGENT: "claude" });

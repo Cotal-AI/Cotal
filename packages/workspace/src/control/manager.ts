@@ -36,6 +36,7 @@ import {
   dialerFor,
   resolveService,
   standaloneConnectOpts,
+  type AgentStopped,
   type ControlReply,
   type EpCaller,
   type EpInstanceLiveness,
@@ -97,6 +98,8 @@ const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: 
   resolveAgent: { command: "resolve-agent" },
   resolveCwd: { command: "resolve-cwd" },
   stop: { command: "despawn", targeted: true },
+  sleep: { command: "sleep", targeted: true },
+  wake: { command: "wake", targeted: true },
   stopSelf: { command: "stop", self: true },
   attach: { command: "attach", targeted: true },
   input: { command: "input", targeted: true },
@@ -156,25 +159,14 @@ async function askManagerEp(
   let selected = pin?.expectedSeat;
   const mapped = EP_COMMANDS[op];
   if (!mapped) return { ok: false, error: `unknown manager op "${op}" (no v0.4 command mapping)` };
+  const sleepWake = op === "sleep" || op === "wake";
   // No class-queue read may stand in for the manager that presence says holds this seat.
   // An explicit instance can inspect its own live seats even before they join the mesh.
   if (!selected && !auth.bearer && (mapped.command === "inspect" || mapped.targeted)) {
-    const name = String(args?.name ?? "").trim();
-    if (!name) return { ok: false, code: "bad-request", error: `${op} requires a name` };
-    try {
-      const seat = presenceSeat(await client.roster({ space, server }), name, { instanceId });
-      instanceId ??= seat.instanceId;
-      selected = seat.expectedSeat;
-    } catch (error) {
-      if (!isCommandFailure(error)) throw error;
-      if (error.code !== "TARGET_NOT_FOUND" || instanceId === undefined) {
-        const code = error.code === "TARGET_NOT_FOUND" ? "not-found" : error.code === "TARGET_AMBIGUOUS" ? "failed-precondition" : "unavailable";
-        const targetRefusal = error.code === "TARGET_AMBIGUOUS" ? "TARGET_AMBIGUOUS"
-          : error.code === "TARGET_NOT_FOUND" ? "TARGET_NOT_FOUND"
-          : error.code === "USAGE_INVALID" ? "USAGE_INVALID" : "TARGET_UNAVAILABLE";
-        return { ok: false, code, error: error.message, preSubmitRefusal: true, nativeOutcome: "not-executed", targetRefusal };
-      }
-    }
+    const target = await managerPresenceTarget(client, { space, server }, op, String(args?.name ?? "").trim(), instanceId, sleepWake);
+    if ("refusal" in target) return target.refusal;
+    instanceId = target.instanceId;
+    selected = target.expectedSeat;
   }
   if (selected) args = { ...args, name: selected.name };
   // Each attempt is a new connection, so a user bearer's connection nonce is minted afresh with it.
@@ -202,7 +194,9 @@ async function askManagerEp(
     // multi-manager space addresses the intended manager, never whichever wins the class anycast.
     const followsGoal = (GOAL_BEARING_COMMANDS as readonly string[]).includes(mapped.command);
     const resolveCommands = [...new Set([mapped.command, ...(mapped.targeted ? ["inspect"] : []), ...(followsGoal ? ["goal-result"] : [])])];
-    const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, ...(followsGoal ? { optionalCommands: ["goal-result"] } : {}), ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.minEpoch !== undefined ? { minEpoch: pin.minEpoch } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
+    const optionalCommands = followsGoal ? ["goal-result"] : sleepWake ? [mapped.command] : undefined;
+    const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, optionalCommands, ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.minEpoch !== undefined ? { minEpoch: pin.minEpoch } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
+    if (sleepWake && !service.commands.has(mapped.command)) return missingSleepWake(op, service.responder.instanceId);
     let target: EpVerbTarget | undefined;
     let sendArgs = args;
     if (mapped.command === "prepare-preservation" && args) {
@@ -225,7 +219,7 @@ async function askManagerEp(
         // proof that this targeted action was never submitted.
         return { ...refused, preSubmitRefusal: true, managerInstanceId: info.responder.instanceId, managerEpoch: info.responder.epoch, error: `could not resolve "${name}": ${refused.error}` };
       }
-      const row = info.reply.data as { id: string; lifecycleUid: string };
+      const row = info.reply.data as InspectedAgent;
       // The caller's own pin is checked first, so a run the caller chose that was replaced says so.
       if (pin?.expectedTarget && (row.id !== pin.expectedTarget.id || row.lifecycleUid !== pin.expectedTarget.lifecycleUid))
         return { ok: false, code: "not-found", error: `${name} was replaced by a new run since it was selected, so nothing was sent; refresh the agent list and try again`, preSubmitRefusal: true, selectedSeatChanged: true };
@@ -253,6 +247,7 @@ async function askManagerEp(
       };
       const { name: _dropped, ...rest } = args ?? {};
       sendArgs = Object.keys(rest).length ? rest : undefined;
+      pin?.beforeTargetSubmit?.(row);
     }
     const blocked = followsGoal ? goalFollowRefusal(service) : undefined;
     if (blocked) return { ...controlReplyFrom(blocked.reply), nativeOutcome: "not-executed", managerInstanceId: service.responder.instanceId, managerEpoch: service.responder.epoch };
@@ -310,6 +305,42 @@ async function askManagerEp(
   } finally {
     await drainAndClose(nc, 2_000);
   }
+}
+
+/** The Manager's own row for one agent, as its `inspect` answers it. */
+interface InspectedAgent { id: string; lifecycleUid: string; status: string; stopped?: AgentStopped }
+
+async function managerPresenceTarget(
+  client: ControlClient,
+  at: { space: string; server: string },
+  op: string,
+  name: string,
+  instanceId: string | undefined,
+  includeAsleep: boolean,
+): Promise<Pick<ManagerPin, "instanceId" | "expectedSeat"> | { refusal: ManagerReply }> {
+  if (!name) return { refusal: { ok: false, code: "bad-request", error: `${op} requires a name` } };
+  try {
+    const roster = await client.roster(at);
+    const candidates = includeAsleep && instanceId !== undefined
+      ? roster.filter((peer) => peer.card.meta?.["ai.cotal.manager.instance"] === instanceId)
+      : roster;
+    const seat = presenceSeat(candidates, name, { instanceId, includeAsleep });
+    return { instanceId: instanceId ?? seat.instanceId, expectedSeat: seat.expectedSeat };
+  } catch (error) {
+    if (!isCommandFailure(error)) throw error;
+    if (error.code === "TARGET_NOT_FOUND" && instanceId !== undefined) return { instanceId };
+    const code = error.code === "TARGET_NOT_FOUND" ? "not-found" : error.code === "TARGET_AMBIGUOUS" ? "failed-precondition" : "unavailable";
+    const targetRefusal = error.code === "TARGET_AMBIGUOUS" || error.code === "TARGET_NOT_FOUND" || error.code === "USAGE_INVALID" ? error.code : "TARGET_UNAVAILABLE";
+    return { refusal: { ok: false, code, error: error.message, preSubmitRefusal: true, nativeOutcome: "not-executed", targetRefusal } };
+  }
+}
+
+function missingSleepWake(op: "sleep" | "wake", instanceId: string): ManagerReply {
+  return {
+    ok: false, code: "unimplemented", preSubmitRefusal: true, nativeOutcome: "not-executed",
+    targetRefusal: "UNSUPPORTED", managerInstanceId: instanceId,
+    error: `Manager ${instanceId} does not support ${op}. Update that Manager and try again.`,
+  };
 }
 
 /** The `inspect` that finds the run behind a name failed or drew no answer. The targeted request is
@@ -397,6 +428,8 @@ export interface ManagerPin {
   expectedSeat?: { name: string; id: string; lifecycleUid: string };
   /** A picker-selected incarnation, checked after name resolution and before publication. */
   expectedTarget?: { id: string; lifecycleUid: string };
+  /** Observe the Manager's validated inspect row before submitting the targeted command. */
+  beforeTargetSubmit?: (row: InspectedAgent) => void;
   /** Composite operations persist their original request before publication and the attributed
    * allocation before following a goal. A journal refusal never triggers another submission. */
   journal?: {

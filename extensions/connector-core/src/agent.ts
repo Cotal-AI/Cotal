@@ -49,7 +49,7 @@ import { emitReadCommitted } from "./read-committed-event.js";
 import { applyAgentHandoff, exportAgentHandoff } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
 import { AgentChannels } from "./agent-channels.js";
-import { AgentMessaging } from "./agent-messaging.js";
+import { AgentMessaging, type DmOptions } from "./agent-messaging.js";
 import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
@@ -647,7 +647,7 @@ export class MeshAgent extends EventEmitter {
       showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
       policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
       mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
-      onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(),
+      onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(), asleep: () => this.quiesced, watchChanges: (changing) => { this.turns.ownerChanging = changing; },
       onOptionPendingChanged: (pending) => this.emit("option-pending", pending),
     };
   }
@@ -1425,7 +1425,7 @@ export class MeshAgent extends EventEmitter {
   async anycastStatus(seq: number): Promise<AnycastStatus> { return this.messaging.anycastStatus(seq); }
   async cancelAnycast(seq: number): Promise<AnycastStatus> { return this.messaging.cancelAnycast(seq); }
   resolvePeer(target: string): Presence | undefined { return this.messaging.resolvePeer(target); }
-  dm(target: string, text: string, opts: { replyTo?: string } = {}) { return this.messaging.dm(target, text, opts); }
+  dm(target: string, text: string, opts: DmOptions = {}) { return this.messaging.dm(target, text, opts); }
 
   /** Run turns: the native lease, the turn relay and pull, surfacing, once claims and yields. Every dependency reads through at its use. */
   private readonly turns = new AgentTurns({
@@ -1459,7 +1459,7 @@ export class MeshAgent extends EventEmitter {
   async participateInTurns(): Promise<NativeTurnParticipationLease> { return this.turns.participateInTurns(); }
   nativeTurnParticipationExpiresAt(): number | undefined { return this.turns.nativeTurnParticipationExpiresAt(); }
   activeTurnCount(): number { return this.turns.activeTurnCount(); }
-  /** Why a quiesce must be refused right now: a held workflow turn or a turn pull in flight. */
+  /** Why a quiesce must be refused right now: a held workflow turn, a turn pull or an owner's change in flight. */
   quiesceTurnRefusalReason(): string | undefined { return this.turns.quiesceRefusalReason(); }
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }

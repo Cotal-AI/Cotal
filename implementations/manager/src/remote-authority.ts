@@ -490,6 +490,7 @@ export function remoteRetainedAgentValidationRequest(
   target: { owner: string; actor: string; lifecycleUid: string },
   actorToken: string,
   sentinelCreds: string,
+  includeRootExpiresAt?: boolean,
 ): RemoteRetainedAgentValidationRequest {
   return {
     v: 1,
@@ -505,6 +506,7 @@ export function remoteRetainedAgentValidationRequest(
     target,
     actorToken,
     sentinelCreds,
+    ...(includeRootExpiresAt !== undefined ? { includeRootExpiresAt } : {}),
   };
 }
 
@@ -579,6 +581,8 @@ export function retainedAgentValidationAnswer(
       (authority.parent !== undefined && typeof authority.parent !== "string"))
     throw new Error("manager retained-agent validation returned an invalid or replacement authority");
   parseOptionalRootExpiresAt(authority.rootExpiresAt, "retained agent authority");
+  if (Object.hasOwn(authority, "rootExpiresAt") && request.includeRootExpiresAt !== true)
+    throw new Error("manager retained-agent validation returned an expiry that was not requested");
   return { ok: true, authority };
 }
 

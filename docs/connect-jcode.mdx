@@ -86,6 +86,14 @@ Invalid boolean values are refused.
 To prefer Jcode when no flag or persona chooses another connector, set `COTAL_DEFAULT_AGENT=jcode`.
 See [Launch agents from the CLI](launch-agents.mdx) for persona and manager selection.
 
+### Put a Jcode seat to sleep
+
+On Linux and macOS, use `cotal sleep <name>` and `cotal wake <name>` on a managed Jcode seat in an
+authenticated space. Wake reopens the same saved conversation. If Jcode cannot reopen it, the seat
+stays asleep. Start the seat with `COTAL_JCODE_TUI=0` in the Manager's environment to allow ordinary
+sleep. A seat with an open Jcode terminal, an active turn, or waiting messages refuses ordinary sleep.
+See [Put an agent to sleep](cli-agents.mdx#sleep-and-wake) for the runtime and authority requirements.
+
 ### Choose a model
 
 List the models your Jcode can use:
@@ -172,6 +180,8 @@ Open it on that host to read the harness's startup errors, which can contain cre
 If the manager reports readiness as `uncertain`, inspect `cotal ps` or attach to the allocated seat before launching another.
 A host `readiness_timeout` is different: the connector kills its private tree and never joins.
 
+On Linux and macOS, the Manager can reopen a seat's recorded Jcode session in its private home.
+The Jcode connector is unavailable on Windows.
 The connector refuses `--share-tools` and arbitrary `--opt` values. Use `--resume` for a private fork.
 Project MCP configuration and container deployment are unsupported.
 See [Model selection](jcode-connector-reference.mdx#model-selection) and [Readiness](jcode-connector-reference.mdx#readiness) for the full contracts.

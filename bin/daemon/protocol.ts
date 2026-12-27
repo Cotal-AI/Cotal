@@ -336,7 +336,8 @@ export interface HostedManager {
     readonly step?: ManagerStartStep; readonly done?: number; readonly total?: number };
   /** When the service starts this agent host again by itself. Present only while it waits to do that. */
   readonly nextTryAt?: string;
-  readonly startupPhase?: { readonly kind: "connector-repair"; readonly startedAt: string };
+  /** What a start waits for before the agent host's program runs. `connectors` and `program` stand there once that takes more than a moment. */
+  readonly startupPhase?: { readonly kind: "connector-repair" | "connectors" | "program"; readonly startedAt: string };
   readonly unitUnconfirmedSince?: number;
   readonly reason?: string;
   readonly lastRefusal?: string;

@@ -335,6 +335,13 @@ other non-empty value when it starts, naming the variable. A blank value uses th
 
 </Callout>
 
+Cotal gives each address of a host one second to connect before it tries the next one. Node's own limit
+is 250 ms, too short for some mobile, satellite or long-distance lines. Set another limit for a command
+with `NODE_OPTIONS=--network-family-autoselection-attempt-timeout=<ms>`. A value of 250 counts as Node's
+own limit and is raised too. A check that has only a few seconds in all may give an address less time. The
+Managers of the background service don't get `NODE_OPTIONS`. A Manager that `cotal up` starts and a
+launched agent get it only when `spawn.env` lists it.
+
 ### Launcher variables
 
 The connector or launcher sets these variables for the spawned child. Sessions read them at startup.

@@ -6,6 +6,7 @@ export { nativeCredsAuthenticator } from "./creds-authenticator.js";
 export { retryAfterSeconds } from "./deadline.js";
 export * from "./advisory-lock.js";
 export { runningTimer, WaitBudget, type RunningTimer } from "./wait-budget.js";
+export { slowConnectWithin } from "./slow-connects.js";
 export * from "./local-consumer-custody.js";
 export * from "./subjects.js";
 export * from "./dm-address-fence.js";

@@ -214,7 +214,7 @@ function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeS
   };
   // The switch goes where the person put it, and back when that is stopped. A row that nobody can say on or off of has none, and neither has
   // one with a question open: the question's own buttons answer that.
-  const turning = running ? operation!.turns : undefined, on = turning ? turning === "on" === (operation!.state === "running") : group === "using", switched = !asks && (turning !== undefined || group === "using" || group === "other" && !fix);
+  const turning = running ? operation!.turns : undefined, on = turning ? turning === "on" === (operation!.state === "running") : group === "using", switched = !asks && (turning !== undefined || group === "using" || group === "other" && !fix && !row.unsaid);
   const busy = running && (operation!.state === "stopping" || turning === undefined || turning === "off" && operation!.way === "leave");
   const actions = !asks && fix && !(switched && fix.action === "remove") && !(led === "apps" && fix.action === "apps")
     && <Button size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;

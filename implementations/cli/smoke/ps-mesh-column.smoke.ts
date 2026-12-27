@@ -11,7 +11,7 @@
  * Run: pnpm smoke:ps-mesh-column
  */
 import assert from "node:assert/strict";
-import { attachChoiceLabel, joinedAgentRows, meshCell, psSeatLabel, psView } from "../src/commands/agents.js";
+import { attachChoiceLabel, joinedAgentRows, meshCell, processCell, psSeatLabel, psView } from "../src/commands/agents.js";
 import { MANAGER_CONTRACTS } from "../../manager/src/manager-service-contract.js";
 let pass = 0, fail = 0;
 const check = (name: string, actual: { text: string }, expected: string): void => {
@@ -101,6 +101,22 @@ judge("an empty ps without a terminal offers setup --help instead of bare setup"
 const appNext = nextOf(psView(emptyPs, false, new Map(), false, undefined, false, "cotal spawn --space roster-check"));
 judge("an empty ps with an application set up still offers spawn without a terminal",
   appNext.length === 1 && appNext[0]!.command === "cotal spawn --space roster-check" && appNext[0]!.description === "Launch your default agent", appNext);
+
+// A kept agent says when and why it stopped. The word `asleep` alone hid a crash.
+const stoppedAt = 1_000_000, fiveMinutesOn = stoppedAt + 5 * 60_000;
+const asleep = { ...baseRow, status: "asleep", mesh: "asleep" };
+const processText = (stopped: Parameters<typeof processCell>[0]["stopped"]) => processCell({ ...asleep, stopped }, fiveMinutesOn);
+check("a killed agent names the signal", processText({ at: stoppedAt, reason: "killed", signal: "SIGKILL" }), "stopped 5m ago · its program was killed (SIGKILL)");
+check("an agent whose program ended names the exit code", processText({ at: stoppedAt, reason: "exited", exitCode: 0 }), "stopped 5m ago · its program ended (exit code 0)");
+check("an agent stopped by a full memory says so", processText({ at: stoppedAt, reason: "out-of-memory" }), "stopped 5m ago · the computer ran out of memory");
+check("an agent stopped by a restart says so", processText({ at: stoppedAt, reason: "host-restarted" }), "stopped 5m ago · the computer restarted");
+check("a forced sleep is told from a failure", processText({ at: stoppedAt, reason: "requested" }), "stopped 5m ago · on request");
+judge("only a stop nobody asked for is marked as failed",
+  processText({ at: stoppedAt, reason: "requested" }).tone === "waiting" && processText({ at: stoppedAt, reason: "killed" }).tone === "failed");
+check("a stop time ahead of this computer's clock is not negative", processCell({ ...asleep, stopped: { at: fiveMinutesOn, reason: "exited" } }, stoppedAt), "stopped 0s ago · its program ended");
+check("an agent put to sleep in the ordinary way stays asleep", processCell({ ...asleep, uptimeMs: 60_000 }, fiveMinutesOn), "asleep 1m");
+judge("ps prints the reason in its process column",
+  JSON.stringify(psView({ kind: "seats", items: [{ ...asleep, stopped: { at: stoppedAt, reason: "killed", signal: "SIGKILL" } }], managers: [{ instanceId: "mgr", state: "answered" }] }, false)).includes("its program was killed (SIGKILL)"));
 
 const holder = "a".repeat(26), other = "b".repeat(26);
 const orphan = { ...baseRow, id: "local.probe", instanceId: other, authHealth: "auth-renewal-failed",

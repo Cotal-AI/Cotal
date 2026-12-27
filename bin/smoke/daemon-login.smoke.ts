@@ -13,7 +13,8 @@
  *      session lands in the daemon's session dir, and no frame carries a secret-named key or the
  *      session token's value;
  *  L2  deny at the verification page: 1 login-result failed/denied, nothing persisted;
- *  L3  a second login-start while one is in flight is refused LOGIN_IN_PROGRESS with 0 IdP calls;
+ *  L3  a second login-start while one is in flight is refused LOGIN_IN_PROGRESS with 0 IdP calls, and what
+ *      a first Manager waits for is prepared once;
  *  L4  login-cancel during the poll: the ack follows settlement (the start stream's result frame is
  *      already written), outcome cancelled, 0 polls after the cancel, nothing persisted;
  *  L5  login-cancel after approval while the JWT proof is in flight: cancelled, nothing persisted;
@@ -55,6 +56,10 @@ import { loadIdpSession } from "@cotal-ai/auth";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { createLoginCoordinator } from "../daemon/login.js";
+import { createDaemonWorker } from "../daemon/worker.js";
+import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
+import { createDiskFullState } from "../daemon/disk-state.js";
+import { createHostedManagers } from "../daemon/manager.js";
 privateUserHome();
 
 if (process.platform !== "linux") skipSuite(`daemon-login smoke: Linux only; skipped on ${process.platform}`);
@@ -284,11 +289,17 @@ try {
   await cell("L3 one sign-in at a time; L10 status during it", async () => {
     resetScripted();
     const { paths, home } = fresh();
-    const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
+    let prepared = 0;
+    const counters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0,
+      connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
+    const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home, worker: (opts, machineHome, services, notifyStatusWatchers) => createDaemonWorker(DAEMON_OWNER_PROTOCOLS, {
+      opts, machineHome, services, counters, notifyStatusWatchers, diskFull: createDiskFullState(notifyStatusWatchers),
+      createManagers: (...args) => ({ ...createHostedManagers(...args), prepare: () => { prepared++; } }) }) });
     try {
       const a = await wire(paths.socket);
       a.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
       const prompt = await a.next(isPrompt);
+      check("L3 what a first Manager waits for is prepared while the person still approves", prepared === 1, prepared);
       const codeHits = hits["/api/auth/device/code"] ?? 0;
       const b = await wire(paths.socket);
       const id = rid();
@@ -297,6 +308,7 @@ try {
       await sleep(300);
       check("L3 a second login-start is refused LOGIN_IN_PROGRESS", refused.ok === false && (refused.error as Record<string, unknown> | undefined)?.code === "LOGIN_IN_PROGRESS", refused);
       check("L3 … with 0 extra IdP device-code calls", (hits["/api/auth/device/code"] ?? 0) === codeHits && codeHits === 1, hits);
+      check("L3 … and prepares nothing", prepared === 1, prepared);
       const sid = rid();
       b.send({ v: 1, id: sid, op: "status" });
       const st = await b.next((f) => f.id === sid);

@@ -134,6 +134,15 @@ Current identity-verified presence can still add live wake diagnostics to `ps` a
 If both routes later disappear, the seat's current identity-verified `ps` row carries
 `startupNotice`, shown as `no idle wake` beside its mesh status.
 
+A supported managed agent that stops unexpectedly can keep its identity and conversation. Its row
+reports `stopped` with the observed time and reason. Starting it again requires an explicit request
+and reopens its saved conversation. The request refuses if that conversation is missing or if the
+Manager cannot establish that the earlier run and every replacement attempt ended. The Manager
+checks each run's own record or accepts a verified later boot of the same computer. Work the earlier
+run handed off can still be running.
+Workflow turns interrupted by the stop are not offered again.
+After an access change, a wake can be refused until the authority has issued a new sign-in.
+
 A managed launch prints its `Managed launch` plan on stdout before its receipt, so
 `cotal spawn <persona> -d > out.txt` keeps both, and a refusal prints on stderr. With `--json`,
 stdout holds only the envelope and the plan stays on stderr. The manager that refuses a launch

@@ -74,8 +74,9 @@ async function pressOne(scene, name, position) {
       if (title) assert.equal(await page.locator("h1").textContent(), title, "the other pages open while it waits");
       else await page.locator("#connection-title").waitFor();
     }
-    // Opening a page in the browser, a dismissal and a Cancel itself are over at once. The rest is work, and work has a way out.
-    if (calls.every(op => ["open_browser", "dismiss_presence_offer", "app_update_cancel", "close_full_access_review"].includes(op))) return;
+    // Opening a page in the browser or in the system's settings, a dismissal and a Cancel itself are over at once. The rest is work, and
+    // work has a way out.
+    if (calls.every(op => ["open_browser", "open_developer_settings", "dismiss_presence_offer", "app_update_cancel", "close_full_access_review"].includes(op))) return;
     // The question about Full access is over once it is out of sight, so leaving its page was the way out.
     if (calls.includes("open_full_access_review")) {
       assert.ok(await page.evaluate(() => window.__ended.includes(window.__first.id)), "leaving the page stops the question while it opens");

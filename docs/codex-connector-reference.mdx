@@ -104,14 +104,17 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   remain private to the connector host.
 - **The link on Windows.** Windows lets a program make that link when Developer Mode is on, or
   when the program holds the right to create symbolic links, as an administrator's does. When there
-  is an `auth.json` to link, Cotal asks Windows about the first with `reg.exe` and, if that is a
-  clear no, about the second with `whoami.exe`. When both are a clear no, the agent is refused. A
+  is an `auth.json` to link, Cotal asks Windows about the first with `reg.exe` and, unless that
+  is a clear yes, about the second with `whoami.exe`. When both are a clear no, the agent is refused. A
   start through the Manager is refused before the agent is created. A start in the terminal, a restart,
   a wake and a resume are refused before Codex starts, and may have prepared other things by then.
   The check is an early answer and no permission. The launch goes on when Windows gives no clear
   answer, when `CODEX_HOME` is a relative path or an agent's own folder, and when the agent starts on
   another computer. A link that then fails stops it with the reason. Cotal never copies `auth.json`
   instead, because a copy would fork the token and break plan refreshes. `cotal setup` is not affected.
+  The Cotal app shows the same answer on the Codex row of **Agent apps** before you start an agent. When
+  both are a clear no, the row offers **Open Windows Settings**, which opens the page with Developer Mode
+  and changes nothing. When Windows gives no clear answer, the row says so and offers no setting.
 - **Autonomy defaults.** Spawned agents run `approval_policy=never` unless asked otherwise,
   `sandbox_mode=workspace-write`, and `sandbox_workspace_write={network_access=true}`.
   See [Sandbox autonomy](#sandbox-options) for what each one means and how to

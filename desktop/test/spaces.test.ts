@@ -274,6 +274,41 @@ test("a refused add stays on its own row with its reason, and Try again asks aga
   assert.equal(it.sent("setup").length, 2);
 });
 
+test("an add that failed is said once: on the row where that has the button for it, and beside it otherwise", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  for (const [name, more, failed, says] of [
+    ["the agent app connections couldn't be set up", { state: "refused", startupFailure: "connector-setup-failed" }, undefined, ["Cotal couldn't set up the connections to your agent apps.", "Set up agent apps again"]],
+    ["it needs a sign-in", { state: "refused", startupFailure: "sign-in-required" }, undefined, ["Sign in again to use this space.", "Sign in"]],
+    ["it stopped, and only trying again helps", { state: "stopped" }, "failed", ["Stopped. Choose Try again to connect it.", "Try again"]],
+  ] as const) {
+    it.status = working();
+    await it.app.service.read();
+    it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, ...more })] }); return refused("DEPENDENCY_UNAVAILABLE", { message: "The background service refused this request." }); };
+    await spaces.add(row(it, "launch"));
+    assert.deepEqual([it.state("space:launch"), row(it, "launch").group, row(it, "launch").text, row(it, "launch").fix?.label], [failed, "using", ...says], name);
+    operations.dismiss("space:launch");
+  }
+});
+
+test("an add that failed says so where nobody can say how the space stands now", async context => {
+  const it = await open(context);
+  it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, state: "refused", startupFailure: "connector-setup-failed" })] });
+  await it.app.service.read();
+  assert.equal(row(it, "launch").fix?.label, "Set up agent apps again");
+  it.replies.setup = () => { it.status = silent(); return refused("DEPENDENCY_UNAVAILABLE", { message: "The background service refused this request." }); };
+  await it.app.spaces.add(row(it, "launch"));
+  assert.deepEqual([it.app.service.get().phase, it.state("space:launch")], ["silent", "failed"], "what the row said before proves nothing");
+});
+
+test("a row says what its start waits for before the agent host itself runs", async context => {
+  const it = await open(context);
+  for (const [kind, text] of [["connectors", "Connecting. Setting up your agent apps…"], ["program", "Connecting. Getting Cotal ready for your agents. This takes longer the first time…"]] as const) {
+    it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { state: "starting", connectors: undefined, startupPhase: { kind, startedAt: new Date(NOW).toISOString() } })] });
+    await it.app.service.read();
+    assert.deepEqual([row(it, "launch").word, row(it, "launch").text], ["Reconnecting", text], kind);
+  }
+});
+
 test("a computer without any agent app is connected all the same", async context => {
   const it = await open(context);
   it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { connectors: [] })] }); return { launchReady: false }; };
@@ -819,7 +854,7 @@ test("a space that connects says how far it is and since when, and one that wait
   const at = (ms: number) => new Date(NOW + ms).toISOString(), one = (more: Record<string, unknown>) => working({ account: account([connected("acme", { observed: "starting" })]), managers: [host("acme", { state: "starting", hostingIntent: true, ...more })] });
   const it = await open(context, one({ startup: { progress: 3, elapsedSeconds: 20, startedAt: at(-20_000), step: "clearing", done: 15_434, total: 25_303 } })), { spaces } = it.app;
   const seen = () => { const { word, text, since, retryAt, fix } = row(it, "acme"); return [word, text, since === undefined ? undefined : since - NOW, retryAt === undefined ? undefined : retryAt - NOW, fix?.label]; };
-  assert.deepEqual(seen(), ["Reconnecting", "Connecting. Clearing this computer's old sign-ins (60%)…", -20_000, undefined, undefined]);
+  assert.deepEqual(seen(), ["Reconnecting", "Connecting. Tidying up after last time (60%)…", -20_000, undefined, undefined]);
   await it.say(one({ state: "restarting", exitsInARow: 1, nextTryAt: at(30_000) }));
   assert.deepEqual(seen(), ["Reconnecting", "It didn't connect.", undefined, 30_000, "Try now"]);
   it.replies["manager-start"] = () => { it.status = one({ exitsInARow: 1, startup: { progress: 1, elapsedSeconds: 0, startedAt: at(500), step: "asking" } }); return { space: "acme", state: "starting" }; };

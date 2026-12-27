@@ -98,9 +98,7 @@ export interface CustodialRuntime extends Runtime {
   reap(reference: RuntimeReference): Promise<RuntimeReapEvidence>;
 }
 
-/** Whether this backend custodies its own processes. Both methods are required together: a runtime
- *  that could mint references but never prove them gone would have the manager record references no
- *  successor can act on, which is worse than recording none. */
+/** Whether this backend can hand off process custody. */
 export function isCustodialRuntime(runtime: Runtime): runtime is CustodialRuntime;
 export function isCustodialRuntime(runtime: ExecutionRuntime): runtime is ExecutionRuntime & { reserve: NonNullable<ExecutionRuntime["reserve"]>; reap: CustodialRuntime["reap"] };
 export function isCustodialRuntime(runtime: ExecutionRuntime): boolean {
@@ -129,8 +127,7 @@ export async function requireRuntimeReap(
 /**
  * The built-in `pty` runtime on every platform. It spawns in-process and never starts a custodian
  * (#1391). On Linux it still adopts and reaps seats that an earlier `CustodialPtyRuntime` launched,
- * so a manager can drain custody records left by a pre-repair manager. It has no `reserve`, so the
- * manager records no custody reference for a new spawn.
+ * so a manager can drain custody records left by a pre-repair manager.
  */
 class PtyRuntime extends LegacyPtyRuntime {
   private custodial?: CustodialPtyRuntime;
@@ -160,7 +157,7 @@ export type RuntimeMode = RuntimeKind | "auto";
 export function createRuntime(mode: RuntimeMode, session: string, hosted?: { space: string; managerInstanceId: string }): Runtime {
   const backend = ownLaunchArtifacts(createBackend(mode, session));
   // A Manager in a service unit of its own keeps its terminal seats under custodians outside it.
-  if (hosted && process.platform === "linux" && (mode === "auto" || mode === "pty")) return new HostedPtyRuntime(backend, hosted);
+  if (hosted && process.platform === "linux" && backend instanceof PtyRuntime) return new HostedPtyRuntime(backend, hosted);
   return backend;
 }
 
@@ -198,7 +195,7 @@ function createBackend(mode: RuntimeMode, session: string): Runtime {
  * holds for every backend: a spec's private files are removed only once the runtime has proved its
  * child gone.
  *
- * - A custodial runtime (one with `reserve` and `reap`; the built-in pty is not one) hands the files
+ * - A runtime that launches under a custodian hands the files
  *   to the seat's custodian, the parent of the child: it removes them when it sees that child exit,
  *   so they go on exit, stop and the custodian's own unattended timeout whether or not any manager
  *   is still alive. The runtime removes them on a refusal made before any process existed. The end

@@ -18,7 +18,7 @@ import { clientExchange, isReachable, LOCAL_FORK_SNAPSHOT_MAX_BYTES, mintLifecyc
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, skipSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startMockProvider } from "../../../packages/workspace/smoke/live-conformance/mock-provider.js";
 import { hermesConnector } from "../src/extension.js";
-import { HERMES_FORK_RECORD, hermesSeatHome } from "../src/seat-home.js";
+import { durableHermesHome, HERMES_FORK_RECORD } from "../src/seat-home.js";
 
 const uv = process.env.COTAL_HERMES_FORK_UV;
 if (process.platform !== "linux") skipSuite("Hermes live forks are offered on Linux only");
@@ -31,7 +31,7 @@ const work = join(dir, "work");
 const tmp = join(dir, "tmp");
 mkdirSync(work);
 mkdirSync(tmp);
-// Each seat's profile lives under the temp directory, which both this process and the seats read.
+// Keep the control sockets under a short temporary directory.
 process.env.TMPDIR = tmp;
 process.env.HERMES_INFERENCE_PROVIDER = "custom";
 process.env.CUSTOM_BASE_URL = provider.url;
@@ -118,7 +118,7 @@ try {
   });
   const forked = provider.requests().slice(before).find((r) => r.last.includes("beta-456"));
   check("the forked seat's first turn reaches the model with the source's turn in its history", !!forked && forked.text.includes("alpha-123"));
-  const record = JSON.parse(readFileSync(join(hermesSeatHome(space, "forked").home, HERMES_FORK_RECORD), "utf8")) as Record<string, unknown>;
+  const record = JSON.parse(readFileSync(join(durableHermesHome(dir, space, "forked").home, HERMES_FORK_RECORD), "utf8")) as Record<string, unknown>;
   check("the fork's record names an opaque reference and a retained copy, not the source session",
     /^hfr1_/.test(String(record.source)) && record.source !== proof.sessionId && typeof record.retained === "object", record);
   check("the source seat still answers its own fork source", (await forkSource(a.control)).ok === true);

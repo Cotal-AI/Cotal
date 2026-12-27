@@ -487,6 +487,8 @@ export interface MintOpts {
    *  `agent` mint, the trusted launcher-selected instance that replaces the six baseline self
    *  lifecycle class routes with exact instance routes. Ignored by every other profile. */
   managerInstanceId?: string;
+  /** Omit these rows when a local instrument narrows a standing credential that lacks them. */
+  omitManagerSleepWake?: boolean;
   /** The caller's lifecycle UID (SPEC §13.1), minted by the managing authority BEFORE the
    *  entity is reachable. REQUIRED with `endpointCapabilities` — every endpoint-rail row
    *  forge-locks it as the third caller token. */

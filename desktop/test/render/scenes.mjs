@@ -23,6 +23,10 @@ const missing = [app("opencode", "OpenCode", "missing", { install: { source: "op
 const apps = [app("claude", "Claude Code", "signed-in", { version: "2.1.332" }), app("codex", "Codex", "signed-in", { version: "0.174.0" }), ...missing];
 const none = [app("claude", "Claude Code", "missing", { install: { source: "claude.ai" } }), app("codex", "Codex", "missing", { install: { source: "chatgpt.com" } }), ...missing];
 
+/** A signed-in Codex, set up for the person's own chats, with something in the way of its agents. */
+const blocked = obstacle => app("codex", "Codex", "signed-in", { maker: "OpenAI", version: "0.182.0", obstacle, chats: { title: "Set up chats", explain: "Adds the Cotal tools to the Codex chats you open yourself.", rows: [{ action: "connector", label: "Chats", state: "off", text: "not set up" }], setup: true } });
+const LINK_REFUSED = "Codex agents can't run on this computer yet. Windows doesn't let this account make the link they need for the sign-in. It allows that when Developer Mode is on, a setting for the whole computer that an administrator can change in Windows Settings.";
+
 /** The same, once Claude Code was installed. */
 const installed = [apps[0], ...none.slice(1)];
 
@@ -48,8 +52,17 @@ const press = (role, name) => page => page.getByRole(role, { name }).first().cli
 const turn = label => press("switch", `Use ${label} on this computer`);
 const steps = (...all) => async page => { for (const step of all) { await step(page); await page.waitForTimeout(60); } };
 const apps_ = press("button", /^Agent apps/), settings = press("button", /^Settings/);
+/** The person stopped the service somewhere else, while the window was open. */
+const stopped = page => page.evaluate(() => window.__lose({ code: "NOT_RUNNING", message: "The background service did not answer.", detail: { installed: true, stopped: "by-you" } }));
 /** On the page itself: what is said to a screen reader only stands outside it. */
 const waitForText = text => page => page.locator("main").getByText(text).first().waitFor();
+
+/** A Codex that needs the Windows setting, and what its row still says while something else stands where the way to that setting was. */
+const setting = { ...working, platform: "win32", apps: [apps[0], blocked({ reason: LINK_REFUSED, setting: "windows-developer-mode" }), ...none.slice(2, 3)] };
+const reasonBeside = text => async page => {
+  for (const said of [text, "Windows doesn't let this account make the link"]) await waitForText(said)(page);
+  if (await page.getByRole("button", { name: /Windows Settings/ }).count()) throw new Error("the way to the setting stands there too");
+};
 
 export const scenes = [
   // Starting and setting up
@@ -71,8 +84,9 @@ export const scenes = [
   // What is still to come is counted from the moment the window opens.
   { name: "connecting", get native() { return { ...working, status: { ...working.status, account: account([away("acme"), away("personal"), away("launch")]), agents: [], managers: [
     starting("acme", { startup: { progress: 9, elapsedSeconds: 95, startedAt: later(-95_000), step: "clearing", done: 15_434, total: 25_303 } }), starting("personal", { startup: { progress: 1, elapsedSeconds: 8, startedAt: later(-8_000), step: "asking" } }), starting("launch", { startup: { progress: 3, elapsedSeconds: 41, startedAt: later(-41_000), step: "joining" } })] } }; }, expect: async page => { await waitForText("(60%)")(page); await page.locator("#status-word").getByText("Connecting", { exact: true }).waitFor({ state: "attached" }); } },
+  { name: "connecting-first-space", get native() { return { ...working, status: { ...working.status, account: account([away("acme")]), agents: [], managers: [starting("acme", { startupPhase: { kind: "program", startedAt: later(-12_000) } })] } }; }, expect: waitForText("This takes longer the first time") },
   { name: "connecting-waits", get native() { return { ...working, status: { ...working.status, account: account([connected, away("personal"), away("launch")]), managers: [
-    host("acme"), waiting("personal", { exitsInARow: 3, nextTryAt: later(28_000) }), waiting("launch", { exitsInARow: 1, nextTryAt: later(9_000), connection: { state: "unreachable" } })] } }; }, expect: waitForText("Connecting stopped 3 times.") },
+    host("acme"), waiting("personal", { exitsInARow: 3, nextTryAt: later(28_000) }), waiting("launch", { exitsInARow: 1, nextTryAt: later(9_000), connection: { state: "unreachable" } })] } }; }, expect: waitForText("It didn't connect 3 times in a row.") },
   { name: "add-refused", native: { ...working, refusals: { setup: { code: "UNREACHABLE", message: "No answer." } } }, act: turn("Ada's space"), expect: waitForText("Can't reach your space") },
   { name: "removing-asks", native: { ...working, replies: { "service-disconnect-review": { kind: "service-disconnect-review", space: "acme", agents: [{ id: "a1", name: "reviewer", application: "claude-code" }] } } }, act: turn("Acme Research"), expect: waitForText("Turn off Acme Research on this computer?"), waits: true },
   { name: "removing", native: { ...working, hold: ["service-disconnect"] }, act: turn("Acme Research"), expect: waitForText("Turning it off") },
@@ -88,6 +102,8 @@ export const scenes = [
   { name: "space-needs-you", native: { ...working, status: { ...working.status, account: account([{ space: "acme", desired: true, observed: "refused", lastRefusal: OWNER_MUST_ALLOW }, { space: "launch", desired: true, observed: "refused" }]), managers: [starting("acme", { state: "refused", lastRefusal: OWNER_MUST_ALLOW }), starting("launch", { state: "refused" })] } }, expect: waitForText("The space owner needs to allow this computer") },
   { name: "sign-in-expired", native: { ...working, status: { ...working.status, account: account([connected], { mode: "sign-in-required" }) } }, expect: waitForText("to keep this computer connected") },
   { name: "service-stopped", native: silent("NOT_RUNNING", { installed: true, stopped: "by-you" }), expect: waitForText("The background service is") },
+  { name: "service-stopped-spaces", native: working, act: stopped, expect: waitForText("while the background service is stopped") },
+  { name: "service-starting", native: { ...working, hold: ["start"] }, act: steps(stopped, press("button", "Start background service")), expect: waitForText("Waiting for the background service") },
   { name: "service-not-running", native: { ...silent("NOT_RUNNING", { account: { idpUrl: CLOUD, label: "ada@example.com" } }), platform: "win32" }, expect: waitForText("The background service") },
   { name: "service-not-running-settings", native: { ...silent("NOT_RUNNING", { account: { idpUrl: CLOUD, label: "ada@example.com" } }), platform: "win32", replies: { service: { ...portrait, availability: "unknown", version: null, location: null, kind: null, own: false, identityKnown: false, agents: null, lines: null } } }, act: settings, expect: waitForText("ada@example.com") },
   { name: "service-disk-full", native: silent("DISK_FULL"), expect: waitForText("Your disk is full") },
@@ -110,6 +126,17 @@ export const scenes = [
   { name: "apps-in-claude-app", native: { ...working, apps: [app("claude", "Claude Code", "signed-out", { version: "2.1.340", desktopApp: "Claude", install: { source: "claude.ai" } }), ...none.slice(1)] }, act: apps_, expect: waitForText("Cotal uses the copy inside the Claude desktop app.") },
   { name: "apps-claude-app-unread", native: { ...working, apps: [app("claude", "Claude Code", "missing", { missing: ["claude"], unread: "/Users/ada/Library/Application Support/Claude/claude-code can't be read (EACCES)", install: { source: "claude.ai" } }), ...none.slice(1)] }, act: apps_, expect: waitForText("Cotal can't tell whether it's installed.") },
   { name: "apps-windows", native: { ...working, platform: "win32", apps: [...none.slice(0, 2), app("opencode", "OpenCode", "missing", { install: undefined }), missing[1], app("jcode", "Jcode", "missing", { install: undefined, unmanaged: "never" }), app("hermes", "Hermes", "installed", { version: "0.13.10", unmanaged: "terminal" })] }, act: apps_, expect: waitForText("on Windows") },
+  { name: "apps-windows-setting", native: setting, act: apps_, expect: async page => {
+    await waitForText("Opening Settings changes nothing.")(page);
+    if (await page.getByRole("button", { name: "Open Windows Settings: Codex" }).count() !== 1) throw new Error("there is no way to the setting");
+  } },
+  // Only an app from another package, or Claude Code, is set up for one space, so only those ask which.
+  { name: "apps-windows-setting-asks", native: { ...setting, apps: setting.apps.map(item => item.name === "codex" ? { ...item, package: "codex-for-teams" } : item), status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] } }, act: steps(apps_, press("button", "Set up chats: Codex")), expect: reasonBeside("Which space should your chats"), waits: true },
+  { name: "apps-windows-setting-failed", native: { ...setting, refusals: { "agent-app-setup": { code: "OPERATION_FAILED", message: "The setup ended." } } }, act: steps(apps_, press("button", "Set up chats: Codex")), expect: reasonBeside("Your chats weren't set up") },
+  { name: "apps-windows-unclear", native: { ...working, platform: "win32", apps: [apps[0], blocked({ reason: "Cotal couldn't check whether Windows lets Codex agents use your sign-in. The next agent you start shows it." }), ...none.slice(2, 3)] }, act: apps_, expect: async page => {
+    await waitForText("couldn't check whether Windows")(page);
+    if (await page.getByRole("button", { name: /Windows Settings/ }).count()) throw new Error("a setting is offered that nobody knows to be in the way");
+  } },
   { name: "codex-replace-asks", native: { ...working, platform: "win32", apps: none, refusals: { "agent-app-install": { code: "OPERATION_FAILED", message: "Older Codex.", native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: "C:\\Users\\ada\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin" } } } } }, act: steps(apps_, press("button", "Install: Codex")), expect: waitForText("The older Codex is in") },
   { name: "chats-ask-which-space", native: { ...working, apps: [app("claude", "Claude Code", "signed-in", { version: "2.1.332", chats: { title: "Your own chats", setup: true, rows: [{ action: "connector", state: "off" }] } }), ...none.slice(1)], status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] } }, act: steps(apps_, press("button", /Set up chats/)), expect: waitForText("Which space should your chats"), waits: true },
   { name: "apps-other-copy", native: { ...working, replies: { "agent-apps": { management: "other-copy", serviceOwner: { kind: "cli" }, apps } } }, act: apps_, expect: waitForText("Another copy of Cotal") },

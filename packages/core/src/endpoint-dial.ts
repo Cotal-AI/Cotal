@@ -10,6 +10,7 @@ import {
   TimeoutError,
   ConnectionError,
 } from "@nats-io/transport-node";
+import { allowSlowConnects, slowConnectWithin } from "./slow-connects.js";
 import { connectWebSocket } from "./websocket-dial.js";
 import { type PushConsumer } from "@nats-io/jetstream";
 import { type KV } from "@nats-io/kv";
@@ -191,8 +192,11 @@ function startupPin(server: string) {
  *  transport instead of a `tls` block. {@link connectWebSocket} names a failed dial and bounds a
  *  close the peer never answers.
  *  A TCP dial that requires TLS to one IP address names that address as the host its certificate
- *  must cover (see {@link withDialedTlsHost}). */
+ *  must cover (see {@link withDialedTlsHost}).
+ *  The TCP transport looks up the addresses itself and tries each one, so {@link allowSlowConnects} is for the websocket
+ *  and for the requests this process makes later. */
 export function dialerFor(servers: string): typeof connect {
+  allowSlowConnects();
   const pin = startupPin(servers);
   if (pin) return (opts) => connect({ ...opts, servers: pin.endpoint,
     tls: { servername: pin.name } as NonNullable<NonNullable<typeof opts>["tls"]>, reconnect: false, ignoreClusterUpdates: true });
@@ -262,7 +266,7 @@ function tcpInfoProbe(server: string, timeoutMs: number): Promise<false | "silen
     };
     let host: string, port: number;
     try { ({ host, port } = hostPort(server)); } catch { return resolve(false); }
-    socket = createConnection({ host, port });
+    socket = createConnection({ host, port, ...slowConnectWithin(timeoutMs) });
     socket.setTimeout(timeoutMs);
     let buf = "";
     socket.on("data", (chunk: Buffer) => {
@@ -311,7 +315,7 @@ function tcpDialable(server: string, timeoutMs: number): Promise<boolean> {
     };
     let host: string, port: number;
     try { ({ host, port } = hostPort(server)); } catch { return resolve(false); }
-    socket = createConnection({ host, port });
+    socket = createConnection({ host, port, ...slowConnectWithin(timeoutMs) });
     socket.setTimeout(timeoutMs);
     socket.on("connect", () => finish(true));
     socket.on("timeout", () => finish(false)); // blackhole: SYN unanswered inside our deadline

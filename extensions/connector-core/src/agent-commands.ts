@@ -17,6 +17,7 @@ import type { NativeDispatcher } from "./native-lane.js";
 import type { TurnImageStore } from "./turn-image-store.js";
 import { KeyTable, TurnNowStep, type TurnNowLane } from "./turn-now-keys.js";
 import { moveQueue, queueObserver, readQueue } from "./queue-move.js";
+import { AGENT_ASLEEP } from "./agent-asleep.js";
 import {
   AGENT_COMMAND_MESSAGE_MAX, AGENT_COMMAND_STATE_DETAIL, AGENT_CONTRACTS, EpEnvelopeError, fitCommandEntries,
   type CommandEntry, type CommandIdInput, type CommandInput, type CommandOutput, type CommandState, type CommandStateOutput, type CommandTarget,
@@ -467,19 +468,41 @@ function whenReady(dispatcher: CommandDispatcher | undefined, queued: () => Entr
   return preparing.then(() => queued()[0] === next ? run(next) : queued().length === 0 ? "empty" : "busy");
 }
 
+/** Throw the refusal of a lane that takes no new work, for the reason given. */
+function takesWork(why: string | undefined): void {
+  if (why !== undefined) throw refused("unavailable", why);
+}
+
+/** What the read-back store keeps of an item. */
+function admissionOf(dispatcher: CommandDispatcher | undefined, id: string, job: Entry["job"]): SentAdmission {
+  return "turn" in job
+    ? { kind: "turn", id, text: job.turn.text, images: job.turn.images.length, published: dispatcher?.publishesTurns === true }
+    : { kind: "command", id, target: job.command.target, name: job.command.name, args: job.command.args };
+}
+
+/** An item id the lane does not hold yet. */
+function freshId(held: ReadonlyMap<string, unknown>): string {
+  let id: string;
+  do id = Array.from(randomBytes(26), (b) => B32[b & 31]).join(""); while (held.has(id));
+  return id;
+}
+
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
- *  id its spawn named, and waits until the harness runs commands. */
-export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver): CommandLane {
+ *  id its spawn named, and waits until the harness runs commands. While `asleep` answers true, the lane
+ *  takes no new command and no turn. */
+export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver, asleep?: () => boolean): CommandLane {
   if (dispatcher?.closer && dispatcher.running) throw new TypeError("a connector that serves turn-now cannot close its command lane");
   const entries = new Map<string, Entry>();
   const ended: string[] = [];
   // Why the lane refuses work, undefined while it is open, and who hears that it closed.
   let closed: string | undefined;
   let onClosed: (() => void) | undefined;
+  // Why it takes no new work. An agent that agreed to sleep still answers a stop and a repeated key.
+  const refuses = (): string | undefined => closed ?? (asleep?.() ? AGENT_ASLEEP : undefined);
   const order = {
     observer: queueObserver(observer), line: [] as Entry[], priority: [] as Entry[],
     launch: undefined as Entry | undefined, held: undefined as Entry | undefined,
-    known, closed: () => closed, takesTurns: () => !!dispatcher?.turn && dispatcher.unsupported?.() === undefined,
+    known, closed: refuses, takesTurns: () => !!dispatcher?.turn && dispatcher.unsupported?.() === undefined,
     pending: (id: string): boolean => step.pending(id),
   };
   const moveKeys = new KeyTable<QueueMoveOutput>();
@@ -509,9 +532,6 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     e.state = { kind: "taken" };
     observer?.state(e.id, e.state);
   }
-  const admission = (id: string, job: Entry["job"]): SentAdmission => ("turn" in job
-    ? { kind: "turn", id, text: job.turn.text, images: job.turn.images.length, published: dispatcher?.publishesTurns === true }
-    : { kind: "command", id, target: job.command.target, name: job.command.name, args: job.command.args });
 
   function seed(f: FirstCommand): void {
     const e: Entry = { id: f.id, job: { command: { target: f.target, name: f.name, args: f.args ?? "" } }, state: { kind: "queued" } };
@@ -519,7 +539,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     order.launch = e;
     order.line.push(e);
     // The seeded command is item 1 of the store, also when it is refused at once.
-    e.unlisted = observer?.admit(admission(e.id, e.job)) === false;
+    e.unlisted = observer?.admit(admissionOf(dispatcher, e.id, e.job)) === false;
     const refuse = (message: string): void => end(e, { kind: "refused", code: "failed-precondition", message: cut(message, AGENT_COMMAND_MESSAGE_MAX) });
     if (!dispatcher || dispatcher.targets.size === 0) return refuse("this agent's connector runs no commands or skills");
     if (!dispatcher.targets.has(f.target)) return refuse(`this agent's connector runs no ${f.target}s`);
@@ -539,13 +559,12 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   if (first) seed(first);
 
   function enqueue(job: Entry["job"], now = false): CommandOutput {
-    if (closed !== undefined) throw refused("unavailable", closed);
+    takesWork(refuses());
     if (waiting() >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
-    let id: string;
-    do id = Array.from(randomBytes(26), (b) => B32[b & 31]).join(""); while (entries.has(id));
+    const id = freshId(entries);
     // The store gives the item its `n` before the reply names the id, so an item the caller never
     // heard about is still listed.
-    if (observer && !observer.admit(admission(id, job))) {
+    if (observer && !observer.admit(admissionOf(dispatcher, id, job))) {
       throw refused("resource-exhausted", "this agent's read-back store has used its sequence numbers; it takes nothing more until it restarts");
     }
     const entry: Entry = { id, job, state: { kind: "queued" } };
@@ -571,6 +590,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   }
 
   const step = new TurnNowStep({
+    admit: () => takesWork(refuses()),
     running: () => dispatcher!.running!(),
     stop: (handle) => dispatcher!.interrupt!(handle),
     isRefusal: (e) => e instanceof CommandRefused,

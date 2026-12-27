@@ -1,5 +1,18 @@
 # @cotal-ai/manager
 
+## 0.238.0
+
+### Patch Changes
+
+- d2bd210: A Manager that starts again takes back the agents it left running. When it could not read one of their records, or the folder that holds them, it did not look again until its next start, and the agent ran on without appearing in the list. It now tries again after a growing pause of up to five minutes, and says the same error once.
+- Updated dependencies [5c8b17f]
+- Updated dependencies [a8130b6]
+- Updated dependencies [15a432d]
+- Updated dependencies [de95c84]
+  - @cotal-ai/workspace@0.238.0
+  - @cotal-ai/core@0.238.0
+  - @cotal-ai/seat@0.238.0
+
 ## 0.237.0
 
 ### Patch Changes

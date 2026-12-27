@@ -25,7 +25,7 @@ export interface ServiceState {
   readonly overdue: boolean;
   /** Silent because it was just set up or started, and has not answered yet. */
   readonly starting?: boolean;
-  /** Who was signed in when the service stopped. */
+  /** Who was signed in when the service stopped. A service that only doesn't answer says nothing about that, so it stays. */
   readonly account?: { readonly idpUrl: string; readonly label?: string };
   /** What the last stop could not confirm. */
   readonly notice?: string;
@@ -196,7 +196,8 @@ export class Service extends Store<ServiceState> {
     const starting = phase === "silent" && (before.phase === "not-set-up" || before.phase === "stopped" || before.starting === true);
     this.observe(phase === "silent");
     const detail = error instanceof DaemonRefusal ? error.detail?.account as { idpUrl?: unknown; label?: unknown } | undefined : undefined;
-    const account = typeof detail?.idpUrl === "string" ? { idpUrl: detail.idpUrl, ...(typeof detail.label === "string" ? { label: detail.label } : {}) } : undefined;
+    const account = typeof detail?.idpUrl === "string" ? { idpUrl: detail.idpUrl, ...(typeof detail.label === "string" ? { label: detail.label } : {}) }
+      : phase === "silent" && !notRunning(error) ? before.account : undefined;
     this.moved(phase);
     const unsure = phase === "not-set-up" && (error as DaemonRefusal).detail?.installed !== false;
     this.set({ phase, error, account, starting, unsure, ...(phase === "not-set-up" || phase === "stopped" ? { status: undefined } : {}) });
@@ -296,8 +297,11 @@ export class Service extends Store<ServiceState> {
     throw new DaemonRefusal("OPERATION_UNKNOWN", "The background service didn't say how this ended.");
   }
 
+  /** Whether it is being started because the person asked for it. */
+  begins(): boolean { const running = this.app.operations.of("service"); return running?.state === "running" && running.turns === "on"; }
+
   start(again = false): Promise<void> {
-    return this.app.operations.run("service", { label: "Starting the background service…", failure: "The background service didn't start", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Starting the background service…", failure: "The background service didn't start", turns: "on", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
       // The try before may have got there after all.
       if (again) await this.read({ signal });
       await this.up(signal);

@@ -565,10 +565,13 @@ export interface AuthProvider extends Extension {
     space: string;
     owner: string;
     actor: string;
+    lifecycleUid?: string;
     actorToken: string;
     sentinelCreds: string;
     /** Include the current root's expiry from the local auth service, when supported. */
     includeRootExpiry?: boolean;
+    /** The persisted local Manager instance whose custody must be verified for the expiry read. */
+    managerInstanceId?: string;
   }): Promise<RetainedAgentAuthority>;
   /**
    * Registry name of the provider's self-registered {@link Command} that prints ONE fresh agent

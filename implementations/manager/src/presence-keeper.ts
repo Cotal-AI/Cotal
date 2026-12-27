@@ -5,6 +5,7 @@ import type { KV } from "@nats-io/kv";
 import {
   DEFAULT_SERVER,
   DEV_OWNER,
+  EpEnvelopeError,
   assertPresenceRow,
   commitSiblingIssuance,
   controlCall,
@@ -404,15 +405,13 @@ export async function checkUserSleepExpiry(
   config: Readonly<ManagerConfig>,
   a: ManagedAgent,
 ): Promise<{ ok: true; wakeBy: number } | { ok: false; reply: ControlReply }> {
-  const entry = m["resumeEntryOf"](a);
-  if (entry.identity.mode !== "user") {
-    return { ok: false, reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `${a.name} has no user-mode identity`, outcome: "not-executed" } };
-  }
   try {
+    const entry = m["resumeEntryOf"](a, undefined, a.launch.sessionId);
+    if (entry.identity.mode !== "user") return sleepExpiryUnavailable(a.name);
     const actorToken = await config.secrets.get(agentSecretKeyForFile(resolve(entry.identity.actorToken.path), config.space));
     const sentinelCreds = await config.secrets.get(agentSecretKeyForFile(resolve(entry.identity.sentinelCredential.path), config.space));
     if (!actorToken || !sentinelCreds) {
-      return { ok: false, reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `missing retained user secrets for ${a.name}`, outcome: "not-executed" } };
+      return sleepExpiryUnavailable(a.name);
     }
     const adopted = config.remoteAuthority
       ? await config.remoteAuthority.validateRetainedAgent({
@@ -421,6 +420,7 @@ export async function checkUserSleepExpiry(
           lifecycleUid: entry.identity.lifecycleUid,
           actorToken,
           sentinelCreds,
+          includeRootExpiresAt: true,
         })
       : await resolveAuthProvider().validateRetainedAgent({
           store: config.secrets,
@@ -428,24 +428,18 @@ export async function checkUserSleepExpiry(
           space: config.space,
           owner: entry.identity.owner,
           actor: entry.identity.actor,
+          lifecycleUid: entry.identity.lifecycleUid,
           actorToken,
           sentinelCreds,
           includeRootExpiry: true,
+          managerInstanceId: m["managerInstanceId"],
         });
     if (adopted.owner !== entry.identity.owner || adopted.actor !== entry.identity.actor ||
         adopted.lifecycleUid !== entry.identity.lifecycleUid) {
       return { ok: false, reply: { ok: false, code: "PERMISSION_DENIED", error: `${a.name}'s retained authority changed`, outcome: "not-executed" } };
     }
-    if (typeof adopted.rootExpiresAt !== "number" || !Number.isFinite(adopted.rootExpiresAt)) {
-      return {
-        ok: false,
-        reply: {
-          ok: false,
-          code: "DEPENDENCY_UNAVAILABLE",
-          error: `this Manager cannot tell when ${a.name}'s credential expires, so it cannot sleep it safely; update the auth service`,
-          outcome: "not-executed",
-        },
-      };
+    if (typeof adopted.rootExpiresAt !== "number" || !Number.isSafeInteger(adopted.rootExpiresAt) || adopted.rootExpiresAt <= 0) {
+      return sleepExpiryUnavailable(a.name);
     }
     const now = Date.now();
     const wakeBy = Math.min(now + config.sleepMaxDurationMs, adopted.rootExpiresAt - USER_SLEEP_WAKE_BY_MARGIN_MS);
@@ -455,18 +449,33 @@ export async function checkUserSleepExpiry(
         reply: {
           ok: false,
           code: "LIFECYCLE_BLOCKED",
-          error: `${a.name} cannot sleep: its credential expires at ${new Date(adopted.rootExpiresAt).toISOString()}, and nothing renews it while it sleeps; stop it and start a new agent instead`,
+          error: `${a.name} cannot sleep: its credential expires at ${new Date(adopted.rootExpiresAt).toISOString()}, and nothing renews it while it sleeps; try again or remove the agent`,
           outcome: "not-executed",
         },
       };
     }
     return { ok: true, wakeBy };
   } catch (error) {
-    return {
-      ok: false,
-      reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not verify ${a.name}'s credential expiry: ${rejectionText(error)}`, outcome: "not-executed" },
-    };
+    if (!config.remoteAuthority && error instanceof EpEnvelopeError && error.code === "permission-denied" && error.outcome === "not-executed")
+      return sleepExpiryUnavailable(a.name, "this Manager cannot verify that it holds the agent; try again or remove the agent");
+    const reason = rejectionText(error);
+    if (config.remoteAuthority && /unknown field ["']?includeRootExpiresAt\b/.test(reason))
+      return sleepExpiryUnavailable(a.name);
+    console.error(`! ${a.name}: could not verify its credential expiry (${reason})`);
+    return sleepExpiryUnavailable(a.name);
   }
+}
+
+function sleepExpiryUnavailable(name: string, reason?: string): { ok: false; reply: ControlReply } {
+  return {
+    ok: false,
+    reply: {
+      ok: false,
+      code: "DEPENDENCY_UNAVAILABLE",
+      error: `this Manager cannot tell when ${name}'s credential expires, so it cannot sleep it safely; ${reason ?? "update the auth service and try again, or remove the agent"}`,
+      outcome: "not-executed",
+    },
+  };
 }
 
 export function buildKeeperTarget(instanceId: string, record: AsleepSeatRecord): KeeperTarget {

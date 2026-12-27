@@ -45,6 +45,9 @@ cotal ps [--json|--plain] [--wide | --slots] [--on <instance>]
 - `--wide` includes lifecycle UIDs and full instance identifiers.
 - `--slots` lists durable static slot rows. It requires a static-auth space and cannot be combined with `--wide`.
 
+The process column of an agent kept after an unexpected exit or `cotal sleep --now` says when and why
+it stopped. `cotal status <agent>` says the same. Start the agent again with `cotal wake <name>`.
+
 ### Live agent sessions
 
 ```bash
@@ -59,6 +62,33 @@ cotal stop --self [--force] [--json|--plain]
 | `attach` | `a` | Attach your terminal to a running agent seat. Detach with `Ctrl-]` (or your configured `detach-key`) without stopping the agent. |
 | `input` | none | Write raw terminal input to a managed agent without attaching. Pass `--no-enter` to omit the trailing newline. |
 | `stop` | none | Stop one managed agent by name, or stop the current seat with `--self`. Pass `--force` to force termination. |
+
+### Put an agent to sleep [#sleep-and-wake]
+
+```bash
+cotal sleep <name> [--now] [--on <instance>] [--json|--plain]
+cotal wake <name> [--on <instance>] [--json|--plain]
+```
+
+Sleep stops an agent and keeps its name and lifecycle so its owner can start it again with `wake`.
+Waiting messages stay within their retention and the agent's current rights. A sleeping agent
+uses no live slot. `cotal stop` ends its lifecycle for good.
+Both commands accept `--name <name>`, `--space` and `--server` like `stop`.
+
+Sleep normally requires an idle agent and a runtime that can continue its conversation. With
+`--now`, sleep can end an active turn. That turn fails and is never run again. Failing it does not
+undo what it already did. A Manager that cannot end the turn this way refuses before it changes the agent.
+
+Managed Hermes agents on Linux and macOS can sleep with their conversation profiles. A Hermes wake
+refuses if it cannot reopen the recorded profile.
+
+On a user-auth mesh, sleep reports a deadline. Wake must start before that time. It can also
+refuse if there is no room to start another agent. After ordinary sleep the receipt says whether
+the conversation is the same or fresh. After a forced sleep or an unexpected exit that the Manager
+keeps, wake must reopen the same conversation. For each run, the Manager checks that what it
+started has ended. Linux, macOS and Windows can verify a run they recorded at launch. A verified
+later boot of the same computer also counts. The warning before `cotal wake` explains what can
+still be running if the earlier run handed work off.
 
 ## Personas
 

@@ -10,6 +10,7 @@ type JcodeConnectorFailureCode =
   | "model_refused"
   | "model_mismatch"
   | "private_state"
+  | "session_refused"
   | "readiness_timeout"
   | "sessions_enumeration_failed"
   | "sessions_unwritable"

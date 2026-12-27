@@ -91,6 +91,8 @@ export * from "./system-rotation.js";
 export * from "./telemetry.js";
 export * from "./win-cmd.js";
 export * from "./pid.js";
+export { bootIdentity, isBootIdentity } from "./connector-holder-identity.js";
+export { STOPPED_WAKE_WORK_WARNING } from "./stopped-wake.js";
 export { darwinProcessBinding, type DarwinProcess, type DarwinProcessBinding } from "./darwin-process.js";
 export { endProcessTreeWith, endWindowsProcessTree, WINDOWS_TREE_END_DEADLINE_MS, WINDOWS_TREE_END_HELPER_MS, win32ProcessBinding, win32ProcessBindingFromCopy, windowsAccountPath, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
 export { managerMachineId, osMachineId, SYSTEM_ID_SOURCES, type OsMachineId, type Win32SystemIdSource } from "./machine-identity.js";
