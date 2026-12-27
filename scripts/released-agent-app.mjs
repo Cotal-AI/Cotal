@@ -58,6 +58,28 @@ function json(output) {
   try { return JSON.parse(output); } catch { return undefined; }
 }
 
+/** Use only the first line of the public JSON diagnostic. Never copy raw output, commands, or keys. */
+function diagnostic(value) {
+  if (typeof value !== "string") return undefined;
+  const firstLine = value.split(/[\r\n]/, 1)[0].replace(/[\x00-\x1f\x7f]/g, " ");
+  return firstLine.replace(/`[^`]*(?:`|$)/g, "[redacted]")
+    .replace(/\b(?:run|execute|command(?: line)?)\s*[:=]?\s*(?:cotal|npm|node|jcode|claude|codex|opencode|pi|hermes)\s+.*$/i, "[command omitted]")
+    .replace(/\blocal-trial-only\b|\b(?:sk-[\w-]+|eyJ[\w.-]+)\b|\b(?:Bearer\s+|(?:[\w-]*(?:KEY|TOKEN|PASSWORD|SECRET))\s*[:=]\s*)[^\s,;]+/gi, "[redacted]")
+    .trim().slice(0, 300) || undefined;
+}
+
+function launchDiagnostic(launch, row, read) {
+  if (launch.timedOut) return "spawn did not answer before the limit";
+  if (launch.code !== 0) {
+    const error = json(launch.output)?.error;
+    const code = /^[A-Z_]{1,60}$/.test(error?.code ?? "") ? error.code : "no error code";
+    return `spawn ${code}: ${diagnostic(error?.message) ?? "no JSON message"}`;
+  }
+  if (!row) return read ? "spawn was accepted; ps did not list the agent" : "spawn was accepted; ps did not answer";
+  const reason = row.condition?.message ?? row.joinHealth?.reason ?? row.stopped?.reason ?? row.startupNotice ?? row.startupDiagnostics?.commandReaderReason;
+  return `spawn was accepted; last ps status=${diagnostic(row.status) ?? "unread"}; reason=${diagnostic(reason) ?? "not reported"}`;
+}
+
 async function until(read, ms) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -213,8 +235,15 @@ async function trial(record, external) {
 
     const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
     const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 90_000);
-    const row = launch.code === 0 && await until(async ms => (await rows(Math.min(ms, 10_000)))?.find(item => item.name === name && item.status === "running"), 60_000);
-    record(Boolean(row), "a running Manager row was not confirmed");
+    let lastRow, readPs = false;
+    const row = launch.code === 0 && await until(async ms => {
+      const read = await rows(Math.min(ms, 10_000));
+      readPs ||= Array.isArray(read);
+      const current = read?.find(item => item.name === name);
+      if (current) lastRow = current;
+      return current?.status === "running" ? current : undefined;
+    }, 60_000);
+    record(Boolean(row), row ? "" : launchDiagnostic(launch, lastRow, readPs));
     const first = row && await until(() => model.seen[0], 60_000);
     record(first?.persona === true, first ? "the first request lacked the agent-file marker" : "no agent model request answered");
     if (row) await roundTrip({ run, decode, model, markers, record });
