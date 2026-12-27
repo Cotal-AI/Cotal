@@ -12,12 +12,13 @@ not a veto. It is a question that needs an open answer.
 
 1. **Wait for the final result.** It says "accepted" or lists problems, and it names the version. Silence
    or a stopped reviewer is not a result, and it does not mean "no problems".
-2. **For each problem, choose one of two ways:**
+2. **For each problem, choose one of three ways:**
 
    | Way | How |
    | --- | --- |
    | **Correct it** | a worker makes a new version. The new version gets its own check |
    | **Answer it** | someone who may decide checks the finding on the work itself and writes down, with evidence, why it does not apply |
+   | **Make it its own work** | only if the unchanged version has the problem too, your change does not make it worse, and the goal of the lane does not include it. Show this on the unchanged version. The orchestrator decides, and the problem gets its own record |
 
 3. **Who may answer a finding:** someone who did not make the work, lead the lane or review it before. They
    look at the work and the finding, not at the author's explanation. The orchestrator can choose this
@@ -27,12 +28,16 @@ not a veto. It is a question that needs an open answer.
 5. **Leave both in the record:** the finding, and the answer with its evidence, name and version. Nothing is
    removed.
 6. **After a new version, begin again.** Neither an acceptance nor an answer counts for another version.
-   Tell the reviewer what changed and what is no longer in question. If only something unrelated changed,
-   show that it does not touch what was checked.
+   Tell the same reviewer what changed. A new reviewer gets the first request with the new version, and
+   nothing about earlier findings. If only something unrelated changed, show that it does not touch what
+   was checked.
+7. **If a second version is not accepted either, stop before you correct again.** Compare every problem and
+   every part you added with the goal of the lane. Agree with the orchestrator what belongs to the lane.
+   Otherwise each round can make the lane larger.
 
-A problem is closed when the reviewer accepted a corrected version, or when there is an open answer by
-someone who may give it. There is no third way.
+A problem is closed when the reviewer accepted a corrected version, when there is an open answer by
+someone who may give it, or when the orchestrator made it its own work. There is no other way.
 
 ## Result
 
-Each problem has a correction with a new check, or an open answer with evidence.
+Each problem has a correction with a new check, an open answer with evidence, or its own record.

@@ -4,4 +4,4 @@
 - **Not included:**
 - **Your place to work:** <where>. Do not change the work itself.
 - **Send your result to:** <where>. Please send it yourself.
-- **Form:** "accepted", or a list of problems with place, effect and how to see it. Say what you tried out, what you only read and what you could not check.
+- **Form:** "accepted", or a list of problems with place, effect and how to see it. If you can check it, say whether the unchanged version has the problem too. Say what you tried out, what you only read and what you could not check.

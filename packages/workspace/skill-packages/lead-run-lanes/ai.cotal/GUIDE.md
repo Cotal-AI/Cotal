@@ -51,6 +51,7 @@ its lead can own and check a separate result, not to pass on messages.
 | scope and order inside a lane, a change of worker | the lead |
 | how a part is done | the worker |
 | whether a version is good enough | the reviewer, for that version. See "Settle an outside review" |
+| whether a problem from a review belongs to the lane | the orchestrator |
 
 Leading a lane gives no access. If a step needs a right that nobody has, ask the person.
 
