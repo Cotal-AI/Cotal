@@ -156,7 +156,7 @@ test("a list that was refreshed in part names the host that failed", () => {
   for (const nobody of [{ refresh: "failed" }, { refresh: "partial" }, { refresh: "complete", failedProviders: [3] }, { refresh: "partial", failedProviders: ["no address"] }, { refresh: "partial", failedProviders: [""] }, { refresh: "failed", failedProviders: ["file:///x"] }]) assert.deepEqual([unreadLists(nobody), notice(nobody)], [[""], said("Some of your spaces")], JSON.stringify(nobody));
   const taken = { refresh: "partial", collisions: 1, collisionSpaces: ["acme"] };
   assert.equal(notice(taken), "", "every account gave its list");
-  assert.match(collisionNotice(taken), /^acme uses a name another registration on this computer already has/);
+  assert.match(collisionNotice(taken), /^acme uses a name that another space on this computer already has/);
 });
 
 test("a sign-out that stopped at one space names what is still connected and what stopped", () => {
