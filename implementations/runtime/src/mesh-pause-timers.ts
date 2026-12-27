@@ -302,10 +302,12 @@ export class PauseTimers {
     // sleep whose deadline passed while this process was blocked settles `ok`, late.
     // The recorded end bounds how long an outage is waited out. A resume computes another one, so it
     // is read off the record. Only a `wait` moves its end, and that polls instead of settling here.
-    let end: number | undefined;
+    // An outage that began before the first read is waited out whole: the run can record no failure
+    // while it lasts, and the read that follows it finds the end.
+    let end = Number.POSITIVE_INFINITY;
     try {
-      return await servedDespiteStarvation(() => this.settleOnce(ref, (recorded) => { end = recorded; }, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved,
-        async () => !signal?.cancelled && end !== undefined && await this.deps.awayUntil(end));
+      return await servedDespiteStarvation(() => this.settleOnce(ref, (recorded) => { end = recorded ?? end; }, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved,
+        async () => !signal?.cancelled && await this.deps.awayUntil(end));
     } catch (e) {
       // An `ask` attempt or an escalation may have relayed this token to a seat.
       if (e instanceof Cancelled && relayed) await this.withdrawCancelledRelay(ref.token);

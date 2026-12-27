@@ -387,7 +387,7 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
 // duration, an hour past the recorded one here, and the pause keeps the recorded one.
 {
   console.log("• 5 — the broker goes away over the end of a resumed sleep");
-  const TOKEN5 = "c5_resumed_over_an_outage", EXTENDED = "c5_extended_before_the_outage";
+  const TOKEN5 = "c5_resumed_over_an_outage", EXTENDED = "c5_extended_before_the_outage", UNREAD = "c5_unread_before_the_outage";
   const away = await connect({ servers: `nats://127.0.0.1:${PORT}`, maxReconnectAttempts: -1 });
   const awayJsm = await jetstreamManager(away);
   const awayKv = await openRecordsBucket(away, SPACE);
@@ -403,13 +403,25 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
   await heartbeatCheckpoint(kv, js, jsm, SPACE, { ref: { endpoint: EP, token: EXTENDED }, instanceId: IID, epoch: EPOCH, deadline: Date.now() + 7_200_000, now: Date.now() });
   const resume = (token: string) => host(3_600_000 - 4_000).sleep({ duration: "1h" }, ctx(token).ctx).then(() => "ended", (e: unknown) => e);
   const resumed = resume(TOKEN5), extended = resume(EXTENDED);
+  // This one is armed, and its first look at the pause comes when the broker is gone.
+  const unread = host(0) as unknown as { sleep: MeshHandler["sleep"]; pauseTimers: { settleOnce(...args: unknown[]): Promise<unknown> } };
+  const settleOnce = unread.pauseTimers.settleOnce;
+  let gone = (): void => {};
+  const outage = new Promise<void>((r) => { gone = r; });
+  unread.pauseTimers.settleOnce = async function (...args) { await outage; return await settleOnce.apply(this, args); };
+  const looked = unread.sleep({ duration: "1h" }, ctx(UNREAD).ctx).then(() => "ended", (e: unknown) => e);
   await wait(1_000);
   const left = ((await readCheckpointSpec(kv, { endpoint: EP, token: TOKEN5 }))?.initialDeadline ?? 0) - (Date.now() + 3_600_000 - 4_000);
   c("instrument: the resumed sleep has seconds left on the recorded pause", left > 0 && left < 4_000, left);
+  const armed = (await readCheckpointSpec(kv, { endpoint: EP, token: UNREAD })) !== undefined;
   broker.kill("SIGKILL");
+  gone();
   const out = await withDeadline(resumed, 90_000, "the resumed sleep").catch((e: unknown) => e);
   c("it fails on its unanswered reads once that end has passed, instead of waiting for the one it worked out", (out as { code?: string } | undefined)?.code === "L4026", String(out));
-  c("one that was extended before goes on waiting then", await Promise.race([extended, wait(100).then(() => "waiting")]) === "waiting");
+  // Longer than two such failures can lie apart, so a pause that took the wrong end has failed by now.
+  const waiting = wait(20_000).then(() => "waiting");
+  c("one that was extended before goes on waiting then", await Promise.race([extended, waiting]) === "waiting");
+  c("and so does one whose end was not read before the broker went away", armed && await Promise.race([looked, waiting]) === "waiting", armed);
   await away.close();
 }
 
