@@ -37,6 +37,8 @@ export class SpaceSwitches {
   private readonly last = new Map<string, Entry>();
   /** The requests that haven't asked the account yet. Each of them may still switch its space, or fail before it does. */
   private readonly waiting = new Set<Entry>();
+  /** The number of every request that came for a space. A Cancel names its request by that, so it stands for one request only. */
+  private readonly used = new Set<string>();
   /** When each request was cancelled, by its space and its number. */
   private readonly cancelled = new Map<string, number>();
 
@@ -51,7 +53,12 @@ export class SpaceSwitches {
   /** Turn the space on or off. `turn` answers false where the space's host keeps no record of this computer. The account isn't asked then, so
    *  there is nothing to take back. */
   async run(space: string, request: string | undefined, turn: (made: SwitchOn) => Promise<boolean>): Promise<boolean> {
-    if (request !== undefined && this.wasCancelled(space, request)) throw cancelledBefore();
+    if (request !== undefined) {
+      if (this.wasCancelled(space, request)) throw cancelledBefore();
+      const number = `${space}\n${request}`;
+      if (this.used.has(number)) throw new SwitchKept("A request with this number has come before, so this one changes nothing.");
+      this.used.add(number);
+    }
     const stop = new AbortController();
     const entry: Entry = { space, request, stop: () => { stop.abort(); }, made: { signal: stop.signal, asking: () => {
       if (stop.signal.aborted) throw cancelledBefore();
@@ -73,12 +80,9 @@ export class SpaceSwitches {
     const named = (entry: Entry) => entry.space === space && entry.request === request;
     const waited = [...this.waiting].filter(named);
     for (const entry of waited) entry.stop();
-    // Nothing keeps a caller from using a number twice, so one that waited doesn't show that none of that number has asked the account.
+    if (waited.length) return;
     const last = this.last.get(space);
-    if (!last || !named(last)) {
-      if (waited.length) return;
-      throw new SwitchUnknown("This request isn't the last one that turned the space on here, or it hasn't come yet. If it still comes, it changes nothing.");
-    }
+    if (!last || !named(last)) throw new SwitchUnknown("This request isn't the last one that turned the space on here, or it hasn't come yet. If it still comes, it changes nothing.");
     last.stop();
     // A request that still waits for its turn is about to switch the space, so this one leaves the space to it.
     const coming = () => [...this.waiting].some(entry => entry.space === space && !entry.made.signal.aborted);

@@ -709,9 +709,12 @@ try {
     const third = begin("third"), fourth = begin("fourth");
     assert.deepEqual([await third("asks"), await takeBack("fourth"), await takeBack("third"), await fourth("asks"), back], ["on", "undone", "undone", "cancelled", 3]);
     ok("a request that has its turn afterwards or still waits for it ends that, and one that was cancelled doesn't");
-    const once = begin("twice"), again = begin("twice");
-    assert.deepEqual([await once("asks"), await takeBack("twice"), back, await again("asks"), switches.signal("side")], ["on", "undone", 4, "cancelled", undefined]);
-    ok("where two requests have the same number, the Cancel stops the one that waits and takes back the one that turned the space on");
+    // The number was used before, once by a request that still waits and once by the one that turned the space on.
+    const once = begin("twice"), refused = [await begin("twice")("asks")];
+    assert.equal(await once("asks"), "on");
+    refused.push(await begin("twice")("asks"));
+    assert.deepEqual([refused, switches.signal("side")?.aborted, await takeBack("twice"), back, switches.signal("side")], [["cancelled", "cancelled"], false, "undone", 4, undefined]);
+    ok("a second request with the same number changes nothing, and the Cancel is the first one's");
   }
 
   {
