@@ -14,3 +14,8 @@ export function hasSessionPackage(reader: string): boolean {
     if (dir === dirname(dir)) return false;
   }
 }
+
+/** A fork begins with a copy of the conversation, which `reader` makes. The Manager asks before it sets up a seat for the fork. */
+export function assertForkPackage(reader: string): void {
+  if (!hasSessionPackage(reader)) throw new Error(`A fork of a Claude session needs ${NO_SESSION_PACKAGE}`);
+}

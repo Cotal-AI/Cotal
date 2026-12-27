@@ -711,7 +711,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   for (const name of SEED_BUILTINS) {
     const entry = installedEntry(name);
     const wasSeeded = everSeeded.has(name) && mode !== "reset";
-    if (canKeep && wasSeeded && !unfinished.has(name) && (entry ? repairAllSeeded && !connectorMetadataStale(entry) : manifestRebuilt) && canKeep(name, generation, entry)) {
+    if (canKeep && wasSeeded && !unfinished.has(name) && installState(name) !== "incomplete" && (entry ? repairAllSeeded && !connectorMetadataStale(entry) : manifestRebuilt) && canKeep(name, generation, entry)) {
       if (entry || await (await import("../commands/ext.js")).recordSeededCopy(SEEDED_EXTENSIONS[name].pkg, seedStorePath(generation, name), generation)) {
         verified.push(name);
         continue;
@@ -1196,7 +1196,7 @@ function installState(name: string): "absent" | "torn" | "incomplete" | "intact"
   }
   if (!installed) return "absent";
   if (!entryPresent(pkg, installed)) return "torn";
-  return missingOptional(installed, join(extensionsDir(), "node_modules")).length ? "incomplete" : "intact";
+  return missingOptional(installed, extensionPackageDir(pkg)).length ? "incomplete" : "intact";
 }
 
 function installedEntry(name: string): InstalledExtension | undefined {

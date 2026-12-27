@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { resolveOnPath, SEEDED_EXTENSIONS } from "@cotal-ai/workspace";
+import { missingOptional } from "../src/lib/optional-packages.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -352,15 +353,35 @@ async function checkSeedWithoutRegistry(
       mkdirSync(join(elsewhere, "claude-agent-sdk-files"), { recursive: true });
       writeFileSync(join(elsewhere, "claude-agent-sdk-files", "package.json"), JSON.stringify({ name: "claude-agent-sdk-files", version: "0.0.1", main: "index.js" }));
       writeFileSync(join(elsewhere, "claude-agent-sdk-files", "index.js"), "");
-      const chats = await execFileAsync(process.execPath, ["--input-type=module", "-e",
-        "const { claudeConnector } = await import(process.argv[1]); console.log(JSON.stringify(await claudeConnector.sessions.list({ cwd: process.argv[2], resolvedBinaries: { claude: process.execPath } })));",
-        pathToFileURL(join(await modules(), "@cotal-ai", "connector-claude-code", "dist", "index.js")).href, dir], { cwd: dir, env: { ...env, NODE_PATH: elsewhere }, timeout: 60_000 });
-      check("the Claude connector loads without it, and says why it has no saved chats", process.platform !== "linux" || /"supported":false.*npm registry/.test(chats.stdout), chats);
+      // The saved chats, and what a Manager hears before it sets up a seat for a fork.
+      writeFileSync(join(dir, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node" } } }));
+      const connector = async () => JSON.parse((await execFileAsync(process.execPath, ["--input-type=module", "-e", `
+        const { claudeConnector } = await import(process.argv[1]), cwd = process.argv[2], resolvedBinaries = { claude: process.execPath };
+        const chats = await claudeConnector.sessions.list({ cwd, resolvedBinaries });
+        let fork = "accepted";
+        try {
+          claudeConnector.buildLaunch({ space: "trial", name: "forked", cwd, resolvedBinaries, validateOnly: true, workspaceRoot: cwd, launchOptions: { "seat-mode": "interactive" }, resumeFromHandle: true,
+            resume: "11111111-1111-4111-8111-111111111111", resumeSource: { cwd, store: "live:trial", revision: "0".repeat(64), snapshot: new Uint8Array() } });
+        } catch (error) { fork = error.message; }
+        console.log(JSON.stringify({ chats, fork }));`,
+        pathToFileURL(join(await modules(), "@cotal-ai", "connector-claude-code", "dist", "index.js")).href, dir], { cwd: dir, env: { ...env, NODE_PATH: elsewhere }, timeout: 60_000 })).stdout) as { chats: unknown; fork: string };
+      const lacking = await connector();
+      check("the Claude connector loads without it, and says why it has no saved chats", process.platform !== "linux" || /"supported":false.*npm registry/.test(JSON.stringify(lacking.chats)), lacking);
       const again = await run(["update"], registry);
       check("an update there leaves the built-ins as they are", again.code === 0 && !/reinstalling every built-in|Reconciling built-in/.test(again.stdout + again.stderr), again);
+      const changed = join(await modules(), "@cotal-ai", "connector-claude-code", "dist", "index.js"), shipped = readFileSync(changed);
+      writeFileSync(changed, `${shipped}\n`);
+      const renewed = await run(["update"], registry);
+      check(`a registry that ${what}: an update installs a changed built-in again as soon, and names the package too`, renewed.code === 0 && /refreshed claude\b/.test(renewed.stdout + renewed.stderr) &&
+        readFileSync(join(await modules(), "@cotal-ai", "connector-claude-code", "dist", "index.js")).equals(shipped) && !await session() && /Could not get @anthropic-ai\/claude-agent-sdk@/.test(renewed.stderr) && renewed.seconds < 90, renewed);
+      // A repair that finds the list of extensions gone keeps each built-in that it finds whole. This one works, and still lacks a package.
+      if (registry === refused) rmSync(join(await prefix(), "extensions.json"));
       const repaired = await run(["ext", "seed", "--repair"], reachable), whole = await session(), before = asked.length, second = await run(["ext", "seed", "--repair"], registry);
       check("a repair gets the package once a registry answers, and the next repair asks nobody for it",
         repaired.code === 0 && whole && await inPlace() && second.code === 0 && await session() && !second.stderr.includes("Could not get") && asked.length === before, { repaired, whole, second, asked });
+      const complete = await connector();
+      check("a fork is refused before a seat is set up for it while the package is missing, and accepted once it is there",
+        process.platform !== "linux" || /fork of a Claude session needs.*npm registry/.test(lacking.fork) && complete.fork === "accepted", { lacking, complete });
       rmSync(join(await modules(), "claude-agent-sdk-files"), { recursive: true });
       const cached = await run(["ext", "seed", "--repair"], registry);
       check("a package that npm still has in its cache is installed without the registry, and nothing says that it is missing",
@@ -371,6 +392,24 @@ async function checkSeedWithoutRegistry(
     await new Promise<void>(done => silent.close(() => done()));
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** Where npm puts the package of a built-in depends on what else is installed. */
+function checkMissingOptional(root: string, check: (name: string, value: boolean) => void): void {
+  const prefix = join(root, "optional-places"), builtIn = join(prefix, "node_modules", "@cotal-ai", "built-in");
+  const put = (folder: string, name: string, version: string) => {
+    mkdirSync(join(folder, "node_modules", "short-name"), { recursive: true });
+    writeFileSync(join(folder, "node_modules", "short-name", "package.json"), JSON.stringify({ name, version }));
+  };
+  const missing = (wanted: unknown) => missingOptional({ optionalDependencies: { "short-name": wanted as string } }, builtIn).join();
+  const none = missing("npm:@maker/package@1.2.3");
+  put(prefix, "@maker/package", "9.0.0");
+  const newer = missing("npm:@maker/package@1.2.3");
+  put(prefix, "other-package", "1.2.3");
+  const other = missing("npm:@maker/package@1.2.3");
+  put(builtIn, "@maker/package", "1.2.3");
+  check("a package that a built-in can do without counts where Node finds it for that built-in, under its own name and in its own version",
+    [none, newer, other].every((spec) => spec === "@maker/package@1.2.3") && missing("npm:@maker/package@1.2.3") === "" && missing(123) === "short-name@123");
 }
 
 function recordNpmSpawns(dir: string): { record: string; env: NodeJS.ProcessEnv } {
@@ -679,11 +718,12 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
       check(`${name}: diagnosis keeps the validated peer floor`, added.stderr.includes("The installed @cotal-ai/workspace is BEHIND") && added.stderr.includes(">=99.0.0") && !added.stderr.includes("is corrupt or unreadable"));
       check(`${name}: failed add leaves no installed candidate`, !existsSync(join(prefix, "node_modules", name)));
     }
+    checkMissingOptional(root, check);
     await checkPackageLockOverride(repo, root, digest, check, checkSeedCollision);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 62 : 56, "all expected copy/rollback checks ran");
+  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 67 : 61, "all expected copy/rollback checks ran");
   console.log(`ext-install-copies smoke: ${passed} passed, ${failed} failed`);
   emitSentinel({ passed, failed });
   process.exit(failed ? 1 : 0);

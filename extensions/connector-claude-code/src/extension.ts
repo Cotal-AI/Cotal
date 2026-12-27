@@ -17,6 +17,7 @@ import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
 import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork } from "./saved-session-fork.js";
 import { reopenClaudePickerFork, retainClaudePickerFork } from "./retained-picker-fork.js";
+import { assertForkPackage } from "./session-package.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
 import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
@@ -354,6 +355,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
     const approvedSnapshot = captureClaudeSavedSessionFork(opts, env);
+    if (opts.resumeFromHandle === true) assertForkPackage(ISOLATED_SESSION_HELPER);
     const retainedPath = reopenClaudePickerFork(opts, env);
     // Checked here, before the validate-only return, so a session that cannot be continued refuses
     // its whole batch before the Manager starts any seat of it.

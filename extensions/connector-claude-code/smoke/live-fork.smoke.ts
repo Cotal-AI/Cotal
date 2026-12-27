@@ -21,6 +21,7 @@ import { claudeForkSource, type ClaudeTurnState } from "../src/fork-source.js";
 import { retainClaudePickerFork } from "../src/retained-picker-fork.js";
 import { captureClaudeSavedSessionFork } from "../src/saved-session-fork.js";
 import { claudeLocalStore } from "../src/saved-session-record.js";
+import { assertForkPackage } from "../src/session-package.js";
 
 if (process.platform !== "linux") skipSuite("Claude Code live forks are offered on Linux only");
 const { check, finish } = createSuite();
@@ -105,7 +106,7 @@ try {
   const alone = join(dir, "alone"), reader = join(alone, "dist", "reader.mjs"), started = join(alone, "started");
   mkdirSync(join(alone, "dist"), { recursive: true });
   writeFileSync(reader, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(started)}, ""); await import("claude-agent-sdk-files");\n`);
-  const fork = () => { try { retainClaudePickerFork({ ...base, lifecycleUid: "a".repeat(26) }, env, reader, body); return ""; } catch (e) { return (e as Error).message; } };
+  const fork = () => { try { assertForkPackage(reader); retainClaudePickerFork({ ...base, lifecycleUid: "a".repeat(26) }, env, reader, body); return ""; } catch (e) { return (e as Error).message; } };
   const missing = fork();
   check("a fork without the package that reads Claude's sessions names it and the repair, and starts nothing",
     /package that Cotal could not get from the npm registry.*`cotal ext seed --repair`/.test(missing) && !existsSync(started), missing);

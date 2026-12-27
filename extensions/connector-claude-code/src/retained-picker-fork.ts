@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly, type LaunchOpts } from "@cotal-ai/core";
 import { claudeLocalStore, claudeProjectGap, ClaudeProjectRefused, isClaudeSessionId, launchFolderRule, MAX_CLAUDE_FORK_BYTES, openClaudeProject } from "./saved-session-record.js";
-import { hasSessionPackage, NO_SESSION_PACKAGE } from "./session-package.js";
 
 const RETAINED_REF = /^cfr1_[A-Za-z0-9_-]{24}$/;
 const MARKER_FILE = /^\.cotal-cfr1_[A-Za-z0-9_-]{24}\.json$/;
@@ -90,7 +89,6 @@ function materializeInIsolation(reader: string, cwd: string, source: string, sna
 }
 
 export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv, reader: string, snapshot: string): { path: string; ref: string } {
-  if (!hasSessionPackage(reader)) throw new Error(`A fork of a Claude session needs ${NO_SESSION_PACKAGE}`);
   try {
     if (!opts.cwd || !isClaudeSessionId(opts.resume)) throw new Error("missing Claude source");
     const seat = seatPin(opts);
