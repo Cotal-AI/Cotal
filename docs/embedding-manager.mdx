@@ -370,10 +370,12 @@ and asks the auth service for the decision at
 `@cotal-ai/auth`) with the `Bearer <cap>` from `auth-service.json` and only `{ owner, request }`. That
 door has the managed retirement door's guards, derives the caller's scope from the local ledger rather
 than the body, checks the manager gate and registration proof in-process, and answers
-`{ authorized: true, owner, actor, instanceId, serveEpoch, parent, attested }`. `attested` is true only
-for an enrollment of a served issued spawn with no run, whose recorded parent admission matches the
-caller's current grant. Reading it prepares, claims and writes nothing, and a host that predates the field
-leaves it out, which reads as false. `parent` is the ledger
+`{ authorized: true, owner, actor, instanceId, serveEpoch, parent, attested }`. A served issued spawn or
+an admitted workflow run's spawn can be attested when its recorded parent admission matches the
+starter's current grant and the name is free or already held by this start. `attested: true` means
+the start has recorded proof for an attested enrollment; the agent's permission to use tags is
+checked again on every call. Reading `attested` does not prepare a handoff, claim a UID or write a
+grant. A host that predates the field leaves it out, which reads as false. `parent` is the ledger
 principal the helper is bounded by: the caller the auth service saw send the manager's `spawn`
 request, the run's starter for a run's spawn, or the manager. The door refuses a target wider than
 that parent's grant. It counts a list the target leaves out as empty, so the platform fills such a
@@ -395,9 +397,19 @@ name-only enrollment. Read `state` outside `found`: if any step is `"unknown"`, 
 request and the same `lifecycleUid`, which answers `wrote: false` for an exact replay and holds for any
 other change. If every step is `true` or `false`, the refusal is terminal for that attempt: provision
 nothing, release the reservation and start again with a new spawn. A `state` that is missing or
-malformed counts as unknown. A refusal with `code: "unavailable"` answers 503 and is read by the same
-rule: a claim, a consume or a write that did not complete leaves its step `"unknown"`, and a host with
-no child handoff store leaves every step `false`. An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
+malformed counts as unknown. A refusal with `code: "unavailable"` answers 503. A claim, consume or
+write that did not complete leaves its step `"unknown"`, and a host with no child handoff store leaves
+every step `false`. If the first read of the run's admission fails, the door also answers 503.
+Without `commit`, the body is `{ error }` and the spawn stays reserved for this helper: ask again
+with the same `target.actor` and `target.tokenHash`, because the door refuses any other. With `commit`,
+`observationTaken` is `"unknown"`, so retry once with the same request and `lifecycleUid`. With `commit`,
+the door also checks the start again while it admits the handoff. If that check fails or can't be read,
+the answer is 412 with `handoffPrepared`, `handoffAdmitted` and `handoffReleased` `"unknown"`. Retry once
+as well. Neither of these two refusals claims the UID, consumes the handoff or writes the row, so a
+refused retry is terminal as above when its `uidClaimed`, `handoffConsumed`, `rowWritten` and
+`pinWritten` are all `false`. If any of them is `true` or `"unknown"`, the retry got further: handle its
+`state` by the rule above, with the same request and `lifecycleUid`.
+An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
 being unavailable. If provisioning fails after a commit, retire the agent through the managed
 retirement door.
 

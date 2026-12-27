@@ -12,9 +12,11 @@ import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
 import { assertManagedParentContinuity, assertParentAdmissionCeiling, captureManagedParent, verifyIssuedSpawnDelegation } from "./managed-parent-edge.js";
 import type { IssuerSession, IssuedSourceRef } from "@cotal-ai/core";
-import { recordedParentProof, type HostedParentDeps, type HostedResult, type UidPolicy } from "./managed-hosted-admission.js";
+import { matchesHostedStart, readAttestedRunAdmission, recordedParentProof, type HostedParentDeps, type HostedResult, type UidPolicy } from "./managed-hosted-admission.js";
 import { runParentAdmissionKey } from "./managed-parent-admission.js";
 import { AttestedWriteRefusal, nothingWritten, writeAttestedManagedChild, type AttestedWriteDeps } from "./managed-attested-write.js";
+import { readAttemptReceipt } from "./managed-attempt-receipt.js";
+import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff } from "./managed-child-handoff.js";
 import type { KV } from "@nats-io/kv";
 
@@ -69,7 +71,8 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
       // ledger walk, and for a run also by the grant its admission froze (SPEC 13.6). The read is
       // the set the enrollment provisions; any other list the target omits is measured as empty.
       const t = r.target;
-      const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: takeObservedSpawnRequest, readAdmission: readRunStarterAdmission });
+      const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: takeObservedSpawnRequest,
+        readAdmission: runId => readAttestedRunAdmission(readRunStarterAdmission, runId) });
       const { enabled } = await resolvePluginChannelState(space);
       const helper = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe: resolveReadAcl(t.subscribe ?? [], t.allowSubscribe, enabled), allowPublish: t.allowPublish ?? [], role: t.role };
       if (spawner.run !== undefined) assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, helper, enabled);
@@ -100,16 +103,23 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
   };
 }
 
-/** True only for an enrollment of a served issued spawn, with no run, on a plane that holds the child handoff store, whose recorded parent admission matches the caller's current grant occurrence, holds the request within its ceiling and whose edge would verify: the commit could succeed. It reads only. */
+/** Check whether a served start has a recorded parent proof that would authorize an attested write. */
 function attestedSpawn(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof authorizeRemoteManagedAgentEnrollment>>, spawner: Awaited<ReturnType<typeof resolveRemoteSpawner>>,
   helper: Omit<Parameters<typeof assertWithinSpawnerGrant>[1], "parent">, enabled: boolean): boolean {
-  if (r.spawn === undefined || r.spawn.runId !== undefined || deps.parentHandoffKv === undefined) return false;
-  const recorded = recordedParentProof(deps.opts.dir, deps.space, spawner);
-  if (recorded?.proof.occurrence.kind !== "issued-spawn") return false;
-  const read = (owner: string, actor: string) => findActorUnified(deps.opts.dir, owner, actor);
+  if (r.spawn === undefined || deps.parentHandoffKv === undefined) return false;
+  const { space, opts: { dir } } = deps;
+  const recorded = recordedParentProof(dir, space, spawner);
+  if (!recorded || !matchesHostedStart(r.spawn, recorded.proof.occurrence)) return false;
+  const read = (owner: string, actor: string) => findActorUnified(dir, owner, actor);
   try {
+    const held = read(helper.owner, helper.actor);
+    if (chatSessionAliasPresent(dir, helper.owner, helper.actor)) return false;
+    if (held) {
+      const receipt = readAttemptReceipt(dir, space, r.spawn.served);
+      if (!receipt || receipt.lifecycleUid !== held.lifecycleUid) return false;
+    }
     assertParentAdmissionCeiling(recorded.proof.caller, recorded.ceiling, helper, enabled, assertWithinRunDelegation);
-    return captureManagedParent(read, deps.space, { ...helper, parent: spawner.parent, lifecycleUid: mintLifecycleUid() }, recorded.proof, enabled, assertWithinRunDelegation, deps.opts.dir) !== undefined;
+    return captureManagedParent(read, space, { ...helper, parent: spawner.parent, lifecycleUid: mintLifecycleUid() }, recorded.proof, enabled, assertWithinRunDelegation, dir) !== undefined;
   } catch (e) { if (e instanceof EpEnvelopeError || e instanceof SpawnerGrantRefusal) return false; throw e; }
 }
 
