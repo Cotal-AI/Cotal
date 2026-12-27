@@ -610,13 +610,13 @@ class CotalAdapter(BasePlatformAdapter):
         if asker and "session_key" in asker:
             return {"chat": asker["session_key"], "turn": False, "next": False}
         key = self._session_key(self._source(msg, asker))
-        turn, task = key in self._active_sessions, self._session_tasks.get(key)
+        listed, task = key in self._active_sessions, self._session_tasks.get(key)
         # After a `/stop` the next message already runs while its chat counts as free, and one handed over
         # then would run beside it.
-        unlisted = not turn and task is not None and not task.done()
+        unlisted = not listed and task is not None and not task.done()
         return {
             "chat": key,
-            "turn": turn,
+            "turn": listed or unlisted,
             "next": unlisted or key in self._pending_messages or self._session_control.locked(),
         }
 

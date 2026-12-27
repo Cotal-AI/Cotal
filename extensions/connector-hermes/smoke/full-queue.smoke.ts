@@ -167,7 +167,7 @@ try {
   }, () => { looks++; });
   let box = ["gus-3", "gus-4", "gus-5"].map((recvKey) => ({ recvKey }));
   const next = () => room.next(box, () => false);
-  const has = (key: string) => room.has(box.find((i) => i.recvKey === key)!, box, {});
+  const has = (key: string) => room.has({ recvKey: key }, box, {});
   check("a message finds no room behind the one that waits", !(await has("gus-3")) && next()?.recvKey === "gus-4");
   Object.assign(says, { turn: false, next: false });
   takes = 400;
@@ -177,8 +177,13 @@ try {
   box = box.slice(1);
   says.turn = true;
   check("and the later one waits for its turn", !(await has("gus-4")) && next()?.recvKey === "gus-5");
+  const all = box;
+  box = all.slice(1);
+  next();
+  box = all;
+  check("also when it was missing from the inbox for a moment", await until(() => next()?.recvKey === "gus-4") && !(await has("gus-4")));
   says.turn = false;
-  box = box.slice(1);
+  box = all.slice(1);
   check("one that has left the inbox holds nothing back", next()?.recvKey === "gus-5" && await has("gus-5"));
   const unnamed = chatRoom(async () => ({ chat: "", turn: true, next: true }), () => {});
   check("a chat without a name holds only its own messages back", !(await unnamed.has(box[0]!, box, {})) && unnamed.next([...box, { recvKey: "hal-1" }], () => false)?.recvKey === "hal-1");
