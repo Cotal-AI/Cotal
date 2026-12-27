@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
+import { mayLaunch } from "./hosting.js";
 import { accessUnconfirmed, childIsLive, endHostedStart, hostedManagerStatus, ownStart, startWaitingHost } from "./manager-status.js";
 import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
@@ -165,6 +166,7 @@ export interface Live {
   accessObservation?: { child: ManagerChild; observedAt: string };
   timer?: ReturnType<typeof setTimeout>;
   retryAt?: number; // when `timer` starts this Manager again
+  asking?: AbortController; // while a start asks whether this is still the same space
   healthTimer?: ReturnType<typeof setTimeout>;
   healthTask?: Promise<void>;
   stopping: boolean;
@@ -637,7 +639,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     generationPending = handoffPending || generationOwners.size !== 0 || generationPrepared || retries.serviceWide() || generationAcquisitions !== 0 || serviceHoldOwner !== undefined;
     if (!generationPending) for (const l of live.values()) {
       if (!l.child && !l.starting && !l.timer && l.view.state === "restarting") schedule(l);
-      else if (l.child) observe(l);
+      else if (l.child && !l.healthTimer && !l.healthTask) observe(l); // Another space's Manager settling must not put off a check that is due.
     }
   };
   const abortGenerationRestart = (owner: string): Promise<void> => queueGeneration(async () => {
@@ -764,8 +766,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         throw new Error("the hosted Manager changed or stopped while opening its control session");
       }
       const session: ProbeSession = { child, instanceId: selected, nc, caller, expiresAtMs };
-      l.exchangeFailedUntil = undefined;
-      l.lastExchangeError = undefined;
+      l.exchangeFailedUntil = l.lastExchangeError = undefined;
       l.probeSession = session;
       void nc.closed().then(() => { if (l.probeSession === session) l.probeSession = undefined; });
       return session;
@@ -840,7 +841,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     mismatch: () => repairMismatch(), prerequisites: space => movePrerequisites(home, writer, space), probeReplacementBoot: space => probeReplacementManagerBoot(home, version, space),
     reason: error => plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the replacement could not be prepared").slice(0, 1500) });
   const observe = (l: Live) => {
-    if (l.healthTimer) clearTimeout(l.healthTimer);
+    if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
     if (closed || handoffPending || l.stopping || !l.child) return;
     l.healthTimer = setTimeout(() => {
       l.healthTimer = undefined;
@@ -996,9 +997,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       node = retained.node;
       argv[argv.length - 1] = retained.entry;
     }
+    if (!await mayLaunch(l, home, { ended: () => closed || generationPending || l.stopping, refuse, schedule })) return l.view;
     closeProbeSession(l);
-    l.exchangeFailedUntil = undefined;
-    l.lastExchangeError = undefined;
+    l.exchangeFailedUntil = l.lastExchangeError = undefined;
     l.view = { ...l.view, state: "starting", connection: undefined, reason: "waiting for the hosted Manager to initialize and register", next: undefined, observedAt: undefined };
     let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
     let authorityTerminal = false;
@@ -1217,7 +1218,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           if (work.seats > 0) throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${work.seats} active seat(s); its applications cannot be refreshed`, command(`stop the seats through Manager ${l.view.instanceId} in space ${space}, then run \`cotal daemon setup --space ${space}\``));
           if (generationAttempts.has(child)) throw generationPendingRefusal(space);
           const attempt = randomUUID();
-          generationAttempts.set(child, attempt);
+          retries.local(attempt); generationAttempts.set(child, attempt); // Holds this space's Manager only.
           l.stopping = true;
           if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
           try {
@@ -1385,7 +1386,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       if (l) {
         l.stopping = true;
         if (l.timer) clearTimeout(l.timer);
-        if (l.healthTimer) clearTimeout(l.healthTimer);
+        if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
         await stopChild(l);
         await l.healthTask;
         await l.starting;
@@ -1485,7 +1486,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         l.stopping = true;
         closeProbeSession(l);
         if (l.timer) clearTimeout(l.timer);
-        if (l.healthTimer) clearTimeout(l.healthTimer);
+        if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
         if (retain() && l.child instanceof ManagerUnit) l.child.release();
         else await stopChild(l);
         await l.healthTask;

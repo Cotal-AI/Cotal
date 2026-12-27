@@ -26,6 +26,11 @@
  *     already matched by attempt id; the cell needs a kept update rollback, which only the retry
  *     clears afterwards, so it depends on (a).
  *
+ * (d) The same hold while a start refreshes the space's applications. With no agent program installed, a
+ *     start of a running Manager restarts it, through a prepare of its own; the answer to that prepare is
+ *     withheld, so the refresh gives up after its ten second limit. The hold asked for meanwhile is
+ *     refused, and once the refresh has ended a start of another space is not refused as pending.
+ *
  * "Another space" is a second loopback participant space on the same broker. A cell that expects its
  * start to work asserts that its Manager starts and answers a status read; a cell that expects a
  * refusal asserts the pending-transition refusal.
@@ -34,7 +39,7 @@
  */
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { globalConfigDir } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
@@ -63,6 +68,8 @@ const waitFor = async (ok: () => boolean, ms: number) => { const end = performan
 
 try {
   await withInstalledServiceSpaces("abort-retry", home, project, ["supervise", "spawn"], 2, async ([space, other]) => {
+    // Only the system's own programs, so no agent program of this computer is found.
+    process.env.PATH = ["/usr/bin", "/bin"].join(delimiter);
     const managers = createHostedManagers(home);
     const aborts = () => switches.aborts(space!);
     try {
@@ -116,6 +123,18 @@ try {
       // The lost rollback fails after its ten second limit; the retry follows.
       for (let end = performance.now() + 60_000; aborts() < local + 2 && performance.now() < end;) await pause(200);
       check("(b) the health check's retried rollback reaches the Manager", aborts() >= local + 2, { aborts: aborts() });
+
+      // (d) A refresh of the space's applications.
+      const idle = await startsAndAnswersWithin(managers, space!, 60_000);
+      switches.set("quiet-prepare", space!);
+      const refresh = managers.start(space!).then(view => view.reason, (error: Error) => error.message);
+      const asked = await waitFor(() => !switches.pending("quiet-prepare", space!), 9_000);
+      const meanwhile = await managers.holdServiceAdmission(owner("service-hold-2")).then(() => "held", (error: Error) => error.message);
+      if (meanwhile === "held") await managers.abortGenerationRestart(owner("service-hold-2")).catch(() => {});
+      check("(d) a start refreshed the space's applications, and a background service hold asked for meanwhile is refused", idle.ok && asked && meanwhile !== "held", { idle, asked, meanwhile });
+      const refreshed = await refresh;
+      const freed = await startsAndAnswers(managers, other!);
+      check("(d) once that refresh has ended, another space's Manager starts and answers", freed.ok, { refreshed, freed: freed.detail });
     } finally { await managers.close(); }
   }, home);
 } catch (error) {

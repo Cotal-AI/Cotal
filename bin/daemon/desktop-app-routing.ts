@@ -9,7 +9,7 @@ import { installationOwner, installedDaemon, installedDaemonIdentity, installedD
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { encode, type AgentAppApproval, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
-import { APP_CHANGE_RUNNING, AppChangeRunning, appChangeRunning, withAppChange, withServiceChange } from "./agent-app-admission.js";
+import { APP_CHANGE_RUNNING, AppChangeRunning, appChangeRunning, withAppChange, withAppRequest, withServiceChange } from "./agent-app-admission.js";
 import { cancelled, isCancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
@@ -325,6 +325,10 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
     }
   }
   if (req.op === "agent-app-install") return installApp(target, req, progress, signal);
+  return withAppRequest(target.paths, req.name, () => changeApp(target, req, progress, signal), signal);
+}
+
+async function changeApp(target: Target, req: Exclude<AgentAppRequest, { op: "agent-apps" | "agent-app-install" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   const selected = await route(target);
   // A verified service runs the change and takes the app's lock itself. Its request is never sent again after a lost reply.
   // A service that did not take the request changed nothing, and in every other state of the service there is none to ask.

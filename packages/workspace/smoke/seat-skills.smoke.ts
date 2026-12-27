@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import { removeSeatStore } from "@cotal-ai/core/seat-store";
 import type { SkillPackage } from "@cotal-ai/core/skill-package";
 import { changeSeatSkills, localSkillAgents, operatingModelChange, prepareSeatSkills, previewSeatSkills, readSeatSelection, seatSkillsDir } from "../src/seat-skills.js";
-import { pinPackage, skillStoreDir } from "../src/skill-library.js";
+import { addPackage, pinPackage, skillStoreDir, storedPackageDir } from "../src/skill-library.js";
+import { fixture, model as exampleModel, modelFiles } from "../../core/smoke/skill-fixture.js";
 
 const root = mkdtempSync(join(tmpdir(), "cotal-seat-skills-"));
 process.env.COTAL_HOME = join(root, "home");
@@ -53,6 +54,15 @@ try {
   assert.deepEqual([previewSeatSkills(limited.agent, limited.choice).guided, plain.guided], [false, false]);
   assert(changeSeatSkills(plain.dir!, plain.view.revision, { limits: [{ text: "Ask first" }] }).ok);
   assert.deepEqual([previewSeatSkills(limited.agent, limited.choice, limited).guided, prepareSeatSkills(limited).guided], [true, true]);
+  // The templates of an Operating Model reach the agent also when the role's own guidance is blank.
+  for (const [path, bytes] of fixture({ ...modelFiles({ ...exampleModel, templates: ["brief.md"] } as typeof exampleModel), "ai.cotal/writer.md": " \n", "ai.cotal/brief.md": "Brief\n" })) {
+    mkdirSync(dirname(join(root, "example", path)), { recursive: true });
+    writeFileSync(join(root, "example", path), bytes);
+  }
+  addPackage(join(root, "example"));
+  const templated = prepareSeatSkills({ ...seat("templated"), choice: { operatingModel: { use: "example", role: "writer", values: { lead: "Ada" } } } });
+  assert.equal(readFileSync(join(templated.dir!, "guidance.md"), "utf8"),
+    `Templates for this way of working: ${join(storedPackageDir(pinPackage({ package: "example" }).pin), "ai.cotal", "brief.md")}\n`);
   assert.throws(() => operatingModelChange({ use: "general-skills/example", role: "writer" }, result.stored.selection), /without \/example/);
   assert.throws(() => prepareSeatSkills({ ...seat("invalid"), choice: { skills: ["absent"] } }), /invalid.*absent/);
   const skill = preview.view.skills[0]!;

@@ -51,6 +51,8 @@ for (const path of ["skills/write-copy/hooks/hooks.json", "skills/write-copy/scr
   assert(!reading.ok && reading.problems.some((problem) => problem.path === path), path);
 }
 refuses(fixture({ "plugin.json": JSON.stringify({ ...manifest, extensions: { "ai.cotal": { operatingModel: "other/model.json" } } }) }), ["plugin.json", "operatingModel"]);
+for (const own of [{}, { extensions: { "ai.cotal": { displayName: "Example" } } }])
+  refuses(fixture({ "plugin.json": JSON.stringify({ ...manifest, displayName: null, ...own }) }), ["plugin.json", "\"displayName\""]);
 for (const extensions of [1, [], { "ai.cotal": "ai.cotal/operating-model.json" }, { "ai.cotal": null }])
   refuses(fixture({ "plugin.json": JSON.stringify({ ...manifest, extensions }) }), ["plugin.json", "\"extensions\""]);
 

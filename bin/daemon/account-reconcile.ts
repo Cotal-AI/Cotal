@@ -14,8 +14,8 @@ import { daemonManagerRoot } from "./manager-root.js";
 import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } from "./manager-withdrawal.js";
 import { loadIdpSession } from "@cotal-ai/auth";
 import { readManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
-import type { StaleCleanup, StaleCleanupOutcome } from "./manager-stale-cleanup.js";
-import { canFinishSpaceWithdrawal, SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED, type AccountComputerStatus } from "./account-state.js";
+import { afterRemovalUnfinished, type StaleCleanup, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
+import { canFinishSpaceWithdrawal, otherSpace, SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED, type AccountComputerStatus } from "./account-state.js";
 
 interface RemovalAttempt { recorded: string; current: string; failure?: string }
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number; removalAttempt?: RemovalAttempt }
@@ -226,6 +226,8 @@ interface Holds {
   set(space: string, failedWith?: string): void;
   clear(space: string): void;
   active(space: string): boolean;
+  /** Whether a removal that failed holds the space. A start that failed holds up no removal. */
+  removing(space: string): boolean;
   /** Whether the list now carries a held space as served in a row that differs from the one it failed with. The same row again, or a
    *  row that still marks it unavailable, keeps the hold. */
   endedBy(row: { slug: string }, signature: string): boolean;
@@ -235,6 +237,13 @@ type HeldRow = { id: string; slug: string; registration?: unknown };
 
 function createHolds(): Holds {
   const held = new Map<string, { until: number; failedWith?: string }>();
+  const active = (space: string) => {
+    const hold = held.get(space);
+    if (!hold) return false;
+    if (Date.now() < hold.until) return true;
+    held.delete(space);
+    return false;
+  };
   return {
     set: (space, failedWith) => {
       const now = Date.now();
@@ -242,13 +251,8 @@ function createHolds(): Holds {
       held.set(space, { until: now + 30_000, ...(failedWith !== undefined ? { failedWith } : {}) });
     },
     clear: space => { held.delete(space); },
-    active: space => {
-      const hold = held.get(space);
-      if (!hold) return false;
-      if (Date.now() < hold.until) return true;
-      held.delete(space);
-      return false;
-    },
+    active,
+    removing: space => active(space) && held.get(space)?.failedWith === undefined,
     endedBy: (row, signature) => {
       const failedWith = held.get(row.slug)?.failedWith;
       return failedWith !== undefined && !("unavailable" in row) && failedWith !== signature;
@@ -389,10 +393,29 @@ function listedAsRemoved(home: string, space: string, prior: ManagedSpace | unde
   catch { return prior !== undefined && (prior.removedAt !== undefined || withdrawn(home, space, prior.owner, prior.id, prior.revision, null)); }
 }
 
-async function disconnectAccountSpace(services: ServiceConnections, managers: Managers, space: string): Promise<void> {
+const RECORDS_LEFT = "local service records were not fully removed";
+
+/** Take this computer out of the space. False where only its own records of the space are left. */
+async function disconnectAccountSpace(services: ServiceConnections, managers: Managers, space: string): Promise<boolean> {
   await managers.refresh(space);
+  let gone: boolean;
   try { await managers.disconnect(space, { account: true }); }
-  finally { if (services.status(space).state !== "not-requested") await services.disconnect(space); }
+  // Also where nothing was asked of the space: what this computer knew of it would refuse the space when it is turned on again.
+  finally { gone = (await services.disconnect(space)).state !== "local-state-error"; }
+  return gone;
+}
+
+/** The old registration of the space's agent host is gone, and the removal is finished once this computer's own records of the space are
+ *  gone too. Where they aren't, it is a removal like any other that failed, and a later list tries it again. */
+async function ownRecordsGone(services: ServiceConnections, space: string, state: ManagedSpace): Promise<boolean> {
+  delete state.removalAttempt;
+  return (await services.disconnect(space)).state !== "local-state-error";
+}
+
+/** What a repair answers then. */
+function recordsLeft(space: string, state: ManagedSpace, persist: () => void): StaleCleanupOutcome {
+  delete state.removalAttempt; persist();
+  return afterRemovalUnfinished(space, "disconnect", RECORDS_LEFT);
 }
 
 /** Reconcile through the same checked service and Manager operations as local setup. */
@@ -404,6 +427,9 @@ async function askForApprovalAgain(services: ServiceConnections, space: string, 
 
 function currentManagerRefusal(saved: string | undefined, hosted: HostedManager | undefined, deferred: boolean): string | undefined {
   if (isManagerStatusScopeRefused(hosted)) return hosted?.lastRefusal;
+  // The same as where the account's own check found it, so the row offers the same way out.
+  const other = hosted?.state === "refused" ? otherSpace(hosted.lastRefusal) : undefined;
+  if (other) return other;
   if (saved === undefined && deferred) return hosted?.lastRefusal;
   if (saved !== SPACE_ACCESS_UNCONFIRMED) return saved;
   return hosted?.accessObservation ?? (hosted?.state === "starting" ? "Manager is not answering" : undefined);
@@ -436,7 +462,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   const health = new Map<string, number>();
   let signedIn = new Set<string>();
   const connectedHere = (space: string) => services.status(space).state === "connected" || managers.status(space).state === "answering";
-  const disconnect = (space: string) => disconnectAccountSpace(services, managers, space);
+  const disconnect = async (space: string) => { if (!await disconnectAccountSpace(services, managers, space)) throw new Error(RECORDS_LEFT); };
   let queue = Promise.resolve();
   const serial = <T>(run: () => Promise<T>): Promise<T> => {
     const next = queue.then(run);
@@ -481,7 +507,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     removing.add(space); notify();
     try {
       const { repair } = await managers.repairCleanup(space, { withdrawnOnly: true, expected: stale });
-      if (repair.state === "removed") finishRemoval(space, state);
+      if (repair.state === "removed") { if (await ownRecordsGone(services, space, state)) finishRemoval(space, state); else persist(); }
       else if (repair.state === "removed-unfinished") attempt.failure = "The old registration was removed, but disconnect did not finish.";
       else if (repair.state === "still-answers") attempt.failure = "The space could not verify that the old agent host is gone.";
       else attempt.failure = "The space did not confirm removal of the old registration.";
@@ -511,7 +537,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const login = loadIdpSession(home, account.idpUrl);
     const session = login?.sub ? managerLogin(account.idpUrl, login.sub, login.token).session : undefined;
     for (const [space, state] of Object.entries(saved.spaces)) {
-      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(home, space, state.owner, state.id, state.revision, session) || holds.active(space)) continue;
+      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(home, space, state.owner, state.id, state.revision, session) || holds.removing(space)) continue;
       if (state.removedAt !== undefined) { if (fresh) { delete saved.spaces[space]; persist(); } continue; }
       await removeUndesired(space, state, signal);
     }
@@ -526,13 +552,14 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     if (withdrawnOnly && !withdrawn) throw new Error(hosting ? "This computer is set to host the space again."
       : WITHDRAWAL_NEEDED);
     if (state?.removalAttempt && withdrawn && finishableRemoval(home, space, state.removalAttempt)) {
-      await disconnect(space);
+      if (!await disconnectAccountSpace(services, managers, space)) return { ...managers.status(space), repair: recordsLeft(space, state, persist) };
       finishRemoval(space, state);
       return { ...managers.status(space), repair: { state: "removed" as const, message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
     }
     const result = await managers.repairCleanup(space, { withdrawnOnly });
-    if (result.repair.state === "removed" && state && !wanted(space) && result.hostingIntent === false) finishRemoval(space, state);
-    return result;
+    if (result.repair.state !== "removed" || !state || wanted(space) || result.hostingIntent !== false) return result;
+    if (await ownRecordsGone(services, space, state)) { finishRemoval(space, state); return result; }
+    return { ...result, repair: recordsLeft(space, state, persist) };
   });
   const recoverable = (owner: string) => !signedIn.has(owner) || (health.get(owner) ?? 0) >= 3;
   const recoveryFor = (space: string) => {
@@ -625,7 +652,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
         if (managers.startupFailure(row.slug) === "connector-generation-mismatch") return;
-        await checkHostingPrerequisite(row.slug, home);
+        await checkHostingPrerequisite(row.slug, home, managers.hasLiveChild(row.slug));
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
         if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); return; }

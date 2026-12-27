@@ -8,7 +8,8 @@ import { homedir } from "node:os";
 import { join, parse } from "node:path";
 import { homeCotalDir } from "./cotal-home.js";
 import { readFileSync } from "node:fs";
-import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { keepPrivateDir } from "./private-dir.js";
 import { isDiskFull } from "./local-write.js";
 
 export const UPDATE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -41,7 +42,7 @@ function saveObservedVersion(version: string, cached: UpdateCheck | undefined, n
 
 /** Record the updater's uncached npm observation under the same lock as scheduled checks. */
 export async function observeUpdateVersion(version: string): Promise<number> {
-  mkSecretDir(homeCotalDir());
+  keepPrivateDir(homeCotalDir());
   const held = await acquireLockAsync(join(homeCotalDir(), "update-check.lock"), { label: "update check", waitMs: 5000 });
   try { return saveObservedVersion(version, readUpdateCheck(), Date.now()).firstSeenAt; }
   finally { held.release(); }
@@ -78,7 +79,7 @@ async function queryRegistry(npmCommand?: NpmCommandFor): Promise<{ version?: st
 /** Use npm for registry, proxy and TLS configuration. Resolve the caller's command only when a check is due. */
 export async function checkForUpdate(npmCommand?: NpmCommandFor, onLockWriteFailure?: (error: unknown) => void): Promise<UpdateCheck | undefined> {
   if (process.env.COTAL_NO_UPDATE_CHECK === "1") return readUpdateCheck();
-  mkSecretDir(homeCotalDir());
+  keepPrivateDir(homeCotalDir());
   let held;
   try { held = acquireLock(join(homeCotalDir(), "update-check.lock"), { label: "update check", waitMs: 0 }); }
   catch (error) {

@@ -5,6 +5,7 @@ import { strict as assert } from "node:assert";
 import { isDeepStrictEqual } from "node:util";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
 import { writerGapThrough } from "../src/windows-writer-check.js";
+import { exactlyPrivateDir } from "../src/private-dir.js";
 
 const SELF = "S-1-5-21-1-2-3-1001";
 const OTHER = "S-1-5-21-1-2-3-1002";
@@ -326,6 +327,22 @@ for (const [what, gap, expected] of [
   ["t8 a link", found(dir(SELF, [], true), ...defaults()), { path: entryPath, reason: "is a link, junction or other reparse point" }],
   ["t9 an entry the check does not understand", found(dir(SELF, [{ sid: "", type: 9, mask: 0, flags: 0 }]), ...defaults()), { path: entryPath, reason: "has an access entry this check does not understand" }],
 ] as const) red(`${what} is refused with what to do next, or with none where no right can be taken away`, isDeepStrictEqual(gap, expected), gap);
+
+// A save leaves a folder's list as it is only where it is the very one that would be set.
+const OWN = [allow(SELF, FULL, CI_OI), allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI)];
+const left = (more: Partial<WindowsSecurity> = {}, self = SELF) => exactlyPrivateDir({ owner: SELF, dacl: OWN, directory: true, reparse: false, inherits: false, ...more }, self);
+for (const [what, more, self] of [
+  ["owned by this account", {}], ["owned by Administrators", { owner: ADMINS }], ["owned by SYSTEM", { owner: SYSTEM }], ["in another order", { dacl: [...OWN].reverse() }],
+  ["of the SYSTEM account itself", { owner: SYSTEM, dacl: OWN.slice(1) }, SYSTEM],
+] as [string, Partial<WindowsSecurity>, string?][]) red(`v1 the list that a folder is given, ${what}, is left as it is`, left(more, self), more);
+for (const [what, more] of [
+  ["owned by another account", { owner: OTHER }], ["owned by TrustedInstaller", { owner: TRUSTED_INSTALLER }], ["taking on entries of the folder above", { inherits: true }],
+  ["from a reader that doesn't say whether it takes any on", { inherits: undefined }], ["on a file", { directory: false }], ["on a link", { reparse: true }], ["that isn't there", { dacl: null }], ["that is empty", { dacl: [] }],
+  ["without Administrators", { dacl: OWN.slice(0, 2) }], ["with another account beside it", { dacl: [...OWN, allow(OTHER, READ_EXECUTE, CI_OI)] }], ["with another account in place of SYSTEM", { dacl: [OWN[0]!, allow(OTHER, FULL, CI_OI), OWN[2]!] }],
+  ["with one entry twice", { dacl: [OWN[0]!, OWN[0]!, OWN[2]!] }], ["with a denied entry", { dacl: [OWN[0]!, OWN[1]!, deny(ADMINS, FULL, CI_OI)] }], ["with less than every right", { dacl: [allow(SELF, MODIFY, CI_OI), OWN[1]!, OWN[2]!] }],
+  ["with the right to everything in its general form", { dacl: [allow(SELF, GENERIC_ALL, CI_OI), OWN[1]!, OWN[2]!] }], ["not passed on", { dacl: [allow(SELF, FULL), OWN[1]!, OWN[2]!] }],
+  ["only passed on", { dacl: [allow(SELF, FULL, CI_OI | INHERIT_ONLY), OWN[1]!, OWN[2]!] }], ["taken on from the folder above", { dacl: OWN.map(ace => ({ ...ace, flags: CI_OI | INHERITED })) }],
+] as [string, Partial<WindowsSecurity>][]) red(`v2 a list ${what} is set again`, !left(more), more);
 
 if (redFailures.length) {
   console.error(`windows-writer-gap: ${checks} checks passed, ${redFailures.length} red: ${redFailures.map(name => name.split(" ")[0]).join(", ")}`);
