@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ReadStream } from "node:tty";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { darwinProcessBinding } from "../src/darwin-process.js";
 import { close, prepare, probe } from "../dist/darwin-work-closure.js";
 import { inspectDarwinCoalitions } from "./darwin-coalition-probe.smoke.js";
@@ -89,6 +90,8 @@ async function suite() {
     const unrelated = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
     children.push(unrelated);
     assert.ok(unrelated.pid && alive(unrelated.pid));
+    // An exited launcher's PID can pass to a process of another user. Its identity must be readable, so that it is told apart.
+    assert.ok(darwinProcessBinding().coalitionIdentity(1), "launchd, a process of root, can be identified");
     const coalitionOf = (pid: number) => darwinProcessBinding().coalitionIdentity(pid)!.coalition;
     const [firstCoalition, secondCoalition, unrelatedCoalition] = [group[0]!, other[0]!, unrelated.pid].map(coalitionOf);
     assert.equal(new Set([firstCoalition, secondCoalition, unrelatedCoalition]).size, 3);
@@ -184,7 +187,7 @@ async function suite() {
     refs.add("pty");
     await testTerminal(root);
     pass("terminal colour, resize and Ctrl-C match direct node-pty");
-    console.log(`MACOS WORK CLOSURE OK (${count} cells)`);
+    emitSentinel({ passed: count, failed: 0 });
   } finally {
     for (const id of refs) try { await end(id); } catch { /* release only known fixture PIDs below */ }
     for (const [pid, version] of fixtures) killFixture(pid, version);
@@ -286,5 +289,5 @@ async function sampleTerminal(terminal: {
   return Promise.race([terminal.exited, sleep(3_000).then(() => { throw new Error("terminal did not exit"); })]);
 }
 
-if (process.platform !== "darwin") console.log("SKIP work closure requires macOS and launchd");
-else await suite();
+if (process.platform !== "darwin") skipSuite("work closure requires macOS and launchd");
+await suite();

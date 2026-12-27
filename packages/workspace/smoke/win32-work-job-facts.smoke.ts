@@ -8,12 +8,11 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { win32ProcessBinding } from "../src/win32-process.js";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
-if (process.platform !== "win32") {
-  console.log("SKIP: Windows job and pseudoconsole facts require Windows");
-} else {
-  await run();
-}
+if (process.platform !== "win32") skipSuite("Windows job and pseudoconsole facts require Windows");
+await run();
+emitSentinel({ passed: 2, failed: 0 });
 
 async function until<T>(read: () => T | undefined): Promise<T> {
   for (const deadline = Date.now() + 15_000; Date.now() < deadline; await delay(50)) {

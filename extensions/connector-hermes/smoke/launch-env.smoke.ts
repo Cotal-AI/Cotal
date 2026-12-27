@@ -236,7 +236,7 @@ if (process.platform === "linux" || process.platform === "darwin") {
     const durable = buildLaunch(managed);
     assert.equal(durable.env?.COTAL_HERMES_DURABLE_PROFILE, "1");
     assert.equal(durable.env?.COTAL_HERMES_SEAT_HOME, undefined);
-    assert.match(durable.sessionStatePath!, /\/\.cotal\/hermes\/[^/]+\/profiles\/cotal-[a-f0-9]+\/cotal-profile-session\.json$/);
+    assert.match(durable.sessionStatePath!, /\/\.cotal\/hermes\/[^/]+\.session-[a-f0-9]{16}\.json$/);
     const once = buildLaunch({ ...managed, once: true });
     assert.equal(once.sessionStatePath, undefined);
     assert.ok(once.env?.COTAL_HERMES_SEAT_HOME);

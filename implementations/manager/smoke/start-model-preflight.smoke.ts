@@ -85,7 +85,9 @@ async function hermesContinuationPreflight(base: Pick<LaunchOpts, "space" | "nam
     await missingHermesAssignment(root, base.space, sessionId);
     const fresh = hermesConnector.buildLaunch(managed);
     try {
-      const statePath = fresh.sessionStatePath!;
+      // The Manager's checkpoint sits beside the profile, whose own record is what a later start opens.
+      const seat = fresh.sessionStatePath!.replace(/\.session-[0-9a-f]+\.json$/, "");
+      const statePath = join(seat, "profiles", `cotal-${seat.slice(-12)}`, "cotal-profile-session.json");
       mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
       writeFileSync(statePath, JSON.stringify({ version: 1, sessionId, status: "running" }), { mode: 0o600 });
       const validated = hermesConnector.buildLaunch({ ...managed, continueSession: sessionId, validateOnly: true });

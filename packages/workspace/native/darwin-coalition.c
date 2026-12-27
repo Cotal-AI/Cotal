@@ -91,7 +91,9 @@ static napi_value identity(napi_env env, napi_callback_info info) {
   pid_t pid = (pid_t)number;
   struct unique_info pin;
   struct coalition_info group;
-  int error = read_identity(pid, &pin, &group);
+  int error = EAGAIN;
+  /* EAGAIN: the process ran another program, or its PID passed to another process, during the read. */
+  for (int tries = 0; error == EAGAIN && tries < 5; tries++) error = read_identity(pid, &pin, &group);
   if (!error) return identity_value(env, pid, &pin, &group);
   if (error == ESRCH && napi_get_undefined(env, &absent) == napi_ok) return absent;
   return error_at(env, "could not confirm the macOS process identity", error);

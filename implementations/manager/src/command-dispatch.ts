@@ -37,6 +37,7 @@ export interface CommandDispatchDeps {
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
   despawnAuthorized: (...args: Parameters<Manager["despawnAuthorized"]>) => ReturnType<Manager["despawnAuthorized"]>;
   asleepSessionId: (name: string, lifecycleUid: string) => string | undefined;
+  asleepShownAs: (name: string) => string[];
   sleep: Manager["sleep"];
   wake: Manager["wake"];
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
@@ -100,6 +101,7 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
       const record = m["sleepComponent"].asleepEntry(name)?.record;
       return record?.agent.identity.lifecycleUid === lifecycleUid ? record.sleep.sessionId : undefined;
     },
+    asleepShownAs: (name) => [...m["sleepComponent"].asleep.values()].map((entry) => entry.record.agent).filter((agent) => agent.displayName === name).map((agent) => agent.identity.lifecycleUid),
     sleep: (...args) => m.sleep(...args),
     wake: (...args) => m.wake(...args),
     executionRefusal: (...args) => m["executionRefusal"](...args),
@@ -283,6 +285,7 @@ export class CommandDispatch {
    *  name, while a roster, and the presence lookup before a stop, give the name shown. */
   private rowShownAs(rows: ReturnType<Manager["list"]>, name: string): ReturnType<Manager["list"]>[number] | undefined {
     const shown = new Set([...this.agents.values()].filter((a) => a.displayName === name).map((a) => a.lifecycleUid));
+    for (const uid of this.deps.asleepShownAs(name)) shown.add(uid);
     const matches = rows.filter((row) => shown.has(row.lifecycleUid));
     if (matches.length > 1)
       throw new EpEnvelopeError("failed-precondition", `${matches.length} agents of this manager show the name "${name}"; name one by its launch name: ${matches.map((row) => row.name).join(", ")}`, undefined, "not-executed");

@@ -101,7 +101,9 @@ export class LegacyPtyRuntime implements Runtime {
     const closeWork = work && this.workScopes.closesOnStop ? () => this.workScopes.close(work.reference) : undefined;
     const seatStop = process.platform === "win32" && !closeWork ? new WindowsSeatStop(() => proc.pid) : process.platform === "linux" ? new LinuxSeatStop(() => proc.pid) : undefined;
     let stopRequested = false;
+    /** The latest stop. A failed one stays, so that a later wait ends with its reason. */
     let stopProof: Promise<void> | undefined;
+    let stopActive = false;
     let stopVerified = false;
     const rawExitSubs = new Set<() => void>();
     const rawExit = (): Promise<void> => alive
@@ -121,6 +123,7 @@ export class LegacyPtyRuntime implements Runtime {
     const verifyStop = (next: Promise<void>): void => {
       if (stopProof === next) return;
       stopProof = next;
+      stopActive = true;
       void next.then(() => {
         if (stopVerified) return;
         stopVerified = true;
@@ -130,7 +133,7 @@ export class LegacyPtyRuntime implements Runtime {
         fireExitSubs();
       }, (error) => {
         if (stopProof !== next) return;
-        stopProof = undefined;
+        stopActive = false;
         for (const w of exitWaiters) w.reject(error);
         exitWaiters.clear();
       });
@@ -202,7 +205,7 @@ export class LegacyPtyRuntime implements Runtime {
       startupOutcome: () => confirmGate?.outcome ?? "pending",
       stop: (opts) => {
         if (closeWork) {
-          if (stopVerified || stopProof) return;
+          if (stopVerified || stopActive) return;
           stopRequested = true;
           verifyStop((async () => {
             if (opts?.graceful !== false && alive) {

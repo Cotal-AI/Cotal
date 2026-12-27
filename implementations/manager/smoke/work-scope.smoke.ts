@@ -280,6 +280,57 @@ async function unprovedHeadlessStop(): Promise<void> {
   pass("a headless stop that proved nothing stays running, and the next stop can still prove it");
 }
 
+/** A terminal run whose end could not be proved: a wait that begins later gets the reason too. */
+async function unprovedTerminalStop(): Promise<void> {
+  const windows = standIn("Windows");
+  let failures = 1;
+  const closure: WorkClosure = { ...windows, close: async (location) => {
+    if (failures-- > 0) throw new Error("the fixture could not prove the end");
+    await windows.close(location);
+  } };
+  const runtime = new LegacyPtyRuntime({}, new PtyWorkScopes({}, root, "win32", { darwin: standIn("Mac"), win32: closure }));
+  const handle = runtime.spawn("worker", { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], env: { PATH: process.env.PATH ?? "" } }, root);
+  assert.ok(handle.pid);
+  process.kill(handle.pid, "SIGKILL");
+  await handle.waitForExit!();
+  handle.stop({ graceful: false });
+  await assert.rejects(handle.waitForExit!(), /could not prove the end/);
+  const later = await Promise.race([handle.waitForExit!().then(() => "ended", (error: Error) => error.message), delay(2_000, "still waiting")]);
+  assert.equal(later, "the fixture could not prove the end");
+  assert.equal(handle.status(), "running");
+  handle.stop({ graceful: false });
+  await handle.waitForExit!();
+  assert.equal(handle.status(), "exited");
+  pass("a wait after a terminal stop that proved nothing gets the reason, and the next stop can still prove it");
+}
+
+/** A stop that already fails while it begins, here because the signal is refused. */
+async function refusedHeadlessStop(): Promise<void> {
+  const ready = join(root, "refused-stop");
+  const handle = spawnHeadless("worker", { command: process.execPath, args: ["-e", `
+    const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    child.once('spawn', () => require('node:fs').writeFileSync(process.argv[1], String(child.pid)));
+    setInterval(() => {}, 1000);`, "--", ready], env: { PATH: process.env.PATH ?? "" }, headless: true }, root);
+  const member = await eventually(() => contents<number>(ready));
+  process.kill(handle.pid!, "SIGKILL");
+  await handle.waitForExit!();
+  const kill = process.kill;
+  process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
+    if (pid === -handle.pid!) throw Object.assign(new Error("the fixture refused the signal"), { code: "EPERM" });
+    return kill.call(process, pid, signal);
+  }) as typeof process.kill;
+  try {
+    handle.stop({ graceful: false });
+    await assert.rejects(handle.waitForExit!(), /refused the signal/);
+    assert.equal(handle.status(), "running");
+  } finally { process.kill = kill; }
+  handle.stop({ graceful: false });
+  await handle.waitForExit!();
+  assert.equal(handle.status(), "exited");
+  await eventually(() => living(member) ? undefined : true);
+  pass("a headless stop that fails as it begins is a failed proof as well");
+}
+
 /** A pipe that takes part of a write, like a terminal whose program reads slowly. */
 async function slowTerminal(): Promise<void> {
   const path = join(root, "slow-terminal");
@@ -317,6 +368,8 @@ try {
   await platformProof("darwin");
   await platformProof("win32");
   await unprovedHeadlessStop();
+  await refusedHeadlessStop();
+  await unprovedTerminalStop();
   await slowTerminal();
   const runtime = createRuntime("pty", "work");
   const hosted = createRuntime("pty", "work", { space: "work", managerInstanceId: "work" });

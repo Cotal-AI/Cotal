@@ -353,7 +353,10 @@ export class SeatCustody {
   async adoptSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {
     const entry = record.agent;
     if (entry.identity.mode !== "static") return "its record is not a static identity";
-    if (record.launchBoot && !custodyStopWasRequested(row.runtime) && await this.deps.recoverStoppedLaunch(record)) return undefined;
+    // The custodian knows how the process ended. Its record comes before what the process table shows.
+    const ended = row.runtime && observedCustodyExit(row.runtime, { name: entry.name, space: entry.space, instanceId: this.managerInstanceId });
+    if (record.launchBoot && !custodyStopWasRequested(row.runtime) &&
+        await (ended ? this.deps.keepAdoptedExit(record, ended) : this.deps.recoverStoppedLaunch(record))) return undefined;
     if (row.runtime === undefined) return "its slot names no seat";
     const runtime = this.deps.runtimeFor(row.runtime.kind);
     if (typeof runtime.adopt !== "function") return `runtime "${runtime.kind}" cannot adopt a seat`;
@@ -375,7 +378,7 @@ export class SeatCustody {
     try {
       adopted = await runtime.adopt(row.runtime);
     } catch (error) {
-      const exited = observedCustodyExit(row.runtime, { name: entry.name, space: entry.space, instanceId: this.managerInstanceId });
+      const exited = ended ? undefined : observedCustodyExit(row.runtime, { name: entry.name, space: entry.space, instanceId: this.managerInstanceId });
       if (record.launchBoot && exited && await this.deps.keepAdoptedExit(record, exited)) return undefined;
       return `the seat ${row.runtime.kind}:${row.runtime.id} could not be adopted: ${rejectionText(error)}`;
     }

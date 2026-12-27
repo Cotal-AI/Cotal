@@ -241,9 +241,13 @@ async function checkWakeSettings(caller: Caller, other: Caller, now: boolean) {
     const busy = await caller.call("sleep", {}, target);
     check("ordinary sleep refuses the busy execution", !busy.ok && busy.error?.code === "failed-precondition" && /busy/.test(busy.error.message), busy);
   }
+  // A rename on the mesh changes the name shown, and the row keeps the launch name.
+  manager["seatStopComponent"]["noteShownName"](manager["agents"].get(name)!, `${name}-shown`);
   const slept = await caller.call("sleep", now ? { now: true } : {}, target);
   assert.ok(slept.ok, JSON.stringify(slept));
   const asleep = await inspect(caller, name);
+  const shown = await inspect(caller, `${name}-shown`);
+  check(`${name}: a sleeping agent is found by the name it shows`, shown.status === "asleep" && shown.lifecycleUid === asleep.lifecycleUid, shown);
   check(`${name}: inspect reports the same sleeping lifecycle with the correct stop marker`,
     asleep.status === "asleep" && (now ? asleep.stopped?.reason === "requested" : asleep.stopped === undefined) &&
     isDeepStrictEqual(inspectedSettings(asleep), inspectedSettings(row)), asleep);
@@ -358,5 +362,5 @@ try {
     rmSync(root, { recursive: true, force: true });
   }
 }
-check("every settings assertion ran", passed() + failed() === 28, { passed: passed(), failed: failed() });
+check("every settings assertion ran", passed() + failed() === 30, { passed: passed(), failed: failed() });
 finish();

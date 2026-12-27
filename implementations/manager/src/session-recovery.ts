@@ -402,6 +402,7 @@ export class SessionRecovery {
       let replacement: AgentHandle | undefined;
       let stoppedSessionId: string | undefined;
       let launchingReplacement = false;
+      let replacementWork: RuntimeReference | undefined;
       try {
         try { if (previousStatePath && this.readManagedSessionState(a).status === "running") stoppedSessionId = this.readManagedSession(a); }
         catch { /* The restart and stopped record still require their own session proof. */ }
@@ -460,7 +461,10 @@ export class SessionRecovery {
           return;
         }
         launchingReplacement = true;
-        spec[beforeWorkScopeLaunch] = (reference, pid) => { if (a.keepAfterHostRestart) this.recordReplacement(a, reference, pid, continueSession); };
+        spec[beforeWorkScopeLaunch] = (reference, pid) => {
+          replacementWork = reference;
+          if (a.keepAfterHostRestart) this.recordReplacement(a, reference, pid, continueSession);
+        };
         const handle = await this.deps.spawnCustodied(runtime, a.name, spec, a.launch.cwd, custody, a.agent);
         replacement = handle;
         launchingReplacement = false;
@@ -524,7 +528,7 @@ export class SessionRecovery {
         restart.sessionStatePath = previousStatePath;
         this.parts.seatStop.retireAfterExit(a, supervised ? "supervise-recovery-failed" : "pi-recovery-failed",
           replacement || launchingReplacement && !(error instanceof SpawnRefused)
-            ? { handle: replacement, unconfirmed: unconfirmedReplacement } : undefined, stoppedSessionId);
+            ? { handle: replacement, workReference: replacementWork, unconfirmed: unconfirmedReplacement } : undefined, stoppedSessionId);
       } finally {
         release();
       }

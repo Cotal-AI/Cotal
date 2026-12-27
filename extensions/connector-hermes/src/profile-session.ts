@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, rmSync, renameSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { acquireLock, ensureDirNoSymlink, realDirNoSymlink, writeSecretFileAtomic, type LaunchOpts } from "@cotal-ai/core";
@@ -51,7 +51,7 @@ export function profileLaunch(opts: LaunchOpts) {
     readSession(seat, target?.id);
     if (!opts.validateOnly) requireGatewayGone(join(seat.root, PROCESS));
   }
-  return { ...seat, sessionStatePath: join(seat.home, SESSION), env: { [DURABLE]: "1", ...(target && { [target.key]: target.id }) } };
+  return { ...seat, sessionStatePath: checkpointPath(seat, opts.lifecycleUid!), env: { [DURABLE]: "1", ...(target && { [target.key]: target.id }) } };
 }
 
 export function profileRequest(env: NodeJS.ProcessEnv) {
@@ -60,10 +60,16 @@ export function profileRequest(env: NodeJS.ProcessEnv) {
   if (target || durable) requireManagedProfile(env.COTAL_HERMES_ADOPT_HOME ?? "");
   if ((target && !durable) || (durable && (!env.COTAL_LIFECYCLE_UID || !isAbsolute(env.COTAL_WORKSPACE_ROOT ?? ""))))
     throw new Error("Hermes profile continuation and reopening need a managed lifecycle and an absolute workspace root");
-  return { durable, sessionId: target?.id, resume: env[RESUME]?.trim() };
+  return { durable, sessionId: target?.id, resume: env[RESUME]?.trim(), lifecycleUid: env.COTAL_LIFECYCLE_UID };
 }
 
 type Seat = ReturnType<typeof durableHermesHome>;
+
+/** What the Manager reads while this lifecycle runs and removes when it ends. It is a file of its own, beside
+ *  the profile, because the profile's record must outlive a stop for a later start to open the conversation again. */
+function checkpointPath(seat: Seat, lifecycleUid: string): string {
+  return `${seat.root}.session-${createHash("sha256").update(lifecycleUid).digest("hex").slice(0, 16)}.json`;
+}
 
 function privateRecord(path: string): unknown {
   const info = lstatSync(path);
@@ -184,7 +190,9 @@ export function claimHermesProfile(workspace: string, space: string, name: strin
     // fallback. Hermes has no chat to prime: bind the empty profile before its first turn instead.
     const sessionId = existingId ?? `hcs1_${randomBytes(18).toString("base64url")}`;
     const publish = () => {
-      if (!reopen) writeSecretFileAtomic(join(seat.home, SESSION), JSON.stringify({ version: 1, sessionId, status: "running" }));
+      const state = JSON.stringify({ version: 1, sessionId, status: "running" });
+      if (!reopen) writeSecretFileAtomic(join(seat.home, SESSION), state);
+      writeSecretFileAtomic(checkpointPath(seat, request.lifecycleUid!), state);
     };
     return { ...seat, sessionId, publish, recordProcess, release: () => lock.release() };
   } catch (error) {

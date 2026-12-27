@@ -1043,9 +1043,9 @@ export class Preservation {
         if (!quiet) console.error(`! ${name}: the released seat was not adopted (${rejectionText(e)}); leaving its record for a later start`);
         return "retry";
       }
-      if (!refused && record.launchBoot && !custodyStopWasRequested(reference) && await this.deps.recoverStoppedLaunch(record)) return "done";
       const exited = observedCustodyExit(reference, { name, space: this.config.space, instanceId: this.managerInstanceId });
-      if (!refused && record.launchBoot && exited && await this.deps.keepAdoptedExit(record, exited)) return "done";
+      if (!refused && record.launchBoot && !custodyStopWasRequested(reference) &&
+          await (exited ? this.deps.keepAdoptedExit(record, exited) : this.deps.recoverStoppedLaunch(record))) return "done";
       try {
         await requireRuntimeReap(runtime, reference);
       } catch {

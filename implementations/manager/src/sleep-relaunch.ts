@@ -303,6 +303,8 @@ export async function preValidateWakeAuthority(
       if (checkExpiry) {
         if (rootExpiresAt === undefined || !Number.isSafeInteger(rootExpiresAt) || rootExpiresAt <= 0)
           return { ok: false, reply: wakeDidNotStart(name, "its current credential expiry could not be verified; try again or remove the agent") };
+        if (record.sleep.at + config.sleepMaxDurationMs <= Date.now())
+          return { ok: false, reply: { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} stopped longer ago than this Manager keeps an agent and cannot be started again. Start a new agent to go on`, outcome: "not-executed" } };
         if (rootExpiresAt - USER_SLEEP_WAKE_BY_MARGIN_MS <= Date.now())
           return { ok: false, reply: { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} cannot wake: its current grant expires too soon; try again or remove the agent`, outcome: "not-executed" } };
       }

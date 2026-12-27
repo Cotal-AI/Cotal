@@ -14,12 +14,19 @@ import { hermesCommands } from "../src/commands.js";
 import { hermesConnector } from "../src/extension.js";
 import { profileControl } from "../src/profile-control.js";
 import { profileHost, recordedGatewayExited } from "../src/profile-process.js";
+import { durableHermesHome } from "../src/seat-home.js";
 import { openBridge } from "./bridge-open.js";
 
 if (process.platform !== "linux" && process.platform !== "darwin") skipSuite("managed Hermes profiles need Linux or macOS");
 const { check, finish } = createSuite();
 const root = mkdtempSync(join(tmpdir(), "hcs-"));
 const artifacts: string[] = [];
+
+/** Where the profile of a managed launch lives, and the record in it that outlives a stop. */
+function profileOf({ space, name }: LaunchOpts) {
+  const { home } = durableHermesHome(root, space, name);
+  return { home, statePath: join(home, "cotal-profile-session.json") };
+}
 
 async function until<T>(probe: () => T | undefined): Promise<T> {
   for (const end = Date.now() + 10_000; Date.now() < end; await sleep(20)) {
@@ -72,8 +79,8 @@ async function profileSmoke() {
   const base = { space: "profile-smoke", name: "seat", workspaceRoot: root, cwd: root, model: "smoke", events: false,
     lifecycleUid: mintLifecycleUid(), resolvedBinaries: { uv } } satisfies LaunchOpts;
   const first = launchFixture(base);
-  const statePath = first.spec.sessionStatePath!;
-  const home = dirname(statePath);
+  const { home, statePath } = profileOf(base);
+  const checkpoint = first.spec.sessionStatePath!;
   const ready = join(home, "gateway-ready");
   const processPath = join(dirname(dirname(home)), "cotal-gateway-process.json");
   const readId = (): string => JSON.parse(readFileSync(statePath, "utf8")).sessionId;
@@ -83,6 +90,8 @@ async function profileSmoke() {
     id = readId();
     check("a managed launch binds a private workspace profile before any turn", statePath.startsWith(root) && /^hcs1_[\w-]{24}$/.test(id) &&
       (statSync(home).mode & 0o777) === 0o700 && (statSync(statePath).mode & 0o777) === 0o600);
+    check("the Manager's checkpoint is a private file beside the profile with the same conversation", dirname(checkpoint) === dirname(dirname(dirname(home))) &&
+      JSON.parse(readFileSync(checkpoint, "utf8")).sessionId === id && (statSync(checkpoint).mode & 0o777) === 0o600);
     const competing = launchFixture({ ...base, lifecycleUid: mintLifecycleUid() });
     try { await until(() => competing.child.exitCode ?? undefined); } finally { await stop(competing.child, competing.exited); }
     check("a fresh launch cannot replace a live same-name profile", /cannot prove.*launcher.*exited/.test(competing.output) && readId() === id);
@@ -118,11 +127,13 @@ async function profileSmoke() {
   check("a different host cannot prove gateway exit", !recordedGatewayExited({ ...prior, host: foreignHost }, current));
 
   for (const key of ["reopenSession", "continueSession"] as const) {
+    // A stop ends with the Manager removing its checkpoint. The profile alone must open the conversation again.
+    rmSync(checkpoint);
     assert.throws(() => hermesConnector.buildLaunch({ ...base, [key]: `hcs1_${"b".repeat(24)}` }), /does not match/);
     const next = launchFixture({ ...base, [key]: id, model: "next-model" });
     try {
       await until(() => existsSync(ready) ? true : undefined).catch(() => { throw new Error(next.output); });
-      check(`${key} keeps the whole store and rewrites launch config`, readId() === id &&
+      check(`${key} keeps the whole store and rewrites launch config`, readId() === id && JSON.parse(readFileSync(checkpoint, "utf8")).sessionId === id &&
         sessionFiles.every((name) => existsSync(join(home, name))) && readFileSync(join(home, "config.yaml"), "utf8").includes("next-model"));
     } finally { await stop(next.child, next.exited); }
   }
@@ -156,11 +167,10 @@ async function failedStartSmoke(base: LaunchOpts, uv: string): Promise<void> {
   const text = readFileSync(uv, "utf8");
   writeFileSync(`${uv}-vanish`, "");
   const failed = launchFixture(base);
-  const statePath = failed.spec.sessionStatePath!;
+  const { home, statePath } = profileOf(base);
   await failed.exited;
   rmSync(`${uv}-vanish`);
   writeFileSync(uv, text, { mode: 0o700 });
-  const home = dirname(statePath);
   const { process: left } = JSON.parse(readFileSync(join(dirname(dirname(home)), "cotal-gateway-process.json"), "utf8"));
   check("a gateway that could not be started leaves no record that blocks the profile", /failed to launch hermes gateway/.test(failed.output) && failed.child.exitCode === 1 && left === null, { left, output: failed.output });
   const again = launchFixture({ ...base, reopenSession: JSON.parse(readFileSync(statePath, "utf8")).sessionId });
@@ -171,7 +181,7 @@ async function failedStartSmoke(base: LaunchOpts, uv: string): Promise<void> {
 
 async function earlyStopSmoke(base: LaunchOpts): Promise<void> {
   const running = launchFixture(base);
-  const home = dirname(running.spec.sessionStatePath!);
+  const { home } = profileOf(base);
   const ended = once(running.child, "exit");
   await until(() => existsSync(join(home, "gateway-ready")) ? true : undefined);
   running.child.kill("SIGTERM");
@@ -184,8 +194,7 @@ async function earlyStopSmoke(base: LaunchOpts): Promise<void> {
 
 async function orphanedGatewaySmoke(base: LaunchOpts): Promise<void> {
   const running = launchFixture(base, true);
-  const statePath = running.spec.sessionStatePath!;
-  const home = dirname(statePath);
+  const { home, statePath } = profileOf(base);
   const processPath = join(dirname(dirname(home)), "cotal-gateway-process.json");
   const group = running.child.pid!;
   const host = profileHost();
@@ -234,7 +243,7 @@ async function forceStopSmoke(base: LaunchOpts, home: string, processPath: strin
     await running.exited;
     await until(() => recordedGatewayExited(record, host) ? true : undefined);
     check("forced terminal group stop proves gateway exit", true);
-    rmSync(running.spec.sessionStatePath!);
+    rmSync(join(home, "cotal-profile-session.json"));
   } finally { await stop(running.child, running.exited); }
 }
 

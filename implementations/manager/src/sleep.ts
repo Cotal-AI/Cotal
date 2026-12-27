@@ -1,7 +1,7 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { DEV_OWNER, EpEnvelopeError, parsePrincipalKey, principalKey, rejectionText, type ControlReply, type EpCaller } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, parsePrincipalKey, principalKey, rejectionText, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity, previewSeatSkills } from "@cotal-ai/workspace";
 import { readRetainedSource } from "./retained-source.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -52,6 +52,9 @@ export interface AsleepSeatEntry {
 }
 
 /** Coordinates `sleep`, `wake`, boot recovery of sleeping seats, and despawn of sleeping seats. */
+/** A replacement that did not come up. Its container is known from the moment its launch was recorded, with or without a handle. */
+export interface FailedReplacement { handle?: ManagedAgent["handle"]; workReference?: RuntimeReference; unconfirmed?: true }
+
 export class ManagerSleep {
   readonly asleep = new Map<string, AsleepSeatEntry>();
   private readonly seatLocks = new Map<string, Promise<void>>();
@@ -60,7 +63,7 @@ export class ManagerSleep {
   private readonly headlessStopHandles = new WeakMap<AsleepSeatEntry, ManagedAgent["handle"]>();
   private readonly bootObservedAt = Date.now();
 
-  keepAfterExit(agent: ManagedAgent, retire: (reason: string) => void, replacement?: { handle?: ManagedAgent["handle"]; unconfirmed?: true }, stoppedSessionId?: string): boolean {
+  keepAfterExit(agent: ManagedAgent, retire: (reason: string) => void, replacement?: FailedReplacement, stoppedSessionId?: string): boolean {
     if (this.stopping.has(agent)) return true;
     if (agent.terminalizing || agent.stopCause || this.needsStopProof(agent)) return false;
     const refusable = this.sleepIdentityRefusal(agent);
@@ -83,6 +86,8 @@ export class ManagerSleep {
         return;
       }
       const record = await this.prepareStoppedRecord(agent, stopped, replacement, stoppedSessionId);
+      // A stop for good can begin during the checks above, for example when the agent that started this one ends.
+      if (this.m["agents"].get(agent.name) !== agent || agent.terminalizing) return;
       await this.commitStoppedRecord(record, agent);
     }).catch((error: unknown) => {
       if (this.m["agents"].get(agent.name) === agent) retire(rejectionText(error));
@@ -99,14 +104,17 @@ export class ManagerSleep {
     console.error(`! ${agent.name}: process exit is unconfirmed; custody was kept (${rejectionText(error)})`);
   }
 
-  private async prepareStoppedRecord(a: ManagedAgent, stopped: StoppedSeat, replacement?: { handle?: ManagedAgent["handle"]; unconfirmed?: true }, stoppedSessionId?: string, wakeBy?: number): Promise<AsleepSeatRecord> {
+  private async prepareStoppedRecord(a: ManagedAgent, stopped: StoppedSeat, replacement?: FailedReplacement, stoppedSessionId?: string, wakeBy?: number): Promise<AsleepSeatRecord> {
     if (!stoppedSessionId && this.m["readManagedSessionState"](a).status !== "running")
       throw new Error("the connector did not record an interrupted running session");
     const sessionId = stoppedSessionId ?? this.m["readManagedSession"](a);
     const base = this.m["resumeEntryOf"](a, undefined, sessionId);
     const group = originalProcessGroup(a.handle);
     const live = readSeatRecord(this.config.workspaceRoot, this.config.space, a.name);
-    const execution = live?.state === "live" && live.agent.identity.lifecycleUid === a.lifecycleUid ? live : undefined;
+    // A replacement's launch writes its own container over the live record, which then names no earlier run.
+    const attempted = replacement?.workReference ?? replacement?.handle?.workReference;
+    const execution = live?.state === "live" && live.agent.identity.lifecycleUid === a.lifecycleUid &&
+      !(attempted && live.launchWorkReference?.id === attempted.id) ? live : undefined;
     return this.stoppedRecord({ ...base, launch: { ...base.launch, sessionId } }, stopped, {
       ...(a.restart?.policy ? { supervise: a.restart.policy } : {}),
       crashes: a.restart?.crashes ?? [],
@@ -114,7 +122,7 @@ export class ManagerSleep {
       priorProcesses: { boot: execution?.launchBoot ?? bootIdentity(), host: execution?.launchHost ?? processHost(),
         group, workReference: a.handle.workReference ?? execution?.launchWorkReference },
       ...(replacement ? { replacementProcesses: [{
-        boot: bootIdentity(), host: processHost(), workReference: replacement.handle?.workReference,
+        boot: bootIdentity(), host: processHost(), workReference: attempted,
         group: replacement.handle && originalProcessGroup(replacement.handle), unconfirmed: replacement.unconfirmed,
       }] } : {}),
     }, wakeBy);
@@ -193,7 +201,7 @@ export class ManagerSleep {
         console.error(`! ${agent.name}: not kept after ${bootChanged ? "host restart" : "its process ended"}: ${rejectionText(error)}`);
         // Nothing can start this run again, so its record must not keep the name. A static seat's
         // record goes with its retirement.
-        if (this.state.userMode && (error instanceof NotStartableAgain || retainedAuthorityChanged(error)))
+        if (this.state.userMode && (error instanceof NotStartableAgain || retainedAuthorityEnded(error)))
           this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
         return false;
       }
@@ -241,6 +249,7 @@ export class ManagerSleep {
           crashes: current.crashes, supervise: current.supervise, lastStoppedAt: live?.lastStoppedAt ?? current.lastStoppedAt,
           priorProcesses: { boot: current.launchBoot, host: current.launchHost, group, workReference: current.launchWorkReference ?? handle.workReference },
         });
+        if (live && (this.m["agents"].get(live.name) !== live || live.terminalizing)) return false;
         await this.commitStoppedRecord(kept, live);
         return true;
       } catch (error) {
@@ -1159,10 +1168,17 @@ function observedStop(handle: ManagedAgent["handle"], reason?: "requested"): Sto
 /** This run cannot be started again, however often it is asked. */
 class NotStartableAgain extends Error {}
 
-function retainedAuthorityChanged(error: unknown): boolean {
-  const cause = error instanceof Error ? error.cause : undefined;
-  return [error, cause].some((value) => value instanceof ChangedRetainedAuthority || value instanceof RetainedAgentRefusalError ||
+const withCause = (error: unknown): unknown[] => [error, error instanceof Error ? error.cause : undefined];
+
+/** The authority service says that this lifecycle is over: replaced, revoked, retired or unknown there. */
+function retainedAuthorityEnded(error: unknown): boolean {
+  return withCause(error).some((value) => value instanceof RetainedAgentRefusalError ||
     (value instanceof EpEnvelopeError && value.code === "expired" && value.outcome === "not-executed"));
+}
+
+/** Also when the lifecycle goes on with other rights than the record has. Its owner can change those back. */
+function retainedAuthorityChanged(error: unknown): boolean {
+  return retainedAuthorityEnded(error) || withCause(error).some((value) => value instanceof ChangedRetainedAuthority);
 }
 
 function stoppedWakeRefused(name: string, reason: string): ControlReply {

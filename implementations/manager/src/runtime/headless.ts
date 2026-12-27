@@ -74,7 +74,7 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
       const close = closeWork ? async () => {
         if (opts?.graceful !== false && exit === undefined) await Promise.race([exited, delay(GRACE_MS)]);
         await closeWork();
-      } : () => group!.stop(opts?.graceful !== false, () => { child.kill("SIGTERM"); });
+      } : async () => group!.stop(opts?.graceful !== false, () => { child.kill("SIGTERM"); });
       stopActive = true;
       const attempt = Promise.all([close(), exited]).then(() => { stopVerified = true; });
       stopping = attempt;

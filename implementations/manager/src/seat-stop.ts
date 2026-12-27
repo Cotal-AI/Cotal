@@ -9,6 +9,7 @@ import { noteModelSet } from "./seat-model.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { FreeSlotCause, Manager } from "./manager.js";
 import type { TeardownTarget } from "./retirement.js";
+import type { FailedReplacement } from "./sleep.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -530,7 +531,7 @@ export class SeatStop {
     this.retireAfterExit(a, a.stopCause ?? "process-exit");
   }
 
-  retireAfterExit(a: ManagedAgent, cause: FreeSlotCause, replacement?: { handle?: ManagedAgent["handle"]; unconfirmed?: true }, stoppedSessionId?: string): void {
+  retireAfterExit(a: ManagedAgent, cause: FreeSlotCause, replacement?: FailedReplacement, stoppedSessionId?: string): void {
     const retire = (refusal?: string): void => {
       if (refusal) console.error(`! ${a.name}: not kept after exit: ${refusal}`);
       this.reapExitedAgent(a, cause);

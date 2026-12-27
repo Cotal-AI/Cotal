@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
 const run = (file: string, ...args: string[]) => spawnSync(file, args, { encoding: "utf8", timeout: 10_000 });
 const launchctl = (...args: string[]) => run("/bin/launchctl", ...args);
@@ -92,6 +93,7 @@ export async function inspectDarwinCoalitions() {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  if (process.platform === "darwin") await inspectDarwinCoalitions();
-  else console.log("SKIP launchd coalitions require macOS");
+  if (process.platform !== "darwin") skipSuite("launchd coalitions require macOS");
+  await inspectDarwinCoalitions();
+  emitSentinel({ passed: 1, failed: 0 });
 }

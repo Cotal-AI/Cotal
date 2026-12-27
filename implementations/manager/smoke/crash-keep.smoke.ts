@@ -5,12 +5,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, registry, setupSpaceStreams, type Connector, type LaunchSpec, type RuntimeProvider } from "@cotal-ai/core";
+import { createSpaceAuth, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity, registry, setupSpaceStreams, type Connector, type LaunchSpec, type Runtime, type RuntimeProvider } from "@cotal-ai/core";
 import { controlEndpoint } from "@cotal-ai/connector-core";
 import { GRACE_MS, probeWorkScopes, processStatFields } from "@cotal-ai/seat";
 import { authDir, bootIdentity, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
+import { observedCustodyExit } from "../src/runtime/custodial-pty.js";
+import { preValidateWakeAuthority } from "../src/sleep-relaunch.js";
+import { ChangedRetainedAuthority } from "../src/preserved-resume.js";
 import { checkSeatRecordLaunch, readSeatRecord, seatRecordPath, writeAsleepSeatRecord, writeSeatRecord } from "../src/resume.js";
+import { createRuntime } from "../src/runtime/index.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import { processHost } from "../src/runtime/stopped-processes.js";
 import { beforeWorkScopeLaunch, PtyWorkScopes, type ScopedLaunchSpec } from "../src/runtime/work-scope.js";
@@ -30,9 +34,10 @@ const refusedReopens = new Set<string>();
 const escapedHelperUnit = `scope-smoke-${randomUUID()}.service`;
 const helperProgram = `
   if (process.argv[1]) {
-    const { execFileSync } = require("node:child_process");
-    execFileSync("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-      "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", process.argv[1], "", "1", String(process.pid)]);
+    const { spawnSync } = require("node:child_process");
+    const moved = spawnSync("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+      "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", process.argv[1], "", "1", String(process.pid)], { encoding: "utf8" });
+    if (moved.status !== 0) { console.error("helper not moved: " + (moved.error?.message ?? moved.stderr).trim()); process.exit(1); }
   }
   if (process.argv[2]) {
     const { spawn } = require("node:child_process");
@@ -62,7 +67,7 @@ if (o.helper) {
   await new Promise((resolve, reject) => {
     helper.once("message", resolve);
     helper.once("error", reject);
-    helper.once("exit", () => reject(new Error("helper exited before readiness")));
+    helper.once("exit", () => { process.exitCode = 1; reject(new Error("helper exited before readiness")); });
   });
   helper.unref();
   writeFileSync(o.helper, String(helper.pid));
@@ -112,7 +117,7 @@ const fixture: Connector = {
     const detached = opts.name.startsWith("scoped-");
     return { command: process.execPath, args: ["--input-type=module", "-e", child], control, sessionStatePath: state,
       ...(headless ? { headless: true } : {}),
-      env: { ...process.env, FIXTURE_LAUNCH: JSON.stringify({
+      env: { ...process.env, COTAL_LIFECYCLE_UID: opts.lifecycleUid, FIXTURE_LAUNCH: JSON.stringify({
         core: import.meta.resolve("@cotal-ai/core"), connectorCore: import.meta.resolve("@cotal-ai/connector-core"),
         space: opts.space, servers: opts.servers, creds: opts.creds, lifecycleUid: opts.lifecycleUid,
         acceptedToken: opts.acceptedToken, id: opts.id, name: opts.name, control, state, session,
@@ -161,6 +166,7 @@ class TestManager extends Manager {
   row(name: string) { return this.list().find((row) => row.name === name); }
   despawn(name: string, graceful = true) { return this["opStop"]({ name, graceful }, "owner", true); }
   forget(name: string) { this.agents.delete(name); }
+  agent(name: string) { const agent = this.agents.get(name); assert.ok(agent); return agent; }
   fixtureTerminal(name: string) { return this.agents.get(name)?.handle.attach(); }
   watchAsAdopted(name: string, record: NonNullable<ReturnType<typeof readSeatRecord>>) {
     const agent = this.agents.get(name);
@@ -171,6 +177,8 @@ class TestManager extends Manager {
     return agent;
   }
 }
+
+const useRuntime = (manager: TestManager, runtime: Runtime): void => { (manager as unknown as { runtime: Runtime }).runtime = runtime; };
 
 async function until<T>(read: () => T | undefined): Promise<T> {
   for (const end = Date.now() + 15_000; Date.now() < end; await delay(50)) {
@@ -305,7 +313,7 @@ async function checkHeadlessHandover(manager: TestManager, root: string, tracked
   }
 }
 
-type RestartManager = () => Promise<TestManager>;
+type RestartManager = (whileAway?: () => Promise<unknown>, runtime?: Runtime) => Promise<TestManager>;
 
 /** A start leaves a record only for a run that can be started again, and none for a run that never began. */
 async function checkStartRecords(manager: TestManager, root: string, space: string): Promise<void> {
@@ -348,12 +356,23 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
   assert.ok((await manager.despawn("record-template")).ok);
   const successor = new TestManager({ space, servers, runtime: "pty", workspaceRoot: root });
   const instanceId = mintLifecycleUid();
-  Object.assign(successor["startState"], { userMode: true, managerInstanceId: instanceId });
-  const cells = [
+  Object.assign(successor["startState"], { userMode: true, managerInstanceId: instanceId, auth: manager["startState"].auth });
+  successor["inventoryReferenceError"] = () => undefined; // The template's credential file went with it.
+  const running = { version: 1, sessionId: "saved", status: "running" }, asked: string[] = [];
+  const cells: { name: string; state?: object; harness: string; authority?: Error; kept: boolean }[] = [
     { name: "boot-quit", state: { version: 1, sessionId: "saved", status: "quit" }, harness: connector, kept: false },
     { name: "boot-no-state", state: undefined, harness: connector, kept: false },
-    { name: "boot-harness-away", state: { version: 1, sessionId: "saved", status: "running" }, harness: "missing-fixture", kept: true },
+    { name: "boot-harness-away", state: running, harness: "missing-fixture", kept: true },
+    { name: "boot-revoked", state: running, harness: connector, authority: new EpEnvelopeError("expired", "the retained agent grant was revoked", undefined, "not-executed"), kept: false },
+    { name: "boot-other-rights", state: running, harness: connector, authority: new ChangedRetainedAuthority("other channel lists"), kept: true },
   ];
+  // The answer of the authority service arrives as the cause of an error that names the agent.
+  successor["validateRetainedAuthority"] = async (agent: { name: string }) => {
+    const cause = cells.find((cell) => cell.name === agent.name)?.authority;
+    assert.ok(cause, `${agent.name} was not expected to reach the authority check`);
+    asked.push(agent.name);
+    throw new Error(`${agent.name}: ${cause.message}`, { cause });
+  };
   const credential = template.agent.identity.credential;
   for (const { name, state, harness } of cells) {
     const lifecycleUid = mintLifecycleUid();
@@ -368,10 +387,30 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
     assert.throws(() => checkSeatRecordLaunch(root, space, name), /different live lifecycle/);
   }
   await successor["sleepComponent"].recoverBootSleepers();
+  assert.deepEqual(asked.sort(), ["boot-other-rights", "boot-revoked"]);
+  // No authority answered when these runs ended, so their records name no deadline. The Manager's own limit still holds.
+  successor["validateRetainedAuthority"] = async () => ({ rootExpiresAt: Date.now() + 400 * 86_400_000 }) as never;
+  const limit = 3_600_000;
+  const limited = { ...successor["config"], sleepMaxDurationMs: limit };
+  for (const [age, wakes] of [[limit + 1_000, false], [limit - 60_000, true]] as const) {
+    const at = Date.now() - age;
+    const answer = await preValidateWakeAuthority(successor, limited, successor["startState"], "boot-late", {
+      version: "cotal-seat-record/v2", state: "asleep", instanceId, crashes: [], stopped: { at, reason: "exited" },
+      agent: { ...template.agent, name: "boot-late", identity: { mode: "user", owner: "u_fixture", actor: "fixture", lifecycleUid: mintLifecycleUid(),
+        actorToken: credential, sentinelCredential: credential, health: { kind: "file", path: credential.path } } },
+      sleep: { at, sessionId: "saved", reopen: true, keepers: [] },
+    });
+    assert.equal(answer.ok, wakes, JSON.stringify(answer));
+    if (!answer.ok) assert.match(answer.reply.error ?? "", /boot-late stopped longer ago than this Manager keeps an agent/);
+  }
   for (const { name, kept } of cells) {
     assert.equal(readSeatRecord(root, space, name) !== undefined, kept, name);
     if (!kept) checkSeatRecordLaunch(root, space, name);
-    else rmSync(seatRecordPath(root, space, name));
+    else {
+      // Every start asks this first, whoever the caller is.
+      assert.throws(() => checkSeatRecordLaunch(root, space, name), /different live lifecycle/, name);
+      rmSync(seatRecordPath(root, space, name));
+    }
   }
 }
 
@@ -759,6 +798,61 @@ async function checkInterruptedWakeOnBoot(manager: TestManager, root: string, re
   assert.ok((await manager.despawn(name)).ok);
 }
 
+/** The agent that started this one ends while the Manager still asks about the ended agent's rights. */
+async function checkStopDuringKeep(manager: TestManager, root: string, space: string): Promise<void> {
+  const name = "reaped-while-kept";
+  const first = await start(manager, root, name);
+  const agent = manager.agent(name);
+  const validate = manager["validateRetainedAuthority"];
+  let asked!: () => void;
+  let answer!: () => void;
+  const atAuthority = new Promise<void>((resolve) => { asked = resolve; });
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  manager["validateRetainedAuthority"] = async (...args) => { asked(); await answered; return validate.apply(manager, args); };
+  try {
+    process.kill(first.agentPid, "SIGKILL");
+    await atAuthority;
+    agent.spawner = "fixture-parent";
+    manager["reapChildrenOf"]("fixture-parent");
+    await until(() => manager.row(name) === undefined ? true : undefined);
+    const keeping = manager["sleepComponent"]["seatLocks"].get(name);
+    assert.ok(keeping, "the check of its rights is still open");
+    answer();
+    await keeping;
+  } finally {
+    answer();
+    manager["validateRetainedAuthority"] = validate;
+  }
+  assert.equal(manager.row(name), undefined, "an agent stopped for good does not come back as asleep");
+  assert.equal(readSeatRecord(root, space, name), undefined);
+}
+
+/** The agent is killed while no Manager runs. The next Manager learns from the custodian how it ended. */
+async function checkEndedWhileAway(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<TestManager> {
+  const name = "ended-while-away";
+  const own = manager["runtime"];
+  const instanceId = manager["managerInstanceId"];
+  // A hosted Manager's terminals outlive it. This suite's own runtime keeps them in the Manager's process.
+  const hosted = createRuntime("pty", name, { space, managerInstanceId: instanceId });
+  useRuntime(manager, hosted);
+  const first = await start(manager, root, name);
+  const { reference } = manager.agent(name).handle;
+  assert.ok(reference);
+  manager = await restart(async () => {
+    process.kill(first.agentPid, "SIGKILL");
+    await until(() => observedCustodyExit(reference, { name, space, instanceId }));
+  }, hosted);
+  const record = readSeatRecord(root, space, name);
+  assert.ok(record?.version === "cotal-seat-record/v2" && record.stopped && record.priorProcesses);
+  assert.equal(record.stopped.reason, "killed");
+  assert.equal(record.stopped.signal, 9);
+  assert.equal(record.priorProcesses.group, first.pid);
+  assert.equal(manager.row(name)?.status, "asleep");
+  assert.ok((await manager.despawn(name)).ok);
+  useRuntime(manager, own);
+  return manager;
+}
+
 async function checkRenewedAdoptedExit(manager: TestManager, root: string, space: string): Promise<void> {
   const name = "renewed-adopted";
   const first = await start(manager, root, name);
@@ -785,6 +879,13 @@ async function checkRenewedAdoptedExit(manager: TestManager, root: string, space
   assert.ok((await manager.despawn(name)).ok);
 }
 
+let passed = 0;
+async function cell<T>(check: Promise<T>): Promise<T> {
+  const value = await check;
+  passed++;
+  return value;
+}
+
 async function main(): Promise<void> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "crash-keep-")));
   const previousSeatRoot = process.env.COTAL_SEAT_ROOT;
@@ -794,9 +895,11 @@ async function main(): Promise<void> {
   const broker = await bootBroker(auth);
   let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
   let manager = new TestManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
-  const restart = async () => {
+  const restart: RestartManager = async (whileAway, runtime) => {
     await manager.stop();
+    await whileAway?.();
     manager = new TestManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+    if (runtime) useRuntime(manager, runtime);
     await manager.start();
     return manager;
   };
@@ -807,9 +910,9 @@ async function main(): Promise<void> {
     delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: workspaceSecretStore(root).identity });
     await manager.start();
     recordPath = (name) => seatRecordPath(root, space, name);
-    await checkStartRecords(manager, root, space);
-    await checkBootRecordsThatCannotStart(manager, root, space, broker.servers);
-    await checkRecoverable(manager, root, space, restart);
+    await cell(checkStartRecords(manager, root, space));
+    await cell(checkBootRecordsThatCannotStart(manager, root, space, broker.servers));
+    await cell(checkRecoverable(manager, root, space, restart));
     const deliberate = await start(manager, root, "deliberate");
     writeFileSync(deliberate.statePath, JSON.stringify({ version: 1, sessionId: deliberate.session, status: "quit" }));
     process.kill(deliberate.agentPid, "SIGKILL");
@@ -824,22 +927,26 @@ async function main(): Promise<void> {
     assert.equal((await manager.despawn("stopped")).ok, true);
     assert.equal((await manager.wake("stopped")).ok, false);
 
-    await checkGroup(manager, root);
-    await checkHeadlessStops(manager, root);
+    await cell(checkGroup(manager, root));
+    await cell(checkHeadlessStops(manager, root));
     if (process.platform === "linux") {
-      await checkHeadlessHandover(manager, root, true);
-      await checkHeadlessHandover(manager, root, false);
+      await cell(checkHeadlessHandover(manager, root, true));
+      await cell(checkHeadlessHandover(manager, root, false));
     }
 
-    await checkBootWake(manager, root, space, restart);
-    if (process.platform !== "win32") await checkInterruptedWakeOnBoot(manager, root, restart);
-    if (process.platform !== "win32") await checkRenewedAdoptedExit(manager, root, space);
+    await cell(checkBootWake(manager, root, space, restart));
+    if (process.platform !== "win32") {
+      await cell(checkInterruptedWakeOnBoot(manager, root, restart));
+      await cell(checkRenewedAdoptedExit(manager, root, space));
+      await cell(checkStopDuringKeep(manager, root, space));
+    }
+    if (process.platform === "linux") await cell(checkEndedWhileAway(manager, root, space, restart));
     const support = probeWorkScopes();
     if (support.runner) {
-      for (const cell of ["scoped-direct", "scoped-restart", "scoped-failed", "scoped-escaped"])
-        await checkScopedCrash(manager, root, space, cell, restart);
-      await checkScopedStop(manager, root, false);
-      await checkScopedStop(manager, root, true);
+      for (const name of ["scoped-direct", "scoped-restart", "scoped-failed", "scoped-escaped"])
+        await cell(checkScopedCrash(manager, root, space, name, restart));
+      await cell(checkScopedStop(manager, root, false));
+      await cell(checkScopedStop(manager, root, true));
       const count = launches.length;
       writeFileSync(join(root, ".cotal", "agents", "scoped-supervise.md"), "---\nname: scoped-supervise\nrole: worker\n---\nWork.\n");
       const refused = await manager.startAgent({ name: "scoped-supervise", agent: connector, supervise: { restarts: 1, windowMs: 60_000 } });
@@ -851,6 +958,7 @@ async function main(): Promise<void> {
       console.log(`Live scope cells skipped: ${support.reason}`);
     }
     console.log("PASS crash retention, exact wake, requested interruption, and lifetime refusals");
+    emitSentinel({ passed, failed: 0 });
   } finally {
     try { await manager.stop({ withAgents: true }); }
     finally {
@@ -1005,3 +1113,5 @@ async function checkNativeTerminal(manager: TestManager, name: string): Promise<
 
 if (process.argv.includes("--native-work")) await nativeManager();
 else await main();
+// The bundled node-pty backend can keep its output worker referenced on Windows after every agent ended.
+if (process.platform === "win32") process.exit(0);

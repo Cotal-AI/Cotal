@@ -12,13 +12,15 @@ import { fileURLToPath } from "node:url";
 import { close, prepare, probe } from "../src/win32-work-closure.js";
 import { buildCmdCommandLine, resolveComspec } from "../src/win-cmd.js";
 import { win32ProcessBinding } from "../src/win32-process.js";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
 const fixture = fileURLToPath(new URL("./fixtures/win32-work-closure.mjs", import.meta.url));
 const built = new URL("../dist/win32-work-closure.js", import.meta.url).href;
 const children: ChildProcess[] = [];
 const pins: { pid: number; token: string }[] = [];
 const jobs: { root: string; id: string }[] = [];
-const PASS = (name: string) => console.log(`PASS ${name}`);
+let passed = 0;
+const PASS = (name: string) => { passed++; console.log(`PASS ${name}`); };
 
 async function until<T>(read: () => T | undefined, what: string, waitMs = 15_000): Promise<T> {
   const deadline = Date.now() + waitMs;
@@ -209,8 +211,8 @@ async function damaged(root: string): Promise<void> {
   const command = begin(ref, input, "hold");
   const pid = await member(input, "root", command);
   const directory = files(ref);
-  const reservation = join(directory, "reservation"), started = join(directory, "started");
-  const saved = readFileSync(reservation, "utf8"), savedStart = readFileSync(started, "utf8");
+  const reservation = join(directory, "reservation"), started = join(directory, "started"), decided = join(directory, "decision");
+  const saved = readFileSync(reservation, "utf8"), savedStart = readFileSync(started, "utf8"), savedDecision = readFileSync(decided, "utf8");
   const host = JSON.parse(saved);
   const startRecord = JSON.parse(savedStart);
   try {
@@ -225,8 +227,16 @@ async function damaged(root: string): Promise<void> {
     await assert.rejects(close(ref), /another computer/);
     assert.ok(live(pid));
     writeFileSync(reservation, saved);
-    const reused = (role: "keeper" | "launcher") => ({ [role]: { ...startRecord[role], pid: process.pid } });
-    writeFileSync(started, JSON.stringify({ ...startRecord, ...reused("keeper"), ...reused("launcher") }));
+    const { boot, ...unknownBoot } = host;
+    assert.equal(typeof boot, "number");
+    writeFileSync(reservation, JSON.stringify({ ...unknownBoot, boot: null }));
+    await assert.rejects(close(ref), /reservation is missing, damaged or foreign/);
+    assert.ok(live(pid));
+    writeFileSync(reservation, saved);
+    const reused = (role: "keeper" | "launcher", by: number) => ({ [role]: { ...startRecord[role], pid: by } });
+    // The launcher's identity stands in the start decision too, so a changed launcher needs both files to reach the job.
+    writeFileSync(decided, JSON.stringify({ ...JSON.parse(savedDecision), pid: process.pid }));
+    writeFileSync(started, JSON.stringify({ ...startRecord, ...reused("keeper", process.ppid), ...reused("launcher", process.pid) }));
     await assert.rejects(close(ref), /PID was reused/);
     assert.ok(live(pid));
     const shell = join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -241,20 +251,22 @@ async function damaged(root: string): Promise<void> {
       // The fixture's handle must not accidentally name an unrelated object in its handle table.
       const keeper = { pid: denied.child.pid, token: win32ProcessBinding().creationToken(denied.child.pid!), handle: "2147483644" };
       assert.ok(keeper.token);
-      writeFileSync(started, JSON.stringify({ ...startRecord, keeper, launcher: keeper }));
+      writeFileSync(started, JSON.stringify({ ...startRecord, keeper, ...reused("launcher", process.pid) }));
       await assert.rejects(close(ref), /Windows work holder(?:'s job handle)? cannot be read|Windows work job handles do not match the recorded job/);
       assert.ok(live(pid));
     } finally {
       denied.child.stdin!.end();
       await until(() => denied.child.exitCode ?? undefined, "denied holder exit");
     }
-    PASS("7: damaged, foreign, other-computer, reused-PID and unreadable holder records refuse without stopping work");
-    writeFileSync(started, JSON.stringify({ ...startRecord, ...reused("keeper") }));
+    PASS("7: damaged, foreign, other-computer, unknown-boot, reused-PID and unreadable holder records refuse without stopping work");
+    writeFileSync(decided, savedDecision);
+    writeFileSync(started, JSON.stringify({ ...startRecord, ...reused("keeper", process.pid) }));
     await close(ref);
     assert.ok(!live(pid) && existsSync(join(directory, "complete")));
     PASS("7: one verified holder ends the work after another process took the other holder's PID");
   } finally {
     writeFileSync(reservation, saved);
+    writeFileSync(decided, savedDecision);
     writeFileSync(started, savedStart);
     await close(ref);
   }
@@ -265,10 +277,7 @@ async function earlierBoot(root: string): Promise<void> {
   prepare({ ...ref, command: process.execPath, args: [fixture, "hold", dir], cwd: dir, env });
   const path = join(files(ref), "reservation");
   const reservation = read(path);
-  if (typeof reservation.boot !== "number" || reservation.boot === 0) {
-    console.log("SKIP: the Windows boot ID is unavailable; a held job is still sufficient");
-    return;
-  }
+  assert.ok(typeof reservation.boot === "number" && reservation.boot > 0, "a run is prepared only with its boot on record");
   if (reservation.boot < 0xffffffff) {
     writeFileSync(path, JSON.stringify({ ...reservation, boot: reservation.boot + 1 }));
     await assert.rejects(close(ref), /newer boot identity/);
@@ -363,7 +372,7 @@ async function run(): Promise<void> {
     await damaged(root);
     await earlierBoot(root);
     await terminal(root);
-    console.log("Windows work closure: all 9 required cells passed");
+    emitSentinel({ passed, failed: 0 });
   } catch (error) {
     console.error(error);
     throw error;
@@ -384,4 +393,4 @@ if (process.platform === "win32") {
   // The bundled node-pty backend can keep its output worker referenced after the PTY exits.
   // The suite has already awaited the PTY exit and confirmed job cleanup.
   process.exit(0);
-} else console.log("SKIP: Windows work closure requires Windows Job Objects and ConPTY");
+} else skipSuite("Windows work closure requires Windows Job Objects and ConPTY");

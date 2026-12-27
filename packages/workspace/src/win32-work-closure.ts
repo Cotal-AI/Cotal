@@ -29,7 +29,7 @@ interface Launch { application: string; commandLine: string; cwd: string; enviro
 interface ProcessIdentity { pid: number; token: string }
 interface Holder extends ProcessIdentity { handle: string }
 interface Host { machine: string; user: string; boot: number | null }
-interface Reservation extends Host { id: string; nonce: string }
+interface Reservation extends Host { boot: number; id: string; nonce: string }
 type Decision = { nonce: string; state: "never-started" } | { nonce: string; state: "start"; pid: number; token: string };
 interface Started { nonce: string; launcher: Holder; keeper: Holder }
 
@@ -53,11 +53,18 @@ function host(): Host {
   return { machine, user, boot };
 }
 
+/** A run starts only with its boot on record, so that a later boot can prove its end. */
+function startingHost(): Host & { boot: number } {
+  const local = host();
+  if (local.boot === null) throw new Error("Windows did not report which boot this is, and a run's record needs it");
+  return { ...local, boot: local.boot };
+}
+
 /** Probe the Windows job support and the installed launcher. */
 export function probe(): { supported: true } | { supported: false; reason: string } {
   if (process.platform !== "win32") return { supported: false, reason: "work closure requires Windows" };
   try {
-    host();
+    startingHost();
     if (!existsSync(HELPER) || !["createWorkJob", "joinWorkJob", "openWorkJob", "runWorkCommand", "exitWorkLauncher", "publishWorkRecord", "workParentPid", "ownedWorkJobCounts"]
       .every((name) => typeof (native() as unknown as Record<string, unknown>)[name] === "function"))
       throw new Error("the Windows work launcher or native binding is missing; reinstall this version");
@@ -123,7 +130,7 @@ function load(dir: string): Reservation {
   const data = read(dir, "reservation", 4096, true);
   if (!data || !fields(data, "id", "nonce", "machine", "user", "boot") || !["id", "nonce", "machine", "user"].every((key) => typeof data[key] === "string") ||
       data.id !== basename(dir) || !RUN.test(data.id as string) || !NONCE.test(data.nonce as string) ||
-      !MACHINE.test(data.machine as string) || !SID.test(data.user as string) || (data.boot !== null && !uint(data.boot, 0xffffffff)))
+      !MACHINE.test(data.machine as string) || !SID.test(data.user as string) || !uint(data.boot, 0xffffffff))
     throw new Error("the Windows work reservation is missing, damaged or foreign");
   return data as unknown as Reservation;
 }
@@ -132,7 +139,7 @@ function sameHost(reservation: Reservation): boolean {
   const local = host();
   if (reservation.machine !== local.machine || reservation.user !== local.user)
     throw new Error("the Windows work record belongs to another computer or user");
-  if (local.boot === null || reservation.boot === null) return false;
+  if (local.boot === null) return false;
   if (reservation.boot > local.boot) throw new Error("the Windows work record has a newer boot identity than this computer");
   return reservation.boot < local.boot;
 }
@@ -201,7 +208,7 @@ export function prepare(input: Start): { command: string; args: string[]; cwd: s
   writeSecretFile(request, JSON.stringify({ nonce, ...launch }));
   const fd = openSync(request, "r+");
   try { fsyncSync(fd); } finally { closeSync(fd); }
-  fresh(dir, "reservation", { ...host(), id: input.id, nonce });
+  fresh(dir, "reservation", { ...startingHost(), id: input.id, nonce });
   const args = [fileURLToPath(HELPER), "launch", dir, nonce];
   // node-pty passes an explicit environment block to CreateProcessW. A nonempty system-only
   // block keeps its encoding valid without passing the target's Node options to the launcher.
