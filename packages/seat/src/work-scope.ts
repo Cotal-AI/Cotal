@@ -19,6 +19,8 @@ export interface WorkScopeRunner {
   readonly program: string;
   readonly systemctl: string;
   readonly env: Readonly<Record<string, string>>;
+  /** Switches that make `systemd-run` pass the command on as it is given. */
+  readonly literal: readonly string[];
 }
 
 type WorkScopeSupport = { runner: WorkScopeRunner; reason?: never; recovery?: never } | { runner?: never; reason: string; recovery?: WorkScopeRunner };
@@ -67,7 +69,10 @@ export function probeWorkScopes(env: NodeJS.ProcessEnv = process.env): WorkScope
   if (!commandOutput(systemctl, ["--user", "show", "--property=Version", "--value"], bus)?.trim()) {
     return { reason: "the systemd user manager did not answer" };
   }
-  const runner = { program, systemctl, env: bus };
+  // From systemd 258 on, `systemd-run --scope` replaces `$` expressions in the command by default. That changes the start gate, the
+  // launch wrapper and every argument with a dollar sign. Releases before 254 do no such replacement and refuse the switch.
+  const literal = commandOutput(program, ["--help"], bus)?.includes("--expand-environment=") ? ["--expand-environment=no"] : [];
+  const runner = { program, systemctl, env: bus, literal };
   const uid = process.getuid!();
   const userService = `/user.slice/user-${uid}.slice/user@${uid}.service`;
   const group = processGroup("self");
@@ -164,7 +169,7 @@ export function prepareWorkScope(runner: WorkScopeRunner, root: string, id: stri
   if (!reserved) reserveWorkScope(root, id);
   return {
     command: runner.program,
-    args: ["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, `--description=${DESCRIPTION}`, "--",
+    args: ["--user", "--scope", "--quiet", "--collect", ...runner.literal, `--unit=${unit}`, `--description=${DESCRIPTION}`, "--",
       "/bin/sh", "-c", START_GATE, "agent-work", release, spec.command, ...spec.args],
     env,
     record: (pid: number | undefined): void => {

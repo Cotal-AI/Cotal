@@ -178,6 +178,14 @@ async function scoped(runtime: Runtime, hosted: boolean): Promise<void> {
   assert.ok(living(otherPid));
   pass(`${hosted ? "a successor runtime" : "the launching runtime"} closes the scope and leaves the concurrent launch alive`);
 
+  const given = join(root, `${hosted ? "hosted" : "direct"}-arguments`);
+  const literal = ["$$", "$HOME", "${HOME}", "${NOT_SET+x}", "a $$ b", "100%"];
+  const teller = run(runtime, "require('node:fs').writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))", [given, ...literal]);
+  await teller.waitForExit!();
+  assert.deepEqual(contents<string[]>(given), literal);
+  await runtime.closeWorkScope!(teller.workReference!);
+  pass("arguments with dollar signs arrive as they were given");
+
   const clean = run(runtime, "");
   await clean.waitForExit!();
   assert.equal(clean.exitInfo?.()?.code, 0);
