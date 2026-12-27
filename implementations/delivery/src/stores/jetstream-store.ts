@@ -95,7 +95,8 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     return this.sweeperJsm;
   }
 
-  /** The commit record, or `undefined` when the digest has no live meta. A last-by-subject direct get. */
+  /** The commit record, or `undefined` when the digest has no live meta. A last-by-subject direct get. The record is
+   *  written once and purged once, so its message's stream sequence is its `commitId`. */
   async stat(digest: string): Promise<ArtifactStoreRecord | undefined> {
     const m = await (await this.manager()).direct.getMessage(objectStoreStream(artifactBucket(this.space)), { last_by_subj: metaSubject(this.space, digest) });
     if (m === null) return undefined;
@@ -103,7 +104,7 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     try { o = JSON.parse(m.string()); } catch { return undefined; }
     if (o.deleted === true || o.digest !== digest || !Number.isSafeInteger(o.size) || !Number.isSafeInteger(o.chunks)
       || typeof o.name !== "string" || typeof o.mediaType !== "string") return undefined;
-    return { digest, size: o.size!, blocks: o.chunks!, name: o.name, mediaType: o.mediaType };
+    return { digest, size: o.size!, blocks: o.chunks!, name: o.name, mediaType: o.mediaType, commitId: String(m.seq) };
   }
 
   /** Chunk `index` of `digest`, or `undefined` when it is gone. A last-by-subject direct get. */
@@ -189,7 +190,7 @@ export class ArtifactObjects implements ArtifactStoreSpace {
       }
     }
     guard("the meta record");
-    try { await js.publish(metaSubject(this.space, meta.digest), JSON.stringify(stored), { headers: createOnly() }); }
+    try { return { ...record, commitId: String((await js.publish(metaSubject(this.space, meta.digest), JSON.stringify(stored), { headers: createOnly() })).seq) }; }
     catch (e) {
       if (!isCasLoss(e)) throw e;
       const there = await this.stat(meta.digest);
@@ -197,7 +198,6 @@ export class ArtifactObjects implements ArtifactStoreSpace {
         throw new Error(`the meta record of ${meta.digest} already describes ${there ? `${there.size} bytes in ${there.blocks} chunks` : "something unreadable"}; nothing was committed over it`);
       return there;
     }
-    return record;
   }
 
   /** Purge `digest`'s meta subject on the sweeper connection. The guard runs after the manager is
