@@ -1,5 +1,16 @@
 # @cotal-ai/workspace
 
+## 0.238.0
+
+### Patch Changes
+
+- 5c8b17f: On Windows, your spaces are listed sooner after you sign in. Before each save, Cotal set the access rights of its whole folder again. It now does that only when they aren't right.
+- 15a432d: The Shared board Operating Model now tells each agent that everything about the work goes on the board it was given, and not on another channel. In a test with real agents, one of two agents posted on a channel it chose itself. The package has version 1.0.1.
+- de95c84: The Refactor skill now says that a single rename or another one-line edit does not need it. In a test, agents on OpenCode opened it only to rename a variable. Three sentences in Plan a migration and in the Lead-run lanes Operating Model are clearer. Coding skills and Lead-run lanes have version 1.0.1.
+- Updated dependencies [a8130b6]
+  - @cotal-ai/core@0.238.0
+  - @cotal-ai/owner-session@0.238.0
+
 ## 0.237.0
 
 ### Minor Changes

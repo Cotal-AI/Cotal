@@ -1,5 +1,39 @@
 # cotal-ai
 
+## 0.238.0
+
+### Patch Changes
+
+- 5c8b17f: On Windows, your spaces are listed sooner after you sign in. Before each save, Cotal set the access rights of its whole folder again. It now does that only when they aren't right.
+- f106281: When two agent apps are installed at the same time, the sign-in of the first is no longer cut off as the second one finishes.
+- 553fca2: Refreshing the agent apps of one space no longer keeps the other spaces from starting. Before, when a change to the background service was refused during such a refresh, every space could refuse to start afterwards.
+- a8130b6: On Windows, the app now says before you start an agent that Windows doesn't let your account run Codex agents. The Codex row in **Agent apps** gives the reason and offers **Open Windows Settings**, which opens the page with Developer Mode and changes nothing. Your organization may block this setting. When Cotal can't tell whether Windows allows it, the row says so instead of calling Codex ready.
+- 7f16def: Turning a space on starts its agent host once. On a computer without an agent app, Cotal started it, stopped it and started it again before it said that the space is connected.
+- a78062c: Cotal starts no agents in a space that was set up again as another one, also when it tries again by itself or after an update. Turning such a space off and on in the dashboard connects it again. If a file on this computer can't be deleted while a space is turned off, Cotal says that this didn't finish and tries again.
+- 14cd74e: The first space on a new computer connects sooner. Cotal prepares its connections to your agent apps and its own program while you approve the sign-in, not after it. When that isn't done yet, the row of the space says what it waits for. A space that couldn't be turned on says why once, on its own row.
+- 97ac9a4: While the background service is stopped, the spaces in the desktop app say so and leave the one button to the top. After **Start background service**, a computer that was connected before shows at once that the service is starting. It keeps saying so while the service doesn't answer yet.
+- Updated dependencies [5c8b17f]
+- Updated dependencies [8994b1a]
+- Updated dependencies [ba39025]
+- Updated dependencies [a8130b6]
+- Updated dependencies [57f7f11]
+- Updated dependencies [7bfcef1]
+- Updated dependencies [d2bd210]
+- Updated dependencies [e7e639b]
+- Updated dependencies [15a432d]
+- Updated dependencies [de95c84]
+  - @cotal-ai/workspace@0.238.0
+  - @cotal-ai/auth@0.238.0
+  - @cotal-ai/connector-core@0.238.0
+  - @cotal-ai/core@0.238.0
+  - @cotal-ai/manager@0.238.0
+  - @cotal-ai/cli@0.238.0
+  - @cotal-ai/delivery@0.238.0
+  - @cotal-ai/runtime@0.238.0
+  - @cotal-ai/registry@0.238.0
+  - @cotal-ai/owner-session@0.238.0
+  - @cotal-ai/seat@0.238.0
+
 ## 0.237.0
 
 ### Minor Changes

@@ -1,5 +1,19 @@
 # @cotal-ai/auth
 
+## 0.238.0
+
+### Patch Changes
+
+- 5c8b17f: On Windows, your spaces are listed sooner after you sign in. Before each save, Cotal set the access rights of its whole folder again. It now does that only when they aren't right.
+- ba39025: Operators can check whether recorded channel reads still fit current grants through a local read-only Auth export. It reports the entries outside the verified grant without listing anyone's full permissions.
+- Updated dependencies [5c8b17f]
+- Updated dependencies [a8130b6]
+- Updated dependencies [15a432d]
+- Updated dependencies [de95c84]
+  - @cotal-ai/workspace@0.238.0
+  - @cotal-ai/core@0.238.0
+  - @cotal-ai/lang@0.238.0
+
 ## 0.237.0
 
 ### Patch Changes
