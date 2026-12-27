@@ -114,9 +114,11 @@ export function parseRemoteRetainedAgentValidationRequest(raw: unknown, opts: { 
   const o = raw as Record<string, unknown>;
   const allowed = new Set([
     "v", "kind", "space", "actor", "instanceId", "managerLifecycleUid", "requestId",
-    "registrationProof", "serveEpoch", "identities", "target", "actorToken", "sentinelCreds",
+    "registrationProof", "serveEpoch", "identities", "target", "actorToken", "sentinelCreds", "includeRootExpiresAt",
   ]);
   for (const key of Object.keys(o)) if (!allowed.has(key)) requestError(`carries unknown field ${JSON.stringify(key)} (the protocol is closed)`);
+  if (Object.hasOwn(o, "includeRootExpiresAt") && typeof o.includeRootExpiresAt !== "boolean")
+    requestError("includeRootExpiresAt must be a boolean");
   const envelope = parseRemoteManagerEnvelope(o, "manager-retained-agent-validation", "manager retained-agent validation");
   for (const key of ["actorToken", "sentinelCreds"] as const)
     if (typeof o[key] !== "string" || o[key].length === 0) requestError(`requires non-empty ${key}`);
@@ -146,6 +148,7 @@ export function parseRemoteRetainedAgentValidationRequest(raw: unknown, opts: { 
     target: parsedTarget,
     actorToken: o.actorToken as string,
     sentinelCreds: o.sentinelCreds as string,
+    ...(typeof o.includeRootExpiresAt === "boolean" ? { includeRootExpiresAt: o.includeRootExpiresAt } : {}),
   };
 }
 

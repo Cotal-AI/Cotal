@@ -2712,6 +2712,31 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
           "then": {
             "$ref": "#/components/schemas/ManagerAuthorityRequest"
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "manager-retained-agent-validation"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "includeRootExpiresAt": {
+                "type": "boolean",
+                "description": "When true, request the root credential expiry for this exact lifecycle. The Manager must hold the agent and pass retained-agent validation. Omit for compatibility when no expiry is needed."
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "includeRootExpiresAt": false
+            }
+          }
         }
       ],
       "description": "Transport envelope only. Nested native fields and operation-specific constraints are defined by RemoteManagerAuthorityRequest and dispatchManagerAuthorityRequest request union in the linked source; this schema is not a complete native command contract.",
@@ -3126,6 +3151,33 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
               "presenceKeeper"
             ],
             "maxProperties": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "manager-retained-agent-validation"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "authority"
+        ],
+        "properties": {
+          "authority": {
+            "type": "object",
+            "properties": {
+              "rootExpiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991,
+                "description": "The current root expiry in Unix milliseconds. Returned only on opt-in when available. Omission means the expiry is unknown."
+              }
+            }
           }
         }
       }

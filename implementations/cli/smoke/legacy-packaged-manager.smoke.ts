@@ -424,9 +424,8 @@ setInterval(() => {}, 1000);
   assert.deepEqual({ code: event?.errorCode, message: event?.errorMessage }, {
     code: "LIFECYCLE_BLOCKED", message: "legacy manager custody: PTY continuity is impossible; this update is not a hot update",
   }, "a legacy Manager refusal reports the report's headline, which the person saw");
-  // Jcode supports fork-resume into a private seat home, not exact-session continuation. Claude Code
-  // and OpenCode reopen their recorded sessions, so they declare exact-session continuation like Pi.
-  for (const [name, continuity] of [["pi_seat", "exact"], ["claude_seat", "exact"], ["open_seat", "exact"], ["jcode_seat", "fork"]]) assert.match(output, new RegExp(`${name}: ${continuity}`), output);
+  // The installed connectors can reopen their recorded sessions, including Jcode in its private home.
+  for (const name of ["pi_seat", "claude_seat", "open_seat", "jcode_seat"]) assert.match(output, new RegExp(`${name}: exact`), output);
   assert.ok(alive(ids.managerPid) && alive(ids.childPid), "legacy report killed neither the old manager nor its counter child");
   console.log("LEGACY PACKAGED MANAGER: 1 checks passed");
   assert.deepEqual(

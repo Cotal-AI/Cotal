@@ -75,7 +75,7 @@ import { existsSync, unlinkSync } from "node:fs";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { CONTROL_SERVER_AUTH_DEADLINE_MS, MAX_CONTROL_REQUEST_BYTES, assertControlSocketDir, serverExchange, type ControlEndpoint } from "@cotal-ai/core";
 import type { TurnImage } from "@cotal-ai/core";
-import { createTurnDesk } from "./bridge-turns.js";
+import { bridgeSleep, createTurnDesk } from "./bridge-turns.js";
 import {
   CommandRefused,
   cotalToolSpecs,
@@ -170,7 +170,7 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
 }
 
 /** A request the adapter answers. */
-export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act" | "fork_source" | "session_command" | "busy_mode" | "skills_apply" | "skills_list";
+export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act" | "fork_source" | "session_command" | "busy_mode" | "skills_apply" | "skills_list" | "sleep_check";
 
 /** The refusal codes an adapter answer may carry. */
 const REFUSALS = new Set(["bad-request", "not-found", "failed-precondition"]);
@@ -206,6 +206,12 @@ export interface BridgeServer {
   idle(): boolean;
   /** No delivery has been sent to the adapter but not yet reflected in its busy count. */
   skillIdle(): boolean;
+  connected(): boolean;
+  sleepRefusal(): string | undefined;
+  checkSleep(): Promise<string | undefined>;
+  /** The gateway confirmed it is idle and takes nothing new until {@link releaseSleep}. */
+  readonly quiet?: boolean;
+  releaseSleep(): void;
   /** The subscribed adapter confirmed it can read native Tasks. */
   readonly nativeTasks?: boolean;
   /** The subscribed adapter confirmed it can read native Checkpoints. */
@@ -368,10 +374,43 @@ function sendAtTurnBoundary(events: BridgeEvents, send: () => void): void {
   else send();
 }
 
+function sendFrame(sock: Socket, frame: Record<string, unknown>): void {
+  try {
+    sock.write(JSON.stringify(frame) + "\n");
+  } catch (e) {
+    log(`write failed: ${(e as Error).message}`);
+  }
+}
+
+function listenBridge(socketPath: string, control: ControlEndpoint, listenPipe: ListenBridgePipe | undefined,
+  handle: (sock: Socket, frame: Record<string, unknown>) => void, disconnected: (sock: Socket) => void,
+  subscribed: (sock: Socket) => boolean,
+): () => Promise<void> {
+  const digest = createHash("sha256").update(bridgeToken(control)).digest();
+  const accepted = new Set<Socket>();
+  const accept = (sock: Socket): void => {
+    accepted.add(sock);
+    const onFrame = (frame: Record<string, unknown>): void => handle(sock, frame);
+    if (listenPipe) readWindowsFrames(sock, control, onFrame, (frame) => { if (subscribed(sock)) onFrame(frame); });
+    else readFrames(sock, digest, onFrame);
+    sock.on("close", () => { accepted.delete(sock); disconnected(sock); });
+    sock.on("error", () => {});
+  };
+  const closeListener = listenPipe
+    ? listenPipe(socketPath, accept, (error) => { log(`bridge pipe failed: ${error.message}`); process.exit(1); })
+    : listenUnixBridge(socketPath, accept);
+  if (listenPipe) log(`listening: ${socketPath}`);
+  return () => {
+    // Subscriptions stay connected until the gateway exits.
+    const closed = closeListener();
+    for (const sock of accepted) sock.destroy();
+    return closed;
+  };
+}
+
 /** Start the adapter bridge. Returns a handle whose `close()` stops the server. `control` is the
  *  launch's control endpoint; the first frame must carry {@link bridgeToken} of its key. */
 export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketPath: string, control: ControlEndpoint, events: BridgeEvents = {}, listenPipe?: ListenBridgePipe): BridgeServer {
-  const digest = createHash("sha256").update(bridgeToken(control)).digest();
   assertControlSocketDir(socketPath);
 
   if (process.platform !== "win32" && existsSync(socketPath)) {
@@ -395,15 +434,9 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   let pushes = 0;
   const deferrals = createDeferrals(() => agent.inboxPreview("automatic"), () => pump());
   /** Cotal messages and turns the subscribed adapter has in progress, as it last reported. */
-  let busy = 0;
-
-  const sendFrame = (sock: Socket, frame: Record<string, unknown>): void => {
-    try {
-      sock.write(JSON.stringify(frame) + "\n");
-    } catch (e) {
-      log(`write failed: ${(e as Error).message}`);
-    }
-  };
+  let busy: number | undefined;
+  let pendingOutbound = 0;
+  const sleep = bridgeSleep(() => adapter, () => ({ busy, awaitingId, desk, pendingOutbound }), () => { pump(); maybeIdle(); });
 
   /** Push the oldest buffered message to the adapter, one at a time. Acks happen only on the
    *  adapter's `delivered` (see below), so a turn that never surfaces a message redelivers it. A
@@ -411,7 +444,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
    *  pushed only once its take is recorded (SPEC §8.1); one whose take is refused gives way to the
    *  next. */
   const pump = (): void => {
-    if (!adapter || awaitingId || (busy !== 0 && events.skillsPending?.())) return;
+    if (sleep.held || !adapter || awaitingId || ((busy ?? 0) !== 0 && events.skillsPending?.())) return;
     const next = deferrals.next();
     if (!next) return;
     const to = adapter;
@@ -433,7 +466,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   };
 
   let checkpointChanged: (() => void) | undefined, checkpointPending = false;
-  const idle = (): boolean => adapter !== undefined && busy === 0 && desk.pending() === 0;
+  const idle = (): boolean => !sleep.held && adapter !== undefined && (busy ?? 0) === 0 && desk.pending() === 0;
   const skillIdle = (): boolean => idle() && !awaitingDelivery;
   const maybeIdle = (): void => {
     if (checkpointPending && idle()) {
@@ -457,8 +490,10 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   };
 
   const handleFrame = async (sock: Socket, frame: Record<string, unknown>): Promise<void> => {
+    if (frame.t !== "subscribe" && sock !== adapter) return;
     switch (frame.t) {
-    case "subscribe":
+      case "subscribe":
+        if (adapter && adapter !== sock) adapter.destroy();
         adapter = sock;
         adapterNativeTasks = frame.nativeTasks === true;
         adapterNativeCheckpoints = frame.nativeCheckpoints === true;
@@ -466,12 +501,12 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
         checkpointPending = false;
         awaitingId = undefined;
         awaitingDelivery = false;
-        busy = 0;
+        busy = undefined;
         deferrals.freeChats();
         pushes++;
         log("adapter subscribed");
         events.onSubscribe?.();
-        desk.pushTurns();
+        if (!sleep.held) desk.pushTurns();
         pump();
         return;
       case "approval":
@@ -480,10 +515,10 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
       case "clarify_end":
       case "delta":
       case "delta_end":
-        if (sock === adapter) adapterEvent(frame, events);
+        adapterEvent(frame, events);
         return;
       case "busy":
-        if (sock !== adapter || typeof frame.count !== "number") return;
+        if (typeof frame.count !== "number") return;
         busy = frame.count;
         if (adapterNativeCheckpoints && frame.checkpointsChanged === true) checkpointPending = true;
         if (deferrals.freeChats()) pump();
@@ -520,16 +555,20 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
         }
         return;
       case "reply":
+        pendingOutbound++;
         try {
           await agent.withCorrelation({ replyTo: str(frame.replyTo), contextId: str(frame.contextId) }, () =>
             onReply((frame.target ?? {}) as ReplyTarget, String(frame.text ?? "")),
           );
         } catch (e) {
           log(`reply failed: ${(e as Error).message}`);
+        } finally {
+          pendingOutbound--;
         }
         return;
       case "tool": {
         const id = frame.id;
+        pendingOutbound++;
         try {
           const { text, isError } = await onTool(String(frame.name), (frame.args ?? {}) as Record<string, unknown>, {
             contextId: str(frame.contextId),
@@ -538,6 +577,8 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
           sendFrame(sock, { t: "tool_result", id, ok: true, text, isError });
         } catch (e) {
           sendFrame(sock, { t: "tool_result", id, ok: false, error: (e as Error).message });
+        } finally {
+          pendingOutbound--;
         }
         return;
       }
@@ -546,35 +587,24 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     }
   };
 
-  const accepted = new Set<Socket>();
-  const accept = (sock: Socket): void => {
-    accepted.add(sock);
-    sock.once("close", () => accepted.delete(sock));
-    const onFrame = (frame: Record<string, unknown>): void => { void handleFrame(sock, frame); };
-    if (listenPipe) readWindowsFrames(sock, control, onFrame, (frame) => { if (sock === adapter) onFrame(frame); });
-    else readFrames(sock, digest, onFrame);
-    sock.on("close", () => {
-      if (sock === adapter) {
-        adapter = undefined;
-        awaitingId = undefined;
-        awaitingDelivery = false;
-        log("adapter disconnected");
-      }
-      desk.connectionClosed(sock);
-    });
-    sock.on("error", () => {
-      /* ignore client errors */
-    });
-  };
-  const closeListener = listenPipe
-    ? listenPipe(socketPath, accept, (error) => { log(`bridge pipe failed: ${error.message}`); process.exit(1); })
-    : listenUnixBridge(socketPath, accept);
-  if (listenPipe) log(`listening: ${socketPath}`);
+  const close = listenBridge(socketPath, control, listenPipe, (sock, frame) => { void handleFrame(sock, frame); }, (sock) => {
+    if (sock === adapter) {
+      adapter = undefined;
+      awaitingId = undefined;
+      awaitingDelivery = false;
+      log("adapter disconnected");
+    }
+    desk.connectionClosed(sock);
+  }, (sock) => sock === adapter);
 
   return {
-    submitTurn: desk.submitTurn,
+    ...sleep.bridge,
     beforeTurn: () => events.beforeTurn?.(),
-    ask: desk.ask,
+    submitTurn: (text, images) => sleep.held ? Promise.reject(new CommandRefused("failed-precondition", "Hermes is quiescing")) : desk.submitTurn(text, images),
+    // Nothing is sent while the gateway prepares to sleep, except the owner's stop.
+    ask: (request, args, signal) => sleep.held && request !== "interrupt"
+      ? Promise.reject(new GatewayRefused("failed-precondition", "Hermes is quiescing")) : desk.ask(request, args, signal),
+    get quiet() { return sleep.confirmed; },
     get nativeTasks() { return adapter !== undefined && adapterNativeTasks; },
     get nativeCheckpoints() { return adapter !== undefined && adapterNativeCheckpoints; },
     get nativeMcpWrites() { return adapter !== undefined && adapterNativeMcpWrites; },
@@ -589,13 +619,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
       sendFrame(adapter, answer);
       return true;
     },
-    close() {
-      // A subscription holds its connection open for the life of the gateway, so close ends each
-      // accepted connection itself rather than waiting for the adapter to hang up.
-      const closed = closeListener();
-      for (const sock of accepted) sock.destroy();
-      return closed;
-    },
+    close,
   };
 }
 

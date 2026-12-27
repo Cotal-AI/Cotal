@@ -8,7 +8,8 @@ import { fromCurveSeed, fromSeed } from "@nats-io/nkeys";
 import { EpEnvelopeError, parseOptionalRootExpiresAt, type AuthTrustFingerprint, type RetainedAgentAuthority, type SecretStore } from "@cotal-ai/core";
 import { credRowKey, parseLedgerRow } from "./credential-ledger.js";
 import { readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
-import { ledgerAuthorizeAgentExchange, loadActorLedger } from "./ledger.js";
+import { chatSessionAliasPresent } from "./chat-session-row.js";
+import { findManagedActor, ledgerAuthorizeAgentExchange, loadActorLedger } from "./ledger.js";
 import { readRevocationTombstone } from "./managed-revocations.js";
 import {
   loadCalloutAuth,
@@ -136,6 +137,19 @@ function sameSecret(a: string, b: string): boolean {
   return timingSafeEqual(ah, bh);
 }
 
+/** Why this lifecycle is over, when its ledger says so without a contradiction. A chat alias, a row
+ *  that still names the lifecycle and an unreadable entry leave it unanswered. */
+function retainedAgentEnd(dir: string, owner: string, actor: string, lifecycleUid: string): "replaced" | "revoked" | undefined {
+  try {
+    if (chatSessionAliasPresent(dir, owner, actor)) return undefined;
+    const row = findManagedActor(dir, owner, actor);
+    if (row) return row.lifecycleUid && row.lifecycleUid !== lifecycleUid ? "replaced" : undefined;
+    return readRevocationTombstone(dir, owner, actor, lifecycleUid) ? "revoked" : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Validate retained managed-agent material without writing or minting anything. */
 export async function validateRetainedManagedAgent(input: {
   store: SecretStore;
@@ -145,6 +159,8 @@ export async function validateRetainedManagedAgent(input: {
   actor: string;
   actorToken: string;
   sentinelCreds: string;
+  /** The incarnation the caller holds. One that is over refuses as `expired`, before its token is compared. */
+  lifecycleUid?: string;
   /** When set, the answer carries that incarnation's current root expiry. No root row leaves it absent. */
   registry?: LifecycleRegistry;
   /** A root expiry the caller already read. Ignored when `registry` is set. */
@@ -156,6 +172,9 @@ export async function validateRetainedManagedAgent(input: {
   const callout = requireState(await loadCalloutAuth(input.store, input.space), `for space "${input.space}"`, "the callout account");
   if (!sameSecret(input.sentinelCreds, callout.sentinelCreds))
     throw new Error(`retained sentinel credential for ${input.owner}.${input.actor} does not match space "${input.space}"`);
+
+  const end = input.lifecycleUid === undefined ? undefined : retainedAgentEnd(input.dir, input.owner, input.actor, input.lifecycleUid);
+  if (end) throw new EpEnvelopeError("expired", `the retained agent grant was ${end}`, undefined, "not-executed");
 
   // This checks the token hash in constant time and re-walks the current delegation envelope.
   const row = ledgerAuthorizeAgentExchange(input.dir, input.owner, input.actor, input.actorToken);

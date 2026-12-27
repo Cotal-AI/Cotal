@@ -365,4 +365,40 @@ const sent = (h: ReturnType<typeof harness>) => h.log.filter((line) => line.star
   check("prepare: and it goes out", sent(h).length === 1 && (await stateOf(lane, id))?.kind === "started", h.log);
 }
 
+// ── an agent that agreed to sleep: a repeat is answered, new words are not taken ──
+{
+  const h = harness();
+  h.setRunning(undefined);
+  let asleep = false;
+  const lane = createCommandLane(h.d, () => {}, undefined, undefined, () => asleep);
+  const key = KEY();
+  const first = await now(lane, "before", { key });
+  const waiting = await queueTurn(lane, "waiting");
+  asleep = true;
+  const again = await now(lane, "before", { key });
+  const otherWords = await now(lane, "changed", { key });
+  const fresh = await now(lane, "late");
+  const moved = await promote(lane, waiting);
+  check("asleep: the same key and words answer the first receipt, and other words cannot reuse the key",
+    first.ok && again.ok && same(again.data, first.data) && !otherWords.ok && otherWords.error.code === "bad-request", { first, again, otherWords });
+  check("asleep: new words and a queued turn are refused unavailable, not executed, and nothing moves or stops",
+    [fresh, moved].every((r) => !r.ok && r.error.code === "unavailable" && r.error.outcome === "not-executed") && lane.queued === 2 && h.stops.length === 0, { fresh, moved, queued: lane.queued });
+  asleep = false;
+  const drain = async () => { while (lane.queued) { await lane.dispatchNext(); h.setRunning(undefined); } };
+  await drain();
+  // Each call holds two records, and its turn leaves the queue at once, so only the keys fill up.
+  let taken = 0;
+  for (; taken < 200; taken++) {
+    const r = await now(lane, `fill ${taken}`);
+    if (!r.ok) break;
+    await drain();
+  }
+  const full = await now(lane, "full");
+  asleep = true;
+  const asleepFull = await now(lane, "full");
+  check("asleep: the reason is the sleep, also where awake the held keys are the reason",
+    taken > 100 && taken < 200 && lane.queued === 0 && !full.ok && full.error.code === "resource-exhausted" && String((full.error as { message?: string }).message).includes("too many turn-now keys")
+    && !asleepFull.ok && asleepFull.error.code === "unavailable", { taken, queued: lane.queued, full, asleepFull });
+}
+
 finish();

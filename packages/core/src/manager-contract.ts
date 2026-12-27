@@ -10,6 +10,15 @@ import { AGENT_COMMAND_INPUT_SCHEMA } from "./agent-endpoint.js";
  *  the canonical serializer refuses a shared reference as circular. */
 const nonBlank = () => ({ type: "string", pattern: "^\\s*\\S" }) as const;
 
+const STOPPED_REASONS = ["exited", "killed", "out-of-memory", "host-restarted", "requested"] as const;
+
+export interface AgentStopped {
+  at: number;
+  reason: typeof STOPPED_REASONS[number];
+  exitCode?: number;
+  signal?: string;
+}
+
 /** One managed-agent row (`ps`/`inspect`), the ctl `list()` shape plus `lifecycleUid` — the
  *  coordinate an ep caller needs to build a targeted (`despawn`/`attach`) request. The two
  *  auth-health fields appear only on a user-mode agent whose bearer refresh is unhealthy; `role`
@@ -19,6 +28,8 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
   type: "object",
   additionalProperties: false,
   required: ["name", "id", "agent", "space", "mode", "status", "uptimeMs", "mesh", "lifecycleUid"],
+  if: { required: ["stopped"] },
+  then: { properties: { status: { const: "asleep" } } },
   properties: {
     name: { type: "string" },
     id: { type: "string" },
@@ -27,6 +38,15 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
     space: { type: "string" },
     mode: { type: "string" },
     status: { type: "string" },
+    stopped: {
+      type: "object", additionalProperties: false, required: ["at", "reason"],
+      properties: {
+        at: { type: "integer", minimum: 0 },
+        reason: { enum: STOPPED_REASONS },
+        exitCode: { type: "integer" },
+        signal: { type: "string" },
+      },
+    },
     uptimeMs: { type: "integer", minimum: 0 },
     mesh: { type: "string" },
     // A bounded launch wait elapsed without the exact incarnation joining. Process status stays

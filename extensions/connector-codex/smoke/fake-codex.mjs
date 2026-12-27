@@ -755,9 +755,11 @@ function onChunk(d) {
           reply(id, { thread: { id: randomUUID() }, model: "fake-model" });
           break;
         }
-        // A resumed thread starts its MCP servers with the new app-server's configuration.
+        // A resumed thread starts its MCP servers with the new app-server's configuration. A suite can
+        // name the approval policy it reports in a file beside the log.
+        const resumed = logPath && existsSync(`${logPath}.resume-approval`) ? readFileSync(`${logPath}.resume-approval`, "utf8") : undefined;
         reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model",
-          approvalPolicy: params?.approvalPolicy ?? "never",
+          approvalPolicy: resumed ?? params?.approvalPolicy ?? "never",
           sandbox: { type: ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[params?.sandbox] ?? "workspaceWrite" } });
         notify("mcpServer/startupStatus/updated", { threadId: THREAD, name: "cotal", status: "ready", error: null });
         if (process.env.FAKE_CODEX_DIE_ALWAYS === "1") setTimeout(() => process.exit(4), 150);

@@ -160,8 +160,8 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
 {
   const r = rig();
   r.attach("ses_1");
-  r.seat.asleep = "this agent is asleep";
-  check("while quiesced the dispatcher names its refusal before dispatch", r.s.dispatcher.refuseNow?.() === "this agent is asleep" && r.posts.length === 0);
+  r.seat.asleep = "this agent is about to sleep";
+  check("while quiesced the dispatcher names its refusal before dispatch", r.s.dispatcher.refuseNow?.() === "this agent is about to sleep" && r.posts.length === 0);
   r.seat.asleep = undefined;
   check("control: awake, it names none", r.s.dispatcher.refuseNow?.() === undefined);
   let answer!: (v: unknown) => void;

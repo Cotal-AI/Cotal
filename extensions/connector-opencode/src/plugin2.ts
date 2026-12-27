@@ -428,7 +428,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   const sessionSteer = opencodeSessionSteer({
     api: opencodeApi, version, session: () => createdSession, passThrough: sessionSteerPassThrough,
     asleep: () => controller.signal.aborted || stopping !== undefined ? "this agent is stopping"
-      : quiescing || agent.quiesced ? "this agent is asleep" : undefined,
+      : quiescing || agent.quiesced ? "this agent is about to sleep" : undefined,
     hook: () => steerHold(() => execution, idleGate, (d) => { activeNativeHooks += d; }),
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
     // A prompt only submitted never runs: abandoned first, an earlier deferred end cannot yield it.
