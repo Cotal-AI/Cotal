@@ -29,7 +29,7 @@ import {
   isJcodeBusyRefusal,
 } from "./host-support.js";
 import { createBridgeRecovery } from "./host-recovery.js";
-import { beginHostRun, endHostRun, watchTurnEvents } from "./turn-events.js";
+import { releaseSession, startRun, watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
@@ -49,9 +49,12 @@ export interface HostTurnState {
   driving: boolean;
   /** The host's own run() waits on the session's turn: from its send until runPrompt closes the run. */
   hostRun: boolean;
-  /** The turn of that run ended while the host still closes the run. `followed`: Jcode has begun a turn of its own since. */
-  runTurn?: "ended" | "followed";
+  /** Jcode works on the session. The events of the present client decide it. The host sets it for a run of its own and takes
+   *  it back when that run fails without a turn_done, or when it replaces the client. */
   turnActive: boolean;
+  /** The presence write of the last idle after a turn that Jcode or its terminal started. It ends every workflow turn that
+   *  is shown before it is written, so the next prompt waits for it. */
+  idleShown?: Promise<void>;
   briefed: boolean;
   initialized: boolean;
   wakeQueued: boolean;
@@ -132,7 +135,7 @@ export interface HostTurnDeps {
   hasDriveWork: () => boolean;
   scheduleErrorRetry: () => void;
   sessionBusy: () => boolean;
-  publishInboundHealth: () => void;
+  publishInboundHealth: () => Promise<void>;
   finishHostIdleTurn: () => Promise<void>;
   /** What a turn waits for before anything is taken for it. */
   beforeTurn?: () => Promise<void> | undefined;
@@ -196,7 +199,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     hostState.driving = true;
     if (hostState.pendingKickoff !== undefined && hostState.steering)
       writeJcodeDiagnostic("[cotal-jcode] startup kickoff waiting for in-flight steering\n");
-    await hostState.steerSettled;
+    await Promise.all([hostState.steerSettled, hostState.idleShown]);
     // Queued agent-endpoint commands are session operations that start no turn. Each runs to its
     // answer here, while `driving` keeps a turn out, before the inbox turn. A queued owner's turn
     // starts a turn of its own instead, whose end releases `driving` and drives again.
@@ -290,7 +293,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     if (hostState.stopping || !agent.claimTurns(turnIds))
       throw new Error("the once task ended, or the seat began stopping, while its send waited at the dispatch gate; nothing was sent");
     const ownSend = ++hostState.plainSends;
-    const dispatched = turnClient!.run(hostState.sessionId!, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
+    const dispatched = startRun(turnClient, hostState, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
     // Keep a failed dispatch from surfacing as an unhandled rejection while it is only being
     // raced below; the handle returned from this gate is what actually reports it.
     dispatched.catch(() => {});
@@ -366,7 +369,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // unsent. Once run() is invoked, a close or timeout cannot prove the model rejected it, so never
       // retry it.
       hostState.pendingKickoff = undefined;
-      beginHostRun(hostState);
+      hostState.hostRun = true;
       const { dispatched: runTurn, ownSend: sent } = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
       ownSend = sent;
       await runTurn;
@@ -393,6 +396,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       publishInboundHealth();
       if (mentionWake && hostState.pendingMentionWake === mentionWake) hostState.pendingMentionWake = undefined;
     } catch (error) {
+      if (!ownSend) releaseSession(turnClient, hostState); // Nothing was sent.
       prompt.accepted?.(error);
       closeEventRun(error as Error);
       await events?.settled();
@@ -411,7 +415,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         `[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`,
       );
     } finally {
-      endHostRun(hostState);
+      hostState.hostRun = false;
       await endHostTurn(turnClient);
     }
   };
@@ -446,9 +450,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   const endHostTurn = async (turnClient: JcodeClient | undefined): Promise<void> => {
     // Keep dispatch owned until the terminal presence write has selected this turn's yields.
     // Otherwise the next message can be accepted before that queued idle settles its goals.
-    // The recovering client owns the one post-close redrive. An old turn that finishes after
-    // replacement must not race it and make the recovery look successful while its own work is
-    // merely retried — or re-paced — by a stale finally block.
+    // The recovering client owns the one post-close redrive. An old turn that finishes after replacement
+    // must not race it and make the recovery look successful while it only retries or re-paces its own work.
     if (!hostState.reconnecting && hostState.client === turnClient) {
       // The ack lives inside the try, so a failed turn leaves its batch UN-acked and pendingWake()
       // stays positive. Re-driving immediately therefore re-sends the same batch to the same
@@ -466,9 +469,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       } else {
         await agent.setStatus("idle").catch(() => {});
         hostState.driving = false;
-        if (hostState.turnActive) publishInboundHealth(); // Jcode runs a turn of its own; its end drives.
-        else if (hasDriveWork()) void drive();
+        if (hasDriveWork()) void drive();
       }
+      if (hostState.turnActive) publishInboundHealth(); // Jcode runs a turn of its own; its end drives.
       // Both branches, and after both, because a turn that ended with work still owed is the
       // other way this queue is left unserved: `scheduleErrorRetry` gives up after eight failures
       // (#790) and `hasDriveWork()` reads false for automatic items the previous turn already
