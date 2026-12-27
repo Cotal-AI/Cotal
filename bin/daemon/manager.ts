@@ -1295,7 +1295,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     holdHandoffSeats: () => holdRetainedSeats(live, generationAttempts, generationCall, retries),
     releaseHandoffSeats: () => releaseRetainedSeats(live, generationAttempts, generationCall, retries),
     startWaiting(space: string) { if (closed || generationPending) throw generationPendingRefusal(space); return startWaitingHost(live.get(space), tryLaunch)?.then(() => status(space)); },
-    endStart: (space: string) => endHostedStart(live.get(space), stopChild), holdUnlaunched: (space: string) => holdUnlaunchedStart(live.get(space), home, stopChild), start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
+    endStart: (space: string) => endHostedStart(live.get(space), stopChild), holdUnlaunched: (space: string) => !attachingUnits && !blockedUnits.has(space) && holdUnlaunchedStart(status(space), live.get(space), home, stopChild), start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
     agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits),

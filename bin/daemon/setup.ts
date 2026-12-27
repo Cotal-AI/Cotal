@@ -640,25 +640,27 @@ const TAKE_BACK_MS = 8_000;
 /** Turn the space on, start its agent host and wait until it answers. Cancel ends that at once. What was turned on by then is turned off again,
  *  unless something else has changed the space since or agents may be running there. */
 async function turnOn(opts: SetupOptions, refreshed: () => Promise<boolean>): Promise<HostedManager> {
-  const { space, signal } = opts, id = requestId();
-  let sent = false;
+  const { space, signal } = opts, id = requestId(), named = { ...opts, id };
+  let sent = false, answered = false;
   const ended = <T>(run: () => Promise<T>) => { stopIfCancelled(signal); return unlessStopped(run(), signal); };
   try {
     // An agent host that starts here has just looked for its agent apps. One that ran before is asked to do that again.
     const ran = await ended(() => managerViaDaemon(opts, { op: "manager-status", space })) as HostedManager;
-    const intent = await ended(() => { sent = true; return exchangeDesktopRequest({ ...opts, id }, { op: "space-intent", space, enabled: true }); });
+    const intent = await ended(() => { sent = true; return exchangeDesktopRequest(named, { op: "space-intent", space, enabled: true }).finally(() => { answered = true; }); });
     if (!intent.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", intent.error.message);
     opts.report("connect: starting the agent host", { step: "connect", outcome: "running", detail: "Starting the agent host." });
     const manager = await reportWhileWaiting(opts.report, "connect", "still starting the agent host", () => ended(() => ensureHostedManager(space, {
       refresh: async space => await managerViaDaemon(opts, { op: "manager-status", space }) as HostedManager,
-      start: async space => { stopIfCancelled(signal); return await managerViaDaemon(opts, { op: "manager-start", space }) as HostedManager; },
+      start: async space => { stopIfCancelled(signal); return await managerViaDaemon(named, { op: "manager-start", space }) as HostedManager; },
     })));
     const inspectedExisting = ran.pid !== undefined && manager.state === "answering" && manager.pid === ran.pid;
     const again = hasNewApplications(manager) && await refreshed();
-    return inspectedExisting || again ? await ended(() => managerViaDaemon(opts, { op: "manager-start", space })) as HostedManager : manager;
+    return inspectedExisting || again ? await ended(() => managerViaDaemon(named, { op: "manager-start", space })) as HostedManager : manager;
   } catch (error) {
     if (!isCancelled(error)) throw error;
-    const off = !sent || await Promise.race([exchangeDesktopRequest(opts, { op: "space-intent", space, enabled: false, undoes: id }).then(reply => reply.ok, () => false), pause(TAKE_BACK_MS).then(() => false)]);
+    // Where the service hasn't seen the request, it lets it change nothing when it comes. Once it was answered, that means that the service forgot it.
+    const off = !sent || await Promise.race([exchangeDesktopRequest(opts, { op: "space-intent", space, enabled: false, undoes: id })
+      .then(reply => reply.ok || !answered && reply.error.code === "TARGET_NOT_FOUND", () => false), pause(TAKE_BACK_MS).then(() => false)]);
     throw off ? cancelled(undefined, { turnedOn: false }) : error;
   }
 }

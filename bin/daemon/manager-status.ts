@@ -71,13 +71,12 @@ function noAgentKept(home: string, space: string): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
 }
 
-/** Hold back a start that hasn't launched its Manager. True where none was launched since the space was off, none before it left an agent, and
- *  none will be launched until the space is started again: no agent can run there or begin to. Undefined while no start has got that far. */
-export function holdUnlaunchedStart(l: Live | undefined, home: string, stop: (l: Live) => Promise<unknown>): boolean | undefined {
-  if (l?.launched === undefined && !l?.child) return undefined;
-  if (l.launched || l.child || l.view.registrationCleanup !== undefined || !noAgentKept(home, l.view.space)) return false;
-  l.stopping = true;
-  if (l.starting) void stop(l).catch(() => {});
+/** Hold back a start of the space's Manager that has begun and not launched it. True where none was launched since the space was off, none from
+ *  before is recorded and none left an agent, so none runs there: until the space is started again, no agent can run there or begin to. */
+export function holdUnlaunchedStart(view: HostedManager, l: Live | undefined, home: string, stop: (l: Live) => Promise<unknown>): boolean {
+  if (l?.launched || l?.child || view.hostingIntent || view.registrationCleanup !== undefined || !noAgentKept(home, view.space)) return false;
+  if (l) l.stopping = true;
+  if (l?.starting) void stop(l).catch(() => {});
   return true;
 }
 

@@ -42,6 +42,8 @@ let instead: number | undefined;
 let onList = () => {};
 /** The account's lists that its host has made but not sent yet, while it is slow. */
 let looks: (() => void)[] | undefined;
+/** Runs when the account was asked for a change. What it gives back runs first, before the answer goes out. */
+let onWrite: () => Promise<void> | void = () => {};
 /** The questions that a space hasn't answered yet, for each space that is in no hurry. */
 const slow = new Map<string, (() => void)[]>();
 const server = createServer((req, res) => {
@@ -62,7 +64,7 @@ const server = createServer((req, res) => {
   }
   let body = "";
   req.on("data", chunk => { body += String(chunk); });
-  req.on("end", () => {
+  req.on("end", async () => {
     if (!rest) return say({ v: 1, machine: { id: machineId, lastSeenAt: new Date().toISOString(), revision } });
     const { enabled, expectedRevision } = JSON.parse(body) as { enabled: boolean; expectedRevision: number }, slug = rest.slice("/spaces/id-".length);
     writes.push(`${slug} ${enabled ? "on" : "off"}`);
@@ -72,7 +74,9 @@ const server = createServer((req, res) => {
     if (expectedRevision !== revision) return say({ revision }, 409);
     // As the real one: turning on what is on already changes nothing.
     if (enabled !== bindings.has(slug)) { revision++; if (enabled) bindings.set(slug, revision); else bindings.delete(slug); }
-    say({ v: 1, machineId, revision });
+    const answer = { v: 1, machineId, revision };
+    await onWrite();
+    say(answer);
   });
 });
 await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
@@ -91,7 +95,8 @@ const { daemonManagerRoot } = await import("../daemon/manager-root.js");
 const { parseRequest } = await import("../daemon/protocol.js");
 const { createServiceConnections } = await import("../daemon/service.js");
 const { startInTurn, takeBackSpace } = await import("../daemon/service-request.js");
-const { SwitchKept } = await import("../daemon/space-switch.js");
+const { SwitchKept, SwitchUnseen } = await import("../daemon/space-switch.js");
+const { routeRequests } = await import("../daemon/worker-owner.js");
 
 let checks = 0;
 const ok = (name: string) => { checks++; console.log(`ok   ${name}`); };
@@ -103,10 +108,10 @@ const hosts = createHostedManagers(home), services = createServiceConnections(ho
 const computer = createAccountComputer(home, "0.238.0", reconciler);
 
 /** Turn a space on, as setup does. `request` names it for its Cancel. */
-const turnOn = (space: string) => { const request = randomUUID().replaceAll("-", ""); return { request, ended: computer.intent(space, true, request).then(() => "on", (error: Error) => error.message) }; };
-/** `undone`: the request left nothing on. `kept`: the space stays as it is. Otherwise nobody knows. */
+const turnOn = (space: string, request = randomUUID().replaceAll("-", "")) => ({ request, ended: computer.intent(space, true, request).then(() => "on", (error: Error) => error.message) });
+/** `undone`: the request left nothing on. `kept`: the space stays as it is. `unseen`: the request never came here. Otherwise nobody knows. */
 const cancel = async (space: string, request: string): Promise<string> => {
-  const from = performance.now(), answer = await takeBackSpace(space, request, { home, managers: hosts, account: computer, reconciler }).then(() => "undone", (error: unknown) => error instanceof SwitchKept ? "kept" : (error as Error).message);
+  const from = performance.now(), answer = await takeBackSpace(space, request, { home, managers: hosts, reconciler }).then(() => "undone", (error: unknown) => error instanceof SwitchKept ? "kept" : error instanceof SwitchUnseen ? "unseen" : (error as Error).message);
   assert.ok(performance.now() - from < 6_000, `Cancel took ${Math.round(performance.now() - from)} ms`);
   return answer;
 };
@@ -133,11 +138,13 @@ const offHere = async (space: string) => {
   await hosts.disconnect(space, { local: true });
   slow.get(space)!.splice(0).forEach(give => give());
 };
-/** Something else asks for the space's agent host. */
-const startToo = (space: string) => startInTurn(space, async start => await start(), { home, managers: hosts, account: computer, reconciler });
+/** The space's agent host is asked for, by something else or by the request that turned the space on. */
+const startToo = (space: string, id: string = randomUUID()) => startInTurn({ space, id }, async start => await start(), { home, managers: hosts, reconciler });
+/** Whether the status says that the account wants this computer in the space. */
+const wanted = (space: string): boolean => computer.status().spaces.some(item => item.space === space && item.desired);
 /** Off on both sides, whatever a case left. */
 const clear = async (space: string) => { if (bindings.delete(space)) revision++; answerAll(space); await hosts.disconnect(space, { local: true }); };
-const SPACES = ["queued", "refused", "starting", "early", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost"];
+const SPACES = ["queued", "overtaken", "refused", "starting", "early", "late", "flight", "unlisted", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost"];
 try {
   saveIdpSession(home, idpUrl, { token: "fixture-session", sub: "person", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
   // This computer knew each of them before, so a start asks the space first.
@@ -154,6 +161,19 @@ try {
     go();
     assert.deepEqual([await ended, writes], ["This was cancelled before the space was turned on.", []]);
     ok("what the account wasn't asked for yet, it isn't asked for any more");
+  }
+  {
+    const request = randomUUID().replaceAll("-", "");
+    assert.equal(await cancel("overtaken", request), "unseen");
+    assert.equal(await turnOn("overtaken", request).ended, "This was cancelled before the space was turned on.");
+    await startToo("overtaken", request);
+    assert.deepEqual([writes, bindings.has("overtaken"), launched("overtaken")], [[], false, 0]);
+    const { ended } = turnOn("overtaken");
+    await until("the launch for another request", () => launched("overtaken") === 1);
+    assert.deepEqual(writes.splice(0), ["overtaken on"]);
+    await clear("overtaken");
+    await ended;
+    ok("a request that comes after its own Cancel changes nothing and starts nothing");
   }
   {
     instead = 403;
@@ -173,21 +193,74 @@ try {
     assert.equal(launched("starting"), 0, "an answer that comes later starts nothing");
     assert.equal(await cancel("starting", request), "kept", "and a second Cancel changes nothing");
     assert.deepEqual(writes, []);
-    ok("a space whose agent host wasn't launched yet is taken back, and nothing starts there");
+    answerAll("starting");
+    await startToo("starting", request);
+    assert.equal(launched("starting"), 0, "a start that the cancelled request asked for comes too late");
+    const started = startToo("starting");
+    await until("the start that something else asks for", () => launched("starting") === 1);
+    await clear("starting");
+    await started;
+    ok("a space whose agent host wasn't launched yet is taken back, and its request starts nothing there any more");
   }
   {
     slow.set("early", []);
     const { request, ended } = turnOn("early");
     await until("the account's question", () => waiting("early") === 1);
-    const cancelled = cancel("early", request);
-    await pause(200);
-    assert.deepEqual(writes, ["early on"], "no start could be held back yet");
-    answer("early");
-    assert.equal(await cancelled, "undone");
+    assert.deepEqual([await cancel("early", request), waiting("early")], ["undone", 1], "nobody waits for the space's answer");
     await ended;
+    answerAll("early");
+    await pause(500);
     assert.deepEqual([writes.splice(0), launched("early"), hosts.status("early").state], [["early on", "early off"], 0, "stopped"]);
     await clear("early");
     ok("so is one whose start hadn't begun");
+  }
+  {
+    // Something else has the queue for longer than a start usually takes to begin.
+    let go = () => {};
+    onWrite = () => { onWrite = () => {}; void reconciler.serial(() => new Promise<void>(done => { go = done; })); };
+    const { request, ended } = turnOn("late");
+    await until("the account's change", () => bindings.has("late"));
+    const cancelled = cancel("late", request);
+    await pause(3_500);
+    assert.deepEqual(writes, ["late on"]);
+    go();
+    assert.equal(await cancelled, "undone");
+    await ended;
+    await pause(500);
+    assert.deepEqual([writes.splice(0), launched("late"), hosts.status("late").state], [["late on", "late off"], 0, "stopped"]);
+    ok("neither does it matter how long the queue takes before the start could begin");
+  }
+  {
+    let send = () => {};
+    onWrite = () => { onWrite = () => {}; return new Promise<void>(done => { send = done; }); };
+    const { request, ended } = turnOn("flight");
+    await until("the account's change", () => bindings.has("flight"));
+    const cancelled = cancel("flight", request);
+    await pause(200);
+    send();
+    assert.equal(await cancelled, "undone");
+    await ended;
+    await pause(500);
+    assert.deepEqual([writes.splice(0), launched("flight"), hosts.status("flight").state], [["flight on", "flight off"], 0, "stopped"], "a space that answers at once isn't started in between");
+    ok("a Cancel that comes while the account answers takes the space back once it has answered");
+  }
+  {
+    // From the change on, the account is slow to give its list, so this computer has no record of the space yet.
+    onWrite = () => { looks ??= []; };
+    const { request, ended } = turnOn("unlisted");
+    await until("the look after the change", () => (looks?.length ?? 0) > 0);
+    assert.deepEqual([reconciler.held("unlisted"), wanted("unlisted")], [undefined, true]);
+    const cancelled = cancel("unlisted", request);
+    await until("the look before it is taken back", () => looks!.length > 1);
+    looks!.splice(0).forEach(give => give());
+    assert.deepEqual([await cancelled, wanted("unlisted")], ["undone", false], "the status doesn't wait for the account's next list");
+    onWrite = () => {};
+    const lists = looks!;
+    looks = undefined;
+    for (const give of lists) give();
+    await ended;
+    assert.deepEqual([writes.splice(0), launched("unlisted")], [["unlisted on", "unlisted off"], 0]);
+    ok("a space that the account's list hasn't named yet isn't wanted any more either");
   }
   {
     const { request, ended } = await held("changed");
@@ -254,7 +327,7 @@ try {
   {
     const { request, ended } = await held("ahead");
     // Another start has its turn before the space is taken back.
-    void reconciler.serial(async () => { answerAll("ahead"); void hosts.start("ahead").catch(() => {}); await until("the launch", () => launched("ahead") === 1); });
+    void reconciler.serial(async () => { answerAll("ahead"); while (!launched("ahead")) { void hosts.start("ahead").catch(() => {}); await pause(50); } });
     assert.deepEqual([await cancel("ahead", request), writes.splice(0), hosts.hasLiveChild("ahead")], ["kept", ["ahead on"], true]);
     await clear("ahead");
     await ended;
@@ -342,6 +415,20 @@ try {
     ok("where nobody knows whether it went off, the account's next list decides");
   }
 
+  {
+    // A worker that is older than the service in front of it would turn the space off, whatever happened to it.
+    const answers: unknown[] = [];
+    let passed = 0;
+    for (const [version, undoes] of [[6, "a1"], [6, undefined], [7, "a1"]] as const) {
+      const pending = new Map<number, { timer: ReturnType<typeof setTimeout> }>();
+      const route = routeRequests({ active: () => ({ version, pending, channel: { send: () => { passed++; return true; } } }) as never, fenced: () => false, ready: () => true, retiring: new Set(), services: {} as never, status: () => { throw new Error("nobody asks for the status"); } });
+      route({ v: 1, id: "ask", op: "space-intent", space: "queued", enabled: false, ...(undoes ? { undoes } : {}) }, { write: async (frame: { error?: { code: string } }) => { answers.push(frame.error?.code); }, replyTask: () => {} } as never);
+      for (const { timer } of pending.values()) clearTimeout(timer);
+    }
+    assert.deepEqual([answers, passed], [["UNKNOWN_OP"], 2]);
+    ok("an older worker is asked to turn a space off, and never to take one back");
+  }
+
   const parsed = (more: object) => parseRequest(JSON.stringify({ v: 1, id: "ask", op: "space-intent", space: "queued", ...more })).ok;
   assert.deepEqual([{ enabled: false, undoes: "a1" }, { enabled: true, undoes: "a1" }, { enabled: false, undoes: 1 }, { enabled: false, undoes: "" }, { enabled: false }].map(parsed), [true, false, false, false, true]);
   ok("only a request that turns a space off can name the one that it takes back");
@@ -354,4 +441,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 19);
+assert.equal(checks, 24);

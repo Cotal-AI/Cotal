@@ -164,7 +164,7 @@ async function runCell(opts: CellOptions): Promise<void> {
   /** The service started before an update, so it doesn't know the question about an agent host, though its worker is of this version. */
   let olderOwner = false;
   /** The request that gets no answer, what the service says when one is to be taken back, and the numbers of both. */
-  let held: string | undefined, takesBack: "ok" | "refused" | "unknown-field" | "nothing" = "ok", switchedOn: string | undefined, undone: string[] = [];
+  let held: string | undefined, takesBack: "ok" | "refused" | "unknown-field" | "unseen" | "nothing" = "ok", switchedOn: string | undefined, startedBy: string | undefined, undone: string[] = [];
 
   const lifetime = holdLifetime(paths.lock);
   const daemon = createSocketServer(peer => {
@@ -182,11 +182,13 @@ async function runCell(opts: CellOptions): Promise<void> {
           continue;
         }
         if (req.op === "space-intent" && req.enabled) switchedOn = req.id;
+        if (req.op === "manager-start") startedBy = req.id;
         if (req.undoes !== undefined) {
           undone.push(req.undoes);
           if (takesBack === "nothing") continue;
           if (takesBack !== "ok") {
-            peer.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: takesBack === "refused" ? { code: "OPERATION_FAILED", message: "it stays on" } : { code: "UNKNOWN_FIELD", message: 'unknown request field "undoes"' } })}\n`);
+            peer.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: takesBack === "refused" ? { code: "OPERATION_FAILED", message: "it stays on" }
+              : takesBack === "unseen" ? { code: "TARGET_NOT_FOUND", message: "no such request" } : { code: "UNKNOWN_FIELD", message: 'unknown request field "undoes"' } })}\n`);
             continue;
           }
         } else if (req.op === held) continue;
@@ -374,13 +376,17 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
         ["manager-start", "ok", true],
         ["space-intent", "refused", false],
         ["space-intent", "unknown-field", false],
+        // Nobody has read it yet, so it changes nothing when it comes. A service that answered it and doesn't know it started anew meanwhile.
+        ["space-intent", "unseen", true],
+        ["manager-start", "unseen", false],
         ["space-intent", "nothing", false],
       ] as const) {
-        held = at; takesBack = answer; hostRuns = false; switchedOn = undefined; undone = [];
+        held = at; takesBack = answer; hostRuns = false; switchedOn = startedBy = undefined; undone = [];
         const from = ops.length, { ok, native, took } = await cancelledSetup(dir, env, () => ops.slice(from).includes(at)), label = `${at}, ${answer}`;
         assert.deepEqual([ok, native], [false, { code: "CANCELLED", ...(nothingOn ? { detail: { turnedOn: false } } : {}) }], label);
         assert.deepEqual(undone, at === "manager-status" ? [] : [switchedOn], `${label}: it names the request that turned the space on, once`);
         assert.equal(ops.slice(from).includes("space-intent"), at !== "manager-status", label);
+        assert.equal(startedBy, at === "manager-start" ? switchedOn : undefined, `${label}: the start carries that request's name too`);
         assert.ok(took < (answer === "nothing" ? 10_000 : 5_000), `${label}: Cancel took ${Math.round(took)} ms`);
       }
       held = undefined;
