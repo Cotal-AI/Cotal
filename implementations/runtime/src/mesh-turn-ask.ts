@@ -100,7 +100,7 @@ export interface TurnAskDeps {
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn", label: string, signal: CancelSignal): Promise<ResolvedService>;
-  arm(ref: CheckpointRef, deadline: number): Promise<void>;
+  arm(ref: CheckpointRef, deadline: number): Promise<number>;
   expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined>;
   cancelTimer(ref: CheckpointRef): Promise<void>;
   settle(ref: CheckpointRef, deadline: number, signal?: CancelSignal, relayed?: boolean): Promise<CheckpointSettleFact>;

@@ -253,7 +253,8 @@ fail with L4025. The counters are separate and neither resets during a read's re
 A read made while the run's host has no connection to the broker does not count until the turn's
 deadline has passed, so a turn waits out a broker restart or a network break. A `sleep`, a
 `checkpoint` and an `ask` wait the same way until theirs. The broker keeps presence in memory only.
-While presence is missing after a restart, the turn goes on waiting too.
+While presence is missing after a restart, the turn goes on waiting too, and the 30 seconds of a
+[lapse](#presence-and-down-waits) start over.
 Other read errors are not retried. A turn that fails on a read claims its primary timer and
 withdraws its relay before returning, so a later yield cannot report that it continued an
 abandoned turn. A cleanup failure reports both errors without replacing L4025 or L4026 with

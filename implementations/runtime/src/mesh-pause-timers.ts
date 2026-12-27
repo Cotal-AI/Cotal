@@ -83,35 +83,36 @@ export class PauseTimers {
    * A first arm whose deadline has passed has nothing to attach to and raises `PauseOverdue`.
    * A spec with no status that this holder cannot complete is unrepairable from here, so it is
    * raised rather than waited on.
+   *
+   * Answers the pause's own deadline: the recorded one where this attached.
    */
-  async arm(ref: CheckpointRef, deadline: number): Promise<void> {
+  async arm(ref: CheckpointRef, deadline: number): Promise<number> {
     // #1508: every read and write below rides a client-side deadline, and a deadline that elapsed
     // because THIS PROCESS was off the CPU is not evidence about the plane. See `host-starvation`.
     return await servedDespiteStarvation(() => this.armOnce(ref, deadline), this.lag, `arming the pause ${ref.token}`, this.onStarved);
   }
 
-  /** `arm`, answering `true` when the deadline passed before anything was minted for it. Only a
+  /** `arm`, answering `undefined` when the deadline passed before anything was minted for it. Only a
    *  first arm finds that (`PauseOverdue`), and there is then no pause to settle, so a caller whose
-   *  deadline is its own outcome takes `true` as that outcome. Cancellation still wins. */
-  async armUnlessDue(ref: CheckpointRef, deadline: number, signal: CancelSignal): Promise<boolean> {
+   *  deadline is its own outcome takes `undefined` as that outcome. Cancellation still wins. */
+  async armUnlessDue(ref: CheckpointRef, deadline: number, signal: CancelSignal): Promise<number | undefined> {
     try {
-      await this.arm(ref, deadline);
-      return false;
+      return await this.arm(ref, deadline);
     } catch (error) {
       if (error instanceof PauseOverdue) {
         if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
-        return true;
+        return undefined;
       }
       throw error;
     }
   }
 
-  private async armOnce(ref: CheckpointRef, deadline: number): Promise<void> {
+  private async armOnce(ref: CheckpointRef, deadline: number): Promise<number> {
     if (this.services) return this.services.pauses.arm(ref.token, deadline);
+    const prior = await readCheckpointSpec(this.kv, ref);
     // Over already: an expiry or an answer landed while this host was away. Nothing to arm, and the
     // caller reads the fact next.
-    if ((await readCheckpointSettle(this.jsm, this.binding.space, ref)) !== undefined) return;
-    const prior = await readCheckpointSpec(this.kv, ref);
+    if ((await readCheckpointSettle(this.jsm, this.binding.space, ref)) !== undefined) return prior?.initialDeadline ?? deadline;
     const now = this.now();
     if (prior === undefined) {
       // The first arm: this driver's own mint, under its own holder, at the deadline the caller
@@ -125,7 +126,7 @@ export class PauseTimers {
         deadline,
         now,
       });
-      return;
+      return deadline;
     }
     const mine = prior.holder.id === this.binding.holder.id
       && prior.holder.lifecycleUid === this.binding.holder.lifecycleUid;
@@ -140,7 +141,7 @@ export class PauseTimers {
         deadline: prior.initialDeadline,
         now,
       });
-      return;
+      return prior.initialDeadline;
     }
     // ATTACH: the pause exists and is not this attempt's to mint — another holder's pause, or this
     // holder's own come back overdue (a due pause is being collected, not armed). Both need the
@@ -159,6 +160,7 @@ export class PauseTimers {
       instanceId: this.binding.instanceId,
       epoch: this.binding.epoch,
     });
+    return status.value.deadline;
   }
 
   /** Push a live deadline out — the idle window restarting. The heartbeat CAS-advances the
@@ -293,7 +295,7 @@ export class PauseTimers {
    * A settle that ALREADY landed is the ordinary case on a resume: the run crashed while paused and
    * the timer fired, or somebody answered, without it. Reading before waiting is not an
    * optimization, it is the difference between resuming and waiting forever for an event that is
-   * already in the past. `deadline` is the one the pause was armed with.
+   * already in the past. `deadline` is the one {@link arm} answered.
    */
   async settle(ref: CheckpointRef, deadline: number, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> {
     // #1508, and the load-bearing half: this is where a `sleep` spends its whole duration, so this

@@ -588,8 +588,10 @@ const A = await driver(RUN_A, TK_A);
     endpoint: EP, instanceId: IID, epoch: EPOCH, holder: { id: "manager", lifecycleUid: "u_rdauth" },
   }, authority);
   let fired = 0;
+  const kept: boolean[] = [];
   H.handler.sleep = async (req, ctx) => {
-    await pauses.arm(ctx.requestId, Date.now() + parseDuration(req.duration));
+    const armed = Date.now() + parseDuration(req.duration);
+    kept.push(await pauses.arm(ctx.requestId, armed) === armed && await pauses.arm(ctx.requestId, armed + 60_000) === armed);
     for (;;) {
       if (ctx.signal.cancelled) {
         await pauses.claim(ctx.requestId);
@@ -623,6 +625,7 @@ const A = await driver(RUN_A, TK_A);
   const out = await startRun(H.js, H.jsm, { space: S, endpoint: EP, runId, source, kv: H.kv, lease: lease(takeover, 1), handler: H.handler });
   c("the race completes through the checked cleanup path", observed && out.status === "completed", out.status);
   c("the typed pause host handles a real broker timer fire", fired > 0, fired);
+  c("arming a pause again answers the deadline it was first armed with", kept.length === 2 && kept.every(Boolean), kept);
   c("recording issued=true removes the cleanup authority", (await authority.cleanupEntries()).length === 0);
   const foreignPause = await pauses.arm("foreign-token", Date.now() + 30_000)
     .then(() => "allowed", (e) => e instanceof RunScopeDenied ? "denied" : short(e));

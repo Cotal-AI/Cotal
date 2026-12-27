@@ -288,10 +288,13 @@ export class SeatWatch {
       // and a partial view is exactly what must not decide a death. Its own contract says retry,
       // so the next poll is the retry; a link that stays down keeps surfacing here rather than
       // as a false DOWN, and the caller's deadline still ends the wait.
+      if (e instanceof IncompleteKvScan) return undefined;
+      if (!isStreamNotFound(e)) throw e;
       // The broker keeps presence in memory only, so after its restart the bucket is missing until the
-      // space's setup makes it again. That says nothing about the seat either.
-      if (e instanceof IncompleteKvScan || isStreamNotFound(e)) return undefined;
-      throw e;
+      // space's setup makes it again. That says nothing about the seat, and a heartbeat written before
+      // the restart is gone with the bucket, so the lapse window starts over.
+      watch.lapsedSince = undefined;
+      return undefined;
     }
     if (!rows.some((p) => p.card.name === name && p.lifecycleUid === uid)) {
       const reason = rows.some((p) => p.card.name === name) ? "superseded" : "lapsed";

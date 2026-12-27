@@ -18,7 +18,8 @@ import {
 import { RunScopeAuthority } from "./run-scope-authority.js";
 
 export interface RunPauseHost {
-  arm(token: string, deadline: number): Promise<void>;
+  /** Mint this pause or attach to it. Answers its own deadline: the recorded one where it attached. */
+  arm(token: string, deadline: number): Promise<number>;
   heartbeat(token: string, deadline: number): Promise<void>;
   readSettle(token: string): Promise<CheckpointSettleFact | undefined>;
   pollSettle(token: string): Promise<CheckpointSettleFact | undefined>;
@@ -55,28 +56,29 @@ export function createRunPauseHost(
   const pinned = structuredClone(binding);
   const ref = (token: string) => ({ endpoint: pinned.endpoint, token });
   return Object.freeze({
-    async arm(token: string, deadline: number): Promise<void> {
+    async arm(token: string, deadline: number): Promise<number> {
       await authority.pause(token, "mint");
       const pause = ref(token);
-      if (await readCheckpointSettle(jsm, space, pause)) return;
       const prior = await readCheckpointSpec(kv, pause);
+      if (await readCheckpointSettle(jsm, space, pause)) return prior?.initialDeadline ?? deadline;
       const now = clock();
       if (prior === undefined) {
         if (deadline <= now) throw new PauseOverdue(token, deadline, now);
         await mintCheckpoint(kv, js, space, { ref: pause, ...pinned, deadline, now });
-        return;
+        return deadline;
       }
       const mine = prior.holder.id === pinned.holder.id && prior.holder.lifecycleUid === pinned.holder.lifecycleUid;
       if (mine && prior.initialDeadline > now) {
         await mintCheckpoint(kv, js, space, { ref: pause, ...pinned, deadline: prior.initialDeadline, now });
-        return;
+        return prior.initialDeadline;
       }
       const status = await readCheckpointStatus(kv, pause);
       if (status === undefined)
         throw new Error(`checkpoint ${token} has a spec without status; only its recorded holder can complete the identical mint`);
-      if (status.value.state !== "waiting") return;
+      if (status.value.state !== "waiting") return status.value.deadline;
       await authority.pause(token, "attach");
       await reconcileCheckpointSchedule(kv, js, jsm, space, { ref: pause, instanceId: pinned.instanceId, epoch: pinned.epoch });
+      return status.value.deadline;
     },
     async heartbeat(token: string, deadline: number): Promise<void> {
       await authority.pause(token, "heartbeat");
