@@ -23,7 +23,7 @@ export interface ServiceState {
   readonly error?: unknown;
   /** Silent for so long that waiting no longer helps. */
   readonly overdue: boolean;
-  /** Silent because it was just started, and has not answered yet. `new` is one that was only set up now, as far as anyone could tell. */
+  /** Silent because it was just started, and has not answered yet. `new` is one that was only set up now, where nobody was signed in before. */
   readonly starting?: "new" | "again";
   /** Who was signed in when the service stopped. */
   readonly account?: { readonly idpUrl: string; readonly label?: string };
@@ -67,8 +67,8 @@ export function listing(status: Status | undefined): string {
 /** Nothing runs, and nobody could tell whether something is set up, so nothing may be said about that. */
 export const unsureOf = ({ phase, unsure, portrait }: Pick<ServiceState, "phase" | "unsure" | "portrait">): boolean => phase === "not-set-up" && unsure === true && portrait?.availability !== "absent";
 
-/** Whether a service was set up here before the start that runs now. Nobody knows that before the first answer. */
-export const wasSetUp = ({ phase, starting }: Pick<ServiceState, "phase" | "starting">): boolean => phase !== "checking" && phase !== "not-set-up" && starting !== "new";
+/** Whether this computer had a service or a sign-in before the start that runs now. Nobody knows that before the first answer. */
+export const usedBefore = ({ phase, starting }: Pick<ServiceState, "phase" | "starting">): boolean => phase !== "checking" && phase !== "not-set-up" && starting !== "new";
 
 /** The title of the service's own row. While it is being started, stopped or restarted, a silence is part of that, and the row says what
  *  runs. So the title only names the service then. */
@@ -196,7 +196,7 @@ export class Service extends Store<ServiceState> {
     if (n < this.applied) return;
     this.applied = n;
     const phase = phaseOf(error), before = this.get();
-    const starting = phase !== "silent" ? undefined : before.phase === "not-set-up" ? "new" : before.phase === "stopped" ? "again" : before.starting;
+    const starting = phase !== "silent" ? undefined : before.phase === "stopped" ? "again" : before.phase === "not-set-up" ? before.account ? "again" : "new" : before.starting;
     this.observe(phase === "silent");
     const detail = error instanceof DaemonRefusal ? error.detail?.account as { idpUrl?: unknown; label?: unknown } | undefined : undefined;
     const account = typeof detail?.idpUrl === "string" ? { idpUrl: detail.idpUrl, ...(typeof detail.label === "string" ? { label: detail.label } : {}) } : undefined;
@@ -306,6 +306,8 @@ export class Service extends Store<ServiceState> {
     return this.app.operations.run("service", { label: "Starting the background service…", failure: "The background service didn't start", turns: "on", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
       // The try before may have got there after all.
       if (again) await this.read({ signal });
+      // The service that is started now was set up before, however long ago.
+      if (this.get().phase === "silent" && this.get().starting === "new") this.set({ starting: "again" });
       await this.up(signal);
     });
   }

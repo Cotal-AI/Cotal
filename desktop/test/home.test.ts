@@ -208,6 +208,29 @@ test("Start is seen on Home at once, also without a space or one account, and wi
     await settle();
     assert.deepEqual(top(it), starting);
   });
+  await context.test("the service was removed, and the one that is set up again doesn't say whose sign-in is saved here", async each => {
+    const it = await started(each, serviceRemoved());
+    assert.deepEqual([top(it).slice(1), it.app.home.get().rows], [["The background service isn't set up", "set-up", "Set up background service"], []]);
+    it.replies.install = undefined;
+    void it.app.service.start();
+    await settle();
+    assert.deepEqual(top(it), starting);
+    it.status = silent();
+    it.last("install").answer({});
+    await settle();
+    assert.deepEqual([it.app.service.get().phase, it.state("service"), top(it)], ["silent", "running", starting]);
+  });
+  await context.test("it was set up for the first time and has not run since", async each => {
+    const it = await started(each, nothingSetUp());
+    it.status = refused("NOT_RUNNING", { message: "No service.", detail: { installed: true } });
+    await it.app.service.read();
+    await it.pass(120_000);
+    assert.deepEqual(top(it), ["Needs you", "The background service isn't running", "start", "Start background service"]);
+    it.replies.start = undefined;
+    void it.app.service.start();
+    await settle();
+    assert.deepEqual(top(it), starting);
+  });
   await context.test("it ended by itself a moment ago", async each => {
     const it = await started(each), acme = () => { const { word, text } = it.app.home.get().rows[0]!; return [word, text]; };
     it.status = refused("NOT_RUNNING", { message: "No service.", detail: { installed: true, account: { idpUrl: CLOUD } } });
