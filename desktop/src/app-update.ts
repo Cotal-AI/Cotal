@@ -285,9 +285,9 @@ export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | 
   if (managers.length === 1 && agents.every(item => item.space === managers[0]!.space && item.now === "absent")) {
     const manager = managers[0]!;
     const tail = agents.length === 1 ? `, and ${agents[0]!.name} stopped with it` : agents.length > 1 ? `, and ${agents.length} agents (${agents.map(item => item.name).join(", ")}) stopped with it` : "";
-    return `${prefix}the agent host for ${manager.space} ${manager.now === "restarted" ? "was restarted" : "stopped"} while it was installing${tail}.`;
+    return `${prefix}${manager.space} ${manager.now === "restarted" ? "had to connect again" : "was disconnected"} while it was installing${tail}.`;
   }
-  if (managers.length) return `${prefix}these stopped or were restarted while it was installing: ${lost.map(item => item.kind === "manager" ? `the agent host for ${item.space}` : item.name).join(", ")}.`;
+  if (managers.length) return `${prefix}these stopped or were restarted while it was installing: ${lost.map(item => item.kind === "manager" ? `the connection to ${item.space}` : item.name).join(", ")}.`;
   if (agents.length === 1) return `${prefix}${agents[0]!.name} ${agents[0]!.now === "restarted" ? "was restarted" : "stopped"} while it was installing.`;
   if (agents.length > 1) {
     const states = new Set(agents.map(item => item.now));
@@ -370,7 +370,7 @@ export function connectorRepairProgress(status: Record<string, unknown> | undefi
   const managers = Array.isArray(status?.managers) ? status.managers : [];
   if (managers.some(manager => manager?.state === "refused" && manager.hostingIntent !== false)) return;
   const manager = managers.find(item => item?.hostingIntent !== false && item?.startupPhase?.kind === "connector-repair" && typeof item.space === "string" && Number.isFinite(Date.parse(item.startupPhase.startedAt)));
-  if (manager) return { text: `Updating agent app connectors for ${manager.space}`, startedAt: Date.parse(manager.startupPhase.startedAt) };
+  if (manager) return { text: `Updating the connections to your agent apps for ${manager.space}`, startedAt: Date.parse(manager.startupPhase.startedAt) };
 }
 
 const RESTARTING = "Restarting the background service…";

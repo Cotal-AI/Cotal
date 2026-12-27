@@ -1,0 +1,5 @@
+---
+"cotal-ai": patch
+---
+
+The app says some things in plainer words. Before you sign in, the sidebar says Not connected. The button beside a change that can't be stopped is called Finish in background.

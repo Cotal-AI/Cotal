@@ -133,10 +133,10 @@ test("a step that failed says why", () => {
   assert.equal(failure({ failed: "It did not start." }), "It did not start.");
   assert.equal(failure({ failed: "Cotal couldn't finish this step.", detail: "the space refused it\nat x.js:3" }), "Cotal couldn't finish this step. The space refused it.", "in the service's words where it has some");
   assert.equal(failure({ failed: "Cotal couldn't finish this step.", detail: "run `cotal daemon status`" }), "Cotal couldn't finish this step.");
-  assert.equal(failure({ failed: "x", failureReason: "still-running" }), "The old agent host is still running, so Cotal left its registration in place.");
+  assert.equal(failure({ failed: "x", failureReason: "still-running" }), "The old connection still answers, so Cotal left its registration in place.");
   const unfinished = { failed: "x", failureReason: "unfinished", space: "acme" } as const;
   assert.equal(failure({ ...unfinished, disconnected: true, afterRemoval: "disconnect" }), "Cotal removed the old registration in acme, but couldn't finish disconnecting the space.");
-  assert.equal(failure({ ...unfinished, afterRemoval: "start", detail: "no agent app is ready" }), "Cotal removed the old registration in acme, but its agent host didn't start again. No agent app is ready.");
+  assert.equal(failure({ ...unfinished, afterRemoval: "start", detail: "no agent app is ready" }), "Cotal removed the old registration in acme, but the space didn't connect again. No agent app is ready.");
   assert.equal(failure({ ...unfinished, disconnected: true }), "Cotal couldn't finish disconnecting acme, so its old registration may still be there.", "nothing is called removed unless the service says so");
 });
 

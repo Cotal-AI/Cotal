@@ -118,8 +118,8 @@ function Progress({ operation: { label, line, percent, startedAt, state }, said 
 function WayOut({ name, operation }: { name: string; operation: Operation }) {
   const app = useApp(), seconds = useSeconds(operation.startedAt);
   if (operation.state === "stopping" || operation.way === "leave" && seconds < 3) return null;
-  const label = operation.way === "leave" ? "Stop waiting" : "Cancel";
-  return <Button size="sm" variant="outline" aria-label={`${label}: ${name}`} title={operation.way === "leave" ? "It goes on by itself." : undefined} onClick={() => app.operations.end(operation.key)}>{label}</Button>;
+  const label = operation.way === "leave" ? "Finish in background" : "Cancel";
+  return <Button size="sm" variant="outline" aria-label={`${label}: ${name}`} onClick={() => app.operations.end(operation.key)}>{label}</Button>;
 }
 
 function Failed({ operation, provider, space, rescue, instead }: { operation: Operation } & Pick<RowProps, "provider" | "space" | "rescue" | "instead">) {

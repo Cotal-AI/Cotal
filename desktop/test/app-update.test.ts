@@ -120,10 +120,10 @@ test("code 23 readiness and continuity loss are distinct outcomes", () => {
     [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped while it was installing."],
     [[{ kind: "agent", name: "writer", space: "team", now: "restarted" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) were restarted while it was installing."],
     [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped or were restarted while it was installing."],
-    [[{ kind: "manager", name: "team", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing."],
-    [[{ kind: "manager", name: "team", space: "team", now: "absent" }, { kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing, and writer stopped with it."],
-    [[{ kind: "manager", name: "team", space: "team", now: "restarted" }, { kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: the agent host for team, writer, reviewer."],
-    [[{ kind: "agent", name: "writer", space: "other", now: "absent" }, { kind: "manager", name: "team", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: writer, the agent host for team."],
+    [[{ kind: "manager", name: "team", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but team was disconnected while it was installing."],
+    [[{ kind: "manager", name: "team", space: "team", now: "absent" }, { kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but team was disconnected while it was installing, and writer stopped with it."],
+    [[{ kind: "manager", name: "team", space: "team", now: "restarted" }, { kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: the connection to team, writer, reviewer."],
+    [[{ kind: "agent", name: "writer", space: "other", now: "absent" }, { kind: "manager", name: "team", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: writer, the connection to team."],
   ] as const) {
     assert.equal(appliedUpdateSummary(receipt("updated-with-loss", "lost", [...lost]), "0.164.9", undefined), expected);
   }
@@ -185,7 +185,7 @@ test("a program still running from the installation is named as the thing to clo
 test("connector repair progress follows the Manager's startup phase and nothing else", () => {
   const startedAt = "2026-12-05T07:00:00.000Z";
   const repairing = { space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt } };
-  assert.deepEqual(connectorRepairProgress({ managers: [repairing] }), { text: "Updating agent app connectors for acme-team", startedAt: Date.parse(startedAt) });
+  assert.deepEqual(connectorRepairProgress({ managers: [repairing] }), { text: "Updating the connections to your agent apps for acme-team", startedAt: Date.parse(startedAt) });
   assert.equal(connectorRepairProgress({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, reason: "Updating agent app connectors" }] }), undefined);
   assert.equal(connectorRepairProgress(undefined), undefined);
 });
@@ -201,7 +201,7 @@ test("connector repair progress ignores Managers the account does not host", () 
   const repairing = { space: "acme-team", state: "starting", startupPhase: { kind: "connector-repair", startedAt: "2026-12-05T07:00:00.000Z" } };
   assert.equal(connectorRepairProgress({ managers: [{ ...repairing, hostingIntent: false }] }), undefined);
   assert.equal(connectorRepairProgress({ managers: [{ ...repairing, hostingIntent: false }, { space: "other", state: "refused", hostingIntent: false }] }), undefined);
-  assert.equal(connectorRepairProgress({ managers: [{ space: "other", state: "refused", hostingIntent: false }, { ...repairing, hostingIntent: true }] })?.text, "Updating agent app connectors for acme-team");
+  assert.equal(connectorRepairProgress({ managers: [{ space: "other", state: "refused", hostingIntent: false }, { ...repairing, hostingIntent: true }] })?.text, "Updating the connections to your agent apps for acme-team");
 });
 
 test("connector repair progress ignores a phase without a readable start", () => {

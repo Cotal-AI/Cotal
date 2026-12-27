@@ -893,7 +893,7 @@ test("a list that no account was asked for, or that one of them didn't give, say
   await none();
   it.replies.spaces = { spaces: [], refresh: "partial", collisions: 1, collisionSpaces: ["acme"], failedProviders: [] };
   await spaces.refresh();
-  assert.deepEqual([spaces.empty(), spaces.get().notice], ["unread", "acme uses a name another registration on this computer already has, so it was not added. Your other spaces are up to date."],
+  assert.deepEqual([spaces.empty(), spaces.get().notice], ["unread", "acme uses a name that another space on this computer already has, so it was not added. Your other spaces are up to date."],
     "every account answered, and a space whose name is taken here isn't listed");
   for (const [refresh, failedProviders] of [["not-signed-in", []], ["not-requested", []], ["failed", []], ["partial", []], ["partial", undefined], ["partial", [3]], ["partial", [SELF]], ["partial", [""]], ["complete", [3]], ["complete", [CLOUD]]] as const) {
     await none();
@@ -1400,7 +1400,7 @@ test("what is over for an account that signed out doesn't come back by itself", 
   const one = () => holding(account()), both = () => holding(account(), account([], { idpUrl: SELF })), it = await open(context, one()), { spaces, service } = it.app, said = () => spaces.get().notice;
   const read = async (status: Stage["status"]) => { it.status = status; await service.read(); };
   for (const [failed, words] of [[unheard, NOT_READ], [refused("UNREACHABLE"), NOT_REFRESHED], [{ spaces: [], refresh: "failed", failedProviders: [3] }, "Some of your spaces couldn't be refreshed. The list may be out of date."],
-    [{ spaces: [], refresh: "partial", collisions: 1, collisionSpaces: ["acme"] }, "acme uses a name another registration on this computer already has, so it was not added. Your other spaces are up to date."]] as const) {
+    [{ spaces: [], refresh: "partial", collisions: 1, collisionSpaces: ["acme"] }, "acme uses a name that another space on this computer already has, so it was not added. Your other spaces are up to date."]] as const) {
     it.replies.spaces = failed;
     await spaces.refresh();
     assert.equal(said(), words);

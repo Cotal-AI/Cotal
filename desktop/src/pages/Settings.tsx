@@ -173,8 +173,8 @@ function AppUpdates() {
 
 /** What each choice means here. A file that can't be opened has no record, so nobody can be asked about it. */
 const FULL_ACCESS = {
-  undecided: ["Not decided", "Only agents and workflow runs that this computer's Manager can verify as its own can start Claude Code with Full access. Starts by people and by callers it can't verify are refused."],
-  allowed: ["Allowed", "Everyone who may start agents on this computer can start Claude Code with Full access. After a reset, agents and workflow runs of this computer still can."],
+  undecided: ["Not decided", "Agents and workflow runs that Cotal started on this computer can start Claude Code with Full access. A start by you, by anyone else, or by an agent Cotal can't check is refused until you allow it here."],
+  allowed: ["Allowed", "Everyone who may start agents on this computer can start Claude Code with Full access. After a reset, agents and workflow runs that Cotal started on this computer still can."],
   never: ["Never", "Nobody can start Claude Code with Full access."],
   unreadable: ["The saved choice can't be read", "Nobody can start Claude Code with Full access until you choose again."],
   closed: ["The file with this choice can't be opened", "Nobody can start Claude Code with Full access. You can allow it again once the file can be opened."],
@@ -199,7 +199,7 @@ function FullAccess() {
         {note && <span className="block text-foreground">{note}</span>}
         {late && <span className="block text-foreground">An earlier save may still finish and change this.</span>}
         {text}
-        <span className="block">{choice !== "never" && "Never allow refuses every start that hasn't passed its last check yet. "}Agents that run already keep going until you stop them.</span>
+        <span className="block">{choice !== "never" && "Never allow refuses every new start, and one that is under way and not yet through its last check. "}Agents that run already keep going until you stop them.</span>
       </Row>
     </Group>
   );
