@@ -47,6 +47,30 @@ class InjectionRefused(Exception):
     sidecar offers it again later (``deferred``)."""
 
 
+class ChatFull(InjectionRefused):
+    """The gateway holds as many waiting messages for this chat as it keeps, and drops the next one
+    without an error. The sidecar keeps it, and the chat's later ones behind it."""
+
+
+class NextMessages(dict):
+    """The gateway's slot for the message a session runs next, beside its queue of later ones. It keeps
+    the oldest waiting message there. Hermes 0.18 to 0.21 also writes the slot when it is taken: after four
+    turns in a row it puts the message it is about to run back over the one that waits, which is then
+    gone. And it gives a free slot to a new message while older ones wait in the queue."""
+
+    def __init__(self, adapter: "CotalAdapter") -> None:
+        super().__init__()
+        self._adapter = adapter
+
+    def __setitem__(self, session_key: str, event: Any) -> None:
+        queue = self._adapter.gateway_runner._queued_events
+        others = [e for e in (self.get(session_key), *queue.get(session_key, [])) if e is not None and e is not event]
+        first, *later = sorted([event, *others], key=lambda e: e.timestamp)
+        super().__setitem__(session_key, first)
+        if later:
+            queue[session_key] = later
+
+
 # The chats the delivery daemon's notices run in, one per notice kind. They have no mesh target, so a
 # turn's reply to a notice is not sent: a notice wants no answer, and its sender is the daemon, not a
 # peer.
@@ -86,6 +110,7 @@ class CotalAdapter(BasePlatformAdapter):
 
     def __init__(self, config: PlatformConfig) -> None:
         super().__init__(config, Platform("cotal"))
+        self._pending_messages = NextMessages(self)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._client = get_client()
         # message id -> the contextId of a message delivered into its sender's own chat, for the
@@ -580,8 +605,8 @@ class CotalAdapter(BasePlatformAdapter):
             # the bridge's own guard would then never clear its in-flight slot.
             self._client.delivered(recv_key)
         elif isinstance(exc, InjectionRefused):
-            # Not taken: free the bridge's in-flight slot without an ack, so the answer is kept.
-            self._client.deferred(recv_key)
+            # Not taken: free the bridge's in-flight slot without an ack, so the message is kept.
+            self._client.deferred(recv_key, full=isinstance(exc, ChatFull))
 
     async def _inject(self, msg: dict) -> None:
         # A profile-level MCP write stays exclusive until its registry read-back finishes.
@@ -640,6 +665,9 @@ class CotalAdapter(BasePlatformAdapter):
         if source_fields["chat_type"] == "group":
             source_fields["user_id_alt"] = source_fields["chat_id"]
         source = self.build_source(**source_fields)
+        runner = self.gateway_runner
+        if runner is not None and runner._queue_depth(self._session_key(source), adapter=self) >= runner._BUSY_QUEUE_MAX_PENDING:
+            raise ChatFull(source_fields["chat_id"])
         event = MessageEvent(
             # A PEER NAMES ITSELF AND WRITES ITS OWN BODY, so neither is framing. This text is
             # auto-injected into a turn rather than returned when the model asks, so the model never

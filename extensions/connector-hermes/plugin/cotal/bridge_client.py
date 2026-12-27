@@ -295,10 +295,11 @@ class BridgeClient:
         """
         self._send({"t": "delivered", "recvKey": recv_key})
 
-    def deferred(self, recv_key: str) -> None:
+    def deferred(self, recv_key: str, full: bool = False) -> None:
         """Tell the sidecar delivery ``recv_key`` was not taken into a turn: it stays unacked, and
-        the sidecar offers it again later while the messages behind it keep flowing."""
-        self._send({"t": "deferred", "recvKey": recv_key})
+        the sidecar offers it again later while the messages behind it keep flowing. ``full`` says that
+        its chat takes no more for now, so that chat's later messages wait behind it."""
+        self._send({"t": "deferred", "recvKey": recv_key, **({"full": True} if full else {})})
 
     def turn_taken(self, turn_id: str, error: Optional[str] = None) -> None:
         """Tell the sidecar whether the gateway took turn ``turn_id``."""

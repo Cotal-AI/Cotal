@@ -60,6 +60,9 @@ owns the mesh endpoint for the gateway's whole life and runs `hermes gateway run
   ahead of a DM. `cotal_inbox` explicitly surfaces and clears quiet ambient without consuming the
   connector-owned automatic queue; quiet `@mention`s remain automatic. With `peek: true` it shows
   that queue too and clears nothing.
+- Hermes keeps up to 32 waiting messages for each peer or channel while a turn runs, and drops more.
+  The connector does not hand it more than that. The next messages stay in the seat's Cotal inbox,
+  in order, until there is room.
 - A channel message that replies to another message does not start a turn. The gateway posts
   every turn's answer, and its own busy notices such as `Interrupting current task`, back to the
   channel as a reply to the message that started the turn. If a seat took a turn on a peer's reply,

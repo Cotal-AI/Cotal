@@ -12,8 +12,10 @@
  *   Python → sidecar
  *     {t:"subscribe", token, nativeTasks?, nativeCheckpoints?} adapter: start receiving inbound pushes
  *     {t:"delivered", recvKey}                 adapter: turn accepted delivery <recvKey> → ack it on the stream
- *     {t:"deferred", recvKey}                  adapter: the host would not take delivery <recvKey> →
- *                                              leave it unacked, offer it again after DEFER_MS
+ *     {t:"deferred", recvKey, full?}           adapter: the host would not take delivery <recvKey> →
+ *                                              leave it unacked, offer it again after DEFER_MS; with
+ *                                              <full> its chat takes no more for now: the chat's later
+ *                                              messages wait behind it, and a turn that ends frees them
  *     {t:"reply", target, text, replyTo?, contextId?}
  *                                              adapter: route a turn's reply back to its origin,
  *                                              answering message <replyTo> in conversation <contextId>
@@ -100,6 +102,34 @@ const DEFER_MS = 30_000;
 
 /** An optional string field of a frame; anything else is absent. */
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+
+/** The gateway chat a message runs in: its channel, or the peer that sent it. */
+const chatOf = (i: InboxItem): string => (i.kind === "channel" ? `#${i.channel}` : i.fromId);
+
+/** The deliveries the host would not take for now, each held back until {@link DEFER_MS} passed. Behind
+ *  one of a full chat, that chat's later messages wait too and keep their order; a turn that ends may
+ *  have made room, so it frees them. */
+function createDeferrals(inbox: () => InboxItem[], offerAgain: () => void) {
+  const deliveries = new Set<string>(), chats = new Set<string>();
+  return {
+    next: (): InboxItem | undefined => inbox().find((i) => !deliveries.has(i.recvKey) && !chats.has(chatOf(i))),
+    hold(key: string, chatFull: boolean): void {
+      const item = chatFull ? inbox().find((i) => i.recvKey === key) : undefined;
+      const [held, what] = item ? [chats, chatOf(item)] : [deliveries, key];
+      held.add(what);
+      setTimeout(() => {
+        held.delete(what);
+        offerAgain();
+      }, DEFER_MS).unref();
+    },
+    /** Free the full chats. Returns whether there were any. */
+    freeChats(): boolean {
+      const any = chats.size > 0;
+      chats.clear();
+      return any;
+    },
+  };
+}
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-hermes/bridge] ${msg}\n`);
@@ -363,8 +393,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   let awaitingDelivery = false;
   /** Counts pushes, so a take that answers after a fresh `subscribe` sends nothing. */
   let pushes = 0;
-  /** Receive keys of deliveries the host would not take, each held back until its timer frees it. */
-  const deferred = new Set<string>();
+  const deferrals = createDeferrals(() => agent.inboxPreview("automatic"), () => pump());
   /** Cotal messages and turns the subscribed adapter has in progress, as it last reported. */
   let busy = 0;
 
@@ -378,12 +407,12 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
 
   /** Push the oldest buffered message to the adapter, one at a time. Acks happen only on the
    *  adapter's `delivered` (see below), so a turn that never surfaces a message redelivers it. A
-   *  deferred one waits out its delay while the messages behind it go first. A role request is
+   *  deferred one waits while others go first ({@link createDeferrals}). A role request is
    *  pushed only once its take is recorded (SPEC §8.1); one whose take is refused gives way to the
    *  next. */
   const pump = (): void => {
     if (!adapter || awaitingId || (busy !== 0 && events.skillsPending?.())) return;
-    const next = agent.inboxPreview("automatic").find((i) => !deferred.has(i.recvKey));
+    const next = deferrals.next();
     if (!next) return;
     const to = adapter;
     const push = ++pushes;
@@ -438,6 +467,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
         awaitingId = undefined;
         awaitingDelivery = false;
         busy = 0;
+        deferrals.freeChats();
         pushes++;
         log("adapter subscribed");
         events.onSubscribe?.();
@@ -456,6 +486,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
         if (sock !== adapter || typeof frame.count !== "number") return;
         busy = frame.count;
         if (adapterNativeCheckpoints && frame.checkpointsChanged === true) checkpointPending = true;
+        if (deferrals.freeChats()) pump();
         if (busy === 0) maybeIdle();
         return;
       case "answer":
@@ -482,14 +513,9 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
       case "deferred":
         // The host would not run it where it belongs (see adapter.py). It stays buffered and unacked.
         if (typeof frame.recvKey === "string" && frame.recvKey !== "" && frame.recvKey === awaitingId) {
-          const key = awaitingId;
-          deferred.add(key);
+          deferrals.hold(awaitingId, frame.full === true);
           awaitingId = undefined;
           awaitingDelivery = false;
-          setTimeout(() => {
-            deferred.delete(key);
-            pump();
-          }, DEFER_MS).unref();
           pump();
         }
         return;

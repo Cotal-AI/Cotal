@@ -1762,6 +1762,7 @@
     "smoke:hermes-reconnect-effect": "tsx extensions/connector-hermes/smoke/reconnect-effect.smoke.ts",
     "smoke:hermes-boot-requirement": "pnpm --filter @cotal-ai/connector-hermes... build && tsx extensions/connector-hermes/smoke/boot-requirement.smoke.ts",
     "smoke:hermes-empty-id": "tsx extensions/connector-hermes/smoke/empty-id-bridge.smoke.ts",
+    "smoke:hermes-full-queue": "tsx extensions/connector-hermes/smoke/full-queue.smoke.ts",
     "smoke:hermes-lifecycle-idle": "tsx extensions/connector-hermes/smoke/lifecycle-idle.smoke.ts",
     "smoke:hermes-approvals": "tsx extensions/connector-hermes/smoke/approvals.smoke.ts",
     "smoke:hermes-approval-order": "tsx extensions/connector-hermes/smoke/approval-order.smoke.ts",
