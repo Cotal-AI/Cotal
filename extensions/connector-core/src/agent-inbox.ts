@@ -479,11 +479,14 @@ export class AgentInbox {
     let at = this.inbox.length;
     while (at > 0 && this.inbox[at - 1]!.arrival > pending.arrival) at--;
     this.inbox.splice(at, 0, pending);
-    if (this.inbox.length > MAX_INBOX) {
+    // What a running turn holds is shown already, so it does not use up the room of what still waits.
+    const held = this.inbox.filter((p) => this.inFlightIds.has(p.item.recvKey)).length;
+    const room = Math.min(MAX_INBOX + held, MAX_IN_FLIGHT);
+    if (this.inbox.length > room) {
       // Prefer sacrificing pull-only backlog so it cannot crowd out DMs/mentions. Overflow is bounded
       // local loss for channel traffic only: an evicted channel item is acked without being marked
       // handled. An evicted directed item is never acked (below).
-      let excess = this.inbox.length - MAX_INBOX;
+      let excess = this.inbox.length - room;
       while (excess-- > 0) {
         // Eviction order, weakest claim first. The tiers below `pullOnly` also protect against live
         // mention floods: `mentionsMe` derives from the payload `mentions` field, forgeable by the

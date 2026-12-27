@@ -157,6 +157,22 @@ console.log("\n7. the in-flight ceiling refuses all-or-nothing, and a refused DM
   );
 }
 
+console.log("\n8. what a running turn holds does not use up the room of what arrives meanwhile");
+{
+  const h = harness();
+  const turn = Array.from({ length: MAX_INBOX }, (_, i) => `turn-${i}`);
+  for (const id of turn) h.push({ id, mentionsMe: true });
+  const agent = h.agent as unknown as { holdInFlight: (ids: readonly string[]) => boolean; omittedChannelPosts: number };
+  check("instrument: the turn holds a full inbox", agent.holdInFlight(turn) && h.ids().length === MAX_INBOX);
+  h.push({ id: "new-mention", mentionsMe: true });
+  h.push({ id: "new-dm", kind: "dm", channel: "", fromId: "peer" });
+  check("a new mention and a new DM stay in the inbox", h.ids().includes("new-mention") && h.ids().includes("new-dm"), h.ids().slice(-3));
+  check("nothing is dropped for them", h.acked.size === 0 && agent.omittedChannelPosts === 0, { acked: h.acked.size, omitted: agent.omittedChannelPosts });
+  for (let i = 0; i < 300; i++) h.push({ id: `late-${i}` });
+  check("held and waiting messages together stay within the in-flight ceiling", h.ids().length === MAX_INBOX * 2, h.ids().length);
+  check("and the turn's own messages are all still there", turn.every((id) => h.ids().includes(id)) && !turn.some((id) => h.acked.has(id)));
+}
+
 console.log(`\ninbox overflow directed: ${pass} cells OK, ${failures.length} failed`);
 if (failures.length) {
   assert.fail(`inbox overflow directed: ${failures.length} cell(s) failed\n  - ${failures.join("\n  - ")}`);
