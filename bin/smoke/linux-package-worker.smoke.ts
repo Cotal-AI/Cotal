@@ -533,6 +533,7 @@ case $name in
   rpm)
     case " $* " in
       *" -E "*) echo x86_64; exit 0 ;;
+      *" -q "*'%{DBINSTANCE}'*) printf '%s %s\n' "$installed" "$(cat /run/standin-instance 2>/dev/null || echo 1)"; exit 0 ;;
       *" -q --queryformat "*" cotal ") printf '%s' "$installed"; exit 0 ;;
       *" -qp --obsoletes "*) exit 0 ;;
       *" -qp --queryformat "*) printf 'cotal %s x86_64' "$candidate"; exit 0 ;;

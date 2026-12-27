@@ -428,6 +428,10 @@ release the package lock. If the lock is still held, the run starts no install, 
 leaves the install pointers (last-install.json and last-installed.json) as they were. It is recorded as `busy`, which adds no
 pause. The process holding the lock can still change the installed version afterwards.
 
+On an `.rpm` package, RPM refuses immediately if another transaction holds its lock. Cotal reports `busy` and keeps the
+previous install records when RPM confirms that refusal and a fresh read finds the same installed package. The next scheduled
+run can try again.
+
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
 fail `update --self` or replace the CLI. A manual run can still reconcile out-of-date extensions locally.

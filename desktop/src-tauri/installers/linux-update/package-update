@@ -450,6 +450,43 @@ unchanged() {
   exit 1
 }
 
+# A successful query must name one installed header, including its rpmdb instance.
+rpm_installed_header() {
+  local header
+  header=$(timeout -k 5 15 rpm -q --queryformat '%{VERSION} %{DBINSTANCE}\n' cotal </dev/null) || return 1
+  [[ $header =~ ^[0-9]+\.[0-9]+\.[0-9]+\ [1-9][0-9]*$ ]] || return 1
+  printf '%s' "$header"
+}
+
+# Only RPM's own refused write transaction permits restoring the attempted pointer. The updater lock still covers the fresh
+# database read and the restoration. A crash or uncertain reply leaves this attempt in place.
+run_rpm_install() {
+  local header=$1 status=0 lock
+  shift
+  lock=$(rpm -E '%{_rpmlock_path}') || fail metadata
+  if [[ -e $state/last-install.json || -L $state/last-install.json ]]; then
+    [[ -f $state/last-install.json || -L $state/last-install.json ]] || fail metadata
+    cp -aT -- "$state/last-install.json" "$work/last-install" || fail metadata
+  fi
+  at_stage install maybe
+  pointer last-install.json
+  timeout -k 30 600 rpm --nosignature "$@" </dev/null > "$work/output" 2> "$work/error" || status=$?
+  (( status != 0 )) || return 0
+  cat "$work/output" "$work/error" >&2
+  [[ $status == 1 && $lock == /* && ! -s $work/output &&
+    $(cat "$work/error") == "error: can't create transaction lock on $lock (Resource temporarily unavailable)" &&
+    $(rpm_installed_header) == "$header" ]] || fail install
+  can_run || exit 0
+  if [[ -e $work/last-install || -L $work/last-install ]]; then
+    rm -f -- "$state/last-install.restore"
+    cp -aT -- "$work/last-install" "$state/last-install.restore"
+    mv -fT -- "$state/last-install.restore" "$state/last-install.json"
+  else
+    rm -f -- "$state/last-install.json"
+  fi
+  unchanged busy
+}
+
 install_deb() {
   at_stage download
   run timeout -k 15 300 apt-get "${apt_opts[@]}" download "cotal=$target"
@@ -504,12 +541,10 @@ install_rpm() {
     held) stage=check; record ended refused held no; exit 0 ;;
     *) fail metadata ;;
   esac
-  before_install
-  # The install stage is recorded before last-install names this run, so a run stopped between the two reads as at install.
-  at_stage install maybe
-  pointer last-install.json
-  failure=install
-  run timeout -k 30 600 rpm --nosignature -F "./${files[0]}"
+  local header
+  header=$(rpm_installed_header) || fail metadata
+  [[ ${header%% *} == "$from" ]] || fail metadata
+  run_rpm_install "$header" -F "./${files[0]}"
   [[ $(installed_version) == "$target" ]] || fail install
 }
 
