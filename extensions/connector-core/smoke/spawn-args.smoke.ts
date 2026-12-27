@@ -445,13 +445,13 @@ check("an agent without a file permission does not report its capabilities", !("
   const agent = new MeshAgent(opener), calls = record(agent);
   await agent.spawn("helper");
   check("an agent with one reports its capabilities", JSON.stringify(spawnCall(calls)?.args?.callerCapabilities) === JSON.stringify(["spawn", "artifacts-read"]), spawnCall(calls)?.args);
-  /** A spawn whose requests with the argument `key` meet `refuse`. */
-  const refusing = async (key: string, refuse: (args: Record<string, unknown>) => Promise<unknown>) => {
-    const asking = new MeshAgent(opener), sent = record(asking);
+  /** A spawn by `who` whose requests with the argument `key` meet `refuse`. */
+  const refusing = async (key: string, refuse: (args: Record<string, unknown>) => Promise<unknown>, who = opener) => {
+    const asking = new MeshAgent(who), sent = record(asking);
     const raw = asking as unknown as { invokeEndpointRaw: MeshAgent["invokeEndpoint"] }, answer = raw.invokeEndpointRaw;
     raw.invokeEndpointRaw = (endpoint, command, args, opts) => {
       const answered = answer(endpoint, command, args, opts);
-      return command === "spawn" && args !== undefined && key in args ? answered.then(() => refuse(args)) as typeof answered : answered;
+      return command === "spawn" && args !== undefined && key in args ? answered.then(async (reply) => await refuse(args) ?? reply) as typeof answered : answered;
     };
     const reply = await asking.spawn("helper");
     const args = sent.filter((c) => c.command === "spawn").map((c) => c.args ?? {});
@@ -473,6 +473,17 @@ check("an agent without a file permission does not report its capabilities", !("
   check("an agent whose file permission was withdrawn after its launch still starts the helper, without the report", withdrawn.ok && JSON.stringify(withdrawn.spawns) === "[true,false]", JSON.stringify(withdrawn));
   const { callerCapabilities: _report, ...firstAsk } = withdrawn.args[0]!;
   check("and the second request is the first one without the report, with nothing added", JSON.stringify(withdrawn.args[1]) === JSON.stringify(firstAsk) && Object.keys(firstAsk).length > 0, withdrawn.args);
+  // A host that compares the report with what the spawner holds now, as the shipped one does.
+  const sender: AgentConfig = { ...reader, capabilities: ["spawn", "artifacts"] };
+  const hostWhere = (...held: string[]) => async (args: Record<string, unknown>) =>
+    ["artifacts", "artifacts-read"].some((c) => (args.callerCapabilities as string[]).includes(c) && !held.includes(c)) ? denied("not-executed")() : undefined;
+  const reports = (r: Awaited<ReturnType<typeof refusing>>) => JSON.stringify([r.ok, r.args.map((a) => a.callerCapabilities ?? null)]);
+  const still = await refusing("callerCapabilities", hostWhere("artifacts"), sender);
+  check("control: an agent that still may send files is asked about once", reports(still) === JSON.stringify([true, [["spawn", "artifacts"]]]), reports(still));
+  const narrowed = await refusing("callerCapabilities", hostWhere("artifacts-read"), sender);
+  check("an agent that may only open files since its launch hands on just that", reports(narrowed) === JSON.stringify([true, [["spawn", "artifacts"], ["artifacts-read"]]]), reports(narrowed));
+  const lost = await refusing("callerCapabilities", hostWhere(), sender);
+  check("one that lost both starts its helper without files", reports(lost) === JSON.stringify([true, [["spawn", "artifacts"], ["artifacts-read"], null]]), reports(lost));
   const others = { maybeStarted: await refusing("callerCapabilities", denied("unknown")), anotherArg: await refusing("name", unknownTo("name")), returned: await refusing("callerCapabilities", returned), thrown: await refusing("callerCapabilities", thrown("not-executed")), unknown: await refusing("callerCapabilities", thrown("unknown")) };
   check("a refusal after which the helper may run, another refused argument, and the same words returned by the manager or raised after the send, are not asked again",
     Object.values(others).every((r) => !r.ok && r.spawns.length === 1), JSON.stringify(others));
@@ -617,7 +628,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 95;
+const EXPECTED_CHECKS = 98;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);

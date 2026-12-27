@@ -8,6 +8,8 @@ import {
   assertLifecycleToken,
   isPublishPermissionDenied,
   EP_UNANSWERED,
+  ARTIFACTS_CAPABILITY,
+  ARTIFACTS_READ_CAPABILITY,
   mayFetchArtifacts,
   type EpAttributedReply,
   type RegistryEndpointsInput,
@@ -192,16 +194,19 @@ export class AgentSupervision {
     };
   }
 
-  /** Send the spawn, with this agent's own capabilities when it has a file permission. The same spawn goes once
-   *  more without them where nothing started: a manager of an earlier release does not take them, which is refused
-   *  here with nothing sent, and a host refuses a helper more than its spawner still holds, which is so when
-   *  this agent's file permission was withdrawn after its launch. No other refusal is asked again. */
+  /** Send the spawn, with this agent's own capabilities when it has a file permission. They date from its launch.
+   *  A host refuses a helper more than its spawner holds now, before anything starts, so after such a refusal the
+   *  same spawn goes again with only opening files, and then without a report. A manager of an earlier release
+   *  does not take the report, which is refused here with nothing sent. No other refusal is asked again. */
   private async invokeSpawn(args: Record<string, unknown>, opts: Parameters<MeshAgent["managerInvoke"]>[2]): ReturnType<MeshAgent["managerInvoke"]> {
     const own = this.config.capabilities;
-    if (!mayFetchArtifacts(own)) return this.managerInvoke("spawn", args, opts);
-    const reply = await this.managerInvoke("spawn", { ...args, callerCapabilities: own }, opts);
-    const beyond = !reply.ok && reply.code === "permission-denied" && reply.outcome === "not-executed";
-    return beyond || reply.unsentArg === "callerCapabilities" ? this.managerInvoke("spawn", args, opts) : reply;
+    const reports = !mayFetchArtifacts(own) ? [] : own!.includes(ARTIFACTS_CAPABILITY) ? [own, [ARTIFACTS_READ_CAPABILITY]] : [own];
+    for (const callerCapabilities of reports) {
+      const reply = await this.managerInvoke("spawn", { ...args, callerCapabilities }, opts);
+      if (reply.unsentArg === "callerCapabilities") break;
+      if (reply.ok || reply.code !== "permission-denied" || reply.outcome !== "not-executed") return reply;
+    }
+    return this.managerInvoke("spawn", args, opts);
   }
 
   /** The manager's recorded model pin for a managed seat (`inspect.model`). Absence is a real

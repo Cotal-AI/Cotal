@@ -305,6 +305,10 @@ try {
     const bareCaller: EpCaller = { owner: sender.owner, actor: sender.actor, uid: sender.uid };
     const unproven = holds(await spawnAs(bareCaller, "helper", { ...own, callerAcl: { allowSubscribe: ["review"], allowPublish: [] } }));
     check("nor does one without issued evidence", nothing(unproven), unproven);
+    const passed = ["spawn", "artifacts"], admitted = spawnAs(sender, "helper", { callerCapabilities: passed });
+    passed.length = 0;
+    const kept = holds(await admitted);
+    check("the report counts as it was passed, whatever its caller writes into the array afterwards", sendsToo(kept), kept);
     const channelless = holds(await spawnAs(sender, "helper", own));
     check("so does a helper without a channel", sendsToo(channelless), channelless);
     const scoped = holds(await spawnAs(sender, "helper", { ...own, callerAcl: { allowSubscribe: ["review"], allowPublish: [] } }));

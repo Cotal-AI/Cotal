@@ -29,13 +29,14 @@ const TURN_NOTE_MAX = 65536;
 
 /** The caller keeps the arrays it passed, so a launch form is admitted with its own copies: a later
  *  write to the caller's array cannot change what the manager grants, shares or preserves. */
-export function ownLists<T extends { subscribe?: readonly string[]; allowSubscribe?: readonly string[]; allowPublish?: readonly string[]; capabilities?: readonly string[]; shareTools?: readonly string[] }>(form: T): T {
+export function ownLists<T extends { subscribe?: readonly string[]; allowSubscribe?: readonly string[]; allowPublish?: readonly string[]; capabilities?: readonly string[]; callerCapabilities?: readonly string[]; shareTools?: readonly string[] }>(form: T): T {
   return {
     ...form,
     ...(form.subscribe && { subscribe: [...form.subscribe] }),
     ...(form.allowSubscribe && { allowSubscribe: [...form.allowSubscribe] }),
     ...(form.allowPublish && { allowPublish: [...form.allowPublish] }),
     ...(form.capabilities && { capabilities: [...form.capabilities] }),
+    ...(form.callerCapabilities && { callerCapabilities: [...form.callerCapabilities] }),
     ...(form.shareTools && { shareTools: [...form.shareTools] }),
   };
 }

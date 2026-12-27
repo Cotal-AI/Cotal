@@ -1450,7 +1450,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 69. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 71. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1514,6 +1514,9 @@ Revision 65 adds the optional `agents` field to a `run-status` step row: the han
 once its handler has bound it, and a `notify` names every agent it told. The field is read from
 what the run already records, so a step recorded before its handler bound an agent has none. It
 changes no other command or grant, and no one who may read a run.
+Revision 71 adds the optional `callerCapabilities`, an array of capability tokens, to the closed
+`spawn` input, and an earlier revision rejects it. It is what the calling agent says it holds, for the
+file permission of a helper whose persona omits `capabilities` (§13.23). It grants nothing by itself.
 
 Revision 68 adds `sleep` and `wake`. Both are targeted ephemeral commands with capability
 `manager.lifecycle` in `owner` and `any` modes. They use the same authorization as `despawn`.
@@ -4923,8 +4926,10 @@ when the lifecycle retires. A static manager whose removal fails keeps the name 
 with the retirement; an open or user-auth manager logs the failure and leaves the file. A spawn
 that names a snapshot as its persona file MUST be refused. With
 `save: true` the manager also writes a create-only catalog copy under the requested name. The copy
-holds the grant that was checked (every channel field named, `[]` included, the capabilities and the
-endpoint commands), never the helper's own event channel, plus role, model, variant, description and body. Its owner is
+holds the grant that was checked (every channel field named, `[]` included, and the endpoint
+commands), never the helper's own event channel, plus role, model, variant, description and body. It
+holds the capabilities the record names. When the record omits them, so does the copy, and each later
+spawn takes the default from its own caller (§13.23). Its owner is
 the one `define-persona` would record for the spawner, and for a run's spawn the run's starter, whose
 catalog reads then find it. A name the catalog already holds is refused before anything starts, and a
 refused grant leaves neither file. A copy that loses a create race after that check fails the spawn,
@@ -12481,7 +12486,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-27 | **A helper gets its spawner's file permission by default (§13.23), additive.** On an agent's direct `spawn`, a manager adds `artifacts` or `artifacts-read`, whichever the caller reports, to a helper whose persona omits `capabilities`, when the authority that bounds the spawn permits the delegation. The `spawn` command takes the report as `callerCapabilities`. An explicit list stands unchanged, and no other grant is made implicitly. |
+| 2026-12-27 | **A helper gets its spawner's file permission by default (§13.23), additive.** On an agent's direct `spawn`, a manager adds `artifacts` or `artifacts-read`, whichever the caller reports, to a helper whose persona omits `capabilities`, when the authority that bounds the spawn permits the delegation. Manager revision 71 adds `callerCapabilities`, the report, to the closed `spawn` input. An explicit list stands unchanged, and no other grant is made implicitly. |
 | 2026-12-27 | **The owner reads and changes the skills of their own agents through a Manager (§13.22), additive.** Manager revision 69 adds `skill-packages`, `add-skill-package`, `agent-skills` and `change-agent-skills`, minted only from an explicit `agent-skills` scope on an interactive row's `manager-caller` view. A row that holds nothing else reaches nothing else. |
 | 2026-12-25 | **A managed agent can sleep and wake (§9, §13.21, Appendix B), additive.** Manager revision 68 adds `sleep` and `wake` with the same authority as `despawn`. Sleep keeps the lifecycle so its owner can start it again. Despawn ends it for good. A forced sleep fails the interrupted turn without replaying it or undoing its effects. The `ps` and `inspect` rows carry `stopped` when the Manager keeps the agent after a forced sleep or unexpected exit. Retained-agent validation can opt in to a checked root-expiry read. |
 | 2026-12-23 | **A file for one agent (§5, §13.23), additive, draft names.** The `artifacts` cluster advances to revision 5. `share` gives a file the caller possesses to one agent's exact lifecycle, under a `ref` the caller makes; `fetch-begin` and `fetch-chunk` take that `ref` in place of `channel`, for the recipient's lifecycle and the sharing one only; `unshare` ends the share, for either of the two. The same request again answers the same share. A share lapses after 14 days and outlives the lifecycle that made it. The `artifact` part gains the optional `ref`. The capability token `artifacts` covers both commands and `artifacts-read` neither; a credential minted before needs a new mint to use them. |

@@ -1204,9 +1204,13 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  68 = `sleep` and `wake` use the same target and authority as `despawn`. `sleep` accepts
  *  optional `now: true`. `ps` and `inspect` accept an optional `stopped` field on asleep rows.
  *
- *  69 = the owner can read and change the skills of their own agents on their computer. */
+ *  69 = the owner can read and change the skills of their own agents on their computer.
+ *
+ *  71 = `spawn` takes `callerCapabilities`, what the calling agent says it holds, for the file permission of
+ *  a helper whose persona names no capabilities. The input schema is closed, so an earlier contract rejects
+ *  the field. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 71, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
