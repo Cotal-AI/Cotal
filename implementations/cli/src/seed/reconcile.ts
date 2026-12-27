@@ -171,10 +171,11 @@ export function assertSeedRemovalIdle(): void {
   if (child.kind === "ambiguous") throw ambiguousSeedChild(child.path);
 }
 
-/** `cotal ext seed [--repair|--reset|--force]`: the maintenance entry. Prints a summary. */
-export async function runSeed(flags: SeedFlags, selfUpdate = false, retryFailed = false): Promise<void> {
+/** `cotal ext seed [--repair|--reset|--force]`: the maintenance entry. Prints a summary. The background service runs it with nobody there to
+ *  run a repair (`unattended`), so it takes up a seed that failed and a first seed that was interrupted. */
+export async function runSeed(flags: SeedFlags, selfUpdate = false, unattended = false): Promise<void> {
   const mode: Mode = flags.reset ? "reset" : flags.repair ? "repair" : flags.force ? "force" : flags.verify ? "verify" : "auto";
-  const result = await reconcile(mode, false, false, selfUpdate, retryFailed, undefined, flags.repairOnSeparateCopy);
+  const result = await reconcile(mode, false, unattended, selfUpdate, unattended, undefined, flags.repairOnSeparateCopy);
   if (!flags.verify) for (const note of pruneRetainedConnectorNotes()) console.error(note);
   if (result.noop) {
     console.log(c.green("✓ built-in connectors up to date"));
@@ -479,12 +480,12 @@ function canResumeSeed(cursor: ReconcileCursor | undefined, generation: string, 
   return olderFailedSeed(cursor, generation) || (retryFailed && (failed === undefined || !isStrictlyNewer(failed, generation)));
 }
 
-/** An absent stamp is not enough: look for the current staged add and rule out a prior seed or repair. */
+/** An absent stamp is not enough: rule out a prior seed or repair, and anything of another version. */
 function interruptedFirstSeed(cursor: ReconcileCursor | undefined, generation: string): boolean {
-  if (!cursor || cursor.phase !== "add" || cursor.failed !== undefined ||
-      readStamp() || readWitness() || everSeededUnion() || recoveryPending() ||
-      !existsSync(join(seedStorePath(generation, cursor.package), "package.json"))) return false;
-  return readdirSync(seedStoreDir()).every((entry) => entry === generation) &&
+  if (!cursor || cursor.failed !== undefined || readStamp() || readWitness() || everSeededUnion() || recoveryPending() ||
+      // npm runs once every package is copied. While they are copied, the store may not even be there.
+      cursor.phase === "add" && !existsSync(join(seedStorePath(generation, cursor.package), "package.json"))) return false;
+  return (!existsSync(seedStoreDir()) || readdirSync(seedStoreDir()).every((entry) => entry === generation)) &&
     loadExtensionsManifest().extensions.every((entry) => {
       const name = officialNameOfPkg(entry.pkg);
       return name !== undefined && entry.source === "seeded" && entry.version === generation &&
