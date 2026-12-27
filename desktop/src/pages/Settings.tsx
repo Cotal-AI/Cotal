@@ -187,7 +187,7 @@ function FullAccess() {
   const button = (label: string, press: () => void, variant: "outline" | "ghost" = "outline") => <Button size="sm" variant={variant} aria-label={`${label}: Full access`} onClick={press}>{label}</Button>;
   return (
     <Group title="Full access" note="With Full access, Claude Code runs commands without asking you. This choice is for agents without a terminal window, and for your account on this computer. Claude Code in a terminal asks by itself.">
-      <Row name="Full access" title={<span id="full-access" role="status">{title}</span>} operation={operation}
+      <Row name="Full access" long title={<span id="full-access" role="status">{title}</span>} operation={operation}
         actions={!question && <>
           {record && choice !== "allowed" && button("Review and allow", () => void app.fullAccess.ask("allowed"))}
           {record && choice === "allowed" && button("Reset to Not decided", () => void app.fullAccess.reset())}
