@@ -1,16 +1,20 @@
 """Run the REAL Cotal adapter and bridge client against the suite's bridge server, over a stand-in for
 the gateway that queues as Hermes does: one turn at a time for each chat, the next message in a slot of
 the adapter, a few more in a queue of the runner, and any further one dropped without an error. After
-four turns in a row it puts the message it is about to run back into the slot.
+four turns in a row it puts the message it is about to run back into the slot. A message that comes
+during a turn interrupts that turn.
 
 Invoked by `full-queue.smoke.ts`. Only the upstream `gateway` package is stubbed, because it is not
-installed in CI. The probe prints each message a turn starts with and each one the stand-in drops, and
-ends the running turn of the chat named on a line of its input.
+installed in CI. The probe prints each message a turn starts with, each one that interrupts a turn and
+each one the stand-in drops, and ends the running turn of the chat named on a line of its input. The
+line `!` breaks the connection to the bridge, and `stop` before a chat stops its turn: as in Hermes, the
+message in the slot then starts, and the chat counts as free although that turn runs.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import sys
 import types
 from datetime import datetime
@@ -38,25 +42,39 @@ class BasePlatformAdapter:
     def __init__(self, config=None, platform=None):
         self.config = types.SimpleNamespace(extra={})
         self.turns: dict[str, asyncio.Event] = {}
+        self._active_sessions: dict = {}
         self._pending_messages: dict = {}
+        self._session_tasks: dict[str, asyncio.Task] = {}
+        self._background_tasks: set = set()
+        self._running = False
 
     def build_source(self, **kw):
         return types.SimpleNamespace(**kw)
 
     def _mark_connected(self):
+        self._running = True
         say(connected=True)
 
     async def handle_message(self, event):
         chat = event.source.chat_id
-        if chat not in self.turns:
-            self.turns[chat] = asyncio.Event()
-            asyncio.ensure_future(self.work(chat, event))
-        elif self.gateway_runner._queue_depth(chat, adapter=self) >= CAP:
+        if chat not in self._active_sessions:
+            return self.begin(chat, event)
+        say(chat=chat, interrupts=event.text)
+        if self.gateway_runner._queue_depth(chat, adapter=self) >= CAP:
             say(chat=chat, dropped=event.text)
         elif chat in self._pending_messages:
             self.gateway_runner._queued_events.setdefault(chat, []).append(event)
         else:
             self._pending_messages[chat] = event
+
+    def begin(self, chat, event):
+        self._active_sessions[chat] = self.turns[chat] = asyncio.Event()
+        self._session_tasks[chat] = asyncio.ensure_future(self.work(chat, event))
+
+    def stop(self, chat):
+        self._session_tasks[chat].cancel()
+        self.begin(chat, self._pending_messages.pop(chat))
+        del self._active_sessions[chat]
 
     async def work(self, chat, event):
         queued, in_a_row = self.gateway_runner._queued_events, 0
@@ -77,7 +95,7 @@ class BasePlatformAdapter:
                 following, in_a_row = self._pending_messages.pop(chat), 0
             await self.on_processing_complete(event, "success")
             event = following
-        del self.turns[chat]
+        self._active_sessions.pop(chat, None)
 
 
 class MessageEvent:
@@ -102,6 +120,7 @@ stub("gateway.session_context", get_session_env=lambda name, default="": default
 stub("gateway.stream_consumer", GatewayStreamConsumer=type("GatewayStreamConsumer", (), {"_draft_id_counter": 0}))
 sys.path.insert(0, PLUGIN_PARENT)
 
+from cotal import replies  # noqa: E402
 from cotal.adapter import CotalAdapter  # noqa: E402
 
 
@@ -109,9 +128,15 @@ async def main() -> None:
     adapter = CotalAdapter(object())
     adapter.gateway_runner = Runner()
     await adapter.connect()
+    say(question=replies.issue(dict(chat_id="channel:eng", chat_name="#eng", chat_type="group", user_id="eve", user_name="eve")))
     loop = asyncio.get_running_loop()
     while line := await loop.run_in_executor(None, sys.stdin.readline):
-        adapter.turns[line.strip()].set()
+        if line.strip() == "!":
+            adapter._client._sock.shutdown(socket.SHUT_RDWR)
+        elif line.startswith("stop "):
+            adapter.stop(line.split()[1])
+        else:
+            adapter.turns[line.strip()].set()
 
 
 asyncio.run(main())

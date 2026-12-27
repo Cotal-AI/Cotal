@@ -79,7 +79,7 @@ import asyncio, inspect, json, os, sys, types
 # --- stub ONLY the upstream imports, never the code under test -------------------------------
 base = types.ModuleType("gateway.platforms.base")
 class BasePlatformAdapter:
-    def __init__(self, config=None, platform=None): pass
+    def __init__(self, config=None, platform=None): self.config, self._pending_messages = types.SimpleNamespace(extra={}), {}
     def _mark_connected(self): pass
     def _mark_disconnected(self): pass
     def build_source(self, **kw): return kw

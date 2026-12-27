@@ -21,7 +21,8 @@ _base = types.ModuleType("gateway.platforms.base")
 
 class BasePlatformAdapter:
     def __init__(self, config=None, platform=None):
-        self.handled = []
+        self.config = types.SimpleNamespace(extra={})
+        self.handled, self._pending_messages = [], {}
 
     def build_source(self, **kw):
         return kw
