@@ -201,6 +201,15 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
   check("a message from a peer of another name is refused as before", typeof elsewhere === "string" && elsewhere.includes("not a message from this peer"), elsewhere);
 }
 {
+  // The last roster that was read has two peers with the name.
+  const s = session([["one", "bridge"], ["two", "bridge"]], new Error("the read timed out"));
+  s.hear("from-two", "thread-2", "two", "bridge");
+  s.hear("from-three", "thread-3", "three", "bridge");
+  const [two, three] = [await s.dm("from-two"), await s.dm("from-three")];
+  check("of two peers with the name on the last roster the answer goes to the sender", same(two, { replyTo: "from-two", contextId: "thread-2" }) && s.published.at(-1)?.to === "two", two);
+  check("a third one with that name is refused with the failed read", typeof three === "string" && three.includes('cannot verify peer "bridge"') && three.includes("the read timed out") && s.published.length === 1, three);
+}
+{
   // A role request of this session can come back to it, and its own row can be missing from the roster.
   for (const row of [[["me-id", "me"]], []] as [string, string][][]) {
     const s = session([...row, ["bridge", "bridge"]], undefined, "me-id");

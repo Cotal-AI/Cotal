@@ -432,8 +432,9 @@ export class AgentMessaging {
     return resolvePeerInRoster(this.port.read.roster(), target, { selfId: this.id });
   }
 
-  /** The sender of the message `replyTo` names, when `target` is that sender's name on `roster`. The id is
-   *  authenticated, so the answer reaches it whoever else has or had the name. */
+  /** The sender of the message `replyTo` names, when `target` is that sender's name: the one on `roster`, or
+   *  without a row there the one its last message carried. The id is authenticated, so the answer reaches it
+   *  whoever else has or had the name. */
   private repliedSender(target: string, replyTo: string | undefined, roster: Presence[]): string | undefined {
     const fromId = replyTo && this.known(replyTo)?.fromId, want = target.trim().toLowerCase();
     if (!fromId || fromId === this.id) return undefined;
@@ -514,10 +515,10 @@ export class AgentMessaging {
     // target refuses naming the read's error (never "no peer"), and the DM does not go out.
     const { roster, failure } = await this.readRoster();
     const sender = this.repliedSender(target, opts.replyTo?.trim(), roster);
-    if (!failure) target = sender ?? target;
+    // After a failed read only the last roster can show that the sender still has the name.
+    if (failure && sender && !roster.some((p) => p.card.id === sender)) throw this.cannotVerify(`peer "${target}"`, failure, "The DM was not sent.");
+    target = sender ?? target;
     const peer = this.senders.has(target) ? roster.find((p) => p.card.id === target) : this.resolvePeer(target);
-    // The last roster can still have an earlier session of the sender, or none, and nothing says which peer has the name now.
-    if (failure && sender && peer?.card.id !== sender) throw this.cannotVerify(`peer "${target}"`, failure, "The DM was not sent.");
     // #384: a target with no roster row may still be a peer that messaged us (its id is
     // authenticated), which a one-shot `cotal send` always is. The DM goes to that identity and the
     // space's DM stream keeps it, instead of refusing a reply nothing could ever deliver.
