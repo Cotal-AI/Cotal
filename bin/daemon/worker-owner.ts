@@ -16,7 +16,7 @@ import { workerChannel, workerCalls } from "./worker-channel.js";
 import { controls, recover, type Recovery, type RecoveryHost } from "./worker-recovery.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, LOGOUT_REVIEW_PROTOCOL, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, type CancelResult, type DaemonGenerationMeta, type DaemonGenerationState, type DaemonStatus } from "./protocol.js";
-import { ACCOUNT_DISCONNECT_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, SERVICE_DISCONNECT_REVIEW_PROTOCOL } from "./worker-protocol.js";
+import { ACCOUNT_DISCONNECT_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, SERVICE_DISCONNECT_REVIEW_PROTOCOL, TAKE_BACK_PROTOCOL } from "./worker-protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
@@ -352,6 +352,10 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
     if (peer && peer.version < LOGOUT_REVIEW_PROTOCOL && (request.op === "logout-review"
       || (request.op === "logout" && (request.stopAgents !== undefined || request.reviewed !== undefined || request.fixPermissions !== undefined)))) {
       void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "UNKNOWN_OP", message: "the background service does not support sign-out reviews" } });
+      return;
+    }
+    if (peer && peer.version < TAKE_BACK_PROTOCOL && request.op === "space-intent" && request.undoes !== undefined) {
+      void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "UNKNOWN_OP", outcome: "refused", message: "the background service can't take back that a space was turned on" } });
       return;
     }
     if (request.op === "login-cancel") {

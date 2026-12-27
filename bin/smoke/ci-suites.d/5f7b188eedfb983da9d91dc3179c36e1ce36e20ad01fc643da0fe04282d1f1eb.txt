@@ -1,0 +1,2 @@
+# Cancel takes back a space that its own request turned on, while no agent can run in it yet, and leaves every other one as it is.
+smoke:cancel-a-turn-on

@@ -18,9 +18,9 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
-import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
+import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest, startInTurn, takeBackSpace } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
-import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
+import { SwitchUnknown } from "./space-switch.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
@@ -54,6 +54,7 @@ function inferGenerationMeta(waiting: string, meta?: DaemonGenerationMeta): Daem
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 export function managerResultError(op: string, error: unknown, log: (message: string) => void) {
   if (error instanceof ServiceDisconnectReviewRequired) return { code: "REVIEW_REQUIRED" as const, outcome: "refused" as const, message: error.message, review: error.review };
+  if (error instanceof SwitchUnknown) return { code: "OPERATION_UNKNOWN" as const, outcome: "unknown" as const, message: error.message };
   if (error instanceof ServiceDisconnectAccountChanged) return { code: "DISCONNECT_ACCOUNT_CHANGED" as const, outcome: "refused" as const, message: error.message };
   if (isDiskFull(error)) return diskFullRefusal(op);
   const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
@@ -387,10 +388,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
       // The space can be turned off before this one is admitted. Then it starts nothing and says how the space stands.
       managerResult(() => req.op === "manager-start" ? managers.status(req.space).nextTryAt !== undefined
         ? admitted(() => managers.startWaiting(req.space) ?? managers.status(req.space))
-        : reconciler.serial(() => admitted(() => {
-          clearCompletedLocalWithdrawal(machineHome, req.space);
-          return managers.start(req.space);
-        })) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
+        : startInTurn(req, admitted, { home: machineHome, managers, reconciler }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
         : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }
@@ -460,7 +458,9 @@ function workerRequests(deps: WorkerRequestDependencies) {
     }
     if (req.op === "space-intent" || req.op === "agent-stop" || req.op === "agent-terminal") {
       managerResult(() => req.op === "agent-terminal" ? managers.terminalAgent(req.space, req.lifecycleUid)
-        : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid) : account.intent(req.space, req.enabled)).then(() => status()));
+        : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid)
+          : req.undoes !== undefined ? takeBackSpace(req.space, req.undoes, { home: machineHome, managers, reconciler })
+            : account.intent(req.space, req.enabled, req.enabled ? req.id : undefined)).then(() => status()));
       return;
     }
     if (req.op === "connect-check" || req.op === "register" || req.op === "register-again" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-disconnect-review" || req.op === "service-status") {

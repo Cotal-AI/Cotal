@@ -63,6 +63,23 @@ test("a cancelled add that isn't here leaves the row as it was", async context =
   assert.deepEqual([it.state("space:launch"), row(it, "launch").group, row(it, "launch").fix, spaces.get().attempts], [undefined, "other", undefined, {}]);
 });
 
+test("a cancelled add that was taken back leaves its row at once", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  it.replies.setup = undefined;
+  it.stops.setup = refused("USAGE_INVALID", { message: "You stopped this.", native: { code: "CANCELLED", detail: { turnedOn: false } } });
+  void spaces.add(row(it, "launch"));
+  await settle();
+  it.last("setup").tell(CONNECTING);
+  // It was on its way, and the last status says so.
+  await it.say(working({ account: account([connected("acme"), connected("launch", { observed: "starting" })]), managers: [host("acme"), host("launch", { state: "starting" })] }));
+  assert.equal(it.state("space:launch"), "running");
+  it.status = working();
+  operations.end("space:launch");
+  await settle();
+  assert.deepEqual([it.state("space:launch"), row(it, "launch").group, row(it, "launch").text, row(it, "launch").fix, spaces.get().attempts, spaces.get().notes], [undefined, "other", row(it, "lab").text, undefined, {}, {}], "no second passed, and nothing is left to look for");
+  assert.equal(it.sent("setup").length, 1);
+});
+
 test("a Cancel that comes too late says that the space is here, and leaves taking it off to the person", async context => {
   const here = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch")] });
   for (const when of ["before Cancel", "after Cancel"] as const) await context.test(when, async each => {
