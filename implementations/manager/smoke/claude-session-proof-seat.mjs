@@ -52,7 +52,7 @@ const picks = name.startsWith("picker-");
 const held = name === "late-start" || picks;
 const channelsOff = name.includes("no-channel");
 const commandReader = name.startsWith("idle-command-");
-const commandReaderHeld = name === "idle-command-late-no-channel" || name === "idle-command-pending-unproved-no-channel";
+const commandReaderHeld = name === "idle-command-late-no-channel" || name === "idle-command-pending-unproved-no-channel" || name.startsWith("idle-command-held-");
 const readerGo = join(process.cwd(), `attach-reader-${name}`);
 
 if (!channelsOff) {
@@ -112,7 +112,7 @@ send({ method: "notifications/initialized" });
 
 if (commandReader) {
   const commandDir = join(tmpdir(), `cotal-claude-cmd-${process.getuid()}`);
-  const claudeVersion = name === "idle-command-old-no-channel" ? "2.1.329" : "2.1.330";
+  const claudeVersion = name.startsWith("idle-command-old-") ? "2.1.329" : "2.1.330";
   const modVersion = name === "idle-command-mismatch-no-channel" ? "0.0.0-mismatch" : CONNECTOR_VERSION;
   const commandWakes = [];
   const answer = (route, frame) => {
