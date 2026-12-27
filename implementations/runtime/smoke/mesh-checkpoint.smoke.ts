@@ -278,11 +278,13 @@ const a = await checkpoint("approve", "Ship it?", { timeout: "2s", onExpiry: "pr
   const entries = [
     { v: 1, seq: 0, run: "r", scope: "", kind: "checkpoint", name: "approve", occurrence: 0, inputHash: "h", requestId: "tok", state: "settled", status: "ok", startedAt: 0 },
     { v: 1, seq: 1, run: "r", scope: "", kind: "sleep", name: "nap", occurrence: 0, inputHash: "h", requestId: "tok2", state: "pending", startedAt: 0 },
+    { v: 1, seq: 2, run: "r", scope: "", kind: "turn", name: "review", occurrence: 0, inputHash: "h", requestId: "tok3", state: "pending", startedAt: 0 },
   ] as never;
   const why = (fn: () => unknown) => { try { fn(); return "no-throw"; } catch (e) { return (e as CheckpointNotOpen).why; } };
   c("an unknown step key refuses by name", why(() => openCheckpointToken(entries, "r", "/checkpoint:nope#0")) === "unknown");
   c("a settled step refuses as settled, never re-answered", why(() => openCheckpointToken(entries, "r", "/checkpoint:approve#0")) === "settled");
   c("a step that is not a checkpoint refuses as that", why(() => openCheckpointToken(entries, "r", "/sleep:nap#0")) === "not-a-checkpoint");
+  c("an answer to a turn is refused with the way a turn ends", why(() => openCheckpointToken(entries, "r", "/turn:review#0")) === "turn");
 }
 
 // ── 5) the answer id is derived, so a resolver's own retry files one answer and not two ───────
