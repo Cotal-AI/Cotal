@@ -9,6 +9,7 @@ import {
   readCheckpointSettle,
   readCheckpointSpec,
   readCheckpointStatus,
+  readCheckpointStatusLeader,
   reconcileCheckpointSchedule,
   resumeCheckpoint,
   type CheckpointAnswerValue,
@@ -18,10 +19,11 @@ import {
 import { RunScopeAuthority } from "./run-scope-authority.js";
 
 export interface RunPauseHost {
-  /** Mint this pause or attach to it. Answers its own deadline: the recorded one where it attached. */
-  arm(token: string, deadline: number): Promise<number>;
+  arm(token: string, deadline: number): Promise<void>;
   heartbeat(token: string, deadline: number): Promise<void>;
   readSettle(token: string): Promise<CheckpointSettleFact | undefined>;
+  /** The deadline this pause's record names now. */
+  readDeadline(token: string): Promise<number | undefined>;
   pollSettle(token: string): Promise<CheckpointSettleFact | undefined>;
   readAnswer(token: string): Promise<CheckpointAnswerValue | undefined>;
   takeFire(token: string): Promise<boolean>;
@@ -56,29 +58,28 @@ export function createRunPauseHost(
   const pinned = structuredClone(binding);
   const ref = (token: string) => ({ endpoint: pinned.endpoint, token });
   return Object.freeze({
-    async arm(token: string, deadline: number): Promise<number> {
+    async arm(token: string, deadline: number): Promise<void> {
       await authority.pause(token, "mint");
       const pause = ref(token);
+      if (await readCheckpointSettle(jsm, space, pause)) return;
       const prior = await readCheckpointSpec(kv, pause);
-      if (await readCheckpointSettle(jsm, space, pause)) return prior?.initialDeadline ?? deadline;
       const now = clock();
       if (prior === undefined) {
         if (deadline <= now) throw new PauseOverdue(token, deadline, now);
         await mintCheckpoint(kv, js, space, { ref: pause, ...pinned, deadline, now });
-        return deadline;
+        return;
       }
       const mine = prior.holder.id === pinned.holder.id && prior.holder.lifecycleUid === pinned.holder.lifecycleUid;
       if (mine && prior.initialDeadline > now) {
         await mintCheckpoint(kv, js, space, { ref: pause, ...pinned, deadline: prior.initialDeadline, now });
-        return prior.initialDeadline;
+        return;
       }
       const status = await readCheckpointStatus(kv, pause);
       if (status === undefined)
         throw new Error(`checkpoint ${token} has a spec without status; only its recorded holder can complete the identical mint`);
-      if (status.value.state !== "waiting") return status.value.deadline;
+      if (status.value.state !== "waiting") return;
       await authority.pause(token, "attach");
       await reconcileCheckpointSchedule(kv, js, jsm, space, { ref: pause, instanceId: pinned.instanceId, epoch: pinned.epoch });
-      return status.value.deadline;
     },
     async heartbeat(token: string, deadline: number): Promise<void> {
       await authority.pause(token, "heartbeat");
@@ -89,6 +90,10 @@ export function createRunPauseHost(
     async readSettle(token: string): Promise<CheckpointSettleFact | undefined> {
       await authority.pause(token, "read");
       return readCheckpointSettle(jsm, space, ref(token));
+    },
+    async readDeadline(token: string): Promise<number | undefined> {
+      await authority.pause(token, "read");
+      return (await readCheckpointStatusLeader(jsm, space, ref(token)))?.value.deadline;
     },
     async pollSettle(token: string): Promise<CheckpointSettleFact | undefined> {
       // The wait checks its token before it starts. Empty polls expose no settlement.

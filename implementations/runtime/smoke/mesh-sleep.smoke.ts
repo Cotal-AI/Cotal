@@ -35,6 +35,7 @@ import {
   readCheckpointSpec,
   readCheckpointSettle,
   mintCheckpoint,
+  heartbeatCheckpoint,
   EpEnvelopeError,
   eptReqStreamName,
   eptStreamName,
@@ -381,12 +382,12 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
   c("and the pause is claimed: the schedule of a branch that is over has nothing left to fire into", claimed);
 }
 
-// ── 5 — a resumed pause waits out an outage only until the end it was armed with ──────────────
+// ── 5 — a resumed pause waits out an outage until the end its record names ────────────────────
 // Last, because it takes the broker away for good. A resume works out a new deadline from the
 // duration, an hour past the recorded one here, and the pause keeps the recorded one.
 {
   console.log("• 5 — the broker goes away over the end of a resumed sleep");
-  const TOKEN5 = "c5_resumed_over_an_outage";
+  const TOKEN5 = "c5_resumed_over_an_outage", EXTENDED = "c5_extended_before_the_outage";
   const away = await connect({ servers: `nats://127.0.0.1:${PORT}`, maxReconnectAttempts: -1 });
   const awayJsm = await jetstreamManager(away);
   const awayKv = await openRecordsBucket(away, SPACE);
@@ -397,15 +398,18 @@ const TOKEN = "cnRlc3Rfc2xlZXBfdG9rZW5fMDAwMQ";
     new EpfSettleWatcher(awayJsm, SPACE, 3_000),
     () => Date.now() + ahead,
   );
-  host(0).sleep({ duration: "1h" }, ctx(TOKEN5).ctx).catch(() => { /* the abandoned attempt */ });
+  for (const token of [TOKEN5, EXTENDED]) host(0).sleep({ duration: "1h" }, ctx(token).ctx).catch(() => { /* the abandoned attempt */ });
   await wait(500);
-  const resumed = host(3_600_000 - 4_000).sleep({ duration: "1h" }, ctx(TOKEN5).ctx).then(() => "ended", (e: unknown) => e);
+  await heartbeatCheckpoint(kv, js, jsm, SPACE, { ref: { endpoint: EP, token: EXTENDED }, instanceId: IID, epoch: EPOCH, deadline: Date.now() + 7_200_000, now: Date.now() });
+  const resume = (token: string) => host(3_600_000 - 4_000).sleep({ duration: "1h" }, ctx(token).ctx).then(() => "ended", (e: unknown) => e);
+  const resumed = resume(TOKEN5), extended = resume(EXTENDED);
   await wait(1_000);
   const left = ((await readCheckpointSpec(kv, { endpoint: EP, token: TOKEN5 }))?.initialDeadline ?? 0) - (Date.now() + 3_600_000 - 4_000);
   c("instrument: the resumed sleep has seconds left on the recorded pause", left > 0 && left < 4_000, left);
   broker.kill("SIGKILL");
   const out = await withDeadline(resumed, 90_000, "the resumed sleep").catch((e: unknown) => e);
   c("it fails on its unanswered reads once that end has passed, instead of waiting for the one it worked out", (out as { code?: string } | undefined)?.code === "L4026", String(out));
+  c("one that was extended before goes on waiting then", await Promise.race([extended, wait(100).then(() => "waiting")]) === "waiting");
   await away.close();
 }
 

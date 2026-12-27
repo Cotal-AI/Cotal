@@ -591,7 +591,13 @@ const A = await driver(RUN_A, TK_A);
   const kept: boolean[] = [];
   H.handler.sleep = async (req, ctx) => {
     const armed = Date.now() + parseDuration(req.duration);
-    kept.push(await pauses.arm(ctx.requestId, armed) === armed && await pauses.arm(ctx.requestId, armed + 60_000) === armed);
+    await pauses.arm(ctx.requestId, armed);
+    await pauses.arm(ctx.requestId, armed + 60_000);
+    kept.push(await pauses.readDeadline(ctx.requestId) === armed);
+    if (req.duration === "30s") {
+      await pauses.heartbeat(ctx.requestId, armed + 5_000);
+      kept.push(await pauses.readDeadline(ctx.requestId) === armed + 5_000);
+    }
     for (;;) {
       if (ctx.signal.cancelled) {
         await pauses.claim(ctx.requestId);
@@ -625,7 +631,7 @@ const A = await driver(RUN_A, TK_A);
   const out = await startRun(H.js, H.jsm, { space: S, endpoint: EP, runId, source, kv: H.kv, lease: lease(takeover, 1), handler: H.handler });
   c("the race completes through the checked cleanup path", observed && out.status === "completed", out.status);
   c("the typed pause host handles a real broker timer fire", fired > 0, fired);
-  c("arming a pause again answers the deadline it was first armed with", kept.length === 2 && kept.every(Boolean), kept);
+  c("a pause names the end it was first armed with, and a later one once it was extended", kept.length === 3 && kept.every(Boolean), kept);
   c("recording issued=true removes the cleanup authority", (await authority.cleanupEntries()).length === 0);
   const foreignPause = await pauses.arm("foreign-token", Date.now() + 30_000)
     .then(() => "allowed", (e) => e instanceof RunScopeDenied ? "denied" : short(e));

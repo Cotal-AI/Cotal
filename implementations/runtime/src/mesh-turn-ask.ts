@@ -100,10 +100,10 @@ export interface TurnAskDeps {
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn", label: string, signal: CancelSignal): Promise<ResolvedService>;
-  arm(ref: CheckpointRef, deadline: number): Promise<number>;
+  arm(ref: CheckpointRef, deadline: number): Promise<void>;
   expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined>;
   cancelTimer(ref: CheckpointRef): Promise<void>;
-  settle(ref: CheckpointRef, deadline: number, signal?: CancelSignal, relayed?: boolean): Promise<CheckpointSettleFact>;
+  settle(ref: CheckpointRef, signal?: CancelSignal, relayed?: boolean): Promise<CheckpointSettleFact>;
   /** Whether the broker is out of reach and `until` has not passed. */
   awayUntil(until: number): Promise<boolean>;
   presenceDeath(name: string, uid: string, watch: DeathWatch, decided: () => Promise<boolean>): Promise<"superseded" | "lapsed" | undefined>;
@@ -136,7 +136,7 @@ export class TurnAsk {
   private arm(ref: CheckpointRef, deadline: number) { return this.deps.arm(ref, deadline); }
   private expired(ref: CheckpointRef | undefined) { return this.deps.expired(ref); }
   private cancelTimer(ref: CheckpointRef) { return this.deps.cancelTimer(ref); }
-  private settle(ref: CheckpointRef, deadline: number, signal?: CancelSignal, relayed?: boolean) { return this.deps.settle(ref, deadline, signal, relayed); }
+  private settle(ref: CheckpointRef, signal?: CancelSignal, relayed?: boolean) { return this.deps.settle(ref, signal, relayed); }
   private presenceDeath(name: string, uid: string, watch: DeathWatch, decided: () => Promise<boolean>) { return this.deps.presenceDeath(name, uid, watch, decided); }
   private withdrawCancelledRelay(goalId: string, deadlineAt?: number) { return this.deps.withdrawCancelledRelay(goalId, deadlineAt); }
   private recordTurnGoal(handle: string, goalId: string): void { this.deps.recordTurnGoal(handle, goalId); }
@@ -502,7 +502,7 @@ export class TurnAsk {
         if (e instanceof PauseOverdue) throw expired();
         throw e;
       }
-      const settled = await this.settle(ref, deadlineAt, ctx.signal, true);
+      const settled = await this.settle(ref, ctx.signal, true);
       if (settled.settle === "expired") throw expired();
       const answer = settled.answerId === undefined
         ? undefined

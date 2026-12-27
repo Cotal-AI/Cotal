@@ -154,13 +154,13 @@ export function createRunEffectHost(
   const gate = createEffectGate(pause);
 
   const pauses: RunPauseHost = Object.freeze<RunPauseHost>({
-    async arm(token: string, deadline: number): Promise<number> {
-      const armed = await rawPauses.arm(token, deadline);
+    async arm(token: string, deadline: number): Promise<void> {
+      await rawPauses.arm(token, deadline);
       gate.markParked(token);
-      return armed;
     },
     heartbeat: (token: string, deadline: number) => gate.trackPauseWrite(token, () => rawPauses.heartbeat(token, deadline)),
     readSettle: (token: string) => rawPauses.readSettle(token),
+    readDeadline: (token: string) => rawPauses.readDeadline(token),
     pollSettle: (token: string) => rawPauses.pollSettle(token),
     readAnswer: (token: string) => gate.guardConsumeWrite(token, () => rawPauses.readAnswer(token)),
     takeFire: (token: string) => gate.guardConsumeWrite(token, () => rawPauses.takeFire(token)),

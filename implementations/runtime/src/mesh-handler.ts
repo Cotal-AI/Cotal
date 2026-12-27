@@ -645,9 +645,8 @@ export class MeshHandler {
     // window without rolling a heartbeat-advanced deadline back to the one this caller computed.
     // A request emitted from here would carry the caller's coordinates and could arm a stale
     // generation the writer would then have to be trusted to ignore.
-    let armed: number;
     try {
-      armed = await this.arm(ref, deadline);
+      await this.arm(ref, deadline);
     } catch (error) {
       // Only a relative sleep has finished when its authorized first arm finds no pause
       // and its duration has already elapsed. Existing pauses still settle on their facts.
@@ -656,7 +655,7 @@ export class MeshHandler {
       return null;
     }
 
-    await this.settle(ref, armed, ctx.signal);
+    await this.settle(ref, ctx.signal);
     return null;
   }
 
@@ -694,8 +693,7 @@ export class MeshHandler {
       endpoint: this.binding.endpoint,
       token: observeToken(ctx.requestId, req.attempt),
     };
-    const armed = await this.armUnlessDue(ref, wake, ctx.signal);
-    if (armed !== undefined) await this.settle(ref, armed, ctx.signal);
+    if (!(await this.armUnlessDue(ref, wake, ctx.signal))) await this.settle(ref, ctx.signal);
     // Re-read the clock rather than trusting the arithmetic: the pause may have been settled by a
     // heartbeat-advanced deadline or by this host being away, and what decides whether there is
     // still time is where the clock actually is now.
@@ -755,10 +753,9 @@ export class MeshHandler {
     // step with nothing armed behind it, instead of leaving a timer to fire into a failed step.
     if (ctx.attempt > 0 && req.to !== undefined) await this.relayEscalation(req, ctx, ref.token, deadline);
 
-    const armed = await this.armUnlessDue(ref, deadline, ctx.signal);
-    if (armed === undefined) return { outcome: "expired", at: this.now() };
+    if (await this.armUnlessDue(ref, deadline, ctx.signal)) return { outcome: "expired", at: this.now() };
 
-    const settled = await this.settle(ref, armed, ctx.signal, true);
+    const settled = await this.settle(ref, ctx.signal, true);
     if (settled.settle === "expired") return { outcome: "expired", at: settled.ts };
     // The settle NAMES its answer, and the record is read under that name rather than by looking
     // for "the answer to this token": two resolvers can have filed answers and only one of them
@@ -839,8 +836,8 @@ export class MeshHandler {
     const outer = timers.outer === undefined ? undefined : { endpoint: this.binding.endpoint, token: timers.outer };
     // A deadline that passed before its pause was minted has nothing to settle. It ends the wait in
     // the loop, once the channel is open under the run's read admission and after cancellation.
-    const primaryDue = primary !== undefined && await this.armUnlessDue(primary, idleFor !== undefined ? this.now() + idleFor : timeoutAt!, ctx.signal) === undefined;
-    const outerDue = outer !== undefined && await this.armUnlessDue(outer, timeoutAt!, ctx.signal) === undefined;
+    const primaryDue = primary !== undefined && await this.armUnlessDue(primary, idleFor !== undefined ? this.now() + idleFor : timeoutAt!, ctx.signal);
+    const outerDue = outer !== undefined && await this.armUnlessDue(outer, timeoutAt!, ctx.signal);
     const timedOut = outer !== undefined ? outerDue : idleFor === undefined && primaryDue;
 
     const durable = waitConsumerName(ctx.requestId);
@@ -1181,13 +1178,13 @@ export class MeshHandler {
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),
   });
 
-  private async arm(ref: CheckpointRef, deadline: number): Promise<number> { return this.pauseTimers.arm(ref, deadline); }
-  private async armUnlessDue(ref: CheckpointRef, deadline: number, signal: CancelSignal): Promise<number | undefined> { return this.pauseTimers.armUnlessDue(ref, deadline, signal); }
+  private async arm(ref: CheckpointRef, deadline: number): Promise<void> { return this.pauseTimers.arm(ref, deadline); }
+  private async armUnlessDue(ref: CheckpointRef, deadline: number, signal: CancelSignal): Promise<boolean> { return this.pauseTimers.armUnlessDue(ref, deadline, signal); }
   private async push(ref: CheckpointRef, deadline: number): Promise<void> { return this.pauseTimers.push(ref, deadline); }
   private async expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined> { return this.pauseTimers.expired(ref); }
   private async cancelTimer(ref: CheckpointRef): Promise<void> { return this.pauseTimers.cancelTimer(ref); }
   private async messageAt(seq: number, requestId: string): Promise<unknown> { return this.pauseTimers.messageAt(seq, requestId); }
-  private async settle(ref: CheckpointRef, deadline: number, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> { return this.pauseTimers.settle(ref, deadline, signal, relayed); }
+  private async settle(ref: CheckpointRef, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> { return this.pauseTimers.settle(ref, signal, relayed); }
   private async awayUntil(until: number): Promise<boolean> { return this.now() < until && await brokerAway(this.nc); }
 
   /** The relay and presence watch own no handler state: each input, the handler's own members
@@ -1235,7 +1232,7 @@ export class MeshHandler {
     arm: (ref, deadline) => this.arm(ref, deadline),
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
-    settle: (ref, deadline, signal, relayed) => this.settle(ref, deadline, signal, relayed),
+    settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
     awayUntil: (until) => this.awayUntil(until),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
     relayToSeat: (...args) => this.relayToSeat(...args),
