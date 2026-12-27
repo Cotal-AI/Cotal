@@ -19,8 +19,13 @@ to see the agent's mesh status, with the same `--space` and `--server` options i
 cotal ps [--json | --plain] [--on <instance>] [--wide] [--slots] [--space <s>]
 cotal stop <name> [--force] [--on <instance>] [--space <s>]
 cotal stop --self [--force]
+cotal sleep <name> [--now] [--on <instance>] [--space <s>]
+cotal wake <name> [--on <instance>] [--space <s>]
 cotal attach [<name>] [--on <instance>] [--no-reconnect] [--space <s>]
 ```
+
+[`sleep` and `wake`](cli-agents.mdx#sleep-and-wake) use the same target selectors as `stop` and
+can select a sleeping agent. Sleep keeps the lifecycle for wake. `stop` ends the lifecycle.
 
 | Flag | Default | Meaning |
 |---|---|---|

@@ -72,7 +72,7 @@ registry.provide({ provides: commands("run", "r"), load: async () => {
 // provider. Its refusals say which daemons the space has, so it also needs the process rows of all
 // three daemon packages, which import the module that runs a daemon only when it runs. `runCli` completes
 // the surface before it overlays an extension's command whose name a built-in may hold.
-const repeated = ["who", "ps", "send", "history", "h", "whoami", "stop", "input", "status", "s"];
+const repeated = ["who", "ps", "send", "history", "h", "whoami", "stop", "sleep", "wake", "input", "status", "s"];
 registry.provide({ provides: commands(...repeated), load: async () => {
   await import("@cotal-ai/cli/repeated");
   await import("@cotal-ai/manager/service-adapter");

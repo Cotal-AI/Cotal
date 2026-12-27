@@ -194,6 +194,8 @@ setInterval(() => {}, 1000);
       await until(() => gone(rec.childPid), 10_000),
       { child: state(rec.childPid) },
     );
+    const ending = seat.readRecordedSeatExit(root, rec.id);
+    check("O1 the child's recorded end is not one that somebody asked for", ending !== undefined && ending.requested === undefined, ending);
     const orphanRecord = join(root, rec.id, "record.json");
     const orphanSettled = !existsSync(rec.socket) && existsSync(orphanRecord);
     const orphanReaped = orphanSettled ? await reapSeat(root, rec.id) : undefined;

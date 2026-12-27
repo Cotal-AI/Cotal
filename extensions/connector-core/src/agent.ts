@@ -647,7 +647,7 @@ export class MeshAgent extends EventEmitter {
       showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
       policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
       mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
-      onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(),
+      onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(), asleep: () => this.quiesced, watchChanges: (changing) => { this.turns.ownerChanging = changing; },
       onOptionPendingChanged: (pending) => this.emit("option-pending", pending),
     };
   }
@@ -1459,7 +1459,7 @@ export class MeshAgent extends EventEmitter {
   async participateInTurns(): Promise<NativeTurnParticipationLease> { return this.turns.participateInTurns(); }
   nativeTurnParticipationExpiresAt(): number | undefined { return this.turns.nativeTurnParticipationExpiresAt(); }
   activeTurnCount(): number { return this.turns.activeTurnCount(); }
-  /** Why a quiesce must be refused right now: a held workflow turn or a turn pull in flight. */
+  /** Why a quiesce must be refused right now: a held workflow turn, a turn pull or an owner's change in flight. */
   quiesceTurnRefusalReason(): string | undefined { return this.turns.quiesceRefusalReason(); }
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }

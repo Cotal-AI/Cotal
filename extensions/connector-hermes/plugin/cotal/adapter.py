@@ -29,8 +29,7 @@ from gateway.platforms.base import (
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
 
-from . import approvals, clarify, hooks, journal, mcp_control, model_switch, models, native, replies, session_controls, streams
-from . import skills
+from . import approvals, clarify, hooks, journal, mcp_control, model_switch, models, native, replies, session_controls, skills, sleep_check, streams
 from .bridge_client import get_client
 from .commands import operator_commands
 from .permissions import widening_turn
@@ -382,7 +381,7 @@ class CotalAdapter(BasePlatformAdapter):
         source = self._operator_source()
         fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
         if fork and not self._operator_resumed:
-            seed_chat(getattr(self, "_session_store", None), source, fork)
+            self._seed_chat(source, fork)
         event = MessageEvent(
             text=text,
             message_type=MessageType.PHOTO if paths else MessageType.TEXT,
@@ -421,12 +420,22 @@ class CotalAdapter(BasePlatformAdapter):
             work = lambda: self._session_request(frame)  # noqa: E731
         elif frame.get("t") in ("skills_apply", "skills_list"):
             work = lambda: self._skill_request(str(frame["t"]))  # noqa: E731
+        elif frame.get("t") == "sleep_check":
+            work = self._sleep_check
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
             return
         fut = asyncio.run_coroutine_threadsafe(work(), loop)
         fut.add_done_callback(lambda f: self._client.answer(request_id, *_outcome(f)))
+
+    async def _sleep_check(self) -> dict:
+        return sleep_check.gateway_idle(self)
+
+    def _seed_chat(self, source: Any, fork: str) -> None:
+        seed_chat(getattr(self, "_session_store", None), source, fork,
+                  preserve_existing=os.environ.get("COTAL_HERMES_EXACT_PROFILE") == "1",
+                  key=self._session_key(source))
 
     async def _interrupt(self) -> dict:
         """Stop every session that has a Cotal message in progress with the gateway's own ``/stop``,
@@ -522,7 +531,7 @@ class CotalAdapter(BasePlatformAdapter):
                 raise native.NativeRefused("failed-precondition", "Hermes does not authorize the operator chat")
             fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
             if fork and not self._operator_resumed:
-                seed_chat(getattr(self, "_session_store", None), source, fork)
+                self._seed_chat(source, fork)
             before = native.current_session(runner, source)
             result = await session_controls.run(runner, source, frame)
             after = native.current_session(runner, source)
@@ -668,7 +677,7 @@ class CotalAdapter(BasePlatformAdapter):
         # check and the switch inside seed_chat, so a second message for the same chat sees it done.
         fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
         if fork:
-            seed_chat(getattr(self, "_session_store", None), source, fork)
+            self._seed_chat(source, fork)
             self._prepare_skill_prompts()
         await self.handle_message(event)
 

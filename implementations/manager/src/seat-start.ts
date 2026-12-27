@@ -20,7 +20,8 @@ import { enrolledAcl } from "./remote-authority.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, reportHeldSeatRecord, supervisePolicy } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
-import { watchConnectorHolder } from "./seat-custody.js";
+import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
+import { reopensStoppedRun, watchConnectorHolder } from "./seat-custody.js";
 import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readChannelMode } from "./plugin-channel-mode.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
@@ -149,6 +150,31 @@ export class SeatStart {
       return `${managed.name} joined, but its exact host session could not be bound for supervised recovery: ${rejectionText(error)}`;
     }
   }
+
+  private async recordReadySeat(
+    managed: ManagedAgent, connector: ExecutionConnector, exact: boolean, reopenSession: string | undefined, hooks?: SpawnHooks,
+  ): Promise<ControlReply | undefined> {
+    if (managed.restart) {
+      const unbound = await this.armSpawnedSeat(managed, connector, exact, reopenSession, managed.launch.cwd);
+      if (unbound !== undefined) {
+        this.stopAndTrack(managed, "session-bind-failed");
+        await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: unbound } });
+        return { ok: false, error: unbound };
+      }
+    }
+    if (managed.restart?.policy) {
+      try {
+        this.seatCustody.recordSeat(managed);
+      } catch (error) {
+        if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+        else return await this.failSuperviseRecord(managed, error, hooks);
+      }
+    } else {
+      this.seatCustody.refreshSeatRecord(managed);
+    }
+    return undefined;
+  }
+
   private awaitReadiness(...args: Parameters<Manager["awaitReadiness"]>): ReturnType<Manager["awaitReadiness"]> { return this.deps.awaitReadiness(...args); }
   private awaitStartupOutcome(...args: Parameters<Manager["awaitStartupOutcome"]>): ReturnType<Manager["awaitStartupOutcome"]> { return this.deps.awaitStartupOutcome(...args); }
   private capabilityRefusal(...args: Parameters<Manager["capabilityRefusal"]>): ReturnType<Manager["capabilityRefusal"]> { return this.deps.capabilityRefusal(...args); }
@@ -826,6 +852,9 @@ export class SeatStart {
     // took it. A write that failed sets nothing, so the finally never removes a file it did not make.
     let snapshotUid: string | undefined;
     let skillStoreUid: string | undefined;
+    // The start record of a run that no live seat took yet.
+    let unplaced: { name: string; lifecycleUid: string } | undefined;
+    let buildingLaunch = false;
     // Taken right before the try so its finally is the only release; a refusal belongs above the
     // allocation, where there is no name to give back.
     hooks?.onEffect?.();
@@ -1119,8 +1148,8 @@ export class SeatStart {
       };
       // A delegated seat gets no local launch at all: no launch-material file, control token or
       // manager path is produced for it, only the handoff its runtime writes into the child.
-      let spec: LaunchSpec | undefined;
-      let handle: AgentHandle;
+      let spec: ScopedLaunchSpec | undefined;
+      let handle: AgentHandle | undefined;
       if (runtime.spawnDelegated) {
         const handoff = this.userProvision.composeManagedHandoff(enrolled!.material, enrolled!.actorToken);
         if (this.delegatedLaunched.has(lifecycleUid))
@@ -1142,18 +1171,15 @@ export class SeatStart {
         const consent = decideLaunchConsent(launchOpts);
         launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
+        buildingLaunch = true;
         spec = await connector.buildLaunch(launchOpts);
+        buildingLaunch = false;
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
-        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
       }
-      if (onceTask && !handle.waitForExit)
-        throw new Error(`once: runtime "${handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
-      const launchedAt = Date.now();
-      hooks?.onLaunched?.(); // The "launched" progress edge (process spawned, pre-presence)
       const controlPath = this.retainControlRecord(name, lifecycleUid, spec?.control, provisioned);
-      const managed: ManagedAgent = {
+      const starting: Omit<ManagedAgent, "handle"> = {
         name,
         role,
         agent,
@@ -1169,7 +1195,6 @@ export class SeatStart {
         spawner: spawner ?? this.ep.ref().id,
         authorityParent: userLaunch && spawner && parsePrincipalKey(spawner) ? spawner : undefined,
         startedAt: Date.now(),
-        handle,
         control: spec?.control,
         ...(spec ? {} : { handedOff: true as const }),
         launch: {
@@ -1230,6 +1255,17 @@ export class SeatStart {
             }
           : {}),
       };
+      if (starting.restart?.sessionStatePath && reopensStoppedRun(this.config, this.state, connector, runtime)) starting.keepAfterHostRestart = true;
+      if (spec) {
+        spec[beforeWorkScopeLaunch] = (reference, pid) => { unplaced = { name, lifecycleUid }; this.seatCustody.recordStartingWork(starting, reference, pid); };
+        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
+      }
+      const managed: ManagedAgent = { ...starting, handle: handle! };
+      if (onceTask && !managed.handle.waitForExit)
+        throw new Error(`once: runtime "${managed.handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
+      const launchedAt = Date.now();
+      managed.startedAt = launchedAt;
+      hooks?.onLaunched?.();
       // The DURABLE slot takes the `active` phase before the in-memory row takes the
       // name — a crash between the two leaves an active-but-unadopted slot the boot sweep
       // terminalizes (never an untracked orphan). Static auth only; a failed CAS fails the spawn
@@ -1241,10 +1277,12 @@ export class SeatStart {
             throw new Error(`the static slot for "${name}" is ${slot === undefined ? "absent" : `${slot.row.phase} at uid ${slot.row.lifecycleUid}`}, not this spawn's provisioning intent; refusing to take the slot`);
           // The custody reference rides the SAME CAS as activation: a crash after this write leaves
           // an active slot a successor can reap by reference, never a live seat nobody addresses.
-          await casStaticSlot(t, { ...slot.row, phase: "active", ...(handle.reference ? { runtime: handle.reference } : {}) }, slot.revision);
+          await casStaticSlot(t, { ...slot.row, phase: "active", ...(managed.handle.reference ? { runtime: managed.handle.reference } : {}) }, slot.revision);
         });
       }
       this.place(name, managed);
+      unplaced = undefined;
+      if (managed.handle.workReference) this.seatCustody.refreshSeatRecord(managed);
       if (managed.once) this.watchOnceExit(managed);
       // The live slot now owns teardown — freeSlot deprovisions this identity on exit — so the
       // orphan-rollback in `finally` no longer applies to it.
@@ -1325,25 +1363,8 @@ export class SeatStart {
           return { ok: false, error: refused };
         }
       }
-      if (managed.restart) {
-        const unbound = await this.armSpawnedSeat(managed, connector, exact, reopenSession, cwd);
-        if (unbound !== undefined) {
-          this.stopAndTrack(managed, "session-bind-failed");
-          await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: unbound } });
-          return { ok: false, error: unbound };
-        }
-        if (managed.restart.policy) {
-          try {
-            this.seatCustody.recordSeat(managed);
-          } catch (error) {
-            if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
-            else return await this.failSuperviseRecord(managed, error, hooks);
-          }
-        }
-      }
-      // An unsupervised seat a successor could adopt keeps a record too; one that cannot be written
-      // costs only that adoption, so the spawn stands and the line says so.
-      if (!managed.restart?.policy) this.seatCustody.refreshSeatRecord(managed);
+      const recordRefusal = await this.recordReadySeat(managed, connector, exact, reopenSession, hooks);
+      if (recordRefusal) return recordRefusal;
       this.watchExit(managed);
       // Reply with the id the slot actually carries (user-mode: the owner.actor principal —
       // presence, ps, and the manifest ownership ledger all key on it; the throwaway static nkey
@@ -1356,7 +1377,7 @@ export class SeatStart {
       // "no role", so dropping the key preserves the reply (surfaced by readiness:live).
       // A host that granted other channels than this spawn asked for: the receipt carries both.
       const acl = enrolled ? enrolledAcl({ allowSubscribe, allowPublish }, enrolled.material) : undefined;
-      const okData = { name, agent, id: managed.id, mode: handle.kind, streamsTerminal: handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
+      const okData = { name, agent, id: managed.id, mode: managed.handle.kind, streamsTerminal: managed.handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
       // The task is served once the succeeded terminal is written, so a served task always has it
       // and a successor reads it as the readiness verdict. Every failure arm above ran before it. A
       // terminal this call did not commit never served the task: the seat is stopped, which cancels it.
@@ -1374,7 +1395,9 @@ export class SeatStart {
       // any value, and an envelope's `message` is only typed as a string, so the refusal text always
       // comes from rejectionText; telling an envelope apart is guarded because a thrown Proxy can
       // throw from `instanceof` or from its own fields.
-      const error = goneAppCopy(harness.appCopy) + rejectionText(e);
+      let error = goneAppCopy(harness.appCopy) + rejectionText(e);
+      if (buildingLaunch && agent === "hermes" && reopenSession !== undefined)
+        error += ` (if the saved conversation is missing, remove ${join(this.config.workspaceRoot, ".cotal", "continuity", `${name}.json`)} to start a new session)`;
       try {
         if (e instanceof EpEnvelopeError)
           return controlReplyFromThrown(e, error);
@@ -1382,6 +1405,7 @@ export class SeatStart {
       return { ok: false, error };
     } finally {
       this.namesCapacity.release(name);
+      if (unplaced) this.seatCustody.dropSeatRecord(unplaced);
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
       const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid);

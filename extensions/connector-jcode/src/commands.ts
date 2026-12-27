@@ -103,6 +103,7 @@ export type JcodeCommandHost = Pick<
   | "sessionId"
   | "turnActive"
   | "driving"
+  | "isQuiesced"
   | "reconnecting"
   | "tokenUsage"
   | "provider"

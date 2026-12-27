@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,7 @@ import { findWindowsUv } from "./binary.js";
 import { HERMES_PROVIDER_KEYS, listHermesModels } from "./models.js";
 import { hermesSourceHome, listHermesSavedSessions } from "./saved-sessions.js";
 import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef } from "./seat-home.js";
+import { profileLaunch, supportsHermesProfile } from "./profile-session.js";
 
 // Part of the package's public exports, through index.ts.
 export { HERMES_PROVIDER_KEYS };
@@ -89,6 +90,9 @@ export const hermesConnector: Connector = {
   setup: { kind: "connector-setup", name: "hermes" },
   supportsFreshStart: true,
   supportsResume: true,
+  get supportsSessionContinuation() { return supportsHermesProfile(); },
+  get supportsSessionReopen() { return supportsHermesProfile(); },
+  get supportsSleep() { return supportsHermesProfile(); },
   sessions: { list: listHermesSavedSessions },
   // A running seat exports its operator session to the Manager's live fork (src/fork-source.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
@@ -123,9 +127,9 @@ export const hermesConnector: Connector = {
   // checks it against the efforts the installed Hermes takes (launchEffort in src/launch.ts).
   supportsModelVariant: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
+    const profile = profileLaunch(opts);
     const unavailable = hermesLaunchUnavailable(opts);
     if (unavailable) throw new Error(unavailable);
-    if (opts.continueSession) throw new Error("the Hermes connector does not support exact-session continuation");
     checkResumeSource(opts);
     const liveSource = opts.resumeSource?.snapshot
       ? approvedHermesSnapshot(opts.resumeSource.snapshot, opts.resumeSource.revision, opts.cwd!, opts.resume!)
@@ -168,8 +172,9 @@ export const hermesConnector: Connector = {
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts), ...skillsEnv(opts.skills),
+      ...profile?.env,
     };
-    if (prompt) env.COTAL_HERMES_PROMPT = prompt;
+    if (prompt && opts.continueSession === undefined && opts.reopenSession === undefined) env.COTAL_HERMES_PROMPT = prompt;
     const uv = process.platform === "win32" ? findWindowsUv() : opts.resolvedBinaries?.uv;
     if (uv) env.COTAL_HERMES_UV_BIN = uv;
     // Adopt-home is a machine-wide operator decision ("put MY Hermes on the mesh"), not a
@@ -204,7 +209,7 @@ export const hermesConnector: Connector = {
     if (adoptHome) env.COTAL_HERMES_ADOPT_HOME = adoptHome;
     // The fork's provenance is the seat's own record of it, which the launcher writes into the seat's
     // profile when it forks. The launcher refuses a profile that is not where this names it.
-    const resumeRecordPath = opts.resume !== undefined ? join(hermesSeatHome(opts.space, opts.name).home, HERMES_FORK_RECORD) : undefined;
+    const resumeRecordPath = opts.resume !== undefined ? join((profile ?? hermesSeatHome(opts.space, opts.name)).home, HERMES_FORK_RECORD) : undefined;
     const resumeRecordSource = opts.resumeSource ? `hfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (opts.resume !== undefined) {
       env.COTAL_HERMES_RESUME = opts.resume;
@@ -246,7 +251,7 @@ export const hermesConnector: Connector = {
         });
       }
       const seat = hermesSeatHome(opts.space, opts.name);
-      if (!adoptHome && !opts.resume && (process.platform === "win32" || !existsSync(join(seat.home, HERMES_FORK_RECORD)))) {
+      if (!profile && !adoptHome && !opts.resume) {
         const root = mkdtempSync(join(tmpdir(), "cotal-hermes-"));
         artifacts.push(root);
         env.COTAL_HERMES_SEAT_HOME = join(root, "profiles", basename(seat.home));
@@ -261,6 +266,7 @@ export const hermesConnector: Connector = {
       env,
       // The Manager reads a live fork source through it (src/fork-source.ts).
       control,
+      ...(profile && { sessionStatePath: profile.sessionStatePath }),
       ...(resumeRecordPath ? { resumeRecordPath } : {}),
       ...(resumeRecordSource ? { resumeRecordSource } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),

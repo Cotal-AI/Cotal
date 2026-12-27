@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 67 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 68 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -268,8 +268,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 67 under manager.sessions.read",
-    managerClusterDocument().revision === 67 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 68 under manager.sessions.read",
+    managerClusterDocument().revision === 68 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -532,19 +532,17 @@ try {
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
   cell("old clients: only the preservation and run-status inputs and the status, ps, inspect, run-status and show-persona outputs change, and new commands are additive",
-    drifted.length === 0 && added.join(",") === "agent-apps,harness-sessions,set-limits", { drifted, added });
-  // Shipped revision 66, identical in published 0.224.7 and main a3c8c21f. These pins are the
-  // compatibility boundary revision 67 advances, not this branch's interim unshipped @66 document.
-  const shippedR66 = {
-    ps: "sha256:d5d9fbb35faf16c8f4ff7992dcf7d30bd6b25cd44c41f46985cde237279699b4",
-    inspect: "sha256:a3cda221ec4afbdf90578b619232bd5c4ab4af2872a12df1ad8cd7ef58ab0aa2",
+    drifted.length === 0 && added.join(",") === "agent-apps,harness-sessions,set-limits,sleep,wake", { drifted, added });
+  const shippedR67 = {
+    ps: "sha256:a21067b1c73eeb5993406580b6c63dfdaec322cec194f673dfc6ed32e3454fe1",
+    inspect: "sha256:c8b1d108756dd6072ded85a86cfa3a77758bf828ceef65b63e8d27cbf90aa153",
   } as const;
-  const ps67 = current.get("ps")?.outputDigest;
-  const inspect67 = current.get("inspect")?.outputDigest;
-  cell("revision 67 changes the closed ps and inspect row outputs from shipped revision 66",
-    managerClusterDocument().revision === 67 && typeof ps67 === "string" && typeof inspect67 === "string" &&
-      ps67 !== shippedR66.ps && inspect67 !== shippedR66.inspect,
-    { revision: managerClusterDocument().revision, shippedR66, current: { ps: ps67, inspect: inspect67 } });
+  const ps68 = current.get("ps")?.outputDigest;
+  const inspect68 = current.get("inspect")?.outputDigest;
+  cell("revision 68 changes the closed ps and inspect row outputs from revision 67",
+    managerClusterDocument().revision === 68 && typeof ps68 === "string" && typeof inspect68 === "string" &&
+      ps68 !== shippedR67.ps && inspect68 !== shippedR67.inspect,
+    { revision: managerClusterDocument().revision, shippedR67, current: { ps: ps68, inspect: inspect68 } });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });

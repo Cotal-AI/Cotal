@@ -17,6 +17,7 @@
  *
  * Run: pnpm smoke:manager-claude-sleep-wake
  */
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -128,6 +129,20 @@ try {
   await peer.unicastAttributed(seatRow()!.card.id, "WARMUP_BEFORE_SLEEP");
   await until(() => logEntries().some((e) => e.hook === "UserPromptSubmit" && e.reply?.includes("WARMUP_BEFORE_SLEEP")), 20_000);
   await until(() => seatRow()?.status === "idle", 15_000);
+
+  assert.ok(pinned);
+  const statePath = manager["agents"].get("dozer")?.restart?.sessionStatePath;
+  assert.ok(statePath);
+  const savedState = readFileSync(statePath, "utf8");
+  const otherSession = randomUUID();
+  try {
+    writeFileSync(statePath, JSON.stringify({ version: 1, status: "running", sessionId: otherSession }));
+    const refused = await manager.sleep("dozer", undefined, { now: true });
+    const text = refused.error ?? "";
+    check("a drifted session refuses Stop and keep without disclosing either conversation ID",
+      !refused.ok && text.includes("has moved to another conversation") && !text.includes(pinned) &&
+      !text.includes(otherSession) && manager["agents"].get("dozer")?.handle.status() === "running", refused);
+  } finally { writeFileSync(statePath, savedState); }
 
   const slept = await manager.sleep("dozer");
   const sleptData = slept.data as { sessionId?: string; lifecycleUid?: string } | undefined;
@@ -255,7 +270,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 12;
+const EXPECTED_CHECKS = 13;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

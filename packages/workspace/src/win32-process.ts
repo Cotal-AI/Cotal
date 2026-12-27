@@ -14,6 +14,10 @@ export interface Win32ProcessPin { readonly token: string; exited(): boolean; cl
 /** One retained member of the subtree captured at stop time, not historical custody. */
 export interface Win32TreePin extends Win32ProcessPin { readonly pid: number; terminate(): void }
 
+export interface Win32WorkHolder { pid: bigint; token: bigint; handle: bigint }
+export interface Win32WorkJobCounts { active: number; assigned: number; listed: number }
+export interface Win32WorkJobPin { counts(): Win32WorkJobCounts; terminate(): void; close(): void }
+
 /** The shipped Windows binding. `launch` starts one process inside a new job that kills every
  *  member when its last handle closes and allows no breakaway; the job and the launched process
  *  stay held until this process exits, so a process launches at most once. */
@@ -31,6 +35,14 @@ export interface Win32ProcessBinding {
   systemId(): { id: string; source: number };
   /** OS-loader boot sequence, independent of wall-clock changes. Unknown readers throw. */
   bootId(): number;
+  createWorkJob(name: string, userSid: string): bigint;
+  joinWorkJob(name: string, keeper: Win32WorkHolder): bigint;
+  openWorkJob(name: string, keeper: Win32WorkHolder, launcher: Win32WorkHolder): Win32WorkJobPin;
+  ownedWorkJobCounts(): Win32WorkJobCounts;
+  runWorkCommand(application: string, commandLine: string, cwd: string, environment: string): number;
+  exitWorkLauncher(code: number): never;
+  workParentPid(): number;
+  publishWorkRecord(source: string, dest: string): boolean;
   /** Exact retained-job accounting and complete native process-list counts. */
   accounting(): { active: number; assigned: number; count: number };
   /** Terminate this job and release root references, then require accounting/list zero by deadline. */
