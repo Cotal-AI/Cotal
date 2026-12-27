@@ -724,6 +724,7 @@ function admittedStartChain(dir: string, row: ManagedGrantInput): StartEntry[] |
 
 function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnabled: boolean, originalDelegation?: ManagedParentEdge): ActorRow {
   assertRowInputs(row);
+  if (row.scope.includes("agent-skills")) throw new Error("The agent-skills scope is only for a signed-in person.");
   assertNotChatAlias(dir, row.owner, row.actor, "grantManagedActor");
   if (!/^[0-9a-f]{64}$/.test(row.tokenHash))
     throw new Error("grantManagedActor: tokenHash must be a sha256 hex digest");

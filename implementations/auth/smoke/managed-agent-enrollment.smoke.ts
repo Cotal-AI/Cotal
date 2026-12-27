@@ -305,6 +305,7 @@ try {
       prepareManagedAgentRetirement: hostArm("prepare-retirement"),
       scanManagerGoalIndex: wrongArm as never,
       authorizeManagerAdmin: wrongArm as never,
+      authorizeManagerSkills: wrongArm,
       admitManagerRun: wrongArm as never,
       issueManagerRunAttempt: wrongArm as never,
     };

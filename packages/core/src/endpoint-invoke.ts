@@ -26,6 +26,7 @@ import { contractStoreContext, fetchContractClosure, contractRefToHex, contractA
 import { parseClusterDocument, type ClusterCommand, type ClusterDocument } from "./endpoint-cluster.js";
 import { epScatterService, type EpAttributedReply, type EpScatterResult, type EpInstanceLiveness } from "./endpoint-verbs.js";
 import { assertCommandToken, type EpCaller } from "./endpoint-subjects.js";
+import { MANAGER_SKILL_COMMANDS } from "./endpoint-grants.js";
 import { BIND_SPLIT_REISSUES, type ResolvedCommand, type ResolvedService, dec, describeEndpoint as describeDirect, invokeCommand } from "./endpoint-caller.js";
 import { discoverEndpoint, type EndpointDiscovery, type EndpointDiscoveryOptions } from "./endpoint-discovery.js";
 import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_COMMAND } from "./registry-contract.js";
@@ -272,6 +273,8 @@ async function resolveDescription(
   for (const command of requested) {
     if (visible.has(command)) continue;
     if (optional.has(command)) { requested.delete(command); continue; }
+    if (endpoint === "manager" && projectedCalls === undefined && (MANAGER_SKILL_COMMANDS as readonly string[]).includes(command))
+      throw new EpEnvelopeError("unimplemented", "Use the skill selection and library commands on this computer.", undefined, "not-executed");
     throw new EpEnvelopeError("not-found", `command "${command}" is not in ${endpoint}'s visible surface; describe lists ${[...visible].sort().join(", ") || "(none)"}`);
   }
   // The store reads dominate a resolve's wall time and are all caller->broker round-trips, so they

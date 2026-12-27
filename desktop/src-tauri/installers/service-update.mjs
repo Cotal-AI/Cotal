@@ -68,8 +68,9 @@ async function load() {
   lastStep = 'load';
   process.argv = [process.execPath, join(root, 'runtime', 'dist', 'cotal.js')];
   process.execArgv = [];
-  const get = name => import(pathToFileURL(join(root, 'runtime', 'dist', 'daemon', `${name}.js`)).href);
-  const [endpoint, client, lifetime] = await Promise.all(['endpoint', 'client', 'lifetime'].map(get));
+  // Written out, because the build of the app keeps only the modules it finds by name.
+  const get = name => import(pathToFileURL(join(root, 'runtime', 'dist', 'daemon', name)).href);
+  const [endpoint, client, lifetime] = await Promise.all(['endpoint.js', 'client.js', 'lifetime.js'].map(get));
   return modules = { endpoint, client, lifetime, paths: endpoint.daemonPaths() };
 }
 // This helper talks to the installed runtime, which may predate reply correlation.

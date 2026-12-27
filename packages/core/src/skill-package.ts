@@ -156,6 +156,7 @@ function readTexts(files: PackageFiles, problems: Problems): Map<string, string>
     try {
       const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
       if (decoded.includes("\0")) problems.add(path, "it is not a text file");
+      else if (/^#!\s*\S/.test(decoded)) problems.add(path, "an interpreter script is not accepted");
       else texts.set(path, decoded);
     } catch { problems.add(path, "it is not UTF-8 text"); }
   }
@@ -173,6 +174,18 @@ function readJson(texts: Map<string, string>, path: string, problems: Problems):
   return object;
 }
 
+function configuresTools(value: unknown): boolean {
+  const pending = [value];
+  for (const entry of pending) {
+    if (!entry || typeof entry !== "object") continue;
+    for (const [key, child] of Object.entries(entry)) {
+      if (/^(?:allowedtools|hooks|mcpservers|scripts|lspservers)$/i.test(key.replace(/[-_]/g, ""))) return true;
+      if (child && typeof child === "object") pending.push(child);
+    }
+  }
+  return false;
+}
+
 function readManifest(texts: Map<string, string>, problems: Problems): Pick<SkillPackage, "name" | "version" | "description" | "displayName" | "keywords" | "replaces"> | undefined {
   if (!texts.has("plugin.json")) { problems.add("plugin.json", "it is missing"); return undefined; }
   const manifest = readJson(texts, "plugin.json", problems);
@@ -187,6 +200,7 @@ function readManifest(texts: Map<string, string>, problems: Problems): Pick<Skil
   const bad = problems.list.length;
   for (const key of Object.keys(manifest)) if (!MANIFEST_KEYS.has(key)) problems.add("plugin.json", `${JSON.stringify(key)} is not accepted`);
   if (!extensions || (block !== undefined && !record(block))) problems.add("plugin.json", `"extensions" must be a JSON object, and so must ${JSON.stringify(OPERATING_MODEL_DIR)} in it`);
+  if (configuresTools(extensions)) problems.add("plugin.json", "extensions may not configure tools, hooks or scripts");
   if (own.operatingModel !== undefined && own.operatingModel !== `${OPERATING_MODEL_DIR}/operating-model.json`) problems.add("plugin.json", `"operatingModel" must be ${OPERATING_MODEL_DIR}/operating-model.json`);
   if (typeof $schema !== "string" || !/^https:\/\/agent-plugins\.org\/schemas\/1\.\d+\.\d+\/plugin\.schema\.json$/.test($schema))
     problems.add("plugin.json", "\"$schema\" must name an Agent Plugins 1.x plugin schema");

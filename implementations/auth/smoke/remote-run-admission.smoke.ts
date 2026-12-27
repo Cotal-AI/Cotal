@@ -223,6 +223,7 @@ try {
     prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement,
     scanManagerGoalIndex: plane.scanManagerGoalIndex,
     authorizeManagerAdmin: plane.authorizeManagerAdmin,
+    authorizeManagerSkills: plane.authorizeManagerSkills,
     admitManagerRun: plane.admitManagerRun,
     issueManagerRunAttempt: plane.issueManagerRunAttempt,
     secrets: new Map() as never,

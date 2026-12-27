@@ -549,7 +549,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     }
     await turnEnd;
     await idleGate.released(); // the boundary an abandoned prompt let out is written before a next one is posted
-    if (skills) await skills.settle();
+    if (skills) await skills.settleBeforeTurn();
     if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return; // rechecked after the await, same reason as plugin.ts's `drive`
     // Asked before any take or command: a take recorded here would close its sender's cancellation
     // window while the prompt waits for the deferred end. A held drive takes nothing and runs again once
@@ -787,7 +787,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       if ((reattaching && !createdSession) || (sessionID && e.sessionID !== sessionID)) return;
       activeNativeHooks++;
       try {
-        if (skills && !controller.signal.aborted) await skills.settle();
+        if (skills && !controller.signal.aborted) await skills.settleBeforeTurn();
         // A session steer goes in as the owner sent it, so `changed` reports only what other hooks did.
         if (promptHookPassThrough(sessionSteerPassThrough, e.messageID, controller.signal.aborted || quiescing || agent.quiesced)) return;
         await carryIntoNativePrompt({ turnEnd: () => turnEnd, batch, agent, idleGate, drive }, e.prompt);
