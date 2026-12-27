@@ -83,6 +83,7 @@ import { PauseOverdue } from "./run-pause-host.js";
 import { loopLag, type LoopLagObserver } from "./host-starvation.js";
 import { observeToken, pauseTokens, waitTimeoutToken, waitTimers } from "./pause-tokens.js";
 import { delay } from "./delay.js";
+import { brokerAway } from "./broker-away.js";
 import { PauseTimers, decodeMessage } from "./mesh-pause-timers.js";
 import { SeatWatch, type DeathWatch } from "./mesh-seat-watch.js";
 import { TurnAsk } from "./mesh-turn-ask.js";
@@ -654,7 +655,7 @@ export class MeshHandler {
       return null;
     }
 
-    await this.settle(ref, ctx.signal);
+    await this.settle(ref, deadline, ctx.signal);
     return null;
   }
 
@@ -692,7 +693,7 @@ export class MeshHandler {
       endpoint: this.binding.endpoint,
       token: observeToken(ctx.requestId, req.attempt),
     };
-    if (!(await this.armUnlessDue(ref, wake, ctx.signal))) await this.settle(ref, ctx.signal);
+    if (!(await this.armUnlessDue(ref, wake, ctx.signal))) await this.settle(ref, wake, ctx.signal);
     // Re-read the clock rather than trusting the arithmetic: the pause may have been settled by a
     // heartbeat-advanced deadline or by this host being away, and what decides whether there is
     // still time is where the clock actually is now.
@@ -754,7 +755,7 @@ export class MeshHandler {
 
     if (await this.armUnlessDue(ref, deadline, ctx.signal)) return { outcome: "expired", at: this.now() };
 
-    const settled = await this.settle(ref, ctx.signal, true);
+    const settled = await this.settle(ref, deadline, ctx.signal, true);
     if (settled.settle === "expired") return { outcome: "expired", at: settled.ts };
     // The settle NAMES its answer, and the record is read under that name rather than by looking
     // for "the answer to this token": two resolvers can have filed answers and only one of them
@@ -1173,6 +1174,7 @@ export class MeshHandler {
   private readonly pauseTimers = new PauseTimers({
     binding: () => this.binding, kv: () => this.kv, js: () => this.js, jsm: () => this.jsm, watcher: () => this.watcher,
     services: () => this.services, lag: () => this.lag, onStarved: (note) => this.onStarved(note), now: () => this.now(),
+    awayUntil: (until) => this.awayUntil(until),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),
   });
 
@@ -1182,7 +1184,8 @@ export class MeshHandler {
   private async expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined> { return this.pauseTimers.expired(ref); }
   private async cancelTimer(ref: CheckpointRef): Promise<void> { return this.pauseTimers.cancelTimer(ref); }
   private async messageAt(seq: number, requestId: string): Promise<unknown> { return this.pauseTimers.messageAt(seq, requestId); }
-  private async settle(ref: CheckpointRef, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> { return this.pauseTimers.settle(ref, signal, relayed); }
+  private async settle(ref: CheckpointRef, deadline: number, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> { return this.pauseTimers.settle(ref, deadline, signal, relayed); }
+  private async awayUntil(until: number): Promise<boolean> { return this.now() < until && await brokerAway(this.nc); }
 
   /** The relay and presence watch own no handler state: each input, the handler's own members
    *  included, is read through the handler at its use. */
@@ -1229,7 +1232,8 @@ export class MeshHandler {
     arm: (ref, deadline) => this.arm(ref, deadline),
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
-    settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
+    settle: (ref, deadline, signal, relayed) => this.settle(ref, deadline, signal, relayed),
+    awayUntil: (until) => this.awayUntil(until),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
     relayToSeat: (...args) => this.relayToSeat(...args),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),

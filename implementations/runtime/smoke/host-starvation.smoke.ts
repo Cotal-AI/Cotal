@@ -538,6 +538,31 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     out instanceof EffectError ? `${out.code}/${out.kind}` : String(out));
 }
 
+// ── 1g) a read that cannot reach the broker says nothing about the plane ──────────────────────
+{
+  console.log("• 1g: reads made while the broker is out of reach are not counted");
+  const healthyThroughout: LoopLagObserver = {
+    mark: () => ({ at: 0, wallAt: 0, lagMs: 0, ticks: 0 }),
+    since: () => ({ elapsedMs: 10_000, lagMs: 5, ticksExpected: 40, ticksObserved: 40, wallSkewMs: 0 }),
+  };
+  /** Reads `late` times out, and answers after that. The broker is away for the first `away` of them. */
+  const outage = async (away: number, late: number) => {
+    let reads = 0;
+    const notes: string[] = [];
+    const out = await withDeadline(servedDespiteStarvation(
+      () => { reads += 1; return reads <= late ? Promise.reject(new TimeoutError()) : Promise.resolve("ok"); },
+      healthyThroughout, "waiting on the pause t", (note) => { notes.push(note); }, async () => reads <= away,
+    ).catch((e: unknown) => e), 60_000, "the outage");
+    return { out, reads, notes };
+  };
+  const [outlasted, returned] = await Promise.all([outage(POLL_ATTEMPTS + 2, POLL_ATTEMPTS + 2), outage(2, Infinity)]);
+  c("a step outlasts more unanswered reads than the bound while the broker is away",
+    outlasted.out === "ok" && outlasted.reads === POLL_ATTEMPTS + 3, `${String(outlasted.out)} after ${outlasted.reads} reads`);
+  c("and says so once", outlasted.notes.length === 1 && /the broker is out of reach/.test(outlasted.notes[0] ?? ""), outlasted.notes);
+  c("a broker that is back and still answers no read fails the step after the bound",
+    returned.out instanceof EffectError && returned.out.code === "L4026" && returned.reads === 2 + POLL_ATTEMPTS, `${String(returned.out)} after ${returned.reads} reads`);
+}
+
 // ── 2) THE PAIRED CELL: a genuine host fault under the same wait still fails as L4000 ────────
 //
 // A repair that simply swallowed every timeout would pass cell 1 and fail here. The fault is real
@@ -748,7 +773,7 @@ done();
 // from this file produced exactly that, a passing run one cell lighter. An assertion silently
 // stops being paid for the moment nobody counts it, which is the same way a displaced mutation
 // anchor stops grading without anything going red.
-const EXPECTED_CELLS = 64;
+const EXPECTED_CELLS = 67;
 const ran = ok + fail;
 if (ran !== EXPECTED_CELLS) {
   console.error(

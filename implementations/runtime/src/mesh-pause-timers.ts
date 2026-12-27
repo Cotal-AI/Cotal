@@ -41,6 +41,8 @@ export interface PauseTimerDeps {
   lag(): LoopLagObserver;
   onStarved(note: string): void;
   now(): number;
+  /** Whether the broker is out of reach and `until` has not passed. */
+  awayUntil(until: number): Promise<boolean>;
   withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void>;
 }
 
@@ -291,15 +293,16 @@ export class PauseTimers {
    * A settle that ALREADY landed is the ordinary case on a resume: the run crashed while paused and
    * the timer fired, or somebody answered, without it. Reading before waiting is not an
    * optimization, it is the difference between resuming and waiting forever for an event that is
-   * already in the past.
+   * already in the past. `deadline` is the one the pause was armed with.
    */
-  async settle(ref: CheckpointRef, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> {
+  async settle(ref: CheckpointRef, deadline: number, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> {
     // #1508, and the load-bearing half: this is where a `sleep` spends its whole duration, so this
     // is where a starved host was reporting its own scheduling as the effect's failure. The pause
     // and its timer are durable facts on the plane; re-reading them observes the same world, and a
     // sleep whose deadline passed while this process was blocked settles `ok`, late.
     try {
-      return await servedDespiteStarvation(() => this.settleOnce(ref, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved);
+      return await servedDespiteStarvation(() => this.settleOnce(ref, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved,
+        async () => !signal?.cancelled && await this.deps.awayUntil(deadline));
     } catch (e) {
       // An `ask` attempt or an escalation may have relayed this token to a seat.
       if (e instanceof Cancelled && relayed) await this.withdrawCancelledRelay(ref.token);
