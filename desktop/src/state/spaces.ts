@@ -2,7 +2,7 @@ import { uncertain, unknownToService, type Answer } from "../lib/bridge";
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { accountSpace, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
+import { accountSpace, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameAddress, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, reviewedDisconnect, type DisconnectReview } from "../removal";
 import { accountsOf, accountsUnread, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
 import { ADD_QUESTION, MOVE_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
@@ -91,6 +91,12 @@ export class Spaces extends Store<SpacesState> {
 
   private signedIn(): ComputerAccount[] { return accountsOf(this.service.get().status).filter(holdsSignIn); }
 
+  /** The sign-ins of this computer, where the service can say so now. */
+  private signIns(): string[] | undefined {
+    const { phase, status } = this.service.get();
+    return phase === "ready" && !accountsUnread(status) ? this.signedIn().map(({ idpUrl }) => idpUrl!) : undefined;
+  }
+
   private list(account: ComputerAccount): { owed: boolean; given: boolean } {
     const name = nameOf(account), list = this.lists.get(name) ?? { owed: true, given: false };
     this.lists.set(name, list);
@@ -101,12 +107,9 @@ export class Spaces extends Store<SpacesState> {
 
   /** What the page says about the list. That it has gaps is said by the list itself, so what the refresh couldn't do comes first. */
   private tell(): void {
-    const { phase, status } = this.service.get();
-    // What it couldn't do for somebody who signed out is over for good. Only a service that answers can say who is signed in.
-    if (phase === "ready" && !accountsUnread(status)) {
-      const here = this.signedIn().map(({ idpUrl }) => idpUrl);
-      this.leftOpen = here.length ? { ...this.leftOpen, whose: this.leftOpen.whose.filter(one => !one || here.some(idp => idp === one || sameProvider(idp, one))) } : NOTHING_OPEN;
-    }
+    const here = this.signIns();
+    // What it couldn't do for somebody who signed out is over for good.
+    if (here) this.leftOpen = here.length ? { ...this.leftOpen, whose: this.leftOpen.whose.filter(one => !one || here.some(idp => sameAddress(idp, one))) } : NOTHING_OPEN;
     const { whose, whole, taken } = this.leftOpen;
     const notice = [whose.length ? whole ?? unreadNotice(whose) : "", taken].filter(Boolean).join(" ") || (this.get().partial ? UNREADABLE : "");
     if (notice !== this.get().notice) this.set({ notice });
@@ -131,7 +134,7 @@ export class Spaces extends Store<SpacesState> {
   /** Read the saved lists, or with `refresh` ask the accounts for them first. A failure is said on the page and changes nothing. */
   async load(refresh: boolean, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    const n = ++this.asked, accounts = refresh ? this.signedIn() : [], lists = accounts.map(account => Object.assign(this.list(account), { owed: isAway(account) }));
+    const n = ++this.asked, accounts = refresh ? this.signedIn() : [], whose = refresh ? this.signIns() : undefined, lists = accounts.map(account => Object.assign(this.list(account), { owed: isAway(account) }));
     const answered = (given: boolean) => { for (const list of lists) list.given = given; };
     if (refresh) {
       this.begun = true;
@@ -168,7 +171,7 @@ export class Spaces extends Store<SpacesState> {
       this.set({ unread: !this.get().loaded });
       if (!refresh) return;
       answered(false);
-      this.leftOpen = { whose: accounts.length ? accounts.map(({ idpUrl }) => idpUrl!) : [""], taken: "",
+      this.leftOpen = { whose: whose?.length ? whose : [""], taken: "",
         whole: `${unseen ? "Cotal stopped waiting before the refresh ended." : "Your spaces couldn't be refreshed."} The list may be out of date.` };
       this.tell();
       // It may have saved a newer list before it ended.

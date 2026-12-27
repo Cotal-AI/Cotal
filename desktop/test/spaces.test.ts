@@ -1383,6 +1383,37 @@ test("whose list it was is told by the address of the sign-in, not by the place 
   assert.equal(said(), "", "the other sign-in at that place gave its list");
 });
 
+test("an account is also told by an address that this window wouldn't open", async context => {
+  const there = "http://127.0.0.2:8080/api/auth", it = await open(context, holding(account(), account([], { idpUrl: there }))), { spaces, service } = it.app;
+  it.replies.spaces = { spaces: [], refresh: "partial", failedProviders: [`${there}/`] };
+  await spaces.refresh();
+  assert.equal(spaces.get().notice, "Your spaces from 127.0.0.2:8080 couldn't be refreshed. The list may be out of date.");
+  it.replies.spaces = undefined;
+  it.status = holding(account());
+  await service.read();
+  assert.equal(spaces.get().notice, "");
+});
+
+test("a refresh that failed while nobody could say who is signed in is over with the next one", async context => {
+  const { account: before } = holding(account()), other = holding(account([], { idpUrl: SELF }));
+  const it = await open(context, holding(account())), { spaces, service } = it.app, said = () => spaces.get().notice;
+  const read = async (status: Stage["status"]) => { it.status = status; await service.read(); await settle(); };
+  for (const status of [silent(), working({ account: { ...before as object, unread: "It can't be read." }, managers: [], agents: [] })]) {
+    await read(status);
+    it.replies.spaces = refused("UNREACHABLE");
+    await spaces.load(true);
+    assert.equal(said(), NOT_REFRESHED);
+    it.replies.spaces = undefined;
+    await read(other);
+    assert.equal(said(), NOT_REFRESHED, "somebody else had signed in by then");
+    it.last("spaces").answer(catalog);
+    await settle();
+    assert.equal(said(), "");
+    it.replies.spaces = catalog;
+    await read(holding(account()));
+  }
+});
+
 test("a refresh that the app itself gave up on says that the list may be old", async context => {
   const it = await open(context), { spaces } = it.app;
   it.replies.spaces = new Lost("the background service couldn't be reached");

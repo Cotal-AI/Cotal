@@ -168,13 +168,18 @@ export function computerSpaces(account: { spaces: ComputerSpace[] }): ComputerSp
 export function canonicalProvider(value: string): string {
   const url = new URL(approvalUrl(value));
   if (url.search || url.hash) throw new Error("The provider URL must not contain a query or fragment.");
-  const path = url.pathname.replace(/\/+$/, "");
-  return url.origin + (path || "/api/auth");
+  return addressOf(url);
 }
+function addressOf({ origin, pathname }: URL): string { return origin + (pathname.replace(/\/+$/, "") || "/api/auth"); }
 
 export function sameProvider(left: string | undefined, right: string | undefined): boolean {
   if (!left || !right) return false;
   try { return canonicalProvider(left) === canonicalProvider(right); } catch { return false; }
+}
+
+/** The same for what the window says about an account, also where it wouldn't open the address. */
+export function sameAddress(left: string, right: string): boolean {
+  try { return addressOf(new URL(left)) === addressOf(new URL(right)); } catch { return left === right; }
 }
 
 /** What a person calls the place they sign in to. */
