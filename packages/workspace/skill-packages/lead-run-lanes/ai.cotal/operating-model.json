@@ -46,8 +46,8 @@
     { "package": "general-skills", "version": "^1.0.2", "skills": ["find-out-what-happened", "review-independently"] }
   ],
   "needs": [
-    { "role": "orchestrator", "text": "Can reach the leads, and can read and write every lane record." },
-    { "role": "lead", "text": "Can reach or start workers, can write to the lane record, and learns when a worker or reviewer has ended." },
+    { "role": "orchestrator", "text": "Can reach the leads, can read and write every lane record, and can be woken for the next check." },
+    { "role": "lead", "text": "Can reach or start workers, can write to the lane record, learns when a worker or reviewer has ended, and can be woken for the next check." },
     { "role": "worker", "text": "Can read the lane record, change its own part and reach the lead." },
     { "role": "reviewer", "text": "Can open and run the exact version in a place of its own, but cannot change it." }
   ],

@@ -12,7 +12,8 @@ not a veto. It is a question that needs an open answer.
 
 1. **Wait for the final result.** It says "accepted" or lists problems, and it names the version. Silence
    or a stopped reviewer is not a result, and it does not mean "no problems". If the reviewer stopped, send
-   the same request to a new one.
+   the same request to a new one. Each request needs your own reminder, set before you end your turn, as in
+   step 6 of "Check your lanes".
 2. **For each problem, choose one of three ways:**
 
    | Way | How |

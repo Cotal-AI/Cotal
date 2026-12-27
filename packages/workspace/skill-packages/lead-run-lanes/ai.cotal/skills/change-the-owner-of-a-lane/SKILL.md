@@ -11,17 +11,19 @@ orchestrator decides.
 ## Steps
 
 1. **The one who decides** names the new owner in the record.
-2. **The old owner** stops and writes into the record:
+2. **The old owner** stops and writes down the points below. A lead puts them into the record. A worker sends
+   them to the lead, who puts them there:
    - what is done, and what proves it
    - what is open or not saved yet, and where it is
    - which actions with an outside effect are done, waiting or unknown
    - the next step, the next check with its time and time zone, and what blocks the work
 3. **The new owner** compares this with the real state, checks that the old owner has stopped, and
-   confirms in the record. Until then the old owner is responsible.
+   confirms to the one who decides. Until then the old owner is responsible.
 4. **If a lead changes,** the new lead takes over every planned check, sets a reminder of their own and
    tells the workers who leads them now. Only then does the old lead remove theirs. A reminder in one
    conversation does not move by itself.
-5. **The one who decides** writes down when the change happened and when the next check is.
+5. **The one who decides** writes the confirmation, the time of the change and the next check into the
+   record.
 
 ## If the old owner does not answer
 
