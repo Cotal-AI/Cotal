@@ -26,7 +26,8 @@ import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-re
 import { readChannelMode } from "./plugin-channel-mode.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
-import { activateStaticLifecycle, casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
+import { endFailedStart } from "./start-failure.js";
+import { activateStaticLifecycle, takeStaticSlot } from "./static-lifecycle.js";
 import type { TranscriptClaim } from "./transcript-receive.js";
 import type { ProvisionedUserAgent } from "./user-provision.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -854,6 +855,8 @@ export class SeatStart {
     let skillStoreUid: string | undefined;
     // The start record of a run that no live seat took yet.
     let unplaced: { name: string; lifecycleUid: string } | undefined;
+    // Its process, when this Manager holds it.
+    let launched: { handle: AgentHandle; lifecycleUid: string } | undefined;
     let buildingLaunch = false;
     // Taken right before the try so its finally is the only release; a refusal belongs above the
     // allocation, where there is no name to give back.
@@ -1259,6 +1262,7 @@ export class SeatStart {
       if (spec) {
         spec[beforeWorkScopeLaunch] = (reference, pid) => { unplaced = { name, lifecycleUid }; this.seatCustody.recordStartingWork(starting, reference, pid); };
         handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
+        launched = { handle, lifecycleUid };
       }
       const managed: ManagedAgent = { ...starting, handle: handle! };
       if (onceTask && !managed.handle.waitForExit)
@@ -1271,17 +1275,10 @@ export class SeatStart {
       // terminalizes (never an untracked orphan). Static auth only; a failed CAS fails the spawn
       // (the finally's rollback then drives the exact-op terminal).
       if (this.auth && !this.userMode) {
-        await this.withLifecycleExecutor({ owner: DEV_OWNER, actor: managed.id, lifecycleUid, alias: name }, async (t) => {
-          const slot = await readStaticSlot(t, DEV_OWNER, name);
-          if (slot === undefined || slot.row.lifecycleUid !== lifecycleUid || slot.row.phase !== "provisioning")
-            throw new Error(`the static slot for "${name}" is ${slot === undefined ? "absent" : `${slot.row.phase} at uid ${slot.row.lifecycleUid}`}, not this spawn's provisioning intent; refusing to take the slot`);
-          // The custody reference rides the SAME CAS as activation: a crash after this write leaves
-          // an active slot a successor can reap by reference, never a live seat nobody addresses.
-          await casStaticSlot(t, { ...slot.row, phase: "active", ...(managed.handle.reference ? { runtime: managed.handle.reference } : {}) }, slot.revision);
-        });
+        await takeStaticSlot((take) => this.withLifecycleExecutor({ owner: DEV_OWNER, actor: managed.id, lifecycleUid, alias: name }, take), name, lifecycleUid, managed.handle.reference);
       }
       this.place(name, managed);
-      unplaced = undefined;
+      unplaced = launched = undefined;
       if (managed.handle.workReference) this.seatCustody.refreshSeatRecord(managed);
       if (managed.once) this.watchOnceExit(managed);
       // The live slot now owns teardown — freeSlot deprovisions this identity on exit — so the
@@ -1398,12 +1395,16 @@ export class SeatStart {
       let error = goneAppCopy(harness.appCopy) + rejectionText(e);
       if (buildingLaunch && agent === "hermes" && reopenSession !== undefined)
         error += ` (if the saved conversation is missing, remove ${join(this.config.workspaceRoot, ".cotal", "continuity", `${name}.json`)} to start a new session)`;
+      const rolledBack = launched ?? provisioned;
+      if (rolledBack) console.error(`! ${name}: the start failed after it was accepted and is rolled back (lifecycle ${rolledBack.lifecycleUid}): ${error}`);
       try {
         if (e instanceof EpEnvelopeError)
           return controlReplyFromThrown(e, error);
       } catch { /* not a readable envelope */ }
       return { ok: false, error };
     } finally {
+      // The static terminal below reaps a process that its runtime can name. Nothing else knows any other one.
+      if (launched && !(launched.handle.reference && this.auth && !this.userMode)) await endFailedStart(name, launched, this.deps.awaitHandleExit);
       this.namesCapacity.release(name);
       if (unplaced) this.seatCustody.dropSeatRecord(unplaced);
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });

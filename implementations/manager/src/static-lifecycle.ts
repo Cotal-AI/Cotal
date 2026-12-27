@@ -18,9 +18,12 @@
  * the manager's freeSlot hold — never by the head CAS alone (the head is principal-keyed).
  */
 import {
+  DEV_OWNER,
   EpEnvelopeError,
   assertOrdinaryNativeMutation,
   lifecycleBlocked,
+  rejectionText,
+  type RuntimeReference,
   type LifecycleStateTransport,
   type LifecycleKvEntry,
   type StaticManagedSlotRow,
@@ -332,6 +335,36 @@ export async function casStaticSlot(
   revision: number,
 ): Promise<number> {
   return t.updateRecord(staticSlotKey(row.owner, row.alias), row, revision);
+}
+
+/** The slot of a start does not hold that start's intent, so the start may not take it. */
+class StaticSlotRefused extends Error {}
+
+/** Give the slot of a launched agent to its lifecycle (`provisioning` to `active`). `run` runs one attempt over a
+ *  connection of its own. An attempt that ended without an answer may have been written, so one more reads the slot again,
+ *  and a slot that is active at this lifecycle is taken. */
+export async function takeStaticSlot(
+  run: (take: (t: LifecycleStateTransport) => Promise<void>) => Promise<void>,
+  alias: string,
+  lifecycleUid: string,
+  runtime: RuntimeReference | undefined,
+): Promise<void> {
+  const take = async (t: LifecycleStateTransport): Promise<void> => {
+    const slot = await readStaticSlot(t, DEV_OWNER, alias);
+    if (slot?.row.lifecycleUid === lifecycleUid && slot.row.phase === "active") return;
+    if (slot === undefined || slot.row.lifecycleUid !== lifecycleUid || slot.row.phase !== "provisioning")
+      throw new StaticSlotRefused(`the static slot for "${alias}" is ${slot === undefined ? "absent" : `${slot.row.phase} at uid ${slot.row.lifecycleUid}`}, not this spawn's provisioning intent; refusing to take the slot`);
+    // The custody reference rides the SAME CAS as activation: a crash after this write leaves
+    // an active slot a successor can reap by reference, never a live seat nobody addresses.
+    await casStaticSlot(t, { ...slot.row, phase: "active", ...(runtime ? { runtime } : {}) }, slot.revision);
+  };
+  try {
+    await run(take);
+  } catch (e) {
+    if (e instanceof StaticSlotRefused) throw e;
+    console.error(`! ${alias}: the broker did not confirm its slot, which is tried once more (lifecycle ${lifecycleUid}): ${rejectionText(e)}`);
+    await run(take);
+  }
 }
 
 /** Record a credentialId on the slot BEFORE its ledger row is appended and BEFORE the cred is
