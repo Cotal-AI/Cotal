@@ -100,6 +100,10 @@ try {
   check("P2 after that a list that is right is left as it is, and so is what was moved in", listed() && readable());
   hardenPrivate(home, "dir");
   check("P2 hardenPrivate sets it all the same, as a restore does", listed() && !readable());
+  const from = process.cwd();
+  process.chdir(home);
+  try { assert.throws(() => keepPrivateDir(""), { code: "ENOENT" }); } finally { process.chdir(from); }
+  check("P2 no path is refused, also where the process works in a private folder", listed());
 
   const loosened: [string, () => void][] = [
     ["Users may read it", () => icacls(home, "/grant", `${USERS}:(OI)(CI)(RX)`)],

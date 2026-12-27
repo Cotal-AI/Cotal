@@ -33,7 +33,8 @@ export function keepPrivateDir(path: string): void {
 }
 
 function alreadyPrivate(path: string): boolean {
-  if (!installedBindingMayLoad()) return false;
+  // An empty path means no folder, and must not become the one the process works in.
+  if (!path || !installedBindingMayLoad()) return false;
   try {
     const native = win32ProcessBinding();
     return exactlyPrivateDir(native.securityInfo(toNamespacedPath(resolve(path))), native.userSid());
