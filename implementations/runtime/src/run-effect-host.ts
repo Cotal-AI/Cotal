@@ -146,6 +146,7 @@ export function createRunEffectHost(
   admission: () => Promise<RunAdmissionView>,
   cancellationObserved?: () => string | undefined,
   pause?: { readonly reason: string | undefined },
+  resuming = false,
 ): RunEffectHost {
   const pinned = structuredClone(binding);
   const rawPauses = createRunPauseHost(broker, pinned, authority);
@@ -167,6 +168,7 @@ export function createRunEffectHost(
   });
 
   const handler = new MeshHandler(broker.nc, broker.kv, broker.js, broker.jsm, pinned, new EpfSettleWatcher((ref) => pauses.pollSettle(ref.token)), Date.now, { pauses, waits, authority, admission, ...(cancellationObserved !== undefined ? { cancellationObserved } : {}) });
+  const restore = <T>(operation: () => Promise<T>): Promise<T> => resuming ? authority.duringRestoration(operation) : operation();
 
   async function dispatch<R, T>(kind: string, req: R, ctx: EffectContext, call: (request: R, context: EffectContext) => Promise<T>): Promise<T> {
     await gate.waitUnlessReleased(ctx.signal);
@@ -225,10 +227,10 @@ export function createRunEffectHost(
     monitor: (req, ctx) => dispatch("monitor", req, ctx, (request, current) => handler.monitor(request, current)),
     openConclave: (req, ctx) => dispatch("conclave", req, ctx, (request, current) => handler.openConclave(request, current)),
     closeConclave: (req, ctx) => dispatch("conclave", req, ctx, (request, current) => handler.closeConclave(request, current)),
-    adopted: (entries) => handler.adopted(entries),
+    adopted: (entries) => restore(() => handler.adopted(entries)),
     discharge: (entries, by) => handler.discharge(entries, by),
     release: (entries, after) => handler.release(entries, after),
-    restoreMigratedSeats: (entries) => handler.restoreMigratedSeats(entries),
+    restoreMigratedSeats: (entries) => restore(() => handler.restoreMigratedSeats(entries)),
     effectInFlight: gate.effectInFlight,
     gateEffects: gate.gateEffects,
     handoverArmedAttempt: gate.handoverArmedAttempt,

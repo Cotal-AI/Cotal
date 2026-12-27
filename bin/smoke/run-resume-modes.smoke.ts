@@ -43,6 +43,7 @@
 import { execFile as execFileProc, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect as connectSocket, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -53,12 +54,13 @@ const home = mkdtempSync(join(tmpdir(), "cotal-resumemodes-home-"));
 for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
 process.env.COTAL_HOME = home;
 
-const { connect } = await import("@nats-io/transport-node");
+const { connect, TimeoutError } = await import("@nats-io/transport-node");
 const {
   createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid, standaloneConnectOpts, setupSpaceStreams, resolveService, invokeCommand,
   DEV_OWNER, eventChannel, mintGeneration, mintAcceptedToken, withIssuerSession, registry, RUN_HOST_KIND, COTAL_LANG_RUN_HOST,
+  RunJournalPrefixTruncated,
   actorLedgerSource, admissionBucket, createEndpointStreams, createRunAdmission, ensureAdmissionStore, ensureIssuedStores, epRequestSubject,
-  issuedBucket, openIssuedStore, openRecordsBucket, readRunAdmission, readRunRecord, remoteManagerActors, replayRunJournal, newTakeoverId,
+  issuedBucket, openIssuedStore, openRecordsBucket, readRunAdmission, readRunRecord, remoteManagerActors, replayRunJournal, newTakeoverId, activateRun, wfjStreamName,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 const { kvmOf } = await import("../../implementations/manager/smoke/_kvm.js");
@@ -66,6 +68,7 @@ const { authDir, saveSpaceAuth, recordMesh, mintControlInstrument } = await impo
 const { Manager } = await import("../../implementations/manager/dist/index.js");
 // Importing the runtime registers the `cotal-lang` run host the Manager resolves.
 await import("../../implementations/runtime/dist/index.js");
+const { managerRefusal } = await import("../../implementations/runtime/src/run-command.js");
 const { bootBroker } = await import("../../implementations/manager/smoke/_boot-broker.js");
 const { bootDeliveryDaemon } = await import("../../implementations/manager/smoke/_boot-delivery.js");
 const { authorizeRemoteRunAttempt } = await import("../../implementations/auth/src/manager-authority.js");
@@ -115,18 +118,134 @@ const pausedAt = (v: RunStatusViewT | undefined, step: string): number =>
 /** The refusal sentence the reviewer approved. It names no actor and no uid. */
 const REFUSAL = (runId: string): string => `run ${runId} was started by another caller. Resume it from the caller that started it, or start the run again.`;
 
+async function requestRelay(broker: string, filter: () => (subject: string) => boolean) {
+  const sockets = new Set<Socket>();
+  let dropped = 0;
+  const relay = createServer((client) => {
+    const upstream = connectSocket(Number(new URL(broker).port), "127.0.0.1");
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.on("error", () => socket.destroy());
+      socket.once("close", () => { sockets.delete(socket); client.destroy(); upstream.destroy(); });
+    }
+    upstream.pipe(client);
+    let pending = Buffer.alloc(0);
+    const drop = filter();
+    client.on("data", (bytes: Buffer) => {
+      pending = Buffer.concat([pending, bytes]);
+      for (;;) {
+        const end = pending.indexOf("\r\n");
+        if (end < 0) return;
+        const [verb, subject = "", ...args] = pending.subarray(0, end).toString().split(" ");
+        const publish = verb === "PUB" || verb === "HPUB";
+        const length = end + 2 + (publish ? Number(args.at(-1)) + 2 : 0);
+        if (pending.length < length) return;
+        const frame = pending.subarray(0, length);
+        pending = pending.subarray(length);
+        if (publish && drop(subject)) dropped++;
+        else upstream.write(frame);
+      }
+    });
+  });
+  await new Promise<void>((ready, reject) => { relay.once("error", reject); relay.listen(0, "127.0.0.1", ready); });
+  const address = relay.address();
+  if (!address || typeof address === "string") throw new Error("relay has no TCP address");
+  return {
+    server: `nats://127.0.0.1:${address.port}`,
+    dropped: () => dropped,
+    close: async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>((done) => relay.close(() => done())); },
+  };
+}
+
+/** Stall the third replay on the local mediator's socket; operator and driver each use another connection. */
+function localRestorationRelay(broker: string, space: string, runId: string) {
+  const durable = `${wfjStreamName(space)}.wfj_${runId}_`;
+  return requestRelay(broker, () => {
+    let reads = 0;
+    return (subject) => {
+      if (subject.startsWith(`$JS.API.CONSUMER.CREATE.${durable}`)) reads++;
+      return reads === 3 && subject.startsWith(`$JS.API.CONSUMER.MSG.NEXT.${durable}`);
+    };
+  });
+}
+
 const scratch: string[] = [home];
 let mgr: InstanceType<typeof Manager> | undefined;
 let mgrB: InstanceType<typeof Manager> | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let brokerA: Awaited<ReturnType<typeof bootBroker>> | undefined;
+let closeManagerRelay: (() => Promise<void>) | undefined;
 const conns: Awaited<ReturnType<typeof connect>>[] = [];
 
 // The real run host, wrapped so the suite holds each drive it starts.
 const realHost = registry.resolve<RunHostT>(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 registry.unregister(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 const drives = new Map<string, RunHostDriveT>();
+let resumeReadHold: { runId: string; reached: () => void; wait: Promise<void> } | undefined;
+let statusTimeoutRun: string | undefined;
+let truncatedRestorationRun: string | undefined;
+const journalProbes = new Map<string, { kind: "close" | "diagnostic-close" | "diagnostic-timeout" | "diagnostic-ok"; subject?: string;
+  fault?: unknown; dropped?: true; orderedClose?: boolean; closed?: boolean }>();
+type Planes = import("@cotal-ai/core").RunHostPlanes;
+type DriveRequest = import("@cotal-ai/core").RunHostDriveRequest & { restorationCloseSignal?: AbortSignal };
+
+function observeJournalRequest(planes: Planes, request: DriveRequest, probe: NonNullable<ReturnType<typeof journalProbes.get>>, timeout: number): void {
+  planes.jsm.consumers.add = async (stream, config) => {
+    const jsm = await jetstreamManager(planes.nc, { checkAPI: false, timeout });
+    probe.subject = `$JS.API.CONSUMER.CREATE.${stream}.${config.durable_name}.${config.filter_subject}`;
+    try { return await jsm.consumers.add(stream, config); }
+    catch (error) {
+      probe.fault = error;
+      probe.orderedClose = request.restorationCloseSignal?.aborted === true;
+      probe.closed = planes.nc.isClosed();
+      throw error;
+    } finally { delete probe.subject; }
+  };
+}
+
 const observingHost: RunHostT = { ...realHost, drive: (planes, request, mediator) => {
+  const probe = request.mode === "existing" ? journalProbes.get(request.runId) : undefined;
+  if (probe?.kind.startsWith("diagnostic-")) {
+    const get = mediator.jsm.streams.getMessage.bind(mediator.jsm.streams);
+    mediator.jsm.streams.getMessage = async (stream, query) => {
+      const row = await get(stream, query);
+      if ("last_by_subj" in query && /\.(spec|status)$/.test(query.last_by_subj ?? "")
+        && query.last_by_subj?.includes(`.run.${request.endpoint}.${request.runId}.`))
+        throw Object.assign(new Error("fixture: run record is absent from the driver read"), { code: 10037 });
+      return row;
+    };
+    if (probe.kind !== "diagnostic-ok") observeJournalRequest(planes, request, probe, probe.kind === "diagnostic-timeout" ? 200 : 25_000);
+  }
+  if (probe?.kind === "close") observeJournalRequest(mediator, request, probe, 25_000);
+  const hold = resumeReadHold;
+  if (request.mode === "existing" && hold?.runId === request.runId) {
+    const add = mediator.jsm.consumers.add.bind(mediator.jsm.consumers);
+    mediator.jsm.consumers.add = async (stream, config) => {
+      const created = await add(stream, config);
+      hold.reached();
+      await hold.wait;
+      return created;
+    };
+  }
+  if (request.mode === "existing" && statusTimeoutRun === request.runId) {
+    const get = mediator.kv.get.bind(mediator.kv);
+    const add = mediator.jsm.consumers.add.bind(mediator.jsm.consumers);
+    let restoring = false;
+    mediator.jsm.consumers.add = async (stream, config) => {
+      const created = await add(stream, config);
+      restoring = true;
+      await mediator.nc.closed();
+      return created;
+    };
+    mediator.kv.get = async (...args) => {
+      const status = await get(...args);
+      if (restoring && args[0].endsWith(".status")) throw new TimeoutError();
+      return status;
+    };
+  }
+  if (request.mode === "existing" && truncatedRestorationRun === request.runId) {
+    mediator.jsm.consumers.add = async () => { throw new RunJournalPrefixTruncated(request.runId, 2, 0, 1); };
+  }
   const drive = realHost.drive(planes, request, mediator);
   drives.set(request.runId, drive);
   return drive;
@@ -139,6 +258,12 @@ try {
   const auth = await createSpaceAuth(spaceA);
   brokerA = await bootBroker(auth);
   const servers = brokerA.servers;
+  const managerRelay = await requestRelay(servers, () => (subject) => [...journalProbes.values()].some((probe) => {
+    if (probe.subject !== subject) return false;
+    probe.dropped = true;
+    return true;
+  }));
+  closeManagerRelay = managerRelay.close;
   const wsA = mkdtempSync(join(tmpdir(), "cotal-resumemodes-ws-"));
   scratch.push(wsA);
   mkdirSync(join(wsA, ".cotal", "agents"), { recursive: true });
@@ -146,7 +271,7 @@ try {
   await setupSpaceStreams({ servers, space: spaceA, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   recordMesh({ space: spaceA, server: servers, root: wsA, mode: "auth", ts: new Date().toISOString() });
   delivery = await bootDeliveryDaemon({ space: spaceA, servers, auth, reloadStoreIdentity: workspaceSecretStore(wsA).identity });
-  mgr = new Manager({ space: spaceA, servers, runtime: "pty", workspaceRoot: wsA });
+  mgr = new Manager({ space: spaceA, servers: managerRelay.server, runtime: "pty", workspaceRoot: wsA });
   await mgr.start();
 
   const invoke = async (nc: Awaited<ReturnType<typeof connect>>, caller: EpCallerT, command: string, args?: Record<string, unknown>): Promise<ReplyT> => {
@@ -241,7 +366,7 @@ process.exit(id !== "" ? 0 : startEnded === "threw" ? 5 : startEnded === "return
     if (hostedReady || localReady) {
       await mgr?.stop({ withAgents: true });
       mgr = undefined;
-      mgrB = new Manager({ space: spaceA, servers, runtime: "pty", workspaceRoot: wsA });
+      mgrB = new Manager({ space: spaceA, servers: managerRelay.server, runtime: "pty", workspaceRoot: wsA });
       await mgrB.start();
       callStarter = await starter.bind();
       callSecond = await second.bind();
@@ -263,6 +388,20 @@ process.exit(id !== "" ? 0 : startEnded === "threw" ? 5 : startEnded === "return
           const taken = Math.max(0, activations(after) - 1);
           c("the boot take-back does not take a --local run", taken === 0, { "runs taken back": taken });
         }
+        const relay = await localRestorationRelay(servers, spaceA, localId);
+        try {
+          const result = await execFile(process.execPath, [resolve("bin/dist/cotal.js"), "run", "resume", localId, "--local", "--space", spaceA, "--server", relay.server], {
+            cwd: wsA, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, timeout: 40_000,
+          }).then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }), (error: { code?: number; stdout?: string; stderr?: string }) => error);
+          const afterCut = await view(callStarter, localId);
+          const epochs = afterCut?.journal.flatMap((row) => row.kind === "activation" ? [row.epoch] : []);
+          console.log(`  local restoration cut: ${JSON.stringify({ code: result.code, stdout: result.stdout, stderr: result.stderr, dropped: relay.dropped(), epochs, status: afterCut?.status })}`);
+          c("local resume records its activation before the pause-rearm journal read times out",
+            relay.dropped() > 0 && epochs?.join(",") === "1,2" && afterCut?.status?.epoch === recorded?.status?.epoch);
+          c("the local CLI reports the timed-out restoration read as a release after activation", result.code === 2
+            && /released.*activation was recorded.*journal read timed out during restoration/i.test(result.stdout ?? "")
+            && !result.stdout?.includes(": log "));
+        } finally { await relay.close(); }
       }
     }
   }
@@ -363,6 +502,168 @@ process.exit(id !== "" ? 0 : startEnded === "threw" ? 5 : startEnded === "return
     };
     await resumeCell("S6", "a static operator whose evidence cannot be read is compared by uid and has its resume refused", operator(opActor("5")), losesEvidence(opActor("5")), false);
   }
+
+  console.log("S7. the hosted resume reply when activation lands but restoration has not finished");
+  {
+    const made = await releasedRun(callStarter, "slow-restoration.cotal.js");
+    if ("why" in made) unreached("S7", made.why);
+    else {
+      const { runId } = made;
+      const before = await view(callStarter, runId);
+      let markReached!: () => void;
+      let releaseRead!: () => void;
+      const reached = new Promise<void>((resolve) => { markReached = resolve; });
+      const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
+      resumeReadHold = { runId, reached: markReached, wait: gate };
+      const log = console.error;
+      const attemptLines: string[] = [];
+      console.error = (...args: unknown[]) => {
+        const line = args.map(String).join(" ");
+        if (line.startsWith(`run ${runId}: `)) attemptLines.push(line);
+        log(...args);
+      };
+      const pendingReply = callStarter("run-resume", { runId });
+      try {
+        const held = await Promise.race([reached.then(() => true), pendingReply.then(() => false)]);
+        const during = await view(callStarter, runId);
+        const activated = held && activations(during) === activations(before) + 1
+          && during?.status?.epoch === before?.status?.epoch;
+        c("the Manager's restoration read is waiting after a new durable activation and before a new status", activated);
+        const reply = await pendingReply;
+        console.log(`  hosted resume reply: ${JSON.stringify(reply.error ?? reply.data)}`);
+        c("the hosted resume reply confirms the recorded activation and says this attempt's status was not confirmed",
+          reply.error?.code === "unavailable" && reply.error.outcome === "executed"
+          && /activation (?:was )?(?:recorded|landed)/i.test(reply.error.message)
+          && /status could not be confirmed/i.test(reply.error.message));
+        // The reply follows the Manager's close of the stalled attempt. Let that read observe it.
+        releaseRead();
+        const closed = await until(async () => attemptLines.find((line) => /: (released|failed) - /.test(line)), 5_000);
+        const after = await view(callStarter, runId);
+        const statusUnchanged = after !== undefined && after.status?.epoch === before?.status?.epoch
+          && after.status?.state === "released" && activations(after) === activations(before) + 1;
+        console.log(`  hosted resume after close: ${JSON.stringify({ line: closed, status: after?.status, activations: activations(after) })}`);
+        c("the Manager's restoration close preserves the prior durable status and the new activation", statusUnchanged);
+        c("the Manager logs its restoration close as a release rather than a program failure",
+          closed?.includes(": released - ") === true && /activation (?:was )?(?:recorded|landed)/i.test(closed));
+      } finally {
+        console.error = log;
+        releaseRead();
+        resumeReadHold = undefined;
+        await pendingReply.catch(() => undefined);
+      }
+    }
+  }
+
+  const made = await releasedRun(callStarter, "restoration-and-status-timeout.cotal.js");
+  if ("why" in made) unreached("restoration and status timeout", made.why);
+  else {
+    const { runId } = made;
+    const before = await view(callStarter, runId);
+    statusTimeoutRun = runId;
+    try {
+      const reply = await callStarter("run-resume", { runId });
+      const observed = await view(callStarter, runId);
+      const outcome = await drives.get(runId)?.done;
+      c("a status timeout during journal restoration still reports the recorded activation",
+        reply.error?.code === "unavailable" && reply.error.outcome === "executed"
+        && /activation was recorded.*status timed out/i.test(reply.error.message));
+      c("after the Manager closes that read, the attempt is released and its activation remains recorded",
+        outcome?.status === "released" && /activation was recorded/i.test(outcome.reason.message)
+        && activations(observed) === activations(before) + 1 && observed?.status?.epoch === before?.status?.epoch);
+    } finally { statusTimeoutRun = undefined; }
+  }
+
+  const fenced = await releasedRun(callStarter, "restoration-superseded.cotal.js");
+  if ("why" in fenced) unreached("superseded restoration", fenced.why);
+  else {
+    const { runId } = fenced;
+    const before = await view(callStarter, runId);
+    const epoch = (before?.status?.epoch ?? 0) + 2;
+    const takeoverId = newTakeoverId();
+    const creds = await mintCreds(auth, newIdentity(), "run-driver", { runDriver: { endpoint: "manager", runId, takeoverId, epoch, instanceId: mintLifecycleUid() } });
+    const rival = await connect({ servers, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
+    let readReached!: () => void;
+    let releaseRead!: () => void;
+    const reached = new Promise<void>((resolve) => { readReached = resolve; });
+    resumeReadHold = { runId, reached: readReached, wait: new Promise<void>((resolve) => { releaseRead = resolve; }) };
+    const pending = callStarter("run-resume", { runId });
+    try {
+      const held = await Promise.race([reached.then(() => true), pending.then(() => false)]);
+      if (!held) unreached("superseded restoration", "the Manager did not reach its restoration read");
+      else {
+        const during = await view(callStarter, runId);
+        await activateRun(jetstream(rival), await jetstreamManager(rival), { space: spaceA, runId, holder: "rival", epoch,
+          fencingToken: (before?.status?.fencingToken ?? 0) + 2, takeoverId, at: Date.now(), expect: "existing" });
+        releaseRead();
+        const reply = await pending;
+        const outcome = await drives.get(runId)?.done;
+        const after = await view(callStarter, runId);
+        const epochs = after?.journal.flatMap((row) => row.kind === "activation" ? [row.epoch] : []);
+        console.log(`  superseded restoration: ${JSON.stringify({ reply: reply.error ?? reply.data, outcome, during: activations(during), epochs, status: after?.status })}`);
+        c("a rival fences the acknowledged resume at the restoration authority check", activations(during) === 2 && epochs?.join(",") === "1,2,3"
+          && after?.status?.epoch === before?.status?.epoch && outcome?.status === "failed" && outcome.error.name === "RunScopeDenied");
+        c("the hosted reply preserves the recorded activation and the underlying authority error", reply.error?.code === "unavailable"
+          && reply.error.outcome === "executed" && /activation was recorded.*RunScopeDenied/i.test(reply.error.message));
+      }
+    } finally {
+      releaseRead();
+      resumeReadHold = undefined;
+      await pending.catch(() => undefined);
+      await rival.close();
+    }
+  }
+
+  const truncated = await releasedRun(callStarter, "restoration-truncated.cotal.js");
+  if ("why" in truncated) unreached("truncated restoration", truncated.why);
+  else {
+    const { runId } = truncated;
+    const before = await view(callStarter, runId);
+    truncatedRestorationRun = runId;
+    try {
+      const reply = await callStarter("run-resume", { runId });
+      const after = await view(callStarter, runId);
+      const outcome = await drives.get(runId)?.done;
+      const cli = managerRefusal("run-resume", spaceA, { runId }, reply.error);
+      console.log(`  truncated restoration: ${JSON.stringify({ reply: reply.error ?? reply.data, outcome, cli: cli.code })}`);
+      c("the acknowledged resume retains its activation and truncated-journal release",
+        activations(after) === activations(before) + 1 && after?.status?.epoch === before?.status?.epoch
+        && outcome?.status === "released" && outcome.reason.name === "RunJournalPrefixTruncated");
+      c("the hosted CLI treats an acknowledged early release as unconfirmed status", reply.error?.code === "unavailable"
+        && reply.error.outcome === "executed" && /activation was recorded.*RunJournalPrefixTruncated/i.test(reply.error.message)
+        && cli.outcome === "unknown" && cli.code === "OPERATION_UNKNOWN");
+    } finally { truncatedRestorationRun = undefined; }
+  }
+
+  await Promise.all((["close", "diagnostic-close", "diagnostic-timeout", "diagnostic-ok"] as const).map(async (kind) => {
+    const made = await releasedRun(callStarter, `journal-${kind}.cotal.js`);
+    if ("why" in made) { unreached(kind, made.why); return; }
+    const { runId } = made;
+    const before = await view(callStarter, runId);
+    const probe: NonNullable<ReturnType<typeof journalProbes.get>> = { kind };
+    journalProbes.set(runId, probe);
+    try {
+      const reply = await callStarter("run-resume", { runId });
+      const outcome = await drives.get(runId)?.done;
+      const after = await view(callStarter, runId);
+      const landed = activations(after) - activations(before);
+      const fault = probe.fault instanceof Error ? { name: probe.fault.name, message: probe.fault.message, cause: String(probe.fault.cause) } : undefined;
+      console.log(`  journal ${kind}: ${JSON.stringify({ reply: reply.error ?? reply.data, outcome, landed, status: after?.status, fault,
+        orderedClose: probe.orderedClose, closed: probe.closed, dropped: probe.dropped })}`);
+      const noNewStatus = before?.status?.epoch === after?.status?.epoch;
+      if (kind === "diagnostic-ok") {
+        c("a readable journal with no spec still leads to a genuine precondition refusal", landed === 0 && noNewStatus
+          && reply.error?.code === "failed-precondition" && /has a journal but no record/i.test(reply.error.message));
+      } else {
+        c(`${kind}: the named broker request was interrupted with the expected activation evidence`, fault !== undefined
+          && probe.dropped === true && landed === (kind === "close" ? 1 : 0) && noNewStatus);
+        c(`${kind}: the interruption releases the attempt without a false program failure`, outcome?.status === "released"
+          && outcome.reason.name === "ResumeJournalReadInterrupted" && /journal/i.test(outcome.reason.message)
+          && (kind === "diagnostic-timeout" || probe.orderedClose === true && /closed by the Manager|Manager closed/i.test(outcome.reason.message)));
+        if (kind === "diagnostic-timeout") c("a settled diagnostic timeout is transient without a new activation", reply.error?.code === "unavailable"
+          && reply.error.outcome === "not-executed" && /missing run record/i.test(reply.error.message));
+      }
+    } finally { journalProbes.delete(runId); }
+  }));
 } catch {
   unreached("static cells", "the static rig threw before every cell ran");
 }
@@ -510,6 +811,7 @@ for (const nc of conns) await nc.close().catch(() => undefined);
 try { await mgr?.stop({ withAgents: true }); } catch { /* teardown */ }
 try { await mgrB?.stop({ withAgents: true }); } catch { /* teardown */ }
 try { await delivery?.stop(); } catch { /* teardown */ }
+await closeManagerRelay?.();
 await brokerA?.stop().catch(() => undefined);
 for (const d of scratch) rmSync(d, { recursive: true, force: true });
 
