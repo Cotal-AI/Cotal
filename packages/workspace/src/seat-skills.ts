@@ -170,7 +170,7 @@ export function operatingModelChange(choice: NonNullable<SkillChoice["operatingM
     if (chosen && !versionInRange(chosen.version, use.version))
       throw new Error(`${pin.package}@${pin.version} needs ${use.package} ${use.version}, and the agent has ${chosen.version}; choose that package in a version it takes`);
     if (chosen && !chosen.only) return [];
-    const { package: name, version, checksum } = chosen ?? pinReference({ package: use.package, version: use.version }).pin;
+    const { package: name, version, checksum } = chosen ?? pinReference({ package: use.package, version: use.version, neededBy: `${pin.package}@${pin.version}` }).pin;
     return [{ package: name, version, checksum, ...(use.skills ? { only: [...new Set([...(chosen?.only ?? []), ...use.skills])] } : {}) }];
   });
   return {
