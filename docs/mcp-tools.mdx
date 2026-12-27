@@ -39,6 +39,7 @@ A manager on another Cotal release can refuse an argument its contract does not 
 | [`cotal_status`](#cotal_status)                       | set your status / attention            | updates your own presence / attention                                                                    |
 | [`cotal_channel_info`](#cotal_channel_info)           | what a channel is for                  | read-only                                                                                                |
 | [`cotal_channels`](#cotal_channels)                   | list channels                          | read-only                                                                                                |
+| [`cotal_tags`](#cotal_tags)                           | list or change channel tags            | reads or changes channel tags                                                                            |
 | [`cotal_channel_mode`](#cotal_channel_mode)           | silence or mute a channel              | sets your own per-channel receive preference (quiet / muted / normal)                                    |
 | [`cotal_join`](#cotal_join)                           | join a channel                         | subscribes you to a channel                                                                              |
 | [`cotal_leave`](#cotal_leave)                         | leave a channel                        | unsubscribes you from a channel                                                                          |
@@ -241,6 +242,23 @@ List the channels you are on or may join, with each one's purpose.
 | `filter` | string  | no       | Only channels whose name contains this text (case-insensitive).                                         |
 | `all`    | boolean | no       | Also list agents' event channels and channels outside your read ACL.                                    |
 | `after`  | string  | no       | Continue a long list after this channel name, as the previous reply says. Pass the same filter and all. |
+
+## `cotal_tags`
+
+*list or change channel tags*
+
+List or change the tags on channels. A channel tag is a short label such as `triage` or `status:ready` that people and agents sort channels by. It gives nobody access and changes no permission. `set` replaces every value of one category; `add` keeps the others. This action needs `tags` and read access to the channel for you and everyone who started you. Do not repeat a change whose outcome is unknown.
+
+* **Side-effect:** reads or changes channel tags.
+* **Available:** requires the `tags` capability and a user-auth mesh that serves channel tags.
+* Started agents can edit tags when the auth service approves their current grants. For now, only a person's own signed-in session can list tags. If a change is unconfirmed, have an authorized reader check the tags before attempting another change.
+
+| Argument   | Type                                 | Required | Meaning                                                                                          |
+| ---------- | ------------------------------------ | -------- | ------------------------------------------------------------------------------------------------ |
+| `action`   | `list` \| `add` \| `remove` \| `set` | yes      | List tags with `list`, or change them with `add`, `remove` or `set`.                             |
+| `channels` | string\[]                            | no       | List only: 1 to 50 distinct concrete channel names.                                              |
+| `channel`  | string                               | no       | Edits only: one concrete channel name.                                                           |
+| `tag`      | string                               | no       | Edits only: a lowercase tag such as `triage` or `status:ready`; `set` requires `category:value`. |
 
 ## `cotal_channel_mode`
 

@@ -46,6 +46,7 @@ const uses: [string, (port: LogicPort, owner: Owner) => unknown][] = [
   ["read.channelFrontier", (p) => p.read.channelFrontier("ext.sample.thread")],
   ["call.readPluginMentionHistory", (p) => p.call.readPluginMentionHistory({ channel: "ext.sample.thread", message: "m", seq: 1 })],
   ["call.invokeService", (p) => p.call.invokeService("manager", "ps")],
+  ["call.displayLabels", (p) => p.call.displayLabels("label-add", { channel: "general", tag: "triage" })],
   ["call.tap", (p) => p.call.tap(() => {}, "x")],
   ["receipt", (p, o) => p.receipt(o.refer(delivery), "surfaced")],
 ];
@@ -79,7 +80,7 @@ try {
     const before = touched.length;
     let answer: unknown;
     const result = await outcome(() => (answer = use(retired, owner)));
-    if (name === "read.channelFrontier" || name === "call.readPluginMentionHistory")
+    if (name === "read.channelFrontier" || name === "call.readPluginMentionHistory" || name === "call.displayLabels")
       check(`2 ${name} returns a rejected promise rather than throwing`, answer instanceof Promise);
     check(`2 ${name} on a retired port is refused`, result instanceof Error && /retired/.test(result.message), { result: String(result) });
     check(`2 ${name} on a retired port touches no endpoint member`, touched.length === before, { touched: touched.slice(before) });
