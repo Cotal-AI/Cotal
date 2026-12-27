@@ -273,7 +273,8 @@ async function checkWakeSettings(caller: Caller, other: Caller, now: boolean) {
   const next = launches.findLast((opts) => opts.name === name);
   assert.ok(next && next !== launch);
   const awake = await inspect(caller, name);
-  check(`${name}: wake preserves launch settings`, isDeepStrictEqual(launchSettings(next), expected), launchSettings(next));
+  check(`${name}: wake preserves launch settings, and names nothing again`,
+    isDeepStrictEqual(launchSettings(next), { ...expected, autoName: undefined }), launchSettings(next));
   check(`${name}: wake does not reissue the kickoff or fork`, next.prompt === undefined && next.firstCommand === undefined && next.resume === undefined);
   check(`${name}: wake targets the recorded conversation`, next.reopenSession === saved && next.continueSession === undefined);
   check(`${name}: the restarted process keeps the same channels and access`,

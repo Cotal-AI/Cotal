@@ -1,6 +1,6 @@
 import { EpEnvelopeError, sameManagedGrantCustody, type ManagedGrantCustody, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationRequest, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
 import { validateRetainedManagedAgent } from "./continuity.js";
-import { readAgentExchangeRow, SpawnerGrantRefusal } from "./ledger.js";
+import { readAgentExchangeRow } from "./ledger.js";
 import {
   classifyRemoteRetainedAgentRefusal, completeRemoteRetainedAgentRefusal, completeRemoteRetainedAgentValidation, retainedAgentRefusalAuditLine,
   type ReadRetainedLifecycleHead,
@@ -28,23 +28,15 @@ export async function settleRetainedAgentValidation(
       return refusal;
     }
   }
-  let authority: Awaited<ReturnType<typeof validateRetainedManagedAgent>>;
-  try {
-    authority = await validateRetainedManagedAgent({
-      store: deps.store,
-      dir: deps.dir,
-      space: deps.space,
-      owner: retained.target.owner,
-      actor: retained.target.actor,
-      actorToken: retained.actorToken,
-      sentinelCreds: retained.sentinelCreds,
-    });
-  } catch (error) {
-    if (!(error instanceof SpawnerGrantRefusal)) throw error;
-    const refusal = completeRemoteRetainedAgentRefusal(retained, owner, "revoked");
-    deps.log(retainedAgentRefusalAuditLine(refusal));
-    return refusal;
-  }
+  const authority = await validateRetainedManagedAgent({
+    store: deps.store,
+    dir: deps.dir,
+    space: deps.space,
+    owner: retained.target.owner,
+    actor: retained.target.actor,
+    actorToken: retained.actorToken,
+    sentinelCreds: retained.sentinelCreds,
+  });
   const answer = completeRemoteRetainedAgentValidation(retained, owner, authority);
   if (retained.includeRootExpiresAt !== true) return answer;
   const rootExpiresAt = await retainedRootExpiry(deps.dir, retained, "remote-manager", deps.readRootExpiry);

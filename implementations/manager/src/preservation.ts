@@ -1122,7 +1122,6 @@ export class Preservation {
         events: launch.events,
         eventPayloads: this.config.eventPayloadsWithheld ? false : launch.eventPayloads,
         ...optInLaunchFields(launch),
-        ...(launch.autoName ? { autoName: true as const } : {}),
         shareTools: launch.shareTools,
         forkSource: launch.forkSource,
         ...(launch.resumed ? { resumed: launch.resumed } : {}),

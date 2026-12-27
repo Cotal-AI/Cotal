@@ -21,7 +21,7 @@ import { checkSeatRecordLaunch, HeldSeatRecordError, reportHeldSeatRecord, super
 import type { TeardownTarget } from "./retirement.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
-import { watchConnectorHolder } from "./seat-custody.js";
+import { reopensStoppedRun, watchConnectorHolder } from "./seat-custody.js";
 import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readChannelMode } from "./plugin-channel-mode.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
@@ -152,8 +152,7 @@ export class SeatStart {
   }
 
   private async recordReadySeat(
-    managed: ManagedAgent, connector: ExecutionConnector, runtime: ExecutionRuntime,
-    exact: boolean, reopenSession: string | undefined, hooks?: SpawnHooks,
+    managed: ManagedAgent, connector: ExecutionConnector, exact: boolean, reopenSession: string | undefined, hooks?: SpawnHooks,
   ): Promise<ControlReply | undefined> {
     if (managed.restart) {
       const unbound = await this.armSpawnedSeat(managed, connector, exact, reopenSession, managed.launch.cwd);
@@ -162,8 +161,6 @@ export class SeatStart {
         await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: unbound } });
         return { ok: false, error: unbound };
       }
-      if (connector.supportsSleep && connector.supportsSessionReopen && runtime.sleepPolicy === "stop")
-        managed.keepAfterHostRestart = true;
     }
     if (managed.restart?.policy) {
       try {
@@ -855,6 +852,8 @@ export class SeatStart {
     // took it. A write that failed sets nothing, so the finally never removes a file it did not make.
     let snapshotUid: string | undefined;
     let skillStoreUid: string | undefined;
+    // The start record of a run that no live seat took yet.
+    let unplaced: { name: string; lifecycleUid: string } | undefined;
     let buildingLaunch = false;
     // Taken right before the try so its finally is the only release; a refusal belongs above the
     // allocation, where there is no name to give back.
@@ -1223,7 +1222,6 @@ export class SeatStart {
           // recorded launch must carry it for the restart gate (and preserve) to see it. A once
           // seat's prompt is its task, which no relaunch may submit again.
           prompt: onceTask ? undefined : prompt,
-          ...(launchOpts.autoName === true ? { autoName: true } : {}),
           subscribe,
           allowSubscribe,
           allowPublish,
@@ -1257,8 +1255,9 @@ export class SeatStart {
             }
           : {}),
       };
+      if (starting.restart?.sessionStatePath && reopensStoppedRun(this.config, this.state, connector, runtime)) starting.keepAfterHostRestart = true;
       if (spec) {
-        spec[beforeWorkScopeLaunch] = (reference, pid) => this.seatCustody.recordStartingWork(starting, reference, pid);
+        spec[beforeWorkScopeLaunch] = (reference, pid) => { unplaced = { name, lifecycleUid }; this.seatCustody.recordStartingWork(starting, reference, pid); };
         handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
       }
       const managed: ManagedAgent = { ...starting, handle: handle! };
@@ -1282,6 +1281,7 @@ export class SeatStart {
         });
       }
       this.place(name, managed);
+      unplaced = undefined;
       if (managed.handle.workReference) this.seatCustody.refreshSeatRecord(managed);
       if (managed.once) this.watchOnceExit(managed);
       // The live slot now owns teardown — freeSlot deprovisions this identity on exit — so the
@@ -1363,7 +1363,7 @@ export class SeatStart {
           return { ok: false, error: refused };
         }
       }
-      const recordRefusal = await this.recordReadySeat(managed, connector, runtime, exact, reopenSession, hooks);
+      const recordRefusal = await this.recordReadySeat(managed, connector, exact, reopenSession, hooks);
       if (recordRefusal) return recordRefusal;
       this.watchExit(managed);
       // Reply with the id the slot actually carries (user-mode: the owner.actor principal —
@@ -1405,6 +1405,7 @@ export class SeatStart {
       return { ok: false, error };
     } finally {
       this.namesCapacity.release(name);
+      if (unplaced) this.seatCustody.dropSeatRecord(unplaced);
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
       const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid);

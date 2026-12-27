@@ -412,7 +412,6 @@ export interface ManagerResumeAgent {
     modes?: LaunchModes;
     /** Kickoff prompt from the persona/manifest launch form; a stale-restart re-submits it. */
     prompt?: string;
-    autoName?: true;
     subscribe?: string[];
     allowSubscribe: string[];
     allowPublish?: string[];

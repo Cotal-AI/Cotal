@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { controlCall, discardLaunchArtifacts, mintLifecycleUid, type LaunchOpts } from "@cotal-ai/core";
-import { controlEndpoint, startControlServer, type AgentConfig, type InboxItem, type InboxScope, type MeshAgent } from "@cotal-ai/connector-core";
+import { CommandRefused, controlEndpoint, OptionRefused, startControlServer, type AgentConfig, type InboxItem, type InboxScope, type MeshAgent } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { startBridgeServer } from "../src/bridge.js";
+import { hermesCommands } from "../src/commands.js";
 import { hermesConnector } from "../src/extension.js";
 import { profileControl } from "../src/profile-control.js";
 import { profileHost, recordedGatewayExited } from "../src/profile-process.js";
@@ -273,13 +274,22 @@ async function sleepSmoke() {
     let turns = 0;
     let idle = false;
     let toolFinished = false;
+    let holdCheck = false;
+    let answerCheck: (() => void) | undefined;
+    const asked: string[] = [];
     let buffer = "";
     client.setEncoding("utf8").on("data", (data: string) => {
       buffer += data;
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const frame = JSON.parse(buffer.slice(0, nl));
         buffer = buffer.slice(nl + 1);
-        if (frame.t === "sleep_check") send(client, { t: "answer", id: frame.id, ok: true, data: idle ? { idle: true } : { reason: "scheduled jobs" } });
+        asked.push(frame.t);
+        if (frame.t === "sleep_check") {
+          const answer = () => send(client, { t: "answer", id: frame.id, ok: true, data: idle ? { idle: true } : { reason: "scheduled jobs" } });
+          if (holdCheck) answerCheck = answer;
+          else answer();
+        }
+        if (frame.t === "interrupt") send(client, { t: "answer", id: frame.id, ok: true, data: { state: "interrupted" } });
         if (frame.t === "incoming") { turns++; send(client, { t: "delivered", recvKey: frame.msg.recvKey }); }
         if (frame.t === "tool_result" && frame.id === "tool") toolFinished = frame.ok === true && !frame.isError;
       }
@@ -311,6 +321,21 @@ async function sleepSmoke() {
     check("a finished tool does not clear a still-pending reply", /reply or tool call/.test((await call("quiesce")).reason) && !latched);
     outbound.get("reply")!();
     await until(() => bridge.sleepRefusal() === undefined ? true : undefined);
+    const commands = hermesCommands(() => bridge, { managedProfile: true });
+    holdCheck = true;
+    asked.length = 0;
+    const checking = call("quiesce");
+    await until(() => answerCheck);
+    const [setting, model] = await Promise.allSettled([commands.options!.setOption!("busy-input-mode", "steer"), commands.setModel!("smoke", undefined)]);
+    check("a setting or model change is refused unsent while Hermes checks whether it can sleep",
+      setting.status === "rejected" && setting.reason instanceof OptionRefused && setting.reason.code === "failed-precondition" &&
+      model.status === "rejected" && model.reason instanceof CommandRefused && asked.join() === "sleep_check", { setting, model, asked });
+    check("the owner's stop still reaches Hermes during that check", await commands.interrupt!() === "interrupted" && asked.join() === "sleep_check,interrupt", asked);
+    answerCheck!();
+    check("the check then ends as Hermes answers it", (await checking).ok === true && latched);
+    check("a stop finds nothing running once Hermes is asleep, and sends nothing", await commands.interrupt!() === "idle" && asked.join() === "sleep_check,interrupt", asked);
+    holdCheck = false;
+    assert.equal((await call("unquiesce")).ok, true);
     item = { ...incoming, kind: "channel", channel: "general", historical: true };
     const first = await call("quiesce");
     check("a pull-only channel message does not prevent quiesce or change its repeated session proof",

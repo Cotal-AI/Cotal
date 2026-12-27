@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentHandle, LaunchSpec, Runtime, RuntimeReference } from "@cotal-ai/core";
 import { processStatFields } from "@cotal-ai/seat";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { terminalWriter } from "../src/runtime/darwin-terminal.js";
+import { spawnHeadless } from "../src/runtime/headless.js";
 import { createRuntime } from "../src/runtime/index.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import { beforeWorkScopeLaunch, PtyWorkScopes, type ScopedLaunchSpec, type WorkClosure } from "../src/runtime/work-scope.js";
@@ -254,10 +256,68 @@ async function platformProof(platform: "darwin" | "win32"): Promise<void> {
   pass(`${platformName} selection keeps per-run records across restart and refuses invalid or reused records`);
 }
 
+async function unprovedHeadlessStop(): Promise<void> {
+  const mac = standIn("Mac");
+  let failures = 1;
+  const closure: WorkClosure = { ...mac, close: async (location) => {
+    if (failures-- > 0) throw new Error("the fixture could not prove the end");
+    await mac.close(location);
+  } };
+  const scopes = new PtyWorkScopes({}, root, "darwin", { darwin: closure, win32: standIn("Windows") });
+  const handle = spawnHeadless("worker", { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"],
+    env: { PATH: process.env.PATH ?? "" }, headless: true }, root, scopes);
+  assert.ok(handle.pid);
+  process.kill(handle.pid, "SIGKILL");
+  await handle.waitForExit!();
+  assert.equal(handle.status(), "exited");
+  handle.stop({ graceful: false });
+  await assert.rejects(handle.waitForExit!(), /could not prove the end/);
+  assert.equal(handle.status(), "running");
+  await assert.rejects(handle.waitForExit!(), /could not prove the end/);
+  handle.stop({ graceful: false });
+  await handle.waitForExit!();
+  assert.equal(handle.status(), "exited");
+  pass("a headless stop that proved nothing stays running, and the next stop can still prove it");
+}
+
+/** A pipe that takes part of a write, like a terminal whose program reads slowly. */
+async function slowTerminal(): Promise<void> {
+  const path = join(root, "slow-terminal");
+  execFileSync("mkfifo", [path]);
+  const reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  const writer = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
+  try {
+    let open = true;
+    const write = terminalWriter(writer, () => open);
+    const parts = [Buffer.alloc(200_000, "a"), "é", Buffer.alloc(150_000, "b"), "end"];
+    for (const part of parts) write(part);
+    const expected = Buffer.concat(parts.map((part) => Buffer.from(part)));
+    const chunks: Buffer[] = [];
+    let length = 0;
+    const buffer = Buffer.alloc(9_000);
+    await eventually(() => {
+      let read = 0;
+      try { read = readSync(reader, buffer); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error; }
+      chunks.push(Buffer.from(buffer.subarray(0, read)));
+      length += read;
+      return length >= expected.length ? true : undefined;
+    });
+    assert.ok(Buffer.concat(chunks).equals(expected));
+    open = false;
+    write("after the terminal closed");
+    await delay(50);
+    assert.throws(() => readSync(reader, buffer), { code: "EAGAIN" });
+  } finally { closeSync(writer); closeSync(reader); }
+  pass("terminal input arrives whole and in order when the terminal takes only a part of it");
+}
+
 try {
   await offline();
   await platformProof("darwin");
   await platformProof("win32");
+  await unprovedHeadlessStop();
+  await slowTerminal();
   const runtime = createRuntime("pty", "work");
   const hosted = createRuntime("pty", "work", { space: "work", managerInstanceId: "work" });
   for (const candidate of [runtime, hosted]) {

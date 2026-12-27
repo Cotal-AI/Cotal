@@ -149,7 +149,6 @@ export interface ManagedLaunch {
   variant?: string;
   modes?: LaunchModes;
   prompt?: string;
-  autoName?: true;
   subscribe?: string[];
   allowSubscribe: string[];
   allowPublish?: string[];

@@ -180,6 +180,8 @@ export interface BridgeServer {
   connected(): boolean;
   sleepRefusal(): string | undefined;
   checkSleep(): Promise<string | undefined>;
+  /** The gateway confirmed it is idle and takes nothing new until {@link releaseSleep}. */
+  readonly quiet?: boolean;
   releaseSleep(): void;
   /** The subscribed adapter confirmed it can read native Tasks. */
   readonly nativeTasks?: boolean;
@@ -576,7 +578,10 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     ...sleep.bridge,
     beforeTurn: () => events.beforeTurn?.(),
     submitTurn: (text, images) => sleep.held ? Promise.reject(new CommandRefused("failed-precondition", "Hermes is quiescing")) : desk.submitTurn(text, images),
-    ask: (request, args, signal) => sleep.held ? Promise.reject(new Error("Hermes is quiescing")) : desk.ask(request, args, signal),
+    // Nothing is sent while the gateway prepares to sleep, except the owner's stop.
+    ask: (request, args, signal) => sleep.held && request !== "interrupt"
+      ? Promise.reject(new GatewayRefused("failed-precondition", "Hermes is quiescing")) : desk.ask(request, args, signal),
+    get quiet() { return sleep.confirmed; },
     get nativeTasks() { return adapter !== undefined && adapterNativeTasks; },
     get nativeCheckpoints() { return adapter !== undefined && adapterNativeCheckpoints; },
     get nativeMcpWrites() { return adapter !== undefined && adapterNativeMcpWrites; },

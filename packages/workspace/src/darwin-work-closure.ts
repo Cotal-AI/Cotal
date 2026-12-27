@@ -18,6 +18,8 @@ type Support = { supported: true; domain: string } | { supported: false; reason:
 
 const pause = new Int32Array(new SharedArrayBuffer(4));
 const pendingClosures = new Map<string, Promise<void>>();
+/** How long a relay may take to report the end of work whose processes are all gone. */
+const RELAY_GRACE_MS = 1_000;
 const launchctl = (...args: string[]) => spawnSync("/bin/launchctl", args, { encoding: "utf8", timeout: 4_000, windowsHide: true });
 const explain = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -177,8 +179,9 @@ function preflight(directory: string) {
   if (host.boot !== spec.boot) return { spec, identity: undefined, attempted: undefined, relay: undefined };
   if (identity) {
     const live = native.coalitionIdentity(identity.pid);
-    if (live && (live.unique !== identity.unique || live.version !== identity.version || live.coalition !== identity.coalition)) {
-      throw new Error("the recorded macOS launcher PID has been reused or its coalition does not match");
+    // Another process may hold an exited launcher's PID. The coalition's number is never used twice in one boot.
+    if (live?.unique === identity.unique && (live.version !== identity.version || live.coalition !== identity.coalition)) {
+      throw new Error("the recorded macOS launcher does not match its coalition");
     }
     if (!witness || witness.pid !== identity.pid || witness.unique !== identity.unique || witness.version !== identity.version || witness.coalition !== identity.coalition ||
         !relay || relay.pid !== identity.relayPid || relay.version !== identity.relayVersion || relay.coalition === identity.coalition) {
@@ -227,16 +230,24 @@ async function closeWork(directory: string): Promise<void> {
     const launcher = readProcess(directory, "launcher");
     if (launcher) await waitForProcessExit(launcher, "launcher");
   }
-  if (relay) await waitForProcessExit(relay, "relay");
+  if (relay && !await exitedWithin(relay, RELAY_GRACE_MS)) {
+    // Its launcher ended before it connected, and the relay would wait out its own connection limit.
+    darwinProcessBinding().signalIdentity(relay.pid, relay.version, true);
+    await waitForProcessExit(relay, "relay");
+  }
   removeSocketDirectory(spec.label);
 }
 
 async function waitForProcessExit(process: DarwinCoalitionProcess, name: string): Promise<void> {
-  const end = Date.now() + 3_000;
+  if (!await exitedWithin(process, 3_000)) throw new Error(`the macOS work ${name} has not yet exited`);
+}
+
+async function exitedWithin(process: DarwinCoalitionProcess, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
   for (;;) {
     const live = darwinProcessBinding().coalitionIdentity(process.pid);
-    if (!live || live.unique !== process.unique || live.version !== process.version) return;
-    if (Date.now() >= end) throw new Error(`the macOS work ${name} has not yet exited`);
+    if (!live || live.unique !== process.unique || live.version !== process.version) return true;
+    if (Date.now() >= end) return false;
     await delay(25);
   }
 }

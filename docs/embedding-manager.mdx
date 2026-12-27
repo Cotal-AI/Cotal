@@ -297,7 +297,8 @@ seat; a seat whose lifecycle head is still `active` or `retiring` stays untyped.
 every result coordinate back to its inventory before it acts on the answer. Do not copy the provider's `issuer.json` or `callout.json` into the participant
 store. Both contain private signing or exchange authority.
 
-The Manager sends `includeRootExpiresAt: true` when preparing to sleep an agent. The host checks
+The Manager sends `includeRootExpiresAt: true` when it prepares to sleep an agent, keeps one that
+stopped unexpectedly, or wakes one whose expiry it could not read then. The host checks
 that the same instance holds the target lifecycle and adds only `authority.rootExpiresAt`, the
 current root credential's expiry in Unix milliseconds, when known. This read mints no credential.
 The Manager refuses sleep if it cannot verify the expiry. Ordinary retained validation omits this
@@ -344,8 +345,8 @@ provisions that UID's durables, and returns the daemon's public exchange URL as
 `agentBearerExchangeUrl`; a daemon started without `--exchange-public-port` refuses enrollment.
 Before launching the child, the manager requires HTTPS or an HTTP loopback IP literal for this URL,
 using the same rule as `cotal agent-bearer`. A name such as `localhost` does not qualify for HTTP.
-Stock v1 HTTP enrollment and retained validation omit `rootExpiresAt`, so older Managers can
-still read those answers. An embedded auth host can use the authority plane's
+Stock v1 HTTP enrollment, and retained validation without `includeRootExpiresAt: true`, omit
+`rootExpiresAt`, so older Managers can still read those answers. An embedded auth host can use the authority plane's
 `readRetainedRootExpiresAt` to read the current root expiry in epoch milliseconds without minting
 a credential. If no root exists, the lookup returns `undefined`.
 A retry with the same token digest answers the same UID while its parent's current grant covers it,

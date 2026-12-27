@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -135,9 +135,22 @@ async function suite() {
     killFixture(leader.pid, leader.version);
     await until(() => !alive(leader.pid) ? true : undefined, "launchd job launcher death");
     assert.ok(leaderPids.every(alive));
+    // Another process has the launcher's PID by now, as macOS gives an ended process's number out again.
+    for (const file of ["identity", "launcher"]) {
+      const path = recordPath("leader", file);
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), pid: unrelated.pid }));
+    }
     await end("leader");
     assert.ok(leaderPids.every((pid) => !alive(pid)));
-    pass("launchd job launcher died while its work remained");
+    assert.ok(alive(unrelated.pid));
+    pass("launchd job launcher died while its work remained, and another process took its PID");
+
+    const early = join(root, "early");
+    const soon = start("early", ["-e", tree, early], { TREE: tree });
+    await end("early");
+    await soon.exited;
+    assert.ok(!existsSync(early) || readFileSync(early, "utf8").trim().split("\n").every((pid) => !alive(Number(pid))));
+    pass("close right after record ends a relay whose launcher may not have connected yet");
 
     const interrupted = join(root, "interrupted");
     const waiting = start("interrupted", ["-e", tree, interrupted], { TREE: tree }, false);
@@ -156,7 +169,7 @@ async function suite() {
     pass("interruption before record never runs the command");
 
     await testBadRecords(root, recordPath, end, other, launcher);
-    pass("damaged, foreign, other-computer and reused-PID records refuse without killing");
+    pass("damaged, foreign, other-computer and changed identity records refuse without killing");
 
     const args = ["-e", `console.log(JSON.stringify([process.cwd(),process.argv.slice(1),process.env.ONLY]));console.error('stderr');process.exitCode=37`, "x y", `a"b'c`];
     const env = { ONLY: "value with 'quotes' and spaces" };
@@ -209,7 +222,7 @@ async function testBadRecords(root: string, path: (id: string, file: string) => 
     assert.notEqual(identity.pid, dead.pid);
     writeFileSync(identityPath, JSON.stringify({ ...identity, unique: String(BigInt(String(identity.unique)) + 1n) }));
     if (typeof identity.pid !== "number" || !alive(identity.pid)) throw new Error("the original launcher must still own its PID");
-    await assert.rejects(end("other"), /reused/);
+    await assert.rejects(end("other"), /does not match the launcher's record/);
     assert.ok(other.every(alive));
   } finally {
     writeFileSync(reservationPath, reservation);

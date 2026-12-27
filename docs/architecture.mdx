@@ -38,9 +38,10 @@ A connector gives an application such as OpenCode or Claude Code its Cotal tools
 On Linux, the built-in PTY runtime gives each launch its own cgroup when the unified cgroup v2
 hierarchy is mounted and the user service manager answers. User lingering must be enabled or the
 Manager must already run under the user service. Ordinary launches remain available if these
-requirements are not met. macOS and Windows do not use work scopes.
+requirements are not met. On macOS each launch is a launchd job of its own, and on Windows it runs
+in a job object of its own.
 
-The cgroup includes descendants that detach. It excludes work handed to another service, such as a
+Each of the three includes descendants that detach. It excludes work handed to another service, such as a
 container engine, a separately started service unit, or a remote machine. This is insufficient for
 [automatic supervision](workflow-effects.mdx#supervision).
 

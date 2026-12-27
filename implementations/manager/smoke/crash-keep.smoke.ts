@@ -5,20 +5,24 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createSpaceAuth, mintCreds, newIdentity, registry, setupSpaceStreams, type Connector, type RuntimeProvider } from "@cotal-ai/core";
+import { createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, registry, setupSpaceStreams, type Connector, type LaunchSpec, type RuntimeProvider } from "@cotal-ai/core";
 import { controlEndpoint } from "@cotal-ai/connector-core";
 import { GRACE_MS, probeWorkScopes, processStatFields } from "@cotal-ai/seat";
-import { authDir, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { authDir, bootIdentity, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
-import { readSeatRecord, seatRecordPath, writeAsleepSeatRecord, writeSeatRecord } from "../src/resume.js";
+import { checkSeatRecordLaunch, readSeatRecord, seatRecordPath, writeAsleepSeatRecord, writeSeatRecord } from "../src/resume.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
-import { PtyWorkScopes } from "../src/runtime/work-scope.js";
+import { processHost } from "../src/runtime/stopped-processes.js";
+import { beforeWorkScopeLaunch, PtyWorkScopes, type ScopedLaunchSpec } from "../src/runtime/work-scope.js";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 
 const connector = "crash-fixture";
 const unscopedRuntime = "unscoped-fixture";
+const recordingRuntime = "recording-fixture";
+const failedStarts = new Set<string>();
+const startRecords = new Map<string, boolean>();
 const launches: { reopen?: string; continue?: string; notice?: string }[] = [];
 const controlDirs: string[] = [];
 const failedReopens = new Set<string>();
@@ -133,6 +137,25 @@ const noScope: RuntimeProvider = { kind: "runtime", name: unscopedRuntime, avail
   };
 } };
 registry.register(noScope);
+/** Records each start as a contained run does, on a computer without containers too. */
+const recording: RuntimeProvider = { kind: "runtime", name: recordingRuntime, available: () => true, create: () => {
+  const env = { DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(process.env.COTAL_SEAT_ROOT!, "missing-bus")}` };
+  const pty = new LegacyPtyRuntime(env, new PtyWorkScopes(env, process.env.COTAL_SEAT_ROOT!, "linux"));
+  return {
+    kind: recordingRuntime, streamsTerminal: true, sleepPolicy: "stop",
+    spawn(name, spec: LaunchSpec, cwd) {
+      const record = (pid?: number) => (spec as ScopedLaunchSpec)[beforeWorkScopeLaunch]?.({ kind: recordingRuntime, id: `work-${"0".repeat(32)}` }, pid);
+      record();
+      startRecords.set(name, existsSync(recordPath(name)));
+      if (failedStarts.delete(name)) throw new Error("the fixture could not start the process");
+      const handle = pty.spawn(name, spec, cwd);
+      record(handle.pid);
+      return Object.assign(handle, { kind: recordingRuntime });
+    },
+  };
+} };
+registry.register(recording);
+let recordPath = (_name: string): string => { throw new Error("the fixture has no space yet"); };
 
 class TestManager extends Manager {
   row(name: string) { return this.list().find((row) => row.name === name); }
@@ -160,8 +183,8 @@ async function until<T>(read: () => T | undefined): Promise<T> {
 /** The agent's own process. The row can name the program that starts it in its container instead. */
 const agentPid = (statePath: string): number => Number(readFileSync(`${statePath}.pid`, "utf8"));
 
-async function start(manager: TestManager, root: string, name: string, agent = connector, runtime = "pty") {
-  writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nWork.\n`);
+async function start(manager: TestManager, root: string, name: string, agent = connector, runtime = "pty", channels = "") {
+  writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n${channels}---\nWork.\n`);
   const result = await manager.startAgent({ name, agent, runtime, events: false });
   assert.ok(result.ok, JSON.stringify(result));
   const row = manager.row(name);
@@ -284,13 +307,81 @@ async function checkHeadlessHandover(manager: TestManager, root: string, tracked
 
 type RestartManager = () => Promise<TestManager>;
 
-/** Why this computer's systemd user manager can't move a process into another unit, which the escaped cell needs. */
+/** A start leaves a record only for a run that can be started again, and none for a run that never began. */
+async function checkStartRecords(manager: TestManager, root: string, space: string): Promise<void> {
+  const name = "failed-start";
+  failedStarts.add(name);
+  writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nWork.\n`);
+  const failed = await manager.startAgent({ name, agent: connector, runtime: recordingRuntime, events: false });
+  assert.match(failed.error ?? "", /could not start the process/, JSON.stringify(failed));
+  assert.equal(startRecords.get(name), true, "the start was recorded before the process");
+  assert.equal(readSeatRecord(root, space, name), undefined, "a failed start keeps no record");
+  // The failed start's own retirement frees the name a moment later.
+  let retried = await manager.startAgent({ name, agent: connector, runtime: recordingRuntime, events: false });
+  for (const end = Date.now() + 15_000; !retried.ok && /terminalizing|retir/.test(retried.error ?? "") && Date.now() < end;) {
+    await delay(100);
+    retried = await manager.startAgent({ name, agent: connector, runtime: recordingRuntime, events: false });
+  }
+  assert.ok(retried.ok, JSON.stringify(retried));
+  const live = readSeatRecord(root, space, name);
+  assert.ok(live?.version === "cotal-seat-record/v2" && live.state === "live" && live.agent.identity.lifecycleUid === manager.row(name)?.lifecycleUid && live.launchProcess);
+  assert.ok((await manager.despawn(name)).ok);
+
+  await start(manager, root, "plain-start", "no-reopen-fixture", recordingRuntime);
+  assert.equal(startRecords.get("plain-start"), false, "an agent that cannot be started again gets no record");
+  assert.equal(readSeatRecord(root, space, "plain-start"), undefined);
+  assert.ok((await manager.despawn("plain-start")).ok);
+
+  // The record holds channel names of up to 512 characters. A longer one must still start.
+  await start(manager, root, "long-channel", connector, recordingRuntime, `subscribe: [${"c".repeat(600)}]\n`);
+  assert.equal(startRecords.get("long-channel"), false);
+  assert.equal(readSeatRecord(root, space, "long-channel"), undefined);
+  assert.ok((await manager.despawn("long-channel")).ok);
+}
+
+/** After a computer restart, a run that nothing can start again must not keep its name. */
+async function checkBootRecordsThatCannotStart(manager: TestManager, root: string, space: string, servers: string): Promise<void> {
+  if (process.platform === "win32") return;
+  await start(manager, root, "record-template", connector, recordingRuntime);
+  const template = readSeatRecord(root, space, "record-template");
+  assert.ok(template?.version === "cotal-seat-record/v2" && template.agent.identity.mode === "static");
+  assert.ok((await manager.despawn("record-template")).ok);
+  const successor = new TestManager({ space, servers, runtime: "pty", workspaceRoot: root });
+  const instanceId = mintLifecycleUid();
+  Object.assign(successor["startState"], { userMode: true, managerInstanceId: instanceId });
+  const cells = [
+    { name: "boot-quit", state: { version: 1, sessionId: "saved", status: "quit" }, harness: connector, kept: false },
+    { name: "boot-no-state", state: undefined, harness: connector, kept: false },
+    { name: "boot-harness-away", state: { version: 1, sessionId: "saved", status: "running" }, harness: "missing-fixture", kept: true },
+  ];
+  const credential = template.agent.identity.credential;
+  for (const { name, state, harness } of cells) {
+    const lifecycleUid = mintLifecycleUid();
+    const sessionStatePath = join(root, `${lifecycleUid}.json`);
+    if (state) writeFileSync(sessionStatePath, JSON.stringify(state));
+    writeSeatRecord(root, {
+      version: "cotal-seat-record/v1", instanceId, crashes: [], launchBoot: differentBoot(bootIdentity()!), launchHost: processHost(),
+      agent: { ...template.agent, name, launch: { ...template.agent.launch, connector: harness, sessionId: "saved", sessionStatePath },
+        identity: { mode: "user", owner: "u_fixture", actor: "fixture", lifecycleUid, actorToken: credential, sentinelCredential: credential,
+          health: { kind: "file", path: credential.path } } },
+    });
+    assert.throws(() => checkSeatRecordLaunch(root, space, name), /different live lifecycle/);
+  }
+  await successor["sleepComponent"].recoverBootSleepers();
+  for (const { name, kept } of cells) {
+    assert.equal(readSeatRecord(root, space, name) !== undefined, kept, name);
+    if (!kept) checkSeatRecordLaunch(root, space, name);
+    else rmSync(seatRecordPath(root, space, name));
+  }
+}
+
+/** Why this computer's systemd user manager can't move a process of a contained run into another unit, which the escaped cell needs. */
 function moveRefusal(): string | undefined {
   const unit = `${escapedHelperUnit.replace(/\.service$/, "")}-probe.service`;
   const mover = `require("node:child_process").execFileSync("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
     "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", ${JSON.stringify(unit)}, "", "1", String(process.pid)], { stdio: "pipe" });`;
   execFileSync("systemd-run", ["--user", "--quiet", "--collect", `--unit=${unit}`, "--property=Delegate=yes", "--", "/bin/sleep", "infinity"]);
-  try { execFileSync(process.execPath, ["-e", mover], { stdio: "pipe" }); return undefined; }
+  try { execFileSync("systemd-run", ["--user", "--scope", "--quiet", "--collect", "--", process.execPath, "-e", mover], { stdio: "pipe" }); return undefined; }
   catch (error) { return /Call failed: .*/.exec(String((error as { stderr?: Buffer }).stderr))?.[0] ?? "the call failed"; }
   finally { execFileSync("systemctl", ["--user", "stop", unit], { stdio: "ignore" }); }
 }
@@ -715,6 +806,9 @@ async function main(): Promise<void> {
     await setupSpaceStreams({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: workspaceSecretStore(root).identity });
     await manager.start();
+    recordPath = (name) => seatRecordPath(root, space, name);
+    await checkStartRecords(manager, root, space);
+    await checkBootRecordsThatCannotStart(manager, root, space, broker.servers);
     await checkRecoverable(manager, root, space, restart);
     const deliberate = await start(manager, root, "deliberate");
     writeFileSync(deliberate.statePath, JSON.stringify({ version: 1, sessionId: deliberate.session, status: "quit" }));

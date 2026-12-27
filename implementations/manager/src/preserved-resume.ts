@@ -13,6 +13,7 @@ import { checkSeatRecordLaunch, HeldSeatRecordError, parseResumeCommitArgs, pars
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
 import { launchEvidence } from "./runtime/stopped-processes.js";
 import { seatModeRefusal } from "./harness-sessions.js";
+import { reopensStoppedRun } from "./seat-custody.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -113,6 +114,7 @@ export interface PreservedResumeDeps {
   recordContinuityAtStop: (...args: Parameters<Manager["recordContinuityAtStop"]>) => ReturnType<Manager["recordContinuityAtStop"]>;
   recordSlotCustody: (...args: Parameters<Manager["recordSlotCustody"]>) => ReturnType<Manager["recordSlotCustody"]>;
   recordSlotRuntime: (...args: Parameters<Manager["recordSlotRuntime"]>) => ReturnType<Manager["recordSlotRuntime"]>;
+  dropSeatRecord: (...args: Parameters<Manager["dropSeatRecord"]>) => ReturnType<Manager["dropSeatRecord"]>;
   refreshSeatRecord: (...args: Parameters<Manager["refreshSeatRecord"]>) => ReturnType<Manager["refreshSeatRecord"]>;
   reserveCustody: (...args: Parameters<Manager["reserveCustody"]>) => ReturnType<Manager["reserveCustody"]>;
   resolveConnector: (...args: Parameters<Manager["resolveConnector"]>) => ReturnType<Manager["resolveConnector"]>;
@@ -164,6 +166,7 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
     recordSlotCustody: (...args) => m["recordSlotCustody"](...args),
     recordSlotRuntime: (...args) => m["recordSlotRuntime"](...args),
+    dropSeatRecord: (...args) => m["dropSeatRecord"](...args),
     refreshSeatRecord: (...args) => m["refreshSeatRecord"](...args),
     reserveCustody: (...args) => m["reserveCustody"](...args),
     resolveConnector: (...args) => m["resolveConnector"](...args),
@@ -222,6 +225,7 @@ export class PreservedResume {
   private recordContinuityAtStop(...args: Parameters<Manager["recordContinuityAtStop"]>): ReturnType<Manager["recordContinuityAtStop"]> { return this.deps.recordContinuityAtStop(...args); }
   private recordSlotCustody(...args: Parameters<Manager["recordSlotCustody"]>): ReturnType<Manager["recordSlotCustody"]> { return this.deps.recordSlotCustody(...args); }
   private recordSlotRuntime(...args: Parameters<Manager["recordSlotRuntime"]>): ReturnType<Manager["recordSlotRuntime"]> { return this.deps.recordSlotRuntime(...args); }
+  private dropSeatRecord(...args: Parameters<Manager["dropSeatRecord"]>): ReturnType<Manager["dropSeatRecord"]> { return this.deps.dropSeatRecord(...args); }
   private refreshSeatRecord(...args: Parameters<Manager["refreshSeatRecord"]>): ReturnType<Manager["refreshSeatRecord"]> { return this.deps.refreshSeatRecord(...args); }
   private reserveCustody(...args: Parameters<Manager["reserveCustody"]>): ReturnType<Manager["reserveCustody"]> { return this.deps.reserveCustody(...args); }
   private resolveConnector(...args: Parameters<Manager["resolveConnector"]>): ReturnType<Manager["resolveConnector"]> { return this.deps.resolveConnector(...args); }
@@ -298,7 +302,6 @@ export class PreservedResume {
         model: a.launch.model,
         variant: a.launch.variant,
         ...(a.launch.modes ? { modes: a.launch.modes } : {}),
-        ...(a.launch.autoName === true ? { autoName: true as const } : {}),
         subscribe: a.launch.subscribe,
         allowSubscribe: a.launch.allowSubscribe,
         allowPublish: a.launch.allowPublish,
@@ -1154,6 +1157,7 @@ export class PreservedResume {
     supervised?: SupervisedRestart,
   ): Promise<ControlReply> {
     if (!batchReserved) this.namesCapacity.reserve(entry.name, resumeOwner(entry));
+    let unplaced = false;
     try {
       // Recover the STATIC identity's nkey seed from the adopted credential (the
       // creds file embeds it) so the manager stays this incarnation's RENEWAL OWNER across a
@@ -1181,11 +1185,15 @@ export class PreservedResume {
       if (custody) await this.recordSlotCustody({ name: entry.name, id: resumeId, lifecycleUid: entry.identity.lifecycleUid }, custody);
       prepared.spawned = true;
       const spec: ScopedLaunchSpec = prepared.spec;
-      spec[beforeWorkScopeLaunch] = (reference, pid) => writeSeatRecord(this.config.workspaceRoot, {
-        version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, agent: entry,
-        crashes: supervised?.crashes ?? [], supervise: supervised?.policy,
-        ...launchEvidence({ pid, workReference: reference }),
-      });
+      const keep = spec.sessionStatePath !== undefined && reopensStoppedRun(this.config, this.state, connector, runtime);
+      if (keep) spec[beforeWorkScopeLaunch] = (reference, pid) => {
+        unplaced = supervised === undefined;
+        writeSeatRecord(this.config.workspaceRoot, {
+          version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, agent: entry,
+          crashes: supervised?.crashes ?? [], supervise: supervised?.policy,
+          ...launchEvidence({ pid, workReference: reference }),
+        });
+      };
       const handle = await this.spawnCustodied(runtime, entry.name, spec, entry.launch.cwd, custody, entry.launch.connector);
       const managed: ManagedAgent = {
         name: entry.name,
@@ -1209,7 +1217,7 @@ export class PreservedResume {
         spawner: entry.spawner,
         authorityParent: entry.authorityParent,
         startedAt: Date.now(),
-        ...(connector.supportsSleep && connector.supportsSessionReopen && runtime.sleepPolicy === "stop" ? { keepAfterHostRestart: true as const } : {}),
+        ...(keep ? { keepAfterHostRestart: true as const } : {}),
         handle,
         control: prepared.spec.control,
         launch: {
@@ -1242,6 +1250,7 @@ export class PreservedResume {
         suppressCleanup: true,
       };
       this.agents.set(entry.name, managed);
+      unplaced = false;
       if (handle.workReference) this.refreshSeatRecord(managed);
       this.namesCapacity.placed(entry.name);
       if (this.config.resumeAttemptId) this.resumedAgentNames.add(entry.name);
@@ -1274,6 +1283,7 @@ export class PreservedResume {
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     } finally {
+      if (unplaced) this.dropSeatRecord({ name: entry.name, lifecycleUid: entry.identity.lifecycleUid });
       if (!batchReserved) {
         this.namesCapacity.release(entry.name);
       }

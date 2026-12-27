@@ -618,7 +618,8 @@ export class CommandDispatch {
         return resolved;
       };
       const authorized = {
-        caller, admin: true,
+        // `confirmTarget` is the access check. The caller itself says who asks, for this computer's Full access rule.
+        caller, admin: true, epCaller: ctx.subject.caller,
         confirmTarget: async () => {
           const admin = await this.epAnyModeAdmin(ctx);
           const denied = await this.authorizeNamed(current(), caller, admin, ctx.subject.caller);

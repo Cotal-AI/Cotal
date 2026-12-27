@@ -28,6 +28,8 @@ import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
 import { ChangedRetainedAuthority } from "./preserved-resume.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
 import { watchProvedExit } from "./runtime/index.js";
+import { reopensStoppedRun } from "./seat-custody.js";
+import type { SessionRecovery } from "./session-recovery.js";
 
 export interface SleepCaller {
   caller: string;
@@ -124,9 +126,9 @@ export class ManagerSleep {
     wakeBy?: number,
   ): Promise<AsleepSeatRecord> {
     const sessionId = agent.launch.sessionId;
-    if (!sessionId) throw new Error("there is no proved conversation to keep");
+    if (!sessionId) throw new NotStartableAgain("there is no proved conversation to keep");
     const integrity = this.m["inventoryReferenceError"](agent);
-    if (integrity) throw new Error(integrity);
+    if (integrity) throw new NotStartableAgain(integrity);
     try {
       const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, "keep-stopped"), 8_000, "the authority did not answer");
       const expiry = authority.rootExpiresAt;
@@ -188,7 +190,11 @@ export class ManagerSleep {
         await this.commitStoppedRecord(kept);
         return true;
       } catch (error) {
-        console.error(`! ${agent.name}: not kept after host restart: ${rejectionText(error)}`);
+        console.error(`! ${agent.name}: not kept after ${bootChanged ? "host restart" : "its process ended"}: ${rejectionText(error)}`);
+        // Nothing can start this run again, so its record must not keep the name. A static seat's
+        // record goes with its retirement.
+        if (this.state.userMode && (error instanceof NotStartableAgain || retainedAuthorityChanged(error)))
+          this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
         return false;
       }
     });
@@ -245,16 +251,17 @@ export class ManagerSleep {
   }
 
   private async stoppedLaunchEntry(agent: ManagerResumeAgent): Promise<ManagerResumeAgent> {
-    if (!agent.launch.sessionStatePath || !agent.launch.sessionId) throw new Error("the saved conversation was not proved");
-    const state = this.m["sessionRecovery"].readSessionStatePath(agent.launch.sessionStatePath);
+    if (!agent.launch.sessionStatePath || !agent.launch.sessionId) throw new NotStartableAgain("the saved conversation was not proved");
+    let state: ReturnType<SessionRecovery["readSessionStatePath"]>;
+    try { state = this.m["sessionRecovery"].readSessionStatePath(agent.launch.sessionStatePath); }
+    catch (error) { throw new NotStartableAgain(rejectionText(error)); }
     const pinned = agent.launch.connector === "claude" || agent.launch.connector === "hermes";
     if (state.status !== "running" || (pinned && state.sessionId !== agent.launch.sessionId))
-      throw new Error("the connector did not record the same interrupted running session");
+      throw new NotStartableAgain("the connector did not record the same interrupted running session");
     const connector = await this.m["resolveConnector"](agent.launch.connector);
     await this.m["loadSeatRuntime"](agent.launch.runtime);
-    if (!connector.supportsSleep || !connector.supportsSessionReopen || !connector.supportsSessionContinuation ||
-        this.m["runtimeFor"](agent.launch.runtime).sleepPolicy !== "stop")
-      throw new Error("the configured connector or runtime does not support waking a stopped process");
+    if (!reopensStoppedRun(this.config, this.state, connector, this.m["runtimeFor"](agent.launch.runtime)))
+      throw new NotStartableAgain("the configured connector or runtime does not support waking a stopped process");
     return { ...agent, launch: { ...agent.launch, sessionId: state.sessionId } };
   }
 
@@ -1148,6 +1155,9 @@ function observedStop(handle: ManagedAgent["handle"], reason?: "requested"): Sto
   const exitCode = info?.code !== undefined && Number.isInteger(info.code) ? info.code : undefined;
   return { at: Date.now(), reason: reason ?? (signal === undefined ? "exited" : "killed"), exitCode, signal };
 }
+
+/** This run cannot be started again, however often it is asked. */
+class NotStartableAgain extends Error {}
 
 function retainedAuthorityChanged(error: unknown): boolean {
   const cause = error instanceof Error ? error.cause : undefined;

@@ -1,9 +1,10 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { resolve } from "node:path";
 import {
   copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat } from "@cotal-ai/workspace";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
@@ -21,6 +22,15 @@ import { workLaunchReady, type WorkLaunchHandle } from "./runtime/work-scope.js"
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+
+/** Whether this Manager can start a stopped run of this harness and runtime again in its conversation. */
+export function reopensStoppedRun(
+  config: Pick<ManagerConfig, "remoteAuthority">, state: Pick<ManagerStartState, "auth">,
+  connector: ExecutionConnector, runtime: ExecutionRuntime,
+): boolean {
+  return Boolean(state.auth || config.remoteAuthority) && runtime.sleepPolicy === "stop" &&
+    Boolean(connector.supportsSleep && connector.supportsSessionReopen && connector.supportsSessionContinuation);
+}
 
 /** Why a hosted runtime starts this launch in the Manager's process: a once task, whose startup
  *  outcome only the in-process runtime reports. Undefined for every other runtime and launch. */
@@ -218,14 +228,29 @@ export class SeatCustody {
     );
   }
 
-  /** Link the run's proof to its lifecycle before releasing the start gate. */
+  /** Link the run's proof to its lifecycle before releasing the start gate. A launch the record cannot
+   *  hold still starts: it only cannot be started again after it stops. */
   recordStartingWork(a: Omit<ManagedAgent, "handle">, reference: RuntimeReference, pid?: number): void {
+    if (!a.keepAfterHostRestart) return;
     const handle = { kind: a.launch.runtime, pid, workReference: reference } as AgentHandle;
     const agent = this.deps.resumeEntryOf({ ...a, handle });
-    writeSeatRecord(this.config.workspaceRoot, {
-      version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, crashes: a.restart?.crashes ?? [],
-      ...(a.restart?.policy ? { supervise: a.restart.policy } : {}), ...launchEvidence(handle), agent,
-    });
+    const recordable = resumeAgentSchema.safeParse(agent);
+    if (!recordable.success) {
+      const issue = recordable.error.issues[0];
+      console.error(`! ${a.name}: it starts, but it cannot be started again after it stops: its launch cannot be recorded (${issue?.path.join(".")}: ${issue?.message})`);
+      a.keepAfterHostRestart = undefined;
+      return;
+    }
+    try {
+      writeSeatRecord(this.config.workspaceRoot, {
+        version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, crashes: a.restart?.crashes ?? [],
+        ...(a.restart?.policy ? { supervise: a.restart.policy } : {}), ...launchEvidence(handle), agent,
+      });
+    } catch (error) {
+      if (!(error instanceof HeldSeatRecordError)) throw error;
+      reportHeldSeatRecord(this.state, error);
+      a.keepAfterHostRestart = undefined;
+    }
   }
 
   /** Persist what a successor needs to recover or adopt the running seat. */
@@ -235,8 +260,7 @@ export class SeatCustody {
     // at launch: a successor of the same instance finds it only through this record.
     const custodyReference = a.handle.reference;
     const hostedCustody = runtime instanceof HostedPtyRuntime && custodyReference !== undefined;
-    const execution = a.handle.workReference || ((this.state.auth || this.config.remoteAuthority) && a.keepAfterHostRestart && !a.terminalizing)
-      ? launchEvidence(a.handle) : undefined;
+    const execution = a.keepAfterHostRestart && !a.terminalizing ? launchEvidence(a.handle) : undefined;
     if (!this.deps.staticAuth() && !hostedCustody && !execution) return;
     const policy = a.restart?.policy;
     const adoptable = custodyReference !== undefined && typeof runtime.adopt === "function";
@@ -398,7 +422,6 @@ export class SeatCustody {
         events: entry.launch.events,
         eventPayloads: this.config.eventPayloadsWithheld ? false : entry.launch.eventPayloads,
         ...optInLaunchFields(entry.launch),
-        ...(entry.launch.autoName ? { autoName: true as const } : {}),
         shareTools: entry.launch.shareTools,
         forkSource: entry.launch.forkSource,
         ...(entry.launch.resumed ? { resumed: entry.launch.resumed } : {}),

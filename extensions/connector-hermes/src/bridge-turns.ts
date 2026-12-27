@@ -101,6 +101,7 @@ export function bridgeSleep(adapter: () => Socket | undefined, state: () => {
   busy?: number; awaitingId?: string; desk: TurnDesk; pendingOutbound: number;
 }, resume: () => void) {
   let held = false;
+  let confirmed = false;
   const connected = () => {
     const socket = adapter();
     return socket !== undefined && !socket.destroyed;
@@ -117,6 +118,7 @@ export function bridgeSleep(adapter: () => Socket | undefined, state: () => {
   };
   return {
     get held() { return held; },
+    get confirmed() { return confirmed; },
     bridge: {
       connected,
       sleepRefusal,
@@ -125,10 +127,13 @@ export function bridgeSleep(adapter: () => Socket | undefined, state: () => {
         held = true;
         const result = await state().desk.ask("sleep_check", undefined, AbortSignal.timeout(2_000));
         if (to !== adapter()) return "the Hermes bridge changed during the sleep check";
-        if (result.idle === true) return undefined;
+        if (result.idle === true) {
+          confirmed = held;
+          return undefined;
+        }
         return typeof result.reason === "string" && result.reason ? result.reason : "Hermes did not confirm the gateway is idle";
       },
-      releaseSleep() { held = false; resume(); },
+      releaseSleep() { held = confirmed = false; resume(); },
     },
   };
 }

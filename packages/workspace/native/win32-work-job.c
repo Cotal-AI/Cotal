@@ -90,7 +90,7 @@ static int number_property(napi_env env, napi_value holder, const char *name, ui
     napi_get_value_bigint_uint64(env, value, number, &exact) == napi_ok && exact && *number != 0;
 }
 
-// Absence only selects another holder. Identity mismatch or an unreadable live process refuses.
+// A holder that ended, or whose PID another process has by now, leaves the proof to the other holder.
 static const char *duplicate_holder(napi_env env, napi_value holder, HANDLE *job) {
   uint64_t pid, token, remote;
   *job = NULL;
@@ -122,11 +122,12 @@ static const char *read_job(napi_env env, napi_callback_info info, HANDLE *job, 
   *job = NULL;
   if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc != (joining ? 2u : 3u) || !job_name(env, args[0], name))
     return "the Windows work job identity is malformed";
-  const char *reason = duplicate_holder(env, args[1], &keeper);
-  if (!reason && !joining) reason = duplicate_holder(env, args[2], &launcher);
+  const char *keeper_reason = duplicate_holder(env, args[1], &keeper);
+  const char *launcher_reason = joining ? NULL : duplicate_holder(env, args[2], &launcher);
   HANDLE retained = keeper ? keeper : launcher;
-  if (!reason && !retained) reason = "neither Windows work holder can prove the job's identity";
-  if (!reason) {
+  const char *reason = NULL;
+  if (!retained) reason = keeper_reason ? keeper_reason : launcher_reason ? launcher_reason : "neither Windows work holder can prove the job's identity";
+  else {
     named = OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, name);
     if (!named || !CompareObjectHandles(named, retained) || (keeper && launcher && !CompareObjectHandles(keeper, launcher)))
       reason = "Windows work job handles do not match the recorded job";

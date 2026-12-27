@@ -31,7 +31,9 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
   const diagnostic = new ConnectorDiagnosticReader();
   let exit: ReturnType<NonNullable<AgentHandle["exitInfo"]>>;
   const group = child.pid === undefined || process.platform !== "linux" ? undefined : new HeadlessGroupStop(child.pid);
+  /** The latest stop. A failed one stays, because the controller's own exit doesn't prove the end of its work. */
   let stopping: Promise<void> | undefined;
+  let stopActive = false;
   let stopVerified = false;
   let outputTimer: NodeJS.Timeout | undefined;
   child.once("exit", (code, signal) => {
@@ -59,27 +61,24 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
     name, kind: "pty", headless: true, pid: child.pid,
     [headlessGroupStop]: group,
     ...(work ? { workReference: work.reference } : {}),
-    status: () => exit === undefined || (closeWork && stopping !== undefined && !stopVerified) ? "running" : "exited",
+    status: () => exit === undefined || (stopping !== undefined && !stopVerified) ? "running" : "exited",
     exitInfo: () => exit,
     startupOutcome: () => "pending",
     waitForExit: () => stopping ?? exited,
     stop: (opts) => {
-      if (closeWork) {
-        stopping ??= (async () => {
-          if (opts?.graceful !== false && exit === undefined) await Promise.race([exited, delay(GRACE_MS)]);
-          await closeWork();
-          await exited;
-          stopVerified = true;
-        })();
-        void stopping.catch(() => { stopping = undefined; });
-        return;
-      }
-      if (!group) {
+      if (!closeWork && !group) {
         if (child.exitCode === null && child.signalCode === null) child.kill(opts?.graceful === false ? "SIGKILL" : "SIGTERM");
         return;
       }
-      stopping = Promise.all([group.stop(opts?.graceful !== false, () => { child.kill("SIGTERM"); }), exited]).then(() => {});
-      void stopping.catch(() => {});
+      if (closeWork && stopActive) return;
+      const close = closeWork ? async () => {
+        if (opts?.graceful !== false && exit === undefined) await Promise.race([exited, delay(GRACE_MS)]);
+        await closeWork();
+      } : () => group!.stop(opts?.graceful !== false, () => { child.kill("SIGTERM"); });
+      stopActive = true;
+      const attempt = Promise.all([close(), exited]).then(() => { stopVerified = true; });
+      stopping = attempt;
+      void attempt.catch(() => {}).finally(() => { if (stopping === attempt) stopActive = false; });
     },
     ...NO_TERMINAL,
   }, child.pid);

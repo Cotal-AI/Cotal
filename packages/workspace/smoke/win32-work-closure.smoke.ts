@@ -225,8 +225,8 @@ async function damaged(root: string): Promise<void> {
     await assert.rejects(close(ref), /another computer/);
     assert.ok(live(pid));
     writeFileSync(reservation, saved);
-    const otherProcess = { ...startRecord.keeper, pid: process.pid };
-    writeFileSync(started, JSON.stringify({ ...startRecord, keeper: otherProcess }));
+    const reused = (role: "keeper" | "launcher") => ({ [role]: { ...startRecord[role], pid: process.pid } });
+    writeFileSync(started, JSON.stringify({ ...startRecord, ...reused("keeper"), ...reused("launcher") }));
     await assert.rejects(close(ref), /PID was reused/);
     assert.ok(live(pid));
     const shell = join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -241,7 +241,7 @@ async function damaged(root: string): Promise<void> {
       // The fixture's handle must not accidentally name an unrelated object in its handle table.
       const keeper = { pid: denied.child.pid, token: win32ProcessBinding().creationToken(denied.child.pid!), handle: "2147483644" };
       assert.ok(keeper.token);
-      writeFileSync(started, JSON.stringify({ ...startRecord, keeper }));
+      writeFileSync(started, JSON.stringify({ ...startRecord, keeper, launcher: keeper }));
       await assert.rejects(close(ref), /Windows work holder(?:'s job handle)? cannot be read|Windows work job handles do not match the recorded job/);
       assert.ok(live(pid));
     } finally {
@@ -249,6 +249,10 @@ async function damaged(root: string): Promise<void> {
       await until(() => denied.child.exitCode ?? undefined, "denied holder exit");
     }
     PASS("7: damaged, foreign, other-computer, reused-PID and unreadable holder records refuse without stopping work");
+    writeFileSync(started, JSON.stringify({ ...startRecord, ...reused("keeper") }));
+    await close(ref);
+    assert.ok(!live(pid) && existsSync(join(directory, "complete")));
+    PASS("7: one verified holder ends the work after another process took the other holder's PID");
   } finally {
     writeFileSync(reservation, saved);
     writeFileSync(started, savedStart);

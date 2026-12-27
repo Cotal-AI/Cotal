@@ -170,7 +170,11 @@ function commandSpec(input: Start, cwd: string): Launch {
     case ".bat": case ".cmd": {
       const shell = resolveComspec();
       if (!existsSync(shell)) throw new Error("cannot find the system cmd.exe for the Windows work script");
-      return { application: shell, commandLine: `${windowsCommandLine(shell, [])} ${buildCmdCommandLine(application, args, env)}`, cwd, environment };
+      let script: string;
+      try { script = buildCmdCommandLine(application, args, env); }
+      // The builder's reason quotes the argument, and a launch's arguments can be private.
+      catch { throw new Error("cmd.exe cannot pass one of the Windows work script's arguments unchanged"); }
+      return { application: shell, commandLine: `${windowsCommandLine(shell, [])} ${script}`, cwd, environment };
     }
     default:
       throw new Error("the Windows work command must be a native executable or a batch script");

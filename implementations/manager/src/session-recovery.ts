@@ -460,7 +460,7 @@ export class SessionRecovery {
           return;
         }
         launchingReplacement = true;
-        spec[beforeWorkScopeLaunch] = (reference, pid) => this.recordReplacement(a, reference, pid, continueSession);
+        spec[beforeWorkScopeLaunch] = (reference, pid) => { if (a.keepAfterHostRestart) this.recordReplacement(a, reference, pid, continueSession); };
         const handle = await this.deps.spawnCustodied(runtime, a.name, spec, a.launch.cwd, custody, a.agent);
         replacement = handle;
         launchingReplacement = false;
