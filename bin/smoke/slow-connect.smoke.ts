@@ -1,11 +1,14 @@
 /**
  * Node gives each address of a host 250 ms to connect and then cancels that attempt. On a line where connecting takes
  * longer, or in a process that is held up that long, a host whose last address has no route cannot be reached at all.
- * Cotal gives each address 2.5 seconds.
+ * Cotal gives each address one second.
  *
  * Each cell runs in a process of its own, in which `localhost` has an address that answers and one that refuses, and the
  * process is held up for 600 ms as soon as Node has begun to connect. So the first attempt loses its 250 ms on every
  * platform, without a slow network. The first cell shows that a plain request fails there.
+ *
+ * In the last cells the first address never answers, as on a line whose IPv6 is broken: a listener there leaves every
+ * connection in its full queue. Only Linux drops the packets then, so they run there.
  *
  * Needs `openssl` on PATH and a build. Run: pnpm smoke:slow-connect
  */
@@ -14,7 +17,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { createServer as createTlsServer } from "node:https";
-import type { AddressInfo, Server, Socket } from "node:net";
+import { connect, createServer as createNetServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -46,15 +49,37 @@ const messages = createServer((_req, res) => { res.end(); }).on("upgrade", (req:
   const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
   socket.on("error", () => {}).on("data", (data) => { if (unmasked(data).includes("PING")) socket.write(frame("PONG\r\n")); });
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-  socket.write(frame('INFO {"server_id":"x","version":"2.12.0","max_payload":1048576,"headers":true}\r\n'));
+  socket.write(frame(INFO));
+});
+const INFO = 'INFO {"server_id":"x","version":"2.12.0","max_payload":1048576,"headers":true}\r\n';
+/** The same over plain TCP. */
+const plainMessages = createNetServer((socket) => {
+  socket.on("error", () => {}).on("data", (data) => { if (String(data).includes("PING")) socket.write("PONG\r\n"); });
+  socket.write(INFO);
 });
 const cert = join(root, "cert.pem"), key = join(root, "key.pem");
 execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert], { stdio: "ignore" });
 const exchange = createTlsServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
   req.resume().on("end", () => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token: TOKEN })));
 });
-const [port, exchangePort] = [await listen(messages), await listen(exchange)];
+const [port, exchangePort, plainPort] = [await listen(messages), await listen(exchange), await listen(plainMessages)];
 
+const deadFirst = join(root, "dead-first.mjs");
+writeFileSync(deadFirst, `import dns from "node:dns";
+import { syncBuiltinESMExports } from "node:module";
+dns.lookup = (host, options, done) => void setImmediate(() => done(null, [{ address: "127.0.0.2", family: 4 }, { address: "127.0.0.1", family: 4 }]));
+syncBuiltinESMExports();
+`);
+/** Takes `ports` of 127.0.0.2 and accepts nothing. A few connections fill each queue, and every later one gets no answer. */
+async function neverAnswering(ports: number[]): Promise<() => void> {
+  const child = spawn(process.execPath, ["-e", `const net = require("node:net"); let left = ${ports.length};
+    for (const port of ${JSON.stringify(ports)}) net.createServer().listen({ port, host: "127.0.0.2", backlog: 1 }, () => {
+      if (--left === 0) { require("node:fs").writeSync(1, "listening"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); } });`], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((done) => child.stdout.once("data", done));
+  const queued = ports.flatMap((port) => Array.from({ length: 4 }, () => connect(port, "127.0.0.2").on("error", () => {})));
+  await new Promise((done) => setTimeout(done, 300));
+  return () => { for (const socket of queued) socket.destroy(); child.kill("SIGKILL"); };
+}
 const held = join(root, "held-up.mjs"), tokenFile = join(root, "actor-token");
 writeFileSync(held, `import dns from "node:dns";
 import { syncBuiltinESMExports } from "node:module";
@@ -70,8 +95,8 @@ mkdirSync(join(root, "home"));
 const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: join(root, "home"), USERPROFILE: join(root, "home"),
   COTAL_HOME: join(root, "home", ".cotal"), COTAL_NO_PROMPT: "1", NODE_EXTRA_CA_CERTS: cert, ...smokeTelemetryOff };
 
-async function run(args: string[]): Promise<{ code: number | null; out: string; err: string }> {
-  const child = spawn(process.execPath, ["--import", "tsx", "--import", pathToFileURL(held).href, ...args], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+async function run(args: string[], lookup = held): Promise<{ code: number | null; out: string; err: string }> {
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", pathToFileURL(lookup).href, ...args], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", (data) => { out += data; });
   child.stderr.on("data", (data) => { err += data; });
@@ -81,9 +106,10 @@ async function run(args: string[]): Promise<{ code: number | null; out: string; 
 const evaluate = (source: string, ...flags: string[]) => run([...flags, "--input-type=module", "--eval", source]);
 const core = JSON.stringify(pathToFileURL(join(repo, "packages/core/dist/index.js")).href);
 const dial = `import net from "node:net"; import { dialerFor } from ${core};
-const servers = "ws://localhost:${port}";
+const servers = SERVERS;
 const nc = await dialerFor(servers)({ servers, maxReconnectAttempts: 0, timeout: 10_000 }).catch((e) => e);
-console.log(nc instanceof Error ? nc.message : "connected", net.getDefaultAutoSelectFamilyAttemptTimeout()); process.exit(0);`;
+console.log(nc instanceof Error ? nc.message : "connected", net.getDefaultAutoSelectFamilyAttemptTimeout()); process.exit(0);`.replace("SERVERS", JSON.stringify(`ws://localhost:${port}`));
+const ask = (question: string) => `import { isReachable, probeConnect } from ${core}; console.log(JSON.stringify(await ${question})); process.exit(0);`;
 
 try {
   const plain = await evaluate(`await fetch("http://localhost:${port}/").then((r) => console.log(r.status), (e) => console.log(e.message, e.cause?.code)); process.exit(0);`);
@@ -93,18 +119,32 @@ try {
   check("cotal agent-bearer gets its credential there", bearer.code === 0 && bearer.out === TOKEN, { code: bearer.code, length: bearer.out.length, err: bearer.err });
 
   const connected = await evaluate(dial);
-  check("a WebSocket connection to a message server opens there", connected.out === "connected 2500", connected);
+  check("a WebSocket connection to a message server opens there", connected.out === "connected 1000", connected);
 
-  const probed = await evaluate(`import { probeConnect } from ${core}; console.log(JSON.stringify(await probeConnect("ws://localhost:${port}", { timeoutMs: 10_000 }))); process.exit(0);`);
+  const probed = await evaluate(ask(`probeConnect("ws://localhost:${port}")`));
   check("the question whether the server is reachable is answered there with yes", probed.out === '{"ok":true}', probed);
+
+  const plainTcp = await evaluate(dial.replace("ws://localhost:" + port, "nats://localhost:" + plainPort));
+  check("a connection over plain TCP opens there too", plainTcp.out.startsWith("connected"), plainTcp);
 
   const own = await evaluate(dial, "--network-family-autoselection-attempt-timeout=300");
   check("another limit that a person has set stays", own.out.startsWith("could not open a websocket to ws://localhost") && own.out.endsWith(" 300"), own);
+
+  if (process.platform === "linux") {
+    const stop = await neverAnswering([port, plainPort]);
+    try {
+      const answers = [`probeConnect("ws://localhost:${port}")`, `isReachable("nats://localhost:${plainPort}")`].map((question) => run(["--input-type=module", "--eval", ask(question)], deadFirst));
+      const [webSocket, tcp] = await Promise.all(answers);
+      check("a first address that never answers leaves time for the second, for a WebSocket server", webSocket!.out === '{"ok":true}', webSocket);
+      check("and for a server on plain TCP, where the question has one second in all", tcp!.out === "true", tcp);
+    } finally { stop(); }
+  } else console.log(`not run on ${process.platform}: the cells whose first address never answers`);
 } finally {
   for (const server of [messages, exchange]) {
     server.closeAllConnections();
     server.close();
   }
+  plainMessages.close();
   rmSync(root, { recursive: true, force: true });
 }
 finish();

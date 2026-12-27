@@ -24,7 +24,7 @@ if (supportedNode()) {
   setFlagsFromString("--no-maglev");
   setFlagsFromString("--no-concurrent-sparkplug");
   // Like core's allowSlowConnects, for the requests of this process. No package is loaded this early.
-  if (net.getDefaultAutoSelectFamilyAttemptTimeout() === 250) net.setDefaultAutoSelectFamilyAttemptTimeout(2_500);
+  if (net.getDefaultAutoSelectFamilyAttemptTimeout() === 250) net.setDefaultAutoSelectFamilyAttemptTimeout(1000);
 }
 
 /** Refuse runtimes below the Node floor before touching V8 flags, retained stores, or package code. */

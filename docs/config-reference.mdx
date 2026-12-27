@@ -501,7 +501,7 @@ own older sidecar and gateway together. A session launched before the upgrade mu
 catches this error, writes one warning to stderr without the values, and skips the relay so the hook
 does not block the session.
 
-Cotal gives each address of a host 2.5 seconds to connect before it tries the next one. Node's own limit
+Cotal gives each address of a host one second to connect before it tries the next one. Node's own limit
 is 250 ms, too short for some mobile, satellite or long-distance lines. Set another limit with
 `NODE_OPTIONS=--network-family-autoselection-attempt-timeout=<ms>`. A value of 250 counts as Node's own
 limit and is raised too.

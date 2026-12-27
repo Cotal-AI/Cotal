@@ -1,5 +1,4 @@
 import { ConnectionError, wsconnect, type WsConnectionOptions, type NatsConnection } from "@nats-io/nats-core";
-import { allowSlowConnects } from "./slow-connects.js";
 
 /** How long a close waits for the peer to answer the websocket closing handshake. */
 export const CLOSE_ANSWER_MS = 5_000;
@@ -160,7 +159,6 @@ class DialedWebSocket {
 }
 
 export async function connectWebSocket(options: WsConnectionOptions): Promise<NatsConnection> {
-  allowSlowConnects();
   let socket: DialedWebSocket | undefined;
   // The native handshake can see the transport close before it sees the socket error.
   // Recover the diagnostic from the latest attempt; other errors keep their native type and cause.
