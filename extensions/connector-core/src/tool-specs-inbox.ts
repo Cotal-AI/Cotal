@@ -87,6 +87,8 @@ export function renderInbox(opts: {
   /** The line above the messages, given whatever ends up being shown. */
   head: (shown: readonly InboxItem[]) => string;
   peek?: boolean;
+  /** The host delivers automatic messages itself, so a read without peek never takes those. */
+  hostDelivers?: boolean;
   /** A rider the response must carry, such as the focus branch's recall warning. */
   warning?: string;
   budget?: number;
@@ -146,7 +148,7 @@ export function renderInbox(opts: {
   );
 
   const assemble = (shown: InboxItem[], held: InboxItem[], tier: NoteTier): string => {
-    const note = heldNote(held, peek, stuck, tier);
+    const note = heldNote(held, peek, stuck, tier, opts.hostDelivers);
     const parts: string[] = [];
     if (shown.length) parts.push(`${opts.head(shown)}\n${shown.map(fmtDeliveryItem).join("\n")}${note}`);
     else if (held.length) parts.push(`Nothing could be delivered in this response.${note}`);
@@ -314,6 +316,7 @@ function heldNote(
   peek = false,
   stuckIds: ReadonlySet<string> = new Set(),
   tier: NoteTier = "full",
+  hostDelivers = false,
 ): string {
   if (!held.length || tier === "none") return "";
   const stuck = held.filter((i) => stuckIds.has(i.recvKey));
@@ -324,7 +327,9 @@ function heldNote(
     if (stuck.length) bits.push(`${stuck.length} too large for any response to carry`);
     const next = waiting
       ? peek
-        ? " A peek clears nothing, so read without peek to take this window."
+        ? hostDelivers
+          ? " A peek clears nothing; a read without peek takes only pull-only messages."
+          : " A peek clears nothing, so read without peek to take this window."
         : " Call cotal_inbox again for the next batch."
       : "";
     return `\n\n… ${bits.join(", ")}. Nothing held was cleared.${next}`;
@@ -338,7 +343,7 @@ function heldNote(
     // caller to call again for the next batch is a promise the read cannot keep, and an obedient
     // caller loops on it forever.
     const next = peek
-      ? "A peek clears nothing, so calling again returns this same window; read without peek to take it and see the next."
+      ? `A peek clears nothing, so calling again returns this same window${hostDelivers ? "." : "; read without peek to take it and see the next."}`
       : "Call cotal_inbox again for the next batch.";
     parts.push(
       `${waiting} more message${waiting === 1 ? "" : "s"} held (${dms} direct${mentions ? `, ${mentions} mentioning you` : ""}). This response was capped at the receivable window, and nothing held was cleared. ${next}`,
@@ -351,9 +356,10 @@ function heldNote(
       .join(", ");
     const rest = stuck.length - Math.min(NAMED_STUCK, stuck.length);
     parts.push(
-      `${stuck.length} message${stuck.length === 1 ? " is" : "s are"} larger than one response can carry: ${named}${rest ? `, and ${rest} more` : ""}. ${stuck.length === 1 ? "It stays" : "They stay"} buffered and uncleared, and once no smaller mail is waiting, each call delivers the next part of one of them; a message is cleared only after its last part goes out.`,
+      `${stuck.length} message${stuck.length === 1 ? " is" : "s are"} larger than one response can carry: ${named}${rest ? `, and ${rest} more` : ""}. ${stuck.length === 1 ? "It stays" : "They stay"} buffered and uncleared${peek && hostDelivers ? "." : ", and once no smaller mail is waiting, each call delivers the next part of one of them; a message is cleared only after its last part goes out."}`,
     );
   }
+  if (peek && hostDelivers) parts.push("A read without peek takes only pull-only messages; your connector delivers the others.");
   return `\n\n… ${parts.join(" ")}`;
 }
 
@@ -412,6 +418,9 @@ function renderPart(opts: {
   stuck: ReadonlySet<string>;
   warning?: string;
   budget?: number;
+  hostDelivers?: boolean;
+  /** This message is one the host delivers itself. */
+  automatic?: boolean;
 }): { text: string; end: number; done: boolean } {
   const budget = opts.budget ?? INBOX_WINDOW_CHARS;
   const full = fmtDeliveryItem(opts.item);
@@ -420,12 +429,14 @@ function renderPart(opts: {
   const assemble = (end: number, tier: NoteTier): string => {
     const done = end >= total;
     const next = opts.peek
-      ? "A peek advances nothing, so read without peek to take this part."
+      ? opts.automatic
+        ? "A peek advances nothing; your connector delivers this message."
+        : "A peek advances nothing, so read without peek to take this part."
       : done
         ? "This was its last part, so it is now cleared."
         : "It stays buffered and uncleared until its last part goes out; call cotal_inbox again for the next part.";
     const head = `Part of a message larger than one response, from ${fmtFrom(opts.item, 40)}: characters ${fmt(opts.offset + 1)}-${fmt(end)} of ${fmt(total)}${opts.peek ? " (peek: nothing cleared)" : ""}. ${next}`;
-    const body = `${head}\n  ${full.slice(opts.offset, end)}${heldNote(opts.others, opts.peek, opts.stuck, tier)}`;
+    const body = `${head}\n  ${full.slice(opts.offset, end)}${heldNote(opts.others, opts.peek, opts.stuck, tier, opts.hostDelivers)}`;
     return opts.warning ? `${body}\n\n${opts.warning}` : body;
   };
   for (const tier of NOTE_TIERS) {
@@ -455,6 +466,7 @@ function partReply(opts: {
   offered: readonly InboxItem[];
   stuck: ReadonlySet<string>;
   peek: boolean;
+  hostDelivers: boolean;
   last: (item: InboxItem) => void;
   warning?: string;
 }): string | undefined {
@@ -468,6 +480,8 @@ function partReply(opts: {
     others: opts.offered.filter((i) => i !== item),
     stuck: opts.stuck,
     warning: opts.warning,
+    hostDelivers: opts.hostDelivers,
+    automatic: opts.hostDelivers && agent.inboxScope(item.recvKey) === "automatic",
   });
   if (!peek) {
     if (part.done) {
@@ -583,7 +597,8 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // nothing, so it may show that queue too: the host still delivers and acks it at the boundary.
         const pulls = scope !== undefined && peek !== true;
         const inboxScope = pulls ? scope : "all";
-        const stillDelivered = scope ? "; connector-managed messages still arrive at your turn's end" : "";
+        const hostDelivers = scope !== undefined;
+        const stillDelivered = hostDelivers ? "; connector-managed messages are still delivered to you" : "";
         // Asked at each clear, not once: the caller can go while this read waits for the one before
         // it or for focus recall, and what it never receives must stay for the next read.
         const keeps = () => peek === true || call?.signal?.aborted === true;
@@ -610,6 +625,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
           // A peek shows bodies too, so a peek takes what it shows like any read.
           const { reply: rendered, offered, buffered, part: taken } = await takeForReply(agent, inboxScope, {
             peek,
+            hostDelivers,
             warning: () => [inboxConnectionWarning(agent), lossNotes].filter(Boolean).join("\n"),
             signal: call?.signal,
             head: (s) =>
@@ -637,6 +653,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
               offered,
               stuck,
               peek: keeps(),
+              hostDelivers,
               warning,
               last: (i) => agent.drainInboxDeliveries([i.recvKey]),
             });
@@ -684,6 +701,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // Taken after recall, which can hand an id-less message back into the buffer (#662).
         const { reply: rendered, offered, buffered, part: taken } = await takeForReply(agent, inboxScope, {
           peek,
+          hostDelivers,
           warning: focusWarning,
           signal: call?.signal,
           strictIds: new Set(clocked.map((i) => i.recvKey)),
@@ -718,6 +736,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
             offered: [...offered, ...fresh],
             stuck,
             peek: keeps(),
+            hostDelivers,
             warning,
             last: (i) => {
               if (bufferedIds.has(i.recvKey)) agent.drainInboxDeliveries([i.recvKey]);

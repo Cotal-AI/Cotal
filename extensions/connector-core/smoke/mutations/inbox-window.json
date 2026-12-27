@@ -194,7 +194,7 @@
     {
       "name": "K12 the stuck note borrows the waiting note's promise",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "buffered and uncleared, and once no smaller mail is waiting, each call delivers the next part of one of them; a message is cleared only after its last part goes out.`,",
+      "find": "buffered and uncleared${peek && hostDelivers ? \".\" : \", and once no smaller mail is waiting, each call delivers the next part of one of them; a message is cleared only after its last part goes out.\"}`,",
       "replace": "buffered and uncleared. Call cotal_inbox again for the next batch.`,",
       "cell": "...and it says they come in parts rather than promising them in the next batch",
       "expectRed": "...and it says they come in parts rather than promising them in the next batch",
@@ -212,7 +212,7 @@
     {
       "name": "K15 the held note gives a peeking caller the destructive read's promise",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "    const next = peek\n      ? \"A peek clears nothing, so calling again returns this same window; read without peek to take it and see the next.\"\n      : \"Call cotal_inbox again for the next batch.\";",
+      "find": "    const next = peek\n      ? `A peek clears nothing, so calling again returns this same window${hostDelivers ? \".\" : \"; read without peek to take it and see the next.\"}`\n      : \"Call cotal_inbox again for the next batch.\";",
       "replace": "    const next = \"Call cotal_inbox again for the next batch.\";",
       "cell": "a peek that holds mail does not promise a next batch it cannot deliver",
       "expectRed": "a peek that holds mail does not promise a next batch it cannot deliver",

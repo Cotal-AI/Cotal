@@ -477,6 +477,23 @@ try {
       !t1.includes("Call cotal_inbox again for the next batch") && t1.includes("read without peek"), t1.slice(-220));
     check("...and it is honest because the window really does repeat", t1 === t2 && agent.inboxCount() === 60,
       { identical: t1 === t2, held: agent.inboxCount() });
+
+    // Where the connector delivers messages itself, a read without peek takes only the pull-only ones,
+    // so a peek does not send the caller there for the rest.
+    const hosted = textOf(await inboxSpec().run(agent, cfg, { peek: true, scope: "pull-only" }));
+    check("a peek beside automatic delivery says who delivers what it holds back",
+      !hosted.includes("read without peek to take") && hosted.includes("A read without peek takes only pull-only messages; your connector delivers the others."), hosted.slice(-260));
+    check("...and does not name the turn's end, which is not when every connector delivers",
+      hosted.includes("connector-managed messages are still delivered to you") && !hosted.includes("turn's end"), hosted.slice(0, 160));
+    const pulled = textOf(await inboxSpec().run(agent, cfg, { scope: "pull-only" }));
+    check("...because a read without peek takes none of them", pulled.includes("60 connector-managed automatic messages are still queued") && agent.inboxCount() === 60, pulled.slice(0, 200));
+
+    const large = new MeshAgent(cfg);
+    large.on("error", () => {});
+    large.ep.emit("message", dmMsg("large", "l".repeat(60_000)), noop(), dmMeta);
+    const part = textOf(await inboxSpec().run(large, cfg, { peek: true, scope: "pull-only" }));
+    check("...and a peek at one message too large for a reply says the same",
+      part.startsWith("Part of a message larger than one response") && part.includes("your connector delivers this message") && !part.includes("read without peek"), part.slice(0, 260));
   }
 
   // ── 15) THE INVARIANT ITSELF, over every branch that acks ─────────────────────────────────────
