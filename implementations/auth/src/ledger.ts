@@ -43,6 +43,7 @@ import {
   assertManagedGrantCustody,
   assertValidChannel,
   assertValidOwnerToken,
+  canonicalJson,
   capabilityWithin,
   EpEnvelopeError,
   eventChannel,
@@ -438,8 +439,30 @@ export function assertGrantRowAsRead(row: Pick<ActorRow, "owner" | "actor" | "sc
  *  function; user-authored delegation belongs in the managed space, where the chain walk enforces
  *  the envelope (an interactive row that carries a parent still gets link-checked when a managed
  *  chain passes THROUGH it). */
-export function grantActor(dir: string, row: ActorGrantInput): ActorRow {
-  return withManagedGrantTransaction(dir, (tx) => tx.grantInteractive(row));
+export function grantActor(dir: string, row: ActorGrantInput, expected?: ActorRow | null): ActorRow {
+  return withManagedGrantTransaction(dir, (tx) => {
+    assertStoredGrant(dir, "interactive", row, expected);
+    return tx.grantInteractive(row);
+  });
+}
+
+/** The stored grant is not the one the caller read, or there is none any more. Nothing was written. */
+export class StoredGrantChanged extends Error {}
+
+/** A caller that decided on a row it read earlier passes that row as `expected`, or `null` when it read none. The
+ *  write then replaces only exactly that row, grant time included, so it can't undo a revoke, a new start or a
+ *  narrower grant in between. It compares what is stored, not its history: a row written again with the same fields in
+ *  the same millisecond is the same row. Left out or `undefined`, nothing is expected and the write is unconditional. */
+function assertStoredGrant(dir: string, kind: ActorKind, row: Pick<ActorRow, "owner" | "actor">, expected: ActorRow | null | undefined): void {
+  if (expected === undefined) return;
+  const stored = findIn(dir, kind, row.owner, row.actor);
+  // The fields as the file holds them: none that is undefined, and not the kind, which is the directory.
+  const fields = ({ kind: _kind, ...read }: ActorRow & { kind?: ActorKind }) => canonicalJson(JSON.parse(JSON.stringify(read)));
+  const same = stored === undefined || expected === null
+    ? stored === undefined && expected === null
+    : ((expected as { kind?: ActorKind }).kind ?? kind) === kind && fields(stored) === fields(expected);
+  if (!same)
+    throw new StoredGrantChanged(`the grant of ${row.owner}.${row.actor} is no longer the one this change was made for, so nothing was written; read it again`);
 }
 
 function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
@@ -636,8 +659,11 @@ type ManagedGrantInput = Omit<ActorGrantInput, "custody"> & { tokenHash: string;
  *  with the secret hash and custody REQUIRED — and never shadowing an interactive row. Takes the
  *  managed-grant lock for this one write; a caller that must decide on a read first uses
  *  {@link withManagedGrantTransaction} instead. */
-export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginChannelsEnabled = false): ActorRow {
-  return withManagedGrantTransaction(dir, (tx) => tx.grantManaged(row, pluginChannelsEnabled));
+export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginChannelsEnabled = false, expected?: ActorRow | null): ActorRow {
+  return withManagedGrantTransaction(dir, (tx) => {
+    assertStoredGrant(dir, "managed-agent", row, expected);
+    return tx.grantManaged(row, pluginChannelsEnabled);
+  });
 }
 
 /** The chain this write records. The authority computes it from the starter's row read under the

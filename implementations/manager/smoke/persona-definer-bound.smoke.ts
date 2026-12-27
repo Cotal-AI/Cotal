@@ -123,6 +123,7 @@ async function door(creds: string, who: IssuedCaller) {
     }
   };
   return {
+    principal: principalKey(who.owner, who.actor).key,
     define: (name: string, persona: string, extra: Record<string, unknown> = {}) => call("define-persona", { name, persona, ...extra }),
     spawn: (name: string, extra: Record<string, unknown> = {}) => call("spawn", { name, agent: "smoke-definer", events: false, ...extra }),
   };
@@ -153,6 +154,22 @@ try {
   const spawner = await caller(["review", "secret"], ["review", "secret"]);
 
   console.log("static mesh: channel lists are bounded against the definer");
+  const starterPrompt = frontmatter(["subscribe: []", "channelAccess: starter"]);
+  const starterOverWire = await definer.define("starter_over_wire", starterPrompt);
+  check("define-persona names the unsupported starter policy and writes nothing", !starterOverWire.ok
+    && starterOverWire.message.includes("channelAccess: starter") && !existsSync(file("starter_over_wire")), starterOverWire);
+  for (const field of ["allowSubscribe", "allowPublish"] as const) {
+    const name = `redefine_${field.toLowerCase()}`;
+    saveAgentFile(file(name), { name, owner: definer.principal, subscribe: [], channelAccess: "starter" });
+    const outside = await definer.define(name, "Use only channels I hold.", { [field]: ["secret"] });
+    check(`replacing starter access still checks ${field} against the definer`, !outside.ok && outside.code === "permission-denied"
+      && outside.message.includes(`grants more than the definer holds: ${field} secret`)
+      && loadAgentFile(file(name)).channelAccess === "starter", outside);
+    const replaced = await definer.define(name, "Use only channels I hold.", { [field]: ["review"] });
+    const saved = loadAgentFile(file(name));
+    check(`redefining with ${field} replaces the starter policy`, replaced.ok && saved.channelAccess === undefined
+      && JSON.stringify(saved[field]) === '["review"]', replaced);
+  }
   const inside = await definer.define("inside", frontmatter(["subscribe: [review]", "allowSubscribe: [review]", "allowPublish: [review]"]));
   check("control: a definer saves a persona whose channels it holds", inside.ok && JSON.stringify(loadAgentFile(file("inside")).allowSubscribe) === JSON.stringify(["review"]), inside);
   const plantedRead = await definer.define("planted_read", frontmatter(["subscribe: []", "allowSubscribe: [review, secret]"]));

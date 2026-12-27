@@ -18,7 +18,7 @@ import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAutho
  *  - the service handle: the `auth-service` command name + the readiness contract (poll the
  *    discovery file the daemon writes only after BOTH planes are bound, then confirm /health).
  */
-import { assertDerivedOwnerToken, assertLifecycleToken, isCredentialTransportUrl, registry, retryAfterSeconds, type AuthPreflightInput, type AuthPreflightVerdict, type AuthPrepareInput, type AuthPrepared, type AuthProvider, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAdminAuthorizationResult, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type RemoteManagerGoalIndexScanRequest, type RemoteManagerGoalIndexScanResult, type RemoteManagerMaintenanceRequest, type RemoteManagerMaintenanceResult, type RemoteManagerParticipationAuthorizationRequest, type RemoteManagerParticipationAuthorizationResult, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagedAgentPrepareRetirementResult, type RemoteManagedAgentRuntimeRequest, type RemoteManagedAgentRuntimeResult, type RemoteRetainedAgentValidationAnswer, type RemoteRetainedAgentValidationRequest, type RemoteRunAdmissionRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type SecretStore, type UserAuthGrant, type ManagerInstanceListing, type UserCredentialsRequest, type UserCredentialsResult } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertManagedGrantCustody, isCredentialTransportUrl, registry, retryAfterSeconds, type AuthPreflightInput, type AuthPreflightVerdict, type AuthPrepareInput, type AuthPrepared, type AuthProvider, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAdminAuthorizationResult, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type RemoteManagerGoalIndexScanRequest, type RemoteManagerGoalIndexScanResult, type RemoteManagerMaintenanceRequest, type RemoteManagerMaintenanceResult, type RemoteManagerParticipationAuthorizationRequest, type RemoteManagerParticipationAuthorizationResult, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagedAgentPrepareRetirementResult, type RemoteManagedAgentRuntimeRequest, type RemoteManagedAgentRuntimeResult, type RemoteRetainedAgentValidationAnswer, type RemoteRetainedAgentValidationRequest, type RemoteRunAdmissionRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type SecretStore, type UserAuthGrant, type ManagerInstanceListing, type UserCredentialsRequest, type UserCredentialsResult } from "@cotal-ai/core";
 import { readLocalSpawnRouting, readRegisteredSpawnRouting, type SpawnBroker } from "./spawn-routing-observation.js";
 import { loginRecoveryCommand, assertUserAuthInfo, canonicalRoot, credentialFailure, findMesh, homeCotalDir, isCommandFailure, isMeshRegistryError, loadMeshes, probeLiveness, readMesh, spaceSegment, userAuthStateDir, type UserAuthInfo } from "@cotal-ai/workspace";
 import { readFileSync } from "node:fs";
@@ -539,7 +539,10 @@ export const cotalAuthProvider: AuthProvider = {
       return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager admin authorization", undefined, controller.signal) as RemoteManagerAdminAuthorizationResult;
     } catch (error) {
       if (controller.signal.aborted)
-        throw new EpEnvelopeError("unavailable", "manager admin authorization exceeded its 5000ms dependency budget; no operation was executed", undefined, "not-executed");
+        throw new EpEnvelopeError("unavailable", "manager admin authorization exceeded its 5000ms dependency budget; check the space's auth service, then retry", undefined, "not-executed");
+      if (error instanceof ManagerAuthorityTransportError || error instanceof IdpTokenServerError ||
+        (error instanceof ManagerAuthorityRefusal && error.status >= 500))
+        throw credentialFailure("unavailable", error.message, "check the space's auth service and identity provider, then retry");
       throw error;
     } finally {
       clearTimeout(timer);
@@ -836,13 +839,19 @@ export const cotalAuthProvider: AuthProvider = {
     return { actorToken, sentinelCreds: callout.sentinelCreds };
   },
 
-  async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody }) {
-    if (expectCustody !== undefined && lifecycleUid === undefined)
-      throw new Error("revokeAgent: expectCustody pins an exact lifecycle, so lifecycleUid is required with it");
+  async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody, heldBy }) {
+    if ((expectCustody !== undefined || heldBy !== undefined) && lifecycleUid === undefined)
+      throw new Error("revokeAgent: a custody pins an exact lifecycle, so lifecycleUid is required with it");
+    if (heldBy !== undefined) assertManagedGrantCustody(heldBy);
     // The token check and the removal are one transaction: the row compared is the row removed.
     return withManagedGrantTransaction(dir, (tx) => {
       if (actorToken !== undefined && tx.read(owner, actor)?.tokenHash !== hashActorToken(actorToken)) return false;
       if (expectCustody !== undefined) return tx.revokeManagedIf(owner, actor, { lifecycleUid: lifecycleUid!, custody: expectCustody }) === "revoked";
+      if (heldBy !== undefined && tx.read(owner, actor)?.custody !== undefined) {
+        const result = tx.revokeManagedIf(owner, actor, { lifecycleUid: lifecycleUid!, custody: heldBy });
+        if (result === "custody-mismatch") throw new Error(`the grant of "${actor}" at lifecycle ${lifecycleUid} is held by another Manager or by a foreground start, so it was left`);
+        return result === "revoked";
+      }
       return lifecycleUid === undefined ? tx.revokeManaged(owner, actor) : tx.revokeManagedAt(owner, actor, lifecycleUid);
     });
   },
@@ -1138,6 +1147,7 @@ async function postManagerAuthority(
       const retryAfter = retryAfterSeconds(response.headers.get("retry-after"));
       throw Object.assign(new Error(message), { status: response.status, ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}) });
     }
+    if (response.status >= 400 && response.status < 500) throw Object.assign(new Error(message), { status: response.status });
     throw new Error(message);
   });
   signal?.throwIfAborted();
@@ -1295,7 +1305,8 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
   const session = requireIdpSession(idpSessionDir(), remote.idp.url);
   const { res, body } = await postRemoteExchange(request, exchangeUrl, remote.idp.url, session.token);
   if (!res.ok) {
-    const refusal = body as { error?: string };
+    const refusal = (body ?? {}) as { error?: string };
+    const reason = typeof refusal.error === "string" ? refusal.error : "";
     const limited = exchangeRateLimit(res.status, refusal, actor);
     if (limited) throw rateLimitedFailure(limited);
     // A refused exchange is an authenticated denial with the reason; surface it verbatim - the
@@ -1307,14 +1318,16 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
     const actorLabel = `actor "${actor}"${view ? ` (view "${view}")` : ""}`;
     // This machine holds no ledger for the space, so the operator's grant command that follows a
     // not-granted reason is not a step this user can take. The spaces the account discovered are.
-    if (refusal.error?.startsWith(notGrantedReason(actor)))
+    if (res.status !== 429 && reason.startsWith(notGrantedReason(actor)))
       throw credentialFailure("refused", `signed in, but space "${space}" has not granted ${actorLabel} to this account, and only that space's operator can grant it`, discoveredSpacesRemedy(space, remote.idp.url));
-    throw credentialFailure(
+    const refused = credentialFailure(
       "refused",
-      refusal.error
-        ? `signed in, but the exchange for ${actorLabel} was refused: ${refusal.error}`
+      reason
+        ? `signed in, but the exchange for ${actorLabel} was refused: ${reason}`
         : `signed in, but the exchange for ${actorLabel} was refused, and the exchange face withheld the reason (HTTP ${res.status})`,
     );
+    // Without the typed shape a 429 stays a refusal. A launch reads the status and the wait.
+    throw res.status === 429 ? Object.assign(refused, { status: 429, retryAfterSeconds: retryAfterSeconds(res.headers.get("retry-after")) }) : refused;
   }
   const out = body as { token?: string; owner?: unknown; grant?: unknown };
   if (typeof out.token !== "string" || !out.token)

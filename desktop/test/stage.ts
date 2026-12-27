@@ -79,6 +79,8 @@ export class Stage implements Native {
     "repair-plan": { digest: "0".repeat(64), steps: [] },
     "full-access": { choice: "undecided", record: "0".repeat(64) },
   };
+  /** What a request answers once it is stopped, by request, where that isn't the usual. */
+  readonly stops: Record<string, Refused> = {};
   /** What the app itself answers, by command. An `Error` refuses. */
   readonly commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     app_platform: () => "darwin",
@@ -152,7 +154,7 @@ export class Stage implements Native {
     const asked = this.asked.find(item => item.id === id);
     if (!asked || asked.answered || asked.stopped) return false;
     asked.stopped = true;
-    asked.answer([...reads, ...stopsItself].some(form => sameForm(form, asked.body)) ? STOPPED : UNSEEN);
+    asked.answer(this.stops[asked.body.op] ?? ([...reads, ...stopsItself].some(form => sameForm(form, asked.body)) ? STOPPED : UNSEEN));
     return true;
   }
 

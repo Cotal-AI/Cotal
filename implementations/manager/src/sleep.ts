@@ -411,6 +411,8 @@ export class ManagerSleep {
         else console.error(`! ${name}: sleeping seat record could not be read: ${rejectionText(error)}`);
         continue;
       }
+      // An ended agent keeps its record until its retirement is written down or confirmed.
+      if (record && this.m["retirement"].pending.has(record.agent.identity.lifecycleUid)) continue;
       if (record?.state === "live" && this.state.userMode && !this.m["resumeRequired"] && record.agent.identity.mode === "user") {
         try {
           const released = readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name);

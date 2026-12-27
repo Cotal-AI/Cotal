@@ -1263,6 +1263,7 @@ export class Manager {
     this.idleExit?.disarm();
     this.config.shutdownReadiness.abort();
     this.credentialRenewal.stopRetries();
+    this.retirement.pending.stop();
     this.transcripts?.stop();
     this.staticLifecycle.stop();
     const starting = this.startTask;
@@ -2102,7 +2103,7 @@ export class Manager {
     const cause = { kind: "stopped-once", reason } as const;
     this.stopHandle(a, true, cause);
     this.seatStopComponent.trackStoppedHandle(a, false, cause);
-    void this.seatStopComponent.cancelAgentGoal(a.name, "graceful");
+    void this.seatStopComponent.cancelAgentGoal(a.name, "graceful", cause);
   }
 
   /** Stop a seat this spawn just placed and track its exit: the stop first, so the terminalizing
@@ -2188,19 +2189,17 @@ export class Manager {
     return this.seatCustody.refreshSeatRecord(a);
   }
 
-  protected dropSeatRecord(a: { name: string; lifecycleUid: string }): void {
-    return this.seatCustody.dropSeatRecord(a);
+  protected dropSeatRecord(a: { name: string; lifecycleUid: string }, asleep?: boolean): void {
+    return this.seatCustody.dropSeatRecord(a, asleep);
   }
 
-  /** True when a default stop wrote a runtime reference for this exact lifecycle and it is still
-   *  there. That file is what a later manager adopts, so a slot free must not remove it before the
-   *  retirement that confirms the lifecycle is gone. */
+  /** True when a default stop wrote a runtime reference for this exact lifecycle and it is still there. A later
+   *  manager adopts that file, so a slot free must not remove it before the retirement that confirms the lifecycle
+   *  is gone. Once that retirement is pending, a later manager goes on with it and adopts no seat of the lifecycle. */
   protected releasedSeatPending(a: { name: string; lifecycleUid: string }): boolean {
     try {
-      return readReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name)?.lifecycleUid === a.lifecycleUid;
-    } catch {
-      return false;
-    }
+      return !this.retirement.pending.has(a.lifecycleUid) && readReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name)?.lifecycleUid === a.lifecycleUid;
+    } catch { return false; }
   }
 
   protected seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | "asleep" | undefined {

@@ -245,7 +245,7 @@ test("a host without a page for the account opens the page of a space that works
   it.replies.spaces = { spaces: [] };
   await it.app.spaces.refresh();
   it.app.openDashboard();
-  assert.deepEqual([it.app.spaces.get().heard, browsed(it).length, texts(it).at(-1)], [true, 1, "You have no spaces yet. Ask whoever runs cotal.example for one, then choose Refresh."], "nobody is sent to a page that isn't there");
+  assert.deepEqual([it.app.spaces.empty(), browsed(it).length, texts(it).at(-1)], ["none", 1, "You have no spaces yet. Ask whoever runs cotal.example for one, then choose Refresh."], "nobody is sent to a page that isn't there");
   context.mock.timers.reset();
   const opening = await started(context, working({ account: account([], { idpUrl: OWN, mode: "per-space", hostSupport: "unsupported" }), managers: [] }), it => { it.replies.spaces = request => request.refresh ? undefined : { spaces: [] }; });
   await opening.emit("desktop-open-dashboard");

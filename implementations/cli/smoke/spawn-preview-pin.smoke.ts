@@ -17,6 +17,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { recordMesh } from "@cotal-ai/workspace";
 
 const counted = countedAssert(assert);
 const check: typeof assert = counted.assert;
@@ -143,6 +144,21 @@ try {
   const foreground = preview([...file, "--foreground"]);
   check.deepEqual([foreground.status, foreground.envelope.result?.kind,
     foreground.envelope.result?.allocated, foreground.envelope.result?.launched], [0, "direct-launch-preview", false, false]);
+
+  const userRoot = join(root, "project");
+  recordMesh({ space: "signed-preview", root: userRoot, server, mode: "user", ts: new Date().toISOString(),
+    userAuth: { provider: "cotal", idp: { url: "http://127.0.0.1:1", issuer: "http://127.0.0.1:1", audience: "http://127.0.0.1:1" } } });
+  writeFileSync(join(userRoot, "starter.md"), "---\nname: starter\nsubscribe: [general]\nchannelAccess: starter\n---\nReview.\n");
+  const starter = ["spawn", "--file", "./starter.md", "--dry-run", "--foreground", "--harness", "claude", "--space", "signed-preview", "--json"];
+  for (const override of ["--allow-subscribe=other", "--allow-subscribe="]) {
+    const { status, envelope } = preview([...starter, override]);
+    check.deepEqual([status, envelope.error?.code], [1, "USAGE_INVALID"]);
+    check.match(envelope.error?.message ?? "", /subscribe "general" is not within allowSubscribe/);
+  }
+  for (const flags of [[], ["--allow-subscribe=general"]]) {
+    const { status, envelope } = preview([...starter, ...flags]);
+    check.deepEqual([status, envelope.result?.kind, envelope.result?.launched], [0, "direct-launch-preview", false]);
+  }
 
   for (const flag of ["--subscribe", "--allow-subscribe"]) {
     const direct = preview([...file, flag, "updates"]);

@@ -62,6 +62,8 @@ export interface AgentDef {
    *  ACLs). Entries may be wildcard subtrees (`team.>`). Omitted ⇒ **deny** (default-deny):
    *  publishing is the dangerous capability, so it must be declared explicitly. */
   allowPublish?: string[];
+  /** Resolve the read and post ACLs from the starter at launch. Never copies active subscriptions. */
+  channelAccess?: "starter";
   /** Per-channel attention DEFAULT: channels delivered but never waking this agent — per-channel
    *  `dnd`. Concrete channels within the read ACL (`allowSubscribe`). One-way operator default; the runtime toggle is
    *  connector state, never written back here (the file is a shared template). */
@@ -167,7 +169,15 @@ export const PROMPT_FRONTMATTER = "prompt-frontmatter";
 
 /** Frontmatter keys {@link AgentDef} models. The parser keeps them out of `meta`, and the writer
  *  refuses a `meta` entry that names one, so a hint can never overwrite a field the file models. */
-const MODELED_KEYS = new Set(["name", "role", "kind", "description", "tags", "subscribe", "allowSubscribe", "allowPublish", "quiet", "muted", "agent", "model", "variant", "stacks", "skills", "operatingModel", "launchOptions", "eventPayloads", "capabilities", "endpoints", "owner"]);
+const MODELED_KEYS = new Set(["name", "role", "kind", "description", "tags", "subscribe", "allowSubscribe", "allowPublish", "channelAccess", "quiet", "muted", "agent", "model", "variant", "stacks", "skills", "operatingModel", "launchOptions", "eventPayloads", "capabilities", "endpoints", "owner"]);
+
+function parseChannelAccess(fm: Record<string, unknown>, path: string): AgentDef["channelAccess"] {
+  if (!Object.hasOwn(fm, "channelAccess")) return undefined;
+  if (fm.channelAccess !== "starter") throw new Error(`agent file ${path}: "channelAccess" must be "starter"`);
+  if (Object.hasOwn(fm, "allowSubscribe") || Object.hasOwn(fm, "allowPublish"))
+    throw new Error(`agent file ${path}: "channelAccess: starter" cannot be combined with "allowSubscribe" or "allowPublish"`);
+  return "starter";
+}
 
 /** Pre-ACL field names the parser refuses outright, so the writer must never emit them from `meta`. */
 const RENAMED_KEYS = ["channels", "publish"];
@@ -264,6 +274,7 @@ export function parseAgentFileSource(src: string, path: string, options?: AgentF
       );
 
   const subscribe = list("subscribe");
+  const channelAccess = parseChannelAccess(fm, path);
   const allowSubscribe = list("allowSubscribe");
   const allowPublish = list("allowPublish");
   const quiet = list("quiet");
@@ -344,6 +355,7 @@ export function parseAgentFileSource(src: string, path: string, options?: AgentF
     subscribe,
     allowSubscribe,
     allowPublish,
+    ...(channelAccess !== undefined ? { channelAccess } : {}),
     quiet,
     muted,
     model,
@@ -408,6 +420,7 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   if (def.subscribe) fm.subscribe = def.subscribe;
   if (def.allowSubscribe) fm.allowSubscribe = def.allowSubscribe;
   if (def.allowPublish) fm.allowPublish = def.allowPublish;
+  if (def.channelAccess !== undefined) fm.channelAccess = def.channelAccess;
   if (def.quiet?.length) fm.quiet = def.quiet;
   if (def.muted?.length) fm.muted = def.muted;
   if (def.agent) fm.agent = def.agent;
@@ -515,6 +528,7 @@ function dropWireDefaultIfScoped(def: AgentDef): void {
  * persona saved over the wire carries none, from the prompt or from the file it redefines, so
  * only the operator's own files and the spawner's own call name a connector's launch surface.
  * A fresh definition keeps the prompt's `eventPayloads` setting and skill and Operating Model choices.
+ * `channelAccess: starter` must be set in the saved file. Explicit wire ACLs replace a stored starter policy.
  * A redefine keeps the stored file's selection.
  * The result is always one frontmatter block once {@link saveAgentFile} writes it. On redefine,
  * prompt grants are not applied (the stored file's policy is preserved) except where an explicit
@@ -523,6 +537,8 @@ function dropWireDefaultIfScoped(def: AgentDef): void {
 export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): AgentDef {
   const parsed = parseLeadingPromptFrontmatter(args.prompt, args.name);
   const fromPrompt = parsed.def;
+  if (fromPrompt?.channelAccess === "starter")
+    throw new Error(`${PROMPT_FRONTMATTER}: define-persona cannot set channelAccess: starter; set it in the persona file on the Manager's host or pass explicit channel lists`);
   if (existing) {
     const def: AgentDef = { ...existing };
     if (args.model !== undefined) def.model = args.model;
@@ -531,6 +547,7 @@ export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): 
     if (args.subscribe !== undefined) def.subscribe = args.subscribe;
     if (args.allowSubscribe !== undefined) def.allowSubscribe = args.allowSubscribe;
     if (args.allowPublish !== undefined) def.allowPublish = args.allowPublish;
+    if (args.allowSubscribe !== undefined || args.allowPublish !== undefined) delete def.channelAccess;
     if (args.capabilities !== undefined) def.capabilities = args.capabilities;
     if (args.endpoints !== undefined) def.endpoints = args.endpoints;
     delete def.launchOptions;

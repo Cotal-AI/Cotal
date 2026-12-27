@@ -3,16 +3,15 @@ import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { connectorServers, loadCotalConfig, modelPolicyRefusal, parseAgentFileSource, parseShareSelection, ProjectConfigTrustError, spawnEnvAllow, token, type AgentDef, type Connector, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { CommandFailure, findMesh, isCommandFailure, recordOperationSpace, brokerAddressForDisplay, cachedPreferences, isWorkspaceTargetError, previewPersonaReader, projectTrustForPreview, personaDir, PersonaSourceError, presentationOf, pruneStaleMeshes, resolveAgentType, resolveMeshTarget, resolvePreference, resolveReadsLiveness, personaSkillChoice, previewSeatSkills, targetErrorCode, workspaceErrorParts, writeResult, type MeshTarget, type OutputWarning, type Report } from "@cotal-ai/workspace";
-import { mergeLaunchOptions, parseLaunchOptions } from "@cotal-ai/workspace";
+import { DEFAULT_AGENT, mergeLaunchOptions, parseLaunchOptions } from "@cotal-ai/workspace";
 import { launchModes } from "../lib/launch-modes.js";
 import { extensionNames, materializeExtension, preflightRuntime } from "../ext-loader.js";
 import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, missingConnector, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
-import { spawnReadAcl } from "../lib/channel-flags.js";
+import { checkStarterReadOverride, spawnReadAcl } from "../lib/channel-flags.js";
 import { managerPin } from "../lib/manager-choice.js";
 import { unreadablePersona } from "../lib/persona-files.js";
 import { checkPromptSupport, refuseDirectSpawnName, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { checkHarness, invalidEnvironmentValues } from "./config.js";
-import { DEFAULT_AGENT } from "../lib/default-persona.js";
 import { refuseUnmintableName } from "./spawn-managed-launch.js";
 import type { spawnFlags, validateSpawnArguments } from "./spawn.js";
 
@@ -139,7 +138,7 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
     }
   }
   if (personaRefusal) throw new CommandFailure("refused", "PERMISSION_DENIED", personaRefusal, { target: { ...target, path } });
-  spawnReadAcl(channels.subscribe ?? definition.subscribe ?? [], channels["allow-subscribe"] ?? definition.allowSubscribe);
+  previewReadAcl(definition, channels, targetMode === "user" || (targetMode === null && values["enrollment-file"] !== undefined));
   const config = readPreviewConfig(root, { ...target, path }, trusted);
   const role = values.role ?? definition.role, model = values.model ?? definition.model, variant = values.variant ?? definition.variant;
   const launchOptions = mergeLaunchOptions(definition.launchOptions, parseLaunchOptions(values.opt));
@@ -195,6 +194,17 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
     { title: "Direct launch preview", blocks: [{ kind: "fields", rows: [["Space", data.space], ["Execution host", data.executionHost], ["Persona file", data.persona.write === "shipped-default" ? `${data.persona.path} (the launch writes the shipped default persona here; the preview wrote nothing)` : data.persona.path], ["Source", sourceText(data.persona.source)], ["Requested name", data.requestedName], ["Harness", data.harness], ["Working directory", data.cwd], ["Role", data.role ?? "not declared"], ["Model", data.model ?? "application default; not checked"], ["Variant", data.variant ?? "not declared"], ["Connector arguments", connectorArgumentsChecked ? "checked" : "not checked"], ["Enrollment", "not read or redeemed"], ["Binary/login/authority checks", "not performed"]] }, { kind: "lines", lines: ["No broker connection, provisioning, identity allocation or launch occurred. Native foreground execution is not a detachable Cotal view."] }] },
     { title: "Skill selection", blocks: [{ kind: "fields", rows: [["Operating Model", data.operatingModel ? `${data.operatingModel.use} (${data.operatingModel.role})` : "None"], ["Skills", data.skills.map(({ name }) => name).join(", ") || "None"]] }] },
   ] }));
+}
+
+function previewReadAcl(definition: AgentDef, channels: Channels, userMode: boolean): void {
+  const subscribe = channels.subscribe ?? definition.subscribe ?? [];
+  const override = channels["allow-subscribe"];
+  if (definition.channelAccess === "starter" && userMode) {
+    if (override !== undefined) checkStarterReadOverride(subscribe, override);
+    return;
+  }
+  const operatorDefault = definition.channelAccess === "starter" ? [">"] : undefined;
+  spawnReadAcl(subscribe, override ?? definition.allowSubscribe ?? operatorDefault);
 }
 
 function previewPersonaReadFailure(path: string, code: string | undefined, target: object): CommandFailure {

@@ -1,11 +1,15 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { seatRecordPath } from "@cotal-ai/workspace";
 import { agentAppFailure, cannotRunHere, SPACE_ACCESS_UNCONFIRMED } from "./account-state.js";
 import { hasDeferredWindowsManagerStart } from "./generation.js";
 import type { Live } from "./manager.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
+import { daemonManagerRoot } from "./manager-root.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 import type { HostedManager } from "./protocol.js";
+import { SwitchKept } from "./space-switch.js";
 
 export function childIsLive(child: ManagerChild | undefined): boolean {
   return !!child?.pid && (child instanceof ManagerUnit ? child.connected : child.exitCode === null && child.signalCode === null);
@@ -60,6 +64,39 @@ export async function endHostedStart(l: Live | undefined, stop: (l: Live) => Pro
   if (!l?.starting) return;
   l.stopping = true;
   await stop(l);
+}
+
+/** Whether the space has no record of an agent. An agent outlives its Manager, and the next one takes it back by its record. */
+function noAgentKept(home: string, space: string): boolean {
+  try { return readdirSync(dirname(seatRecordPath(daemonManagerRoot(space, home), space, "agent"))).length === 0; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+}
+
+/** Whether none of the space's agent hosts was launched since it was off, none from before is recorded and none left an agent, so none runs there. */
+export function nothingLaunched(view: HostedManager, l: Live | undefined, home: string): boolean {
+  return !l?.launched && !l?.child && !view.hostingIntent && view.registrationCleanup === undefined && noAgentKept(home, view.space);
+}
+
+/** Take a space back as long as `free`: no agent runs in it. A start that has begun goes on meanwhile and waits before its launch (`beforeLaunch`).
+ *  It ends there where the space is off again. Where it isn't, the start launches as if nobody had asked. */
+export async function takeBackUnlaunched(l: Live | undefined, free: () => boolean, takeBack: (still: () => boolean) => Promise<void>): Promise<void> {
+  if (!free()) throw new SwitchKept("The space's agent host may have been launched already, so the space stays on.");
+  let goOn = () => {};
+  if (l) l.takingBack = new Promise<void>(resolve => { goOn = resolve; });
+  try {
+    await takeBack(free);
+    if (l) l.stopping = true;
+  } finally {
+    if (l) l.takingBack = undefined;
+    goOn();
+  }
+}
+
+/** The last wait of a start: nothing is launched in a space that is being taken back. */
+export async function beforeLaunch<T>(l: Live, ready: Promise<T>): Promise<T> {
+  const value = await ready;
+  while (l.takingBack) await l.takingBack;
+  return value;
 }
 
 export function accessUnconfirmed(local: Live | undefined): boolean {

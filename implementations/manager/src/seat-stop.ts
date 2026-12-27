@@ -313,8 +313,9 @@ export class SeatStop {
     void this.awaitHandleExit(a.handle)
       .then(() => {
         this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
-        this.freeSlot(a, floor, cause, true);
-      }) // no-op once an accepted stop already freed it
+        this.freeSlot(a, floor, cause, true); // no-op once an accepted stop already freed it
+        this.retirement.seatExited(a);
+      })
       .catch((e) => {
         this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
         const detail = provesRecordedProcesses(a) ? this.recordedStopRefusal(a, e) : `accepted stop could not prove exit: ${rejectionText(e)}`;
@@ -479,8 +480,11 @@ export class SeatStop {
       if (child.spawner !== parentId) continue;
       this.reapChildrenOf(this.managedPrincipal(child));
       const cause = { kind: "stopped-reap", parent: parentId } as const;
+      // A child that is already being stopped has its start ended by whoever stops it.
+      const ending = child.terminalizing === true;
       this.stopHandle(child, false, cause);
       this.trackStoppedHandle(child, true, cause, true);
+      if (!ending) void this.cancelAgentGoal(child.name, "terminate", cause);
     }
   }
 
@@ -597,14 +601,13 @@ export class SeatStop {
     if (windows || recorded || sleep.needsStopProof(a)) {
       const stop = windows ? this.stopWindowsSeat(a, graceful, trackNonAdmin, cause)
         : this.stopWithExitProof(a, graceful, trackNonAdmin, cause, `${a.name}'s stop did not prove exit; custody was kept`, recorded);
-      return stop.then(() => {
-        void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate");
-        return { ok: true, data: { name: a.name, stopped: true, graceful } };
-      });
+      // A start this stop cut short ends when the stop does, also when its exit was not proved.
+      return stop.finally(() => { void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate", cause); })
+        .then(() => ({ ok: true, data: { name: a.name, stopped: true, graceful } }));
     }
     this.stopHandle(a, graceful, cause);
     this.trackStoppedHandle(a, trackNonAdmin, cause);
-    void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate"); // Cancel a live spawn goal
+    void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate", cause); // Cancel a live spawn goal
     return { ok: true, data: { name: a.name, stopped: true, graceful } };
   }
 
@@ -673,22 +676,24 @@ export class SeatStop {
     return sleeping ? this.deps.sleep().asleepTargetAgent(sleeping) : undefined;
   }
 
-  /** Settle race: a despawn MID-GOAL drives the goal's cancel terminal - transition to
+  /** Settle race: a stop MID-GOAL drives the goal's cancel terminal - transition to
    *  `cancelling`, then commit the `cancel` cause on the goal-writer connection. First-terminal-fact
    *  wins: if the readiness outcome already committed (succeeded/failed/uncertain) the transition or
    *  the create-only commit loses gracefully and the readiness terminal stands. Fire-and-forget from
-   *  despawn (the process teardown is authoritative for the agent; this settles the GOAL honestly).
-   *  Cancel rides the despawn's own authorizeNamed reach - there is no cancel-by-goalId. */
-  async cancelAgentGoal(name: string, mode: "graceful" | "terminate"): Promise<void> {
+   *  the stop (the process teardown is authoritative for the agent; this settles the GOAL honestly).
+   *  Cancel rides the stop's own authorization - there is no cancel-by-goalId. The start it ends says
+   *  nothing itself, so the first stop of a seat calls this; one nobody asked for by name says why. */
+  async cancelAgentGoal(name: string, mode: "graceful" | "terminate", cause: FreeSlotStopCause): Promise<void> {
     const gw = this.parts.goalWriter.goalWriter;
     const ref = this.agentGoals.get(name);
     if (!gw || !ref) return;
     this.agentGoals.delete(name);
     const epoch = this.parts.servePlane.serviceServe?.grant.epoch ?? 0;
+    const data = cause.kind === "stopped-reap" || cause.kind === "stopped-self" ? { cancelledBy: "manager", reason: onceStopReason(cause) } : { cancelledBy: "despawn" };
     try {
       await this.assertGoalWriterEpochCurrent(epoch); // a superseded corpse never commits a cancel terminal either
       await transitionGoal(gw.ctx, ref, "cancelling", { fields: { cancelMode: mode } });
-      const r = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "cancel", data: { cancelledBy: "despawn" }, committer: { instanceId: this.managerInstanceId, epoch } });
+      const r = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "cancel", data, committer: { instanceId: this.managerInstanceId, epoch } });
       this.parts.spawnGoal.expireGoalAcceptance(ref);
       this.emitGoalProgress(ref, epoch, { phase: "terminal", state: r.fact.state, ...(r.fact.data !== undefined ? { data: r.fact.data } : {}) });
       await clearGoalIndex(gw.ctx, ref); // terminal reached - the successor never reconciles it

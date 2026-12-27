@@ -187,13 +187,13 @@ composition's closed contract, not a rule for every retirement entry point; inte
 keeps its existing operation identity and remains compatible. The `retireLifecycle` rail independently
 recomputes the managed id from its broker-pinned target before any gate, head, intent, or barrier
 access, so mint-time validation is not the terminal boundary. A failure keeps
-the alias held. This does not expose the auth barrier or give the participant signer authority.
+the alias held, and the manager calls both steps again with the same operation id, after a restart too. This does not expose the auth barrier or give the participant signer authority.
 Between prepare and the terminal request, the manager removes the agent's actor token, sentinel
 credential and health file from its own secret store and disk. The hosted enrollment wrote them
 there, so the host cannot remove them. Every removal is attempted, and a failed one keeps the alias
 held before the terminal request.
 
-If the participant disappears after prepare, the host finishes the retirement itself on the auth
+If the participant disappears after prepare and does not return, the host finishes the retirement itself on the auth
 service's loopback face: `POST /managed-lifecycle/retire` (exported as `MANAGED_RETIRE_PATH` from
 `@cotal-ai/auth`) with the `Bearer <cap>` from `auth-service.json` and only
 `{ owner, actor, lifecycleUid }`. It has the interactive door's guards (POST only, no `Origin`, JSON,

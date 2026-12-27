@@ -197,8 +197,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch
   interruptKey: "\x1b", // Escape ends the live turn ("Interrupted · What should Claude do instead?")
-  // A once task still requires confirmed channels. Standing seats can also wake through the command
-  // mod when its reader attaches; the one wake policy chooses that route over the channel.
+  // Without channels, a seat wakes through the command mod when its reader attaches, for a once task
+  // too; the one wake policy chooses that route over the channel.
   supportsTurnRelay: true,
   onceNeedsConfirmed: "its startup did not show channels on (Claude's development-channels prompt and its notice that server:cotal messages reach the session)",
   idleWakeProofRequired: "channels are off for this session, so startup needs an attached command reader to wake it while idle",

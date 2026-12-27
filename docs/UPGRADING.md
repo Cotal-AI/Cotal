@@ -1,5 +1,11 @@
 # Upgrading a running deployment
 
+## The default persona's channel access
+
+Setup, local `up`, and a default launch update an untouched copy of either older shipped template. Edited files stay as written. The new file uses `channelAccess: starter` and starts with `subscribe: []`.
+If a launcher cannot replace a readable old file, it uses that file's explicit lists, so a starter with limited channels can still be refused by the old wildcard grant check.
+Upgrade the Manager before using the new file there. An older Manager ignores the key and grants no ordinary channel access to the shipped file. A hosted launcher that cannot establish the starter's channel grant refuses the start.
+
 ## Restarting sign-in
 
 Where `--callout-only` is supported, start the new replica and wait for it to answer broker connects before stopping the old one; a connect already assigned to the old replica may need to retry.
@@ -827,10 +833,10 @@ reset and no manual pin deletion.
 
 Multi-space auth, callout, and delivery hosts now admit four lane opens at a time. While the
 remaining spaces wait for admission, a ready line can include `queued <s>, <s>`. The first ready
-line does not prove that the whole manifest is serving, so read per-space health. Each batch reads
-the manifest again, so a queued space that leaves the manifest never starts. The 30-second opening
-deadline starts at admission. An open that is still running after that deadline keeps its slot
-until it settles. No credentials, manifests, or timeout settings need to change.
+line does not prove that the whole manifest is serving, so read per-space health. An open that
+settles gives its slot to the next queued space at once. Every admission reads the manifest again,
+so a queued space that leaves the manifest never starts. The 30-second opening deadline starts at
+admission. An open that is still running after that deadline keeps its slot until it settles. No credentials, manifests, or timeout settings need to change.
 
 ## The pre-1.0 upgrade contract
 

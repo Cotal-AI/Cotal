@@ -256,9 +256,6 @@ export async function retireFencedSleepingSeat(
       ? { creds: idObj.credential.path }
       : agentLifecycleSecretFilePaths(config.workspaceRoot, config.space, name, uid);
 
-  // An agent that ended after its release still has the reference to its process, which names no record from here on.
-  removeReleasedSeatReference(config.workspaceRoot, config.space, name, uid);
-  removeAsleepSeatRecord(config.workspaceRoot, config.space, name, state.managerInstanceId!, uid);
   m["turnRelay"].failSeatTurns(name, uid);
   const snapshotSettled = record.agent.launch.source.kind !== "inline" || m["dropInlineSnapshot"](name, uid);
   removeSeatStore(config.workspaceRoot, uid);
@@ -271,6 +268,11 @@ export async function retireFencedSleepingSeat(
     launch: { allowSubscribe: record.agent.launch.allowSubscribe },
     ...(snapshotSettled ? { snapshotSettled: true as const } : {}),
   };
+  if (m["retirement"].pending.record(target, true)) {
+    // An agent that ended after its release still has the reference to its process, which names no record from here on.
+    removeReleasedSeatReference(config.workspaceRoot, config.space, name, uid);
+    removeAsleepSeatRecord(config.workspaceRoot, config.space, name, state.managerInstanceId!, uid);
+  }
   if (state.userMode || state.auth) {
     m["retirement"].hold(name, { opId: `retire-managed-${uid}`, owner: seatOwnerOf(record), actor: seatActorOf(record), target, startedAt: Date.now() });
     m["trackDeprovision"](target);

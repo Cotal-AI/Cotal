@@ -15,6 +15,7 @@ import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
 import { sleepResult } from "./sleep-dispatch.js";
+import { launchCredentialRefusal } from "./starter-channel-access.js";
 
 export function participantKey(owner: string, actor: string, uid: string): string {
   return `${owner}.${actor}.${uid}`;
@@ -269,6 +270,11 @@ export class CommandDispatch {
     }
   }
 
+  /** The admin flag of one launch. A check that fails refuses the launch: it never reads as "not an admin". */
+  private async launchAdmin(caller: EpCaller): Promise<boolean> {
+    return this.epAdminReach(caller).catch((error: unknown) => { throw launchCredentialRefusal(error); });
+  }
+
   /** A targeted request's admin flag: mode `any` (the operator instrument's cross-agent form,
    *  rev 3) resolves through {@link epAdminReach}; a user-mode any-mode caller whose CURRENT
    *  ledger row lost `admin` since its rows were minted refuses loud rather than silently
@@ -468,7 +474,7 @@ export class CommandDispatch {
       // follows owner-domain reach on a user mesh. Resolve the caller's admin tier once for
       // the residual cross-owner case; opStart decides before connector resolution or grant
       // mutation. Static meshes resolve true and nothing changes.
-      spawn: (ctx) => this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, async () => this.serveSpawnGoal(ctx, async (h) => this.opStart(spawnArgs(ctx), callerOf(ctx), await this.epAdminReach(ctx.subject.caller), h, ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx))))),
+      spawn: (ctx) => this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, async () => this.serveSpawnGoal(ctx, async (h) => this.opStart(spawnArgs(ctx), callerOf(ctx), await this.launchAdmin(ctx.subject.caller), h, ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx))))),
       despawn: (ctx) => this.serveGated(ctx, async () => {
         const a = targetAgent(ctx);
         const denied = await this.authorizeNamed(a, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
@@ -673,13 +679,17 @@ export class CommandDispatch {
     const target = [...this.agents.values()].find((a) => this.managedPrincipal(a) === callerId);
     if (!target) return { ok: false, error: `self-stop: caller ${callerId} is not a managed agent` };
     const graceful = args.graceful !== false;
+    const cause = { kind: "stopped-self" } as const;
+    // A start this stop cut short has no other terminal.
+    const endStart = (): void => { void this.parts.seatStop.cancelAgentGoal(target.name, graceful ? "graceful" : "terminate", cause); };
     // The stop frees the slot itself, so the exit watcher cannot reap the seat's children.
     this.parts.seatStop.reapChildrenOf(this.managedPrincipal(target));
     if (process.platform === "win32" && target.handle.kind === "pty") {
-      return this.stopWindowsSeat(target, graceful, true, { kind: "stopped-self" }).then(() => ({ ok: true, data: { name: target.name, stopped: true, graceful } }));
+      return this.stopWindowsSeat(target, graceful, true, cause).finally(endStart).then(() => ({ ok: true, data: { name: target.name, stopped: true, graceful } }));
     }
-    this.stopHandle(target, graceful, { kind: "stopped-self" });
-    this.parts.seatStop.trackStoppedHandle(target, true, { kind: "stopped-self" });
+    this.stopHandle(target, graceful, cause);
+    this.parts.seatStop.trackStoppedHandle(target, true, cause);
+    endStart();
     return { ok: true, data: { name: target.name, stopped: true, graceful } };
   }
 }

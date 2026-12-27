@@ -132,10 +132,10 @@ import {
   writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type RunStatusView, type SecretStore,
 } from "@cotal-ai/core";
 import {
-  deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
+  deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, findActorUnified, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
   saveServiceKeys, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, openSessionAuthStore, type AuthServiceHandle,
 } from "@cotal-ai/auth";
-import { isConnectRefusal, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isConnectRefusal, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceKey, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { startDeliveryService } from "@cotal-ai/delivery";
 import { freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
@@ -576,6 +576,9 @@ let catalogAuthorityRequests = 0;
 let catalogManagerStarts = 0;
 let tokenGate: ((res: ServerResponse) => Promise<void>) | undefined;
 let exchangeGate: ((view: unknown, res: ServerResponse) => Promise<boolean>) | undefined;
+let managerAdminFailure: number | "unreachable" | undefined;
+let managerAdminCallsBeforeFailure = 0;
+let hostedEnrollmentReply: ((actor: string, answer: Response, res: ServerResponse) => Promise<void>) | undefined;
 let accessExchange: "refused" | "unavailable" | "timeout" | "untyped-429" | "legacy-429" | "cloud-429" | "typed-429" | undefined;
 const exchangeReads: Array<{ view: unknown; managerInstanceId: unknown }> = [];
 let unsupportedComputerReads = 0;
@@ -710,6 +713,13 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
       res.writeHead(startupCause === "permission-denied" ? 403 : 400);
       res.end(JSON.stringify({ error: "fixture authority refusal" })); return;
     }
+    if (managerAdminFailure !== undefined && req.url.endsWith("/manager-service-authority") && JSON.parse(Buffer.concat(chunks).toString()).request?.kind === "manager-admin-authorization"
+      && managerAdminCallsBeforeFailure-- <= 0) {
+      if (managerAdminFailure === "unreachable") res.destroy();
+      else res.writeHead(managerAdminFailure, { "retry-after": "7" }).end(managerAdminFailure === 503 ? "fixture gateway failure"
+        : JSON.stringify({ error: `fixture admin refusal ${managerAdminFailure}` }));
+      return;
+    }
     if (req.url === `/space/${catalogSpace}/exchange`) {
       const request = JSON.parse(Buffer.concat(chunks).toString()) as { view?: unknown; managerInstanceId?: unknown };
       exchangeReads.push({ view: request.view, managerInstanceId: request.managerInstanceId });
@@ -731,6 +741,10 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
     if (Buffer.concat(chunks).toString().includes('"renewStandingBundle"')) standingRenewals++;
     const answer = await fetch(`${catalogTarget}${req.url.slice(`/space/${catalogSpace}`.length)}`, { method: req.method, headers: { "content-type": "application/json" }, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}) });
+    if (hostedEnrollmentReply && answer.ok && req.url.endsWith("/manager-service-authority")) {
+      const { request } = JSON.parse(Buffer.concat(chunks).toString());
+      if (request?.kind === "manager-managed-agent-enrollment") return hostedEnrollmentReply(request.target.actor, answer, res);
+    }
     if (closedProposal && req.method === "POST" && req.url.endsWith("/service-endpoint-authority")) {
       const { request } = JSON.parse(Buffer.concat(chunks).toString());
       if (request?.operation === "register") {
@@ -2736,6 +2750,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "daemon-smoke-connector", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
       const coreUrl = pathToFileURL(upgrading ? join(root, "global-cli/lib/node_modules/cotal-ai/node_modules/@cotal-ai/core/dist/index.js") : join(repo, "packages/core/dist/index.js")).href;
       const seatScript = join(root, "seat.mjs");
+      const starterRunWitness = process.argv.includes("--hosted-default-persona-repro") ? join(root, "starter-run.json") : undefined;
        writeFileSync(seatScript, `import {CotalEndpoint, partsToText} from ${JSON.stringify(coreUrl)}; import {readFileSync, appendFileSync} from 'node:fs'; import {execFile} from 'node:child_process';
 const cmd=JSON.parse(process.env.COTAL_BEARER_CMD); const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(e,out)=>e?reject(e):resolve(out.trim())));
 const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(process.env.COTAL_SENTINEL_CREDS,'utf8'),lifecycleUid:process.env.COTAL_LIFECYCLE_UID,channels:[],consume:${retainHostedRepro},card:{owner:process.env.COTAL_OWNER,actor:process.env.COTAL_ACTOR,name:process.env.COTAL_NAME,kind:'agent'}});ep.on('error',()=>{});
@@ -2751,10 +2766,18 @@ ep.on('message', (message, delivery) => {
   if (!text.startsWith('retain-hosted:')) { delivery.ack(); return; }
   void ep.unicast(message.from.id, process.pid + ':' + text, { replyTo: message.id }).then(() => delivery.ack());
 });` : ""}
-await ep.start();`);
+await ep.start();
+${starterRunWitness ? `if (process.env.COTAL_NAME === 'run_default') {
+  const permitted = async channel => { try { await ep.multicast('starter grant smoke', { channel }); return true; } catch { return false; } };
+  appendFileSync(${JSON.stringify(starterRunWitness)}, JSON.stringify({
+    channels: JSON.parse(process.env.COTAL_SMOKE_CHANNELS),
+    post: [await permitted('general'), await permitted('newly_granted')],
+  }));
+}` : ""}`);
       // A self-update rebinds the extension's core peer to the generation importing it.
       const registryImport = retainHostedRepro || retainedSelfUpdate || deferredActivationRepro || manualAdmissionRace || managerUpdateRepro ? "@cotal-ai/core" : coreUrl;
-      writeFileSync(join(pkg, "index.js"), `import {registry} from ${JSON.stringify(registryImport)}; registry.register({kind:"connector",name:"daemon-smoke",requires:["node"],${process.argv.includes("--dashboard-shape-repro") ? 'eventChannel: p=>"events."+p.owner+"."+p.actor,' : ""}buildLaunch:o=>({command:process.execPath,args:[${JSON.stringify(seatScript)}],env:{PATH:process.env.PATH,HOME:process.env.HOME,XDG_CONFIG_HOME:process.env.XDG_CONFIG_HOME,COTAL_HOME:process.env.COTAL_HOME,COTAL_SKIP_CONNECTOR_SEED:'1',COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}})});`);
+      const starterRunEnv = starterRunWitness ? "COTAL_SMOKE_CHANNELS:JSON.stringify([o.subscribe,o.allowSubscribe,o.allowPublish])," : "";
+      writeFileSync(join(pkg, "index.js"), `import {registry} from ${JSON.stringify(registryImport)}; registry.register({kind:"connector",name:"daemon-smoke",requires:["node"],${process.argv.includes("--dashboard-shape-repro") ? 'eventChannel: p=>"events."+p.owner+"."+p.actor,' : ""}buildLaunch:o=>({command:process.execPath,args:[${JSON.stringify(seatScript)}],env:{${starterRunEnv}PATH:process.env.PATH,HOME:process.env.HOME,XDG_CONFIG_HOME:process.env.XDG_CONFIG_HOME,COTAL_HOME:process.env.COTAL_HOME,COTAL_SKIP_CONNECTOR_SEED:'1',COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}})});`);
       writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [{ pkg: "daemon-smoke-connector", version: "1.0.0", spec: "daemon-smoke-connector@1.0.0", provides: [{ kind: "connector", name: "daemon-smoke" }], commands: [], connectors: [{ name: "daemon-smoke", requires: ["node"], eventPlane: process.argv.includes("--dashboard-shape-repro") }] }] }));
       const hostedSeedRepro = process.argv.includes("--hosted-seed-repro");
       const daemonSeedRepro = process.argv.includes("--daemon-seed-repro");
@@ -7262,12 +7285,164 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           const statusPlain = await plainCommand("status");
           console.log("  HM001 plain daemon status", JSON.stringify(statusPlain));
           check("HM001 plain status exposes hosted Manager and instance", statusPlain.code === 0 && statusPlain.out.includes(manager.instanceId) && statusPlain.out.includes("Manager"), statusPlain);
-          const defaultLaunch = spawn(process.execPath, [cliEntry, "spawn", "--on", manager.instanceId, "--space", ON, "--harness", "daemon-smoke", "--no-events", "--detach", "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-          let out = "", err = "";
-          defaultLaunch.stdout.on("data", (b) => { out += String(b); }); defaultLaunch.stderr.on("data", (b) => { err += String(b); });
-          const code = await new Promise<number | null>((resolve) => defaultLaunch.once("exit", resolve));
+          const call = async (...args: string[]) => {
+            const child = spawn(process.execPath, [cliEntry, ...args, "--space", ON, "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+            let out = "", err = "";
+            child.stdout.on("data", (b) => { out += String(b); }); child.stderr.on("data", (b) => { err += String(b); });
+            const code = await new Promise<number | null>((resolve) => child.once("exit", resolve));
+            return { code, out, err };
+          };
+          const launch = (...persona: string[]) => call("spawn", ...persona, "--on", manager.instanceId, "--harness", "daemon-smoke", "--no-events", "--detach");
+          const { code, out, err } = await launch();
           console.log("  HM002 default launch", JSON.stringify({ code, out, err }));
           check("HM002 default spawn joins after setup alone", code === 0 && JSON.parse(out).result?.readiness === "joined", { code, out, err });
+          if (starterRunWitness) {
+            const stateDir = ctx[0]!.stateDir;
+            const full = findActorUnified(stateDir, fixture.owner, "default_agent");
+            check("HM002 the full starter delegates wildcard read and post", JSON.stringify([full?.allowSubscribe, full?.allowPublish]) === '[[">"],[">"]]', full);
+            const grant = (channels: string[]) => grantActor(stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: cliLifecycle,
+              scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: channels, allowPublish: channels });
+            grant(["general"]);
+            const narrow = await launch("--name", "narrow_default");
+            const narrowRow = findActorUnified(stateDir, fixture.owner, "narrow_default");
+            check("HM002 a narrow starter joins with its own lists on the same Manager", narrow.code === 0 && JSON.parse(narrow.out).result?.readiness === "joined"
+              && JSON.stringify([narrowRow?.allowSubscribe, narrowRow?.allowPublish]) === '[["general"],["general"]]', { narrow, narrowRow });
+            const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw" });
+            const control = { versionSkew: (text: string) => text, roster: async () => [] };
+            const servedStart = (identity: string, name = "default") => askManager(control, ON, target.server, "start", { name, identity, agent: "daemon-smoke", events: false }, target.auth, "owner", 30_000, { instanceId: manager.instanceId });
+            const session = loadIdpSession(home, idpUrl);
+            assert.ok(session, "the hosted Manager has an interactive session before the refusal check");
+            deleteIdpSession(home, idpUrl);
+            try {
+              const reply = await servedStart("exchange_signed_out");
+              check("HM002 a missing Manager sign-in refuses with sign-in guidance", !reply.ok && reply.code === "unauthenticated"
+                && reply.nativeOutcome === "not-executed" && !!reply.error?.includes("cotal login")
+                && findActorUnified(stateDir, fixture.owner, "exchange_signed_out") === undefined, reply);
+            } finally { saveIdpSession(home, idpUrl, session); }
+            for (const [status, code] of [[400, "permission-denied"], [401, "unauthenticated"], [403, "permission-denied"]] as const) {
+              managerAdminCallsBeforeFailure = 0;
+              managerAdminFailure = status;
+              const identity = `admin_denied_${status}`;
+              try {
+                const reply = await servedStart(identity);
+                check(`HM002 HTTP ${status} at the admin grant check is a definitive refusal`, !reply.ok && reply.code === code
+                  && reply.nativeOutcome === "not-executed" && !!reply.error?.includes(`fixture admin refusal ${status}`)
+                  && !reply.error.includes("retry") && findActorUnified(stateDir, fixture.owner, identity) === undefined, reply);
+              } finally { managerAdminFailure = undefined; }
+            }
+            writeFileSync(join(daemonManagerRoot(ON, home), ".cotal", "agents", "owned_starter.md"),
+              `---\nname: owned_starter\nowner: ${fixture.owner}.cli\nsubscribe: []\nchannelAccess: starter\n---\n`);
+            managerAdminCallsBeforeFailure = 1;
+            managerAdminFailure = 403;
+            try {
+              const reply = await servedStart("owned_starter", "owned_starter");
+              check("HM002 the persona ownership grant check preserves the host's denial", !reply.ok && reply.code === "permission-denied"
+                && reply.nativeOutcome === "not-executed" && !!reply.error?.includes("fixture admin refusal 403")
+                && !reply.error.includes("retry") && managerAdminCallsBeforeFailure === -1, reply);
+            } finally { managerAdminFailure = undefined; }
+            for (const [failure, remedy] of [[429, "Retry in 7s"], [503, "retry"], ["unreachable", "retry"]] as const) {
+              managerAdminCallsBeforeFailure = 0;
+              managerAdminFailure = failure;
+              const identity = `admin_check_${failure}`;
+              try {
+                const reply = await servedStart(identity);
+                check(`HM002 an admin grant check with ${failure} refuses before launch with retry guidance`, !reply.ok && reply.code === "unavailable"
+                  && reply.nativeOutcome === "not-executed" && !!reply.error?.includes(remedy)
+                  && findActorUnified(stateDir, fixture.owner, identity) === undefined, reply);
+              } finally { managerAdminFailure = undefined; }
+            }
+            for (const [identity, status, body, message, remedy] of [
+              ["exchange_throttle_json", 429, JSON.stringify({ error: "fixture exchange rate limited" }), "fixture exchange rate limited", "Retry in 7s"],
+              ["exchange_throttle_object", 429, JSON.stringify({ error: { code: "slow_down" } }), "withheld the reason (HTTP 429)", "Retry in 7s"],
+              ["exchange_throttle_not_granted", 429, JSON.stringify({ error: 'actor "cli" is not granted for this user' }), "is not granted for this user", "Retry in 7s"],
+              ["exchange_throttle_text", 429, "Fixture gateway rate limit", "answered HTTP 429", "Retry in 7s"],
+              ["exchange_outage", 503, "{}", "answered HTTP 503", "check the space's auth service and gateway, then retry"],
+              ["exchange_unreachable", undefined, "", "did not answer", "check the network"],
+            ] as const) {
+              exchangeGate = async (view, res) => {
+                if (view !== undefined) return false;
+                if (status === undefined) res.destroy();
+                else res.writeHead(status, status === 429 ? { "retry-after": "7" } : {}).end(body);
+                return true;
+              };
+              try {
+                const reply = await servedStart(identity);
+                check(`HM002 ${identity} refuses with retry guidance`, !reply.ok && reply.code === "unavailable"
+                  && reply.nativeOutcome === "not-executed" && !!reply.error?.includes(message) && reply.error.includes(remedy)
+                  && findActorUnified(stateDir, fixture.owner, identity) === undefined, reply);
+              } finally { exchangeGate = undefined; }
+            }
+            const custom = "channel_less";
+            writeFileSync(join(daemonManagerRoot(ON, home), ".cotal", "agents", `${custom}.md`), `---\nname: ${custom}\n---\n`);
+            const legacy = await launch(custom);
+            const legacyRow = findActorUnified(stateDir, fixture.owner, custom);
+            check("HM002 an unmarked catalog file still enrolls no channel access", legacy.code === 0 && JSON.parse(legacy.out).result?.readiness === "joined"
+              && JSON.stringify([legacyRow?.allowSubscribe, legacyRow?.allowPublish]) === '[[],[]]', { legacy, legacyRow });
+            const path = join(daemonManagerRoot(ON, home), ".cotal", "agents", "run_default.md");
+            writeFileSync(path, "---\nname: run_default\nagent: daemon-smoke\nrole: default\nsubscribe: []\nchannelAccess: starter\ncapabilities: [spawn, run]\n---\n");
+            const program = join(root, "starter.cotal.js");
+            writeFileSync(program, `await checkpoint("release", "Continue the workflow?", { timeout: "3m" });\nawait spawn("run_default", { placement: { endpoint: "manager", instanceId: ${JSON.stringify(manager.instanceId)} }, events: false });\nawait checkpoint("keep", "Keep helper alive?", { timeout: "3m" });\n`);
+            const run = async (...args: string[]) => {
+              const answer = await call("run", ...args);
+              assert.equal(answer.code, 0, answer.out + answer.err);
+              return JSON.parse(answer.out).result;
+            };
+            const { runId } = (await run("start", "--file", program)).result;
+            const deadline = Date.now() + 30_000;
+            for (;;) {
+              const { view } = await run("show", runId) as { view: RunStatusView };
+              if (view.journal.some(row => row.kind === "step" && row.state === "pending" && row.asks === "Continue the workflow?")) break;
+              assert.ok(Date.now() < deadline, JSON.stringify(view));
+              await sleep(250);
+            }
+            grant(["general", "newly_granted"]);
+            await run("answer", runId, "/checkpoint:release#0");
+            const until = Date.now() + 25_000;
+            while (!existsSync(starterRunWitness) && Date.now() < until) await sleep(250);
+            const joined = existsSync(starterRunWitness) ? JSON.parse(readFileSync(starterRunWitness, "utf8")) : undefined;
+            const child = findActorUnified(stateDir, fixture.owner, "run_default");
+            const { view } = await run("show", runId);
+            check("HM002 a run cannot grant channels added after admission", JSON.stringify([child?.allowSubscribe, child?.allowPublish]) === '[["general"],["general"]]'
+              && JSON.stringify(joined) === '{"channels":[[],["general"],["general"]],"post":[true,false]}', { joined, last: view.journal.at(-1), preceding: view.journal.at(-2) });
+            const rejectedActor = "unexpected_joins";
+            let enrolledUid: string | undefined;
+            hostedEnrollmentReply = async (actor, answer, res) => {
+              const result = await answer.json();
+              if (actor === rejectedActor) {
+                enrolledUid = result.material.lifecycleUid;
+                assert.equal(findActorUnified(stateDir, fixture.owner, actor)?.lifecycleUid, enrolledUid);
+                result.material.subscribe = ["general"];
+              }
+              res.writeHead(answer.status).end(JSON.stringify(result));
+            };
+            try {
+              const refused = await launch("--name", rejectedActor);
+              check("HM002 an unexpected subscription refuses before starting a seat", refused.code !== 0 && Boolean(enrolledUid)
+                && refused.out.includes("the host enrolled this agent with unexpected subscriptions"), refused);
+            } finally { hostedEnrollmentReply = undefined; }
+            assert.ok(enrolledUid, "the fixture host must commit a real enrollment");
+            const managerRoot = daemonManagerRoot(ON, home);
+            const files = agentLifecycleSecretFilePaths(managerRoot, ON, rejectedActor, enrolledUid);
+            const secrets = workspaceSecretStore(managerRoot);
+            const observer = await connectNats({ servers, ...standaloneConnectOpts({ creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"), tls: false }) });
+            try {
+              const lifecycle = await openLifecycleRegistry(observer, ON);
+              const deadline = Date.now() + 20_000;
+              let retired = false;
+              while (!retired && Date.now() < deadline) {
+                const head = await readLifecycleHeadForOperation(lifecycle, fixture.owner, rejectedActor);
+                retired = head?.mapping.state === "retired" && head.mapping.lifecycleUid === enrolledUid;
+                if (!retired) await sleep(250);
+              }
+              const localGone = !Object.values(files).some(path => existsSync(path));
+              const stored = await Promise.all([files.actorToken, files.sentinelCreds, files.creds].map(path => secrets.get(agentSecretKeyForFile(path, ON))));
+              const pending = await secrets.get(`manager/enrollments/${spaceKey(ON)}/${manager.instanceId}/${rejectedActor}.json`);
+              const grantGone = findActorUnified(stateDir, fixture.owner, rejectedActor) === undefined;
+              check("HM002 unexpected subscriptions retire the enrolled UID and remove its credentials", retired && localGone
+                && stored.every(value => value === undefined) && pending === undefined && grantGone, { retired, localGone, grantGone });
+            } finally { await observer.close(); }
+            return;
+          }
           if (process.argv.includes("--hosted-stopped-repro")) {
             const observed = (await cli("status", "--space", ON)).doc.result?.managers?.[0];
             const disconnected = await cli("service-disconnect", "--space", ON);
