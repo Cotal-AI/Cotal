@@ -8,6 +8,7 @@ import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
 import { assertJcodeNode } from "./node-floor.js";
 import { discardOnceReceipt, retireOnceTree } from "./private-lifecycle.js";
 import { listJcodeModels } from "./model-catalog.js";
+import { jcodeSessionEnv, jcodeSessionTarget, prepareJcodeSessionState } from "./managed-session.js";
 import { jcodeForkRecordPath, jcodeSeatHome, ownedJcodeFork, readJcodeForkSource, readJcodeLiveSnapshot } from "./session-fork.js";
 import { captureJcodeSavedSession, listJcodeSavedSessions } from "./saved-sessions.js";
 
@@ -80,6 +81,11 @@ export const jcodeConnector: Connector = {
   // `--resume` forks the named session from the operator's Jcode home into the seat's private home
   // before its instance starts (session-fork.ts). The seat owns the copy; the source is only read.
   supportsResume: true,
+  ...(process.platform !== "win32" && {
+    supportsSessionContinuation: true as const,
+    supportsSessionReopen: true as const,
+    supportsSleep: true as const,
+  }),
   // A running seat exports its session to the Manager's live fork (src/fork-source.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   // The operator's saved sessions, which a launch forks through the same approved path as a live
@@ -101,15 +107,15 @@ export const jcodeConnector: Connector = {
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     if (process.platform === "win32") throw new Error(ON_WINDOWS);
-    // buildLaunch spawns process.execPath on dist/host.js (lines 38-41, 204-205), which links node:sqlite.
+    const target = jcodeSessionTarget(opts);
+    // The host runs under process.execPath and imports node:sqlite.
     assertJcodeNode();
-    if (opts.continueSession)
-      throw new Error("jcode connector does not support exact-session continuation — its private Harness API instance is retired with the seat");
     // Read the source here so a missing or unreadable transcript refuses before the seat launches. A
     // seat that already owns its fork continues it without the source, which may since have gone.
     const live = approvedLiveSnapshot(opts);
     const resumeHome = opts.resume && !live ? userJcodeHome() : undefined;
-    const seatHome = jcodeSeatHome(opts.workspaceRoot ?? process.cwd(), opts.space, opts.name);
+    const workspaceRoot = resolve(opts.workspaceRoot?.trim() ?? process.cwd());
+    const seatHome = jcodeSeatHome(workspaceRoot, opts.space.trim(), opts.name.trim());
     if (opts.resume && !live && FORK_REF.test(opts.resume) && !ownedJcodeFork(seatHome, opts.resume))
       throw new Error("jcode connector: the seat's live fork is missing from its home; launch a fresh fork");
     if (opts.resume && !live && !ownedJcodeFork(seatHome, opts.resume))
@@ -131,9 +137,10 @@ export const jcodeConnector: Connector = {
     const env: Record<string, string> = {
       ...launchEnv({ envAllow: opts.envAllow }),
       ...aclEnv(opts),
+      ...jcodeSessionEnv(target),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts), ...skillsEnv(opts.skills),
-      COTAL_JCODE_HOME: opts.workspaceRoot ?? process.cwd(),
+      COTAL_JCODE_HOME: workspaceRoot,
     };
     if (opts.resolvedBinaries?.jcode) env.COTAL_JCODE_BIN = opts.resolvedBinaries.jcode;
     // The host forks from the same home this launch validated, not from whatever its own env resolves.
@@ -177,7 +184,7 @@ export const jcodeConnector: Connector = {
     // The folder this seat was started in: the send tool also takes files from there.
     if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
 
-    if (opts.prompt !== undefined) {
+    if (opts.prompt !== undefined && !target) {
       const prompt = opts.prompt.trim();
       if (!prompt)
         throw new Error("jcode connector: an initial prompt was given but it is empty — there is no first turn to submit");
@@ -206,6 +213,7 @@ export const jcodeConnector: Connector = {
     // of those names refuses the launch instead of being followed or replaced.
     if (opts.validateOnly) return { command: "", args: [] };
     if (opts.skills) linkSkills("jcode", join(seatHome, "skills"), opts.skills.view);
+    const sessionStatePath = prepareJcodeSessionState(env, seatHome, opts.lifecycleUid?.trim(), opts.once);
     // Creds, broker URL and the control token ride a 0600 file written after every refusal above.
     // Its directory is a launch artifact the launcher removes once the child has exited. The control
     // endpoint is minted here too, after every refusal, because minting makes its socket directory.
@@ -222,6 +230,7 @@ export const jcodeConnector: Connector = {
       args: HOST_ARGS,
       env,
       control,
+      ...(sessionStatePath ? { sessionStatePath } : {}),
       ...(opts.resume ? { resumeRecordPath: jcodeForkRecordPath(seatHome) } : {}),
       ...(reference ? { resumeRecordSource: reference } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),

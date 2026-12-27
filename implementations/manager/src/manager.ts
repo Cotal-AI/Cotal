@@ -282,6 +282,7 @@ export interface ManagerOptions {
       lifecycleUid: string;
       actorToken: string;
       sentinelCreds: string;
+      includeRootExpiresAt?: boolean;
     }) => Promise<import("@cotal-ai/core").RetainedAgentAuthority>;
     /** Host-owned boot enumeration. It returns parsed, owner-scoped manager goal-index entries and
      * never hands the participant records-stream consumer authority. */
@@ -411,6 +412,7 @@ export interface ManagerResumeAgent {
     modes?: LaunchModes;
     /** Kickoff prompt from the persona/manifest launch form; a stale-restart re-submits it. */
     prompt?: string;
+    autoName?: true;
     subscribe?: string[];
     allowSubscribe: string[];
     allowPublish?: string[];
@@ -620,6 +622,7 @@ export class Manager {
       readinessTimeoutMs: () => this.config.readinessTimeoutMs,
       adoptsSeats: () => this.auth !== undefined && !this.userMode,
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),
+      lastStoppedAt: (seat) => this.sleepComponent.lastStoppedAt(seat),
       assertGoalWriterEpochCurrent: (epoch) => this.assertGoalWriterEpochCurrent(epoch),
       emitGoalProgress: (ref, epoch, event) => this.emitGoalProgress(ref, epoch, event),
       noticeSeatTurns: (seat) => this.noticeSeatTurns(seat),
@@ -1860,7 +1863,7 @@ export class Manager {
 
 
   /** {@link ManagerSleep.sleep}. */
-  sleep(name: string, callerOpts?: SleepCaller): Promise<ControlReply> { return this.sleepComponent.sleep(name, callerOpts); }
+  sleep(...args: Parameters<ManagerSleep["sleep"]>): Promise<ControlReply> { return this.sleepComponent.sleep(...args); }
 
   /** {@link ManagerSleep.wake}. */
   wake(name: string, callerOpts?: SleepCaller): Promise<ControlReply> { return this.sleepComponent.wake(name, callerOpts); }

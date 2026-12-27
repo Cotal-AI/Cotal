@@ -16,6 +16,62 @@ import { preparePtyLaunch } from "./windows-launch.js";
 import { WindowsSeatStop } from "./windows-stop.js";
 import { LinuxSeatStop, type RecordedStopHandle } from "./linux-stop.js";
 import { spawnHeadless } from "./headless.js";
+import { withOriginalGroup } from "./stopped-processes.js";
+import { PtyWorkScopes, workLaunchReady, type PreparedPtyWork, type WorkLaunchHandle } from "./work-scope.js";
+import { startDarwinTerminal } from "./darwin-terminal.js";
+import { setTimeout as delay } from "node:timers/promises";
+
+type Terminal = Pick<pty.IPty, "pid" | "write" | "resize" | "kill" | "onData" | "onExit">;
+
+function recordTerminal(work: PreparedPtyWork, proc: Terminal): void {
+  try { work.record(proc.pid); }
+  catch (error) {
+    try { proc.kill("SIGKILL"); } catch { /* launcher already exited */ }
+    throw error;
+  }
+}
+
+async function recordWindowsTerminal(work: PreparedPtyWork, proc: Terminal): Promise<void> {
+  // ConPTY publishes the launcher's PID asynchronously.
+  const until = performance.now() + 5_000;
+  while (!(proc.pid > 0) && performance.now() < until) await delay(10);
+  recordTerminal(work, proc);
+}
+
+function startTerminal(spec: LaunchSpec, cwd: string, workScopes: PtyWorkScopes): {
+  proc: Terminal; confirmGate: StartupConfirmGate | undefined; work?: PreparedPtyWork; ready?: Promise<void>;
+} {
+  if (workScopes.terminal === "slave") {
+    const confirmGate = prepareConfirmation(spec);
+    return { ...startDarwinTerminal((terminal) => workScopes.prepare(spec, cwd, terminal)!), confirmGate };
+  }
+  // POSIX resolves the bare command through the launch environment. On Windows, resolve the file
+  // and adapt command scripts before starting the terminal.
+  let direct: ReturnType<typeof preparePtyLaunch> | undefined;
+  try {
+    if (workScopes.terminal !== "conpty") direct = preparePtyLaunch(spec.command, spec.args, spec.env ?? {});
+  } catch {
+    // The Windows command-line builder's diagnostic can quote the launch arguments.
+    throw new SpawnRefused("could not resolve or prepare the terminal command");
+  }
+  const confirmGate = prepareConfirmation(spec);
+  const work = workScopes.prepare(spec, cwd);
+  const launch = work ?? direct!;
+  const proc = pty.spawn(launch.command, launch.args, {
+    name: "xterm-256color",
+    cols: DEFAULT_COLS,
+    rows: DEFAULT_ROWS,
+    cwd: work?.cwd ?? cwd,
+    // The bundled ConPTY releases its console host when the last attached process exits.
+    ...(process.platform === "win32" ? { useConptyDll: true } : {}),
+    // Only the launch environment reaches the child. Inheriting the Manager's environment would
+    // pass unrelated credentials to it.
+    env: work?.env ?? spec.env ?? {},
+  });
+  if (work && workScopes.terminal === "conpty") return { proc, confirmGate, work, ready: recordWindowsTerminal(work, proc) };
+  if (work) recordTerminal(work, proc);
+  return { proc, confirmGate, work };
+}
 
 /**
  * In-process node-pty ownership. The worker is the child's parent, so killing
@@ -29,50 +85,21 @@ export class LegacyPtyRuntime implements Runtime {
   readonly reportsStartupOutcome = true;
   readonly sleepPolicy = "stop" as const;
 
+  constructor(env: NodeJS.ProcessEnv = process.env, readonly workScopes = new PtyWorkScopes(env)) {}
+
+  get workScope() { return this.workScopes.support; }
+  closeWorkScope(reference: RuntimeReference): Promise<void> { return this.workScopes.close(reference); }
+
   spawn(name: string, spec: LaunchSpec, cwd: string): AgentHandle {
-    if (spec.headless) return spawnHeadless(name, spec, cwd);
-    // POSIX: passthrough (node-pty's exec resolves the bare name). win32: resolve the EXACT file and
-    // adapt — a `.cmd`/`.bat` shim runs through cmd.exe with a pre-escaped command line. Resolve
-    // against `spec.env` (the env we actually launch with), not the manager's, so executable
-    // selection stays inside the launch env's isolation.
-    let launch: ReturnType<typeof preparePtyLaunch>;
-    try {
-      launch = preparePtyLaunch(spec.command, spec.args, spec.env ?? {});
-    } catch {
-      // The Windows command-line builder's diagnostic can quote the launch arguments.
-      throw new SpawnRefused("could not resolve or prepare the terminal command");
-    }
-    // Honor LaunchSpec.confirm literally: match the connector-owned text in normalized early output,
-    // press Enter exactly once when it appears, and fail loud if the declared gate never materializes.
-    // Built before the child exists, so a prompt that cannot match is a refusal.
-    let confirmGate: StartupConfirmGate | undefined;
-    try {
-      if ((spec.confirmBefore?.length || spec.confirmReady?.length || spec.confirmBlockers?.length) && spec.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
-      confirmGate = spec.confirm === undefined ? undefined : new StartupConfirmGate(spec.confirm, spec.confirmBefore, spec.confirmReady, spec.confirmBlockers, spec.confirmNotice);
-    } catch (err) {
-      throw new SpawnRefused((err as Error).message);
-    }
-    const proc = pty.spawn(launch.command, launch.args, {
-      name: "xterm-256color",
-      cols: DEFAULT_COLS,
-      rows: DEFAULT_ROWS,
-      cwd,
-      // The bundled ConPTY releases its console host when the last attached process exits.
-      ...(process.platform === "win32" ? { useConptyDll: true } : {}),
-      // Pass ONLY the connector-declared env (OS allow-list + identity + named model key) —
-      // never `...process.env`. The operator's unrelated secrets (AWS/GH/other service keys) don't
-      // bleed into the child. `spec.env ?? {}` so a connector that forgets env fails loud (no
-      // PATH) instead of silently inheriting the manager's env.
-      env: spec.env ?? {},
-    });
-    const oomPref = preferSeatForOomKill(proc.pid);
-    if (!oomPref.applied) {
-      console.error(`oom preference not applied to child ${proc.pid}: ${oomPref.reason}`);
-    }
+    if (spec.headless) return spawnHeadless(name, spec, cwd, this.workScopes);
+    const { proc, confirmGate, work, ready } = startTerminal(spec, cwd, this.workScopes);
+    void ready?.catch(() => {});
+    applyOomPreference(proc.pid);
 
     const dataSubs = new Set<(c: Buffer) => void>();
     const exitSubs = new Set<() => void>();
-    const seatStop = process.platform === "win32" ? new WindowsSeatStop(() => proc.pid) : process.platform === "linux" ? new LinuxSeatStop(() => proc.pid) : undefined;
+    const closeWork = work && this.workScopes.closesOnStop ? () => this.workScopes.close(work.reference) : undefined;
+    const seatStop = process.platform === "win32" && !closeWork ? new WindowsSeatStop(() => proc.pid) : process.platform === "linux" ? new LinuxSeatStop(() => proc.pid) : undefined;
     let stopRequested = false;
     let stopProof: Promise<void> | undefined;
     let stopVerified = false;
@@ -90,6 +117,23 @@ export class LegacyPtyRuntime implements Runtime {
         exitSubs.delete(fn);
         fn();
       }
+    };
+    const verifyStop = (next: Promise<void>): void => {
+      if (stopProof === next) return;
+      stopProof = next;
+      void next.then(() => {
+        if (stopVerified) return;
+        stopVerified = true;
+        seatStop?.close();
+        for (const w of exitWaiters) w.resolve();
+        exitWaiters.clear();
+        fireExitSubs();
+      }, (error) => {
+        if (stopProof !== next) return;
+        stopProof = undefined;
+        for (const w of exitWaiters) w.reject(error);
+        exitWaiters.clear();
+      });
     };
     // Mirror the child's PTY into a headless terminal, so on attach we hand the new client a
     // reconstructed screen image — the alternate-screen buffer of a full-screen TUI, or the
@@ -142,9 +186,11 @@ export class LegacyPtyRuntime implements Runtime {
       }
     });
 
-    const handle: RecordedStopHandle = {
+    const handle: RecordedStopHandle & WorkLaunchHandle = {
       name,
       kind: "pty",
+      ...(work ? { workReference: work.reference } : {}),
+      ...(ready ? { [workLaunchReady]: ready } : {}),
       // Read when asked: node-pty's ConPTY backend creates the child after `spawn` returns and
       // reports pid 0 until then, so a copy taken here named no process. Absent until it exists.
       get pid() {
@@ -155,36 +201,27 @@ export class LegacyPtyRuntime implements Runtime {
       unendedRecorded: () => (seatStop instanceof LinuxSeatStop ? seatStop.recordedStillRunning() : undefined),
       startupOutcome: () => confirmGate?.outcome ?? "pending",
       stop: (opts) => {
+        if (closeWork) {
+          if (stopVerified || stopProof) return;
+          stopRequested = true;
+          verifyStop((async () => {
+            if (opts?.graceful !== false && alive) {
+              if (this.workScopes.terminal === "slave") proc.write("\x03");
+              await Promise.race([rawExit(), delay(GRACE_MS)]);
+            }
+            await closeWork();
+            await rawExit();
+          })());
+          return;
+        }
         if (seatStop) {
-          if (stopVerified || (!alive && !stopRequested)) {
+          const recordedRemain = !alive && seatStop instanceof LinuxSeatStop && seatStop.recordedStillRunning().length > 0;
+          if (stopVerified || (!alive && !stopRequested && !recordedRemain)) {
             seatStop.close();
             return;
           }
           stopRequested = true;
-          const next = seatStop.stop(opts?.graceful === false ? 0 : GRACE_MS, 9_000, rawExit);
-          if (stopProof !== next) {
-            stopProof = next;
-            void next.then(
-              () => {
-                if (stopVerified) return;
-                stopVerified = true;
-                seatStop.close();
-                for (const w of [...exitWaiters]) {
-                  exitWaiters.delete(w);
-                  w.resolve();
-                }
-                fireExitSubs();
-              },
-              (err) => {
-                if (stopProof === next) {
-                  for (const w of [...exitWaiters]) {
-                    exitWaiters.delete(w);
-                    w.reject(err);
-                  }
-                }
-              },
-            );
-          }
+          verifyStop(seatStop.stop(opts?.graceful === false ? 0 : GRACE_MS, 9_000, rawExit));
           return;
         }
         if (!alive) return;
@@ -198,7 +235,7 @@ export class LegacyPtyRuntime implements Runtime {
         setTimeout(() => alive && proc.kill("SIGKILL"), GRACE_MS);
       },
       waitForExit: () => {
-        if (!seatStop) return rawExit();
+        if (!seatStop && !closeWork) return rawExit();
         if (stopVerified || (!alive && !stopRequested)) return Promise.resolve();
         if (stopProof) return stopProof;
         return new Promise<void>((resolve, reject) => {
@@ -273,12 +310,27 @@ export class LegacyPtyRuntime implements Runtime {
       read: () => alive ? Array.from({ length: term.rows }, (_, row) => term.buffer.active.getLine(term.buffer.active.baseY + row)?.translateToString(true) ?? "").join("\n") : undefined,
       key: (key) => proc.write(key === "Down" ? "\x1b[B" : "\r"),
     });
-    return handle;
+    return withOriginalGroup(handle, proc.pid);
   }
 
   adopt(_reference: RuntimeReference): AgentHandle {
     throw unsupportedTransport();
   }
+}
+
+/** Prepare the confirmation gate before any process starts, so an invalid prompt refuses launch. */
+function prepareConfirmation(spec: LaunchSpec): StartupConfirmGate | undefined {
+  try {
+    if ((spec.confirmBefore?.length || spec.confirmReady?.length || spec.confirmBlockers?.length) && spec.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
+    return spec.confirm === undefined ? undefined : new StartupConfirmGate(spec.confirm, spec.confirmBefore, spec.confirmReady, spec.confirmBlockers, spec.confirmNotice);
+  } catch (err) {
+    throw new SpawnRefused((err as Error).message);
+  }
+}
+
+function applyOomPreference(pid: number): void {
+  const oomPref = preferSeatForOomKill(pid);
+  if (!oomPref.applied) console.error(`oom preference not applied to child ${pid}: ${oomPref.reason}`);
 }
 
 /** @deprecated Use LegacyPtyRuntime. Kept so existing isolated fixtures keep compiling. */

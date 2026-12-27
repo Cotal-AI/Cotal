@@ -149,6 +149,7 @@ export interface ManagedLaunch {
   variant?: string;
   modes?: LaunchModes;
   prompt?: string;
+  autoName?: true;
   subscribe?: string[];
   allowSubscribe: string[];
   allowPublish?: string[];
@@ -177,6 +178,8 @@ export interface ManagedLaunch {
 }
 
 export interface ManagedAgent {
+  lastStoppedAt?: number;
+  keepAfterHostRestart?: true;
   name: string;
   /** The display name the seat last showed in its own presence, when `set-name` made it differ from
    *  {@link name}, the alias every manager key and, in user mode, the actor stay on. Kept with the

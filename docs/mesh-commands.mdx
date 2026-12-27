@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 67. 49 commands.
+Cluster `ai.cotal.manager`, revision 68. 51 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -44,6 +44,8 @@ Cluster `ai.cotal.manager`, revision 67. 49 commands.
 | [`harness-sessions`](#manager-harness-sessions)           | `manager.sessions.read` | ephemeral | untargeted   |
 | [`spawn`](#manager-spawn)                                 | `manager.spawn`         | ephemeral | untargeted   |
 | [`despawn`](#manager-despawn)                             | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`sleep`](#manager-sleep)                                 | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`wake`](#manager-wake)                                   | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`attach`](#manager-attach)                               | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`input`](#manager-input)                                 | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`interrupt`](#manager-interrupt)                         | `manager.lifecycle`     | ephemeral | owner, any   |
@@ -727,7 +729,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:a21067b1c73eeb5993406580b6c63dfdaec322cec194f673dfc6ed32e3454fe1"
+  "outputDigest": "sha256:9409720f22f1193ee21900b9f6dc52edc5e0a25f4921aedffb7cce02722706ce"
 }
 ```
 
@@ -758,6 +760,18 @@ Output schema:
       "mesh",
       "lifecycleUid"
     ],
+    "if": {
+      "required": [
+        "stopped"
+      ]
+    },
+    "then": {
+      "properties": {
+        "status": {
+          "const": "asleep"
+        }
+      }
+    },
     "properties": {
       "name": {
         "type": "string"
@@ -779,6 +793,35 @@ Output schema:
       },
       "status": {
         "type": "string"
+      },
+      "stopped": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "at",
+          "reason"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reason": {
+            "enum": [
+              "exited",
+              "killed",
+              "out-of-memory",
+              "host-restarted",
+              "requested"
+            ]
+          },
+          "exitCode": {
+            "type": "integer"
+          },
+          "signal": {
+            "type": "string"
+          }
+        }
       },
       "uptimeMs": {
         "type": "integer",
@@ -967,7 +1010,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:c74bfe6c0426cf31f56796a48992639eb08a46c36f7dd7205b497cf2c83a8382",
-  "outputDigest": "sha256:c8b1d108756dd6072ded85a86cfa3a77758bf828ceef65b63e8d27cbf90aa153"
+  "outputDigest": "sha256:d5d28296ec8624019fa70f743f7e2a3a863131c9ca3e236c03c52b9d931ce29a"
 }
 ```
 
@@ -1006,6 +1049,18 @@ Output schema:
     "mesh",
     "lifecycleUid"
   ],
+  "if": {
+    "required": [
+      "stopped"
+    ]
+  },
+  "then": {
+    "properties": {
+      "status": {
+        "const": "asleep"
+      }
+    }
+  },
   "properties": {
     "name": {
       "type": "string"
@@ -1027,6 +1082,35 @@ Output schema:
     },
     "status": {
       "type": "string"
+    },
+    "stopped": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "reason"
+      ],
+      "properties": {
+        "at": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "enum": [
+            "exited",
+            "killed",
+            "out-of-memory",
+            "host-restarted",
+            "requested"
+          ]
+        },
+        "exitCode": {
+          "type": "integer"
+        },
+        "signal": {
+          "type": "string"
+        }
+      }
     },
     "uptimeMs": {
       "type": "integer",
@@ -2400,6 +2484,135 @@ Output schema:
     },
     "graceful": {
       "type": "boolean"
+    }
+  }
+}
+```
+
+### manager sleep
+
+Registered declaration:
+
+```json
+{
+  "name": "sleep",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner",
+    "any"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:1c590c3fe92b21682bfad8c8df7c53f98256096418d3c57ca0f862d8b211c2b7",
+  "outputDigest": "sha256:d8bfdeace3fd95a4189fe62ca0475eaec5a096ad0cce80cfd2b75d07cd7f8ae4"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "now": {
+      "const": true
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "lifecycleUid",
+    "asleepAt"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "asleepAt": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "wakeBy": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}
+```
+
+### manager wake
+
+Registered declaration:
+
+```json
+{
+  "name": "wake",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner",
+    "any"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:8948b2a9ab3712be1ead1b9a1c854f68ab27a9a1f3edeb6df118929542e0e03b",
+  "outputDigest": "sha256:72d217f1ab1558bbb6b85c022e03ab5f48b879c0d4960b8eda6bced51d329591"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {}
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "lifecycleUid",
+    "asleepForMs",
+    "conversation"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "asleepForMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "conversation": {
+      "enum": [
+        "same",
+        "fresh"
+      ]
     }
   }
 }

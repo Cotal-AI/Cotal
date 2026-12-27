@@ -130,13 +130,15 @@ A preserved resume reopens the retained session under the same proof and fails i
 
 If a resume fails that proof, the manager stops the seat it started and frees it after proving exit.
 If stopping cannot be proved, the seat stays managed and the error reports that state.
-A reopen also fails if the application no longer has the transcript, or if the agent never answered and no session was stored.
+A reopen also fails if the application cannot find the saved conversation. Hermes records its
+managed profile before the first turn, so it can also reopen an unused profile.
 The manager does not replace the missing transcript with an empty session under the old ID.
-A failed launch names the assignment file to remove for a new session.
+When a reopen fails because the saved conversation is missing, the error names the assignment file to remove for a new session.
 
 A recorded session cannot reopen under a different space, connector, or resolved `cwd`.
 The refusal names the assignment file to remove for a new session.
-A connector that cannot reopen sessions refuses the manifest at preflight; currently only `pi` supports reopening.
+A connector that cannot reopen sessions refuses the manifest at preflight. Hermes supports exact
+continuity for managed profiles on Linux and macOS.
 Changing `continuity` marks a deployed launch stale.
 A reopened session does not receive the kickoff `prompt` again.
 

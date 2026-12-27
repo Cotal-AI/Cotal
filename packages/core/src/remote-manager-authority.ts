@@ -201,6 +201,7 @@ export interface RemoteRetainedAgentValidationRequest {
   target: { owner: string; actor: string; lifecycleUid: string };
   actorToken: string;
   sentinelCreds: string;
+  includeRootExpiresAt?: boolean;
 }
 
 /** Closed refusal reasons returned by retained-agent validation when the host confirms the target

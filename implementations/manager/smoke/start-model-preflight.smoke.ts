@@ -40,11 +40,12 @@
  *      within the backstop, the launch is reported UNCERTAIN: a non-success reply that KEEPS the agent (no
  *      deprovision — it may still be booting), distinct from both started and failed.
  */
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { launchAgentToStartOpts, materializePersona, writeContinuityAssignment } from "../src/launch.js";
 import { Manager } from "../src/manager.js";
-import { discardLaunchArtifacts, principalKey, registry, DEV_OWNER, type Connector, type LaunchOpts, type LaunchSpec, type AgentHandle } from "@cotal-ai/core";
+import { discardLaunchArtifacts, mintLifecycleUid, principalKey, registry, DEV_OWNER, type Connector, type LaunchOpts, type LaunchSpec, type AgentHandle, type MeshLaunchAgent } from "@cotal-ai/core";
 // Import the real connectors so they self-register (and expose their objects for the buildLaunch matrix).
 import { claudeConnector } from "@cotal-ai/connector-claude-code";
 import { opencodeConnector } from "@cotal-ai/connector-opencode";
@@ -56,6 +57,47 @@ function check(label: string, cond: boolean, extra?: unknown): void {
   checks++;
   console.log(`${cond ? "✓" : "✗"} ${label}${cond ? "" : ` — ${extra ?? ""}`}`);
   if (!cond) failures++;
+}
+
+async function hermesContinuationPreflight(base: Pick<LaunchOpts, "space" | "name" | "events">): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "cotal-hermes-preflight-"));
+  const savedAdopt = process.env.COTAL_HERMES_ADOPT_HOME;
+  const sessionId = `hcs1_${"a".repeat(24)}`;
+  const managed = { ...base, workspaceRoot: root, cwd: root, lifecycleUid: mintLifecycleUid(), model: "smoke" };
+  const refuses = (label: string, opts: LaunchOpts, reason: RegExp): void => {
+    let problem: unknown;
+    let launch: LaunchSpec | undefined;
+    try { launch = hermesConnector.buildLaunch({ ...opts, continueSession: sessionId, validateOnly: true }); }
+    catch (error) { problem = error; }
+    finally { discardLaunchArtifacts(launch?.artifacts); }
+    check(label, problem instanceof Error && reason.test(problem.message), problem);
+  };
+  try {
+    delete process.env.COTAL_HERMES_ADOPT_HOME;
+    if (process.platform !== "linux" && process.platform !== "darwin") {
+      refuses("Hermes refuses exact continuation on this platform", managed, /does not support profile continuation/);
+      return;
+    }
+    check("Hermes advertises managed exact continuation", hermesConnector.supportsSessionContinuation === true);
+    refuses("Hermes refuses foreground continuation", { ...managed, cwd: undefined }, /need a managed lifecycle/);
+    refuses("Hermes refuses continuation for a once seat", { ...managed, once: true }, /cannot run as a once task/);
+    refuses("Hermes refuses a missing recorded profile", managed, /missing or unreadable/);
+    await missingHermesAssignment(root, base.space, sessionId);
+    const fresh = hermesConnector.buildLaunch(managed);
+    try {
+      const statePath = fresh.sessionStatePath!;
+      mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
+      writeFileSync(statePath, JSON.stringify({ version: 1, sessionId, status: "running" }), { mode: 0o600 });
+      const validated = hermesConnector.buildLaunch({ ...managed, continueSession: sessionId, validateOnly: true });
+      check("Hermes validates a matching managed profile", validated.command === "" && validated.args.length === 0);
+    } finally { discardLaunchArtifacts(fresh.artifacts); }
+    process.env.COTAL_HERMES_ADOPT_HOME = root;
+    refuses("Hermes refuses continuation for an adopted profile", managed, /COTAL_HERMES_ADOPT_HOME/);
+  } finally {
+    if (savedAdopt === undefined) delete process.env.COTAL_HERMES_ADOPT_HOME;
+    else process.env.COTAL_HERMES_ADOPT_HOME = savedAdopt;
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 // Hermes is Unix-only — its buildLaunch THROWS on win32 by design (AF_UNIX bridge + Python sidecar).
@@ -105,6 +147,28 @@ const fakeEp = (extra: Record<string, unknown> = {}, roster?: () => Array<{ card
 });
 (mgr as unknown as { ep: unknown }).ep = fakeEp();
 const agentCount = (manager: Manager = mgr) => agentsMap(manager).size;
+
+async function missingHermesAssignment(root: string, space: string, sessionId: string): Promise<void> {
+  const savedPath = process.env.PATH;
+  writeFileSync(join(root, "uv"), `#!${process.execPath}\nconsole.log('{"provider":"fixture","models":["smoke"],"efforts":["low"]}');\n`, { mode: 0o700 });
+  const resolved: MeshLaunchAgent = { name: "missing-hermes", agent: "hermes", continuity: "exact", model: "smoke", events: false,
+    subscribe: [], allowSubscribe: [], allowPublish: [], hash: "fixture" };
+  const persona = materializePersona(root, "exact-smoke", resolved);
+  writeContinuityAssignment(root, { name: resolved.name, connector: resolved.agent, space, cwd: root, sessionId });
+  const manager = new Manager({ space, servers: undefined, runtime: "pty", workspaceRoot: root });
+  Object.assign(manager, { runtime: { kind: "fake", spawn: () => { throw new Error("must refuse before spawn"); } }, ep: fakeEp({}, undefined, manager) });
+  try {
+    process.env.PATH = savedPath ? [root, savedPath].join(delimiter) : root;
+    const reply = await manager.startAgent(launchAgentToStartOpts(resolved, persona));
+    const path = join(root, ".cotal", "continuity", `${resolved.name}.json`);
+    check("a missing Hermes profile names its manifest continuity assignment", !reply.ok &&
+      (reply.error?.includes("cotal-profile-session.json is missing or unreadable") ?? false) &&
+      (reply.error?.includes(`remove ${path}`) ?? false), reply.error);
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  }
+}
 
 // A recording connector that requires `node` (present whenever this smoke runs) — captures the
 // LaunchOpts the manager hands it, so we can assert the model threads through verbatim. Declares
@@ -315,14 +379,10 @@ registry.register(recNoResumeCon);
     check("claude: prompt+resume → --resume still emitted", a.includes("--resume"), a);
     check("claude: prompt+resume → --fork-session still emitted", a.includes("--fork-session"), a);
   }
-  // Claude and Hermes refuse exact-session continuation. OpenCode and Codex pass the exact
-  // session ID to their host in the child environment, separate from a reopen or fork.
-  const noContinue = onWin ? [claudeConnector] : [claudeConnector, hermesConnector];
-  for (const con of noContinue) {
-    let threw = false;
-    try { con.buildLaunch({ ...base, continueSession: "current" }); } catch { threw = true; }
-    check(`${con.name}: buildLaunch({continueSession}) throws`, threw);
-  }
+  let claudeRefused = false;
+  try { claudeConnector.buildLaunch({ ...base, continueSession: "current" }); } catch { claudeRefused = true; }
+  check("claude: buildLaunch({continueSession}) throws", claudeRefused);
+  await hermesContinuationPreflight(base);
   const { codexConnector } = await import("@cotal-ai/connector-codex");
   const sessionId = "fixture-current-session";
   for (const [connector, prefix, entry] of [

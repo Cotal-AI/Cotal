@@ -15,6 +15,9 @@ import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import { pinsSession, recordLaunchPin } from "./launch-pin.js";
 import { HostedPtyRuntime, type NotCarried } from "./runtime/hosted-pty.js";
+import { custodyStopWasRequested, observedCustodyExit } from "./runtime/custodial-pty.js";
+import { launchEvidence, processHostRefusal } from "./runtime/stopped-processes.js";
+import { workLaunchReady, type WorkLaunchHandle } from "./runtime/work-scope.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -43,6 +46,9 @@ export interface SeatCustodyDeps {
   endpoint: () => CotalEndpoint;
   runtimeFor: (kind: string) => ExecutionRuntime;
   requiredRuntime: () => ExecutionRuntime;
+  recoverStoppedLaunch: (record: SeatRecord) => Promise<boolean>;
+  keepAdoptedExit: (record: SeatRecord, handle: AgentHandle) => Promise<boolean>;
+  watchAdoptedExit: (agent: ManagedAgent, record: SeatRecord) => void;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
   watchConnectorHolder: typeof watchConnectorHolder;
   resumeEntryOf: (agent: ManagedAgent) => ManagerResumeAgent;
@@ -65,6 +71,9 @@ export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
     endpoint: () => m["ep"],
     runtimeFor: (kind) => m["runtimeFor"](kind),
     requiredRuntime: () => m["requiredRuntime"],
+    recoverStoppedLaunch: (record) => m["sleepComponent"].recoverStoppedLaunch(record),
+    keepAdoptedExit: (record, handle) => m["sleepComponent"].keepAdoptedExit(record, handle),
+    watchAdoptedExit: (agent, record) => m["sleepComponent"].watchAdoptedExit(agent, record),
     withLifecycleExecutor: (pin, fn) => m["withLifecycleExecutor"](pin, fn),
     watchConnectorHolder: (handle, holder) => m["watchConnectorHolder"](handle, holder),
     resumeEntryOf: (agent) => m["resumeEntryOf"](agent),
@@ -156,10 +165,11 @@ export class SeatCustody {
     if (path !== undefined && spec.env?.PATH !== undefined) spec = { ...spec, env: { ...spec.env, PATH: path } };
     let handle: AgentHandle;
     // A hosted runtime starts a seat it cannot hold in this process, as the built-in pty runtime does;
-    // that handle has no reference, and the reservation names nothing.
+    // that handle has no custody reference, and the reservation names nothing.
     const inProcess = inProcessSeat(runtime, spec, once);
     try {
       handle = inProcess && runtime instanceof HostedPtyRuntime ? runtime.spawnInProcess(name, spec, cwd, inProcess) : await runtime.spawn(name, spec, cwd, reserved);
+      await (handle as WorkLaunchHandle)[workLaunchReady];
     } catch (error) {
       if (error instanceof SpawnRefused) holder.ended();
       throw error;
@@ -167,8 +177,9 @@ export class SeatCustody {
     let got: RuntimeReference | undefined;
     try {
       this.deps.watchConnectorHolder(handle, holder);
-      if (reserved === undefined || (runtime instanceof HostedPtyRuntime && handle.reference === undefined)) return handle;
+      if (reserved === undefined) return handle;
       const reference = handle.reference;
+      if (runtime instanceof HostedPtyRuntime && reference === undefined) return handle;
       got = reference === undefined ? undefined : { kind: reference.kind, id: reference.id };
       if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
     } catch (error) {
@@ -207,27 +218,35 @@ export class SeatCustody {
     );
   }
 
-  /** Persist what a successor needs to take this seat back if this process ends without stopping
-   *  it: a supervised seat, which a successor restarts (#4094), and a seat on a runtime that can adopt
-   *  it by reference, which a successor adopts while it still runs (#4095). Static meshes, where a
-   *  successor finds the seat through its active slot row, and a hosted Manager's custodied seats. Throws
-   *  when a supervised seat's entry could not be resumed, because a policy this host cannot keep
-   *  across a manager restart is one it cannot enforce. */
+  /** Link the run's proof to its lifecycle before releasing the start gate. */
+  recordStartingWork(a: Omit<ManagedAgent, "handle">, reference: RuntimeReference, pid?: number): void {
+    const handle = { kind: a.launch.runtime, pid, workReference: reference } as AgentHandle;
+    const agent = this.deps.resumeEntryOf({ ...a, handle });
+    writeSeatRecord(this.config.workspaceRoot, {
+      version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, crashes: a.restart?.crashes ?? [],
+      ...(a.restart?.policy ? { supervise: a.restart.policy } : {}), ...launchEvidence(handle), agent,
+    });
+  }
+
+  /** Persist what a successor needs to recover or adopt the running seat. */
   recordSeat(a: ManagedAgent): void {
     const runtime = this.deps.runtimeFor(a.handle.kind);
     // A hosted Manager keeps no slot row, so a seat held by a custodian outside it is recorded here
     // at launch: a successor of the same instance finds it only through this record.
-    const hostedCustody = runtime instanceof HostedPtyRuntime && a.handle.reference !== undefined;
-    if (!this.deps.staticAuth() && !hostedCustody) return;
+    const custodyReference = a.handle.reference;
+    const hostedCustody = runtime instanceof HostedPtyRuntime && custodyReference !== undefined;
+    const execution = a.handle.workReference || ((this.state.auth || this.config.remoteAuthority) && a.keepAfterHostRestart && !a.terminalizing)
+      ? launchEvidence(a.handle) : undefined;
+    if (!this.deps.staticAuth() && !hostedCustody && !execution) return;
     const policy = a.restart?.policy;
-    const adoptable = a.handle.reference !== undefined && typeof runtime.adopt === "function";
-    if (!policy && !adoptable) return;
+    const adoptable = custodyReference !== undefined && typeof runtime.adopt === "function";
+    if (!policy && !adoptable && !execution) return;
     const agent = this.deps.resumeEntryOf(a);
     if (policy) {
       const unresumable = this.deps.inventoryReferenceError(agent);
       if (unresumable) throw new Error(`a successor manager could not restart it: ${unresumable}`);
     }
-    writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, ...(policy ? { supervise: policy } : {}), crashes: a.restart?.crashes ?? [], agent });
+    writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, ...(policy ? { supervise: policy } : {}), crashes: a.restart?.crashes ?? [], lastStoppedAt: a.lastStoppedAt, ...execution, agent });
   }
 
   /** Bring a running seat's record up to date after its credential or restart count changed. A
@@ -288,6 +307,7 @@ export class SeatCustody {
       }
     }
     if (!recoverLive || record.state !== "live") return undefined;
+    if (processHostRefusal({ host: record.launchHost })) return "held";
     let runtimeMatches = record.agent.launch.runtime === row.runtime?.kind;
     if (row.runtime === undefined) {
       // Non-custodial backends such as pty record no slot reference. A custodial backend still
@@ -309,6 +329,7 @@ export class SeatCustody {
   async adoptSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {
     const entry = record.agent;
     if (entry.identity.mode !== "static") return "its record is not a static identity";
+    if (record.launchBoot && !custodyStopWasRequested(row.runtime) && await this.deps.recoverStoppedLaunch(record)) return undefined;
     if (row.runtime === undefined) return "its slot names no seat";
     const runtime = this.deps.runtimeFor(row.runtime.kind);
     if (typeof runtime.adopt !== "function") return `runtime "${runtime.kind}" cannot adopt a seat`;
@@ -330,8 +351,11 @@ export class SeatCustody {
     try {
       adopted = await runtime.adopt(row.runtime);
     } catch (error) {
+      const exited = observedCustodyExit(row.runtime, { name: entry.name, space: entry.space, instanceId: this.managerInstanceId });
+      if (record.launchBoot && exited && await this.deps.keepAdoptedExit(record, exited)) return undefined;
       return `the seat ${row.runtime.kind}:${row.runtime.id} could not be adopted: ${rejectionText(error)}`;
     }
+    if (record.launchBoot && adopted.status() === "exited" && await this.deps.keepAdoptedExit(record, adopted)) return undefined;
     const adoptedControl = await adoptRetainedControlEndpoint({
       root: this.config.workspaceRoot,
       space: this.config.space,
@@ -354,6 +378,7 @@ export class SeatCustody {
       spawner: entry.spawner,
       authorityParent: entry.authorityParent,
       startedAt: Date.parse(entry.startedAt),
+      lastStoppedAt: record.lastStoppedAt,
       // The runtime names an adopted handle by what it holds; the record names the seat.
       handle: { ...adopted, name: entry.name },
       ...(adoptedControl ? { control: adoptedControl.control } : {}),
@@ -373,6 +398,7 @@ export class SeatCustody {
         events: entry.launch.events,
         eventPayloads: this.config.eventPayloadsWithheld ? false : entry.launch.eventPayloads,
         ...optInLaunchFields(entry.launch),
+        ...(entry.launch.autoName ? { autoName: true as const } : {}),
         shareTools: entry.launch.shareTools,
         forkSource: entry.launch.forkSource,
         ...(entry.launch.resumed ? { resumed: entry.launch.resumed } : {}),
@@ -381,11 +407,12 @@ export class SeatCustody {
       },
     };
     this.deps.registerAgent(entry.name, managed);
-    this.deps.watchExit(managed);
+    if (record.launchBoot) this.deps.watchAdoptedExit(managed, record);
+    else this.deps.watchExit(managed);
     if (record.version === "cotal-seat-record/v2") {
-      const { instanceId, supervise, crashes, agent } = record;
+      const { instanceId, supervise, crashes, lastStoppedAt, launchBoot, launchHost, launchProcess, launchWorkReference, agent } = record;
       try {
-        writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId, supervise, crashes, agent });
+        writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId, supervise, crashes, lastStoppedAt, launchBoot, launchHost, launchProcess, launchWorkReference, agent });
       } catch (error) {
         if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
         else console.error(`! ${entry.name}: its adopted seat record could not be refreshed: ${rejectionText(error)}`);
@@ -417,6 +444,7 @@ export class SeatCustody {
   async restartSupervisedSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {
     const policy = record.supervise;
     if (policy === undefined) return "its spawn carried no restart policy";
+    if (custodyStopWasRequested(row.runtime)) return "its former process was stopped on request";
     const now = Date.now();
     const crashes = [...record.crashes.filter((at) => now - at < policy.windowMs), now];
     if (crashes.length > policy.restarts)

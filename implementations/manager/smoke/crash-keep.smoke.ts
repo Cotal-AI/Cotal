@@ -1,0 +1,847 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { createSpaceAuth, mintCreds, newIdentity, registry, setupSpaceStreams, type Connector, type RuntimeProvider } from "@cotal-ai/core";
+import { controlEndpoint } from "@cotal-ai/connector-core";
+import { GRACE_MS, probeWorkScopes, processStatFields } from "@cotal-ai/seat";
+import { authDir, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { Manager } from "../src/manager.js";
+import { readSeatRecord, seatRecordPath, writeAsleepSeatRecord, writeSeatRecord } from "../src/resume.js";
+import { LegacyPtyRuntime } from "../src/runtime/pty.js";
+import { PtyWorkScopes } from "../src/runtime/work-scope.js";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { bootBroker } from "./_boot-broker.js";
+import { bootDeliveryDaemon } from "./_boot-delivery.js";
+
+const connector = "crash-fixture";
+const unscopedRuntime = "unscoped-fixture";
+const launches: { reopen?: string; continue?: string; notice?: string }[] = [];
+const controlDirs: string[] = [];
+const failedReopens = new Set<string>();
+const refusedReopens = new Set<string>();
+const escapedHelperUnit = `scope-smoke-${randomUUID()}.service`;
+const helperProgram = `
+  if (process.argv[1]) {
+    const { execFileSync } = require("node:child_process");
+    execFileSync("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+      "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", process.argv[1], "", "1", String(process.pid)]);
+  }
+  if (process.argv[2]) {
+    const { spawn } = require("node:child_process");
+    const { existsSync, watchFile, writeFileSync } = require("node:fs");
+    watchFile(process.argv[2] + ".go", { interval: 25 }, () => {
+      if (!existsSync(process.argv[2] + ".go")) return;
+      const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: "ignore" });
+      child.once("spawn", () => writeFileSync(process.argv[2], String(child.pid)));
+    });
+  }
+  process.on("SIGHUP", () => {});
+  process.on("SIGTERM", () => {});
+  process.send("ready");
+  process.disconnect();
+  setInterval(() => {}, 1000);
+`;
+const child = `
+import { readFileSync, writeFileSync } from "node:fs";
+const o = JSON.parse(process.env.FIXTURE_LAUNCH);
+const { CotalEndpoint } = await import(o.core);
+const { startControlServer } = await import(o.connectorCore);
+if (o.helper) {
+  const { spawn } = await import("node:child_process");
+  const helper = spawn(process.execPath, ["-e", ${JSON.stringify(helperProgram)}, "--", o.escaped ?? "", ...(o.handover ? [o.helper + ".next"] : [])], {
+    detached: o.detached, stdio: o.detached ? ["ignore", "ignore", "inherit", "ipc"] : ["ignore", "inherit", "inherit", "ipc"],
+  });
+  await new Promise((resolve, reject) => {
+    helper.once("message", resolve);
+    helper.once("error", reject);
+    helper.once("exit", () => reject(new Error("helper exited before readiness")));
+  });
+  helper.unref();
+  writeFileSync(o.helper, String(helper.pid));
+}
+writeFileSync(o.state, JSON.stringify({ version: 1, sessionId: o.session, status: "running" }));
+const control = startControlServer({}, o.control, async () => ({}), {
+  onSession: () => o.badSession ?? o.session,
+  onQuiesce: () => ({ ok: false, reason: "busy" }),
+  onUnquiesce: () => ({ ok: true }),
+});
+if (o.name === "native-terminal") {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("terminal fixture did not receive a terminal");
+  process.stdin.setRawMode(true);
+  process.stdin.on("data", () => console.log("native-input:" + process.stdout.columns + "x" + process.stdout.rows));
+}
+const ep = new CotalEndpoint({space: o.space, servers: o.servers, creds: readFileSync(o.creds, "utf8"),
+  lifecycleUid: o.lifecycleUid, acceptedToken: o.acceptedToken, channels: [], consume: false,
+  card: {id: o.id, name: o.name, kind: "agent", meta: {"ai.cotal.manager.instance": process.env.COTAL_MANAGER_INSTANCE}}});
+ep.on("error", () => {});
+process.on("SIGTERM", () => {
+  writeFileSync(o.state, JSON.stringify({ version: 1, sessionId: o.session, status: "quit" }));
+  control.close();
+  void ep.stop().finally(() => process.exit(0));
+});
+await ep.start();
+`;
+
+const fixture: Connector = {
+  kind: "connector", name: connector, supportsSleep: true, supportsSessionContinuation: true, supportsSessionReopen: true,
+  buildLaunch(opts) {
+    if (opts.validateOnly) return { command: process.execPath, args: [] };
+    assert.ok(opts.workspaceRoot && opts.lifecycleUid);
+    if (opts.reopenSession && refusedReopens.delete(opts.name)) throw new Error("fixture interrupted before the new run");
+    const control = controlEndpoint(opts.space, opts.name, controlDirs);
+    const state = join(opts.workspaceRoot, `${opts.lifecycleUid}.json`);
+    const saved = `${state}.saved`;
+    const session = opts.reopenSession ?? opts.continueSession ?? randomUUID();
+    if (opts.reopenSession) {
+      let existing: string | undefined;
+      try { existing = readFileSync(saved, "utf8"); } catch { /* Named refusal below. */ }
+      if (existing !== session) throw new Error(`conversation ${session} is missing`);
+    } else writeFileSync(saved, session);
+    const notice = opts.configPath ? readFileSync(opts.configPath, "utf8") : undefined;
+    launches.push({ reopen: opts.reopenSession, continue: opts.continueSession, notice });
+    const headless = opts.name.startsWith("headless-");
+    const detached = opts.name.startsWith("scoped-");
+    return { command: process.execPath, args: ["--input-type=module", "-e", child], control, sessionStatePath: state,
+      ...(headless ? { headless: true } : {}),
+      env: { ...process.env, FIXTURE_LAUNCH: JSON.stringify({
+        core: import.meta.resolve("@cotal-ai/core"), connectorCore: import.meta.resolve("@cotal-ai/connector-core"),
+        space: opts.space, servers: opts.servers, creds: opts.creds, lifecycleUid: opts.lifecycleUid,
+        acceptedToken: opts.acceptedToken, id: opts.id, name: opts.name, control, state, session,
+        ...((headless || opts.name === "group-check") && !opts.reopenSession ? { helper: `${state}.helper`, handover: opts.name.startsWith("headless-handover-") } : {}),
+        ...(detached && !opts.reopenSession ? { detached, helper: `${state}.helper`,
+          ...(opts.name === "scoped-escaped" ? { escaped: escapedHelperUnit } : {}),
+        } : {}),
+        ...(opts.reopenSession && failedReopens.delete(opts.name) ? { badSession: randomUUID() } : {}),
+      }) } };
+  },
+};
+registry.register(fixture);
+const noReopen: Connector = { ...fixture, name: "no-reopen-fixture", supportsSessionReopen: false };
+registry.register(noReopen);
+const noScope: RuntimeProvider = { kind: "runtime", name: unscopedRuntime, available: () => true, create: () => {
+  const env = { DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(process.env.COTAL_SEAT_ROOT!, "missing-bus")}` };
+  const pty = new LegacyPtyRuntime(env, new PtyWorkScopes(env, process.env.COTAL_SEAT_ROOT!, "linux"));
+  return {
+    kind: unscopedRuntime, streamsTerminal: true, sleepPolicy: "stop",
+    workScope: { available: false, reason: "the fixture has no systemd user manager" },
+    spawn(name, spec, cwd) { return Object.assign(pty.spawn(name, spec, cwd), { kind: unscopedRuntime }); },
+  };
+} };
+registry.register(noScope);
+
+class TestManager extends Manager {
+  row(name: string) { return this.list().find((row) => row.name === name); }
+  despawn(name: string, graceful = true) { return this["opStop"]({ name, graceful }, "owner", true); }
+  forget(name: string) { this.agents.delete(name); }
+  fixtureTerminal(name: string) { return this.agents.get(name)?.handle.attach(); }
+  watchAsAdopted(name: string, record: NonNullable<ReturnType<typeof readSeatRecord>>) {
+    const agent = this.agents.get(name);
+    assert.ok(agent);
+    // Adoption binds a different handle. The watch for the old handle must not handle this exit.
+    agent.handle = { ...agent.handle };
+    this["sleepComponent"].watchAdoptedExit(agent, record);
+    return agent;
+  }
+}
+
+async function until<T>(read: () => T | undefined): Promise<T> {
+  for (const end = Date.now() + 15_000; Date.now() < end; await delay(50)) {
+    const result = read();
+    if (result !== undefined) return result;
+  }
+  throw new Error("expected state did not appear");
+}
+
+async function start(manager: TestManager, root: string, name: string, agent = connector, runtime = "pty") {
+  writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nWork.\n`);
+  const result = await manager.startAgent({ name, agent, runtime, events: false });
+  assert.ok(result.ok, JSON.stringify(result));
+  const row = manager.row(name);
+  assert.ok(row?.pid);
+  const statePath = join(root, `${row.lifecycleUid}.json`);
+  const state = JSON.parse(readFileSync(statePath, "utf8")) as { sessionId: string };
+  return { pid: row.pid, uid: row.lifecycleUid, session: state.sessionId, statePath };
+}
+
+async function checkGroup(manager: TestManager, root: string): Promise<void> {
+  if (process.platform !== "linux" && process.platform !== "darwin") return;
+  const name = "group-check";
+  const running = await start(manager, root, name, connector, unscopedRuntime);
+  const file = `${running.statePath}.helper`;
+  assert.ok(existsSync(file));
+  const helper = Number(readFileSync(file, "utf8"));
+  assert.ok(Number.isInteger(helper) && helper > 1);
+  const pinned = defaultStartToken(helper);
+  assert.ok(pinned);
+  try {
+    process.kill(running.pid, "SIGKILL");
+    await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+    assert.ok(processGroupMembers(running.pid, true).includes(helper), "the helper remains in the crashed process group");
+    const launchCount = launches.length;
+    const refused = await manager.wake(name);
+    assert.equal(refused.code, "failed-precondition", JSON.stringify(refused));
+    assert.match(refused.error ?? "", /group-check.*no work record/);
+    assert.match(refused.error ?? "", /process group .* is still running/);
+    assert.match(refused.error ?? "", new RegExp(`\\b${helper}\\b`));
+    assert.equal(launches.length, launchCount);
+  } finally {
+    if (defaultStartToken(helper) === pinned && probeLiveness(helper) === "alive") process.kill(helper, "SIGKILL");
+  }
+  await until(() => processGroupMembers(running.pid, true).length === 0 ? true : undefined);
+  assert.equal((await manager.despawn(name)).ok, true);
+}
+
+async function checkHeadlessStops(manager: TestManager, root: string): Promise<void> {
+  if (process.platform !== "linux") return;
+  for (const [name, crashed, graceful] of [
+    ["headless-graceful", false, true],
+    ["headless-crashed-graceful", true, true],
+    ["headless-crashed-forced", true, false],
+  ] as const) {
+    const running = await start(manager, root, name, connector, unscopedRuntime);
+    const helper = Number(readFileSync(`${running.statePath}.helper`, "utf8"));
+    const pinned = defaultStartToken(helper);
+    assert.ok(pinned && processGroupMembers(running.pid, true).includes(helper));
+    try {
+      if (crashed) {
+        process.kill(running.pid, "SIGKILL");
+        await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+        const launchCount = launches.length;
+        const refused = await manager.wake(name);
+        assert.equal(refused.code, "failed-precondition", JSON.stringify(refused));
+        assert.match(refused.error ?? "", /headless-crashed.*process group .* is still running/);
+        assert.ok(!refused.error?.includes(running.session));
+        assert.equal(launches.length, launchCount);
+        assert.ok(processGroupMembers(running.pid, true).includes(helper), "crash retention does not signal the helper");
+      }
+      const startStop = performance.now();
+      const stopped = await manager.despawn(name, graceful);
+      assert.ok(stopped.ok, JSON.stringify(stopped));
+      await until(() => processGroupMembers(running.pid, true).length === 0 ? true : undefined);
+      if (graceful) assert.ok(performance.now() - startStop >= GRACE_MS, "Stop waited for SIGKILL escalation");
+    } finally {
+      if (defaultStartToken(helper) === pinned && probeLiveness(helper) === "alive") process.kill(helper, "SIGKILL");
+    }
+  }
+}
+
+async function checkHeadlessHandover(manager: TestManager, root: string, tracked: boolean): Promise<void> {
+  const name = tracked ? "headless-handover-tracked" : "headless-handover-unverified";
+  const running = await start(manager, root, name, connector, unscopedRuntime);
+  const helper = Number(readFileSync(`${running.statePath}.helper`, "utf8"));
+  const token = defaultStartToken(helper);
+  assert.ok(token);
+  const nextPath = `${running.statePath}.helper.next`;
+  let next: { pid: number; token: string } | undefined;
+  try {
+    process.kill(running.pid, "SIGKILL");
+    await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+    const entry = manager["sleepComponent"].asleepEntry(name);
+    assert.ok(entry?.stopTrackingGroup);
+    if (!tracked) entry.stopTrackingGroup(); // Model a missed handover by the observer.
+    writeFileSync(`${nextPath}.go`, "");
+    const pid = await until(() => {
+      try { return Number(readFileSync(nextPath, "utf8")) || undefined; }
+      catch { return undefined; }
+    });
+    const nextToken = defaultStartToken(pid);
+    assert.ok(nextToken);
+    next = { pid, token: nextToken };
+    if (tracked) await delay(2_250); // Let the kept-group observer record both members before the handover.
+    process.kill(helper, "SIGKILL");
+    await until(() => processGroupMembers(running.pid, true).includes(helper) ? undefined : true);
+    assert.ok(processGroupMembers(running.pid, true).includes(pid));
+    const stopped = await manager.despawn(name, false);
+    if (tracked) {
+      assert.ok(stopped.ok, JSON.stringify(stopped));
+      assert.ok(!processGroupMembers(running.pid, true).includes(pid));
+    } else {
+      assert.equal(stopped.code, "OPERATION_UNKNOWN", JSON.stringify(stopped));
+      assert.match(stopped.error ?? "", new RegExp(`${name}.*is stopped.*could not be confirmed.*\\b${pid}\\b \\(node[^)]*\\)`));
+      assert.ok(processGroupMembers(running.pid, true).includes(pid), "the unverified group was not signalled");
+      assert.equal(entry.record.stopped?.reason, "requested");
+      assert.equal(entry.record.priorProcesses?.unconfirmed, true);
+      assert.equal(manager.row(name)?.status, "asleep");
+      const refused = await manager.wake(name);
+      assert.equal(refused.code, "failed-precondition", JSON.stringify(refused));
+      assert.match(refused.error ?? "", /process group .* is still running/);
+      assert.ok((await manager.despawn(name)).ok, "Remove can retire the stopped row");
+      assert.ok(processGroupMembers(running.pid, true).includes(pid), "Remove did not signal the unverified group");
+    }
+  } finally {
+    if (next && defaultStartToken(next.pid) === next.token && probeLiveness(next.pid) === "alive") process.kill(next.pid, "SIGKILL");
+    if (defaultStartToken(helper) === token && probeLiveness(helper) === "alive") process.kill(helper, "SIGKILL");
+  }
+}
+
+type RestartManager = () => Promise<TestManager>;
+
+async function checkScopedCrash(manager: TestManager, root: string, space: string, name: string, restart: RestartManager): Promise<void> {
+  let stopOutsideService: (() => void) | undefined;
+  let stopHelper: (() => void) | undefined;
+  try {
+    if (name === "scoped-escaped") {
+      execFileSync("systemd-run", ["--user", "--quiet", "--collect", `--unit=${escapedHelperUnit}`,
+        "--property=Delegate=yes", "--", "/bin/sleep", "infinity"]);
+      stopOutsideService = () => { execFileSync("systemctl", ["--user", "stop", escapedHelperUnit], { stdio: "ignore" }); };
+    }
+    const first = await start(manager, root, name);
+    const helper = Number(readFileSync(`${first.statePath}.helper`, "utf8"));
+    assert.ok(helper > 1);
+    const token = defaultStartToken(helper);
+    assert.ok(token);
+    const helperRunning = () => defaultStartToken(helper) === token && !["Z", "X"].includes(processStatFields(helper)?.[0] ?? "X");
+    stopHelper = () => { if (helperRunning()) process.kill(helper, "SIGKILL"); };
+    const live = readSeatRecord(root, space, name);
+    assert.ok(live?.launchWorkReference);
+    const scope = readFileSync(`/proc/${helper}/cgroup`, "utf8");
+    assert.ok(scope.includes(name === "scoped-escaped" ? escapedHelperUnit : `cotal-${live.launchWorkReference.id}.scope`));
+    process.kill(first.pid, "SIGKILL");
+    await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+    assert.ok(helperRunning(), "crash retention must not close the work scope");
+    if (name === "scoped-restart") manager = await restart();
+    const record = readSeatRecord(root, space, name);
+    assert.ok(record?.version === "cotal-seat-record/v2" && record.priorProcesses?.workReference);
+    assert.deepEqual(record.priorProcesses.workReference, live.launchWorkReference);
+    assert.ok(helperRunning());
+    if (name === "scoped-failed") {
+      await checkFailedScopedWake(manager, root, space, name);
+      assert.equal(helperRunning(), false, "the first explicit wake closed the original scope");
+    }
+    if (name === "scoped-restart") {
+      refusedReopens.add(name);
+      const count = launches.length;
+      const refused = await manager.wake(name);
+      assert.equal(refused.outcome, "not-executed", JSON.stringify(refused));
+      assert.match(refused.error ?? "", /fixture interrupted before the new run/);
+      assert.equal(helperRunning(), false, "closure completed before the new launch was prepared");
+      manager = await restart();
+      assert.equal(manager.row(name)?.status, "asleep");
+      assert.equal(launches.length, count);
+      assert.deepEqual(readRecoveryRecord(root, space, name).priorProcesses?.workReference, record.priorProcesses.workReference);
+      await checkRecordFromEarlierVersion(manager, root, name);
+      await checkScopedJournalRefusal(manager, root, space, name, first.statePath);
+      manager = await checkInterruptedWorkPreparation(manager, root, space, name, restart);
+    }
+    const woke = await manager.wake(name);
+    assert.ok(woke.ok, JSON.stringify(woke));
+    assert.equal((woke.data as { sessionId: string }).sessionId, first.session);
+    assert.equal(manager.row(name)?.lifecycleUid, first.uid);
+    assert.equal(launches.at(-1)?.reopen, first.session);
+    assert.equal(launches.at(-1)?.continue, undefined);
+    assert.match(launches.at(-1)?.notice ?? "", /Work the earlier run handed off can still be running/);
+    assert.equal(helperRunning(), name === "scoped-escaped");
+    assert.ok((await manager.despawn(name)).ok);
+  } finally {
+    try { stopHelper?.(); }
+    finally { stopOutsideService?.(); }
+  }
+}
+
+async function checkInterruptedWorkPreparation(manager: TestManager, root: string, space: string, name: string, restart: RestartManager): Promise<TestManager> {
+  const runtime = manager["runtimeFor"]("pty");
+  assert.ok(runtime instanceof LegacyPtyRuntime);
+  const spawn = runtime.spawn;
+  let gate: ReturnType<PtyWorkScopes["prepare"]>;
+  runtime.spawn = (target, spec, cwd) => {
+    assert.equal(target, name);
+    gate = runtime.workScopes.prepare(spec, cwd);
+    assert.ok(gate);
+    throw new Error("fixture interrupted after preparing the run");
+  };
+  try {
+    const reply = await manager.wake(name);
+    assert.equal(reply.code, "OPERATION_UNKNOWN", JSON.stringify(reply));
+    assert.ok(gate);
+    const record = readSeatRecord(root, space, name);
+    assert.equal(record?.state, "waking");
+    assert.deepEqual(record?.wakeProcess?.workReference, gate.reference);
+    assert.equal(record?.wakeProcess?.pid, undefined);
+    assert.ok(!existsSync(recordFileForRun(root, gate.reference.id)));
+  } finally { runtime.spawn = spawn; }
+  const successor = await restart();
+  assert.equal(successor.row(name)?.status, "waking");
+  assert.ok(gate);
+  assert.deepEqual(readRecoveryRecord(root, space, name).wakeProcess?.workReference, gate.reference);
+  return successor;
+}
+
+function readRecoveryRecord(root: string, space: string, name: string) {
+  const record = readSeatRecord(root, space, name);
+  assert.ok(record?.version === "cotal-seat-record/v2");
+  return record;
+}
+
+function recordFileForRun(root: string, id: string): string {
+  return join(root, "seats", "work-closure", id, "record.json");
+}
+
+async function checkRecordFromEarlierVersion(manager: TestManager, root: string, name: string): Promise<void> {
+  const entry = manager["sleepComponent"].asleepEntry(name);
+  assert.ok(entry?.record.priorProcesses?.workReference);
+  const saved = entry.record;
+  const older = { ...saved, priorProcesses: {} };
+  writeAsleepSeatRecord(root, older);
+  entry.record = older;
+  try {
+    const count = launches.length;
+    const refused = await manager.wake(name);
+    assert.equal(refused.code, "failed-precondition", JSON.stringify(refused));
+    assert.match(refused.error ?? "", /former execution: no work record, and a later boot of the same computer could not be verified/);
+    assert.equal(launches.length, count);
+    assert.equal(manager.row(name)?.status, "asleep");
+  } finally {
+    writeAsleepSeatRecord(root, saved);
+    entry.record = saved;
+  }
+}
+
+async function checkScopedJournalRefusal(manager: TestManager, root: string, space: string, name: string, sessionPath: string): Promise<void> {
+  const runtime = manager["runtimeFor"]("pty");
+  const spawn = runtime.spawn;
+  const path = seatRecordPath(root, space, name);
+  const saved = `${path}.saved`;
+  const marker = `${sessionPath}.started`;
+  const prior = readRecoveryRecord(root, space, name).priorProcesses;
+  assert.ok(prior?.workReference);
+  runtime.spawn = (target, spec, cwd, reference) => {
+    assert.equal(target, name);
+    renameSync(path, saved);
+    mkdirSync(path);
+    try {
+      return spawn.call(runtime, target, {
+        ...spec, command: process.execPath,
+        args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'started')", marker],
+      }, cwd, reference);
+    } finally {
+      rmSync(path, { recursive: true });
+      renameSync(saved, path);
+    }
+  };
+  try {
+    const refused = await manager.wake(name);
+    assert.equal(refused.outcome, "not-executed", JSON.stringify(refused));
+    assert.match(refused.error ?? "", /could not save the run's work record/);
+    assert.equal(manager.row(name)?.status, "asleep");
+    assert.deepEqual(readRecoveryRecord(root, space, name).priorProcesses, prior);
+    assert.equal(existsSync(marker), false);
+  } finally { runtime.spawn = spawn; }
+}
+
+async function checkFailedScopedWake(manager: TestManager, root: string, space: string, name: string): Promise<void> {
+  failedReopens.add(name);
+  const first = await manager.wake(name);
+  assert.equal(first.ok, false, JSON.stringify(first));
+  const failed = readSeatRecord(root, space, name);
+  assert.ok(failed?.version === "cotal-seat-record/v2" && failed.priorProcesses?.workReference && failed.replacementProcesses?.length === 1);
+  const replacement = failed.replacementProcesses[0]?.workReference;
+  assert.ok(replacement && replacement.id !== failed.priorProcesses.workReference.id);
+  const ref = recordFileForRun(root, replacement.id);
+  renameSync(ref, `${ref}.held`);
+  try {
+    const count = launches.length;
+    const refused = await manager.wake(name);
+    assert.equal(refused.code, "failed-precondition", JSON.stringify(refused));
+    assert.equal(refused.error, `${name}'s wake did not start: replacement 1: no readable launch record for what this run started. The earlier run was verified ended.`);
+    assert.equal(launches.length, count);
+    assert.equal(manager.row(name)?.status, "asleep");
+    const retained = readRecoveryRecord(root, space, name);
+    assert.deepEqual(retained.priorProcesses, failed.priorProcesses);
+    assert.deepEqual(retained.replacementProcesses, failed.replacementProcesses);
+  } finally { renameSync(`${ref}.held`, ref); }
+
+  const entry = manager["sleepComponent"].asleepEntry(name);
+  assert.ok(entry);
+  const saved = entry.record;
+  const reused = { ...saved, replacementProcesses: [{ ...failed.replacementProcesses[0], workReference: failed.priorProcesses.workReference }] };
+  writeAsleepSeatRecord(root, reused);
+  entry.record = reused;
+  try {
+    const count = launches.length;
+    const refused = await manager.wake(name);
+    assert.equal(refused.code, "failed-precondition", JSON.stringify(refused));
+    assert.equal(refused.error, `${name}'s wake did not start: replacement 1: the work record was already used for an earlier run. The earlier run was verified ended.`);
+    assert.equal(launches.length, count);
+    assert.equal(manager.row(name)?.status, "asleep");
+    assert.deepEqual(readRecoveryRecord(root, space, name).replacementProcesses, reused.replacementProcesses);
+  } finally {
+    writeAsleepSeatRecord(root, saved);
+    entry.record = saved;
+  }
+}
+
+async function checkScopedStop(manager: TestManager, root: string, remove: boolean): Promise<void> {
+  const name = remove ? "scoped-remove" : "scoped-force";
+  const first = await start(manager, root, name);
+  const helper = Number(readFileSync(`${first.statePath}.helper`, "utf8"));
+  const token = defaultStartToken(helper);
+  assert.ok(token);
+  const helperRunning = () => defaultStartToken(helper) === token && !["Z", "X"].includes(processStatFields(helper)?.[0] ?? "X");
+  try {
+    if (remove) {
+      process.kill(first.pid, "SIGKILL");
+      await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+      assert.ok(helperRunning());
+      const removed = await manager.despawn(name);
+      assert.ok(removed.ok, JSON.stringify(removed));
+    } else {
+      const stopped = await manager.sleep(name, undefined, { now: true });
+      assert.ok(stopped.ok, JSON.stringify(stopped));
+      assert.equal(manager.row(name)?.status, "asleep");
+      assert.equal(helperRunning(), false);
+      assert.ok((await manager.despawn(name)).ok);
+    }
+    assert.equal(helperRunning(), false);
+  } finally { if (helperRunning()) process.kill(helper, "SIGKILL"); }
+}
+
+async function checkBootWake(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<void> {
+  const name = "boot-recovery";
+  if (process.platform === "win32") {
+    console.log("SKIP boot-recovery: this cell requires a recorded boot and machine identity on the test host");
+    return;
+  }
+  const first = await start(manager, root, name);
+  const live = readSeatRecord(root, space, name);
+  assert.ok(live?.version === "cotal-seat-record/v2" && live.state === "live" && live.launchBoot && live.launchHost);
+  manager.forget(name);
+  process.kill(first.pid, "SIGKILL");
+  await until(() => probeLiveness(first.pid) === "dead" ? true : undefined);
+  writeSeatRecord(root, {
+    version: "cotal-seat-record/v1", instanceId: live.instanceId, agent: live.agent,
+    crashes: live.crashes, launchBoot: differentBoot(live.launchBoot), launchHost: live.launchHost,
+  });
+  const count = launches.length;
+  manager = await restart();
+  const after = readSeatRecord(root, space, name);
+  assert.ok(after?.version === "cotal-seat-record/v2" && after.stopped?.reason === "host-restarted");
+  assert.equal(after.stopped.signal, undefined);
+  assert.equal(launches.length, count);
+  const woke = await manager.wake(name);
+  assert.ok(woke.ok, JSON.stringify(woke));
+  assert.equal(manager.row(name)?.lifecycleUid, first.uid);
+  assert.equal((woke.data as { sessionId: string }).sessionId, first.session);
+}
+
+function differentBoot(current: string): string {
+  assert.ok(isBootIdentity(current));
+  if (process.platform === "win32") return String(Math.max(0, Number(current) - 1));
+  let earlier = randomUUID();
+  while (earlier === current.toLowerCase()) earlier = randomUUID();
+  return earlier;
+}
+
+async function checkDamagedBoot(manager: TestManager, root: string, name: string, replacement: boolean): Promise<void> {
+  const entry = manager["sleepComponent"].asleepEntry(name);
+  assert.ok(entry?.record.priorProcesses?.boot);
+  const saved = entry.record;
+  const prior = saved.priorProcesses!;
+  const damaged = { ...prior, boot: `${prior.boot}x` };
+  const record = replacement
+    ? { ...saved, priorProcesses: { ...prior, boot: differentBoot(prior.boot!) }, replacementProcesses: [damaged] }
+    : { ...saved, priorProcesses: damaged };
+  writeAsleepSeatRecord(root, record);
+  entry.record = record;
+  try {
+    const count = launches.length;
+    const result = await manager.wake(name);
+    assert.equal(result.code, "failed-precondition", JSON.stringify(result));
+    assert.match(result.error ?? "", replacement ? /replacement 1.*later boot.*could not be verified/ : /former execution.*later boot.*could not be verified/);
+    assert.equal(launches.length, count);
+    assert.equal(manager.row(name)?.status, "asleep");
+    assert.ok(readSeatRecord(root, saved.agent.space, name));
+  } finally {
+    writeAsleepSeatRecord(root, saved);
+    entry.record = saved;
+  }
+}
+
+async function checkRecoverable(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<void> {
+  const name = "recoverable";
+  const first = await start(manager, root, name, connector, unscopedRuntime);
+  process.kill(first.pid, "SIGKILL");
+  await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+  const kept = readSeatRecord(root, space, name);
+  assert.ok(kept?.version === "cotal-seat-record/v2" && kept.stopped);
+  if (process.platform !== "win32") {
+    assert.equal(kept.stopped.reason, "killed");
+    assert.equal(kept.stopped.signal, 9);
+  }
+  assert.deepEqual((manager.row(name) as { stopped?: unknown }).stopped,
+    process.platform === "win32" ? kept.stopped : { ...kept.stopped, signal: "SIGKILL" });
+  const launchCount = launches.length;
+  manager = await restart();
+  const afterBoot = manager.row(name);
+  assert.equal(afterBoot?.status, "asleep");
+  assert.equal(afterBoot?.lifecycleUid, first.uid);
+  assert.equal(launches.length, launchCount);
+  const unsafe = await manager.wake(name);
+  assert.equal(unsafe.code, "failed-precondition");
+  assert.match(unsafe.error ?? "", /recoverable.*no work record.*no systemd user manager/);
+  assert.equal(launches.length, launchCount);
+  const original = manager["sleepComponent"].asleepEntry(name);
+  if (process.platform === "win32" && (!original?.record.priorProcesses?.boot || !original.record.priorProcesses.host)) {
+    console.log("SKIP exact wake after a recorded boot: Windows did not report boot and machine identities");
+    assert.ok((await manager.despawn(name)).ok);
+    return;
+  }
+  assert.ok(original?.record.priorProcesses?.boot && original.record.priorProcesses.host);
+  const earlierBoot = differentBoot(original.record.priorProcesses.boot);
+  await checkDamagedBoot(manager, root, name, false);
+  await checkDamagedBoot(manager, root, name, true);
+  const simulateEarlierBoot = () => {
+    const entry = manager["sleepComponent"].asleepEntry(name);
+    assert.ok(entry?.record.priorProcesses);
+    entry.record = { ...entry.record, priorProcesses: { ...entry.record.priorProcesses, boot: earlierBoot } };
+    writeAsleepSeatRecord(root, entry.record);
+  };
+  simulateEarlierBoot();
+  const woke = await manager.wake(name);
+  assert.ok(woke.ok, JSON.stringify(woke));
+  assert.equal((woke.data as { sessionId: string }).sessionId, first.session);
+  assert.equal(manager.row(name)?.lifecycleUid, first.uid);
+  assert.equal(launches.at(-1)?.reopen, first.session);
+  assert.equal(launches.at(-1)?.continue, undefined);
+  assert.match(launches.at(-1)?.notice ?? "", /may have finished, failed, or still be running/);
+  assert.match(launches.at(-1)?.notice ?? "", /Work the earlier run handed off can still be running/);
+  assert.doesNotMatch(launches.at(-1)?.notice ?? "", /were asleep/);
+  assert.equal((await manager.sleep(name)).ok, false);
+  const forced = await manager.sleep(name, undefined, { now: true });
+  assert.ok(forced.ok, JSON.stringify(forced));
+  const requested = readSeatRecord(root, space, name);
+  assert.ok(requested?.version === "cotal-seat-record/v2" && requested.stopped?.reason === "requested");
+  simulateEarlierBoot();
+  rmSync(`${first.statePath}.saved`);
+  const missing = await manager.wake(name);
+  assert.equal(missing.ok, false);
+  assert.match(missing.error ?? "", /conversation .* is missing/);
+  assert.ok(!missing.error?.includes(first.session));
+  assert.equal(manager.row(name)?.status, "asleep");
+  assert.equal((await manager.despawn(name)).ok, true);
+  assert.equal(manager.row(name), undefined);
+}
+
+async function checkInterruptedWakeOnBoot(manager: TestManager, root: string, restart: RestartManager): Promise<void> {
+  const name = "interrupted-wake";
+  const first = await start(manager, root, name, connector, unscopedRuntime);
+  process.kill(first.pid, "SIGKILL");
+  await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+  const entry = manager["sleepComponent"].asleepEntry(name);
+  assert.ok(entry?.record.stopped && entry.record.priorProcesses?.boot && entry.record.priorProcesses.host);
+  const kept = entry.record;
+  const { boot, host } = entry.record.priorProcesses;
+  entry.record = { ...kept, state: "waking", wakeBoot: boot, wakeHost: host };
+  writeAsleepSeatRecord(root, entry.record);
+  manager = await restart();
+  const row = manager.row(name);
+  assert.equal(row?.status, "waking");
+  assert.ok(row && !Object.hasOwn(row, "stopped"));
+  const interrupted = manager["sleepComponent"].asleepEntry(name);
+  assert.ok(interrupted?.record.stopped);
+  interrupted.record = kept;
+  writeAsleepSeatRecord(root, kept);
+  assert.ok((await manager.despawn(name)).ok);
+}
+
+async function checkRenewedAdoptedExit(manager: TestManager, root: string, space: string): Promise<void> {
+  const name = "renewed-adopted";
+  const first = await start(manager, root, name);
+  const before = readSeatRecord(root, space, name);
+  assert.ok(before?.launchBoot && before.agent.identity.mode === "static");
+  const agent = manager.watchAsAdopted(name, before);
+  // The issuer timestamps credentials in whole seconds; an immediate renewal can reproduce the same signature.
+  await delay(1_000 - (Date.now() % 1_000));
+  await manager["renewManagedStaticCred"](agent);
+  const after = readSeatRecord(root, space, name);
+  assert.ok(after?.agent.identity.mode === "static");
+  assert.notEqual(after.agent.identity.credential.sha256, before.agent.identity.credential.sha256);
+  agent.displayName = "Renewed";
+  agent.launch.model = "after-adoption";
+  agent.launch.variant = "updated";
+  process.kill(first.pid, "SIGKILL");
+  await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+  const kept = readSeatRecord(root, space, name);
+  assert.ok(kept?.version === "cotal-seat-record/v2" && kept.stopped && kept.agent.identity.mode === "static");
+  assert.equal(kept.agent.identity.credential.sha256, after.agent.identity.credential.sha256);
+  assert.equal(kept.agent.displayName, agent.displayName);
+  assert.equal(kept.agent.launch.model, agent.launch.model);
+  assert.equal(kept.agent.launch.variant, agent.launch.variant);
+  assert.ok((await manager.despawn(name)).ok);
+}
+
+async function main(): Promise<void> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "crash-keep-")));
+  const previousSeatRoot = process.env.COTAL_SEAT_ROOT;
+  process.env.COTAL_SEAT_ROOT = join(root, "seats");
+  const space = `crash-keep-${randomUUID().slice(0, 8)}`;
+  const auth = await createSpaceAuth(space);
+  const broker = await bootBroker(auth);
+  let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
+  let manager = new TestManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+  const restart = async () => {
+    await manager.stop();
+    manager = new TestManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+    await manager.start();
+    return manager;
+  };
+  try {
+    mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
+    saveSpaceAuth(authDir(root), auth);
+    await setupSpaceStreams({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+    delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: workspaceSecretStore(root).identity });
+    await manager.start();
+    await checkRecoverable(manager, root, space, restart);
+    const deliberate = await start(manager, root, "deliberate");
+    writeFileSync(deliberate.statePath, JSON.stringify({ version: 1, sessionId: deliberate.session, status: "quit" }));
+    process.kill(deliberate.pid, "SIGKILL");
+    await until(() => manager.row("deliberate") === undefined ? true : undefined);
+    assert.equal((await manager.wake("deliberate")).ok, false);
+    const unsupported = await start(manager, root, "unsupported", "no-reopen-fixture");
+    process.kill(unsupported.pid, "SIGKILL");
+    await until(() => manager.row("unsupported") === undefined ? true : undefined);
+    assert.equal((await manager.wake("unsupported")).ok, false);
+
+    await start(manager, root, "stopped");
+    assert.equal((await manager.despawn("stopped")).ok, true);
+    assert.equal((await manager.wake("stopped")).ok, false);
+
+    await checkGroup(manager, root);
+    await checkHeadlessStops(manager, root);
+    if (process.platform === "linux") {
+      await checkHeadlessHandover(manager, root, true);
+      await checkHeadlessHandover(manager, root, false);
+    }
+
+    await checkBootWake(manager, root, space, restart);
+    if (process.platform !== "win32") await checkInterruptedWakeOnBoot(manager, root, restart);
+    if (process.platform !== "win32") await checkRenewedAdoptedExit(manager, root, space);
+    const support = probeWorkScopes();
+    if (support.runner) {
+      for (const cell of ["scoped-direct", "scoped-restart", "scoped-failed", "scoped-escaped"])
+        await checkScopedCrash(manager, root, space, cell, restart);
+      await checkScopedStop(manager, root, false);
+      await checkScopedStop(manager, root, true);
+      const count = launches.length;
+      writeFileSync(join(root, ".cotal", "agents", "scoped-supervise.md"), "---\nname: scoped-supervise\nrole: worker\n---\nWork.\n");
+      const refused = await manager.startAgent({ name: "scoped-supervise", agent: connector, supervise: { restarts: 1, windowMs: 60_000 } });
+      assert.equal(refused.ok, false, JSON.stringify(refused));
+      assert.match(refused.error ?? "", /cannot prove.*local work|does not support.*supervis/);
+      assert.equal(launches.length, count);
+    } else {
+      if (process.env.REQUIRE_WORK_SCOPE === "1") throw new Error(support.reason);
+      console.log(`Live scope cells skipped: ${support.reason}`);
+    }
+    console.log("PASS crash retention, exact wake, requested interruption, and lifetime refusals");
+  } finally {
+    try { await manager.stop({ withAgents: true }); }
+    finally {
+      try { await delivery?.stop(); }
+      finally {
+        await broker.stop();
+        for (const path of controlDirs) rmSync(path, { recursive: true, force: true });
+        if (previousSeatRoot === undefined) delete process.env.COTAL_SEAT_ROOT;
+        else process.env.COTAL_SEAT_ROOT = previousSeatRoot;
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  }
+}
+
+async function nativeManager(): Promise<void> {
+  if (process.platform !== "darwin" && process.platform !== "win32")
+    skipSuite("whole-Manager macOS and Windows proof requires one of those hosts");
+  const support = new PtyWorkScopes().support;
+  if (!support.available) throw new Error(support.reason);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "native-manager-work-")));
+  const oldSeatRoot = process.env.COTAL_SEAT_ROOT;
+  process.env.COTAL_SEAT_ROOT = join(root, "seats");
+  const space = `native-work-${randomUUID().slice(0, 8)}`;
+  const auth = await createSpaceAuth(space);
+  const broker = await bootBroker(auth);
+  const makeManager = () => new TestManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+  let manager = makeManager();
+  let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
+  try {
+    mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
+    saveSpaceAuth(authDir(root), auth);
+    await setupSpaceStreams({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+    delivery = await bootDeliveryDaemon({ space, servers: broker.servers, auth, reloadStoreIdentity: workspaceSecretStore(root).identity });
+    await manager.start();
+    for (const name of ["native-terminal", "headless-native"]) {
+      const first = await start(manager, root, name);
+      const live = readSeatRecord(root, space, name);
+      assert.ok(live?.launchWorkReference);
+      const helperPid = name === "headless-native" ? Number(readFileSync(`${first.statePath}.helper`, "utf8")) : undefined;
+      const helperToken = helperPid === undefined ? undefined : defaultStartToken(helperPid);
+      if (helperPid !== undefined) assert.ok(helperToken);
+      else await checkNativeTerminal(manager, name);
+      assert.ok((await manager.sleep(name, undefined, { now: true })).ok);
+      if (helperPid !== undefined) await until(() => defaultStartToken(helperPid) !== helperToken ? true : undefined);
+      await manager.stop();
+      manager = makeManager();
+      await manager.start();
+      assert.equal(manager.row(name)?.status, "asleep");
+      assert.equal(manager.row(name)?.lifecycleUid, first.uid);
+      let failedReference: string | undefined;
+      if (name === "headless-native") {
+        failedReopens.add(name);
+        const failed = await manager.wake(name);
+        assert.equal(failed.ok, false, JSON.stringify(failed));
+        const record = readRecoveryRecord(root, space, name);
+        assert.ok(record.replacementProcesses?.length === 1);
+        const replacement = record.replacementProcesses[0]?.workReference;
+        assert.ok(replacement && replacement.id !== live.launchWorkReference.id);
+        failedReference = replacement.id;
+        await manager.stop();
+        manager = makeManager();
+        await manager.start();
+        assert.equal(manager.row(name)?.status, "asleep");
+        assert.deepEqual(readRecoveryRecord(root, space, name).replacementProcesses, record.replacementProcesses);
+      }
+      const woke = await manager.wake(name);
+      assert.ok(woke.ok, JSON.stringify(woke));
+      assert.equal((woke.data as { sessionId: string }).sessionId, first.session);
+      const current = readSeatRecord(root, space, name)?.launchWorkReference;
+      assert.ok(current);
+      assert.notEqual(current.id, live.launchWorkReference.id);
+      assert.notEqual(current.id, failedReference);
+      assert.ok((await manager.despawn(name)).ok);
+    }
+    emitSentinel({ passed: 2, failed: 0 });
+  } finally {
+    try { await manager.stop({ withAgents: true }); }
+    finally {
+      try { await delivery?.stop(); }
+      finally {
+        await broker.stop();
+        for (const path of controlDirs) rmSync(path, { recursive: true, force: true });
+        if (oldSeatRoot === undefined) delete process.env.COTAL_SEAT_ROOT;
+        else process.env.COTAL_SEAT_ROOT = oldSeatRoot;
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  }
+}
+
+async function checkNativeTerminal(manager: TestManager, name: string): Promise<void> {
+  const terminal = manager.fixtureTerminal(name);
+  assert.ok(terminal);
+  terminal.resize(101, 34);
+  let output = "";
+  const detach = terminal.onData((data) => { output += data.toString(); });
+  try {
+    await until(() => {
+      if (output.includes("native-input:101x34")) return true;
+      terminal.write("a");
+      return undefined;
+    });
+    assert.match((await terminal.backlog()).toString(), /native-input:101x34/);
+  } finally { detach(); }
+}
+
+if (process.argv.includes("--native-work")) await nativeManager();
+else await main();

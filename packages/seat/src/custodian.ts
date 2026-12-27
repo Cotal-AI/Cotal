@@ -27,6 +27,7 @@ import {
 import { ConnectorDiagnosticReader } from "./diagnostic.js";
 import { RECORD_VERSION, appendPrivate, bootToken, exitPath, processStartToken, processStatFields, writePrivate, writeRecord, type SeatRecord } from "./record.js";
 import { StartupConfirmGate } from "./startup-confirm.js";
+import { prepareWorkScope, type WorkScopeRunner } from "./work-scope.js";
 
 export interface CustodianLaunch {
   id: string;
@@ -61,6 +62,7 @@ export interface CustodianLaunch {
   /** The seat's lifecycle, given only to a seat its holder's release holds for the next claim with
    *  no time bound (see `SeatHold`). Needs the assignment. */
   holdLifecycleUid?: string;
+  workScope?: { runner: WorkScopeRunner; root: string };
 }
 
 /** Remove `path`, which may already be gone. */
@@ -75,6 +77,29 @@ function removeIfPresent(path: string): void {
 function send(sock: Socket, msg: ServerMessage): void {
   if (!sock.writable) return;
   sock.write(encodeFrame(msg));
+}
+
+function startTerminal(launch: CustodianLaunch): pty.IPty {
+  const { workScope, args, command, env, cwd } = launch;
+  let work: ReturnType<typeof prepareWorkScope> | undefined;
+  if (workScope) {
+    if (!Array.isArray(args)) throw new Error("an agent work scope requires an argument array");
+    work = prepareWorkScope(workScope.runner, workScope.root, `work-${launch.id}`, { command, args, env }, true);
+  }
+  const proc = pty.spawn(work?.command ?? command, work?.args ?? args, {
+    name: "xterm-256color",
+    cols: DEFAULT_COLS,
+    rows: DEFAULT_ROWS,
+    cwd,
+    env: work?.env ?? env,
+  });
+  try {
+    work?.record(proc.pid);
+  } catch (error) {
+    try { proc.kill("SIGKILL"); } catch { /* launcher already exited */ }
+    throw error;
+  }
+  return proc;
 }
 
 export async function runCustodian(launch: CustodianLaunch): Promise<void> {
@@ -111,15 +136,9 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     // Built before the child exists, so a prompt that cannot match starts nothing.
     if ((launch.confirmBefore?.length || launch.confirmReady?.length || launch.confirmBlockers?.length) && launch.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
     confirmGate = launch.confirm === undefined ? undefined : new StartupConfirmGate(launch.confirm, launch.confirmBefore, launch.confirmReady, launch.confirmBlockers);
-    proc = pty.spawn(launch.command, launch.args, {
-      name: "xterm-256color",
-      cols: DEFAULT_COLS,
-      rows: DEFAULT_ROWS,
-      cwd: launch.cwd,
-      env: launch.env,
-    });
+    proc = startTerminal(launch);
   } catch (e) {
-    // No child was started, so none will read the files.
+    // The agent did not start, so it will not read the files.
     discardArtifacts(launch.artifacts);
     throw e;
   }
@@ -151,6 +170,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   let cols = DEFAULT_COLS;
   let rows = DEFAULT_ROWS;
   let exit: SeatExit | undefined;
+  let stopRequested = false;
   const diagnostic = new ConnectorDiagnosticReader();
   const dataSubs = new Map<number, Set<Socket>>();
   const waiters = new Map<Socket, Set<number>>();
@@ -313,7 +333,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     }
     alive = false;
     const last = diagnostic.read();
-    exit = { ...(info ?? exit ?? {}), ...(last ? { diagnostic: last } : {}) };
+    exit = { ...(info ?? exit ?? {}), ...(last ? { diagnostic: last } : {}), ...(stopRequested ? { requested: true } : {}) };
     // Kept beside the custody record so a reap that runs after every controller is gone, even in a
     // successor manager, can still say how the child ended. Renamed into place, so a reader never
     // sees half a record.
@@ -391,6 +411,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
 
   const stopChild = (mode: "graceful" | "hard"): void => {
     if (!alive) return;
+    stopRequested = true;
     if (mode === "hard") {
       proc.kill("SIGKILL");
       return;

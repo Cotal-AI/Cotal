@@ -14,6 +14,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
+import { sleepResult } from "./sleep-dispatch.js";
 
 export function participantKey(owner: string, actor: string, uid: string): string {
   return `${owner}.${actor}.${uid}`;
@@ -35,6 +36,9 @@ export interface CommandDispatchDeps {
   authorizeRunAnswer: (...args: Parameters<Manager["authorizeRunAnswer"]>) => ReturnType<Manager["authorizeRunAnswer"]>;
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
   despawnAuthorized: (...args: Parameters<Manager["despawnAuthorized"]>) => ReturnType<Manager["despawnAuthorized"]>;
+  asleepSessionId: (name: string, lifecycleUid: string) => string | undefined;
+  sleep: Manager["sleep"];
+  wake: Manager["wake"];
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   findManagedByTarget: (...args: Parameters<Manager["findManagedByTarget"]>) => ReturnType<Manager["findManagedByTarget"]>;
   inputAuthorized: (...args: Parameters<Manager["inputAuthorized"]>) => ReturnType<Manager["inputAuthorized"]>;
@@ -92,6 +96,12 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     authorizeRunAnswer: (...args) => m["authorizeRunAnswer"](...args),
     beginLifecycle: (...args) => m["beginLifecycle"](...args),
     despawnAuthorized: (...args) => m["despawnAuthorized"](...args),
+    asleepSessionId: (name, lifecycleUid) => {
+      const record = m["sleepComponent"].asleepEntry(name)?.record;
+      return record?.agent.identity.lifecycleUid === lifecycleUid ? record.sleep.sessionId : undefined;
+    },
+    sleep: (...args) => m.sleep(...args),
+    wake: (...args) => m.wake(...args),
     executionRefusal: (...args) => m["executionRefusal"](...args),
     findManagedByTarget: (...args) => m["findManagedByTarget"](...args),
     inputAuthorized: (...args) => m["inputAuthorized"](...args),
@@ -462,6 +472,8 @@ export class CommandDispatch {
         if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
         return unwrap(await this.despawnAuthorized(a, args(ctx).graceful !== false, true, callerOf(ctx)));
       }),
+      sleep: (ctx) => this.serveSleepWake(ctx, "sleep"),
+      wake: (ctx) => this.serveSleepWake(ctx, "wake"),
       attach: (ctx) => this.serveGated(ctx, async () => {
         const a = targetAgent(ctx);
         const denied = await this.authorizeNamed(a, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
@@ -588,6 +600,46 @@ export class CommandDispatch {
           throw new EpEnvelopeError("failed-precondition", "transcript-receive: this manager does not receive carried transcripts (its remote authority issues no transfer reader)");
         return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
       })),
+    });
+  }
+
+  private serveSleepWake(ctx: EpServeContext, command: "sleep" | "wake"): Promise<unknown> {
+    return this.serveGated(ctx, async () => {
+      if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+      const target = ctx.request.target!;
+      const agent = this.findManagedByTarget(target);
+      const expired = () => new EpEnvelopeError("expired", `target ${target.owner}.${target.actor} (lifecycle ${target.lifecycleUid}) is not held by this Manager`, undefined, "not-executed");
+      if (!agent) throw expired();
+      const caller = principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
+      const current = () => {
+        const resolved = this.findManagedByTarget(target);
+        const running = this.agents.get(agent.name);
+        if (resolved?.name !== agent.name || (running && running !== resolved)) throw expired();
+        return resolved;
+      };
+      const authorized = {
+        caller, admin: true,
+        confirmTarget: async () => {
+          const admin = await this.epAnyModeAdmin(ctx);
+          const denied = await this.authorizeNamed(current(), caller, admin, ctx.subject.caller);
+          if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+        },
+        recheckTarget: () => {
+          current();
+          const denied = this.lifecycleMembershipRefusal(caller);
+          if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+        },
+      };
+      const now = (ctx.request.args as { now?: true } | undefined)?.now;
+      const privateSessionIds = () => {
+        const running = this.agents.get(agent.name);
+        return [running?.lifecycleUid === agent.lifecycleUid ? running.launch.sessionId : undefined, this.deps.asleepSessionId(agent.name, agent.lifecycleUid)];
+      };
+      const before = privateSessionIds();
+      const reply = command === "sleep"
+        ? await this.deps.sleep(agent.name, authorized, { now })
+        : await this.deps.wake(agent.name, authorized);
+      return sleepResult(command, reply, [...new Set([...before, ...privateSessionIds()])].filter((id): id is string => !!id));
     });
   }
 

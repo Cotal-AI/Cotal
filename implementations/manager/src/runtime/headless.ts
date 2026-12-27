@@ -4,26 +4,48 @@ import type { Readable } from "node:stream";
 import { SpawnRefused, type AgentHandle, type LaunchSpec } from "@cotal-ai/core";
 import { ConnectorDiagnosticReader, GRACE_MS, preferSeatForOomKill } from "@cotal-ai/seat";
 import { WindowsSeatStop } from "./windows-stop.js";
+import { withOriginalGroup } from "./stopped-processes.js";
+import { headlessGroupStop, HeadlessGroupStop } from "./headless-group-stop.js";
+import type { PtyWorkScopes } from "./work-scope.js";
+import { setTimeout as delay } from "node:timers/promises";
 
 /** How long an exited controller's output may stay open before its exit is reported without it. */
 const OUTPUT_GRACE_MS = 1_000;
 
 /** The direct runtime owns one connector controller. On Linux its native child inherits this process
  *  group; on Windows its whole process tree is ended through the handles {@link WindowsSeatStop} holds. */
-export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string): AgentHandle {
+export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scopes?: PtyWorkScopes): AgentHandle {
   const windows = process.platform === "win32";
-  if ((!windows && process.platform !== "linux") || spec.confirm !== undefined) {
-    throw new SpawnRefused("A headless connector needs the direct Linux or Windows runtime and cannot answer terminal prompts.");
+  if ((!windows && process.platform !== "linux" && process.platform !== "darwin") || spec.confirm !== undefined) {
+    throw new SpawnRefused("A headless connector needs the direct runtime and cannot answer terminal prompts.");
   }
-  const child = spawn(spec.command, spec.args, { cwd, env: spec.env ?? {}, detached: !windows, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  if (windows) return windowsHandle(name, child);
+  const work = scopes?.prepare(spec, cwd);
+  const child = spawn(work?.command ?? spec.command, work?.args ?? spec.args, { cwd: work?.cwd ?? cwd, env: work?.env ?? spec.env ?? {}, detached: !windows, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  if (work) {
+    child.once("error", () => {});
+    try { work.record(child.pid); }
+    catch (error) { child.kill("SIGKILL"); throw error; }
+  }
+  const closeWork = work && scopes?.closesOnStop ? () => scopes.close(work.reference) : undefined;
+  if (windows && !closeWork) return windowsHandle(name, child);
   const diagnostic = new ConnectorDiagnosticReader();
   let exit: ReturnType<NonNullable<AgentHandle["exitInfo"]>>;
-  let force: NodeJS.Timeout | undefined;
+  const group = child.pid === undefined || process.platform !== "linux" ? undefined : new HeadlessGroupStop(child.pid);
+  let stopping: Promise<void> | undefined;
+  let stopVerified = false;
+  let outputTimer: NodeJS.Timeout | undefined;
+  child.once("exit", (code, signal) => {
+    exit = { code: code ?? undefined, signal: signal ? constants.signals[signal] : undefined, diagnostic: diagnostic.read() };
+    group?.onExit();
+    outputTimer = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, OUTPUT_GRACE_MS);
+    outputTimer.unref();
+  });
   const exited = new Promise<void>((resolve) => {
     child.once("close", (code, signal) => {
-      clearTimeout(force);
-      exit ??= { code: code ?? undefined, signal: signal ? constants.signals[signal] : undefined, diagnostic: diagnostic.read() };
+      clearTimeout(outputTimer);
+      const last = diagnostic.read();
+      if (exit === undefined) exit = { code: code ?? undefined, signal: signal ? constants.signals[signal] : undefined, diagnostic: last };
+      else if (last) exit.diagnostic = last;
       resolve();
     });
   });
@@ -33,27 +55,34 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string): Agen
     pipe.setEncoding("utf8");
     pipe.on("data", (data: string) => diagnostic.push(data));
   }
-  const kill = (signal: NodeJS.Signals): void => {
-    if (child.pid === undefined) return;
-    try { process.kill(-child.pid, signal); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-  };
-  return {
+  return withOriginalGroup<AgentHandle & { [headlessGroupStop]?: HeadlessGroupStop }>({
     name, kind: "pty", headless: true, pid: child.pid,
-    status: () => exit === undefined ? "running" : "exited",
+    [headlessGroupStop]: group,
+    ...(work ? { workReference: work.reference } : {}),
+    status: () => exit === undefined || (closeWork && stopping !== undefined && !stopVerified) ? "running" : "exited",
     exitInfo: () => exit,
     startupOutcome: () => "pending",
-    waitForExit: () => exited,
+    waitForExit: () => stopping ?? exited,
     stop: (opts) => {
-      if (exit !== undefined) return;
-      if (opts?.graceful === false) { kill("SIGKILL"); return; }
-      if (force) return;
-      child.kill("SIGTERM");
-      force = setTimeout(() => kill("SIGKILL"), GRACE_MS);
-      force.unref();
+      if (closeWork) {
+        stopping ??= (async () => {
+          if (opts?.graceful !== false && exit === undefined) await Promise.race([exited, delay(GRACE_MS)]);
+          await closeWork();
+          await exited;
+          stopVerified = true;
+        })();
+        void stopping.catch(() => { stopping = undefined; });
+        return;
+      }
+      if (!group) {
+        if (child.exitCode === null && child.signalCode === null) child.kill(opts?.graceful === false ? "SIGKILL" : "SIGTERM");
+        return;
+      }
+      stopping = Promise.all([group.stop(opts?.graceful !== false, () => { child.kill("SIGTERM"); }), exited]).then(() => {});
+      void stopping.catch(() => {});
     },
     ...NO_TERMINAL,
-  };
+  }, child.pid);
 }
 
 const NO_TERMINAL: Pick<AgentHandle, "interrupt" | "attach"> = {
