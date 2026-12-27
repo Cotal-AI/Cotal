@@ -90,6 +90,9 @@ async function pack(name, root, folder, entries, exported, { own = false, common
 const codeOf = async (file) => (await transform(readFileSync(file, 'utf8'), { legalComments: 'none' })).code;
 /** Every place of a JavaScript file that a text names, without what leads up to it: `../lib/x.js` is `lib/x.js`. */
 const places = (text) => new Set([...text.matchAll(/(?:[\w@$-][\w@.$-]*\/)*[\w@$-][\w@.$-]*\.js\b/g)].map(([place]) => place));
+/** A name that is put together while the program runs can't be found here, so its module could be removed. */
+const PUT_TOGETHER = /\}\.js\b|\+\s*["'`]\.js\b/;
+const readable = (file, text) => { if (PUT_TOGETHER.test(text)) throw new Error(`${file} puts the name of a module together. Write it out, or the packing can't see that the module is opened.`); return text; };
 /** `place` can lead up to the package too, and `file` starts at the package. */
 const isAt = (file, place) => `/${file}`.endsWith(`/${place}`) || place.endsWith(`/${file}`);
 /** The uses of a module's own address that only need the folder it lies in. */
@@ -105,7 +108,7 @@ async function findOpened(packages) {
     name(JSON.stringify([exports ?? {}, imports ?? {}, bin ?? {}]));
   }
   for (const folder of APP) for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
-    if (entry.isFile()) name(readFileSync(join(entry.parentPath, entry.name), 'utf8'));
+    if (entry.isFile()) name(readable(entry.name, readFileSync(join(entry.parentPath, entry.name), 'utf8')));
   }
   const all = () => packages.reduce((sum, item) => sum + item.opened.size, 0);
   for (let known = -1; known !== all();) {
@@ -118,7 +121,7 @@ async function findOpened(packages) {
         for (const { path, kind } of imports) if (kind === 'dynamic-import') open(item, path);
         if (!file.endsWith('.js') || read.has(`${item.name}/${file}`)) continue;
         read.add(`${item.name}/${file}`);
-        const code = await codeOf(join(item.root, file));
+        const code = readable(`${item.name}/${file}`, await codeOf(join(item.root, file)));
         if (/import\.meta\.(?:url|filename)/.test(code.replaceAll('import.meta.url.endsWith(".ts")', 'false').replace(FOLDER_ONLY, ''))) open(item, file);
         // What it imports is known already.
         name(code.replace(/\b(?:from|import)\s*\(?\s*"[^"\n]*"/g, ''));
@@ -141,7 +144,7 @@ function modulesUnder(root, folder) {
 
 /** Pack the runtime in this folder, which must be complete and not in use. Answers how many modules went into how many files, and how many
  *  were removed. */
-export async function packRuntime(runtime) {
+export async function packRuntime(runtime, others = OTHERS) {
   const modules = join(runtime, 'node_modules'), all = { modules: 0, files: 0, removed: 0 };
   const packages = [{ name: 'cotal-ai', root: runtime }, ...readdirSync(join(modules, '@cotal-ai')).sort().map((item) => ({ name: `@cotal-ai/${item}`, root: join(modules, '@cotal-ai', item) }))]
     .map((item) => ({ ...item, folder: join(item.root, 'dist'), files: new Set(modulesUnder(item.root, join(item.root, 'dist'))), opened: new Set(), looked: 0 }));
@@ -166,7 +169,7 @@ export async function packRuntime(runtime) {
   }
   if (lost.length) throw new Error(lost.join('\n'));
   all.removed = removed.length;
-  for (const [name, wanted] of Object.entries(OTHERS)) {
+  for (const [name, wanted] of Object.entries(others)) {
     const root = join(modules, name), { exports, type } = readJson(join(root, 'package.json'));
     const entries = wanted.map((entry) => join(root, exports ? target(exports[entry]) : entry));
     const folder = entries.length > 1 && entries.some((file) => dirname(file) !== dirname(entries[0])) ? root : dirname(entries[0]);

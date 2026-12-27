@@ -116,6 +116,21 @@ function checkCrashNames() {
   }
 }
 
+// The Windows setup loads modules of the installed app by their names, before and after an update.
+function checkSetupModules() {
+  const helper = readFileSync(join(root, 'installers/service-update.mjs'), 'utf8');
+  const names = [...new Set([...helper.matchAll(/'([\w-]+\.js)'/g)].map(([, name]) => name))].filter((name) => name !== 'cotal.js');
+  const used = names.map((name) => [...new Set([...helper.matchAll(new RegExp(`\\b${name.slice(0, -3)}\\.(?!js\\b)(\\w+)`, 'g'))].map(([, item]) => item))]);
+  assert.ok(names.length >= 3 && used.every((items) => items.length), `the setup names ${JSON.stringify(names)} and uses ${JSON.stringify(used)}`);
+  const script = `const all = [];
+    for (const file of process.argv.slice(1)) all.push(Object.entries(await import(file)).filter(([, value]) => typeof value === 'function').map(([name]) => name));
+    console.log(JSON.stringify(all));`;
+  const loaded = spawnSync(node, ['--input-type=module', '--eval', script, ...names.map((name) => pathToFileURL(join(relocated, 'dist/daemon', name)).href)], { cwd: scratch, env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(loaded.status, 0, loaded.stderr);
+  for (const [i, there] of JSON.parse(loaded.stdout).entries()) for (const item of used[i]) assert.ok(there.includes(item), `${names[i]} has no ${item}, which the setup calls`);
+  console.log(`PASS the modules that the Windows setup loads are there: ${names.map((name, i) => `${name} with ${used[i].join(', ')}`).join('; ')}`);
+}
+
 // Every request of the app's window starts Node, and most of that time went into reading one file for each module.
 function checkLoadedFiles(cli) {
   const counter = join(scratch, 'count-files.mjs'), list = join(scratch, 'loaded-files.txt');
@@ -170,6 +185,7 @@ try {
   console.log('PASS relocated desktop bridge runs with bundled Node');
   checkLoadedFiles(cli);
   checkCrashNames();
+  checkSetupModules();
   if (process.platform === 'win32') {
     // The app passes Tauri's resource path, which carries the extended-length prefix.
     const extended = spawnSync(node, [`\\\\?\\${realpathSync.native(cli)}`, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30000 });
