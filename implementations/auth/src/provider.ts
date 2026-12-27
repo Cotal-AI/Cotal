@@ -18,7 +18,7 @@ import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAutho
  *  - the service handle: the `auth-service` command name + the readiness contract (poll the
  *    discovery file the daemon writes only after BOTH planes are bound, then confirm /health).
  */
-import { assertDerivedOwnerToken, assertLifecycleToken, isCredentialTransportUrl, registry, retryAfterSeconds, type AuthPreflightInput, type AuthPreflightVerdict, type AuthPrepareInput, type AuthPrepared, type AuthProvider, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAdminAuthorizationResult, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type RemoteManagerGoalIndexScanRequest, type RemoteManagerGoalIndexScanResult, type RemoteManagerMaintenanceRequest, type RemoteManagerMaintenanceResult, type RemoteManagerParticipationAuthorizationRequest, type RemoteManagerParticipationAuthorizationResult, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagedAgentPrepareRetirementResult, type RemoteManagedAgentRuntimeRequest, type RemoteManagedAgentRuntimeResult, type RemoteRetainedAgentValidationAnswer, type RemoteRetainedAgentValidationRequest, type RemoteRunAdmissionRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type SecretStore, type UserAuthGrant, type ManagerInstanceListing, type UserCredentialsRequest, type UserCredentialsResult } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertManagedGrantCustody, isCredentialTransportUrl, registry, retryAfterSeconds, type AuthPreflightInput, type AuthPreflightVerdict, type AuthPrepareInput, type AuthPrepared, type AuthProvider, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAdminAuthorizationResult, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type RemoteManagerGoalIndexScanRequest, type RemoteManagerGoalIndexScanResult, type RemoteManagerMaintenanceRequest, type RemoteManagerMaintenanceResult, type RemoteManagerParticipationAuthorizationRequest, type RemoteManagerParticipationAuthorizationResult, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagedAgentPrepareRetirementResult, type RemoteManagedAgentRuntimeRequest, type RemoteManagedAgentRuntimeResult, type RemoteRetainedAgentValidationAnswer, type RemoteRetainedAgentValidationRequest, type RemoteRunAdmissionRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type SecretStore, type UserAuthGrant, type ManagerInstanceListing, type UserCredentialsRequest, type UserCredentialsResult } from "@cotal-ai/core";
 import { readLocalSpawnRouting, readRegisteredSpawnRouting, type SpawnBroker } from "./spawn-routing-observation.js";
 import { loginRecoveryCommand, assertUserAuthInfo, canonicalRoot, credentialFailure, findMesh, homeCotalDir, isCommandFailure, isMeshRegistryError, loadMeshes, probeLiveness, readMesh, spaceSegment, userAuthStateDir, type UserAuthInfo } from "@cotal-ai/workspace";
 import { readFileSync } from "node:fs";
@@ -836,13 +836,19 @@ export const cotalAuthProvider: AuthProvider = {
     return { actorToken, sentinelCreds: callout.sentinelCreds };
   },
 
-  async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody }) {
-    if (expectCustody !== undefined && lifecycleUid === undefined)
-      throw new Error("revokeAgent: expectCustody pins an exact lifecycle, so lifecycleUid is required with it");
+  async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody, heldBy }) {
+    if ((expectCustody !== undefined || heldBy !== undefined) && lifecycleUid === undefined)
+      throw new Error("revokeAgent: a custody pins an exact lifecycle, so lifecycleUid is required with it");
+    if (heldBy !== undefined) assertManagedGrantCustody(heldBy);
     // The token check and the removal are one transaction: the row compared is the row removed.
     return withManagedGrantTransaction(dir, (tx) => {
       if (actorToken !== undefined && tx.read(owner, actor)?.tokenHash !== hashActorToken(actorToken)) return false;
       if (expectCustody !== undefined) return tx.revokeManagedIf(owner, actor, { lifecycleUid: lifecycleUid!, custody: expectCustody }) === "revoked";
+      if (heldBy !== undefined && tx.read(owner, actor)?.custody !== undefined) {
+        const result = tx.revokeManagedIf(owner, actor, { lifecycleUid: lifecycleUid!, custody: heldBy });
+        if (result === "custody-mismatch") throw new Error(`the grant of "${actor}" at lifecycle ${lifecycleUid} is held by another Manager or by a foreground start, so it was left`);
+        return result === "revoked";
+      }
       return lifecycleUid === undefined ? tx.revokeManaged(owner, actor) : tx.revokeManagedAt(owner, actor, lifecycleUid);
     });
   },

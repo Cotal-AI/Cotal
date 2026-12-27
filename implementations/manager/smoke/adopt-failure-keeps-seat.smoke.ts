@@ -149,6 +149,7 @@ try {
       agents: () => agents,
       runtimeFor: () => runtime,
       fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => { watchCalls++; },
     } as unknown as PreservationDeps;
@@ -230,6 +231,7 @@ try {
       agents: () => agents,
       runtimeFor: () => runtime,
       fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => { watchCalls++; },
     } as unknown as PreservationDeps;

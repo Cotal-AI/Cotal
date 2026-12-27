@@ -1,5 +1,16 @@
 # @cotal-ai/connector-core
 
+## 0.239.0
+
+### Patch Changes
+
+- 1eb3f88: An agent that announces a new persona in a channel where it may not post is now told that the announcement was refused and did not go out. It was told that the announcement may or may not have been delivered.
+- 9133369: A `cotal_inbox` peek no longer tells an agent to read without `peek` for messages that its connector delivers itself, on every connector but an interactive Claude Code session. Such a read takes only pull-only messages, and in focus mode also the channel posts held since the agent entered it. The peek now says so and that the connector delivers the others. It doesn't name the end of the turn, because Pi and Hermes deliver earlier.
+- 4c13984: `cotal_overview` with `agent` now finds every participant that `cotal_roster` lists, by display name or by instance ID, and says what one is that is no agent. It looked only at agents, so it said "No agent named … is present" about a person in `cotal chat` or an endpoint that the roster showed. Without `agent`, it now counts and shows chat sessions beside the agents. When several participants share the name, the reply lists them with their instance IDs. A gateway host may return the optional `id` and `kind` of each participant in `OverviewPresence`, so that its viewer finds the same participants without a connection.
+- 5400773: An agent's call to its Manager, as to stop itself or to yield its turn, no longer fails because signing in took long. The time to connect began before the credential was there and could run out while the credential was still on its way. Unless the caller names a deadline, that time now begins when the credential is there.
+  
+  `cotal agent-bearer` now also asks a second time when nobody answered its first connection, and its error names the reason, such as `fetch failed: ETIMEDOUT`. When the message server doesn't answer in time, the call to the Manager says so.
+
 ## 0.238.0
 
 ### Minor Changes

@@ -115,6 +115,7 @@ const yamlStr = (s: string): string => `"${s.replace(/\\/g, "\\\\").replace(/"/g
  * Hermes's streaming, which is how Hermes hands the adapter a reply while the model writes it
  * (plugin/cotal/streams.py). It sets `terminal.cwd` to the launcher's folder, which the gateway
  * inherits: Hermes runs its terminal and file tools there, and in the home folder without it.
+ * It turns off the notices a gateway writes while a turn runs, so a peer gets what the model writes.
  * A launch's variant is the profile's reasoning effort ({@link launchEffort}).
  */
 export function setupProfile(
@@ -151,6 +152,13 @@ export function setupProfile(
     `  mode: ${opts.config.askPermissions ? "manual" : "off"}`,
     "terminal:",
     `  cwd: ${yamlStr(process.cwd())}`,
+    // The gateway's notices that it is busy or still working. On the mesh each is one more message
+    // that wakes the agent that asked, or everyone who reads the channel.
+    "display:",
+    "  busy_ack_enabled: false",
+    "  platforms:",
+    "    cotal:",
+    "      long_running_notifications: false",
   ];
   // Keep the chat's current session across idle time and day boundaries. Explicit Hermes resets
   // still work. A sleep over midnight must not make the first message start a different chat.
