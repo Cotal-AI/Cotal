@@ -43,7 +43,7 @@
     "Nobody overrules a finding about their own work."
   ],
   "uses": [
-    { "package": "general-skills", "version": "^1.0.0", "skills": ["find-out-what-happened", "review-independently"] }
+    { "package": "general-skills", "version": "^1.0.1", "skills": ["find-out-what-happened", "review-independently"] }
   ],
   "needs": [
     { "role": "orchestrator", "text": "Can reach the leads and read every lane record." },

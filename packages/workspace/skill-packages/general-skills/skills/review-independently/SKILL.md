@@ -39,8 +39,11 @@ reasons can see what they all missed. That only works if nobody steers the revie
 
 ## If the work changes afterwards
 
-The old result does not count for the new version. Ask again, and name what changed and what is no
-longer in question.
+The old result does not count for the new version. Ask again:
+
+- **The same reviewer** gets the new version and hears what changed.
+- **A new reviewer** gets the same request as the first one, only with the new version. Do not mention
+  earlier findings. Someone who knows them checks those instead of looking for themselves.
 
 ## Before you finish
 
