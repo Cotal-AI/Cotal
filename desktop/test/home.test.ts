@@ -403,3 +403,17 @@ test("the sign-in button belongs to the account that needs it", async context =>
   const it = await started(context, working({ account: { idpUrl: CLOUD, mode: "account", accounts: [account([connected("acme")]), account([], { idpUrl: other, mode: "sign-in-required" })] } }));
   assert.equal(it.app.home.get().surface.action?.provider, other);
 });
+
+test("a space that stops with the service asks for nothing while the person restarts it", async context => {
+  const running = working({ account: account([connected("acme")]), managers: [host("acme")] }), stopped = working({ account: account([connected("acme", { observed: "starting" })]), managers: [host("acme", { state: "stopped", hostingIntent: true })] });
+  const it = await started(context, running), acme = () => { const { word, text, fix } = it.app.home.get().rows.find(({ space }) => space === "acme")!; return [word, text, fix?.label]; };
+  it.replies.restart = undefined;
+  void it.app.service.restart();
+  await settle();
+  await it.say(stopped);
+  assert.deepEqual([acme(), top(it)[0]], [["Reconnecting", ROW_COPY.waitsForService, undefined], "Working"]);
+  it.status = stopped;
+  it.last("restart").answer({ state: "restarted" });
+  await settle();
+  assert.deepEqual([acme(), top(it).slice(0, 2)], [["Needs you", ROW_COPY.stopped, "Try again"], ["Needs you", "Can't connect to your spaces"]], "after the restart it stands for itself");
+});

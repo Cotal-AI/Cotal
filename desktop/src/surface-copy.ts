@@ -9,6 +9,7 @@ export const SURFACE_DOT: Record<SurfaceWord, "ok" | "waiting" | "problem"> = { 
 /** What the question before a space is turned off here says. It is asked while agents may stop with it. */
 export const REMOVAL_QUESTION = {
   title: (space: string): string => `Turn off ${space} on this computer?`,
+  late: (space: string): string => `${space} is already on. Turn it off again?`,
   checking: "Checking which agents are running…",
   none: "No agents are running from this space.",
   unknown: "Cotal couldn't check which agents are running. Any that are running from this space stop.",

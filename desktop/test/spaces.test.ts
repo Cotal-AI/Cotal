@@ -81,11 +81,12 @@ test("a cancelled add that was taken back leaves its row at once", async context
   assert.equal(it.sent("setup").length, 1);
 });
 
-test("a Cancel that comes too late says that the space is here, and leaves taking it off to the person", async context => {
+test("a Cancel that comes too late asks whether to turn the space off again, and does nothing by itself", async context => {
   const here = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch")] });
   for (const when of ["before Cancel", "after Cancel"] as const) await context.test(when, async each => {
     const it = await open(each), { spaces, operations } = it.app;
     it.replies.setup = undefined;
+    it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "launch", agents: [] };
     void spaces.add(row(it, "launch"));
     await settle();
     it.last("setup").tell(CONNECTING);
@@ -93,15 +94,66 @@ test("a Cancel that comes too late says that the space is here, and leaves takin
     operations.end("space:launch");
     await settle();
     assert.deepEqual([it.state("space:launch"), row(it, "launch").group], [undefined, "using"]);
-    if (when === "after Cancel") { assert.deepEqual([spaces.get().notes, row(it, "launch").word], [{}, "Reconnecting"]); await it.say(here); }
-    assert.match(spaces.get().notes.launch!, /^It was turned on before Cancel reached it\./);
-    assert.deepEqual([row(it, "launch").word, spaces.get().attempts, spaces.added], ["Working", {}, undefined]);
+    const asked = spaces.get().questions.launch;
+    assert.deepEqual([asked?.kind, asked?.lead, asked?.text], ["remove", "Launch week is already on. Turn it off again?", "No agents are running from this space."]);
     assert.ok(it.asked.every(({ body }) => !["space-intent", "service-disconnect"].includes(body.op)), "somebody may have turned it on in the dashboard meanwhile");
+    await it.say(here);
+    assert.deepEqual([row(it, "launch").word, spaces.get().attempts, spaces.get().notes, spaces.added, spaces.get().questions.launch?.kind], ["Working", {}, {}, undefined, "remove"]);
+    if (when === "before Cancel") {
+      spaces.keep("launch");
+      assert.deepEqual([spaces.get().questions, row(it, "launch").word, it.sent("service-disconnect")], [{}, "Working", []], "it can stay");
+      return;
+    }
+    it.replies["service-disconnect"] = () => { it.status = working(); return { state: "disconnected" }; };
+    await spaces.remove(row(it, "launch"));
+    assert.deepEqual([it.sent("service-disconnect").length, row(it, "launch").group], [1, "other"]);
   });
 });
 
-test("a Cancel that comes after setup finished says the same, also in a space whose host keeps no record of this computer", async context => {
+test("a Cancel whose space shows up only later says so on its row", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  it.replies.setup = undefined;
+  void spaces.add(row(it, "launch"));
+  await settle();
+  it.last("setup").tell(CONNECTING);
+  it.status = silent();
+  operations.end("space:launch");
+  for (let i = 0; i < 11; i++) await it.pass(500);
+  await it.say(working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch")] }));
+  assert.match(spaces.get().notes.launch!, /^It was turned on before Cancel reached it\./);
+  assert.deepEqual([row(it, "launch").word, spaces.get().attempts, spaces.get().questions, spaces.added], ["Working", {}, {}, undefined]);
+});
+
+test("a Cancel takes nothing from before it for an answer while the service doesn't give one", async context => {
+  const here = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch")] });
+  for (const [when, answer] of [["in time", here], ["later, on", here], ["later, off", working()]] as const) await context.test(when, async each => {
+    const it = await open(each), { spaces, operations } = it.app;
+    it.replies.setup = undefined;
+    it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "launch", agents: [] };
+    void spaces.add(row(it, "launch"));
+    await settle();
+    it.last("setup").tell(CONNECTING);
+    await it.say(here);
+    it.status = silent();
+    operations.end("space:launch");
+    await it.pass(500);
+    assert.deepEqual([it.state("space:launch"), spaces.get().questions, spaces.get().notes, spaces.get().attempts.launch?.cancelled], ["stopping", {}, {}, true], "it goes on looking");
+    if (when === "in time") {
+      it.status = answer;
+      await it.pass(500);
+      assert.deepEqual([it.state("space:launch"), spaces.get().questions.launch?.lead, spaces.get().attempts], [undefined, "Launch week is already on. Turn it off again?", {}]);
+      return;
+    }
+    for (let i = 0; i < 11; i++) await it.pass(500);
+    assert.deepEqual([it.state("space:launch"), spaces.get().questions, spaces.get().notes, spaces.get().attempts.launch?.cancelled], [undefined, {}, {}, true], "and nothing says that turning it off failed");
+    await it.say(answer);
+    assert.deepEqual([row(it, "launch").group, "launch" in spaces.get().notes], when === "later, on" ? ["using", true] : ["review", false]);
+  });
+});
+
+test("a Cancel that comes after setup finished asks the same, also in a space whose host keeps no record of this computer", async context => {
   const it = await started(context, perSpace(), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; }), { spaces, operations } = it.app;
+  it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "lab", agents: null };
   it.replies.setup = () => { it.status = silent(); return { state: "connected" }; };
   void spaces.add(row(it, "lab"));
   await settle();
@@ -110,7 +162,7 @@ test("a Cancel that comes after setup finished says the same, also in a space wh
   operations.end("space:lab");
   await settle();
   assert.deepEqual([it.state("space:lab"), row(it, "lab").group], [undefined, "using"]);
-  assert.match(spaces.get().notes.lab!, /^It was turned on before Cancel reached it\./);
+  assert.deepEqual([spaces.get().questions.lab?.lead, spaces.get().questions.lab?.text], ["The lab is already on. Turn it off again?", "Cotal couldn't check which agents are running. Any that are running from this space stop."]);
 });
 
 test("a Cancel whose end can't be read stays in review, and its button only looks", async context => {
