@@ -346,7 +346,7 @@ try {
   // ---- 5. a denied announcement is a saved persona, not a failed definition ---------------------
   console.log("5. saved-but-not-announced is reported as such");
   // A definer that may READ the lane but may not POST to it. The manager writes the file, then the
-  // broker refuses the post. Reporting that as "couldn't define" names the wrong fix and invites a
+  // post is refused before it is sent. Reporting that as "couldn't define" names the wrong fix and invites a
   // retry — and the retry is where the duplicate announcement comes from.
   const mutedId = newIdentity();
   const mutedUid = mintLifecycleUid();
@@ -392,7 +392,7 @@ try {
     const dt = String(deniedResult.text ?? "");
     check("the result says the persona was saved", dt.includes("saved"), dt);
     check("a denied announcement names the refusal, ACL, and spawn tool", dt.startsWith(
-      `Persona \`${deniedName}\` saved \u2014 but the announcement to #${LANE} was REFUSED and did not go out: Permissions Violation`,
+      `Persona \`${deniedName}\` saved \u2014 but the announcement to #${LANE} was REFUSED and did not go out: you may not post to #${LANE}: it's outside your post ACL (allowPublish: #general)`,
     ) && dt.endsWith(
       `. The persona is on disk; do not re-run this call. Check your \`allowPublish\` for #${LANE}, then post it yourself if you still want to. ` +
       `You can bring it online with \`cotal_spawn\`. Pass \`name\` set to \`${deniedName}\`.`,
