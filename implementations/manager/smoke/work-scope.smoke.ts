@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import type { AgentHandle, LaunchSpec, Runtime, RuntimeReference } from "@cotal-
 import { hasWorkScope, prepareWorkScope, processStatFields } from "@cotal-ai/seat";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { terminalWriter } from "../src/runtime/darwin-terminal.js";
+import { HeadlessGroupStop } from "../src/runtime/headless-group-stop.js";
 import { spawnHeadless } from "../src/runtime/headless.js";
 import { createRuntime } from "../src/runtime/index.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
@@ -348,6 +350,36 @@ async function refusedHeadlessStop(): Promise<void> {
   pass("a headless stop that fails as it begins is a failed proof as well");
 }
 
+/** The last process ends between two reads of a stop: in the first read of its start time, or in the second. */
+async function headlessGroupEndsWhileRead(): Promise<void> {
+  for (const read of [1, 2]) {
+    const ready = join(root, `ends-while-read-${read}`);
+    const leader = spawn(process.execPath, ["-e", `
+      const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      child.once('spawn', () => require('node:fs').writeFileSync(process.argv[1], String(child.pid)));
+      setInterval(() => {}, 1000);`, "--", ready], { detached: true, stdio: "ignore" });
+    const member = await eventually(() => contents<number>(ready));
+    const ended = once(leader, "exit");
+    leader.kill("SIGKILL");
+    await ended;
+    const group = new HeadlessGroupStop(leader.pid!);
+    group.onExit();
+    const reader = group as unknown as { memberStart(pid: number): string | undefined };
+    const memberStart = reader.memberStart.bind(group);
+    let reads = 0;
+    reader.memberStart = (pid) => {
+      if (++reads === read) {
+        process.kill(member, "SIGKILL");
+        while (living(member)) { /* the read below comes after the end */ }
+      }
+      return memberStart(pid);
+    };
+    await group.stop(false, () => {});
+    assert.ok(reads >= read);
+  }
+  pass("a headless stop during which the last process ends is a proved stop");
+}
+
 /** A pipe that takes part of a write, like a terminal whose program reads slowly. */
 async function slowTerminal(): Promise<void> {
   const path = join(root, "slow-terminal");
@@ -387,6 +419,7 @@ try {
   await platformProof("win32");
   await unprovedHeadlessStop();
   await refusedHeadlessStop();
+  await headlessGroupEndsWhileRead();
   await unprovedTerminalStop();
   await slowTerminal();
   const runtime = createRuntime("pty", "work");
