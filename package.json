@@ -236,6 +236,7 @@
     "smoke:codex-mcp-credentials": "tsx extensions/connector-codex/smoke/mcp-credentials.smoke.ts",
     "smoke:codex-native-timeouts": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/native-timeouts.smoke.ts",
     "smoke:codex-quiesce-continuation": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/quiesce-continuation.smoke.ts",
+    "smoke:codex-role-hold": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/role-hold.smoke.ts",
     "smoke:codex-steer-host": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer-host.smoke.ts",
     "smoke:codex-dist": "tsx extensions/connector-codex/smoke/codex-dist.smoke.ts",
     "smoke:codex-live-fork": "tsx extensions/connector-codex/smoke/live-fork.smoke.ts",
