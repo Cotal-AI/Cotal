@@ -490,7 +490,10 @@ async function makeLogoutReview(scope: LogoutScope): Promise<LogoutReviewObserva
 }
 
 export async function reviewAgentRows(spaces: string[], managers: LogoutScope["managers"]): Promise<LogoutReview["spaces"]> {
-  const inventory = new Map((await managers.agents(false).catch(() => [])).map(row => [row.space, row]));
+  const rows = await managers.agents(false).catch(() => undefined);
+  // A list that couldn't be read says nothing about any space.
+  if (!rows) return spaces.map(space => ({ space, agents: null }));
+  const inventory = new Map(rows.map(row => [row.space, row]));
   return spaces.map(space => {
     const row = inventory.get(space);
     const state = managers.status(space).state;
