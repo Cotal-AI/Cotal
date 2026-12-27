@@ -153,6 +153,11 @@ function seat(eventsOn = false) {
     on.on("message_accepted", listener);
   });
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
+  // As the host keeps it.
+  const relayTurnCondition: HostTurnDeps["relayTurnCondition"] = (condition) => {
+    if (condition) hostState.lastTurnError = condition.message;
+    hostState.turnConditionPublished = condition !== null;
+  };
   const deps = {
     agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
     closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
@@ -160,7 +165,7 @@ function seat(eventsOn = false) {
     withExclusiveDispatch: (operation: () => Promise<unknown>) => operation(), onceAccepted,
     heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: () => {}, reserveForHandover: () => () => {},
     stopPrivateJcode: refuseCall, launchPrivateJcode: refuseCall, shutdown: refuseCall,
-    ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition: () => {}, BRIDGE_RECOVERY_RETRY_MS: 1_000,
+    ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition, BRIDGE_RECOVERY_RETRY_MS: 1_000,
     sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0, scheduleErrorRetry: () => {},
     sessionBusy: () => hostState.driving || hostState.turnActive,
     publishInboundHealth: async () => { activity.push(hostState.driving || hostState.turnActive); await presence.write; }, finishHostIdleTurn: async () => {},
@@ -311,18 +316,23 @@ console.log("Jcode owner's turn");
   await tick(50);
   check("one that has ended before the run is closed holds nothing up", JSON.stringify(s.client.sent.map((x) => x.content)) ===
     '["leaves todos open","comes next","comes last"]' && JSON.stringify(s.outcomes) === '["started","started","started"]', { sent: s.client.sent.map((x) => x.content), outcomes: s.outcomes });
+  s.queue({ text: "comes after a status", images: [] });
   s.client.sent[2]?.finish();
   s.frame("session_status", { status: "busy" });
   check("one that shows only a busy status keeps the next message waiting too", await waits(3), held());
   s.frame("session_status", { status: "idle" });
   check("and an idle status ends it", free(), held());
+  await s.drive();
+  await tick();
+  check("the message that waited is sent then", s.client.sent[3]?.content === "comes after a status", held());
 
-  await next("fails");
-  s.client.sent[3]?.fail("internal", "provider refused");
+  const failure = () => ({ published: s.hostState.turnConditionPublished, last: s.hostState.lastTurnError });
+  s.client.sent[3]?.fail("rate_limited", "provider refused");
   phase();
   check("one that follows a failed run is shown as work", await waits(4), held());
+  check("and takes the failure back, as every next turn does", failure().published === false && failure().last !== undefined, failure());
   s.frame("turn_done");
-  check("and its end frees the seat", free(), held());
+  check("its end frees the seat, and a clean one leaves no error", free() && failure().last === undefined, { ...held(), ...failure() });
   s.stop();
 }
 
@@ -346,13 +356,19 @@ console.log("Jcode owner's turn");
   s.queue({ text: "loses its connection", images: [] });
   await s.drive();
   await tick();
-  s.client.sent[1]?.finish();
-  s.frame("connection_phase", { phase: "sending request" });
-  // As the recovery does: the new client's session is idle.
+  // As the recovery does: another client, whose session is idle.
   s.hostState.turnActive = false;
   s.hostState.client = new FakeClient() as unknown as JcodeClient;
+  s.frame("connection_phase", { phase: "sending request" });
+  s.frame("session_status", { status: "busy" });
+  check("a connection that is gone does not make the new one busy", !s.hostState.turnActive);
+  s.hostState.turnActive = true;
+  s.client.sent[1]?.fail("internal", "connection closed", false);
   await tick(50);
-  check("a turn of a connection that is gone leaves the new one free", !s.hostState.driving && !s.hostState.turnActive, s.hostState.turnActive);
+  check("nor does its run free it", s.hostState.turnActive && !s.hostState.driving, s.hostState.turnActive);
+  s.frame("session_status", { status: "idle" });
+  s.frame("turn_done");
+  check("nor do its later events", s.hostState.turnActive);
   s.stop();
 }
 

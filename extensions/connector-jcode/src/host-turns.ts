@@ -471,7 +471,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         hostState.driving = false;
         if (hasDriveWork()) void drive();
       }
-      if (hostState.turnActive) publishInboundHealth(); // Jcode runs a turn of its own; its end drives.
+      if (hostState.turnActive) { relayTurnCondition(null); publishInboundHealth(); } // Jcode runs a turn of its own; its end drives.
       // Both branches, and after both, because a turn that ended with work still owed is the
       // other way this queue is left unserved: `scheduleErrorRetry` gives up after eight failures
       // (#790) and `hasDriveWork()` reads false for automatic items the previous turn already
