@@ -1341,6 +1341,11 @@ if (!placedHostOnly) {
         && String((checkpointGone as { message?: string })?.message).includes(`placed host ${MGR_IID} unreachable`)
         && turnInvokes.length === before + 2 && decoyRuns === 0,
       JSON.stringify({ checkpointGone, invokes: turnInvokes.length - before, decoyRuns }));
+    const outlasted = placedAlloc === undefined ? "no seat" : await withDeadline(safe(relay.relayToSeat({
+      name: placedAlloc.name, uid: placedAlloc.uid, owner: placedAlloc.owner, actor: placedAlloc.actor, host: MGR_IID,
+    }, token("Q19g"), "{}", Date.now() + 5_000, "checkpoint", "host-gone-past-due")), 30_000, "the absent-host relay past its deadline");
+    c("19g one whose deadline came before anybody answered leaves the outcome to that deadline",
+      outlasted === undefined && turnInvokes.length === before + 2 && decoyRuns === 0, JSON.stringify(outlasted));
     // These are attributed refusal controls at the resolver I/O seam, not silence.
     const resolver = handler as unknown as { manager(host?: string): Promise<never> };
     const originalManager = resolver.manager;
@@ -1352,6 +1357,9 @@ if (!placedHostOnly) {
         c(`19r ${code}: a real refusal retains its code and submits nothing`,
           (refused as { code?: string })?.code === code && turnInvokes.length === before + 2 && decoyRuns === 0,
           JSON.stringify(refused));
+        const { name, uid, owner, actor } = placedAlloc!;
+        const late = await safe(relay.relayToSeat({ name, uid, owner, actor, host: MGR_IID }, token(`${tag}late`), "{}", Date.now() - 1, "checkpoint", "refused-past-due"));
+        c(`19r ${code}: so does the refusal of a relay whose deadline has passed`, (late as { code?: string })?.code === code, JSON.stringify(late));
       }
     } finally { resolver.manager = originalManager; }
   } finally {
@@ -1400,7 +1408,7 @@ if (!placedHostOnly) {
   const started = Date.now();
   const past = await withDeadline(safe(relay.relayToSeat(address, token("Q20d"), "{}", started + 3_000, "checkpoint", "back")), 10_000, "the relay past its deadline");
   c("20 a checkpoint's relay waits no longer than the checkpoint's own deadline, and leaves the outcome to it",
-    past === undefined && Date.now() - started >= 3_000 && Date.now() - started <= 4_500, JSON.stringify({ past, ms: Date.now() - started }));
+    past === undefined && Date.now() - started <= 3_500, JSON.stringify({ past, ms: Date.now() - started }));
   const relayed = safe(relay.relayToSeat(address, token("Q20e"), "{}", Date.now() + 300_000, "checkpoint", "back"));
   const early = await settledIn(relayed, 1_500);
   serving = open(); await nc.flush();
@@ -1463,7 +1471,8 @@ if (!placedHostOnly) {
 // ── 22) a request the broker went away under is made again, and only that ─────────────────────
 if (!placedHostOnly) {
   console.log("• 22 — a turn's request is lost with its connection");
-  const serving = serveEndpoint(nc, SPACE, grant, defs, { public: true }, { resolveTarget: (t) => mappings.get(`${t.owner}.${t.actor}`) });
+  const open = () => serveEndpoint(nc, SPACE, grant, defs, { public: true }, { resolveTarget: (t) => mappings.get(`${t.owner}.${t.actor}`) });
+  let serving = open();
   // A connection of its own, which the cells drop. The client's next one counts as another.
   const own = await connect({ servers: `nats://127.0.0.1:${PORT}`, reconnectTimeWait: 100 });
   const ownJsm = await jetstreamManager(own);
@@ -1515,8 +1524,16 @@ if (!placedHostOnly) {
   });
   c("22 a turn whose request was lost with the connection is sent again with the same content, and ends with its answer",
     done22(gone) && gone.sent === 2 && gone.same && gone.accepts === 1, JSON.stringify(gone));
-  const landed = await over("A22d", async (send) => { await send(); await drop(); throw noAnswer(); });
-  c("22 one that the Manager had accepted stays one turn", done22(landed) && landed.same && landed.accepts === 1, JSON.stringify(landed));
+  // The Manager's serving connection is back three seconds after the run's own.
+  const landed = await over("A22d", async (send) => {
+    await send();
+    await serving.stop(); await nc.flush();
+    await drop();
+    setTimeout(() => { serving = open(); }, 3_000);
+    throw noAnswer();
+  });
+  c("22 one that the Manager had accepted stays one turn, also when the Manager serves again later than the run is back",
+    done22(landed) && landed.same && landed.accepts === 1, JSON.stringify(landed));
   unable();
   const early = await over("A22e", async (send) => { await drop(); return await send(); });
   c("22 a Manager that is not at the broker again itself is asked again", done22(early) && early.sent === 2 && early.invokes === 2 && early.accepts === 1, JSON.stringify(early));
@@ -1550,7 +1567,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 18 : 126;
+const EXPECTED_CELLS = placedHostOnly ? 21 : 129;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

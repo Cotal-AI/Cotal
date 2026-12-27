@@ -63,9 +63,12 @@ export function createRunWaitHost(
       if (info.config.filter_subject !== expected || (info.config.filter_subjects?.length ?? 0) !== 0)
         throw new RunScopeDenied(entry.run, requestId, "fetch changed wait filter");
       const messages: RunWaitMessage[] = [];
+      let pulled = false;
       await throughOutages(broker.nc, async () => {
-        // What a pull brought before its broker went away is not delivered again soon, so it is handed on.
-        if (messages.length > 0) return;
+        // One pull for each look of the wait, which checks its cancel and its deadline before the next one. What a
+        // pull brought before its broker went away is not delivered again soon, so it is handed on.
+        if (pulled) return;
+        pulled = true;
         const batch = await consumer.fetch({ max_messages: 16, expires: 2_000 });
         try {
           for await (const message of batch) {

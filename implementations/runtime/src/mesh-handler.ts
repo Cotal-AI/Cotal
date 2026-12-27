@@ -1231,7 +1231,7 @@ export class MeshHandler {
     now: () => this.now(),
     nc: () => this.nc,
     actionCtx: () => this.actionCtx(),
-    manager: (command, instanceId) => this.manager(command, instanceId),
+    manager: (command, instanceId, limitMs) => this.manager(command, instanceId, limitMs),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
     arm: (ref, deadline) => this.arm(ref, deadline),

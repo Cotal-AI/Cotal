@@ -1,5 +1,5 @@
 /** Whether a run's broker is out of reach, asked of the connection itself, and requests that outlast it. */
-import { EpEnvelopeError, unansweredRequest } from "@cotal-ai/core";
+import { EpEnvelopeError, isConsumerNotFound, unansweredRequest } from "@cotal-ai/core";
 import { JetStreamError } from "@nats-io/jetstream";
 import { ConnectionError, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
@@ -8,7 +8,7 @@ import { delay } from "./delay.js";
 const PONG_MS = 5_000;
 /** How long after a break a failure still counts as the outage's. The broker answers a ping before its streams serve. */
 const SETTLE_MS = 30_000;
-const AGAIN_MS = 1_000;
+export const AGAIN_MS = 1_000;
 
 /** Whether `nc` has no connection now, or one on which the broker answers no ping. The client goes on trying to
  *  reconnect. One that was closed for good does not, so there is nothing to wait for and the answer is `false`. */
@@ -20,10 +20,11 @@ export async function brokerAway(nc: NatsConnection): Promise<boolean> {
 
 const noResponders = (e: unknown): boolean => e instanceof RequestError && e.isNoResponders();
 
-/** What a request ends with when the broker went away under it, or does not serve its streams yet. */
+/** What a request ends with when the broker went away under it, or does not serve its streams yet. A replay of the
+ *  journal reads through a consumer that the broker keeps in memory, and that is gone when the broker is back. */
 export function brokerLost(e: unknown): boolean {
   return e instanceof TimeoutError || e instanceof ConnectionError || e instanceof JetStreamError
-    || noResponders(e) || e instanceof Error && noResponders(e.cause)
+    || noResponders(e) || e instanceof Error && noResponders(e.cause) || isConsumerNotFound(e)
     || e instanceof EpEnvelopeError && unansweredRequest(e);
 }
 
@@ -45,11 +46,11 @@ export function watchBreaks(nc: NatsConnection): void { lastBreak(nc); }
 
 /** Wait until the broker answers on `nc`, and say whether a failure just before is the outage's. On a connection that
  *  held, or that is closed for good, it is not. A Manager's own connections come back later than this one, so a
- *  request that begins right after an outage is covered too. */
-export async function outlasted(nc: NatsConnection): Promise<boolean> {
+ *  request that begins right after an outage is covered too. A caller whose step can end meanwhile passes `over`. */
+export async function outlasted(nc: NatsConnection, over: () => boolean = () => false): Promise<boolean> {
   // A broker that stops says so on its streams before it ends the connection.
-  await delay(AGAIN_MS);
-  while (await brokerAway(nc)) {
+  if (!over()) await delay(AGAIN_MS);
+  while (!over() && await brokerAway(nc)) {
     lastBreak(nc, true);
     await delay(AGAIN_MS);
   }

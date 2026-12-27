@@ -15,7 +15,7 @@ import {
 import type { KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
-import { whenServed } from "./when-served.js";
+import { whenServed, type ServedStep } from "./when-served.js";
 import { servedDespiteStarvation, type LoopLagObserver } from "./host-starvation.js";
 import {
   CheckpointAnswerMissing, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, parseAgentHandle, seatDownReading,
@@ -100,7 +100,7 @@ export interface TurnAskDeps {
   now(): number;
   nc(): NatsConnection;
   actionCtx(): Promise<ActionContext>;
-  manager(command: string, instanceId?: string): Promise<ResolvedService>;
+  manager(command: string, instanceId?: string, limitMs?: number): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn", label: string, signal: CancelSignal): Promise<ResolvedService>;
   arm(ref: CheckpointRef, deadline: number): Promise<void>;
@@ -134,7 +134,7 @@ export class TurnAsk {
   private get turnGoals() { return this.deps.turnGoals(); }
   private now(): number { return this.deps.now(); }
   private actionCtx(): Promise<ActionContext> { return this.deps.actionCtx(); }
-  private manager(command: string, instanceId?: string) { return this.deps.manager(command, instanceId); }
+  private manager(command: string, instanceId?: string, limitMs?: number) { return this.deps.manager(command, instanceId, limitMs); }
   private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }) {
     return this.deps.invokeManager(service, command, args, opts);
   }
@@ -220,6 +220,11 @@ export class TurnAsk {
       };
       admit();
       const payload = JSON.stringify({ run: this.binding.runId, step, context, noticeIds: notices.map((n) => n.noticeId) });
+      // A turn that landed is asked for whether or not its goal is on record.
+      const served = (landed: boolean): ServedStep => ({
+        nc: this.deps.nc(), own: this.binding.instanceId, host, signal: ctx.signal, now: () => this.now(),
+        accepted: async () => landed ? undefined : readGoalStatus(await this.actionCtx(), ref),
+      });
       const submit = (service: ResolvedService, landed = false): Promise<EpAttributedReply> =>
         whenServed(async () => {
           // The wait before a repeat spends the wall clock too. A turn the manager has accepted is past its permit.
@@ -230,7 +235,7 @@ export class TurnAsk {
               deadlineMs: TURN_ACCEPT_DEADLINE_MS,
               target: { mode: "owner", owner, actor, lifecycleUid: uid },
             });
-        }, { nc: this.deps.nc(), own: this.binding.instanceId, host, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() });
+        }, served(landed));
 
       let reply: EpAttributedReply | undefined;
       try {
@@ -258,7 +263,7 @@ export class TurnAsk {
       if (reply === undefined) {
         // The acceptance carries the deadline authority, so a lost reply is asked for again: the
         // same goalId under the same fingerprint is served from the manager's acceptance cache.
-        reply = await submit(await this.manager("turn", host), true);
+        reply = await submit(await whenServed((limitMs) => this.manager("turn", host, limitMs), served(true)), true);
         if (reply.reply.ok === false) throw refusal(reply, true);
       }
       const floor = reply.reply.data as { deadlineAt?: unknown } | undefined;
