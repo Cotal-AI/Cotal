@@ -3,8 +3,8 @@
 export class SpaceQueue {
   private queue: Promise<void> = Promise.resolve();
   private readonly running = new Set<Promise<unknown>>();
-  /** For each space the last start that an account's list wants: whether it still counts, and when it is under way or has ended. */
-  private readonly listed = new Map<string, { readonly still: () => boolean; readonly begins: Promise<void> }>();
+  /** For each space the start that an account's list wants now, and the row it is for. One that was dropped from here never counts again. */
+  private readonly listed = new Map<string, { readonly row: string; readonly stopped: () => boolean; readonly begins: Promise<void>; readonly ended: Promise<void> }>();
 
   /** `ended` is called when a start ends that an account's list has begun. */
   constructor(private readonly ended: () => void) {}
@@ -20,6 +20,16 @@ export class SpaceQueue {
 
   /** Once everything that is in the queue now has had its turn, and the starts have ended that are under way then. */
   async settled(): Promise<void> { await this.queue; await Promise.allSettled(this.running); }
+
+  /** Do this in its turn while no start is under way. Where one began before that turn came, it waits for that one too, twice at most:
+   *  then a space that is still starting is taken as it is, so that spaces which keep trying can't hold this up for ever. */
+  async quiet<T>(work: () => Promise<T>): Promise<T> {
+    for (let again = 2; ; again--) {
+      await this.settled();
+      const done = await this.serial(async () => again > 0 && this.busy() ? undefined : { result: await work() });
+      if (done) return done.result;
+    }
+  }
 
   private track<T>(start: Promise<T>): Promise<T> {
     const gone = () => { this.running.delete(start); };
@@ -41,19 +51,32 @@ export class SpaceQueue {
     })());
   }
 
-  /** Whether the start that an account's list wants for this space still runs and still counts. */
-  starting(space: string): boolean { return this.listed.get(space)?.still() === true; }
+  /** Whether the start that an account's list wants for this very row of the space still runs and still counts. */
+  starting(space: string, row: string): boolean {
+    const start = this.listed.get(space);
+    return start?.row === row && !start.stopped();
+  }
+
+  /** The space was turned off or moved, or the list has another row for it. What the start finds from here on counts for nothing.
+   *  Says when it has ended, where there was one. */
+  drop(space: string): Promise<void> | undefined {
+    const ended = this.listed.get(space)?.ended;
+    this.listed.delete(space);
+    return ended;
+  }
 
   /** Once the start that an account's list wants for this space is under way or has ended. At once where there is none. */
   async begun(space: string): Promise<void> { await this.listed.get(space)?.begins; }
 
-  /** Begin what an account's list wants of a space. `still` says whether this is the last such start of the space and `counts` holds.
-   *  `work` asks it after each wait, before it changes anything, and calls `begun` once the agent host's start is under way. */
-  startListed(space: string, counts: () => boolean, work: (still: () => boolean, begun: () => void) => Promise<void>): void {
-    let begun = () => {};
-    const begins = new Promise<void>(resolve => { begun = resolve; });
-    const entry = { still: (): boolean => this.listed.get(space) === entry && counts(), begins };
+  /** Begin what an account's list wants of a space. `still` says whether this start counts: it wasn't dropped, no later one has taken its
+   *  place and `stopped`, which stays true once it is, says no. `work` asks that after each wait, before it changes anything, and calls
+   *  `begun` once the agent host's start is under way. */
+  startListed(space: string, row: string, stopped: () => boolean, work: (still: () => boolean, begun: () => void) => Promise<void>): void {
+    let begun = () => {}, over = () => {};
+    const begins = new Promise<void>(resolve => { begun = resolve; }), ended = new Promise<void>(resolve => { over = resolve; });
+    const entry = { row, stopped, begins, ended };
     this.listed.set(space, entry);
-    void this.track(work(entry.still, begun).finally(() => { begun(); if (this.listed.get(space) === entry) this.listed.delete(space); this.ended(); })).catch(() => {});
+    const still = (): boolean => this.listed.get(space) === entry && !stopped();
+    void this.track(work(still, begun).finally(() => { begun(); if (this.listed.get(space) === entry) this.listed.delete(space); over(); this.ended(); })).catch(() => {});
   }
 }

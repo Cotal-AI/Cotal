@@ -57,9 +57,11 @@ const { serviceRequest } = await import("../daemon/service-request.js");
 let real: ReturnType<typeof createHostedManagers> | undefined;
 try {
   saveIdpSession(home, idpUrl, { token: "fixture-session", sub: "person", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+  // A space's own number in the list, which goes up only when the space itself is changed there.
+  const changes = new Map<string, number>();
   const apply = (reconciler: ReturnType<typeof createAccountReconciler>, revision: number, ...slugs: string[]) => {
     const spaces = slugs.map(row);
-    return reconciler.apply(account as never, { v: 1, account, spaces } as never, revision, Object.fromEntries(spaces.map(item => [item.id, revision])));
+    return reconciler.apply(account as never, { v: 1, account, spaces } as never, revision, Object.fromEntries(spaces.map(item => [item.id, changes.get(item.slug) ?? 1])));
   };
 
   const answered = new Set<string>(), started: string[] = [];
@@ -125,6 +127,75 @@ try {
     assert.match(lines[0]!, /the Manager for fails did not start/);
     assert.ok(told > before);
     ok("the newest one of a space does, and whoever watches the status hears of it");
+  }
+
+  {
+    // Each look at a host and each start goes on until the cell ends it.
+    const looks: { space: string; end: (error?: Error) => void }[] = [], starts: { space: string; end: (state: string) => void }[] = [], lines: string[] = [];
+    const states = new Map<string, string>(), held = new Set<string>();
+    const of = (space: string) => ({ space, state: states.get(space) ?? "stopped", restarts: 0 });
+    const spaces = createAccountReconciler(home, services as never, {
+      status: of, startupFailure: () => undefined, hasLiveChild: () => false, disconnect: async () => ({}),
+      refresh: (space: string) => held.has(space) ? new Promise((done, fail) => { looks.push({ space, end: error => { if (error) fail(error); else done(of(space)); } }); }) : Promise.resolve(of(space)),
+      start: (space: string, begun?: () => void) => new Promise(done => { starts.push({ space, end: state => { states.set(space, state); done(of(space)); } }); begun?.(); }),
+    } as never, undefined, () => {}, line => { lines.push(line); });
+    const says = (space: string) => spaces.view().find(item => item.space === space)?.lastRefusal;
+    const begun = async (count: number) => { assert.ok(await until(() => starts.length === count), `${starts.length} starts instead of ${count}`); };
+
+    changes.set("removed", 1).set("goes-on", 1);
+    await apply(spaces, 20, "removed", "goes-on");
+    await begun(2);
+    const first = (space: string) => starts.find(item => item.space === space)!;
+    changes.set("removed", 21).set("goes-on", 21);
+    await apply(spaces, 21, "removed", "goes-on");
+    assert.deepEqual([spaces.held("removed")?.revision, spaces.held("goes-on")?.revision, starts.length], [21, 21, 2], "the changed row counts at once, and its start waits for the one under way");
+    await spaces.serial(async () => { spaces.localRemoval("removed"); });
+    first("goes-on").end("restarting");
+    await begun(3);
+    first("removed").end("restarting");
+    await apply(spaces, 22, "removed", "goes-on");
+    await pause(200);
+    assert.deepEqual([starts.length, spaces.held("removed")?.removed, says("goes-on"), lines], [3, true, undefined, []], "a removal here outlasts the lists from before it");
+    ok("a list that changes a space during its start counts at once, and the start of the old row says nothing");
+
+    held.add("again");
+    await apply(spaces, 23, "removed", "goes-on", "again");
+    assert.ok(await until(() => looks.length === 1));
+    await spaces.serial(async () => { spaces.localRemoval("again"); });
+    await spaces.serial(async () => { spaces.localAddition("again", account.ownerKey); });
+    held.delete("again");
+    await apply(spaces, 23, "removed", "goes-on", "again");
+    await begun(4);
+    looks[0]!.end(new Error("the space from before"));
+    await pause(200);
+    assert.deepEqual([starts[3]!.space, starts.length, says("again"), lines], ["again", 4, undefined, []]);
+    ok("a start from before a removal here says nothing about the space that was turned on again since");
+
+    // "goes-on" and "again" are still starting.
+    const quiet = spaces.queue.quiet(async () => spaces.queue.busy());
+    await pause(50);
+    await apply(spaces, 24, "removed", "goes-on", "again", "later");
+    await begun(5);
+    for (const start of starts.slice(2, 4)) start.end("answering");
+    assert.equal(await Promise.race([quiet, pause(200, "waits")]), "waits");
+    starts[4]!.end("answering");
+    assert.equal(await quiet, false);
+    ok("what needs every space to have started waits also for one that began meanwhile");
+
+    const names = ["keeps-a", "keeps-b", "keeps-c", "keeps-d"], wanted = ["removed", "goes-on", "again", "later"];
+    await apply(spaces, 25, ...wanted, ...names.slice(0, 1));
+    await begun(6);
+    const bounded = spaces.queue.quiet(async () => spaces.queue.busy());
+    for (let i = 1; i < names.length; i++) {
+      await pause(50);
+      await apply(spaces, 25 + i, ...wanted, ...names.slice(0, i + 1));
+      await begun(6 + i);
+      starts[4 + i]!.end("answering");
+    }
+    assert.equal(await Promise.race([bounded, pause(5_000, "waits")]), true, "it goes on although a space is still starting");
+    starts[8]!.end("answering");
+    await spaces.settled();
+    ok("spaces that keep starting don't hold that up for ever");
   }
 
   real = createHostedManagers(home);
