@@ -1,5 +1,25 @@
 # @cotal-ai/workspace
 
+## 0.239.0
+
+### Minor Changes
+
+- 013ec99: Put a managed agent to sleep and wake it again without ending its lifecycle. The commands use the same target and authority as `stop`. Sleep checks when a user-auth agent's credential will expire before it stops the process.
+
+### Patch Changes
+
+- 013ec99: A stopped agent can be started again in the same conversation without restarting the computer. Each run of an agent gets a systemd scope on Linux, a launchd job on macOS or a job object on Windows of its own. Before the agent starts again, the Manager ends what earlier runs left there and checks that nothing is left. If it cannot check, the agent stays stopped and the refusal says what is missing. Work handed to another service on the computer may still be running.
+- 013ec99: Workspace can start macOS agent work in an isolated launchd job and verify that its descendants have ended before reuse of the conversation.
+- 013ec99: A supported managed agent keeps its identity and conversation after an unexpected stop. An explicit restart reopens the saved conversation without replaying interrupted workflow turns.
+- 9d0fc8d: When an agent file names a skill package in a version that the library doesn't have, the refusal now also says what to do: leave the version out to use the newest one. The docs say that an update replaces Cotal's own packages, so an exact older version stops working for new agents.
+- b5d5e5d: Cotal can now sign in and connect to a space on a line where connecting takes more than 250 ms and IPv6 doesn't work. Node tried each address of a host for 250 ms only, so every request ended in "fetch failed" and every connection in "could not open a websocket" within about half a second. The same happened on a fast line when the computer was too busy to answer in that time. Each address now has one second, or less in a check that has only a few seconds in all. A limit other than 250 ms, set with `--network-family-autoselection-attempt-timeout`, takes the place of that second.
+- 013ec99: Add Windows work closure primitives that can stop an agent run and verify that its local child processes ended. The launcher admits the command only after a flushed run record exists, and a separate keeper retains the Windows job for recovery.
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [b5d5e5d]
+  - @cotal-ai/core@0.239.0
+  - @cotal-ai/owner-session@0.239.0
+
 ## 0.238.0
 
 ### Patch Changes
