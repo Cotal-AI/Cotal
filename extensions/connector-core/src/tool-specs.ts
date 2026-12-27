@@ -981,7 +981,7 @@ export function cotalToolSpecs(
       name: "cotal_leave",
       title: "Cotal: leave a channel",
       description:
-        "Leave a channel, so that its posts no longer reach you. You stay reachable by DM and anycast. Posts already waiting from it stop entering your turns and stay readable with cotal_inbox; a mention of you still does.",
+        "Leave a channel or family you joined. A post there can still reach you when it mentions you or when another family you follow covers the channel. You stay reachable by DM and anycast. Posts already waiting from it stop entering your turns and stay readable with cotal_inbox; a mention of you still does.",
       schema: {
         channel: z.string().describe("The channel or family to leave."),
       },

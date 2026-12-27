@@ -71,7 +71,8 @@ export const CHANNEL_GUIDANCE =
   "wakes an idle agent unless it set dnd or focus or made the channel quiet. A mention wakes the " +
   "agent even in dnd, so a mention in an acknowledgement or sign-off can start a wake-up loop. " +
   "A cotal_anycast request waits " +
-  "until an agent that holds the role takes it. cotal_leave stops a channel's posts for you. " +
+  "until an agent that holds the role takes it. cotal_leave leaves a channel or family you joined; a post " +
+  "there can still reach you when it mentions you or when another family you follow covers the channel. " +
   "A channel's purpose is its registry note (cotal_channel_info); cotal_channels lists them and " +
   "cotal_join adds one within your read allowance. To follow every channel under a prefix, join a " +
   "family such as team.>: posts on its durable channels are kept for you while you are away, from the " +

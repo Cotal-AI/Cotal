@@ -15,7 +15,6 @@ import {
   GATEWAY_TOOLS,
   MESH_FIRST_STEER,
   ORIENTATION_BOOTSTRAP,
-  REPLY_ETIQUETTE,
   REPLY_GUIDANCE,
   TOOL_STEER,
   WORKFLOW_STEER,
@@ -134,7 +133,9 @@ cell("no harness is told to prefer peers, leave channels or stay silent", () => 
 });
 
 cell("every harness says what a reply costs", () => {
-  for (const [h, text] of all) assert.ok(text.includes(REPLY_ETIQUETTE), h);
+  for (const [h, text] of all)
+    for (const fact of ["Every message can wake its receiver.", "a message that needs no answer can stay unanswered", "can keep waking each other"])
+      assert.ok(text.includes(fact), `${h}: ${fact}`);
 });
 
 cell("the feedback paragraph follows the key: keyless names the public intake, keyed does not", () => {
