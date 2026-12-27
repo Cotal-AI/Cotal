@@ -1395,16 +1395,14 @@ export class SeatStart {
       let error = goneAppCopy(harness.appCopy) + rejectionText(e);
       if (buildingLaunch && agent === "hermes" && reopenSession !== undefined)
         error += ` (if the saved conversation is missing, remove ${join(this.config.workspaceRoot, ".cotal", "continuity", `${name}.json`)} to start a new session)`;
-      const rolledBack = launched ?? provisioned;
-      if (rolledBack) console.error(`! ${name}: the start failed after it was accepted and is rolled back (lifecycle ${rolledBack.lifecycleUid}): ${error}`);
+      if (launched) console.error(`! ${name}: the start failed after its process was launched and is rolled back (lifecycle ${launched.lifecycleUid}): ${error}`);
       try {
         if (e instanceof EpEnvelopeError)
           return controlReplyFromThrown(e, error);
       } catch { /* not a readable envelope */ }
       return { ok: false, error };
     } finally {
-      // The static terminal below reaps a process that its runtime can name. Nothing else knows any other one.
-      if (launched && !(launched.handle.reference && this.auth && !this.userMode)) await endFailedStart(name, launched, this.deps.awaitHandleExit);
+      if (launched) await endFailedStart(name, launched, this.deps.awaitHandleExit);
       this.namesCapacity.release(name);
       if (unplaced) this.seatCustody.dropSeatRecord(unplaced);
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });

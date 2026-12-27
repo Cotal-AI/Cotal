@@ -7,7 +7,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSpaceAuth, DEV_OWNER, principalKey, registry, type AgentHandle, type Connector, type LifecycleKvEntry, type LifecycleStateTransport } from "@cotal-ai/core";
+import { createSpaceAuth, DEV_OWNER, principalKey, registry, type AgentHandle, type Connector, type LifecycleKvEntry, type LifecycleStateTransport, type RuntimeReference } from "@cotal-ai/core";
 import { createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
 import { readStaticSlot } from "../src/static-lifecycle.js";
@@ -33,8 +33,11 @@ class Rows {
   };
 }
 
-/** What happens to one attempt to take the slot. `lost`: it is written and its answer does not arrive. */
-type Attempt = "answered" | "unanswered" | "lost" | "taken";
+/** What happens to one attempt to take the slot. `lost`: it is written and its answer does not arrive. `active`: the slot
+ *  reads active before it. `other`: the slot reads active for another process, and no answer arrives. */
+type Attempt = "answered" | "unanswered" | "lost" | "taken" | "active" | "other";
+/** `named`: the process has a reference, as a tmux pane has. `held`: its reference is reserved before the launch, and the runtime ends a process by it. */
+type Terminal = "plain" | "named" | "held";
 
 class TestManager extends Manager {
   /** What was done, in order. */
@@ -47,12 +50,13 @@ class TestManager extends Manager {
   handle?: AgentHandle;
   private executions = 0;
 
-  constructor(readonly attempts: Attempt[], readonly ends = true) {
+  constructor(readonly attempts: Attempt[], readonly ends = true, readonly terminal: Terminal = "plain") {
     super({ space, servers: "nats://127.0.0.1:1", runtime: "pty", workspaceRoot: root, preserveStopTimeoutMs: 200 });
     this.managerInstanceId = "b".repeat(26);
     this.staticLifecycleEvict = async (principal) => { this.did.push("evicted"); return { principal, kicked: 0, remaining: 0, verifiedGone: true, scanComplete: true }; };
     Object.assign(this, {
-      runtime: { kind: "pty", spawn: (name: string) => this.launch(name) },
+      runtime: { kind: "pty", spawn: (name: string, _spec: unknown, _cwd: string, reserved?: RuntimeReference) => this.launch(name, reserved ?? (terminal === "named" ? { kind: "pty", id: "pane" } : undefined)),
+        ...(terminal === "held" ? { reserve: () => ({ kind: "pty", id: "seat" }), reap: async () => { this.did.push("reaped"); return { kind: "exited" }; } } : {}) },
       ep: { ref: () => ({ id: "manager" }), on: () => {}, off: () => {}, waitForPresenceSnapshot: async () => {},
         getRoster: () => [...this.agents.values()].map((agent) => ({ card: { id: principalKey(DEV_OWNER, agent.id).key, name: agent.name }, status: "idle", lifecycleUid: agent.lifecycleUid })) },
       withIssuer: async (run: (issuer: unknown) => unknown) => run({ store: { retireSource: async () => 0 } }),
@@ -63,9 +67,10 @@ class TestManager extends Manager {
         const attempt = this.executions++ === 0 ? undefined : this.attempts.shift();
         if (attempt) this.did.push(`slot ${attempt}`);
         if (attempt === "unanswered") throw new Error("CONNECTION_TIMEOUT");
-        if (attempt === "taken") {
+        if (attempt === "taken" || attempt === "active" || attempt === "other") {
           const { row, revision } = (await readStaticSlot(this.store, DEV_OWNER, "worker"))!;
-          await this.records.put(`mgrslot.${DEV_OWNER}.worker`, { ...row, phase: "terminalizing" }, revision);
+          await this.records.put(`mgrslot.${DEV_OWNER}.worker`, { ...row, phase: attempt === "taken" ? "terminalizing" : "active", ...(attempt === "other" ? { runtime: { kind: "pty", id: "another" } } : {}) }, revision);
+          if (attempt === "other") throw new Error("CONNECTION_CLOSED");
         }
         const answer = await run(this.store);
         if (attempt === "lost") throw new Error("CONNECTION_CLOSED");
@@ -74,10 +79,10 @@ class TestManager extends Manager {
     });
   }
 
-  private launch(name: string): AgentHandle {
+  private launch(name: string, reference?: RuntimeReference): AgentHandle {
     let running = true;
     this.did.push("launched");
-    return this.handle = { name, kind: "pty", status: () => running ? "running" : "exited", interrupt: () => {}, attach: () => { throw new Error("not attachable"); },
+    return this.handle = { name, kind: "pty", ...(reference ? { reference } : {}), status: () => running ? "running" : "exited", interrupt: () => {}, attach: () => { throw new Error("not attachable"); },
       stop: (options) => { this.did.push(`stopped ${options?.graceful === false ? "at once" : "politely"}`); if (this.ends) running = false; },
       waitForExit: async () => { if (running) await new Promise(() => {}); this.did.push("ended"); } };
   }
@@ -101,7 +106,7 @@ class TestManager extends Manager {
   }
 }
 
-const reason = (said: string[], text: string) => said.filter((line) => line.includes("worker: the start failed after it was accepted") && line.includes(text)).length === 1;
+const reason = (said: string[], text: string) => said.filter((line) => line.includes("worker: the start failed after its process was launched") && line.includes(text)).length === 1;
 try {
   for (const [title, first] of [["does not answer", "unanswered"], ["loses its answer", "lost"]] as const) {
     const manager = new TestManager([first, "answered"]), result = await manager.run("static");
@@ -118,6 +123,16 @@ try {
     const manager = new TestManager(["taken", "answered"]), result = await manager.run("static");
     check("a slot that is not this start's is not asked for again, and the process ends", !result.ok && !!result.error?.includes("refusing to take the slot") && manager.did.slice(0, 4).join() === "launched,slot taken,stopped at once,ended"
       && reason(result.said, "refusing to take the slot"), { ...result, did: manager.did });
+  }
+  for (const [title, terminal] of [["that has a reference", "named"], ["that its runtime can end by reference", "held"]] as const) {
+    const manager = new TestManager(["unanswered", "unanswered", "answered"], true, terminal), result = await manager.run("static"), did = manager.did.filter((step) => step !== "answered");
+    check(`a process ${title} ends before the lifecycle is retired too`, !result.ok && result.phase === "retired" && did.slice(0, 6).join() === "launched,slot unanswered,slot unanswered,stopped at once,ended,slot answered", { ...result, did: manager.did });
+    const away = new TestManager(["unanswered", "unanswered", "unanswered"], true, terminal), left = await away.run("static");
+    check("and also while the broker stays away", !left.ok && left.phase === "provisioning" && away.handle?.status() === "exited" && !left.listed, { ...left, did: away.did });
+  }
+  for (const [title, attempts] of [["reads active before the start asks", ["active"]], ["is active for another process when it is read again", ["other", "answered"]]] as const) {
+    const manager = new TestManager([...attempts, "answered"], true, "named"), result = await manager.run("static");
+    check(`a slot that ${title} is refused, and the process ends`, !result.ok && !!result.error?.includes("refusing to take the slot") && manager.handle?.status() === "exited" && !result.listed, { ...result, did: manager.did });
   }
   {
     const manager = new TestManager([]), result = await manager.run("open", true);

@@ -342,16 +342,17 @@ class StaticSlotRefused extends Error {}
 
 /** Give the slot of a launched agent to its lifecycle (`provisioning` to `active`). `run` runs one attempt over a
  *  connection of its own. An attempt that ended without an answer may have been written, so one more reads the slot again,
- *  and a slot that is active at this lifecycle is taken. */
+ *  and a slot that is active at this lifecycle and names this runtime is that write. */
 export async function takeStaticSlot(
   run: (take: (t: LifecycleStateTransport) => Promise<void>) => Promise<void>,
   alias: string,
   lifecycleUid: string,
   runtime: RuntimeReference | undefined,
 ): Promise<void> {
+  let asked = false;
   const take = async (t: LifecycleStateTransport): Promise<void> => {
-    const slot = await readStaticSlot(t, DEV_OWNER, alias);
-    if (slot?.row.lifecycleUid === lifecycleUid && slot.row.phase === "active") return;
+    const slot = await readStaticSlot(t, DEV_OWNER, alias), held = slot?.row.runtime;
+    if (asked && slot?.row.lifecycleUid === lifecycleUid && slot.row.phase === "active" && held?.kind === runtime?.kind && held?.id === runtime?.id) return;
     if (slot === undefined || slot.row.lifecycleUid !== lifecycleUid || slot.row.phase !== "provisioning")
       throw new StaticSlotRefused(`the static slot for "${alias}" is ${slot === undefined ? "absent" : `${slot.row.phase} at uid ${slot.row.lifecycleUid}`}, not this spawn's provisioning intent; refusing to take the slot`);
     // The custody reference rides the SAME CAS as activation: a crash after this write leaves
@@ -362,6 +363,7 @@ export async function takeStaticSlot(
     await run(take);
   } catch (e) {
     if (e instanceof StaticSlotRefused) throw e;
+    asked = true;
     console.error(`! ${alias}: the broker did not confirm its slot, which is tried once more (lifecycle ${lifecycleUid}): ${rejectionText(e)}`);
     await run(take);
   }
