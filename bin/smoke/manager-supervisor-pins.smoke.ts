@@ -22,7 +22,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { tryServiceAdmission } from "../daemon/agent-app-admission.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { launchPinned as launchWith } from "../daemon/manager-supervisor.js";
-import { acquireManagerAdmission } from "../daemon/manager-admission.js";
+import { acquireManagerAdmission, managerAdmissionFree } from "../daemon/manager-admission.js";
 
 const { check: cell, finish } = createSuite();
 
@@ -165,13 +165,19 @@ const unpinned = (r: PinResult | undefined, pattern: RegExp) => r !== undefined 
     const then = await launchWith(Promise.resolve([]), admit, async () => ++launched);
     cell("L3 no start launches while a change of the service has the admission, and one does afterwards", changing !== undefined && during === undefined && then === 1 && change(), { during, then });
 
+    const one = admit(), other = admit();
+    one?.(); one?.();
+    const kept = !change() && managerAdmissionFree(home, home);
+    other?.();
+    cell("L4 a start that says twice that it is over leaves the admission to the one beside it", one !== undefined && other !== undefined && kept && change(), { kept });
+
     if (process.platform === "linux") {
       const first = admit(), restart = acquireLock(join(paths.state, "service-repair.lock"), { label: "service-restart" }), joined = admit();
       restart.release();
       const later = admit();
       first?.();
       later?.();
-      cell("L4 a restart of the service keeps out a start that would join one that still runs", first !== undefined && joined === undefined && later !== undefined && change(), { joined, later });
+      cell("L5 a restart of the service keeps out a start that would join one that still runs", first !== undefined && joined === undefined && later !== undefined && change(), { joined, later });
     }
   } finally { rmSync(home, { recursive: true, force: true }); }
 }

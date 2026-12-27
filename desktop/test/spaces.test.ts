@@ -314,7 +314,25 @@ test("why an agent host didn't start is said in its own words, without those of 
   const waited = refused("LIFECYCLE_BLOCKED", { message: "The agent host needs a newer version of Cotal. The background service cotal-daemon-1 answered. Setup could not confirm an answering Manager for launch on this computer.", native: { code: "REFUSED" } });
   it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, state: "refused", reason: "The agent host needs a newer version of Cotal." })] }); return waited; };
   await it.app.spaces.add(row(it, "launch"));
-  assert.deepEqual([it.state("space:launch"), (it.app.operations.of("space:launch")?.error as Error | undefined)?.message], ["failed", "The agent host needs a newer version of Cotal."]);
+  const said = () => [it.state("space:launch"), (it.app.operations.of("space:launch")?.error as Error | undefined)?.message];
+  assert.deepEqual(said(), ["failed", "The agent host needs a newer version of Cotal."]);
+  it.replies.setup = refused("DEPENDENCY_UNAVAILABLE", { message: "The space gave an answer that Cotal can't use.", native: { code: "REFUSED" } });
+  await it.app.spaces.add(row(it, "launch"));
+  assert.deepEqual(said(), ["failed", "The space gave an answer that Cotal can't use."], "the space refused before any start, so the agent host's reason is from before");
+});
+
+test("an answer that is lost or a refusal is no failure where the service says that the space is connected or goes on", async context => {
+  const it = await open(context), { spaces } = it.app;
+  const stands = (more: Record<string, unknown>) => working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, ...more })] });
+  it.replies.setup = () => { it.status = stands({}); return refused("OPERATION_UNKNOWN", { message: "No answer." }); };
+  await spaces.add(row(it, "launch"));
+  assert.deepEqual([it.state("space:launch"), row(it, "launch").word, spaces.get().attempts, spaces.added], [undefined, "Working", {}, "launch"]);
+  for (const [word, more] of [["Working", {}], ["Reconnecting", { state: "restarting", nextTryAt: new Date(NOW + 2_000).toISOString() }]] as const) {
+    await it.say(stands({ state: "stopped" }));
+    it.replies["manager-start"] = () => { it.status = stands(more); return { space: "launch", state: "refused", reason: "The agent host needs a newer version of Cotal." }; };
+    await spaces.start(row(it, "launch"));
+    assert.deepEqual([it.state("space:launch"), row(it, "launch").word], [undefined, word]);
+  }
 });
 
 test("that a space didn't connect is not said any more once it has, and that it wasn't turned off is", async context => {

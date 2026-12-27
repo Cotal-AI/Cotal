@@ -90,13 +90,18 @@ export function acquireManagerAdmission(home: string, daemonHome?: string): (() 
   const hold = own ?? { starts: 0, release };
   hold.starts++;
   held.set(paths.state, hold);
+  let over = false;
   return () => {
+    // A start gives back only its own share, however often it says that it is over.
+    if (over) return;
+    over = true;
     if (--hold.starts) return;
     held.delete(paths.state);
     release();
   };
 }
 
+/** Whether a start would be admitted now, also beside the starts of this process that run. It is not free while a change of the service holds it. */
 export function managerAdmissionFree(home: string, daemonHome?: string): boolean {
   const release = acquireManagerAdmission(home, daemonHome);
   release?.();

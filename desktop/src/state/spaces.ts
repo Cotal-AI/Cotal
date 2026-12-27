@@ -285,15 +285,19 @@ export class Spaces extends Store<SpacesState> {
       } catch (error) {
         if (signal.aborted && !leftNothingOn(error) && (on.sent || uncertain(error))) return await this.cancelled(row, target);
         const read = await this.service.read();
-        if (uncertain(error)) this.unseen("add", row, target);
-        else {
+        if (uncertain(error)) {
+          this.unseen("add", row, target);
+          // The service says already that the space is connected.
+          if (read && !this.get().attempts[space]) return;
+        } else {
           // It is on here, and its row says that it goes on by itself, or why it can't run and has the button for that. So nothing says it a
           // second time. A status from before proves none of that.
           const now = read ? this.stands(space) : undefined;
           if (now?.group === "using" && matches(this.target(now), target)) {
             if (now.word !== "Needs you" || helps(now)) return;
+            // Setup words this refusal for a terminal. Its others say themselves what is wrong, and the agent host's reason can be an older one.
             const { reason } = managerOf(this.service.get().status, space) ?? {};
-            if (error instanceof DaemonRefusal && HOST_STATES.includes(error.native ?? "") && typeof reason === "string" && reason) throw new DaemonRefusal("OPERATION_FAILED", reason);
+            if (error instanceof DaemonRefusal && error.code === "LIFECYCLE_BLOCKED" && HOST_STATES.includes(error.native ?? "") && typeof reason === "string" && reason) throw new DaemonRefusal("OPERATION_FAILED", reason);
           }
         }
         throw error;
@@ -449,10 +453,11 @@ export class Spaces extends Store<SpacesState> {
       const { state, reason, startupFailure } = await Promise.race([answer, seen()]);
       const status = await this.service.read() ? this.service.get().status : undefined;
       if (runs({ state })) return;
-      // As the service sees it now, without what runs in this window: it was turned off meanwhile or is on its way out, or the row has a button
-      // of its own, as for most of what can be missing. What an earlier status said doesn't hide why it didn't start.
+      // As the service sees it now, without what runs in this window: it was turned off meanwhile or is on its way out, it is connected or goes on
+      // by itself, or the row has a button of its own, as for most of what can be missing. What an earlier status said doesn't hide why it didn't
+      // start.
       const now = status && this.stands(space);
-      if (status && now?.group !== "using" || now && helps(now)) return;
+      if (status && now?.group !== "using" || now && (now.word !== "Needs you" || helps(now))) return;
       throw startupFailure === "sign-in-required" ? new DaemonRefusal("NOT_SIGNED_IN", "This computer is not signed in.") : new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? reason : "");
     });
   }
