@@ -55,8 +55,9 @@ export class Accounts extends Store<AccountsState> {
         throw new DaemonRefusal(reason === "unreachable" ? "SIGN_IN_UNREACHABLE" : reason.toUpperCase().replaceAll("-", "_"), String(result.message ?? "Sign-in was not completed."));
       }
       update({ line: "Reading your spaces…", way: "leave" });
-      await this.spaces.load(true);
+      // The service names the account first, so that the list counts as its own.
       await this.service.read();
+      await this.spaces.load(true);
       const kept = keptCredentialsNotice(result);
       if (kept) this.app.tell(kept);
       return true;

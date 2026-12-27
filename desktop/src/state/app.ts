@@ -4,12 +4,12 @@ import { Bridge, uncertain } from "../lib/bridge";
 import type { Native } from "../lib/native";
 import { Operations, type Page } from "../lib/operations";
 import { Store } from "../lib/store";
-import { approvalUrl, canonicalProvider, COTAL_CLOUD_IDP, hasDashboard, holdsSignIn, hostOf, isCotalCloudIdp, machinesUrl, onboardingLink, sameProvider, type ComputerAccount } from "../model";
+import { approvalUrl, canonicalProvider, COTAL_CLOUD_IDP, hasDashboard, holdsSignIn, hostOf, isCotalCloudIdp, machinesUrl, onboardingLink, sameProvider } from "../model";
 import type { ServiceAction } from "../service-manage";
 import { accountsOf, refusedConnectors, type Status } from "../space-rows";
 import { releaseUrl, serviceInstall, serviceUpdates } from "../updates";
 import { updateView, type UpdateStep, type UpdateView } from "../updates-view";
-import { accountKey, Accounts } from "./accounts";
+import { Accounts } from "./accounts";
 import { Agents } from "./agents";
 import { Approvals } from "./approvals";
 import { Apps } from "./apps";
@@ -73,8 +73,7 @@ export class App implements Context {
   private askedAbout: Status | "none" | undefined;
   private failedService: unknown;
   private lookedOnce = false;
-  /** The accounts that were asked for their spaces and could answer. Unset before the first time. */
-  private askedForSpaces: readonly string[] | undefined;
+  private askedForSpaces = false;
   /** What the service last said runs here. */
   private listed: string | undefined;
   /** The accounts, spaces and agent hosts that the service last named. */
@@ -106,7 +105,7 @@ export class App implements Context {
     const draw = () => this.home.refresh(this.operations.busy("spaces"));
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
     this.service.subscribe(() => { this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); this.askForSpaces(); this.readPresence(); this.countAgents(); });
-    this.operations.subscribe(() => this.lookIntoTrouble());
+    this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });
     // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts while it does.
     let busy = "";
     this.operations.subscribe(() => {
@@ -369,18 +368,12 @@ export class App implements Context {
     if (relocated) void this.continueSetup(relocated);
   }
 
-  /** The accounts are asked for their spaces once the service first answers, which may be long after the window opened, and again once it
-   *  reaches an account that couldn't answer then: one somebody signed in to in a terminal, or one whose host is back. */
+  /** The accounts are asked for their spaces once the service first answers, which may be long after the window opened, and again when it
+   *  reaches one that owes its list. */
   private askForSpaces(): void {
-    const { phase, status } = this.service.get(), before = this.askedForSpaces;
-    if (!this.window.get().started || phase !== "ready") return;
-    const signedIn = accountsOf(status).filter(holdsSignIn), reached = signedIn.filter(({ hostSupport, cloud }) => hostSupport !== "unknown" && !cloud);
-    const name = ({ idpUrl, sub }: ComputerAccount) => JSON.stringify([idpUrl, sub]), added = reached.filter(account => !before?.includes(name(account)));
-    // A list that an account didn't give is asked for once more when its host is back. One that it gave stays good through a short gap.
-    const counts = (this.spaces.get().heard === false ? reached : signedIn).map(name);
-    this.askedForSpaces = [...(before ?? []).filter(asked => counts.includes(asked)), ...added.map(name)];
-    // A sign-in in this window reads the list itself.
-    if (!before || added.some(({ idpUrl }) => !this.operations.busy(accountKey(idpUrl!)))) void this.spaces.load(true);
+    if (!this.window.get().started || this.service.get().phase !== "ready" || this.askedForSpaces && !this.spaces.owed()) return;
+    this.askedForSpaces = true;
+    void this.spaces.load(true);
   }
 
   private async continueSetup(space: string): Promise<void> {
