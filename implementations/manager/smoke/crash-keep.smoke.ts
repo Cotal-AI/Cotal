@@ -24,6 +24,8 @@ import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 
+// A run may start inside a managed agent, whose connection must not reach the fixtures.
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 const connector = "crash-fixture";
 // Some service managers start a job without this. The user's own systemd answers all the same, and two cells need its address.
 if (process.platform === "linux") process.env.XDG_RUNTIME_DIR ??= `/run/user/${process.getuid!()}`;
@@ -41,7 +43,7 @@ const helperProgram = `
     const { spawnSync } = require("node:child_process");
     const moved = spawnSync("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
       "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", process.argv[1], "", "1", String(process.pid)],
-      { encoding: "utf8", env: { ...process.env, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? "/run/user/" + process.getuid() } });
+      { encoding: "utf8", env: { PATH: process.env.PATH, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? "/run/user/" + process.getuid() } });
     if (moved.status !== 0) { console.error("helper not moved: " + (moved.error?.message ?? moved.stderr).trim()); process.exit(1); }
   }
   if (process.argv[2]) {

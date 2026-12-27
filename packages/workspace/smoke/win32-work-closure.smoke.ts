@@ -51,6 +51,8 @@ function reference(root: string) {
 }
 const files = (ref: { root: string; id: string }) => join(ref.root, "work-closure", ref.id);
 const read = (file: string): Record<string, unknown> => JSON.parse(readFileSync(file, "utf8"));
+// A run may start inside a managed agent, whose connection must not reach the fixtures.
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 const env = { ...process.env, WORK_TEST_MARK: 'value with "quotes"', NODE_OPTIONS: "--no-warnings" };
 
 function pin(pid: number): void {
