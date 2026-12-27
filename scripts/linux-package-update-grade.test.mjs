@@ -871,7 +871,7 @@ test('a frame in a packed file is named by the module it came from', async () =>
   const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
-  const root = mkdtempSync(join(tmpdir(), 'packed frames '));
+  const root = mkdtempSync(join(tmpdir(), 'packed frames (x86) '));
   try {
     const core = join(root, 'node_modules/@cotal-ai/core/dist'), nats = join(root, 'node_modules/@nats-io/nats-core/lib/esm');
     mkdirSync(core, { recursive: true }); mkdirSync(nats, { recursive: true });
@@ -882,6 +882,7 @@ test('a frame in a packed file is named by the module it came from', async () =>
     assert.deepEqual(at(join(core, 'packed-A1B2.js'), 5), { pkg: 'core', file: 'subjects.js', line: 5, packed: true });
     assert.deepEqual(at(join(core, 'packed-A1B2.js'), 7), { pkg: 'core', file: 'endpoint-presence.js', line: 7, packed: true });
     assert.deepEqual(seatCrashFrame(`E\n    at ${join(nats, 'mod.js')}:2:1`), { pkg: 'nats-core', file: 'nats.js', line: 2, packed: true });
+    assert.deepEqual(seatCrashFrame(`E\n    at async Endpoint.start (${join(nats, 'mod.js')}:4:1)`), { pkg: 'nats-core', file: 'request.js', line: 4, packed: true });
     assert.deepEqual(at(join(core, 'packed-A1B2.js'), 1), { pkg: 'core', file: 'packed-A1B2.js', line: 1 }, 'above the first module there is no name');
     const crash = frame => seatFaults(seatRecord({ crash: { origin: 'uncaughtException', name: 'Error', frame } })).crash;
     assert.deepEqual([at(join(core, 'packed-A1B2.js'), 7), at(join(core, 'index.js'), 3), at(join(core, 'packed-A1B2.js'), 1)].map(frame => crash(frame).split(' / at ')[1]),

@@ -221,13 +221,14 @@ const framePlaces = [['core', /[\\/](?:packages[\\/]core|@cotal-ai[\\/]core)[\\/
 /**
  * The first stack frame inside core or an @nats-io package, as { pkg, file, line }, or null. The message line is never read.
  * The app's packages have many modules in one file, each below a line with its name. There `file` is that module, `line` stays
- * the one in the packed file, and `packed` says so.
+ * the one in the packed file, and `packed` says so. The packed file is read as it is now, so the name counts only for a program whose
+ * files were not replaced since it started.
  * Self-contained, with its places as an argument, so the stand-in seat runs this same function on its own stack.
  */
 export function seatCrashFrame(stack, places = framePlaces) {
   if (typeof stack !== 'string') return null;
   const packedModule = (row, line) => {
-    const [, opened] = /((?:file:\/\/)?(?:[A-Za-z]:)?[\\/][^()]*):\d+:\d+\)?$/.exec(row) ?? [];
+    const [, opened] = /(?:^at (?:async )?| \()((?:file:\/\/|[A-Za-z]:[\\/]|[\\/]).*):\d+:\d+\)?$/.exec(row) ?? [];
     try {
       const above = process.getBuiltinModule('node:fs').readFileSync(opened.startsWith('file:') ? new URL(opened) : opened, 'utf8').split('\n').slice(0, line);
       return above.reverse().map(text => /^\/\/ (?:\S*\/)?(?:dist|lib)\/(?:esm\/)?(\S+\.js)$/.exec(text)?.[1]).find(Boolean);
