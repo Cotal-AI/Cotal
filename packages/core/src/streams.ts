@@ -1290,7 +1290,8 @@ export async function clearChannel(opts: {
     if (labels === "lost")
       throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, undefined,
         "History and any saved channel metadata were removed. The display labels could not be read because the broker reports lost messages in the label store, and they were not cleared.", undefined, "lost");
-    const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
+    // Without an Auth service, no label edits can be admitted during the purge.
+    const existingOnly = purged === 0 && !removed && (opts.absentFromDiscovery === true || !servicePurge);
     if (checkChat && (labels === "writable" || (labels === "cleared" && !existingOnly && servicePurge))) {
       await confirmChatRoute().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
     }
@@ -1306,8 +1307,8 @@ export async function clearChannel(opts: {
     if (labels === "absent") return { channel: opts.channel, purged, removed, displayLabels: "not-present" };
     const displayLabels = await (async () => {
       const store = await openDisplayLabelBucket(labelConn, opts.space, false);
-      await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
-      return existingOnly ? "checked" as const : "cleared" as const;
+      const wrote = await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
+      return wrote ? "cleared" as const : "checked" as const;
     })().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
     return { channel: opts.channel, purged, removed, displayLabels };
   } finally {

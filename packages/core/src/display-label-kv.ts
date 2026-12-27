@@ -144,20 +144,20 @@ export async function inspectDisplayLabelPurge(store: Store, space: string, chan
 
 /** Record an empty generation even if a known channel has never carried labels. */
 export async function clearDisplayLabels(store: Store, space: string, channel: string, existingOnly: boolean,
-  principal?: Extract<DisplayLabelRecord["audit"], { operation: "purge" }>["principal"], beforeWrite?: () => Promise<void>): Promise<void> {
+  principal?: Extract<DisplayLabelRecord["audit"], { operation: "purge" }>["principal"], beforeWrite?: () => Promise<void>): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const before = await inspectDisplayLabelPurge(store, space, channel).catch(error => {
       if (error instanceof EpEnvelopeError) throw error;
       throw new EpEnvelopeError("failed-precondition", (error as Error).message, undefined, "not-executed");
     });
-    if (existingOnly && before.revision === 0) return;
+    if (existingOnly && before.revision === 0) return false;
     const version = before.version + 1;
     await beforeWrite?.();
     const outcome = await writeDisplayLabels(store, {
       kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, generation: version, labels: [],
       audit: { operation: "purge", ...(principal && { principal }) },
     }, before.revision);
-    if (outcome === "stored") return;
+    if (outcome === "stored") return true;
     if (outcome === "unknown") throw new EpEnvelopeError("unavailable", "Display label clearing could not be confirmed.", undefined, "unknown");
     if (outcome !== "conflict") throw new EpEnvelopeError("resource-exhausted", "The display label fence would exceed the broker limit.", undefined, "not-executed");
   }
