@@ -180,7 +180,6 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
   const bound = probe.timeoutMs ?? DAEMON_GENERATION_WAIT_MS;
   const seconds = Math.round(bound / 1000);
   const waitLine = daemonWaitLine(version, seconds, !expectedSpaces);
-  if (!probe.quiet) console.log(waitLine);
   const progress = convergenceProgress(version, bound);
   const remaining = progress.remaining;
   let waiting = "the recorded daemon has not answered";
@@ -190,7 +189,9 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
   let nextBrokerProbe = 0;
   let restartRequested = false;
   const required = new Set(expectedSpaces);
+  // It looks at the service first, so a service that was running when the line comes out is never started by this update.
   const lifecycle = await probe.lifecycle?.(paths, remaining, progress.advance);
+  if (!probe.quiet) console.log(waitLine);
   try {
   for (;;) {
     const left = remaining();

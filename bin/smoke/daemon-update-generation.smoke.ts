@@ -650,21 +650,27 @@ for (const self of [true, false]) {
   }
 }
 
-// Platform lifecycle observation shares the existing wait deadline and always releases its pin.
+// Platform lifecycle observation shares the existing wait deadline and always releases its pin. It looks at the service before the wait line
+// comes out, so a service that stops right after that line isn't taken for one that never ran.
 for (const fail of [false, true]) {
-  const order: string[] = [];
+  const order: string[] = [], prior = console.log;
+  console.log = (line?: unknown) => { if (String(line).startsWith("machine daemon: waiting")) order.push("line"); };
   const waiting = waitForInstalledDaemonGeneration("2.0.0", {
     installed: () => true, timeoutMs: 1000,
     lifecycle: async (paths, remaining) => {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      order.push("look");
       assert.ok(paths.socket);
       assert.ok(remaining() > 0 && remaining() <= 1000);
       return { async poll(remaining) { order.push("poll"); assert.ok(remaining > 0 && remaining <= 1000); if (fail) throw new Error("native lifecycle refused"); }, close() { order.push("close"); } };
     },
     query: (async () => { order.push("query"); return status("2.0.0"); }) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
   });
-  if (fail) await assert.rejects(waiting, /native lifecycle refused/);
-  else await waiting;
-  assert.deepEqual(order, fail ? ["poll", "close"] : ["poll", "query", "close"]);
+  try {
+    if (fail) await assert.rejects(waiting, /native lifecycle refused/);
+    else await waiting;
+  } finally { console.log = prior; }
+  assert.deepEqual(order, fail ? ["look", "line", "poll", "close"] : ["look", "line", "poll", "query", "close"]);
 }
 
 {
