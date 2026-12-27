@@ -63,7 +63,8 @@ for (const name of ["`./${which}.js`", '"./" + which + ".js"', "`./${which}-work
   '"./" + which + "%2Dworker.js"', '"./said-" + (which ? "twice.js" : "later.js")', '`./said-${which || "twice.js"}`',
   '`./${which}-agents/run.js`', `'export const open = (which) => import("./" + which + ".js")'`,
   '`./${which === ".js"}`', 'which + "index.js"', 'which += "index.js"', 'which.endsWith(`${which}index.js`)', '`${which}${which ? "one.js" : "two.js"}`',
-  'which.endsWith(".js", which + "index.js")', 'String.raw`./said-twice.js`', 'tag`./${which}\\x2ejs`', 'tag`./\\x68elper.js`', 'tag`./helper\\x2ejs`', 'tag`./said-${"twice.js"}`']) test(`a module whose name is put together as ${name} stops the packing`, async context => {
+  'which.endsWith(".js", which + "index.js")', 'which.endsWith(".js", 9)', 'endsWith(".js", which)', 'which.endsWith(".js", "./", which)', `which.endsWith('import("./" + which + ".js")')`,
+  'String.raw`./said-twice.js`', 'tag`./${which}\\x2ejs`', 'tag`./\\x68elper.js`', 'tag`./helper\\x2ejs`', 'tag`./said-${"twice.js"}`']) test(`a module whose name is put together as ${name} stops the packing`, async context => {
   const { root } = runtime(context, { "dist/chosen.js": `export const open = (which) => import(${name});\n` });
   await assert.rejects(packRuntime(root, {}), /^Error: @cotal-ai\/one\/dist\/chosen\.js puts the name of a module together\./);
 });
@@ -82,10 +83,16 @@ test("the program itself, which isn't packed, has to write out its names too", a
 
 test("what doesn't put a name together is packed", async context => {
   const { root } = runtime(context, { "dist/looks.js": `export const two = /[a-z]{2}.js/; // \`\${which}.js\`
-export const inside = (folder) => [\`\${folder}/index.js\`, folder + '/' + 'index.js', './' + (folder ? 'one.js' : 'two.js'), 'a\\0index.js', folder.endsWith('.js'), folder.endsWith('.js', 9), \`\${folder ? './one.js' : './two.js'}?v=1\`];
+export const inside = (folder) => [\`\${folder}/index.js\`, folder + '/' + 'index.js', './' + (folder ? 'one.js' : 'two.js'), 'a\\0index.js', folder.endsWith('.js'), folder?.endsWith('-one.js'), \`\${folder ? './one.js' : './two.js'}?v=1\`];
 export const empty = (a, b) => a + (b ? \`\${""}\` : "x") + \`\${a}\${b || \`\${""}\`}\`;
 ` });
   await packRuntime(root, {});
+});
+
+test("a module that only a question about a name's end names stays in its place", async context => {
+  const { root, one } = runtime(context, { "dist/asks.js": 'export const asks = (address) => address.endsWith("/said-twice.js");\n' });
+  await packRuntime(root, {});
+  assert.equal(existsSync(join(one, "dist/said-twice.js")), true);
 });
 
 test("a module that only a written script imports stays in its place", async context => {

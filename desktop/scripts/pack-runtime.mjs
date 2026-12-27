@@ -14,7 +14,8 @@
  * What it refuses stops the build and names the file:
  * - A text that goes on with a name, as `index.js` does in `which + "index.js"`, `which += "index.js"` and `${which}index.js`. Where a `/`
  *   stands before it, the name is whole.
- * - A text that is only the end of a name, as `.js` or `-worker.js`. Only the plain question `name.endsWith('.js')` may hold one.
+ * - A text that is only the end of a name, as `.js` or `-worker.js`. Only the plain question `name.endsWith('.js')`, with nothing else in
+ *   its brackets, may hold one.
  * - A template with a tag whose own text shows a `.js`, with its escapes read or as it is written. The tag gets both.
  * - A module whose own name has characters that aren't found in a text, as a space.
  *
@@ -134,15 +135,19 @@ const endsFolder = (node) => ts.isParenthesizedExpression(node) ? endsFolder(nod
   : ts.isTemplateExpression(node) ? endsFolder(node.templateSpans.at(-1).literal) : isText(node) && /[\\/]$/.test(node.text);
 /** The same for `after` below. An empty text changes nothing. */
 const leaves = (node, after) => isText(node) && !node.text ? after : !endsFolder(node);
+/** `name.endsWith('.js')`, with one plain text. It only asks how a name ends. */
+const asksForEnd = (node) => ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'endsWith'
+  && node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0]);
 /** Every text of a JavaScript file but the names of what `beside` tells. It refuses a text that goes on with a name from elsewhere. */
 function textsOf(file, code) {
   const texts = [];
+  const read = (text) => { if (PUT_TOGETHER.test(plain(text))) refuse(file); texts.push(text); };
   /** `after`: something that doesn't end a folder comes right before what this gives. */
   const visit = (node, after) => {
     if (isText(node)) {
       const text = plain(node.text);
-      if (GOES_ON.test(text) && (after || /^(?!\.\.?\/)[.-]/.test(text)) || PUT_TOGETHER.test(text)) refuse(file);
-      texts.push(node.text);
+      if (GOES_ON.test(text) && (after || /^(?!\.\.?\/)[.-]/.test(text))) refuse(file);
+      read(node.text);
     } else if (ts.isTaggedTemplateExpression(node)) {
       const { head = node.template, templateSpans = [] } = node.template;
       for (const { text, rawText } of [head, ...templateSpans.map(({ literal }) => literal)]) if (/\.js\b/.test(plain(`${text} ${rawText}`))) refuse(file);
@@ -155,10 +160,7 @@ function textsOf(file, code) {
       visit(node.head, after);
       let before = leaves(node.head, after);
       for (const { expression, literal } of node.templateSpans) { visit(expression, before); visit(literal, true); before = leaves(literal, true); }
-    // It only asks about a name.
-    } else if (ts.isCallExpression(node) && node.expression.name?.text === 'endsWith' && node.arguments.length && ts.isStringLiteralLike(node.arguments[0])) {
-      for (const child of [node.expression, ...node.arguments.slice(1)]) visit(child, false);
-    }
+    } else if (asksForEnd(node)) { visit(node.expression, false); read(node.arguments[0].text); }
     else ts.forEachChild(node, (child) => visit(child, false));
   };
   for (const statement of sourceOf(file, code).statements) if (!beside(statement)) visit(statement, false);
