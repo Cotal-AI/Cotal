@@ -17,10 +17,20 @@ export function unserved(hostState: Pick<HostTurnState, "surfacedIds" | "reserve
   return items.filter((item) => !surfaced.has(item.recvKey) && !hostState.reservedIds.has(item.recvKey));
 }
 
+/** Whether a failed turn was given this message, so that the session may hold it. A message without an id cannot be
+ *  found in the session's history, so it is an ordinary one. */
+const given = (hostState: Pick<HostTurnState, "givenKeys">, item: InboxItem): boolean => Boolean(item.id) && hostState.givenKeys.has(item.recvKey);
+
 /** Those a running turn may be handed. A message a failed turn was given waits for the next prompt, which looks into
  *  the session's history first. */
 export function steerable(hostState: Pick<HostTurnState, "givenKeys" | "surfacedIds" | "reservedIds">, items: readonly InboxItem[]): InboxItem[] {
-  return unserved(hostState, items).filter((item) => !hostState.givenKeys.has(item.recvKey));
+  return unserved(hostState, items).filter((item) => !given(hostState, item));
+}
+
+/** Those the prompt being prepared may carry. A message of a failed turn that came back after {@link heldBySession}
+ *  looked is not among `held` and was not checked, so it waits for the next prompt. */
+export function promptable(hostState: Pick<HostTurnState, "givenKeys" | "reservedIds">, items: readonly InboxItem[], held: ReadonlySet<string>): InboxItem[] {
+  return items.filter((item) => !hostState.reservedIds.has(item.recvKey) && (held.has(item.recvKey) || !given(hostState, item)));
 }
 
 /** A turn ends without a commit: note the messages the session was given in it. They stay owed, and the session may
@@ -35,12 +45,12 @@ export function noteGiven(hostState: Pick<HostTurnState, "givenKeys" | "surfaced
  *  be a second copy, so nothing is sent. That is one more failed try, and the next one reads again. Takes nothing. */
 export async function heldBySession(hostState: HostTurnState, agent: MeshAgent): Promise<ReadonlySet<string> | undefined> {
   const { client, sessionId, givenKeys } = hostState;
-  const given = givenKeys.size ? agent.inboxPreview("automatic").filter((item) => givenKeys.has(item.recvKey)) : [];
-  if (!given.length || !client || !sessionId) return new Set();
+  const owed = givenKeys.size ? agent.inboxPreview("automatic").filter((item) => given(hostState, item)) : [];
+  if (!owed.length || !client || !sessionId) return new Set();
   try {
     const said = (await client.getHistory(sessionId)).filter((m) => m.role === "user" && typeof m.content === "string").map((m) => `\n${m.content}`);
-    const held = new Set(given.filter((item) => item.id && said.some((text) => text.includes(opening(item)))).map((item) => item.recvKey));
-    for (const { recvKey } of given) if (!held.has(recvKey)) givenKeys.delete(recvKey);
+    const held = new Set(owed.filter((item) => said.some((text) => text.includes(opening(item)))).map((item) => item.recvKey));
+    for (const { recvKey } of owed) if (!held.has(recvKey)) givenKeys.delete(recvKey);
     return held;
   } catch (error) {
     hostState.consecutiveFailures++;

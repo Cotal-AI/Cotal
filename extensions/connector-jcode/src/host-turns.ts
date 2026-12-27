@@ -28,7 +28,7 @@ import {
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
 } from "./host-support.js";
-import { formatUnheld, heldBySession, noteGiven, steerable, unserved } from "./held-messages.js";
+import { formatUnheld, heldBySession, noteGiven, promptable, steerable, unserved } from "./held-messages.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { releaseSession, startRun, turnRuns, watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
@@ -216,9 +216,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // A role request is shown only once its take is recorded (SPEC §8.1). This turn carries every
     // unreserved automatic message, so it takes every held one here, before the session checks
     // below, which then cover these awaits too.
-    const held = await heldBySession(hostState, agent);
-    if (held && hostState.pendingKickoff === undefined)
-      await agent.takeChosen("automatic", (preview) => preview.filter((item) => !hostState.reservedIds.has(item.recvKey)));
+    // The kickoff carries no message, so it reads nothing.
+    const held = hostState.pendingKickoff === undefined ? await heldBySession(hostState, agent) : new Set<string>();
+    if (held && hostState.pendingKickoff === undefined) await agent.takeChosen("automatic", (preview) => promptable(hostState, preview, held));
     if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId) {
       hostState.driving = false;
       writeJcodeDiagnostic("[cotal-jcode] deferred turn after steering: native session unavailable\n");
@@ -240,7 +240,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     else {
       // Excludes reserved keys for the same reason the steer and fallback readers do: an item whose
       // handover is in flight is already being delivered, and selecting it here delivers it twice.
-      const inbox = agent.peekInbox("automatic").filter((item) => !hostState.reservedIds.has(item.recvKey));
+      const inbox = promptable(hostState, agent.peekInbox("automatic"), held);
       const injection = formatUnheld(inbox, held);
       if (!injection && !turnPeek && !mentionWake) {
         hostState.driving = false;

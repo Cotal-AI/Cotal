@@ -80,8 +80,13 @@ class FakeClient extends EventEmitter {
   readonly history: Array<{ role: string; content: string }> = [];
   unread?: Error;
   historyReads = 0;
+  /** What the next history request waits for. */
+  reading?: Promise<void>;
   async getHistory(): Promise<Array<{ role: string; content: string }>> {
     this.historyReads++;
+    const { reading } = this;
+    this.reading = undefined;
+    await reading;
     if (this.unread) throw this.unread;
     return this.history;
   }
@@ -117,7 +122,7 @@ function seat(eventsOn = false) {
   /** What a presence write waits for. */
   const presence: { write?: Promise<void> } = {};
   /** How often the host asked for the messages it is about to show, and what the next ask waits for. */
-  const takes: { asked: number; wait?: Promise<void> } = { asked: 0 };
+  const takes: { asked: number; wait?: Promise<void>; chosen: string[] } = { asked: 0, chosen: [] };
   /** Whether a turn still may be sent when its send comes up. */
   const permit = { given: true };
   const jobs: (AgentTurn | AgentCommand)[] = [];
@@ -151,6 +156,7 @@ function seat(eventsOn = false) {
     takeChosen: async (_scope: string, choose: (preview: InboxItem[]) => InboxItem[]) => {
       const chosen = choose(inbox), { wait } = takes;
       takes.asked++;
+      takes.chosen = chosen.map((item) => item.text);
       takes.wait = undefined;
       await wait;
       return chosen;
@@ -201,7 +207,7 @@ function seat(eventsOn = false) {
   released = () => { if (!hostState.driving && !hostState.turnActive) void turns.drive(); };
   turns.watchClient(client as unknown as JcodeClient);
   const queue = (job: AgentTurn | AgentCommand) => jobs.push(job);
-  const dm = (text: string) => inbox.push({ id: text, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
+  const dm = (text: string, id = text) => inbox.push({ id, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
   return { client, outcomes, closes, activity, presence, permit, takes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => inbox.map((item) => item.text), items: () => inbox, handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
@@ -702,13 +708,89 @@ console.log("a message the session holds is not repeated after a failed turn");
   await tick();
   s.client.sent[0]!.fail("internal", "provider refused");
   await tick();
+  // Jcode refuses the turn that carries the other message, so only the peer's copy of its opening is in the history.
+  s.client.answer = "refuse";
   s.dm("the real one");
   void s.drive();
   await tick();
-  check("a peer's text cannot pass for another message", s.client.sent[0]!.content.includes(opening) && s.client.sent[1]!.content.includes(`\n${opening}the real one`), s.client.sent.map((x) => x.content));
-  s.client.sent[1]!.finish();
+  s.client.answer = "ack";
+  const looked = s.hostState.givenKeys.has("the real one") && s.client.history.length === 1 && s.client.history[0]!.content.includes(opening);
+  void s.drive();
+  await tick();
+  const sent = s.client.sent[2]?.content ?? "";
+  check("a peer's text cannot pass for another message", looked && sent.includes(`\n${opening}the real one`) && !sent.includes("look at this"), { looked, sent });
+  s.client.sent[2]?.finish();
   await tick();
   s.stop();
+}
+{
+  const s = seat();
+  s.dm("a direct message");
+  s.dm("a role request");
+  void s.drive();
+  await tick();
+  s.client.sent[0]!.fail("internal", "provider refused");
+  await tick();
+  // The role request is away when the history is asked for, and comes back before the answer.
+  const [request] = s.items().splice(1, 1);
+  let answer!: () => void;
+  s.client.reading = new Promise<void>((resolve) => { answer = resolve; });
+  void s.drive();
+  await tick();
+  s.items().push(request!);
+  answer();
+  await tick();
+  const without = s.client.sent[1]?.content ?? "";
+  check("a message that comes back after the look into the history is neither taken nor sent", s.client.historyReads === 1 && s.takes.chosen.join() === "a direct message"
+    && without.includes("The message it was about") && !without.includes("a role request"), { chosen: s.takes.chosen, without });
+  s.client.sent[1]?.finish();
+  await tick();
+  void s.drive();
+  await tick();
+  const checked = s.client.sent[2]?.content ?? "";
+  check("the next prompt looks for it and does not repeat it", s.client.historyReads === 2 && s.takes.chosen.join() === "a role request"
+    && checked.includes("The message it was about") && !checked.includes("a role request"), { chosen: s.takes.chosen, checked });
+  s.client.sent[2]?.finish();
+  await tick();
+  check("and its clean end acknowledges it", s.waiting().length === 0, s.waiting());
+  s.stop();
+}
+{
+  const s = seat();
+  s.client.unread = new HarnessError("timeout", "no reply to get_history");
+  s.dm("came without an id", "");
+  void s.drive();
+  await tick();
+  s.client.sent[0]!.fail("internal", "provider refused");
+  await tick();
+  void s.drive();
+  await tick();
+  check("a message without an id waits for no history", s.client.historyReads === 0 && s.client.sent[1]?.content.includes("came without an id") === true, s.client.sent.map((x) => x.content));
+  s.client.sent[1]?.fail("internal", "provider refused");
+  await tick();
+  s.frame("session_status", { status: "running" });
+  await s.steer();
+  check("and a running turn may be handed it", s.handovers.join() === "came without an id", s.handovers);
+  s.stop();
+}
+{
+  const s = seat();
+  s.client.unread = new HarnessError("timeout", "no reply to get_history");
+  s.hostState.pendingKickoff = "the first task";
+  // A message was handed to the turn that proves the session before the seat joined, and that turn failed.
+  s.dm("came early");
+  s.frame("session_status", { status: "running" });
+  s.hostState.surfacedIds = ["came early"];
+  s.frame("error", { code: "internal", message: "provider refused" });
+  s.frame("turn_done");
+  const owed = s.hostState.givenKeys.has("came early");
+  void s.drive();
+  await tick();
+  check("the first task waits for no history", owed && s.client.historyReads === 0 && s.client.sent.length === 1 && s.client.sent[0]!.content.includes("the first task")
+    && !s.client.sent[0]!.content.includes("came early") && s.hostState.consecutiveFailures === 0, { owed, sent: s.client.sent.map((x) => x.content) });
+  s.stop();
+  s.client.sent[0]?.finish();
+  await tick();
 }
 
 console.log("a turn in between does not bring a held message back");
