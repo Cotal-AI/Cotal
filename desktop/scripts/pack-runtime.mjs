@@ -94,6 +94,8 @@ async function pack(name, root, folder, entries, exported, { own = false, common
 const codeOf = async (file) => (await transform(readFileSync(file, 'utf8'), { legalComments: 'none' })).code;
 /** Every place of a JavaScript file that a text names, without what leads up to it: `../lib/x.js` is `lib/x.js`. */
 const places = (text) => new Set([...text.matchAll(/(?:[\w@$-][\w@.$-]*\/)*[\w@$-][\w@.$-]*\.js\b/g)].map(([place]) => place));
+/** The imports of a package's own modules. The packing follows them by itself. */
+const OWN_IMPORT = /\b(?:from|import)\s*\(?\s*"\.[^"\n]*"/g;
 /** A name that is put together while the program runs can't be found here, so its module could be removed. */
 const PUT_TOGETHER = /\}\.js\b|\+\s*["'`]\.js\b/;
 const readable = (file, text) => { if (PUT_TOGETHER.test(text)) throw new Error(`${file} puts the name of a module together. Write it out, or the packing can't see that the module is opened.`); return text; };
@@ -127,8 +129,7 @@ async function findOpened(packages) {
         read.add(`${item.name}/${file}`);
         const code = readable(`${item.name}/${file}`, await codeOf(join(item.root, file)));
         if (/import\.meta\.(?:url|filename)/.test(code.replaceAll('import.meta.url.endsWith(".ts")', 'false').replace(FOLDER_ONLY, ''))) open(item, file);
-        // What it imports is known already.
-        name(code.replace(/\b(?:from|import)\s*\(?\s*"[^"\n]*"/g, ''));
+        name(code.replace(OWN_IMPORT, ''));
       }
     }
     if (known === all()) for (const item of packages) for (const file of item.files) if (!read.has(`${item.name}/${file}`)) open(item, file);
@@ -168,7 +169,7 @@ export async function packRuntime(runtime, others = OTHERS) {
   // Whatever is left must not name one that is gone.
   const lost = [];
   for (const { name, root, folder } of packages) for (const file of modulesUnder(root, folder)) {
-    const code = (await codeOf(join(root, file))).replace(/__packedRoot \+ "[^"]*"/g, '');
+    const code = (await codeOf(join(root, file))).replace(/__packedRoot \+ "[^"]*"/g, '').replace(OWN_IMPORT, '');
     for (const place of places(code)) for (const gone of removed) if (isAt(gone, place)) lost.push(`${name}/${file} names ${place}, and ${gone} was removed.`);
   }
   if (lost.length) throw new Error(lost.join('\n'));

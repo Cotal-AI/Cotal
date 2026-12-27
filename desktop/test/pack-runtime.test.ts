@@ -38,6 +38,16 @@ test("a packed module keeps its own address, and leaves the one in a script that
   assert.equal(written("x"), '// x\nremove(new URL(".", import.meta.url), "import.meta.dirname");');
 });
 
+test("a module that is loaded later stays in its place, also where another package has one of that name", async context => {
+  const { root, one, two } = runtime(context);
+  await packRuntime(root, {});
+  assert.equal(existsSync(join(one, "dist/said-later.js")), true);
+  assert.equal(existsSync(join(two, "dist/sub/said-later.js")), false);
+  const first = await import(pathToFileURL(join(one, "dist/index.js")).href) as { shared: object; later(): Promise<{ same(other: object): boolean }> };
+  assert.equal((await first.later()).same(first.shared), true, "what both use is loaded once");
+  assert.equal((await import(pathToFileURL(join(two, "dist/index.js")).href) as { apart: string }).apart, "two");
+});
+
 test("a module whose name is put together stops the packing", async context => {
   for (const name of ["`./${which}.js`", '"./" + which + ".js"']) {
     const { root } = runtime(context, { "dist/chosen.js": `export const open = (which) => import(${name});\n` });
