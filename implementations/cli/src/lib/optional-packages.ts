@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface PackageManifest { readonly name?: unknown; readonly version?: unknown; readonly optionalDependencies?: Record<string, string> }
@@ -16,7 +16,9 @@ export function missingOptional(manifest: PackageManifest | undefined, prefix: s
     .map(({ spec }) => spec);
 }
 
-/** npm puts what `pkg` needs into the `node_modules` of `pkg` itself or into the one of `prefix`, where Node finds it in this order. Node would go on
- *  to the folders above `prefix`, but what lies there wasn't installed by Cotal, so it doesn't count. */
-const installedFor = (prefix: string, pkg: string, name: string): PackageManifest | undefined =>
-  manifestIn(join(prefix, "node_modules", pkg, "node_modules", name)) ?? manifestIn(join(prefix, "node_modules", name));
+/** npm puts what `pkg` needs into the `node_modules` of `pkg` itself or into the one of `prefix`. Node takes the first of the two that is there, also
+ *  a broken one. It would go on to the folders above `prefix`, but what lies there wasn't installed by Cotal, so it doesn't count. */
+function installedFor(prefix: string, pkg: string, name: string): PackageManifest | undefined {
+  const own = join(prefix, "node_modules", pkg, "node_modules", name);
+  return manifestIn(existsSync(own) ? own : join(prefix, "node_modules", name));
+}

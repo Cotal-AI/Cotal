@@ -413,8 +413,11 @@ function checkMissingOptional(root: string, check: (name: string, value: boolean
   const own = missing("npm:@maker/package@1.2.3");
   rmSync(join(prefix, "node_modules", pkg), { recursive: true });
   put(prefix, "@maker/package", "1.2.3");
+  const beside = missing("npm:@maker/package@1.2.3"), torn = join(prefix, "node_modules", pkg, "node_modules", "short-name");
+  mkdirSync(torn, { recursive: true });
+  check("a broken copy in the built-in's own folder is missing, although there is a whole one beside it", missing("npm:@maker/package@1.2.3") === "@maker/package@1.2.3");
   check("a package that a built-in can do without counts in its own folder and beside it, under its own name and in its own version",
-    [none, newer, other].every((spec) => spec === "@maker/package@1.2.3") && own === "" && missing("npm:@maker/package@1.2.3") === "" && missing(123) === "short-name@123");
+    [none, newer, other].every((spec) => spec === "@maker/package@1.2.3") && own === "" && beside === "" && missing(123) === "short-name@123");
 }
 
 function recordNpmSpawns(dir: string): { record: string; env: NodeJS.ProcessEnv } {
@@ -728,7 +731,7 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 68 : 62, "all expected copy/rollback checks ran");
+  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 69 : 63, "all expected copy/rollback checks ran");
   console.log(`ext-install-copies smoke: ${passed} passed, ${failed} failed`);
   emitSentinel({ passed, failed });
   process.exit(failed ? 1 : 0);

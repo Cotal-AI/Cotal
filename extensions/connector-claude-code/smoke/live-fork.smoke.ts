@@ -120,12 +120,24 @@ try {
   put(alone);
   const broken = fork();
   check("with the package in place the reader is started", existsSync(started) && /could not retain/.test(broken), broken);
-  const beside = join(dir, "installed", "node_modules", "@cotal-ai", "connector", "dist", "reader.mjs");
-  mkdirSync(dirname(beside), { recursive: true });
-  writeFileSync(beside, "");
-  const without = hasSessionPackage(beside);
-  put(join(dir, "installed"));
-  check("a copy beside the installed connector counts", !without && hasSessionPackage(beside));
+  // Where the connector lies below the folder `installed`, and whether a copy in the `node_modules` there is the one that npm put there for it.
+  for (const [name, place, counts] of [
+    ["in the folder of its scope", ["node_modules", "@cotal-ai", "connector"], true],
+    ["without a scope", ["node_modules", "connector"], true],
+    ["in a folder that is no scope", ["node_modules", "other", "connector"], false],
+    ["in a folder of its own", ["connector"], false],
+  ] as const) {
+    const installed = join(dir, "installed"), beside = join(installed, ...place, "dist", "reader.mjs");
+    mkdirSync(dirname(beside), { recursive: true });
+    writeFileSync(beside, "");
+    const without = hasSessionPackage(beside);
+    put(installed);
+    const withCopy = hasSessionPackage(beside), own = join(dirname(dirname(beside)), "node_modules", "claude-agent-sdk-files");
+    mkdirSync(own, { recursive: true });
+    const torn = hasSessionPackage(beside);
+    check(`a copy beside the connector ${counts ? "counts" : "doesn't count"}: the connector lies ${name}`, !without && withCopy === counts && !torn, { without, withCopy, torn });
+    rmSync(installed, { recursive: true });
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
