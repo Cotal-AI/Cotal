@@ -1356,8 +1356,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
       const l = live.get(space);
-      const target = await hostToWithdraw(l);
-      if (l?.child instanceof ManagerUnit && !target && options?.local) throw new Error("Cannot verify the retained Manager's sign-in");
+      const asked = hostToWithdraw(l), target = asked && await asked;
+      if (asked && l?.child && !target && options?.local) throw new Error("Cannot verify the retained Manager's sign-in");
       if (target) writeManagerWithdrawal(home, space, target, options?.local === true);
       remove(intent);
       if (l) {

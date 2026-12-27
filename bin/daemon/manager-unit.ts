@@ -312,10 +312,10 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
         if (frame.kind === "hello") return answer(socket, { v: 1, version, launch: launchId(ticket), observations: [...observations.values()] });
         if (frame.kind === "stop") {
           // While the Manager still starts, nothing listens for a stop yet. The system's own signal would end the process then, so this does too.
-          const stop = () => process.emit("SIGTERM", "SIGTERM") || process.exit(0);
-          // Whoever asked closes the connection once it has the answer. One that keeps it open cannot hold up the stop.
+          const stop = () => { clearTimeout(late); socket.off("close", stop); process.emit("SIGTERM", "SIGTERM") || process.exit(0); };
+          // Whoever asked closes the connection once it has the answer. One that keeps it open cannot hold up the stop. Whichever comes first stops it, once.
           const late = setTimeout(stop, 1000);
-          socket.once("close", () => { clearTimeout(late); stop(); });
+          socket.once("close", stop);
           answer(socket, { ok: true });
           return;
         }

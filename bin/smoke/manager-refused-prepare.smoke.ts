@@ -108,7 +108,7 @@ function removed(endsAfter: number) {
   const f = removed(0);
   try {
     assert.deepEqual(await hostToWithdraw(f.live), { unit: "cotal-manager-removed-test.service", invocation: "0123456789abcdef0123456789abcdef", launch: "l", binding: { owner: "o", id: "i", revision: 1, session: "s" } });
-    assert.equal(await hostToWithdraw({ ...f.live, child: undefined }), undefined);
+    assert.equal(hostToWithdraw({ ...f.live, child: undefined }), undefined, "without one there is nothing to wait for");
     console.log("PASS a running Manager is confirmed before its space is removed");
   } finally { f.unit.release(); }
 }
@@ -127,9 +127,9 @@ function removed(endsAfter: number) {
   const f = removed(0);
   try {
     f.end();
-    await assert.rejects(hostToWithdraw(f.live), /the system did not confirm this Manager/, "no stop is under way, so nothing says that it has ended");
+    await assert.rejects(hostToWithdraw(f.live)!, /the system did not confirm this Manager/, "no stop is under way, so nothing says that it has ended");
     f.live.stopTask = delay(40).then(() => { throw new Error("the stop failed"); });
-    await assert.rejects(hostToWithdraw(f.live), /the system did not confirm this Manager/, "a stop that failed says nothing either");
+    await assert.rejects(hostToWithdraw(f.live)!, /the system did not confirm this Manager/, "a stop that failed says nothing either");
     console.log("PASS a Manager that the system doesn't confirm keeps its space as long as its end isn't confirmed");
   } finally { f.unit.release(); }
 }

@@ -23,7 +23,7 @@
  *   for its decision when the change is made, are refused; the Manager hears the change once, just
  *   before the new supervisor's first frame, and a reconnect alone produces no second notice;
  * - an accepted `stop` ends the unit also while its Manager still starts and nothing listens for a
- *   stop in it.
+ *   stop in it, and reaches a Manager that listens once, also when whoever asked closes late.
  *
  * Run: pnpm smoke:manager-unit-supervisor
  */
@@ -170,7 +170,8 @@ writeFileSync(dir + "/ready", "ready");
  * A peer. Each stdin line is a JSON command with an `id`; each answer line carries that id.
  * `{ socket, line }` opens a connection, sends the line and answers the reply or `closed`;
  * `{ socket, hold: true }` opens a connection and answers `held`; `{ line }` sends on the held
- * connection and answers its reply or `closed`; `{ socket, line, drop: true }` sends the line and
+ * connection and answers its reply or `closed`; `{ line, open: ms }` sends on the held connection,
+ * reads nothing, closes it after that time and answers `dropped`; `{ socket, line, drop: true }` sends the line and
  * closes the connection at once, answering `dropped`.
  */
 const PEER = `
@@ -189,6 +190,7 @@ createInterface({ input: process.stdin }).on("line", (raw) => {
   const cmd = JSON.parse(raw);
   if (cmd.drop) { const d = connect(cmd.socket); d.on("error", () => {}); d.on("connect", () => { d.write(cmd.line + "\\n", () => { d.destroy(); out(cmd.id, { dropped: true }); }); }); return; }
   if (cmd.hold) { held = connect(cmd.socket); held.on("error", () => {}); held.on("connect", () => out(cmd.id, { held: true })); return; }
+  if (cmd.open) { const s = held; held = undefined; s.write(cmd.line + "\\n"); setTimeout(() => { s.destroy(); out(cmd.id, { dropped: true }); }, cmd.open); return; }
   if (!cmd.socket) { const s = held; held = undefined; if (!s || s.destroyed) { out(cmd.id, { closed: true }); return; } watch(cmd.id, s); s.write(cmd.line + "\\n"); return; }
   const s = connect(cmd.socket);
   watch(cmd.id, s);
@@ -260,6 +262,7 @@ class Peer {
   send(unit: Unit, frame: Record<string, unknown>): Promise<Answer> { return this.command({ socket: unit.socket, line: unit.line(frame) }); }
   hold(unit: Unit): Promise<Answer> { return this.command({ socket: unit.socket, hold: true }); }
   sendHeld(unit: Unit, frame: Record<string, unknown>): Promise<Answer> { return this.command({ line: unit.line(frame) }); }
+  keepOpen(unit: Unit, frame: Record<string, unknown>, open: number): Promise<Answer> { return this.command({ line: unit.line(frame), open }); }
   drop(unit: Unit, frame: Record<string, unknown>): Promise<Answer> { return this.command({ socket: unit.socket, line: unit.line(frame), drop: true }); }
   async exit(): Promise<boolean> {
     this.child.kill("SIGKILL");
@@ -607,12 +610,13 @@ async function unsupported(fixture: string, peer: Peer): Promise<void> {
   check("M3 a host with no attestation method refuses a guarded op before any effect", refusedClean(o), o);
 }
 
-async function stopWhileStarting(fixture: string, peerFile: string): Promise<void> {
+async function stops(fixture: string, peerFile: string): Promise<void> {
   const supervisor = new Peer(peerFile);
   const pinned = randomBytes(16).toString("hex");
   attestPeer(supervisor, pinned);
   nameInRecord(supervisor);
-  const unit = new Unit("starting", { unit: SUPERVISOR_UNIT, invocation: pinned });
+  const pins = { unit: SUPERVISOR_UNIT, invocation: pinned };
+  const unit = new Unit("starting", pins);
   const child = await unit.start(fixture);
   const hello = await supervisor.send(unit, { kind: "hello" });
   await wait(400);
@@ -622,6 +626,17 @@ async function stopWhileStarting(fixture: string, peerFile: string): Promise<voi
   check("S1 a stop that arrives while the Manager still starts, with nothing listening for it, is answered and ends the unit",
     hello.reply?.version === VERSION && running && answer.reply?.ok === true && ended && child.exitCode === 0,
     { hello: hello.reply?.version, running, answer, ended, code: child.exitCode, signal: child.signalCode });
+  const listening = new Unit("listening", pins);
+  await listening.start(fixture);
+  const signals = () => listening.effects().filter((e) => e.kind === "stop-signal").length;
+  await supervisor.hold(listening);
+  const asked = supervisor.keepOpen(listening, frameFor("stop"), 2_000);
+  await wait(500);
+  const early = signals();
+  await asked;
+  await wait(400);
+  check("S2 a stop from a peer that keeps its connection open reaches the Manager after a second, and not again when the connection closes",
+    early === 0 && signals() === 1, { early, signals: signals() });
   await supervisor.exit();
 }
 
@@ -649,7 +664,7 @@ try {
   await rebindOrder(fixture, peerFile);
   await recordChange(fixture, peerFile);
   await acceptOccurrence(fixture, peerFile);
-  await stopWhileStarting(fixture, peerFile);
+  await stops(fixture, peerFile);
 } catch (e) {
   failedEarly = e;
   fail++;

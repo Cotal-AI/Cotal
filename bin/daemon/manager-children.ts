@@ -77,11 +77,15 @@ async function awaitChildExit(exited: Promise<void>, ms: number): Promise<boolea
   finally { if (timer) clearTimeout(timer); }
 }
 
-/** The retained Manager that a removal of its space is about, confirmed by the system. A stop that is already under way can end the Manager
- *  while the system is asked, and then there is none. */
-export async function hostToWithdraw(l: Live | undefined): Promise<ManagerInvocation | undefined> {
-  if (!(l?.child instanceof ManagerUnit)) return undefined;
-  try { return await l.child.withdrawalTarget(); }
+/** The retained Manager that a removal of its space is about, confirmed by the system. Where none runs, there is nothing to wait for: a caller
+ *  that waits anyway gives one the time to begin. */
+export function hostToWithdraw(l: Live | undefined): Promise<ManagerInvocation | undefined> | undefined {
+  return l?.child instanceof ManagerUnit ? confirmedHost(l, l.child) : undefined;
+}
+
+/** A stop that is already under way can end the Manager while the system is asked, and then there is none. */
+async function confirmedHost(l: Live, unit: ManagerUnit): Promise<ManagerInvocation | undefined> {
+  try { return await unit.withdrawalTarget(); }
   catch (error) {
     await l.stopTask?.catch(() => {});
     if (l.child) throw error;
