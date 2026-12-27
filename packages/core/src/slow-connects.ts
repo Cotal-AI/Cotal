@@ -14,7 +14,7 @@ export function allowSlowConnects(): void {
 
 /** The same for one socket whose question has `budgetMs` in all. An address gets no more than a quarter of that, or
  *  250 ms where that is longer, so that one that never answers leaves time for the next one and for the dial that may
- *  follow. */
+ *  follow. A WebSocket and a `fetch` take no such option and use the limit of the process. */
 export function slowConnectWithin(budgetMs: number): { autoSelectFamilyAttemptTimeout?: number } {
   allowSlowConnects();
   const limit = net.getDefaultAutoSelectFamilyAttemptTimeout?.();

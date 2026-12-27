@@ -8,8 +8,8 @@
  * platform, without a slow network. The first cell shows that a plain request fails there.
  *
  * In the last cells the first address never answers, as on a line whose IPv6 is broken: a listener there leaves every
- * connection in its full queue. Only Linux drops the packets then, so they run there. A question that has half a second or
- * one second in all must still reach the second address.
+ * connection in its full queue. Only Linux drops the packets then, so they run there. Each of them starts with the limit of
+ * one second, as every process of the `cotal` command does, and has only a few seconds or less for its whole question.
  *
  * Needs `openssl` on PATH and a build. Run: pnpm smoke:slow-connect
  */
@@ -65,19 +65,22 @@ const exchange = createTlsServer({ key: readFileSync(key), cert: readFileSync(ce
 });
 const [port, exchangePort, plainPort] = [await listen(messages), await listen(exchange), await listen(plainMessages)];
 
-const deadFirst = join(root, "dead-first.mjs");
-writeFileSync(deadFirst, `import dns from "node:dns";
+const dead = ["127.0.0.2", "127.0.0.3", "127.0.0.4"], deadFirst = join(root, "dead-first.mjs"), deadThree = join(root, "dead-three.mjs");
+for (const [file, before] of [[deadFirst, dead.slice(0, 1)], [deadThree, dead]] as const) writeFileSync(file, `import dns from "node:dns";
+import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
-dns.lookup = (host, options, done) => void setImmediate(() => done(null, [{ address: "127.0.0.2", family: 4 }, { address: "127.0.0.1", family: 4 }]));
+dns.lookup = (host, options, done) => void setImmediate(() => done(null, ${JSON.stringify([...before, "127.0.0.1"])}.map((address) => ({ address, family: 4 }))));
 syncBuiltinESMExports();
+net.setDefaultAutoSelectFamilyAttemptTimeout(1000);
 `);
-/** Takes `ports` of 127.0.0.2 and accepts nothing. A few connections fill each queue, and every later one gets no answer. */
+/** Takes `ports` of the dead addresses and accepts nothing. A few connections fill each queue, and every later one gets no answer. */
 async function neverAnswering(ports: number[]): Promise<() => void> {
-  const child = spawn(process.execPath, ["-e", `const net = require("node:net"); let left = ${ports.length};
-    for (const port of ${JSON.stringify(ports)}) net.createServer().listen({ port, host: "127.0.0.2", backlog: 1 }, () => {
+  const taken = dead.flatMap((host) => ports.map((port) => ({ host, port })));
+  const child = spawn(process.execPath, ["-e", `const net = require("node:net"); let left = ${taken.length};
+    for (const address of ${JSON.stringify(taken)}) net.createServer().listen({ ...address, backlog: 1 }, () => {
       if (--left === 0) { require("node:fs").writeSync(1, "listening"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); } });`], { stdio: ["ignore", "pipe", "inherit"] });
   await new Promise((done) => child.stdout.once("data", done));
-  const queued = ports.flatMap((port) => Array.from({ length: 4 }, () => connect(port, "127.0.0.2").on("error", () => {})));
+  const queued = taken.flatMap((address) => Array.from({ length: 4 }, () => connect(address).on("error", () => {})));
   await new Promise((done) => setTimeout(done, 300));
   return () => { for (const socket of queued) socket.destroy(); child.kill("SIGKILL"); };
 }
@@ -106,7 +109,8 @@ async function run(args: string[], lookup = held): Promise<{ code: number | null
 }
 const evaluate = (source: string, ...flags: string[]) => run([...flags, "--input-type=module", "--eval", source]);
 const built = (file: string) => JSON.stringify(pathToFileURL(join(repo, file)).href);
-const core = built("packages/core/dist/index.js"), workspace = built("packages/workspace/dist/index.js"), endpointCut = built("implementations/cli/dist/lib/endpoint-cut.js");
+const core = built("packages/core/dist/index.js"), workspace = built("packages/workspace/dist/index.js"), endpointCut = built("implementations/cli/dist/lib/endpoint-cut.js"),
+  transport = built("implementations/cli/dist/commands/up-transport.js"), reachability = built("bin/dist/daemon/broker-reachability.js");
 const dial = `import net from "node:net"; import { dialerFor } from ${core};
 const servers = SERVERS;
 const nc = await dialerFor(servers)({ servers, maxReconnectAttempts: 0, timeout: 10_000 }).catch((e) => e);
@@ -132,6 +136,16 @@ try {
   const own = await evaluate(dial, "--network-family-autoselection-attempt-timeout=300");
   check("another limit that a person has set stays", own.out.startsWith("could not open a websocket to ws://localhost") && own.out.endsWith(" 300"), own);
 
+  const sixth = createNetServer((socket) => { socket.on("error", () => {}).write(INFO); });
+  const bound = await new Promise<boolean>((done) => sixth.once("error", () => done(false)).listen(0, "::1", () => done(true)));
+  if (bound) {
+    const at = JSON.stringify(`nats://[::1]:${(sixth.address() as AddressInfo).port}`);
+    const asked = await evaluate(`import { readNatsInfoGreeting } from ${workspace}; import { assertEndpointUnreachable } from ${endpointCut};
+      console.log(JSON.stringify([(await readNatsInfoGreeting(${at}))?.version, await assertEndpointUnreachable(${at}).then(() => "unreachable", (e) => e.message)])); process.exit(0);`);
+    check("a server at an IPv6 address in brackets is found by both questions", asked.out.startsWith('["2.12.0",') && asked.out.endsWith('to have no listener"]'), asked);
+    sixth.close();
+  } else console.log("not run: this computer has no IPv6 loopback address");
+
   if (process.platform === "linux") {
     const stop = await neverAnswering([port, plainPort]);
     try {
@@ -141,14 +155,21 @@ try {
       check("and for a server on plain TCP, where the question has one second in all", tcp!.out === "true", tcp);
 
       const server = `nats://localhost:${plainPort}`;
-      const short = await run(["--input-type=module", "--eval", `import net from "node:net";
+      const short = await run(["--input-type=module", "--eval", `
         import { readNatsInfoGreeting, recordMesh } from ${workspace}; import { assertEndpointUnreachable } from ${endpointCut};
-        net.setDefaultAutoSelectFamilyAttemptTimeout(1000); // as the \`cotal\` command does
         recordMesh({ space: "gone", server: ${JSON.stringify(server)}, root: ${JSON.stringify(join(root, "deleted"))}, mode: "open", origin: "up", ts: new Date(0).toISOString() });
         const cut = await assertEndpointUnreachable(${JSON.stringify(server)}).then(() => "unreachable", (e) => e.message);
         console.log(JSON.stringify([(await readNatsInfoGreeting(${JSON.stringify(server)}))?.version, cut])); process.exit(0);`], deadFirst);
       check("the greeting of a server at the second address is read within one second", short.out.startsWith('["2.12.0",'), short);
       check("a listener at the second address is found within half a second", short.out.endsWith('to have no listener"]'), short);
+
+      const longer = await run(["--input-type=module", "--eval", `
+        import { probeServedCert } from ${core}; import { liveListenerRequiresTls } from ${transport}; import { brokerUnavailable } from ${reachability};
+        const cert = await probeServedCert({ host: "localhost", port: ${plainPort}, timeoutMs: 2000 }).catch((e) => e.message);
+        console.log(JSON.stringify([await brokerUnavailable(${JSON.stringify(server)}, false), await brokerUnavailable("ws://localhost:${port}", false), await liveListenerRequiresTls(${JSON.stringify(server)}), cert])); process.exit(0);`], deadThree);
+      const [plainDown, webSocketDown, tls, cert] = JSON.parse(longer.out || "[]") as unknown[];
+      check("with three such addresses, a server that answers at the fourth isn't taken for one that is down", plainDown === false && webSocketDown === false, longer);
+      check("and what it says about TLS is read", tls === false && String(cert).includes("does not advertise tls_required"), longer);
       const forget = await run([join(repo, "bin/cotal.ts"), "space", "forget", "gone", "--json"], deadFirst);
       check("cotal space forget keeps a space whose server still listens at the second address", forget.code !== 0 && forget.out.includes("LIFECYCLE_BLOCKED") && forget.out.includes("something still listens"), forget);
     } finally { stop(); }

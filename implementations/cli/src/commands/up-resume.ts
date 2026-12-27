@@ -1,4 +1,4 @@
-import { drainAndClose, dialerFor, DEFAULT_SERVER, mintCreds, mintLifecycleUid, DEV_OWNER, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { drainAndClose, dialerFor, DEFAULT_SERVER, mintCreds, mintLifecycleUid, DEV_OWNER, newIdentity, slowConnectWithin, standaloneConnectOpts } from "@cotal-ai/core";
 import { reportHeldResumeEntries } from "../lib/held-seat-records.js";
 import { randomUUID } from "node:crypto";
 import { localDiagnostic } from "../telemetry.js";
@@ -303,7 +303,7 @@ function readNatsInfo(label: string, endpoint: string, timeoutMs = 2_000): Promi
       rejectInfo(new Error(`${label} has an invalid listener endpoint ${endpoint}`));
       return;
     }
-    socket = createConnection({ host: url.hostname, port: Number(url.port) || 4222 });
+    socket = createConnection({ host: url.hostname, port: Number(url.port) || 4222, ...slowConnectWithin(timeoutMs) });
     socket.setTimeout(timeoutMs);
     let input = "";
     socket.on("data", (chunk: Buffer) => {

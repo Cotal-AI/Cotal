@@ -264,7 +264,7 @@ export async function readNatsInfoGreeting(
   let port: number;
   try {
     const u = new URL(server.includes("://") ? server : `nats://${server}`);
-    host = u.hostname;
+    host = u.hostname.replace(/^\[(.*)\]$/, "$1");
     port = u.port ? Number(u.port) : 4222;
     if (!host || !Number.isFinite(port)) return null;
   } catch {

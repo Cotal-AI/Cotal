@@ -14,7 +14,7 @@ export async function assertEndpointUnreachable(server: string): Promise<void> {
   if (!endpoint.hostname || !["nats:", "tls:"].includes(endpoint.protocol))
     throw new Error(`maintenance cannot prove invalid recorded NATS endpoint ${server} unreachable`);
   await new Promise<void>((resolve, reject) => {
-    const socket = createConnection({ host: endpoint.hostname, port: Number(endpoint.port) || 4222, ...slowConnectWithin(500) });
+    const socket = createConnection({ host: endpoint.hostname.replace(/^\[(.*)\]$/, "$1"), port: Number(endpoint.port) || 4222, ...slowConnectWithin(500) });
     let settled = false;
     const finish = (error?: Error) => {
       if (settled) return;
