@@ -24,6 +24,7 @@ const name = "seat";
 const lifecycleUid = mintLifecycleUid();
 const model = "gpt-6.2-sol";
 const added = "fix-a-bug";
+const shipped = (JSON.parse(readFileSync(new URL("../../packages/workspace/skill-packages/coding-skills/plugin.json", import.meta.url), "utf8")) as { version: string }).version;
 const sameName = "refactor";
 const retained = "hand-over-work";
 const newer = "Bumblebee fixture version two.";
@@ -219,10 +220,10 @@ async function prove(): Promise<void> {
   const resumed = await restart(control, sessionId, "before-live-changes");
   assert(offer(resumed.request, retained) && !offer(resumed.request, added));
   control = resumed.control;
-  const addedRevision = update(dir, { add: pinSkillReferences([`coding-skills@1.0.0/${added}`]) });
+  const addedRevision = update(dir, { add: pinSkillReferences([`coding-skills@${shipped}/${added}`]) });
   const justAdded = await turn("added-skill-turn");
   assert(offer(justAdded, retained));
-  assertManaged(justAdded, await report(dir, addedRevision, "listed"), "1.0.0", original);
+  assertManaged(justAdded, await report(dir, addedRevision, "listed"), shipped, original);
   assert.equal(await idle(control), sessionId);
   console.log("add: listed as managed and offered on the next turn");
 
@@ -251,12 +252,12 @@ async function proveWaitingAdd(dir: string, control: ControlEndpoint, sessionId:
 async function holdReplacement(dir: string, control: ControlEndpoint, sessionId: string, oldRevision: number): Promise<number> {
   const held = await turn("held-skill-turn");
   const old = await report(dir, oldRevision, "listed");
-  assertManaged(held, old, "1.0.0", original);
+  assertManaged(held, old, shipped, original);
   installNewer();
   const revision = update(dir, { add: pinSkillReferences([`coding-skills@2.0.0/${added}`]) });
   const waiting = await report(dir, revision, "waiting");
   assert.equal(waiting.applied, oldRevision);
-  assertManaged(held, waiting, "1.0.0", original);
+  assertManaged(held, waiting, shipped, original);
   assert.equal((await exchange(control, { op: "fork-source", directory: cwd })).ok, false);
   releaseTurn();
   assert.equal(await idle(control), sessionId);
@@ -276,7 +277,7 @@ async function proveReplacement(dir: string, control: ControlEndpoint, sessionId
   if (harness === "jcode") {
     const pending = await report(dir, revision, "needs-restart");
     assert.equal(pending.applied, oldRevision);
-    assertManaged(next, pending, "1.0.0", original);
+    assertManaged(next, pending, shipped, original);
     assert(!next.text.includes(newer));
     const resumed = await restart(control, sessionId, "version-after-restart");
     assert.equal(offer(resumed.request, added), newer);

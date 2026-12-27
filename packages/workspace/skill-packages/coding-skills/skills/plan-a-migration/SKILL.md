@@ -14,8 +14,8 @@ It does not permit the change.
    state, waiting work, holds and people who opted out. Do not export real identities or open private
    storage for this. Name what cannot be restored from the starting version.
 2. **Plan stages that can be undone:** prepare the state, prove that old and new work together, hand
-   over ownership, switch on, and remove the old way only after proof. Plan the way back so that it
-   changes no other access. Use the existing release process.
+   over ownership, switch on, and remove the old way only after proof. Plan the way back so that
+   undoing the change leaves all other access as it was. Use the existing release process.
 3. **Try it with a test account and invented data** that match the starting version. Prove that the same
    work continues, that waiting work arrives exactly once, and that a new request gets an answer. After
    switching on, check which versions really run. Do not read real user data for this.

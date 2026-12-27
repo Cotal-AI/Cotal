@@ -26,6 +26,9 @@ import { channelAccessNotice, defaultPostChannel, outsideChannelAccess } from ".
  *  remembers for reply correlation. */
 export const MAX_CORRELATIONS = 1024;
 const MAX_REPLY_EXCERPT = 120;
+/** Which of the peer's messages a DM answers: the one `replyTo` names, none with `newConversation`,
+ *  else see {@link AgentMessaging.answering}. */
+export interface DmOptions { replyTo?: string; newConversation?: boolean }
 /** A copy of an excerpt that holds only its own text. V8 keeps a slice as a view of the whole message
  *  and an appended string as a chain of its parts. UTF-16 keeps half a surrogate pair as it is. */
 const ownCopy = (excerpt: string): string => Buffer.from(excerpt, "utf16le").toString("utf16le");
@@ -173,12 +176,13 @@ export class AgentMessaging {
 
   /** The correlation a send carries, and the question it asks (a `contextId` the caller's scope
    *  owns, which {@link recordQuestion} remembers). `answered` is the message a DM answers: a reply
-   *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). */
-  private stamp(answered?: { id: string; contextId?: string }, recipientId?: string): { stamp: Correlation; own?: string } {
+   *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). A DM that
+   *  starts a `newConversation` leaves the message the scope answers alone. */
+  private stamp(answered?: { id: string; contextId?: string }, recipientId?: string, newConversation = false): { stamp: Correlation; own?: string } {
     const c = this.correlation.getStore();
     const bound = recipientId !== undefined && c?.replyTo ? this.known(c.replyTo) : undefined;
     // A DM's own `replyTo` wins, and a bound message from another peer cannot supply this DM's correlation.
-    if (c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
+    if (!newConversation && c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
       return { stamp: { replyTo: c.replyTo, contextId: c.contextId ?? answered?.contextId ?? this._contextId } };
     if (answered?.contextId) return { stamp: { replyTo: answered.id, contextId: answered.contextId } };
     // A scope's `contextId` is the caller's own only when the scope names no message it answers.
@@ -226,7 +230,7 @@ export class AgentMessaging {
       const list = waiting.map(([id, e]) => `  • replyTo: ${attributionSafe(id)} — "${attributionSafe(e.text ?? "")}"`);
       throw new Error(
         `this peer has messages from more than one conversation waiting for an answer. Re-send with ` +
-          `"replyTo" set to the id of the one this answers:\n${list.join("\n")}`,
+          `"replyTo" set to the id of the one this answers, or with "newConversation": true when it answers none of them:\n${list.join("\n")}`,
       );
     }
     const first = waiting.find(([, e]) => !e.pending);
@@ -468,7 +472,7 @@ export class AgentMessaging {
   async dm(
     target: string,
     text: string,
-    opts: { replyTo?: string } = {},
+    opts: DmOptions = {},
   ): Promise<{
     msg: CotalMessage;
     /** The roster row the target resolved to; absent when it resolved to an unrostered sender. */
@@ -478,6 +482,8 @@ export class AgentMessaging {
     /** `unrostered`: the recipient is a peer that messaged us and has no roster row (#384). */
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved";
   }> {
+    if (opts.newConversation && opts.replyTo?.trim())
+      throw new Error(`"replyTo" names the message this DM answers, and "newConversation" says it answers none. Set only one of them. Nothing was sent.`);
     await this.requireConnected();
     // #384: a sender's exact id is as unambiguous as a roster id, so it is never read as a roster
     // display name; a peer that took that id as its name would otherwise receive the reply.
@@ -512,14 +518,14 @@ export class AgentMessaging {
     return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
   }
 
-  private async publishDm(recipient: { id: string; name: string }, text: string, opts: { replyTo?: string },
+  private async publishDm(recipient: { id: string; name: string }, text: string, opts: DmOptions,
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved", peer?: Presence, addressFence?: { lifecycleUid: string; sequence: number }) {
     // A DM back to a peer answers the message `replyTo` names, or the oldest one it sent us that no
     // DM has answered yet (see answering()). It counts as answered only once the DM is published,
     // so a failed send leaves it to the retry.
-    const answered = this.answering(recipient.id, opts.replyTo?.trim() || undefined);
+    const answered = opts.newConversation ? undefined : this.answering(recipient.id, opts.replyTo?.trim() || undefined);
     const entry = answered && this.unanswered.get(answered.id);
-    const { stamp, own } = this.stamp(answered, recipient.id);
+    const { stamp, own } = this.stamp(answered, recipient.id, opts.newConversation);
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {

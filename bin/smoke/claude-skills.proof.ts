@@ -16,6 +16,7 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), "claude-skills-")));
 const home = join(root, "home"), work = join(root, "work"), xdg = join(root, "config"), cotalHome = join(root, "cotal");
 const personal = "Personal skill proof description";
 const second = "New skill version proof description";
+const shipped = (JSON.parse(readFileSync(new URL("../../packages/workspace/skill-packages/coding-skills/plugin.json", import.meta.url), "utf8")) as { version: string }).version;
 const coding = "coding-skills:fix-a-bug", general = "general-skills:choose-a-way-of-working";
 const model = "claude-sonnet-4-5";
 const version = "2.1.358";
@@ -115,7 +116,7 @@ async function proveChanges(mesh: Mesh, seat: Seat, mode: string) {
     await until(() => mesh.presence(seat)?.status === "idle" || undefined, `${marker} completed`);
     return request;
   };
-  const added = pinSkillReferences(["coding-skills@1.0.0/fix-a-bug"]);
+  const added = pinSkillReferences([`coding-skills@${shipped}/fix-a-bug`]);
   assert.deepEqual((await report(1)).map(({ name }) => name), ["choose-a-way-of-working"]);
   const offer = (body: Readonly<Record<string, unknown>>) => {
     assert.ok(Array.isArray(body.messages));

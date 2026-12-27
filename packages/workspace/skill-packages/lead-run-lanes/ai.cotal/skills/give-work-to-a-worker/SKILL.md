@@ -25,7 +25,7 @@ description: "Give one part of your lane to one worker with a complete brief, an
 ## If the worker does not start
 
 Look whether the worker runs and has received the message. Do not send the same work to a second worker
-until you know that the first one does not do it.
+until you know that the first one is not doing it.
 
 ## Result
 
