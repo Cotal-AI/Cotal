@@ -3,4 +3,4 @@
 "@cotal-ai/workspace": patch
 ---
 
-Stop, Start and Restart of the background service on Windows are faster. Each of them checks Cotal's scheduled task several times, and every check used to start PowerShell and another small program.
+On Windows, Stop, Start and Restart of the background service are faster, and so is starting the agent host of a space. Each of them checks Cotal's scheduled tasks several times, and every check used to start PowerShell.

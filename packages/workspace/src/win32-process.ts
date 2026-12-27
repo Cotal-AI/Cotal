@@ -21,10 +21,12 @@ export interface Win32WorkHolder { pid: bigint; token: bigint; handle: bigint }
 export interface Win32WorkJobCounts { active: number; assigned: number; listed: number }
 export interface Win32WorkJobPin { counts(): Win32WorkJobCounts; terminate(): void; close(): void }
 
-/** A task of Windows' Task Scheduler, as it is registered. `engines` holds the process that runs each instance, and `userId` is a SID. */
+/** A task of Windows' Task Scheduler, as it is registered. `runs` holds each running instance: its process, Windows' own id for it, and the
+ *  session of that process, which is 0 when the process is gone. `userId` is a SID. */
 export interface Win32ScheduledTask {
-  readonly state: string; readonly enabled: boolean; readonly instances: number; readonly engines: readonly number[];
-  readonly actions: number; readonly execute: string; readonly arguments: string; readonly workingDirectory: string;
+  readonly state: string; readonly enabled: boolean; readonly instances: number; readonly runs: readonly { readonly pid: number; readonly id: string; readonly session: number }[];
+  readonly triggers: number; readonly restartCount: number; readonly multipleInstances: number; readonly executionTimeLimit: string; readonly allowDemandStart: boolean;
+  readonly actions: number; readonly actionType: number; readonly execute: string; readonly arguments: string; readonly workingDirectory: string;
   readonly userId: string; readonly logonType: number; readonly runLevel: number;
 }
 

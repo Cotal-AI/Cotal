@@ -71,14 +71,22 @@ std::wstring sid_of(const std::wstring &user) {
   return result;
 }
 
+struct Run {
+  std::wstring id;
+  DWORD pid = 0, session = 0;
+};
+
 struct Task {
-  std::wstring execute, arguments, working_directory, user;
-  std::vector<DWORD> engines;
+  std::wstring execute, arguments, working_directory, user, time_limit;
+  std::vector<Run> runs;
   TASK_STATE state = TASK_STATE_UNKNOWN;
-  long actions = 0;
+  long actions = 0, triggers = 0;
+  int restarts = 0;
+  TASK_ACTION_TYPE action = TASK_ACTION_EXEC;
+  TASK_INSTANCES_POLICY policy = TASK_INSTANCES_PARALLEL;
   TASK_LOGON_TYPE logon = TASK_LOGON_NONE;
   TASK_RUNLEVEL_TYPE level = TASK_RUNLEVEL_LUA;
-  VARIANT_BOOL enabled = VARIANT_FALSE;
+  VARIANT_BOOL enabled = VARIANT_FALSE, on_demand = VARIANT_FALSE;
 };
 
 // False only when Windows says that there is no such task. Every other failure is no answer.
@@ -106,14 +114,19 @@ bool read_task(const std::wstring &name, Task &found) {
     index.vt = VT_I4;
     index.lVal = i;
     ComPtr<IRunningTask> instance;
-    DWORD engine = 0;
+    Run run;
     need(running->get_Item(index, &instance), "an instance");
-    need(instance->get_EnginePID(&engine), "EnginePID");
-    found.engines.push_back(engine);
+    need(instance->get_EnginePID(&run.pid), "EnginePID");
+    run.id = text_of(instance.Get(), &IRunningTask::get_InstanceGuid, "InstanceGuid");
+    // Session 0 also stands for a process that is gone. No person's session has that number.
+    if (!ProcessIdToSessionId(run.pid, &run.session)) run.session = 0;
+    found.runs.push_back(run);
   }
 
   ComPtr<ITaskDefinition> definition;
   ComPtr<IPrincipal> principal;
+  ComPtr<ITriggerCollection> triggers;
+  ComPtr<ITaskSettings> settings;
   ComPtr<IActionCollection> actions;
   ComPtr<IAction> action;
   ComPtr<IExecAction> program;
@@ -122,9 +135,17 @@ bool read_task(const std::wstring &name, Task &found) {
   found.user = sid_of(text_of(principal.Get(), &IPrincipal::get_UserId, "UserId"));
   need(principal->get_LogonType(&found.logon), "LogonType");
   need(principal->get_RunLevel(&found.level), "RunLevel");
+  need(definition->get_Triggers(&triggers), "Triggers");
+  need(triggers->get_Count(&found.triggers), "the number of triggers");
+  need(definition->get_Settings(&settings), "Settings");
+  need(settings->get_RestartCount(&found.restarts), "RestartCount");
+  need(settings->get_MultipleInstances(&found.policy), "MultipleInstances");
+  need(settings->get_AllowDemandStart(&found.on_demand), "AllowDemandStart");
+  found.time_limit = text_of(settings.Get(), &ITaskSettings::get_ExecutionTimeLimit, "ExecutionTimeLimit");
   need(definition->get_Actions(&actions), "Actions");
   need(actions->get_Count(&found.actions), "the number of actions");
   need(actions->get_Item(1, &action), "the first action");
+  need(action->get_Type(&found.action), "the type of the first action");
   // An action that is no program has no command. The caller compares the empty texts and refuses the task.
   if (SUCCEEDED(action.As(&program))) {
     found.execute = text_of(program.Get(), &IExecAction::get_Path, "Path");
@@ -146,20 +167,39 @@ napi_value number_value(napi_env env, int64_t number) {
   return value;
 }
 
+napi_value truth_value(napi_env env, VARIANT_BOOL truth) {
+  napi_value value;
+  need(napi_get_boolean(env, truth != VARIANT_FALSE, &value));
+  return value;
+}
+
 napi_value task_value(napi_env env, const Task &task) {
   static const wchar_t *const states[] = { L"Unknown", L"Disabled", L"Queued", L"Ready", L"Running" };
   if (task.state < 0 || task.state >= static_cast<int>(sizeof(states) / sizeof(states[0]))) throw Failure{ "State", E_UNEXPECTED };
-  napi_value result, enabled, engines;
+  napi_value result, runs;
   need(napi_create_object(env, &result));
-  need(napi_get_boolean(env, task.enabled != VARIANT_FALSE, &enabled));
-  need(napi_create_array_with_length(env, task.engines.size(), &engines));
-  for (uint32_t i = 0; i < task.engines.size(); i++) need(napi_set_element(env, engines, i, number_value(env, task.engines[i])));
-  const auto put = [&](const char *name, napi_value value) { need(napi_set_named_property(env, result, name, value)); };
+  need(napi_create_array_with_length(env, task.runs.size(), &runs));
+  const auto set = [&](napi_value object, const char *name, napi_value value) { need(napi_set_named_property(env, object, name, value)); };
+  for (uint32_t i = 0; i < task.runs.size(); i++) {
+    napi_value run;
+    need(napi_create_object(env, &run));
+    set(run, "pid", number_value(env, task.runs[i].pid));
+    set(run, "id", text_value(env, task.runs[i].id));
+    set(run, "session", number_value(env, task.runs[i].session));
+    need(napi_set_element(env, runs, i, run));
+  }
+  const auto put = [&](const char *name, napi_value value) { set(result, name, value); };
   put("state", text_value(env, states[task.state]));
-  put("enabled", enabled);
-  put("instances", number_value(env, static_cast<int64_t>(task.engines.size())));
-  put("engines", engines);
+  put("enabled", truth_value(env, task.enabled));
+  put("instances", number_value(env, static_cast<int64_t>(task.runs.size())));
+  put("runs", runs);
+  put("triggers", number_value(env, task.triggers));
+  put("restartCount", number_value(env, task.restarts));
+  put("multipleInstances", number_value(env, task.policy));
+  put("executionTimeLimit", text_value(env, task.time_limit));
+  put("allowDemandStart", truth_value(env, task.on_demand));
   put("actions", number_value(env, task.actions));
+  put("actionType", number_value(env, task.action));
   put("execute", text_value(env, task.execute));
   put("arguments", text_value(env, task.arguments));
   put("workingDirectory", text_value(env, task.working_directory));

@@ -1747,7 +1747,8 @@ the remedy names PowerShell.
 Install refuses before preparing a task if its launch entry is missing or is not a file.
 A short helper process of Cotal's own asks Task Scheduler for Cotal's task, so a lookup starts no
 PowerShell and doesn't read the other tasks on the computer. Only the answer that there is no such
-task counts as absent. A lookup that fails or takes too long refuses.
+task counts as absent. A lookup that fails or takes too long refuses. The task of each space's agent
+host is looked up the same way. That one is turned off before it is deleted, so nothing can start in it.
 The Windows ownership observer loads only the read-only task and recorded-source checks in its
 worker. It reads the current SID, source digest, registered action and principal afresh on each
 observation. It does not load CLI commands or Manager startup code, and its 65-second observation

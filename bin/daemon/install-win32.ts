@@ -131,7 +131,7 @@ interface RegisteredTask {
 
 /** The task registered under this name or, without one, the SID of this account. It runs in a helper process through its source text, so
  *  it closes over nothing. Task names ignore case, so a task in another case is this one too. */
-function readTask(binding: Win32ProcessBinding, name: string | null): object {
+export function readTask(binding: Win32ProcessBinding, name: string | null): object {
   try {
     if (name === null) return { sid: binding.userSid() };
     const task = binding.scheduledTask(name);
@@ -400,7 +400,8 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
     if (r?.present === false) return { present: false };
     if (r?.present !== true || typeof r.state !== "string" || typeof r.actions !== "number" || typeof r.execute !== "string" || typeof r.arguments !== "string" || typeof r.workingDirectory !== "string" || typeof r.userId !== "string" || typeof r.logonType !== "number" || typeof r.runLevel !== "number") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `Task Scheduler did not answer for ${name} (${why}); nothing was changed`);
     if (requireInstances && (typeof r.enabled !== "boolean" || !Number.isSafeInteger(r.instances) || (r.instances as number) < 0)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "Task Scheduler did not confirm enabled state and running instances; nothing was inferred");
-    const engines = Array.isArray(r.engines) && r.engines.every(pid => Number.isSafeInteger(pid) && pid > 0) ? r.engines as number[] : undefined;
+    const runs = Array.isArray(r.runs) ? (r.runs as { pid?: unknown }[]).map(run => run?.pid) : [undefined];
+    const engines = runs.every(pid => Number.isSafeInteger(pid) && (pid as number) > 0) ? runs as number[] : undefined;
     return { present: true, enabled: r.enabled as boolean | undefined, instances: r.instances as number | undefined, ...(engines ? { engines } : {}), state: r.state, actions: r.actions, execute: r.execute, arguments: r.arguments, workingDirectory: r.workingDirectory, userId: r.userId, logonType: r.logonType, runLevel: r.runLevel };
   };
   const step = (args: readonly string[]): void => {

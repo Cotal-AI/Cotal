@@ -27,19 +27,20 @@ const SCRIPT = `$ErrorActionPreference='Stop'
 $scheduler = New-Object -ComObject 'Schedule.Service'; $scheduler.Connect()
 $task = $scheduler.GetFolder('\\').GetTask($env:TASK_UNDER_TEST); $definition = $task.Definition; $action = $definition.Actions.Item(1); $user = [string]$definition.Principal.UserId
 if ($user -notmatch '^S-1-') { $user = ([System.Security.Principal.NTAccount]::new($user)).Translate([System.Security.Principal.SecurityIdentifier]).Value }
-$engines = @(foreach ($run in $task.GetInstances(0)) { [int]$run.EnginePID })
-ConvertTo-Json -Compress -InputObject @{ state = @('Unknown', 'Disabled', 'Queued', 'Ready', 'Running')[[int]$task.State]; enabled = [bool]$task.Enabled; instances = [int]$engines.Count; engines = $engines; actions = [int]$definition.Actions.Count; execute = [string]$action.Path; arguments = [string]$action.Arguments; workingDirectory = [string]$action.WorkingDirectory; userId = $user; logonType = [int]$definition.Principal.LogonType; runLevel = [int]$definition.Principal.RunLevel }`;
-const fields = (task: Win32ScheduledTask) => JSON.stringify(Object.entries(task).sort(([a], [b]) => (a < b ? -1 : 1)));
+$settings = $definition.Settings
+$runs = @(foreach ($run in $task.GetInstances(0)) { @{ pid = [int]$run.EnginePID; id = [string]$run.InstanceGuid; session = [int](Get-Process -Id $run.EnginePID).SessionId } })
+ConvertTo-Json -Compress -Depth 4 -InputObject @{ state = @('Unknown', 'Disabled', 'Queued', 'Ready', 'Running')[[int]$task.State]; enabled = [bool]$task.Enabled; instances = [int]$runs.Count; runs = $runs; triggers = [int]$definition.Triggers.Count; restartCount = [int]$settings.RestartCount; multipleInstances = [int]$settings.MultipleInstances; executionTimeLimit = [string]$settings.ExecutionTimeLimit; allowDemandStart = [bool]$settings.AllowDemandStart; actions = [int]$definition.Actions.Count; actionType = [int]$action.Type; execute = [string]$action.Path; arguments = [string]$action.Arguments; workingDirectory = [string]$action.WorkingDirectory; userId = $user; logonType = [int]$definition.Principal.LogonType; runLevel = [int]$definition.Principal.RunLevel }`;
+const fields = (task: object): string => JSON.stringify(Object.entries(task).sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, value]) => [name, Array.isArray(value) ? value.map(fields) : value]));
 const windows = (name: string) => JSON.parse(execFileSync(system("WindowsPowerShell", "v1.0", "powershell.exe"),
   ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(SCRIPT, "utf16le").toString("base64")],
   { encoding: "utf8", windowsHide: true, env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:COTAL_|PSModulePath$)/i.test(key))), TASK_UNDER_TEST: name } }).trim()) as Win32ScheduledTask;
 
-function register(what: string, action: string, actions = action): string {
+function register(what: string, action: string, actions = action, triggers = "<Triggers />", settings = "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>"): string {
   const name = `cotal-task-read-${process.pid}-${what}`, file = join(root, `${what}.xml`);
   writeFileSync(file, `\ufeff<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers />
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">${triggers}
 <Principals><Principal id="Author"><UserId>${sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings>
+<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>${settings}</Settings>
 <Actions Context="Author">${actions}</Actions></Task>`, "utf16le");
   schtasks("/Create", "/TN", name, "/XML", file);
   registered.push(name);
@@ -54,15 +55,15 @@ try {
 
   const node = process.execPath, waiting = `-e &quot;setInterval(() =&gt; {}, 1000)&quot; &quot;a b&quot; \u00e4\u6587`;
   const name = register("program", program(node, waiting, root)), idle = binding.scheduledTask(name)!;
-  check("T3 a registered program is read as it was registered", idle.state === "Ready" && idle.enabled && idle.instances === 0 && idle.engines.length === 0 && idle.actions === 1
-    && idle.execute === node && idle.arguments === `-e "setInterval(() => {}, 1000)" "a b" \u00e4\u6587` && idle.workingDirectory === root && idle.userId === sid && idle.logonType === 3 && idle.runLevel === 0, idle);
+  check("T3 a registered program is read as it was registered", idle.state === "Ready" && idle.enabled && idle.instances === 0 && idle.runs.length === 0 && idle.actions === 1 && idle.actionType === 0 && idle.triggers === 0
+    && idle.execute === node && idle.arguments === `-e "setInterval(() => {}, 1000)" "a b" \u00e4\u6587` && idle.workingDirectory === root && idle.userId === sid && idle.logonType === 3 && idle.runLevel === 0 && idle.executionTimeLimit === "PT5M" && idle.multipleInstances === 2 && idle.restartCount === 0 && idle.allowDemandStart, idle);
   check("T4 Windows' own interface answers the same", fields(idle) === fields(windows(name)), windows(name));
   check("T5 a name in another case is the same task", fields(binding.scheduledTask(name.toUpperCase())!) === fields(idle));
 
   schtasks("/Run", "/TN", name);
   let running = binding.scheduledTask(name)!;
   for (const end = Date.now() + 20_000; running.instances === 0 && Date.now() < end; running = binding.scheduledTask(name)!) await new Promise((resolve) => setTimeout(resolve, 100));
-  check("T6 a running one names the process of its instance", running.state === "Running" && running.instances === 1 && running.engines.length === 1 && binding.creationToken(running.engines[0]!) !== undefined, running);
+  check("T6 a running one names the process of its instance", running.state === "Running" && running.instances === 1 && running.runs.length === 1 && binding.creationToken(running.runs[0]!.pid) !== undefined && running.runs[0]!.session > 0, running);
   check("T7 Windows' own interface answers the same for it", fields(running) === fields(windows(name)), windows(name));
   schtasks("/Change", "/TN", name, "/DISABLE");
   const disabled = binding.scheduledTask(name)!;
@@ -71,14 +72,17 @@ try {
 
   const two = binding.scheduledTask(register("two", program(node, "one", root), program(node, "one", root) + program(node, "two", root)))!;
   check("T9 a second action is counted, and the first one is read", two.actions === 2 && two.arguments === "one", two);
+  const set = binding.scheduledTask(register("settings", program(node, "one", root), program(node, "one", root), "<Triggers><LogonTrigger /><BootTrigger /></Triggers>",
+    "<MultipleInstancesPolicy>Queue</MultipleInstancesPolicy><AllowStartOnDemand>false</AllowStartOnDemand><RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"))!;
+  check("T10 its triggers and settings are read", set.triggers === 2 && set.multipleInstances === 1 && !set.allowDemandStart && set.restartCount === 3 && set.executionTimeLimit === "PT0S" && fields(set) === fields(windows(registered.at(-1)!)), set);
   const none = binding.scheduledTask(register("handler", "<ComHandler><ClassId>{00000000-0000-0000-0000-000000000001}</ClassId></ComHandler>"))!;
-  check("T10 an action that is no program has no command", none.actions === 1 && none.execute === "" && none.arguments === "" && none.workingDirectory === "", none);
+  check("T11 an action that is no program has no command", none.actions === 1 && none.actionType === 5 && none.execute === "" && none.arguments === "" && none.workingDirectory === "", none);
 
   const [helper, args] = windowsBindingHelper((native, task: string) => [native.userSid(), native.scheduledTask(task)], name);
   const started = performance.now(), asked = spawnSync(helper, args, { encoding: "utf8", windowsHide: true }), helperMs = Math.round(performance.now() - started);
   const whoami = execFileSync(system("whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).trim();
   const [helperSid, helperTask] = JSON.parse(asked.stdout) as [string, Win32ScheduledTask];
-  check("T11 a helper process reads the same task, and the same account as whoami names", helperSid === sid && whoami.endsWith(`"${sid}"`) && fields(helperTask) === fields(binding.scheduledTask(name)!), asked);
+  check("T12 a helper process reads the same task, and the same account as whoami names", helperSid === sid && whoami.endsWith(`"${sid}"`) && fields(helperTask) === fields(binding.scheduledTask(name)!), asked);
   const before = performance.now();
   windows(name);
   console.log(JSON.stringify({ helperMs, powershellMs: Math.round(performance.now() - before) }));
