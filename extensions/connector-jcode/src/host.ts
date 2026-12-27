@@ -664,16 +664,13 @@ export async function runJcodeHost(): Promise<void> {
 
   const sessionBusy = (): boolean => hostState.driving || hostState.turnActive;
 
-  const publishInboundHealth = (): void => {
+  const publishInboundHealth = (): Promise<void> => {
     // Keys only: a health line shows no body, so it must not ask for a role request's take.
     const pending = agent.inboxKeys("automatic").map((recvKey) => ({ recvKey }));
     const live = new Set(pending.map((item) => item.recvKey));
     for (const key of receivedAt.keys()) if (!live.has(key)) receivedAt.delete(key);
     const queued = pending.length;
-    if (queued === 0) {
-      void agent.setStatus(sessionBusy() ? "working" : "idle", "").catch(() => {});
-      return;
-    }
+    if (queued === 0) return agent.setStatus(sessionBusy() ? "working" : "idle", "").catch(() => {});
     let oldest: number | undefined;
     for (const item of pending) {
       const at = receivedAt.get(item.recvKey);
@@ -681,7 +678,7 @@ export async function runJcodeHost(): Promise<void> {
       if (oldest === undefined || at < oldest) oldest = at;
     }
     const activity = inboundQueueActivity(queued, oldest, hostState.consecutiveFailures > 0);
-    void agent.setStatus(sessionBusy() ? "working" : "waiting", activity).catch(() => {});
+    return agent.setStatus(sessionBusy() ? "working" : "waiting", activity).catch(() => {});
   };
 
   /** Commit ids the live session already accepted when the host does not own `run()`. A Cotal-owned

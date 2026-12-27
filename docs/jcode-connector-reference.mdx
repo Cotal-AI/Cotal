@@ -644,6 +644,10 @@ Harness never accepts leaves it unshown, and the next turn carries it again. The
 the previous turn's terminal status write before it accepts another goal, so that earlier idle cannot
 complete a goal the next native turn is still processing.
 
+Jcode can start a turn of its own right after one ends. Jcode 0.99.0's terminal does so to remind it of
+open todos. The next goal, an owner's turn and everything else that needs a new turn then wait until
+that turn has ended too. A directed message still enters the soft-interrupt queue meanwhile.
+
 ## Unsupported operations
 
 On `SIGINT` or `SIGTERM`, the host shuts down its private Jcode tree and records the received
