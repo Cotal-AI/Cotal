@@ -1,15 +1,16 @@
 import { lookup } from "node:dns/promises";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
 import { runningTimer } from "@cotal-ai/core";
 import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, timeUpdatePart, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
-import { releaseArchiveMetadata } from "../lib/release-archive.js";
+import { archiveDigests, releaseArchiveMetadata } from "../lib/release-archive.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { leaveOutUnusedPrograms } from "../lib/unused-programs.js";
 import { readStamp } from "../seed/authority.js";
+import { platformExcludesHost } from "../seed/verify.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
@@ -187,10 +188,12 @@ async function npmProxyRefusal(result: CommandResult, rt: UpdateRuntime): Promis
 
 /** Resolve installed first-party surfaces in a disposable prefix, including their npm dependencies.
  *  Await npm asynchronously so an interrupt can remove the private configuration while npm runs. */
-async function checkInstalledClosure(version: string, releasePackages: ReadonlySet<string>, rt: UpdateRuntime): Promise<void> {
+export async function checkInstalledClosure(version: string, releasePackages: ReadonlySet<string>, rt: UpdateRuntime, platform = process.platform): Promise<void> {
   const names = [...new Set(rt.extensions().filter(isReleaseExtension).map(entry => entry.pkg))];
   if (!names.length) return;
   const staging = mkdtempSync(join(tmpdir(), "cotal-closure-check-"));
+  let retain = false;
+  const discard = () => { if (!retain) rmSync(staging, { recursive: true, force: true, maxRetries: 3 }); };
   try {
     // Reconciliation supplies first-party peers from the target CLI, not the registry's latest tag.
     // Constrain npm to that verified release graph without skipping third-party peers.
@@ -209,16 +212,67 @@ async function checkInstalledClosure(version: string, releasePackages: ReadonlyS
         recorded = true;
       }
     } catch { /* Without a readable owner record, a retry must leave this project alone. */ }
-    const result = await rt.npmAsync(args, recorded ? staging : undefined, recorded);
-    if (result.signal) throw new DependencyCheckInterrupted(`npm dependency check was terminated by ${result.signal}`);
-    if (result.status !== 0) {
+    const requireSuccess = (result: CommandResult) => {
+      if (result.signal) throw new DependencyCheckInterrupted(`npm dependency check was terminated by ${result.signal}`);
+      if (result.status === 0) return;
       const detail = `installed extension dependency closure is unavailable: ${failure(result.stderr.trim() ? { ...result, stdout: "" } : result)}`;
       if (/^npm (?:error|ERR!) code ENOSPC\s*$/m.test(result.stderr)) throw new DependencyCheckNoSpace(detail);
       throw releaseReadError(result, detail, { installedSpecs: specs });
+    };
+    if (platform === "win32") {
+      const path = join(staging, "package.json"), manifest = readFileSync(path);
+      const cancel = archiveCancel(), timeouts: { timedOut?: ReleaseCheckTimedOut } = {};
+      const run = async (command: string[], names: string[]) => {
+        try { return await limitedNpm(rt, command, staging, cancel, "cache", names, timeouts); }
+        catch (error) { retain ||= error instanceof ReleaseCheckStopUnconfirmed; throw error; }
+      };
+      const completed = (result: CommandResult): boolean => {
+        if (result.signal && !result.stopped) throw new DependencyCheckInterrupted(`npm dependency check was terminated by ${result.signal}`);
+        return result.status === 0 && !result.stopped;
+      };
+      const checked = await withArchiveInterrupt(cancel, async () => {
+        const resolved = await run(args.map(arg => arg === "--package-lock=false" ? "--package-lock-only" : arg), specs);
+        if (!completed(resolved)) return false;
+        const archives = connectorLockArchives(staging, names, version);
+        if (!archives) return false;
+        const groups = Array.from({ length: Math.ceil(archives.length / 6) }, (_, index) => archives.slice(index * 6, index * 6 + 6));
+        const options = args.slice(3, -specs.length).filter(arg => !["--package-lock=false", "--prefer-online", "--no-audit", "--no-fund"].includes(arg));
+        const results = await settleBounded(groups, group => run(["cache", "add", ...group, ...options, "--prefer-offline"], group));
+        return results.map(result => {
+          if (result.status === "rejected") throw result.reason;
+          return completed(result.value);
+        }).every(Boolean);
+      }, discard);
+      if (checked) return;
+      rmSync(join(staging, "package-lock.json"), { force: true });
+      writeFileSync(path, manifest);
     }
-  } finally {
-    rmSync(staging, { recursive: true, force: true, maxRetries: 3 });
+    requireSuccess(await rt.npmAsync(args, recorded ? staging : undefined, recorded));
+  } finally { discard(); }
+}
+
+function connectorLockArchives(staging: string, roots: readonly string[], version: string): string[] | undefined {
+  type Entry = Parameters<typeof platformExcludesHost>[0] & {
+    name?: string; version?: string; resolved?: string; integrity?: string; optional?: boolean;
+    link?: boolean; inBundle?: boolean; hasShrinkwrap?: boolean; bundleDependencies?: string[];
+  };
+  let entries: Record<string, Entry>;
+  try { entries = JSON.parse(readFileSync(join(staging, "package-lock.json"), "utf8")).packages; } catch { return; }
+  if (!entries || typeof entries !== "object") return;
+  if (roots.some(name => entries[`node_modules/${name}`]?.version !== version)) return;
+  const archives = new Set<string>();
+  for (const [path, entry] of Object.entries(entries)) {
+    if (!path) continue;
+    if (!path.startsWith("node_modules/") || !entry || entry.link || entry.inBundle || entry.hasShrinkwrap || entry.bundleDependencies?.length) return;
+    if (entry.optional && platformExcludesHost(entry)) continue;
+    const slot = path.split("node_modules/").at(-1)!;
+    const name = entry.name ?? slot;
+    if (entry.resolved === "file:unused-program.tgz" && name === "cotal-unused-program" && slot.startsWith("@anthropic-ai/claude-agent-sdk-")) continue;
+    const url = typeof entry.resolved === "string" && URL.parse(entry.resolved);
+    if (!/^(@[\w.-]+\/)?[\w.-]+$/.test(name) || !entry.version || !/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(entry.version) || typeof entry.integrity !== "string" || !archiveDigests(entry.integrity).length || !url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return;
+    archives.add(`${name}@${entry.version}`);
   }
+  return [...archives];
 }
 
 /** How long one npm call of the release archive check may run before it is stopped. These are a backstop against a process that never exits,
@@ -409,14 +463,19 @@ function onArchiveInterrupt(signal: NodeJS.Signals): void {
 }
 
 async function interruptibleArchives(version: string, rt: UpdateRuntime, timed: boolean, cancel: ArchiveCancel): Promise<ReadonlySet<string>> {
+  return withArchiveInterrupt(cancel, () => checkReleaseArchives(version, rt, timed, cancel));
+}
+
+async function withArchiveInterrupt<T>(cancel: ArchiveCancel, work: () => Promise<T>, discard?: () => void): Promise<T> {
   // Where the check's npm calls take no stop, catching the interrupt would wait for npm instead of ending. On Windows a stop ends the
   // npm processes it finds under cmd.exe, and only Ctrl-C (SIGINT) and a console close (SIGHUP) can arrive: Windows never raises SIGTERM.
-  if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return checkReleaseArchives(version, rt, timed, cancel);
+  if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return work();
   if (liveArchiveChecks.size === 0) for (const signal of FORWARDED_SIGNALS) process.on(signal, onArchiveInterrupt);
   liveArchiveChecks.add(cancel);
-  try { return await checkReleaseArchives(version, rt, timed, cancel); }
+  try { return await work(); }
   finally {
     liveArchiveChecks.delete(cancel);
+    if (archiveInterrupt) discard?.();
     // An interrupted check never answers: the last one to finish its cleanup ends the process for all of them.
     if (liveArchiveChecks.size > 0) { if (archiveInterrupt) await new Promise<never>(() => {}); }
     else {
