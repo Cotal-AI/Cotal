@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 export interface PackageManifest { readonly name?: unknown; readonly version?: unknown; readonly optionalDependencies?: Record<string, string> }
@@ -16,9 +16,14 @@ export function missingOptional(manifest: PackageManifest | undefined, prefix: s
     .map(({ spec }) => spec);
 }
 
-/** npm puts what `pkg` needs into the `node_modules` of `pkg` itself or into the one of `prefix`. Node takes the first of the two folders that is there,
- *  also a broken one. It would go on to the folders above `prefix`, but what lies there wasn't installed by Cotal, so it doesn't count. */
+/** A folder that can't be looked at, or goes away meanwhile, isn't there. */
+function isFolder(path: string): boolean {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+}
+
+/** npm puts what `pkg` needs into the `node_modules` of `pkg` itself or into the one of `prefix`. An `import` takes the first of the two folders that is
+ *  there, also a broken one. It would go on to the folders above `prefix`, but what lies there wasn't installed by Cotal, so it doesn't count. */
 function installedFor(prefix: string, pkg: string, name: string): PackageManifest | undefined {
   const own = join(prefix, "node_modules", pkg, "node_modules", name);
-  return manifestIn(existsSync(own) && statSync(own).isDirectory() ? own : join(prefix, "node_modules", name));
+  return manifestIn(isFolder(own) ? own : join(prefix, "node_modules", name));
 }
