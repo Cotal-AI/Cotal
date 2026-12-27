@@ -66,13 +66,19 @@ An embedding can call `mgr.sleep(name)` and `mgr.wake(name)` for an idle managed
 OpenCode, Claude Code, Hermes or Jcode seat on the built-in PTY runtime in an authenticated space.
 Hermes supports sleep on Linux and macOS with a managed profile. A seat on any other connector refuses
 to sleep and keeps running. A sleeping seat keeps its name, lifecycle and
-queued messages without using a live seat slot. Wake reopens the saved conversation when it still
-exists, or starts a new conversation under the same lifecycle when the saved one is gone.
+queued messages without using a live seat slot. Wake reopens the saved conversation when it can
+verify it. For Pi, the Manager checks the file recorded at ordinary sleep, even after a restart.
+If it verifies that the file is absent, it starts a new conversation under the same lifecycle and
+gives the agent a notice. An inconclusive file check leaves the seat asleep. For Pi records written
+by an older Manager, Pi must reopen the conversation by ID for the wake to succeed.
 
 A Codex seat woken by a Manager that restarted while it slept reopens its conversation by its
 thread ID in the seat's own Codex home. If Codex cannot reopen that thread, the wake refuses, no
 new conversation starts, and the seat stays asleep with its messages kept. A wake by the Manager
-that put the seat to sleep follows the rule above.
+that put the seat to sleep can start a new conversation if the recorded file is confirmed absent.
+
+OpenCode checks the recorded session ID against its own store. If it cannot reopen that session,
+the seat stays asleep.
 
 On Linux and macOS, a Jcode seat reopens its saved conversation by ID inside its private home. If
 the conversation cannot be reopened, the seat stays asleep. Ordinary sleep requires a headless seat.

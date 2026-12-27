@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -46,6 +46,7 @@ import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
 import { readRetainedSource } from "./retained-source.js";
+import { inspectSleepSessionFile } from "./sleep-session-file.js";
 import { USER_SLEEP_WAKE_BY_MARGIN_MS } from "./presence-keeper.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -71,6 +72,11 @@ function wakeFailureCause(cause: unknown): string {
   if (text.length <= 300) return text || "no cause was reported";
   const splitsPair = /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(299, 301));
   return `${text.slice(0, splitsPair ? 299 : 300)}…`;
+}
+
+function hideWakeFile(cause: unknown, sessionFile: AsleepSeatRecord["sleep"]["sessionFile"]): string {
+  const text = rejectionText(cause);
+  return sessionFile ? text.replaceAll(sessionFile, "the saved conversation file") : text;
 }
 
 /** Use only where the launch has not reached spawn or the runtime has refused before handoff. */
@@ -100,7 +106,7 @@ function renderWakeNotice(asleepAt: number, wokeAt: number, missingSessionId?: s
   return `\n\n${lines.join("\n")}\n`;
 }
 
-export function sha256File(path: string): string {
+function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
@@ -116,30 +122,6 @@ export function seatIdOf(record: AsleepSeatRecord): string {
   return record.agent.identity.mode === "user"
     ? principalKey(record.agent.identity.owner, record.agent.identity.actor).key
     : record.agent.identity.id;
-}
-
-/** A Claude Code wake whose recorded conversation is gone: nothing starts, and the seat stays asleep. */
-function claudeConversationGone(name: string): WakeRelaunchFailure & { outcome: "not-executed" } {
-  return wakeDidNotStart(name, "its saved conversation is missing and cannot be reopened");
-}
-
-function sessionExistsOnHost(sessionId: string): boolean {
-  const home = process.env.HOME ?? process.env.USERPROFILE;
-  if (!home) return true;
-  const piSessions = join(home, ".pi", "agent", "sessions");
-  if (!existsSync(piSessions)) return false;
-  const walk = (dir: string): boolean => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (walk(full)) return true;
-      } else if (entry.isFile() && (entry.name === `${sessionId}.jsonl` || entry.name.endsWith(`_${sessionId}.jsonl`))) {
-        return true;
-      }
-    }
-    return false;
-  };
-  return walk(piSessions);
 }
 
 /** Authorize a caller against a sleeping or live seat target. */
@@ -297,7 +279,7 @@ export async function preValidateWakeAuthority(
       await m["validateRetainedAuthority"](updated.agent, updated.stopped ? "keep-stopped" : "relaunch");
       return { ok: true, record: updated };
     } catch (error) {
-      return { ok: false, reply: wakeDidNotStart(name, error, record.sleep.sessionId) };
+      return { ok: false, reply: wakeDidNotStart(name, hideWakeFile(error, record.sleep.sessionFile), record.sleep.sessionId) };
     }
   }
   if (record.agent.identity.mode === "user") {
@@ -314,7 +296,7 @@ export async function preValidateWakeAuthority(
       }
       return { ok: true, record };
     } catch (error) {
-      const text = rejectionText(error).replaceAll(record.sleep.sessionId, "the recorded conversation");
+      const text = hideWakeFile(error, record.sleep.sessionFile).replaceAll(record.sleep.sessionId, "the recorded conversation");
       const grantChanged = /is incarnation |no longer matches the inventory|replacement principal|revoked|retired|superseded|replaced|no longer granted|CURRENT grant|not active|no managed actor/.test(text);
       if (grantChanged) {
         return {
@@ -395,48 +377,37 @@ export interface WokenLaunchDeps {
   recordPlacement: (process?: AsleepSeatRecord["wakeProcess"]) => void;
 }
 
+function wakeConversation(record: AsleepSeatRecord, recovered: boolean) {
+  const { connector } = record.agent.launch;
+  const { sessionFile } = record.sleep;
+  if (record.stopped) return { conversation: "same" as const, owned: true };
+  // These harnesses verify their own store. Codex resolves a recovered thread in its private home.
+  const owned = connector === "jcode" || connector === "hermes" || (connector === "codex" && recovered);
+  // An older record has no path. Reopen by ID, but never infer absence from that record.
+  if (owned || connector === "claude" || connector === "opencode" || sessionFile === undefined)
+    return { conversation: "same" as const, owned };
+  if (sessionFile === null) return undefined;
+  const { state } = inspectSleepSessionFile(sessionFile);
+  if (state === "unknown") return undefined;
+  return { conversation: state === "missing" ? "fresh" as const : "same" as const, owned, sessionFile };
+}
+
 /** Relaunch a sleeping `sleepPolicy === "stop"` seat with its wake notice injected into a transient persona snapshot. */
 export async function relaunchSleepingSeat(
   deps: WokenLaunchDeps,
   record: AsleepSeatRecord,
-  sessionFile: string | undefined,
+  recovered: boolean,
   wokeAt: number,
 ): Promise<{ ok: true; sessionId: string; conversation: "same" | "fresh"; lifecycleUid: string } | WakeRelaunchFailure> {
   const sleepInfo = record.sleep;
   const origSource = record.agent.launch.source;
   const name = record.agent.name;
-  let conversation: "same" | "fresh" = "same";
-  let persisted = sleepInfo.sessionDigest !== undefined;
+  const match = wakeConversation(record, recovered);
+  if (!match) return wakeDidNotStart(name, "could not verify whether its saved conversation is still there");
+  const { conversation, owned, sessionFile } = match;
   let tempDir: string | undefined;
   let wakeEntry: ManagerResumeAgent;
-  // A Codex seat recovered after a Manager restart has the digest but not the rollout's path, so
-  // whether its conversation is still there is unknown. Its host resumes the recorded thread by id
-  // in the seat's own Codex home and refuses any other thread, so that resume is the check: no
-  // lookup decides fresh, and a refused resume leaves the seat asleep.
-  // Jcode and Hermes prove the conversation inside the seat's own home before they launch.
-  const provesOwn = record.agent.launch.connector === "jcode" || record.agent.launch.connector === "hermes";
-  const resumeById = provesOwn ||
-    (record.agent.launch.connector === "codex" && (record.stopped !== undefined || (sessionFile === undefined && persisted)));
   try {
-    if (provesOwn) {
-      // This includes a conversation that never had a turn.
-      persisted = true;
-    } else if (record.stopped) {
-      persisted = false;
-    } else if (resumeById) {
-      // The connector owns the existence check and cannot wake into a fresh conversation.
-    } else if (sessionFile !== undefined) {
-      persisted = existsSync(sessionFile);
-      if (!persisted && record.agent.launch.connector === "claude") return claudeConversationGone(name);
-      if (!persisted) conversation = "fresh";
-    } else if (persisted && record.agent.launch.connector === "claude") {
-      // The path is not kept across a Manager restart, so a Claude Code wake cannot tell its recorded
-      // conversation is still there; the connector's reopen checks the transcript and refuses by name.
-    } else if (persisted && !sessionExistsOnHost(sleepInfo.sessionId)) {
-      conversation = "fresh";
-      persisted = false;
-    }
-
     const root = ensureDirNoSymlink(deps.config.workspaceRoot, ".cotal", "run", "sleep-wake", deps.config.space);
     tempDir = mkdtempSync(join(root, `${record.agent.identity.lifecycleUid}-`));
     const tempPersonaPath = join(tempDir, "persona.md");
@@ -460,24 +431,18 @@ export async function relaunchSleepingSeat(
     });
   } catch (error) {
     removeWakePersona(name, tempDir);
-    return wakeDidNotStart(name, error, sleepInfo.sessionId);
+    return wakeDidNotStart(name, hideWakeFile(error, sleepInfo.sessionFile), sleepInfo.sessionId);
   }
 
   try {
-    const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, persisted, resumeById || record.stopped !== undefined);
+    const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, owned);
     if (!reply.ok) {
       // Only a proved exit permits a fresh-conversation retry for connectors that support it.
-      if (!record.stopped && reply.code === "OPERATION_FAILED" && conversation === "same" && persisted && !resumeById && !deps.m["agents"].has(name) && record.agent.launch.connector !== "claude") {
-        let disappeared: boolean;
-        try {
-          disappeared = sessionFile ? !existsSync(sessionFile) : !sessionExistsOnHost(sleepInfo.sessionId);
-        } catch {
-          return reply;
-        }
-        if (disappeared) {
+      if (reply.code === "OPERATION_FAILED" && conversation === "same" && sessionFile !== undefined && !deps.m["agents"].has(name)) {
+        if (inspectSleepSessionFile(sessionFile).state === "missing") {
           removeWakePersona(name, tempDir);
           tempDir = undefined;
-          const retried = await relaunchSleepingSeat(deps, record, sessionFile, wokeAt);
+          const retried = await relaunchSleepingSeat(deps, record, recovered, wokeAt);
           // The first launch ran, even if a fresh launch could not be attempted.
           if (!retried.ok && retried.outcome === "not-executed") {
             return {
@@ -500,7 +465,7 @@ export async function relaunchSleepingSeat(
       lifecycleUid: managed.lifecycleUid,
     };
   } catch (error) {
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${name}'s wake; custody was kept (${wakeFailureCause(rejectionText(error).replaceAll(sleepInfo.sessionId, "the recorded conversation"))})` };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${name}'s wake; custody was kept (${wakeFailureCause(hideWakeFile(error, sleepInfo.sessionFile).replaceAll(sleepInfo.sessionId, "the recorded conversation"))})` };
   } finally {
     removeWakePersona(name, tempDir);
   }
@@ -519,7 +484,6 @@ async function resolveWakeLaunchSpec(
   deps: WokenLaunchDeps,
   record: AsleepSeatRecord,
   wakeEntry: ManagerResumeAgent,
-  persistedSession: boolean,
 ) {
   const connector = await deps.m["resolveConnector"](wakeEntry.launch.connector);
   if (!connector.supportsSleep || !connector.supportsSessionReopen || !connector.supportsSessionContinuation) {
@@ -544,7 +508,6 @@ async function resolveWakeLaunchSpec(
     record.stopped && record.agent.identity.mode === "static" ? "keep-stopped" : "relaunch");
   const config = loadCotalConfig(deps.config.workspaceRoot, isTrustedProject);
   const retainedSession = wakeEntry.launch.sessionId;
-  const useReopen = retainedSession !== undefined && (record.stopped !== undefined || exact || persistedSession);
   const launchOpts: LaunchOpts = {
     name: wakeEntry.name,
     displayName: wakeEntry.displayName,
@@ -562,8 +525,7 @@ async function resolveWakeLaunchSpec(
     modes: wakeEntry.launch.modes,
     skills: prepareSeatSkills({ workspaceRoot: deps.config.workspaceRoot, lifecycleUid: wakeEntry.identity.lifecycleUid, agent: wakeEntry.name, space: wakeEntry.space, choice: skillChoice }),
     launchOptions,
-    continueSession: retainedSession !== undefined && !useReopen ? retainedSession : undefined,
-    reopenSession: useReopen ? retainedSession : undefined,
+    reopenSession: retainedSession,
     subscribe: wakeEntry.launch.subscribe,
     allowSubscribe: wakeEntry.launch.allowSubscribe,
     allowPublish: wakeEntry.launch.allowPublish,
@@ -588,14 +550,13 @@ async function prepareWakeStart(
   deps: WokenLaunchDeps,
   record: AsleepSeatRecord,
   wakeEntry: ManagerResumeAgent,
-  persistedSession: boolean,
 ) {
   let spec: LaunchSpec | undefined;
   let custody: RuntimeReference | undefined;
   const seat = { name: wakeEntry.name, id: seatIdOf(record), lifecycleUid: wakeEntry.identity.lifecycleUid };
   try {
-    const built = await resolveWakeLaunchSpec(deps, record, wakeEntry, persistedSession);
-    if (!built.ok) return wakeDidNotStart(wakeEntry.name, built.error, record.sleep.sessionId);
+    const built = await resolveWakeLaunchSpec(deps, record, wakeEntry);
+    if (!built.ok) return wakeDidNotStart(wakeEntry.name, hideWakeFile(built.error, record.sleep.sessionFile), record.sleep.sessionId);
     spec = built.spec;
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname(), ...built.consentEnv };
     const principal = principalKey(seatOwnerOf(record), seatActorOf(record)).key;
@@ -615,7 +576,7 @@ async function prepareWakeStart(
     return { ...built, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody };
   } catch (error) {
     removeOwned(wakeEntry.name, ownedLaunchArtifactDirs(spec?.artifacts));
-    return refuseWakeWithCustody(deps.m, seat, custody, error, record.sleep.sessionId);
+    return refuseWakeWithCustody(deps.m, seat, custody, error, record.sleep);
   }
 }
 
@@ -624,16 +585,16 @@ async function refuseWakeWithCustody(
   seat: { name: string; id: string; lifecycleUid: string },
   reserved: RuntimeReference | undefined,
   cause: unknown,
-  sessionId?: string,
+  sleep: AsleepSeatRecord["sleep"],
 ): Promise<WakeRelaunchFailure> {
-  const reply = wakeDidNotStart(seat.name, cause, sessionId);
+  const reply = wakeDidNotStart(seat.name, hideWakeFile(cause, sleep.sessionFile), sleep.sessionId);
   if (reserved) {
     try {
       await manager["seatCustody"].clearRefusedWakeCustody(seat, reserved);
     } catch (error) {
       const refused = {
         ...reply,
-        error: `${reply.error}; could not clear ${seat.name}'s refused wake reservation (${wakeFailureCause(error)})`,
+        error: `${reply.error}; could not clear ${seat.name}'s refused wake reservation (${wakeFailureCause(hideWakeFile(error, sleep.sessionFile))})`,
       };
       wakeFailureDetails.set(refused, wakeFailureDetails.get(reply)!);
       return refused;
@@ -647,10 +608,9 @@ async function spawnWokenProcess(
   record: AsleepSeatRecord,
   wakeEntry: ManagerResumeAgent,
   origSource: ManagerResumeAgent["launch"]["source"],
-  persistedSession: boolean,
   ownedFailureText = false,
 ): Promise<{ ok: true } | WakeRelaunchFailure> {
-  const prepared = await prepareWakeStart(deps, record, wakeEntry, persistedSession);
+  const prepared = await prepareWakeStart(deps, record, wakeEntry);
   if (!prepared.ok) return prepared;
   const { connector, runtime, launchOpts, spec, retainedSession, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody } = prepared;
   let handle;
@@ -659,8 +619,8 @@ async function spawnWokenProcess(
     handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody, wakeEntry.launch.connector);
   } catch (error) {
     // A runtime can lose the handle after starting a child. Only SpawnRefused proves no handoff.
-    if (error instanceof SpawnRefused) return refuseWakeWithCustody(deps.m, seat, custody, error, record.sleep.sessionId);
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start; custody was kept (${wakeFailureCause(error)})` };
+    if (error instanceof SpawnRefused) return refuseWakeWithCustody(deps.m, seat, custody, error, record.sleep);
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start; custody was kept (${wakeFailureCause(hideWakeFile(error, record.sleep.sessionFile))})` };
   }
   try {
     const pid = handle.pid;
@@ -673,7 +633,7 @@ async function spawnWokenProcess(
     else if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, host: processHost(), start, workReference: handle.workReference });
   } catch (error) {
     try { handle.stop({ graceful: false }); } catch { /* The durable wake intent remains held. */ }
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${wakeEntry.name}'s wake process; custody was kept (${wakeFailureCause(error)})` };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${wakeEntry.name}'s wake process; custody was kept (${wakeFailureCause(hideWakeFile(error, record.sleep.sessionFile))})` };
   }
   const idObj = record.agent.identity;
   let control: typeof spec.control;
@@ -752,7 +712,7 @@ async function spawnWokenProcess(
   };
   deps.m["agents"].set(wakeEntry.name, managed);
   deps.parts.namesCapacity.placed(wakeEntry.name);
-  if (controlFailure !== undefined) return stopFailedWake(deps, managed, controlFailure, ownedFailureText);
+  if (controlFailure !== undefined) return stopFailedWake(deps, managed, controlFailure, ownedFailureText, record.sleep.sessionFile);
   // Readiness keeps its original budget, from the moment this launch runs. The session proof may
   // arrive until the end of that budget or 15 s after readiness ended, whichever is later.
   const readyBy = performance.now() + readinessTimeoutMs;
@@ -777,7 +737,7 @@ async function spawnWokenProcess(
     }
     managed.launch.sessionId = actual;
   } catch (error) {
-    return stopFailedWake(deps, managed, error, ownedFailureText);
+    return stopFailedWake(deps, managed, error, ownedFailureText, record.sleep.sessionFile);
   }
   return { ok: true };
 }
@@ -791,9 +751,9 @@ function journalWakeWorkScope(deps: WokenLaunchDeps, spec: ScopedLaunchSpec): vo
 
 /** `ownedText`: the reply carries only the Manager's own text, and the cause, which can hold the
  *  seat's output, is written nowhere: not to the reply, a log or the failure details. */
-async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, cause: unknown, ownedText = false): Promise<WakeRelaunchFailure> {
+async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, cause: unknown, ownedText: boolean, sessionFile?: string | null): Promise<WakeRelaunchFailure> {
   managed.terminalizing = true;
-  const detail = rejectionText(cause);
+  const detail = hideWakeFile(cause, sessionFile);
   const shown = ownedText ? `${managed.name}'s wake did not finish (the recorded conversation could not be reopened)`
     : wakeFailureCause(managed.launch.sessionId ? detail.replaceAll(managed.launch.sessionId, "the recorded conversation") : detail);
   try {
@@ -804,6 +764,6 @@ async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, caus
     wakeFailureDetails.set(reply, shown);
     return reply;
   } catch (error) {
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `${shown}; custody was kept because exit was not confirmed${ownedText ? "" : ` (${wakeFailureCause(error)})`}` };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `${shown}; custody was kept because exit was not confirmed${ownedText ? "" : ` (${wakeFailureCause(hideWakeFile(error, sessionFile))})`}` };
   }
 }
