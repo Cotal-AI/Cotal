@@ -17,8 +17,8 @@
  *  N3 the task definition: UTF-16 with a byte order mark, the user's SID on the trigger and the
  *     principal, interactive token at least privilege, and arguments that a Microsoft C runtime
  *     split returns unchanged; `%` and `"` refuse;
- *  N4 the scheduled-task lifecycle: the SID comes from whoami, the task read gets the name only
- *     through its environment, an existing task or definition that is not Cotal's refuses CONFLICT,
+ *  N4 the scheduled-task lifecycle: the SID and the task are read by a helper process that gets the
+ *     name as data, never as script text, an existing task or definition that is not Cotal's refuses CONFLICT,
  *     one of Cotal's own with no record is taken over even when its program is gone, register runs
  *     `/Create /XML` then `/Run`, a task whose command changed refuses removal, and remove disables,
  *     ends only a running task, and deletes it;
@@ -1023,52 +1023,28 @@ try {
     const paths: DaemonPaths = { dir: join(root, "wrun"), socket: process.platform === "win32" ? `\\\\.\\pipe\\cotal-smoke-absent-${process.pid}` : join(root, "wrun", "s"), state, lock: join(state, "daemon.lock") };
     const posixArgv = ["/opt/node", "/opt/cotal.js", "daemon", "serve"];
     let task: Record<string, unknown> = { present: false };
+    // The helper's last argument is the name of the task, or null when it asks for this account.
+    const asksTask = (c: Pick<Call, "file" | "args">) => c.file === process.execPath && JSON.parse(c.args.at(-1)!) !== null;
     // The working directory the adapter writes is the home it reads, which Windows takes from USERPROFILE.
     const security = { userId: sid, logonType: 3, runLevel: 0, workingDirectory: homedir(), enabled: true, instances: 0 };
     const r = recorder((c) => {
-      if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
-      if (c.file.endsWith("powershell.exe")) return { stdout: `\uFEFF${JSON.stringify(task)}\r\n` };
+      if (c.file === process.execPath) return { stdout: JSON.stringify(asksTask(c) ? task : { sid }) };
       return {};
     });
     const service = scheduledTaskService(r.run);
     const plan = service.plan(paths, undefined, posixArgv, () => { throw new Error("a task pins no PATH"); });
-    const ps = r.calls.find((c) => c.file.endsWith("powershell.exe"))!;
-    check("only the install preflight gets a 60-second native timeout", ps.timeoutMs === 60_000 && r.calls[0]!.timeoutMs === undefined);
-    const delayed = (ms: number) => recorder((c) => c.file.endsWith("whoami.exe")
-      ? { stdout: `"host\\user","${sid}"\r\n` }
-      // Exercise the real native runner with a safe child and a shorter time scale.
-      : nativeRun(process.execPath, ["-e", `setTimeout(() => console.log('{"present":false}'), ${ms})`], undefined, c.timeoutMs! / 30));
+    const asked = r.calls.find(asksTask)!;
     const planWith = (run: NativeRun) => scheduledTaskService(run).plan(paths, undefined, posixArgv, () => "");
-    check("a task read beyond the old budget can finish and plan the install", planWith(delayed(1100).run).unit === name);
-    const stalled = delayed(60_000);
-    check("a task read beyond the new budget still refuses without publishing", code(() => planWith(stalled.run)) === "DEPENDENCY_UNAVAILABLE"
+    const stalled = recorder((c) => asksTask(c)
+      // Exercise the real native runner with a safe child and a shorter time scale.
+      ? nativeRun(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], undefined, 1_000) : { stdout: JSON.stringify({ sid }) });
+    check("a task read that never answers refuses without publishing", code(() => planWith(stalled.run)) === "DEPENDENCY_UNAVAILABLE"
       && stalled.calls.length === 2 && !existsSync(plan.unitPath));
-    const script = Buffer.from(ps.args.at(-1)!, "base64").toString("utf16le");
-    // Windows PowerShell 5.1 module manifests. Inspect the actual EncodedCommand from plan,
-    // without executing PowerShell on this host. It asks for one task: listing them all takes seconds.
-    const commandModules: Record<string, string> = {
-      "Import-Module": "Microsoft.PowerShell.Core",
-      "New-Object": "Microsoft.PowerShell.Utility",
-      "ConvertTo-Json": "Microsoft.PowerShell.Utility",
-    };
-    const imported = new Set(["Microsoft.PowerShell.Core"]);
-    const seen = new Set<string>();
-    let manifestModule: string | undefined;
-    for (const line of script.split("\n")) {
-      // This fixed query uses unabbreviated Verb-Noun cmdlets. Unknown additions need a manifest entry.
-      for (const match of line.matchAll(/\b[A-Z][a-zA-Z]*-[A-Z][a-zA-Z]*\b/gi)) {
-        const command = match[0];
-        const module = commandModules[command];
-        seen.add(command);
-        check(`task lookup ${command}: ${module ?? "unknown module"} imported before use`, module !== undefined && imported.has(module));
-      }
-      // The script names each module's manifest under $PSHOME, then imports that manifest.
-      manifestModule = /^\$manifest=\[IO\.Path\]::Combine\(\$PSHOME,'Modules','([\w.]+)','\1\.psd1'\)$/.exec(line)?.[1] ?? manifestModule;
-      if (line === "Import-Module $manifest" && manifestModule) imported.add(manifestModule);
-    }
-    for (const command of Object.keys(commandModules)) check(`task lookup covers ${command}`, seen.has(command));
-    check("the SID comes from whoami", r.calls[0]!.file.endsWith("whoami.exe") && r.calls[0]!.args.join(" ") === "/user /fo csv /nh");
-    check("the task read takes the name only from its environment", ps.env?.COTAL_DAEMON_TASK === name && !script.includes(name) && ps.args.slice(0, 4).join(" ") === "-NoLogo -NoProfile -NonInteractive -EncodedCommand");
+    for (const [what, answer] of [["says why it failed", { stdout: '{"failure":"Task Scheduler: Connect failed (HRESULT 0x80070005)"}' }], ["ends without an answer", { status: 1, detail: "no answer" }], ["answers something else", { stdout: "[]" }]] as const)
+      check(`a task read that ${what} is not an absent task`, code(() => planWith(recorder((c) => asksTask(c) ? answer : { stdout: JSON.stringify({ sid }) }).run)) === "TARGET_UNAVAILABLE");
+    check("an account that isn't named refuses before any task is read", code(() => planWith(recorder(() => ({ stdout: '{"sid":"host\\\\user"}' })).run)) === "TARGET_UNAVAILABLE");
+    check("this account is asked first, once", r.calls.filter((c) => c.file === process.execPath && !asksTask(c)).length === 1 && !asksTask(r.calls[0]!) && r.calls[0]!.timeoutMs === undefined);
+    check("the task read takes the name as data, not as script text", asked.args[0] === "-e" && !asked.args[1]!.includes(name) && asked.args.at(-1) === JSON.stringify(name) && asked.args.length === 4 && asked.timeoutMs === undefined);
     check("plan names the task and its definition file", plan.unit === name && plan.unitPath === join(state, "service-task.xml") && plan.mechanism === "scheduled-task");
     check("plan states restart and start from the bytes", plan.restart === "every PT1M unless running (IgnoreNew)" && plan.wantedBy === `logon of ${sid}`, plan);
     task = { present: true, ...security, state: "Ready", actions: 1, execute: "x", arguments: "" };
@@ -1118,8 +1094,7 @@ try {
       const own = { ...gone, execute: /<Command>([^<]*)</.exec(text)![1], arguments: /<Arguments>([^<]*)</.exec(text)![1] };
       let now: Record<string, unknown> = { ...gone, state: "Running", instances: 1 };
       const live = recorder((c) => {
-        if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
-        if (c.file.endsWith("powershell.exe")) return { stdout: JSON.stringify(now) };
+        if (c.file === process.execPath) return { stdout: JSON.stringify(asksTask(c) ? now : { sid }) };
         if (c.args[0] === "/Delete") now = { present: false };
         if (c.args[0] === "/Create") now = { ...own };
         if (c.args[0] === "/Run") now = { ...now, state: "Running", instances: 1 };
@@ -1138,7 +1113,7 @@ try {
       const falling = scheduledTaskService((file, args, env, timeoutMs) => {
         const out = live.run(file, args, env, timeoutMs);
         if (args[0] === "/Delete") answers = false;
-        return answers || !file.endsWith("powershell.exe") ? out : { ...out, stdout: "" };
+        return answers || file !== process.execPath ? out : { ...out, stdout: "" };
       });
       check("a Task Scheduler that stops answering once the task was deleted leaves an unknown outcome and the definition", outcomeOf(() => falling.removeLeftover(other, undefined)) === "unknown" && ran().endsWith("/Delete /F") && existsSync(plan.unitPath), live.calls);
       now = { ...gone, state: "Running", instances: 1 }; live.calls.length = 0;
@@ -1226,8 +1201,7 @@ try {
     let ignoreDisable = false;
     let reenableOnEnd = false;
     const refreshRunner = recorder(c => {
-      if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
-      if (c.file.endsWith("powershell.exe")) return { stdout: JSON.stringify(task) };
+      if (c.file === process.execPath) return { stdout: JSON.stringify(asksTask(c) ? task : { sid }) };
       if (nativeFailure) return { status: 1, detail: "ambiguous native result" };
       if (c.args.includes("/DISABLE") && !ignoreDisable) task.enabled = false;
       if (c.args.includes("/ENABLE")) task.enabled = true;
@@ -1262,13 +1236,13 @@ try {
     refreshService.prepareStop(receipt);
     const prepared = refreshRunner.calls;
     const disableAt = prepared.findIndex((call) => call.file.endsWith("schtasks.exe") && call.args[0] === "/Change" && call.args.includes("/DISABLE"));
-    const confirmed = prepared.slice(disableAt + 1).some((call) => call.file.endsWith("powershell.exe") && call.env?.COTAL_DAEMON_TASK_INSTANCES === "1");
+    const confirmed = prepared.slice(disableAt + 1).some(asksTask);
     check("the person's stop disables and confirms before it ends", disableAt >= 0 && confirmed && !prepared.some((call) => call.args[0] === "/End") && task.enabled === false && task.instances === 1, prepared);
     refreshRunner.calls.length = 0;
     await refreshService.finishStop(receipt);
     const finished = refreshRunner.calls;
     const endAt = finished.findIndex((call) => call.file.endsWith("schtasks.exe") && call.args[0] === "/End");
-    const disabledBeforeEnd = finished.slice(0, endAt).some((call) => call.file.endsWith("powershell.exe") && call.env?.COTAL_DAEMON_TASK_INSTANCES === "1");
+    const disabledBeforeEnd = finished.slice(0, endAt).some(asksTask);
     check("the person's stop ends the task only after it is disabled", endAt > 0 && disabledBeforeEnd && !finished.some((call) => call.args.includes("/DISABLE")) && task.enabled === false && task.instances === 0, finished);
     refreshRunner.calls.length = 0;
     task = { ...runningTask, enabled: true, instances: 1 };

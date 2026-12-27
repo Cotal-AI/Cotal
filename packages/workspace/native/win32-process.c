@@ -784,6 +784,8 @@ static napi_value account_path(napi_env env, napi_callback_info info) {
 }
 
 napi_value cotal_work_job_init(napi_env env, napi_value exports);
+// Defined in win32-scheduled-task.cpp.
+napi_value cotal_scheduled_task(napi_env env, napi_callback_info info);
 
 NAPI_MODULE_INIT() {
   napi_property_descriptor properties[] = {
@@ -795,6 +797,7 @@ NAPI_MODULE_INIT() {
     { "securityInfo", NULL, security_info, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accountPath", NULL, account_path, NULL, NULL, NULL, napi_enumerable, NULL },
     { "systemId", NULL, system_id, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "scheduledTask", NULL, cotal_scheduled_task, NULL, NULL, NULL, napi_enumerable, NULL },
     { "bootId", NULL, boot_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accounting", NULL, accounting, NULL, NULL, NULL, napi_enumerable, NULL },
     { "drain", NULL, drain, NULL, NULL, NULL, napi_enumerable, NULL },

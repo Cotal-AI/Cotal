@@ -21,6 +21,13 @@ export interface Win32WorkHolder { pid: bigint; token: bigint; handle: bigint }
 export interface Win32WorkJobCounts { active: number; assigned: number; listed: number }
 export interface Win32WorkJobPin { counts(): Win32WorkJobCounts; terminate(): void; close(): void }
 
+/** A task of Windows' Task Scheduler, as it is registered. `engines` holds the process that runs each instance, and `userId` is a SID. */
+export interface Win32ScheduledTask {
+  readonly state: string; readonly enabled: boolean; readonly instances: number; readonly engines: readonly number[];
+  readonly actions: number; readonly execute: string; readonly arguments: string; readonly workingDirectory: string;
+  readonly userId: string; readonly logonType: number; readonly runLevel: number;
+}
+
 /** The shipped Windows binding. `launch` starts one process inside a new job that kills every
  *  member when its last handle closes and allows no breakaway; the job and the launched process
  *  stay held until this process exits, so a process launches at most once. */
@@ -37,6 +44,8 @@ export interface Win32ProcessBinding {
   /** Windows' system ID for this app's publisher, as hex, and its SystemIdentificationSource:
    *  0 none, 1 TPM, 2 UEFI, 3 registry. */
   systemId(): { id: string; source: number };
+  /** One task of the root folder. Names ignore case. Undefined only when Windows says there is none; any other failure throws. */
+  scheduledTask(name: string): Win32ScheduledTask | undefined;
   /** OS-loader boot sequence, independent of wall-clock changes. Unknown readers throw. */
   bootId(): number;
   createWorkJob(name: string, userSid: string): bigint;
@@ -87,7 +96,7 @@ export function win32ProcessBinding(): Win32ProcessBinding {
 }
 
 function checkedBinding(loaded: unknown): Win32ProcessBinding {
-  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processes", "processTree", "userSid", "securityInfo", "accountPath", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processes", "processTree", "userSid", "securityInfo", "accountPath", "systemId", "scheduledTask", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
     throw new Error("the shipped Windows creation identity binding is missing a reader");
   return loaded as Win32ProcessBinding;
 }
@@ -135,13 +144,18 @@ export function windowsAccountPath(): { machine?: string; user?: string } {
   return readWindowsBinding((binding) => binding.accountPath(), null);
 }
 
-/** A self-contained native call. Self-update runs it in a helper so npm can replace the addon.
+/** The program and arguments of a short helper process that makes one self-contained native call and prints its answer as JSON.
  * The callback must close over no values and return JSON data. */
-export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
-  if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
+export function windowsBindingHelper<A>(read: (binding: Win32ProcessBinding, args: A) => unknown, args: A): [program: string, args: string[]] {
   // A bundler that keeps the names of functions wraps those inside this one in calls of `__name`.
   const script = `const __name = (value) => value, binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
-  const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], {
+  return [process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)]];
+}
+
+/** A self-contained native call, as for {@link windowsBindingHelper}. Self-update runs it in that helper so npm can replace the addon. */
+export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
+  if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
+  const result = spawnSync(...windowsBindingHelper(read, args), {
     timeout: helperMs, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   });
   if (result.error || result.status !== 0) throw new Error("could not read Windows identity through the update helper");
