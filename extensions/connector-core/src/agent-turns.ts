@@ -600,7 +600,7 @@ export class AgentTurns {
     }
     // The surfaced gate holds for an explicit id too: a yield for a payload the session has not
     // been shown would record work nobody did.
-    if (!t.surfaced) return { ok: false, error: unshownTurnError(t.goalId) };
+    if (!t.surfaced) return { ok: false, error: this.unshownTurns().includes(t) ? unshownTurnError(t.goalId) : `turn "${t.goalId}" has not been surfaced into this session yet; nothing was seen, so nothing can be yielded for it` };
     if (status === "handoff" && (opts.to === undefined || opts.to.length === 0))
       return { ok: false, error: "a handoff yield names its addressee (to)" };
     const r = await this.managerInvoke("turn-yield", { goalId: t.goalId, status, to: opts.to, note: opts.note }, { target: { mode: "self" } });

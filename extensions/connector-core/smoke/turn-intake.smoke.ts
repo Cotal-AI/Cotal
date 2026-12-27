@@ -65,7 +65,7 @@ const cfg: AgentConfig = {
 };
 
 interface Invoke { command: string; args: unknown; opts: unknown }
-type PendingTurnRow = { goalId: string; payload: string; acceptedAt: number; deadlineAt: number };
+type PendingTurnRow = { goalId: string; payload: string; acceptedAt: number; deadlineAt: number; once?: true };
 
 /** One agent over a scripted endpoint: `pending` is what the next `turn-pending` serves, `yields`
  *  records every `turn-yield`, and `yieldReply` scripts its verdict. */
@@ -104,6 +104,7 @@ const rig = () => {
         state.pending = state.pending.filter((t) => t.goalId !== (args as { goalId?: unknown }).goalId);
         return { reply: { ok: true, data: { goalId: (args as { goalId?: unknown }).goalId, state: "succeeded" } } };
       }
+      if (command === "turn-unconfirmed") return { reply: { ok: true, data: {} } };
       return { reply: { ok: false, error: { message: `unscripted command ${command}` } } };
     },
   };
@@ -307,6 +308,21 @@ for (const status of ["blocked", "handoff"] as const) {
   await poll();
   const late = await a.yieldTurn("done");
   check("a turn past its deadline is not promised: nothing is active", late.error === "no turn is active — nothing to yield", late.error);
+  const lateById = await a.yieldTurn("done", { turn: "g4late" });
+  check("nor is it when the yield names it", lateById.ok === false && String(lateById.error).startsWith('turn "g4late" has not been surfaced') && state.yields.length === 0, lateById.error);
+}
+{
+  const { a, state, poll } = rig();
+  state.pending = [{ ...row("g4once", "work"), once: true }];
+  await poll();
+  const offered = await a.yieldTurn("done", { turn: "g4once" });
+  a.claimTurns(["g4once"]);
+  const claimed = await a.yieldTurn("done", { turn: "g4once" });
+  a.releaseTurns(["g4once"]);
+  const sealed = await a.yieldTurn("done", { turn: "g4once" });
+  check("a once task is promised only until its handoff begins, for it is never offered again",
+    String(offered.error).includes("is waiting for this session") && [claimed, sealed].every((r) => r.ok === false && String(r.error).startsWith('turn "g4once" has not been surfaced')) && state.yields.length === 0,
+    { offered: offered.error, claimed: claimed.error, sealed: sealed.error });
 }
 
 // ── 4b) a refused dispatch hands its turns back ────────────────────────────────────────────────
@@ -1615,7 +1631,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 70;
+const EXPECTED_CELLS = 72;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
