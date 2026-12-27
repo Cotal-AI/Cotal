@@ -52,9 +52,12 @@ The host implements `GatewayHost`:
   hide or add an item, and a connection without it prints what it printed before.
 - `find(account, id)` and `close(account, id)` act only on a connection that account owns.
 - Optional `overview(account, agent?)` reads presence visible to the authenticated account without
-  opening or selecting a connection. Return agent rows with `name`, `status` and optional `activity`
-  (`OverviewPresence`). Filter by the display name if supplied. The gateway limits and formats the
-  reply. Throw if live presence cannot be read. Omit the method if no viewer is available.
+  opening or selecting a connection. Return a row for each participant with `name`, `status` and
+  optional `activity` (`OverviewPresence`). Set `id` to its instance ID, and `kind` to `chat session`
+  or `endpoint` for one that is no agent. `agent` is a display name or an instance ID. If you filter by
+  it, return every row that has it as its name or its ID. A row without `id` is found by name only. The
+  gateway limits and formats the reply. Throw if live presence cannot be read. Omit the method if no
+  viewer is available.
 
 `cotal_overview` with `connection_id` uses only the connection that the account owns. If the host
 implements `overview`, the caller may omit `connection_id`, and the call returns presence and activity
