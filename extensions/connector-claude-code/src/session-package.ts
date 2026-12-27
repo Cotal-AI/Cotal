@@ -1,5 +1,5 @@
-import { existsSync, realpathSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { dirname, join, sep } from "node:path";
 
 /** What the person reads where that package is missing. */
 export const NO_SESSION_PACKAGE = "a package that Cotal could not get from the npm registry when it was set up. Run `cotal ext seed --repair` there to try again";
@@ -11,11 +11,11 @@ export const NO_SESSION_PACKAGE = "a package that Cotal could not get from the n
 export function hasSessionPackage(reader: string): boolean {
   let connector: string;
   try { connector = dirname(dirname(realpathSync(reader))); } catch { return false; }
-  // The connector lies in a `node_modules` itself, or in the folder of its scope there.
-  const parent = dirname(connector), around = basename(parent).startsWith("@") ? dirname(parent) : parent;
-  const places = [join(connector, "node_modules"), ...(basename(around) === "node_modules" ? [around] : [])];
+  // npm puts the connector into a `node_modules` under its own name. Anywhere else, what lies around it isn't there for it.
+  const byNpm = connector.endsWith(join(sep, "node_modules", "@cotal-ai", "connector-claude-code"));
+  const places = [join(connector, "node_modules"), ...(byNpm ? [dirname(dirname(connector))] : [])];
   // Node takes the first folder of that name, whatever is in it.
-  const found = places.map(place => join(place, "claude-agent-sdk-files")).find(folder => existsSync(folder));
+  const found = places.map(place => join(place, "claude-agent-sdk-files")).find(folder => existsSync(folder) && statSync(folder).isDirectory());
   return found !== undefined && existsSync(join(found, "package.json"));
 }
 

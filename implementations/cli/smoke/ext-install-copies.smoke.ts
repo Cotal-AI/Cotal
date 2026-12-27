@@ -415,7 +415,11 @@ function checkMissingOptional(root: string, check: (name: string, value: boolean
   put(prefix, "@maker/package", "1.2.3");
   const beside = missing("npm:@maker/package@1.2.3"), torn = join(prefix, "node_modules", pkg, "node_modules", "short-name");
   mkdirSync(torn, { recursive: true });
-  check("a broken copy in the built-in's own folder is missing, although there is a whole one beside it", missing("npm:@maker/package@1.2.3") === "@maker/package@1.2.3");
+  const broken = missing("npm:@maker/package@1.2.3");
+  rmSync(torn, { recursive: true });
+  writeFileSync(torn, "");
+  check("a broken copy in the built-in's own folder is missing, although there is a whole one beside it. A plain file there changes nothing, because Node passes it by",
+    broken === "@maker/package@1.2.3" && missing("npm:@maker/package@1.2.3") === "");
   check("a package that a built-in can do without counts in its own folder and beside it, under its own name and in its own version",
     [none, newer, other].every((spec) => spec === "@maker/package@1.2.3") && own === "" && beside === "" && missing(123) === "short-name@123");
 }
