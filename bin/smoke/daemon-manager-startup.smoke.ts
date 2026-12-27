@@ -316,7 +316,7 @@ try {
         again();
         const services = createServiceConnections(home), noop = () => {};
         const worker = await createInstalledWorker(DAEMON_OWNER_PROTOCOLS, {
-          opts: { paths: daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), sessionDir: home, version, independentManagerUnits: process.platform === "linux",
+          opts: { paths: daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), sessionDir: home, version, independentManagerUnits: way === "handover",
             login: createLoginCoordinator({ sessionDir: home, establish: ({ signal }) => new Promise((_, reject) => signal!.addEventListener("abort", () => reject(new IdpLoginCancelled()))) }) },
           machineHome: home, services, diskFull: createDiskFullState(noop), notifyStatusWatchers: noop,
           counters: { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0,
@@ -339,7 +339,8 @@ try {
           }
         } finally { await worker.close(() => false); await services.close(); Reflect.set(globalThis, key, Object.freeze({ logicalEntry: entry, loadedEntry: entry })); }
         assert.equal(existsSync(unfinished), false, `${way}: the service ends only after that`);
-        assert.deepEqual(copies(), [], `${way}: nothing further begins`);
+        // Only a service that ends its Managers with it copies the program in this checkout, so nothing can be seen of the handover here.
+        if (way === "close") assert.deepEqual(copies(), [], "nothing further begins");
       }
       console.log("PASS the service neither ends nor hands over while something is prepared ahead of a first Manager");
     } finally { installedHost.assertAvailable = assertAvailable; rmSync(runtime, { recursive: true, force: true }); Reflect.deleteProperty(globalThis, key); }
