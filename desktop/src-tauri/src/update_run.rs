@@ -136,10 +136,29 @@ fn create(path: &Path, run: &Run) -> std::io::Result<()> {
 }
 
 /// Windows refuses to rename a file while another program has it open, as a virus scanner does for a moment with a new file.
-fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> { patiently(|| fs::rename(from, to)) }
+
+/// The names under which old records are kept, so there are never more of them. Nothing reads them as an update.
+const KEPT: [&str; 5] = ["previous", "previous-2", "previous-3", "previous-4", "previous-5"];
+
+/// Keeps a record that was judged to be over under another name, in place of the one kept there before. Windows refuses that while the
+/// older one is open, and Windows itself can have it open for a long time. The next name is taken then, so what is left of an earlier
+/// update doesn't stop this one.
+fn set_aside(path: &Path) -> std::io::Result<()> {
+    patiently(|| {
+        let mut moved = Ok(());
+        for name in KEPT {
+            moved = fs::rename(path, path.with_extension(name));
+            if moved.is_ok() { break; }
+        }
+        moved
+    })
+}
+
+fn patiently(act: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
     let limit = Instant::now() + Duration::from_secs(3);
     loop {
-        match fs::rename(from, to) {
+        match act() {
             Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32)) && Instant::now() < limit => std::thread::sleep(Duration::from_millis(20)),
             result => return result,
         }
@@ -188,7 +207,7 @@ fn begin_seeing(path: &Path, pid: u32, start: String, seen: impl Fn(u32) -> Resu
                 Err(()) => return Err("An earlier update may still be running, so no new one was started. Restart this computer, then try again.".into()),
             }
         }
-        match rename(path, &path.with_extension("previous")) {
+        match set_aside(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(format!("The record of the last update could not be moved aside: {error}")),
             _ => {}
         }
@@ -354,6 +373,61 @@ mod tests {
         assert!(matches!(begin(&path, std::process::id(), "now".into()).unwrap(), Begin::Started(_)));
         reader.join().unwrap();
         assert_eq!(held(&path.with_extension("previous")), run);
+    }
+
+    /// The record kept under each name, by its id.
+    fn kept(path: &Path) -> Vec<Option<String>> {
+        KEPT.iter().map(|name| read(&path.with_extension(name)).unwrap().map(|run| run.id)).collect()
+    }
+    fn over(id: &str) -> Run { Run { schema: 1, id: id.into(), pid: u32::MAX - 1, start: "never".into(), phase: "handed-off".into(), target: None, reason: None, code: None } }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_older_record_that_another_program_keeps_open_does_not_stop_the_next_update() {
+        let path = scratch();
+        write(&path.with_extension("previous"), &over("older")).unwrap();
+        write(&path, &over("old")).unwrap();
+        let program = held_open(&path.with_extension("previous"), Duration::from_secs(8));
+        // The answer that stopped the update.
+        assert_eq!(fs::rename(&path, path.with_extension("previous")).unwrap_err().raw_os_error(), Some(5));
+        // The record itself is open for a moment as well.
+        let reader = held_open(&path, Duration::from_millis(400));
+        let began = Instant::now();
+        let Begin::Started(new) = begin(&path, std::process::id(), "now".into()).unwrap() else { panic!("started") };
+        assert!(began.elapsed() < Duration::from_secs(3), "after {:?}", began.elapsed());
+        reader.join().unwrap();
+        assert_eq!((held(&path), kept(&path)), (new, vec![Some("older".into()), Some("old".into()), None, None, None]));
+        // The one after it takes the same name again.
+        write(&path, &over("newer")).unwrap();
+        assert!(matches!(begin(&path, std::process::id(), "now".into()).unwrap(), Begin::Started(_)));
+        assert_eq!(kept(&path), [Some("older".into()), Some("newer".into()), None, None, None]);
+        assert!(!program.is_finished(), "the older record is still open");
+        program.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn with_every_kept_record_open_the_update_is_refused_and_no_record_is_lost() {
+        let path = scratch();
+        let programs: Vec<_> = KEPT.iter().map(|name| { let kept = path.with_extension(name); write(&kept, &over(name)).unwrap(); held_open(&kept, Duration::from_secs(8)) }).collect();
+        write(&path, &over("old")).unwrap();
+        let refused = begin(&path, std::process::id(), "now".into()).err().unwrap();
+        assert!(refused.starts_with("The record of the last update could not be moved aside: "), "{refused}");
+        assert_eq!((held(&path), kept(&path)), (over("old"), KEPT.map(|name| Some(name.into())).to_vec()));
+        assert!(programs.iter().all(|program| !program.is_finished()), "all of them are still open");
+        for program in programs { program.join().unwrap(); }
+        assert!(matches!(begin(&path, std::process::id(), "now".into()).unwrap(), Begin::Started(_)));
+    }
+
+    #[test]
+    fn an_old_record_never_replaces_a_folder_and_the_next_update_starts() {
+        let path = scratch();
+        write(&path, &over("old")).unwrap();
+        fs::create_dir_all(path.with_extension("previous").join("inside")).unwrap();
+        let (pid, start) = own();
+        let Begin::Started(new) = begin(&path, pid, start).unwrap() else { panic!("started") };
+        assert_eq!((held(&path), held(&path.with_extension("previous-2"))), (new, over("old")));
+        assert!(path.with_extension("previous").join("inside").is_dir());
     }
 
     #[test]
