@@ -1,10 +1,10 @@
 /** Native Windows cold-profile creation identity. Run only on a Windows runner. */
 import { strict as assert } from "node:assert";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
-import { nativeWin32CreationToken } from "../src/win32-process.js";
+import { nativeWin32CreationToken, win32ProcessBinding } from "../src/win32-process.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertRecordIdentity, defaultStartToken, verifyIdentityPin, writePidPair } from "../src/pid.js";
@@ -13,8 +13,8 @@ import { coldOsEnvironment } from "../../../scripts/release-cold-environment.mjs
 assert.equal(process.platform, "win32", "this suite requires a native Windows runner");
 const root = mkdtempSync(join(tmpdir(), "win32-cold-identity-"));
 const before = { ...process.env };
-const check = (name: string, condition: boolean): void => {
-  if (!condition) console.error(`FAIL ${name}`);
+const check = (name: string, condition: boolean, detail?: unknown): void => {
+  if (!condition) console.error(`FAIL ${name}`, detail ?? "");
   assert.ok(condition, name);
   console.log(`PASS ${name}`);
 };
@@ -71,6 +71,12 @@ try {
     const deniedAgain = control.readDenied(target.pid!, read);
     check("W12 query-denial control restores thread identity after success and exception",
       deniedAgain === undefined && calls === 2 && defaultStartToken(process.pid) === token);
+    const tree = () => {
+      try { for (const member of win32ProcessBinding().processTree(process.pid, token!)) member.close(); return "read"; }
+      catch (error) { return (error as Error).message; }
+    };
+    check("W13 a program that this one started and that can't be opened still refuses the whole tree",
+      control.readDenied(target.pid!, tree) === "OpenProcess tree descendant failed (Windows error 5)");
   } finally {
     target.stdin.end();
     const killer = setTimeout(() => target.kill("SIGKILL"), 5000);
@@ -83,26 +89,28 @@ try {
   console.log(JSON.stringify({ repeatedNativeReads: 1000, elapsedMs: Math.round(performance.now() - repeated) }));
   const relocated = join(root, "installation with spaces");
   mkdirSync(join(relocated, "dist"), { recursive: true });
-  const module = join(relocated, "dist", "win32-process.mjs");
-  copyFileSync(join(workspace, "dist", "win32-process.js"), module);
+  const module = join(relocated, "dist", "win32-process.js");
+  for (const file of ["package.json", "dist/win32-process.js", "dist/win32-binding-copy.js"]) copyFileSync(join(workspace, file), join(relocated, file));
+  mkdirSync(join(relocated, "node_modules", "@cotal-ai"), { recursive: true });
+  symlinkSync(join(workspace, "..", "core"), join(relocated, "node_modules", "@cotal-ai", "core"), "junction");
   const probe = () => spawnSync(process.execPath, ["--input-type=module", "-e",
     `import { nativeWin32CreationToken as read } from ${JSON.stringify(pathToFileURL(module).href)}; console.log(read(process.pid));`],
     { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] });
   const missing = probe();
-  check("W8 a missing native binding is a loud installation failure", missing.status !== 0 && missing.stderr.includes("could not load the shipped Windows creation identity binding"));
+  check("W8 a missing native binding is a loud installation failure", missing.status !== 0 && missing.stderr.includes("could not load the shipped Windows creation identity binding"), missing);
   const nativeDir = join(relocated, "build", "Release", `win32-${process.arch}`);
   mkdirSync(nativeDir, { recursive: true });
   writeFileSync(join(nativeDir, "creation.node"), "not a Windows binding");
   const corrupt = probe();
-  check("W9 a corrupt native binding is a loud installation failure", corrupt.status !== 0 && corrupt.stderr.includes("could not load the shipped Windows creation identity binding"));
+  check("W9 a corrupt native binding is a loud installation failure", corrupt.status !== 0 && corrupt.stderr.includes("could not load the shipped Windows creation identity binding"), corrupt);
   copyFileSync(join(workspace, "build", "Release", `win32-${process.arch}`, "creation.node"), join(nativeDir, "creation.node"));
   const valid = probe();
-  check("W10 the shipped binding loads from an installation path with spaces", valid.status === 0 && /^\d{1,20}$/.test(valid.stdout.trim()));
+  check("W10 the shipped binding loads from an installation path with spaces", valid.status === 0 && /^\d{1,20}$/.test(valid.stdout.trim()), valid);
   const handlesAfter = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     `[System.Diagnostics.Process]::GetProcessById(${process.pid}).HandleCount`],
     { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30_000 }).trim();
   check("W11 repeated native identity reads do not retain process handles", /^\d+$/.test(handlesAfter) && Number(handlesAfter) - Number(reference[1]) <= 16);
-  console.log("WINDOWS COLD CREATION OK (12 checks; native Windows only)");
+  console.log("WINDOWS COLD CREATION OK (13 checks; native Windows only)");
 } finally {
   for (const key of Object.keys(process.env)) delete process.env[key];
   Object.assign(process.env, before);

@@ -26,7 +26,7 @@ import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs, runReadToolSpecs } from "./tool-specs-manager.js";
 import { gatewayReadParent, inboxPeekToolSpec } from "./tool-specs-gateway-reads.js";
 import { anycastStatusToolSpec, anycastToolSpec, getStatusToolSpec, statusToolSpec } from "./tool-specs-status.js";
-import { artifactFetchSpec, artifactSendSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
+import { artifactFetchSpec, artifactSendSpec, artifactUnshareSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
 import { tagsOffered, tagsToolSpec } from "./tool-specs-tags.js";
 import { turnImagesSpec } from "./tool-specs-turn-images.js";
 import { TURN_IMAGES_TOOL } from "./turn-image-store.js";
@@ -1023,7 +1023,7 @@ export function cotalToolSpecs(
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
   return [
-    ...specs, artifactFetchSpec(env, folders), artifactSendSpec(env, folders), turnImagesSpec(),
+    ...specs, artifactFetchSpec(env, folders), artifactSendSpec(env, folders), artifactUnshareSpec(), turnImagesSpec(),
     inboxPeekToolSpec, ...runReadToolSpecs, anycastStatusToolSpec, getStatusToolSpec,
   ]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))

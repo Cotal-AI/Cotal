@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { windowsUserSid } from "@cotal-ai/seat";
-import { system32, windowsArgument } from "./install-win32.js";
-import { windowsPowerShellModules } from "./windows-powershell-modules.js";
+import { windowsBindingHelper, type Win32ScheduledTask } from "@cotal-ai/workspace/local-observation";
+import { readTask, system32, windowsArgument } from "./install-win32.js";
 
 const exec = promisify(execFile);
 
@@ -20,47 +20,44 @@ export async function runManagerTaskHelper(operation: string, run: () => Promise
 export type ManagerTask = { name: string; argv: string[]; cwd: string };
 type Instance = { pid: number; invocation: string; session: number };
 
-/** Check the task definition before any action, including deletion of an inactive task. */
-export async function managerTask(task: ManagerTask, operation: "inspect" | "start" | "delete"): Promise<Instance[] | undefined> {
-  const script = `${windowsPowerShellModules("Utility", "Management")}
-$s=New-Object -ComObject Schedule.Service
-$s.Connect()
-$folder=$s.GetFolder('\\')
-$tasks=@($folder.GetTasks(1) | Where-Object {$_.Name -ceq $env:COTAL_TASK_NAME})
-if($tasks.Count -eq 0){'null';exit 0}
-if($tasks.Count -ne 1){throw 'Ambiguous Manager task'}
-$t=$tasks[0];$d=$t.Definition
-$sid=[string]$d.Principal.UserId
-if($sid -notmatch '^S-1-'){$sid=([Security.Principal.NTAccount]::new($sid)).Translate([Security.Principal.SecurityIdentifier]).Value}
-if($d.Actions.Count -ne 1 -or $d.Triggers.Count -ne 0 -or $sid -cne $env:COTAL_TASK_SID -or $d.Principal.LogonType -ne 3 -or $d.Principal.RunLevel -ne 0 -or $d.Settings.RestartCount -ne 0 -or $d.Settings.MultipleInstances -ne 2 -or $d.Settings.ExecutionTimeLimit -ne 'PT0S' -or -not $d.Settings.AllowDemandStart){throw 'Manager task definition changed'}
-$a=$d.Actions.Item(1)
-if($a.Type -ne 0 -or [string]$a.Path -cne $env:COTAL_TASK_NODE -or [string]$a.Arguments -cne $env:COTAL_TASK_ARGS -or [string]$a.WorkingDirectory -cne $env:COTAL_TASK_CWD){throw 'Manager task action changed'}
-$instances=@($t.GetInstances(0) | ForEach-Object {
-  $id=[int]$_.EnginePID
-  $process=if($id -gt 0){Get-Process -Id $id -ErrorAction SilentlyContinue}
-  $session=0
-  if($process){$session=[int]$process.SessionId}
-  @{pid=$id;invocation=([guid]$_.InstanceGuid).ToString('N');session=$session}
-})
-switch($env:COTAL_TASK_OP){
-  'start' { if(!$t.Enabled -or $instances.Count -ne 0){throw 'Manager task is disabled or already running'} }
-  'delete' { if($instances.Count -ne 0 -or $t.State -notin @(1,3)){throw 'Manager task still has custody'}; $folder.DeleteTask($t.Name,0) }
-}
-ConvertTo-Json -Compress -InputObject $instances
-`;
-  const stdout = await runManagerTaskHelper(operation, () => exec(system32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-    windowsHide: true, timeout: 20_000, maxBuffer: 16_384,
-    env: { ...process.env, COTAL_TASK_NAME: task.name, COTAL_TASK_SID: windowsUserSid(), COTAL_TASK_NODE: task.argv[0],
-      COTAL_TASK_ARGS: task.argv.slice(1).map(windowsArgument).join(" "), COTAL_TASK_CWD: task.cwd, COTAL_TASK_OP: operation },
-  }));
-  const rows = JSON.parse(stdout);
-  if (rows === null) return;
-  if (!Array.isArray(rows) || rows.some(row => !Number.isSafeInteger(row?.pid) || !Number.isSafeInteger(row.session) || !/^[a-f0-9]{32}$/.test(row?.invocation))) throw new Error("Unreadable Manager task instances");
-  return rows;
+type Look = "inspect" | "start" | "disable" | "delete";
+type Found = { present?: boolean; failure?: string } & Win32ScheduledTask;
+type Helper = (program: string, args: string[], env?: NodeJS.ProcessEnv) => Promise<{ stdout: string }>;
+
+/** Look at the task and refuse one that isn't registered as this launch wrote it. `start` also needs one that can start, `disable` one that
+ *  ended, and `delete` one that ended and can't start again. Without a task of this name there is no answer. */
+export async function managerTask(task: ManagerTask, operation: Look, read: Helper = helper): Promise<Instance[] | undefined> {
+  const refuse = (why: string) => new Error(`Windows Manager task ${operation} failed: ${why}`);
+  const answer = await runManagerTaskHelper(operation, () => read(...windowsBindingHelper(readTask, task.name)));
+  let found: Found | undefined;
+  try { found = JSON.parse(answer) as Found; } catch { found = undefined; }
+  if (found?.present === false) return;
+  if (found?.present !== true) throw refuse(found?.failure ?? "Task Scheduler gave no usable answer");
+  if (found.actions !== 1 || found.triggers !== 0 || found.userId !== windowsUserSid() || found.logonType !== 3 || found.runLevel !== 0 || found.restartCount !== 0 ||
+      found.multipleInstances !== 2 || found.executionTimeLimit !== "PT0S" || found.allowDemandStart !== true) throw refuse("Manager task definition changed");
+  if (found.actionType !== 0 || found.execute !== task.argv[0] || found.arguments !== task.argv.slice(1).map(windowsArgument).join(" ") || found.workingDirectory !== task.cwd)
+    throw refuse("Manager task action changed");
+  if (!Array.isArray(found.runs) || found.runs.some(run => !Number.isSafeInteger(run?.pid) || !Number.isSafeInteger(run.session) || !/^\{?[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}?$/i.test(run.id)))
+    throw refuse("Unreadable Manager task instances");
+  if (operation === "start" && (found.enabled !== true || found.runs.length)) throw refuse("Manager task is disabled or already running");
+  if (operation === "disable" && (found.runs.length || !["Disabled", "Ready"].includes(found.state)) || operation === "delete" && (found.runs.length || found.state !== "Disabled"))
+    throw refuse("Manager task still has custody");
+  return found.runs.map(({ pid, id, session }) => ({ pid, invocation: id.replace(/[{}-]/g, "").toLowerCase(), session }));
 }
 
+const helper: Helper = (program, args, env) => exec(program, args, { windowsHide: true, timeout: 20_000, maxBuffer: 256 * 1024, env });
+const schtasks = (operation: string, ...args: string[]) => runManagerTaskHelper(operation, () => helper(system32("schtasks.exe"), args));
+
 export async function registerManagerTask(task: ManagerTask, source: string): Promise<void> {
-  await runManagerTaskHelper("register", () => exec(system32("schtasks.exe"), ["/Create", "/TN", task.name, "/XML", source], { windowsHide: true, timeout: 20_000 }));
+  await schtasks("register", "/Create", "/TN", task.name, "/XML", source);
   if (!await managerTask(task, "start")) throw new Error("Manager task registration was not confirmed");
-  await runManagerTaskHelper("launch", () => exec(system32("schtasks.exe"), ["/Run", "/TN", task.name], { windowsHide: true, timeout: 20_000 }));
+  await schtasks("launch", "/Run", "/TN", task.name);
+}
+
+/** Delete the task of a Manager that ended. It is turned off before the look that allows this, so nothing can start in between. */
+export async function deleteManagerTask(task: ManagerTask): Promise<void> {
+  if (!await managerTask(task, "disable")) return;
+  await schtasks("disable", "/Change", "/TN", task.name, "/DISABLE");
+  if (await managerTask(task, "delete")) await schtasks("delete", "/Delete", "/TN", task.name, "/F");
+  if (await managerTask(task, "inspect")) throw new Error("Manager task removal was not confirmed");
 }

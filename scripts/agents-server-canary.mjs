@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { register } from 'tsx/esm/api';
 import { countEvidenceSecrets } from './evidence-secret-count.mjs';
-import { readAdmission } from './transition-0206-cell.mjs';
+import { readAdmission } from './update-admission.mjs';
 import { chatWord, licenseLine, receiptLine, sessionIds, stopsHere } from './agents-server-canary-words.mjs';
 
 const SOURCE = '0.175.3', TARGET = '0.206.0', SEAT = 'canary_seat', UNIT = 'cotal-daemon.service', READ_MS = 300_000;

@@ -48,6 +48,8 @@ export interface RowProps {
   instead?: ReactNode;
   /** A question or a page that waits for the person. */
   below?: ReactNode;
+  /** Its text takes several lines, so it gets the whole width and the buttons stand under it. */
+  long?: boolean;
   marked?: boolean;
   /** The how manieth time the person asked to be led to this row. */
   shown?: number;
@@ -58,7 +60,7 @@ export interface RowProps {
 const LIT_MS = 1_500;
 
 /** One thing, and what runs for it. The row shows its own progress and its own way out, and never holds up another one. */
-export function Row({ name, title, id, media, children, actions, control, operation, provider, space, rescue, instead, below, marked, shown, said }: RowProps) {
+export function Row({ name, title, id, media, children, actions, control, operation, provider, space, rescue, instead, below, long, marked, shown, said }: RowProps) {
   const ref = useRef<HTMLLIElement>(null), [lit, setLit] = useState(false);
   useKeptFocus(ref);
   useEffect(() => { if (marked) ref.current?.scrollIntoView({ block: "nearest" }); }, [marked]);
@@ -74,7 +76,7 @@ export function Row({ name, title, id, media, children, actions, control, operat
   return (
     <li ref={ref} id={id} tabIndex={shown ? -1 : undefined} data-row={name} data-operation={running ? operation.key : undefined} data-started={running ? operation.startedAt : undefined} className={cn("flex flex-wrap items-center gap-x-3 gap-y-2.5 px-4 py-3", (marked || lit) && "shadow-[inset_0_0_0_2px_var(--color-gold)] first:rounded-t-xl last:rounded-b-xl")}>
       {media}
-      <div className="min-w-0 flex-1 basis-56">
+      <div className={cn("min-w-0 flex-1", long ? "basis-full" : "basis-56")}>
         <div className="font-medium break-words">{title}</div>
         {running ? <Progress operation={operation} said={said} /> : children && <div className="text-muted-foreground break-words">{children}</div>}
       </div>
@@ -118,8 +120,8 @@ function Progress({ operation: { label, line, percent, startedAt, state }, said 
 function WayOut({ name, operation }: { name: string; operation: Operation }) {
   const app = useApp(), seconds = useSeconds(operation.startedAt);
   if (operation.state === "stopping" || operation.way === "leave" && seconds < 3) return null;
-  const label = operation.way === "leave" ? "Stop waiting" : "Cancel";
-  return <Button size="sm" variant="outline" aria-label={`${label}: ${name}`} title={operation.way === "leave" ? "It goes on by itself." : undefined} onClick={() => app.operations.end(operation.key)}>{label}</Button>;
+  const label = operation.way === "leave" ? "Finish in background" : "Cancel";
+  return <Button size="sm" variant="outline" aria-label={`${label}: ${name}`} onClick={() => app.operations.end(operation.key)}>{label}</Button>;
 }
 
 function Failed({ operation, provider, space, rescue, instead }: { operation: Operation } & Pick<RowProps, "provider" | "space" | "rescue" | "instead">) {
