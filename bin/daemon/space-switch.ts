@@ -73,9 +73,12 @@ export class SpaceSwitches {
     const named = (entry: Entry) => entry.space === space && entry.request === request;
     const waited = [...this.waiting].filter(named);
     for (const entry of waited) entry.stop();
-    if (waited.length) return;
+    // Nothing keeps a caller from using a number twice, so one that waited doesn't show that none of that number has asked the account.
     const last = this.last.get(space);
-    if (!last || !named(last)) throw new SwitchUnknown("This request isn't the last one that turned the space on here, or it hasn't come yet. If it still comes, it changes nothing.");
+    if (!last || !named(last)) {
+      if (waited.length) return;
+      throw new SwitchUnknown("This request isn't the last one that turned the space on here, or it hasn't come yet. If it still comes, it changes nothing.");
+    }
     last.stop();
     // A request that still waits for its turn is about to switch the space, so this one leaves the space to it.
     const coming = () => [...this.waiting].some(entry => entry.space === space && !entry.made.signal.aborted);

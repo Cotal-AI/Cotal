@@ -672,8 +672,9 @@ try {
     // The service started anew in between, or the space's host keeps no record of this computer.
     await assert.rejects(new SpaceSwitches().cancel("side", "late", serial, nothing), SwitchUnknown);
     const plain = new SpaceSwitches();
-    assert.equal(await plain.run("side", "late", async made => { askAccount(made); return false; }), false);
-    await assert.rejects(plain.cancel("side", "late", serial, nothing), SwitchUnknown);
+    assert.equal(await plain.run("side", "late", async () => false), false);
+    assert.equal(plain.signal("side"), undefined);
+    await assert.rejects(plain.cancel("side", "late", async () => assert.fail("there is nothing to have a turn for"), nothing), SwitchUnknown);
     ok("a service that has no record of the change takes nothing back and says that it doesn't know");
   }
 
@@ -708,6 +709,9 @@ try {
     const third = begin("third"), fourth = begin("fourth");
     assert.deepEqual([await third("asks"), await takeBack("fourth"), await takeBack("third"), await fourth("asks"), back], ["on", "undone", "undone", "cancelled", 3]);
     ok("a request that has its turn afterwards or still waits for it ends that, and one that was cancelled doesn't");
+    const once = begin("twice"), again = begin("twice");
+    assert.deepEqual([await once("asks"), await takeBack("twice"), back, await again("asks"), switches.signal("side")], ["on", "undone", 4, "cancelled", undefined]);
+    ok("where two requests have the same number, the Cancel stops the one that waits and takes back the one that turned the space on");
   }
 
   {
@@ -736,4 +740,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 43);
+assert.equal(checks, 44);
