@@ -469,6 +469,7 @@ export interface InlinePersona {
   allowPublish?: string[];
   capabilities?: string[];
   endpoints?: PersonaEndpoint[];
+  tags?: string[];
   save?: boolean;
 }
 
@@ -487,6 +488,7 @@ export type WirePersonaArgs = {
   allowPublish?: string[];
   capabilities?: string[];
   endpoints?: PersonaEndpoint[];
+  tags?: string[];
 };
 
 /**
@@ -528,6 +530,7 @@ function dropWireDefaultIfScoped(def: AgentDef): void {
  * persona saved over the wire carries none, from the prompt or from the file it redefines, so
  * only the operator's own files and the spawner's own call name a connector's launch surface.
  * A fresh definition keeps the prompt's `eventPayloads` setting and skill and Operating Model choices.
+ * Explicit tags override prompt tags on create. Redefines keep the stored tags unless given a list.
  * `channelAccess: starter` must be set in the saved file. Explicit wire ACLs replace a stored starter policy.
  * A redefine keeps the stored file's selection.
  * The result is always one frontmatter block once {@link saveAgentFile} writes it. On redefine,
@@ -541,6 +544,7 @@ export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): 
     throw new Error(`${PROMPT_FRONTMATTER}: define-persona cannot set channelAccess: starter; set it in the persona file on the Manager's host or pass explicit channel lists`);
   if (existing) {
     const def: AgentDef = { ...existing };
+    if (args.tags !== undefined) def.tags = args.tags;
     if (args.model !== undefined) def.model = args.model;
     if (args.role !== undefined) def.role = args.role;
     if (args.agent !== undefined) def.agent = args.agent;
@@ -570,7 +574,7 @@ export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): 
     capabilities: args.capabilities,
     endpoints: args.endpoints,
     description: fromPrompt?.description,
-    tags: fromPrompt?.tags,
+    tags: args.tags ?? fromPrompt?.tags,
     variant: fromPrompt?.variant,
     stacks: fromPrompt?.stacks,
     skills: fromPrompt?.skills,

@@ -544,7 +544,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `kind` | `agent` or `endpoint` | MUST | participation class |
 | `role` | string | MAY | service role |
 | `description` | string | MAY | one-line summary |
-| `tags` | string[] | MAY | capability tags |
+| `tags` | string[] | MAY | self-reported tags, normally those of the persona the agent runs: a claim by whoever wrote it. They are not access tags (§15) or channel display labels (§13.24), and they MUST NOT be an input to an access rule, its selectors, a grant check, or the choice of targets of a grant, a cut or a revocation. A client that shows them next to either MUST show which are which |
 | `skills` | `AgentSkill[]` | MAY | `{ id, name, description? }` |
 | `meta` | object | MAY | free-form advisory metadata. Reserved flat string keys are `connector` (host harness name), `model` (pinned model), `provider` (effective provider serving the model, connector-reported), `host` (self-reported machine name), `machine` (a manager's machine id, as §13.9's Manager status metadata defines it), `cwd`, `repo`, `branch`, `head`, `sessionKind`, `sessionId`, and `terminal` (`stream` or `none`, whether a terminal attaches to the seats this manager starts). `ai.cotal.manager.instance` is the reference connector's holding-manager routing hint, never authority. `ai.cotal.naming` is `pending` while the agent's label from its first message is outstanding (§13.22) and absent otherwise. `ai.cotal.label` is that label, or the one its owner set with `set-label` (§13.22), one line of at most 40 code points that only the agent's own connector writes; a reader that shows the agent SHOULD show `meta["ai.cotal.label"] ?? name`, and MUST NOT resolve the label as an address, since `@mentions`, direct messages and name lookups match `name`. `ai.cotal.model-set` is `{ model, variant? }`, the model and variant an owner's `set-model` switched the agent's harness to (§13.22), which only the agent's own connector writes; `model` and `variant` show the same values. All are advisory only |
 | `protocolVersion` | string | MUST from v0.4 | wire version spoken (§11); `"0.4"` for this revision. Advertisement is the marker at the v0.4 reachability boundary (§13.11): a participant that omits it is pre-0.4 (omission means the pre-0.4 line, where the field was optional) and MUST NOT be addressed on the `ep` rails. A change signal, not negotiation |
@@ -1449,7 +1449,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 69. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 70. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1599,6 +1599,8 @@ This applies to `resolve-agent` and `spawn`, including starts submitted through 
 hosts. A named persona remains subject to the manager's catalog visibility rules. A validated
 resolved manifest may use its own host-materialized persona resource; public requests MUST NOT
 be able to supply that internal resolved authority as a config override.
+
+Revision 70 adds persona `tags` to `spawn`, `define-persona`, `list-personas` and `show-persona` (§13.7).
 
 DM and TASK confidentiality, and the CHAT read boundary, close the leak paths:
 
@@ -4909,7 +4911,7 @@ read as false.
 
 **Manager inline persona.** The reference manager's `spawn` input takes an optional closed `persona`
 record: `prompt` (required, the persona body), `role`, `model`, `variant`, `description`,
-`subscribe`, `allowSubscribe`, `allowPublish`, `capabilities`, `endpoints` and `save`. The top-level
+`subscribe`, `allowSubscribe`, `allowPublish`, `capabilities`, `endpoints`, `tags` and `save`. The top-level
 `prompt` stays the first-turn kickoff. With `persona`, `name` is the helper's name, numbered on a collision
 as a persona identity is, and the request MUST NOT carry `config` or `identity`. The manager MUST
 read the record as it reads a catalog file: the same validation, the same rule that a record naming
@@ -4923,7 +4925,7 @@ with the retirement; an open or user-auth manager logs the failure and leaves th
 that names a snapshot as its persona file MUST be refused. With
 `save: true` the manager also writes a create-only catalog copy under the requested name. The copy
 holds the grant that was checked (every channel field named, `[]` included, the capabilities and the
-endpoint commands), never the helper's own event channel, plus role, model, variant, description and body. Its owner is
+endpoint commands), never the helper's own event channel, plus role, model, variant, description, tags and body. Its owner is
 the one `define-persona` would record for the spawner, and for a run's spawn the run's starter, whose
 catalog reads then find it. A name the catalog already holds is refused before anything starts, and a
 refused grant leaves neither file. A copy that loses a create race after that check fails the spawn,
@@ -4958,6 +4960,8 @@ included. A user-auth manager MUST refuse a spawn or definition that names `endp
 included, because endpoint access there comes from the service owner's caller grants (§13.15).
 Revision 47 of the manager cluster adds `endpoints` to both inputs; both are closed, so a
 revision-46 contract rejects it.
+
+`tags`, on the inline record and on `define-persona`, is a list of at most 32 distinct tags, each in the form of a channel display label (§13.24). The manager MUST refuse a longer list, a repeated tag and any other form with `bad-request`, before it writes or starts anything. On a redefine an omitted `tags` keeps the saved list and `[]` removes it. The agent's card carries the list as `tags` (§6), and `list-personas` and `show-persona` return it as `tags` to a caller that may read the persona's description. Tags that come from the frontmatter of a file or of a prompt may have another form, and a reader gets them as written. Persona tags are a claim by the persona's author. They MUST NOT be an input to an access rule, its selectors, a grant check, or the choice of targets of a grant, a cut or a revocation, and a persona's grant is the same with and without them. Revision 70 of the manager cluster adds `tags` to both inputs and both outputs; all four are closed, so a revision-69 contract rejects it.
 
 **Effect.** A command declaration carries `effect`, one of `read` or `write`.
 
@@ -12408,6 +12412,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-27 | **Persona tags can be set and read over the mesh (§6, §13.7), additive.** Manager revision 70 adds `tags` to `define-persona`, the inline `spawn` persona, and the authorized persona catalog replies. Persona tags are a claim by their author and give no access. |
 | 2026-12-27 | **A Manager-started agent can list channel display labels (§13.24), additive.** The same issued-spawn chain that authorizes edits authorizes `label-list` and `label-list-many`. A batch omits names outside any link's channel read grant and refuses the whole call if the chain fails or a link lacks `tags`. No subject, schema, digest or service revision changes. |
 | 2026-12-27 | **The owner reads and changes the skills of their own agents through a Manager (§13.22), additive.** Manager revision 69 adds `skill-packages`, `add-skill-package`, `agent-skills` and `change-agent-skills`, minted only from an explicit `agent-skills` scope on an interactive row's `manager-caller` view. A row that holds nothing else reaches nothing else. |
 | 2026-12-25 | **A managed agent can sleep and wake (§9, §13.21, Appendix B), additive.** Manager revision 68 adds `sleep` and `wake` with the same authority as `despawn`. Sleep keeps the lifecycle so its owner can start it again. Despawn ends it for good. A forced sleep fails the interrupted turn without replaying it or undoing its effects. The `ps` and `inspect` rows carry `stopped` when the Manager keeps the agent after a forced sleep or unexpected exit. Retained-agent validation can opt in to a checked root-expiry read. |

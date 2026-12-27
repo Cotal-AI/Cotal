@@ -352,6 +352,7 @@ export class AgentSupervision {
     allowPublish?: string[];
     capabilities?: string[];
     endpoints?: PersonaEndpoint[];
+    tags?: string[];
     announce?: string;
   }): Promise<ControlReply & { definitionOutcome?: "unknown"; announceError?: string; announceOutcome?: "denied" | "unknown" }> {
     await this.requireConnected();
@@ -395,6 +396,7 @@ export class AgentSupervision {
       allowPublish: def.allowPublish,
       capabilities: def.capabilities,
       endpoints: def.endpoints,
+      ...(def.tags !== undefined ? { tags: def.tags } : {}),
     };
     const reply = await this.managerInvoke("define-persona", args, pin);
     // A command deadline observes no reply, not a refused write. A paused manager can still

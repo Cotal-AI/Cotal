@@ -1732,6 +1732,7 @@
   ],
   "ep:manager:define-persona.role": "current:persona create --on --role",
   "ep:manager:define-persona.subscribe": "current:persona create --on --subscribe",
+  "ep:manager:define-persona.tags": "current:persona create --on --file",
   "ep:manager:despawn": "current:stop",
   "ep:manager:despawn#ephemeral/manager.lifecycle": "current:stop",
   "ep:manager:despawn.graceful": "current:stop --force",
@@ -1904,6 +1905,7 @@
   "ep:manager:spawn.persona.role": "pending:spawn --persona",
   "ep:manager:spawn.persona.save": "pending:spawn --persona",
   "ep:manager:spawn.persona.subscribe": "pending:spawn --persona",
+  "ep:manager:spawn.persona.tags": "pending:spawn --persona",
   "ep:manager:spawn.persona.variant": "pending:spawn --persona",
   "ep:manager:spawn.prompt": "current:spawn --detach --prompt",
   "ep:manager:spawn.reasoningEvents": "pending:spawn --reasoning-events",
@@ -2131,6 +2133,7 @@
   "tool:cotal_persona.prompt": "current:persona create --on --prompt",
   "tool:cotal_persona.role": "current:persona create --on --role",
   "tool:cotal_persona.subscribe": "current:persona create --on --subscribe",
+  "tool:cotal_persona.tags": "current:persona create --on --file",
   "tool:cotal_personas": "current:persona --on",
   "tool:cotal_personas.instance": [
    "current:persona --on",

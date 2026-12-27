@@ -394,7 +394,7 @@
           "type": "array"
         },
         "tags": {
-          "description": "Cotal: free-form \"what it can do\" tags (A2A skill-tags, flattened) — discovery only.",
+          "description": "Self-reported tags, normally those of the persona the agent runs: a claim by whoever wrote it, for discovery only. Never an access tag.",
           "items": {
             "type": "string"
           },
