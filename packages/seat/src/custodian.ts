@@ -411,7 +411,6 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
 
   const stopChild = (mode: "graceful" | "hard"): void => {
     if (!alive) return;
-    stopRequested = true;
     if (mode === "hard") {
       proc.kill("SIGKILL");
       return;
@@ -616,12 +615,13 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
         return;
       }
       case "stop": {
+        stopRequested ||= alive;
         stopChild(req.mode);
         send(sock, { id: req.id, ok: true, op: "stop" });
         return;
       }
       // The person's socket is ended with the answer, so the settle that follows the child's exit is not held open by it.
-      case "stop-held": hold?.markStopped(); stopChild("graceful"); send(sock, { id: req.id, ok: true, op: "stop-held" }); sock.end(); return;
+      case "stop-held": hold?.markStopped(); stopRequested ||= alive; stopChild("graceful"); send(sock, { id: req.id, ok: true, op: "stop-held" }); sock.end(); return;
       case "wait-exit": {
         markGone();
         if (!alive) {

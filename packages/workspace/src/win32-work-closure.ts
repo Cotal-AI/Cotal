@@ -165,6 +165,13 @@ function asNative(holder: Holder): Win32WorkHolder {
   return { pid: BigInt(holder.pid), token: BigInt(holder.token), handle: BigInt(holder.handle) };
 }
 
+function blockVariables(block: string): NodeJS.ProcessEnv {
+  return Object.fromEntries(block.split("\0").filter(Boolean).map((entry) => {
+    const end = entry.indexOf("=", 1);
+    return [entry.slice(0, end), entry.slice(end + 1)];
+  }));
+}
+
 function commandSpec(input: Start, cwd: string): Launch {
   const { command, args, env } = input;
   const explicit = /[\\/]/.test(command) ? resolve(cwd, command) : command;
@@ -178,7 +185,8 @@ function commandSpec(input: Start, cwd: string): Launch {
       const shell = resolveComspec();
       if (!existsSync(shell)) throw new Error("cannot find the system cmd.exe for the Windows work script");
       let script: string;
-      try { script = buildCmdCommandLine(application, args, env); }
+      // cmd.exe expands from the block it is given, which holds more than `env` names.
+      try { script = buildCmdCommandLine(application, args, blockVariables(environment)); }
       // The builder's reason quotes the argument, and a launch's arguments can be private.
       catch { throw new Error("cmd.exe cannot pass one of the Windows work script's arguments unchanged"); }
       return { application: shell, commandLine: `${windowsCommandLine(shell, [])} ${script}`, cwd, environment };
@@ -251,6 +259,13 @@ function started(dir: string, nonce: string, start: ProcessIdentity): Started | 
   return record as unknown as Started;
 }
 
+function endedUnstarted(dir: string, nonce: string): "ended" | undefined {
+  if (!complete(dir, nonce)) return undefined;
+  const keeper = related(dir, "keeper", nonce);
+  if (!keeper || !isHolder(keeper)) throw new Error("the Windows work completion names no keeper");
+  return "ended";
+}
+
 /** End this run, resolving only after a recorded start refusal, an earlier boot, or a zero job count. */
 export async function close(reference: Reference): Promise<void> {
   if (process.platform !== "win32") throw new Error("work closure requires Windows");
@@ -281,8 +296,9 @@ export async function close(reference: Reference): Promise<void> {
   if (!gate) throw new Error("the Windows work start decision cannot be read");
   const deadline = Date.now() + STOP_MS;
   const start = gate;
-  const owns = await waitFor(() => started(dir, nonce, start), deadline, "the Windows work launcher never proved job membership");
-  if (done || complete(dir, nonce)) return;
+  // A launcher that ended before it joined the job started nothing. The keeper then records the empty job.
+  const owns = await waitFor(() => started(dir, nonce, start) ?? endedUnstarted(dir, nonce), deadline, "the Windows work launcher never proved job membership");
+  if (owns === "ended" || complete(dir, nonce)) { forgetRequest(dir); return; }
   let job;
   try { job = native().openWorkJob(jobName(nonce), asNative(owns.keeper), asNative(owns.launcher)); }
   catch (error) { if (complete(dir, nonce)) return; throw error; }

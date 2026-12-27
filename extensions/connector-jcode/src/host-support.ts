@@ -289,8 +289,7 @@ export async function startRelay(
           const spec = specs.get(frame.name)!;
           const args = parseToolArgs(spec, frame.args);
           // The Jcode host owns automatic inbox delivery, so this bridge pulls only its buffered
-          // ambient queue. Unlike the other host-owned variants, Jcode still exposes the shared
-          // `peek` control and must carry it through to the spec rather than replacing it.
+          // ambient queue. The caller's `peek` goes through to the spec.
           const result: ToolResult = await spec.run(
             agent,
             config,

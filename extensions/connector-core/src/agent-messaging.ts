@@ -20,7 +20,7 @@ import type { InboxItem } from "./agent-inbox.js";
 import type { Correlation, MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
-import { channelAccessNotice, defaultPostChannel, outsideChannelAccess } from "./channel-access.js";
+import { channelAccessNotice, defaultPostChannel, outsideChannelAccess, PostRefused } from "./channel-access.js";
 
 /** How many unanswered directed messages, asked questions, and DM or anycast senders one session
  *  remembers for reply correlation. */
@@ -302,9 +302,9 @@ export class AgentMessaging {
   private requirePostChannel(channel: string, access: ChannelAccess): void {
     if (access.state === "open") return;
     const route = this.port.read.channelRoutingMode();
-    if (hasPluginRoot(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
+    if (hasPluginRoot(channel) && route === undefined) throw new PostRefused(ROUTING_UNKNOWN);
     if (!access.canPost(channel, route === "isolated"))
-      throw new Error(`you may not post to #${channel}: ${outsideChannelAccess("post", access)}.${channelAccessNotice(access)}`);
+      throw new PostRefused(`you may not post to #${channel}: ${outsideChannelAccess("post", access)}.${channelAccessNotice(access)}`);
   }
 
   /**

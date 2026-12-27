@@ -38,7 +38,8 @@ function recordedExit(file: string): { exit?: SeatExit; unreadable?: string } {
 export function readRecordedSeatExit(root: string, id: string): SeatExit | undefined {
   const path = recordPath(root, id);
   const exit = recordedExit(exitPath(path)).exit;
-  if (exit && readHoldDisplay(path)?.ended === true) return { ...exit, requested: true };
+  // The hold says that a person ended this seat, also when its exit could not be recorded.
+  if (readHoldDisplay(path)?.ended === true) return { ...exit, requested: true };
   return exit;
 }
 

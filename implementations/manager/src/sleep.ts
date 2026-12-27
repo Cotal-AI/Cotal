@@ -15,7 +15,7 @@ import {
 } from "./presence-keeper.js";
 import {
   HeldSeatRecordError, clearAsleepSeatRecordToLive, readSeatRecord, removeAsleepSeatRecord,
-  readReleasedSeatReference, reportHeldSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord, type SeatRecord, type StoppedExecution, type StoppedSeat,
+  readReleasedSeatReference, removeReleasedSeatReference, reportHeldSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord, type SeatRecord, type StoppedExecution, type StoppedSeat,
 } from "./resume.js";
 import {
   authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat, wakeDidNotStart,
@@ -90,7 +90,7 @@ export class ManagerSleep {
       if (this.m["agents"].get(agent.name) !== agent || agent.terminalizing) return;
       await this.commitStoppedRecord(record, agent);
     }).catch((error: unknown) => {
-      if (this.m["agents"].get(agent.name) === agent) retire(rejectionText(error));
+      if (this.m["agents"].get(agent.name) === agent && !agent.terminalizing) retire(rejectionText(error));
     }).finally(() => {
       this.stopping.delete(agent);
       release();
@@ -199,9 +199,10 @@ export class ManagerSleep {
         return true;
       } catch (error) {
         console.error(`! ${agent.name}: not kept after ${bootChanged ? "host restart" : "its process ended"}: ${rejectionText(error)}`);
-        // Nothing can start this run again, so its record must not keep the name. A static seat's
-        // record goes with its retirement.
-        if (this.state.userMode && (error instanceof NotStartableAgain || retainedAuthorityEnded(error)))
+        // Nothing can start this run again, so its record must not keep the name. The record of a static
+        // or a released seat goes with its retirement, which needs it until then.
+        if (this.state.userMode && (error instanceof NotStartableAgain || retainedAuthorityEnded(error)) &&
+            readReleasedSeatReference(this.config.workspaceRoot, this.config.space, agent.name)?.lifecycleUid !== agent.identity.lifecycleUid)
           this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
         return false;
       }
@@ -883,6 +884,9 @@ export class ManagerSleep {
       const refusal = await this.proveStoppedExecutions(entry);
       if (refusal) return stoppedWakeRefused(name, refusal);
     }
+    // The reference names the process that this wake replaces. A later start would adopt it for the new one.
+    try { removeReleasedSeatReference(this.config.workspaceRoot, this.config.space, name, entry.record.agent.identity.lifecycleUid); }
+    catch (error) { return wakeDidNotStart(name, `the record of its earlier process could not be removed (${rejectionText(error)})`); }
 
     const fenced = await this.fenceEntryKeepers(entry, false)
       .catch((error: unknown) => {

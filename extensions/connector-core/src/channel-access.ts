@@ -31,6 +31,9 @@ export function outsideChannelAccess(direction: "read" | "post", access: Channel
   return `it's outside your ${direction} ACL (${direction === "read" ? "allowSubscribe" : "allowPublish"}: ${list})`;
 }
 
+/** A post refused here, before anything was sent. */
+export class PostRefused extends Error {}
+
 export function partialChannelAccessNotice(access: ChannelAccess): string {
   const describe = (kind: string, channels: readonly string[] | undefined) => channels?.length
     ? ` Partial ${kind} access under ${channels.map((channel) => `#${channel}`).join(", ")}; some channels are excluded.`

@@ -313,7 +313,8 @@ export class LegacyPtyRuntime implements Runtime {
       read: () => alive ? Array.from({ length: term.rows }, (_, row) => term.buffer.active.getLine(term.buffer.active.baseY + row)?.translateToString(true) ?? "").join("\n") : undefined,
       key: (key) => proc.write(key === "Down" ? "\x1b[B" : "\r"),
     });
-    return withOriginalGroup(handle, proc.pid);
+    // A Mac's relay leads no process group. Its work is in the launch's own container.
+    return this.workScopes.terminal === "slave" ? handle : withOriginalGroup(handle, proc.pid);
   }
 
   adopt(_reference: RuntimeReference): AgentHandle {

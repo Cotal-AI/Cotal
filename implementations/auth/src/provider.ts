@@ -33,9 +33,8 @@ import { parseOptionalRootExpiresAt } from "@cotal-ai/core";
 import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, idpTimeoutMs, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
-import { findActorUnified, findInteractiveActor, findManagedActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
+import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
 import { userAuthTrustFingerprint, validateRetainedManagedAgent } from "./continuity.js";
-import { readRevocationTombstone } from "./managed-revocations.js";
 import { serviceEndpointRenewal } from "./service-endpoint-renewal.js";
 import {
   AUTH_PROVIDER_NAME,
@@ -888,16 +887,8 @@ export const cotalAuthProvider: AuthProvider = {
   },
 
   async validateRetainedAgent(opts) {
-    const uid = opts.lifecycleUid;
-    if (uid !== undefined) {
-      const current = findManagedActor(opts.dir, opts.owner, opts.actor);
-      if (current?.lifecycleUid && current.lifecycleUid !== uid)
-        throw new EpEnvelopeError("expired", "the retained agent grant was replaced", undefined, "not-executed");
-      if (readRevocationTombstone(opts.dir, opts.owner, opts.actor, uid))
-        throw new EpEnvelopeError("expired", "the retained agent grant was revoked", undefined, "not-executed");
-    }
     const authority = await validateRetainedManagedAgent(opts);
-    if (uid !== undefined && authority.lifecycleUid !== uid)
+    if (opts.lifecycleUid !== undefined && authority.lifecycleUid !== opts.lifecycleUid)
       throw new EpEnvelopeError("expired", "the retained agent grant was replaced", undefined, "not-executed");
     if (!opts.includeRootExpiry || opts.managerInstanceId === undefined) return authority;
     const instanceId = assertLifecycleToken(opts.managerInstanceId, "Manager instance id");

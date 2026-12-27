@@ -198,20 +198,21 @@ export function writeSeatRecord(root: string, record: LiveSeatRecord): void {
   // to it, and a spawn may take the name while that seat is still held, so its record is not replaced.
   if (current?.version === "cotal-seat-record/v1" && !sameSeatIdentity(current.agent.identity, record.agent.identity))
     throw new HeldSeatRecordError(path, "it describes a different live lifecycle");
-  if (hasV2LiveFields(record) || (current?.version === "cotal-seat-record/v2" && hasV2LiveFields(current))) {
-    writeLiveSeatV2(path, record, current?.version === "cotal-seat-record/v2" ? current : undefined);
+  // An ended record belongs to an earlier lifecycle of the name, so nothing of it is carried over.
+  const refreshed = current?.version === "cotal-seat-record/v2" && current.state === "live" ? current : undefined;
+  if (hasV2LiveFields(record) || (refreshed && hasV2LiveFields(refreshed))) {
+    writeLiveSeatV2(path, record, refreshed);
     return;
   }
   const { agentUid: _uid, launchBoot: _boot, launchHost: _host, launchProcess: _process, launchWorkReference: _work, lastStoppedAt: _at, ...v1 } = record;
   const next = seatRecordV1.safeParse(v1);
   if (!next.success) {
-    if (current?.version === "cotal-seat-record/v2" && current.state === "live")
+    if (refreshed)
       throw new HeldSeatRecordError(path, "a version 1 refresh would drop a retained field");
     throw next.error;
   }
   const bytes = `${JSON.stringify(next.data)}\n`;
-  if (current?.version === "cotal-seat-record/v2" && current.state === "live" &&
-      !keepsSeatRecordMembers(v1LiveFields(current), JSON.parse(bytes)))
+  if (refreshed && !keepsSeatRecordMembers(v1LiveFields(refreshed), JSON.parse(bytes)))
     throw new HeldSeatRecordError(path, "a version 1 refresh would drop a retained field");
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeSecretFileAtomic(path, bytes);

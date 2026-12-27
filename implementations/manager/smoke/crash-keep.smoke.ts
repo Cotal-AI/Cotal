@@ -13,7 +13,8 @@ import { Manager } from "../src/manager.js";
 import { observedCustodyExit } from "../src/runtime/custodial-pty.js";
 import { preValidateWakeAuthority } from "../src/sleep-relaunch.js";
 import { ChangedRetainedAuthority } from "../src/preserved-resume.js";
-import { checkSeatRecordLaunch, readSeatRecord, seatRecordPath, writeAsleepSeatRecord, writeSeatRecord } from "../src/resume.js";
+import { checkSeatRecordLaunch, readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, seatRecordPath, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
+import { spawnHeadless } from "../src/runtime/headless.js";
 import { createRuntime } from "../src/runtime/index.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import { processHost } from "../src/runtime/stopped-processes.js";
@@ -38,7 +39,8 @@ const helperProgram = `
   if (process.argv[1]) {
     const { spawnSync } = require("node:child_process");
     const moved = spawnSync("busctl", ["--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-      "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", process.argv[1], "", "1", String(process.pid)], { encoding: "utf8" });
+      "org.freedesktop.systemd1.Manager", "AttachProcessesToUnit", "ssau", process.argv[1], "", "1", String(process.pid)],
+      { encoding: "utf8", env: { ...process.env, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? "/run/user/" + process.getuid() } });
     if (moved.status !== 0) { console.error("helper not moved: " + (moved.error?.message ?? moved.stderr).trim()); process.exit(1); }
   }
   if (process.argv[2]) {
@@ -370,6 +372,8 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
     { name: "boot-harness-away", state: running, harness: "missing-fixture", kept: true },
     { name: "boot-revoked", state: running, harness: connector, authority: new EpEnvelopeError("expired", "the retained agent grant was revoked", undefined, "not-executed"), kept: false },
     { name: "boot-other-rights", state: running, harness: connector, authority: new ChangedRetainedAuthority("other channel lists"), kept: true },
+    // The adoption of a released seat ends its process and its lifecycle, and it finds both through these records.
+    { name: "boot-released", state: { version: 1, sessionId: "saved", status: "quit" }, harness: connector, kept: true },
   ];
   // The answer of the authority service arrives as the cause of an error that names the agent.
   successor["validateRetainedAuthority"] = async (agent: { name: string }) => {
@@ -390,8 +394,14 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
           health: { kind: "file", path: credential.path } } },
     });
     assert.throws(() => checkSeatRecordLaunch(root, space, name), /different live lifecycle/);
+    if (name === "boot-released") writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id: "0".repeat(32) });
   }
   await successor["sleepComponent"].recoverBootSleepers();
+  const released = readSeatRecord(root, space, "boot-released");
+  assert.ok(released);
+  assert.equal(await successor["sleepComponent"].recoverStoppedLaunch(released), false);
+  assert.equal(readReleasedSeatReference(root, space, "boot-released")?.lifecycleUid, released.agent.identity.lifecycleUid);
+  removeReleasedSeatReference(root, space, "boot-released", released.agent.identity.lifecycleUid);
   assert.deepEqual(asked.sort(), ["boot-other-rights", "boot-revoked"]);
   // No authority answered when these runs ended, so their records name no deadline. The Manager's own limit still holds.
   successor["validateRetainedAuthority"] = async () => ({ rootExpiresAt: Date.now() + 400 * 86_400_000 }) as never;
@@ -417,6 +427,27 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
       rmSync(seatRecordPath(root, space, name));
     }
   }
+}
+
+/** A new lifecycle takes a name whose ended record is still there. */
+async function checkNameAfterEndedRecord(manager: TestManager, root: string, space: string): Promise<void> {
+  await start(manager, root, "ended-template", connector, recordingRuntime);
+  const template = readSeatRecord(root, space, "ended-template");
+  assert.ok(template?.version === "cotal-seat-record/v2" && template.agent.identity.mode === "static");
+  assert.ok((await manager.despawn("ended-template")).ok);
+  const name = "ended-before";
+  const { state: _state, launchBoot: _boot, launchHost: _host, launchProcess: _process, launchWorkReference: _work, ...record } = template;
+  const live = (lifecycleUid: string) => ({ ...record, version: "cotal-seat-record/v1" as const, lastStoppedAt: undefined,
+    agent: { ...template.agent, name, identity: { ...template.agent.identity, lifecycleUid } } }) as Parameters<typeof writeSeatRecord>[1];
+  writeSeatRecord(root, { ...live(mintLifecycleUid()), lastStoppedAt: Date.now() });
+  const path = seatRecordPath(root, space, name);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")) as object, state: "ended" }));
+  const next = mintLifecycleUid();
+  writeSeatRecord(root, live(next));
+  const written = readSeatRecord(root, space, name);
+  assert.equal(written?.agent.identity.lifecycleUid, next);
+  assert.equal(written?.lastStoppedAt, undefined, "an earlier lifecycle's stop is not the new one's");
+  rmSync(path);
 }
 
 /** Why this computer's systemd user manager can't move a process of a contained run into another unit, which the escaped cell needs. */
@@ -832,6 +863,31 @@ async function checkStopDuringKeep(manager: TestManager, root: string, space: st
   assert.equal(readSeatRecord(root, space, name), undefined);
 }
 
+/** The keep fails while a stop for good still proves the end of the agent's work. */
+async function checkFailedKeepDuringStop(manager: TestManager, root: string): Promise<void> {
+  const name = "stopping-while-kept";
+  const first = await start(manager, root, name);
+  const agent = manager.agent(name);
+  const validate = manager["validateRetainedAuthority"];
+  let asked!: () => void;
+  const atAuthority = new Promise<void>((resolve) => { asked = resolve; });
+  manager["validateRetainedAuthority"] = async () => {
+    agent.terminalizing = true;
+    asked();
+    throw new ChangedRetainedAuthority("other channel lists");
+  };
+  try {
+    process.kill(first.agentPid, "SIGKILL");
+    await atAuthority;
+    await until(() => manager["sleepComponent"].ownsSleepExit(agent) ? undefined : true);
+    assert.equal(manager.agent(name), agent, "the stop still holds the agent, so its name is not free");
+  } finally {
+    manager["validateRetainedAuthority"] = validate;
+    agent.terminalizing = false;
+  }
+  assert.ok((await manager.despawn(name)).ok);
+}
+
 /** The agent is killed while no Manager runs. The next Manager learns from the custodian how it ended. */
 async function checkEndedWhileAway(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<TestManager> {
   const name = "ended-while-away";
@@ -853,6 +909,11 @@ async function checkEndedWhileAway(manager: TestManager, root: string, space: st
   assert.equal(record.stopped.signal, 9);
   assert.equal(record.priorProcesses.group, first.pid);
   assert.equal(manager.row(name)?.status, "asleep");
+  // A released seat keeps this reference while it is adopted. It names the process that ended.
+  writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid: first.uid, kind: "pty", id: reference.id });
+  const woke = await manager.wake(name);
+  assert.ok(woke.ok, JSON.stringify(woke));
+  assert.equal(readReleasedSeatReference(root, space, name), undefined, "a later start does not adopt the ended process for the new one");
   assert.ok((await manager.despawn(name)).ok);
   useRuntime(manager, own);
   return manager;
@@ -917,6 +978,7 @@ async function main(): Promise<void> {
     recordPath = (name) => seatRecordPath(root, space, name);
     await cell(checkStartRecords(manager, root, space));
     await cell(checkBootRecordsThatCannotStart(manager, root, space, broker.servers));
+    await cell(checkNameAfterEndedRecord(manager, root, space));
     await cell(checkRecoverable(manager, root, space, restart));
     const deliberate = await start(manager, root, "deliberate");
     writeFileSync(deliberate.statePath, JSON.stringify({ version: 1, sessionId: deliberate.session, status: "quit" }));
@@ -944,6 +1006,7 @@ async function main(): Promise<void> {
       await cell(checkInterruptedWakeOnBoot(manager, root, restart));
       await cell(checkRenewedAdoptedExit(manager, root, space));
       await cell(checkStopDuringKeep(manager, root, space));
+      await cell(checkFailedKeepDuringStop(manager, root));
     }
     if (process.platform === "linux") await cell(checkEndedWhileAway(manager, root, space, restart));
     const support = probeWorkScopes();
@@ -1045,7 +1108,8 @@ async function nativeManager(): Promise<void> {
       await manager.start();
       return manager;
     });
-    emitSentinel({ passed: 4, failed: 0 });
+    if (process.platform === "darwin") await checkUncontainedHeadlessStop(root);
+    emitSentinel({ passed: process.platform === "darwin" ? 5 : 4, failed: 0 });
   } finally {
     try { await manager.stop({ withAgents: true }); }
     finally {
@@ -1058,6 +1122,23 @@ async function nativeManager(): Promise<void> {
         rmSync(root, { recursive: true, force: true });
       }
     }
+  }
+}
+
+/** A Mac without a graphical sign-in has no work containers. A stop there still ends a controller that ignores it, and its group. */
+async function checkUncontainedHeadlessStop(root: string): Promise<void> {
+  for (const graceful of [true, false]) {
+    const file = join(root, `uncontained-${graceful}`);
+    const program = `process.on("SIGTERM", () => {}); const { spawn } = require("node:child_process");
+      const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: "ignore" });
+      child.once("spawn", () => require("node:fs").writeFileSync(${JSON.stringify(file)}, String(child.pid))); setInterval(() => {}, 1000);`;
+    const handle = spawnHeadless("uncontained", { command: process.execPath, args: ["-e", program], env: { PATH: process.env.PATH ?? "" }, headless: true }, root);
+    const helper = await until(() => existsSync(file) ? Number(readFileSync(file, "utf8")) || undefined : undefined);
+    const token = defaultStartToken(helper);
+    assert.ok(token);
+    handle.stop({ graceful });
+    await handle.waitForExit?.();
+    await until(() => defaultStartToken(helper) !== token ? true : undefined);
   }
 }
 

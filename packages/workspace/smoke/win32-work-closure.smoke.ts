@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -314,6 +314,19 @@ async function contract(root: string): Promise<void> {
   await close(batch);
   assertComplete(batch);
   PASS("8: a batch shim keeps the repository's Windows quoting and command result");
+
+  // Windows fills these in for a process whose environment leaves them out, and cmd.exe then expands them.
+  const { USERNAME: _user, TEMP: _temp, ...fewer }: NodeJS.ProcessEnv = env;
+  for (const argument of ["%USERNAME%", "%temp%\\file"])
+    assert.throws(() => prepare({ ...reference(root), command: shim, args: [argument], cwd: dir, env: fewer }), /cannot pass one of the Windows work script's arguments unchanged/);
+  PASS("8: a batch argument that names a variable Windows fills in is refused");
+
+  // The keeper records an empty job also when the launcher ended before it joined.
+  rmSync(join(files(batch), "started"));
+  await close(batch);
+  rmSync(join(files(batch), "keeper"));
+  await assert.rejects(close(batch), /names no keeper/);
+  PASS("8: a run whose launcher ended before it joined its job is over once the job is recorded empty");
 }
 
 interface Terminal {

@@ -36,8 +36,16 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
   let stopActive = false;
   let stopVerified = false;
   let outputTimer: NodeJS.Timeout | undefined;
+  let force: NodeJS.Timeout | undefined;
+  /** For a Mac without work containers: ends the group this controller leads, while it still leads it. */
+  const killGroup = (): void => {
+    if (child.pid === undefined || exit !== undefined) return;
+    try { process.kill(-child.pid, "SIGKILL"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
   child.once("exit", (code, signal) => {
     exit = { code: code ?? undefined, signal: signal ? constants.signals[signal] : undefined, diagnostic: diagnostic.read() };
+    clearTimeout(force);
     group?.onExit();
     outputTimer = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, OUTPUT_GRACE_MS);
     outputTimer.unref();
@@ -67,7 +75,11 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
     waitForExit: () => stopping ?? exited,
     stop: (opts) => {
       if (!closeWork && !group) {
-        if (child.exitCode === null && child.signalCode === null) child.kill(opts?.graceful === false ? "SIGKILL" : "SIGTERM");
+        if (opts?.graceful === false) { killGroup(); return; }
+        if (exit !== undefined || force) return;
+        child.kill("SIGTERM");
+        force = setTimeout(killGroup, GRACE_MS);
+        force.unref();
         return;
       }
       if (closeWork && stopActive) return;
