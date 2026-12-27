@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -58,7 +58,7 @@ test("a file that the runtime shares with the checkout stays as it is there", as
 });
 
 test("a module whose name is put together stops the packing", async context => {
-  for (const name of ["`./${which}.js`", '"./" + which + ".js"', "`./${which}-worker.js`", '"./" + which + "-worker.js"']) {
+  for (const name of ["`./${which}.js`", '"./" + which + ".js"', "`./${which}-worker.js`", '"./" + which + "-worker.js"', '"./" + which + (".js")', '"./" + which + (which ? "-one.js" : ".js")', '`./${which}${which || ".js"}`']) {
     const { root } = runtime(context, { "dist/chosen.js": `export const open = (which) => import(${name});\n` });
     await assert.rejects(packRuntime(root, {}), /^Error: @cotal-ai\/one\/dist\/chosen\.js puts the name of a module together\./, name);
   }
@@ -68,7 +68,7 @@ test("a module whose name is put together stops the packing", async context => {
 });
 
 test("what only looks like a name that is put together is packed", async context => {
-  const { root } = runtime(context, { "dist/looks.js": "export const two = /[a-z]{2}.js/; // `${which}.js`\nexport const inside = (folder) => `${folder}/index.js`;\n" });
+  const { root } = runtime(context, { "dist/looks.js": "export const two = /[a-z]{2}.js/; // `${which}.js`\nexport const inside = (folder) => [`${folder}/index.js`, folder + '/' + 'index.js', './' + (folder ? 'one.js' : 'two.js'), 'a\\0index.js'];\n" });
   await packRuntime(root, {});
 });
 
@@ -78,20 +78,44 @@ test("a module that only a written script imports stays in its place", async con
   assert.equal(existsSync(join(one, "dist/said-twice.js")), true);
 });
 
-test("a program that still imports a removed module stops the packing", async context => {
+test("a module that another package imports by its place stays there", async context => {
+  const { root, two } = runtime(context, { "dist/reaches.js": 'export { apart } from "@cotal-ai/two/dist/sub/reached.js";\n' });
+  writeFileSync(join(two, "package.json"), JSON.stringify({ name: "@cotal-ai/two", type: "module", exports: { ".": "./dist/index.js", "./dist/*": "./dist/*" } }));
+  writeFileSync(join(two, "dist/sub/reached.js"), 'export { apart } from "./said-later.js";\n');
+  writeFileSync(join(two, "dist/index.js"), 'export { apart } from "./sub/reached.js";\n');
+  await packRuntime(root, {});
+  assert.deepEqual([existsSync(join(two, "dist/sub/reached.js")), existsSync(join(two, "dist/sub/said-later.js"))], [true, false]);
+});
+
+test("a module that stands in the options of an import stays in its place", async context => {
+  const { root, one } = runtime(context, { "dist/options.js": 'export const open = (options) => import("./said-later.js", options("./said-twice.js"));\n' });
+  await packRuntime(root, {});
+  assert.equal(existsSync(join(one, "dist/said-twice.js")), true);
+});
+
+test("a program may import a module that is there in any way that Node reads", async context => {
+  const { root } = runtime(context);
+  writeFileSync(join(root, "dist/the program.js"), "export const runs = true;\n");
+  writeFileSync(join(root, "dist/cotal.js"), 'export const start = () => import("./the%20program.js?v=1#x");\n');
+  await packRuntime(root, {});
+  assert.equal(existsSync(join(root, "dist/the program.js")), true);
+});
+
+for (const by of ["./helper.js", "./helper.js?v=1"]) test(`a program that still imports a removed module as ${by} stops the packing`, async context => {
   const { root } = runtime(context);
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "cotal-ai", type: "module", bin: { cotal: "./dist/cotal.js", other: "./dist/other.js" } }));
   writeFileSync(join(root, "dist/helper.js"), "export const help = 1;\n");
   writeFileSync(join(root, "dist/other.js"), 'export { help } from "./helper.js";\n');
-  writeFileSync(join(root, "dist/cotal.js"), 'import { help } from "./helper.js";\nexport const helped = help;\n');
-  await assert.rejects(packRuntime(root, {}), /^Error: cotal-ai\/dist\/cotal\.js imports \.\/helper\.js, which isn't there\.$/);
+  writeFileSync(join(root, "dist/cotal.js"), `import { help } from "${by}";\nexport const helped = help;\n`);
+  await assert.rejects(packRuntime(root, {}), { message: `cotal-ai/dist/cotal.js imports ${by}, and that was removed.` });
 });
 
-test("a module keeps its own address also where a link leads to the runtime", async context => {
-  const { root, one } = runtime(context), link = `${root}-link`;
+test("a module keeps its own address also where a link leads to the runtime, and after a move", async context => {
+  const { root } = runtime(context), link = `${root}-link`, moved = `${root}-moved`, one = join(moved, "node_modules/@cotal-ai/one");
   symlinkSync(root, link, "junction");
-  context.after(() => rmSync(link));
+  context.after(() => { rmSync(link); rmSync(moved, { recursive: true, force: true }); });
   assert.equal((await packRuntime(link, {})).removed, 3);
+  renameSync(root, moved);
   assert.equal((await import(pathToFileURL(join(one, "dist/index.js")).href) as { folder: string }).folder, pathToFileURL(join(one, "dist/deep/")).href);
 });
 

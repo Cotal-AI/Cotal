@@ -11,7 +11,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build, transform } from 'esbuild';
 import ts from 'typescript';
 
@@ -102,27 +102,39 @@ async function pack(name, root, folder, entries, exported, { own = false, common
 const codeOf = async (file) => (await transform(readFileSync(file, 'utf8'), { legalComments: 'none' })).code;
 /** Every place of a JavaScript file that a text names, without what leads up to it: `../lib/x.js` is `lib/x.js`. */
 const places = (text) => new Set([...text.matchAll(/(?:[\w@$-][\w@.$-]*\/)*[\w@$-][\w@.$-]*\.js\b/g)].map(([place]) => place));
-/** Stands in a text for what is only known while the program runs. */
-const GAP = '\0';
 /** A name that is put together while the program runs can't be found here, so its module could be removed. */
-const refuseGap = (file, text) => { if (/\0[\w@.$-]*\.js\b/.test(text)) throw new Error(`${file} puts the name of a module together. Write it out, or the packing can't see that the module is opened.`); return text; };
-/** What a module of JavaScript imports, which the packing follows by itself, and every other text in it. A script that it writes is such a text. */
+const refuse = (file) => { throw new Error(`${file} puts the name of a module together. Write it out, or the packing can't see that the module is opened.`); };
+const isText = (node) => ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddleOrTemplateTail(node);
+/** The parts that a template or `+` puts together, in their order. Anything else is one part. */
+function partsOf(node, parts = []) {
+  if (ts.isParenthesizedExpression(node)) partsOf(node.expression, parts);
+  else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) partsOf(node.right, partsOf(node.left, parts));
+  else if (ts.isTemplateExpression(node)) for (const part of [node.head, ...node.templateSpans.flatMap(({ expression, literal }) => [...partsOf(expression), literal])]) { if (part.text !== '') parts.push(part); }
+  else parts.push(node);
+  return parts;
+}
+/** What a part begins with, as far as it is written there: a text, or one of several. */
+const beginnings = (node) => isText(node) ? [node.text] : ts.isConditionalExpression(node) ? [node.whenTrue, node.whenFalse].flatMap((each) => beginnings(partsOf(each)[0]))
+  : ts.isBinaryExpression(node) ? [node.left, node.right].flatMap((each) => beginnings(partsOf(each)[0])) : [];
+/** The modules beside it that a JavaScript file imports, and its text without them. The packing follows those by itself, so naming them keeps
+ *  nothing in its place. */
 function read(file, code) {
-  const imports = [], texts = [];
-  const textOf = (node) => ts.isStringLiteralLike(node) ? node.text
-    : ts.isTemplateExpression(node) ? node.head.text + node.templateSpans.map(({ literal }) => GAP + literal.text).join('')
-    : ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken ? textOf(node.left) + textOf(node.right) : GAP;
+  const own = [], rest = [];
+  let from = 0;
   const visit = (node) => {
     const imported = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier
-      : ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword ? node.arguments[0] : undefined;
-    if (imported && ts.isStringLiteralLike(imported)) { imports.push(imported.text); return; }
-    const text = textOf(node);
-    if (text !== GAP) texts.push(text);
-    ts.forEachChild(node, visit);
+      : ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments.length === 1 ? node.arguments[0] : undefined;
+    if (imported && ts.isStringLiteralLike(imported) && imported.text.startsWith('.')) { own.push(imported.text); rest.push(code.slice(from, imported.pos)); from = imported.end; }
+    const parts = partsOf(node);
+    // After a written `/` a name begins, so that one is whole.
+    parts.forEach((part, i) => { const before = parts[i - 1]; if (before && !(isText(before) && /[\\/]$/.test(before.text)) && beginnings(part).some((text) => /^[\w@.$-]*\.js\b/.test(text))) refuse(file); });
+    if (parts[0] === node) ts.forEachChild(node, visit); else parts.forEach(visit);
   };
   visit(ts.createSourceFile(file, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS));
-  return { imports, text: refuseGap(file, texts.join('\n')) };
+  return { own, text: [...rest, code.slice(from)].join('') };
 }
+/** The same in a file that isn't JavaScript, as far as a pattern shows it. */
+const PUT_TOGETHER = /\}[\w@.$-]*\.js\b|\+\s*["'`][\w@.$-]*\.js\b/;
 /** `place` can lead up to the package too, and `file` starts at the package. */
 const isAt = (file, place) => `/${file}`.endsWith(`/${place}`) || place.endsWith(`/${file}`);
 /** The uses of a module's own address that only need the folder it lies in. */
@@ -140,10 +152,8 @@ async function findOpened(packages) {
   for (const folder of APP) for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const text = readFileSync(join(entry.parentPath, entry.name), 'utf8');
-    // What isn't JavaScript is read as it stands, so a `}` counts as the end of a part that is put in. The packing follows nothing here.
-    if (!/\.[cm]?js$/.test(entry.name)) { name(refuseGap(entry.name, text.replaceAll('}', GAP))); continue; }
-    const app = read(entry.name, text);
-    name([...app.imports, app.text].join('\n'));
+    if (/\.[cm]?js$/.test(entry.name)) read(entry.name, text); else if (PUT_TOGETHER.test(text)) refuse(entry.name);
+    name(text);
   }
   const all = () => packages.reduce((sum, item) => sum + item.opened.size, 0);
   for (let known = -1; known !== all();) {
@@ -185,7 +195,7 @@ export async function packRuntime(staged, others = OTHERS) {
   const packages = [{ name: 'cotal-ai', root: runtime }, ...readdirSync(join(modules, '@cotal-ai')).sort().map((item) => ({ name: `@cotal-ai/${item}`, root: join(modules, '@cotal-ai', item) }))]
     .map((item) => ({ ...item, folder: join(item.root, 'dist'), files: new Set(modulesUnder(item.root, join(item.root, 'dist'))), opened: new Set(), looked: 0 }));
   await findOpened(packages);
-  const removed = [];
+  const removed = new Map();
   for (const { name, root, folder, files, opened, alone } of packages) {
     const exported = name === 'cotal-ai' ? [] : [...new Set(Object.values(readJson(join(root, 'package.json')).exports ?? {}).map(target))]
       .filter((file) => file?.endsWith('.js')).map((file) => join(root, file));
@@ -195,17 +205,17 @@ export async function packRuntime(staged, others = OTHERS) {
     const packed = await pack(name, root, folder, entries, exported, { own: true });
     all.modules += packed.modules.length;
     all.files += packed.files.length;
-    for (const file of packed.modules) if (files.has(file) && file !== BOOTSTRAP && !opened.has(file)) { rmSync(join(root, file)); removed.push(file); }
+    for (const file of packed.modules) if (files.has(file) && file !== BOOTSTRAP && !opened.has(file)) { rmSync(join(root, file)); removed.set(join(root, file), file); }
   }
   // Whatever is left must not import or name one that is gone.
   const lost = [];
   for (const { name, root, folder } of packages) for (const file of modulesUnder(root, folder)) {
-    const { imports, text } = read(`${name}/${file}`, (await codeOf(join(root, file))).replace(/__packedRoot \+ "[^"]*"/g, '""'));
-    for (const each of imports) if (each.startsWith('.') && !existsSync(join(root, dirname(file), each))) lost.push(`${name}/${file} imports ${each}, which isn't there.`);
-    for (const place of places(text)) for (const gone of removed) if (isAt(gone, place)) lost.push(`${name}/${file} names ${place}, and ${gone} was removed.`);
+    const { own, text } = read(`${name}/${file}`, (await codeOf(join(root, file))).replace(/__packedRoot \+ "[^"]*"/g, '""'));
+    for (const each of own) if (removed.has(fileURLToPath(new URL(each, pathToFileURL(join(root, file)))))) lost.push(`${name}/${file} imports ${each}, and that was removed.`);
+    for (const place of places(text)) for (const gone of removed.values()) if (isAt(gone, place)) lost.push(`${name}/${file} names ${place}, and ${gone} was removed.`);
   }
   if (lost.length) throw new Error(lost.join('\n'));
-  all.removed = removed.length;
+  all.removed = removed.size;
   for (const [name, wanted] of Object.entries(others)) {
     const root = join(modules, name), { exports, type } = readJson(join(root, 'package.json'));
     const entries = wanted.map((entry) => join(root, exports ? target(exports[entry]) : entry));
