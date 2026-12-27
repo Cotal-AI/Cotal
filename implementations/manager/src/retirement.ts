@@ -16,6 +16,7 @@ import { DEPROVISION_TIMEOUT_MS } from "./seat-stop.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { PendingRetirements } from "./pending-retirement.js";
 
 /** What the teardown chain (trackDeprovision → deprovision → driveDeprovision →
  *  driveStaticRetirement) needs to tear one incarnation down. Each hop passes the value on as a
@@ -68,6 +69,8 @@ export interface RetirementDeps {
   lifecycleMembershipInventory(a: { id: string; lifecycleUid: string }): Promise<{ complete: boolean; channels: string[]; reason?: string }>;
   brokerTeardown<T>(task: Promise<T>, message: string): Promise<T>;
   trackLifecycle(): () => void;
+  beginLifecycle(): (() => void) | undefined;
+  running(name: string): { id: string; lifecycleUid: string } | undefined;
 }
 
 /** Builds the {@link RetirementDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -86,6 +89,8 @@ export function retirementDeps(m: Manager): RetirementDeps {
     lifecycleMembershipInventory: (a) => m["lifecycleMembershipInventory"](a),
     brokerTeardown: (task, message) => withTimeout(task, DEPROVISION_TIMEOUT_MS, message),
     trackLifecycle: () => { m["lifecycleInFlight"]++; return () => m["releaseLifecycle"](); },
+    beginLifecycle: () => m["beginLifecycle"](),
+    running: (name) => m["agents"].get(name),
   };
 }
 
@@ -95,9 +100,8 @@ export class Retirement {
    *  the auth plane confirms its lifecycle's retirement TERMINAL over the auth-admin rail - the
    *  alias-reuse gate that closes the same-name despawn→respawn race at its root. An UNCERTAIN
    *  outcome (rail down, timeout) keeps the hold with the last attempt's copy; a same-name spawn
-   *  refuses legibly AND re-fires the request. In-memory: across a manager restart the durable
-   *  truth is the auth-side lifecycle head itself (an unretired head refuses issuance - the
-   *  named residual this belt narrows, not replaces). */
+   *  refuses legibly AND re-fires the request. In-memory: a user-mode retirement is also in
+   *  {@link pending}, whose files let a later manager hold the name and finish it. */
   private retiring = new Map<string, RetirementHold>();
   /** SINGLE-FLIGHT guard for {@link requestRetirement} (audit #1): one in-flight rail round-trip per
    *  (name, lifecycleUid). The detached `deprovision` call and every same-name-spawn nudge for THAT
@@ -125,8 +129,21 @@ export class Retirement {
    *  (name, uid) so a later same-name lifecycle gets its own flight; a fresh trigger after settle
    *  re-drives only if the hold still stands. */
   private deprovisioningFlight = new Map<string, Promise<void>>();
+  /** Lifecycles whose standing mint authority a teardown could not revoke, with or without a name hold. */
+  private readonly unrevoked = new Set<string>();
+  /** The user-mode retirements the auth plane has not confirmed, on disk, and their retries. */
+  readonly pending: PendingRetirements;
 
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: RetirementDeps, private readonly state: ManagerStartState) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: RetirementDeps, private readonly state: ManagerStartState) {
+    this.pending = new PendingRetirements(config, {
+      beginLifecycle: () => deps.beginLifecycle(),
+      running: (name) => deps.running(name),
+      retire: (target) => this.deprovision(target),
+      hold: (name, hold) => this.hold(name, hold),
+      held: (name) => this.held(name),
+      release: (name) => { this.retiring.delete(name); },
+    }, state);
+  }
 
   private get auth() { return this.state.auth; }
   private get remoteAuthority() { return this.config.remoteAuthority; }
@@ -295,6 +312,7 @@ export class Retirement {
       // through deprovision, not the rail alone), so the revoke is re-attempted, not stranded.
       const holdRevoke = this.retiring.get(a.name);
       if (holdRevoke && holdRevoke.target.lifecycleUid === a.lifecycleUid) holdRevoke.standingAuthorityLive = true;
+      this.unrevoked.add(a.lifecycleUid);
       try {
         await resolveAuthProvider().revokeAgent({
           dir: userAuthStateDir(this.config.workspaceRoot, this.config.space),
@@ -303,6 +321,7 @@ export class Retirement {
           // Only this lifecycle's grant: a repeated teardown must not reach a newer agent of that name.
           lifecycleUid: a.lifecycleUid,
         });
+        this.unrevoked.delete(a.lifecycleUid);
         const done = this.retiring.get(a.name);
         if (done && done.target.lifecycleUid === a.lifecycleUid) done.standingAuthorityLive = false;
       } catch (e) {
@@ -391,6 +410,7 @@ export class Retirement {
         ? `the despawn stopped "${a.name}", but the retirement's completion could NOT be confirmed (${why}). The name stays held - not failed, not done - and a same-name spawn re-drives the same teardown; the auth service also finishes any started retirement on its next boot. NEXT: if the auth rail stays unreachable, recover the stack (\`cotal supervise\`), then re-attempt the same-name spawn.`
         : `the retirement's completion could NOT be confirmed (${why}). No hold reserves the name for this lifecycle.`;
       if (held) held.lastError = copy;
+      if (!this.pending.isNew(a.lifecycleUid, why)) return;
       const prefix = held ? `despawn ${a.name}` : `retire ${a.name}: lifecycle ${a.lifecycleUid}`;
       console.error(`${prefix}: ${copy}`);
     };
@@ -449,17 +469,20 @@ export class Retirement {
           // A stale-epoch refusal cannot confirm retirement. The retry copy follows the
           // current lifecycle's hold, which an orphan rollback does not create.
           reportFailure(r.error.message, true);
+          this.pending.answered(a);
         } else {
           // The rail's refusal is already the operator copy (lease-loss/stale/foreign-op faces,
           // full-no-op statements included) - surface it INTACT, never flattened.
           const message = r.error?.message ?? "the auth service refused the retirement without a reason";
           reportFailure(message);
+          if (r.error?.code === "failed-precondition" || r.error?.code === "permission-denied") this.pending.answered(a);
         }
       } finally {
         await nc.close().catch(() => {});
       }
     } catch (e) {
       reportFailure(rejectionText(e), true);
+      this.pending.answeredWith(e, a);
     }
   }
 
@@ -474,6 +497,7 @@ export class Retirement {
     // record stays. A mint authority that is still live keeps the record: the seat is gone, and the
     // next manager has to be able to re-drive the revoke.
     if (!(cur?.target.lifecycleUid === a.lifecycleUid && cur.standingAuthorityLive)) this.dropSeatRecord(a);
+    if (!this.unrevoked.has(a.lifecycleUid)) this.pending.settle(a.lifecycleUid);
     if (cur && cur.target.lifecycleUid === a.lifecycleUid) {
       if (cur.standingAuthorityLive) {
         // INT-2: the auth-plane lifecycle retired, but the manager-side STANDING mint authority is
@@ -543,6 +567,12 @@ export class Retirement {
     if (!inventory.complete)
       throw new DeprovisionError(`membership inventory incomplete (${inventory.reason}); rows on channels outside its launch policy stay RETAINED for uid ${a.lifecycleUid}`, accounting);
     return accounting;
+  }
+
+  /** The process of a stopped agent ended after its slot was freed: its seat record goes when its pending
+   *  retirement is on disk. */
+  seatExited(a: { name: string; lifecycleUid: string }): void {
+    if (this.pending.exitProved(a.lifecycleUid)) this.dropSeatRecord(a);
   }
 
   /** A cleanup spawned by accepted active-mode work is part of that work for maintenance draining,

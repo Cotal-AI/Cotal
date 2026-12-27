@@ -3201,6 +3201,7 @@ try {
           a.handle.stop();
           return undefined;
         },
+        recordPendingRetirement: () => true,
         logSeatReaped: () => {},
         serveBound: () => true,
         shredUserSecrets: async () => {},

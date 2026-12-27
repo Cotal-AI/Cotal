@@ -360,8 +360,11 @@ gives you a fresh agent cleanly. This is what makes reusing an agent's name safe
 fully torn down before the new one takes the alias. A local file that cannot be removed does not
 stop the rest of the teardown: the broker footprint is still deleted, the failure is reported, and
 the name stays held. If the auth service is unreachable or the standing-authority revoke fails,
-the despawn still stops the agent and *holds* the name. **A
-same-name `cotal spawn` re-drives the whole teardown** and finishes it. While the name stays held, the
+the despawn still stops the agent and *holds* the name. The manager writes the pending retirement to
+a private file and tries the whole teardown again by itself, with growing pauses of up to five
+minutes, or up to an hour while the service refuses it. A manager that restarts goes on with it. It
+holds the name until the service answers, and then the service decides whether a new agent may take
+it. **A same-name `cotal spawn` re-drives the whole teardown** at once. While the name stays held, the
 refused spawn quotes why the latest attempt failed, and the manager logs it. Retrying the despawn has no
 effect because the agent is already stopped. The operator copy tells you to recover the stack
 (`cotal supervise`) rather than reusing the name over an unretired predecessor.

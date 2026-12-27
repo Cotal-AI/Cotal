@@ -1259,6 +1259,7 @@ export class Manager {
     this.idleExit?.disarm();
     this.config.shutdownReadiness.abort();
     this.credentialRenewal.stopRetries();
+    this.retirement.pending.stop();
     this.transcripts?.stop();
     this.staticLifecycle.stop();
     const starting = this.startTask;

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import {
@@ -283,6 +283,26 @@ export function removeAsleepSeatRecord(root: string, space: string, name: string
   if (current.instanceId !== instanceId || current.agent.identity.lifecycleUid !== lifecycleUid) return;
   if (current.version === "cotal-seat-record/v2" && current.agentUid !== undefined) return;
   rmSync(path, { force: true });
+}
+
+/** The text of a private regular file of this user, or undefined for any other. */
+export function readOwnedPrivateFile(path: string): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return undefined;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) return undefined;
+    if (process.platform !== "win32") {
+      if (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) return undefined;
+    }
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** The runtime reference of a seat a default stop released while it was still running. The seat

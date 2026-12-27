@@ -113,6 +113,7 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
       removeSeatRecord(root, space, a.name, a.lifecycleUid);
       removeReleasedSeatReference(root, space, a.name, a.lifecycleUid);
     },
+    recordPendingRetirement: () => true,
     logSeatReaped: () => {},
     serveBound: () => true,
     shredUserSecrets: async () => {},

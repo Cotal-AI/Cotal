@@ -169,6 +169,14 @@ terminalizing, and so does a runtime that cannot reap by reference. While the na
 same-name spawn or a resume re-drives that teardown with the same recorded reference, so it reaps
 the seat again or keeps the name held.
 
+On a user-auth space the manager also writes `.cotal/seat-records/<space>/<lifecycle uid>.retirement`
+when it stops an agent, before that agent's seat record goes. The file names the agent and its
+lifecycle and holds no secret. It goes once the service confirms the retirement, or once a newer
+agent of the same name has replaced this one. Until then the manager, and the next one started on
+that workspace with the same instance ID, tries the retirement again. A file that is damaged, not
+private, or from another manager or account is left as it is, and the manager logs its path. No seat
+is taken back from such a file.
+
 The manager reads seat record versions 1 and 2 and writes only version 1. A version 1 record
 describes a live seat with no permanent agent ID. The static-auth startup and post-resume sweeps
 leave an active slot alone when an asleep record names that exact lifecycle. An asleep seat does

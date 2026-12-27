@@ -211,8 +211,9 @@ async function measure(mode: Mode) {
       await manager.reclaimReleasedSeats();
       console.log(`${mode}: ${atStart} at start, ${requests.length} after another check`);
       assert.deepEqual({ kept: names.filter((name) => readSeatRecord(root, space, name) || readReleasedSeatReference(root, space, name)),
-        custody: readdirSync(seatRoot!), secrets: left(), prepared, asked }, { kept: [], custody: [], secrets: [], prepared: names, asked: [] },
-      "an agent that had already ended leaves nothing behind on this computer, also when the service fails its cleanup");
+        custody: readdirSync(seatRoot!), secrets: left(), prepared, asked, records: readdirSync(join(root, ".cotal", "seat-records", space)) },
+        { kept: [], custody: [], secrets: [], prepared: names, asked: [], records: [`${uid.one}.retirement`] },
+      "an agent that had already ended leaves nothing behind on this computer when the service fails its cleanup, except the retirement a revoked one still needs");
       return { counts: [atStart, atStart, requests.length], claims };
     }
     if (mode === "refused for good") {

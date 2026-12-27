@@ -328,7 +328,8 @@ releasable seats lose manager custody. A released seat that is still running kee
 recorded; the next manager started on that workspace adopts it, or retires it once its runtime
 proves the seat gone. When the service answers that the agent's lifecycle is revoked, retired, superseded or unknown, the
 Manager stops the seat. When the stop fails or the exit is not proved in time, the seat's record stays and the
-Manager tries again. Once the exit is proved, it removes the record and asks the service once to retire the agent.
+Manager tries again. Once the exit is proved, it removes the record and asks the service to retire the agent, once, or for a revoked
+lifecycle until the service confirms it.
 While the service answers that check with an HTTP refusal such as 403, the Manager leaves the
 process and record in place and checks again at longer intervals, eventually once an hour. A rate limit
 pauses checks for all released seats. Preservation or pending resume uses the native retained-state
@@ -566,8 +567,8 @@ resume open, and none of the pending work over which `cotal manager stop` refuse
 `lifecycle work` (a spawn or control call in flight), `reserved launches` (a name reserved for a
 launch), `pending retirements` (a name held until its retirement completes), `cleanup in flight` (a
 deprovision in flight) and `reconciliation in flight` (the startup reconcile of static agents). A
-retirement that failed holds its name until a spawn of that name retries it, and until then the
-manager does not stop itself. The clock starts when the manager serves and starts again whenever it
+retirement that failed holds its name, and until it completes the manager does not stop itself. On a
+user-auth space the manager retries it by itself. On a static-auth space a spawn of that name does. The clock starts when the manager serves and starts again whenever it
 holds an agent. The manager checks it every 5 seconds, so it stops within 5 seconds after the
 period ends. The stop is the one `cotal manager stop` makes without `--with-agents`, so the manager
 also deregisters. The value is recorded on the instance and never in the saved definition, so a

@@ -312,8 +312,9 @@ export class SeatStop {
     void this.awaitHandleExit(a.handle)
       .then(() => {
         this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
-        this.freeSlot(a, floor, cause, true);
-      }) // no-op once an accepted stop already freed it
+        this.freeSlot(a, floor, cause, true); // no-op once an accepted stop already freed it
+        this.retirement.seatExited(a);
+      })
       .catch((e) => {
         this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
         const detail = provesRecordedProcesses(a) ? this.recordedStopRefusal(a, e) : `accepted stop could not prove exit: ${rejectionText(e)}`;
