@@ -181,34 +181,43 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
   check("an instance id is never read as another peer's name", typeof got === "string" && got.includes("not a message from this peer") && s.published.length === 0, got);
 }
 {
-  // While the roster cannot be read, nothing says whether a target is a name or the instance id of a peer.
+  // No roster was ever read, so nothing says whether a target is a name or the instance id of a peer.
   const s = session([], new Error("the read timed out"));
   s.hear("ask", "thread-1", "bridge-now", "bridge");
   s.hear("from-namesake", "thread-2", "namesake", "alice-id");
   const [byName, byId, sender] = [await s.dm("ask"), await s.dm("from-namesake", "alice-id"), await s.dm("ask", "bridge-now")];
-  check("while the roster cannot be read an answer by name is refused, and one by the sender's id is sent",
+  check("without any roster an answer by name is refused, and one by the sender's id is sent",
     [byName, byId].every((got) => typeof got === "string" && got.includes("cannot verify")) && same(sender, { replyTo: "ask", contextId: "thread-1" }) && s.published.length === 1, { byName, byId, sender });
 }
 {
-  // A role request of this session can come back to it.
-  const s = session([["me-id", "me"], ["bridge", "bridge"]], undefined, "me-id");
-  s.hear("own", "thread-1", "me-id", "me");
-  const own = await s.dm("own", "me");
-  check("an answer by this session's own name is refused as this session", typeof own === "string" && own.includes('"me" is this session') && s.published.length === 0, own);
+  // The last roster that was read has the session the bridge had before.
+  const s = session([["bridge-old", "bridge"], ["other", "other"]], new Error("the read timed out"));
+  s.hear("ask", "thread-1", "bridge-now", "bridge");
+  s.hear("earlier", "thread-2", "bridge-old", "bridge");
+  const [now, old, elsewhere] = [await s.dm("ask"), await s.dm("earlier"), await s.dm("ask", "other")];
+  check("when the last roster has another peer under the name, the refusal says that the roster could not be read",
+    typeof now === "string" && now.includes('cannot verify peer "bridge"') && now.includes("the read timed out"), now);
+  check("an answer to the peer on the last roster is sent", same(old, { replyTo: "earlier", contextId: "thread-2" }) && s.published.length === 1 && s.published[0]!.to === "bridge-old", old);
+  check("a message from a peer of another name is refused as before", typeof elsewhere === "string" && elsewhere.includes("not a message from this peer"), elsewhere);
 }
 {
-  // Its own row can be missing from the roster.
-  const s = session([["bridge", "bridge"]], undefined, "me-id");
-  for (const id of ["namesake", "another"]) s.hear(`from-${id}`, `thread-${id}`, id, "me-id");
-  const got = await s.dm("from-namesake", "me-id");
-  check("this session's id is not read as another peer's name", typeof got === "string" && s.published.length === 0, got);
+  // A role request of this session can come back to it, and its own row can be missing from the roster.
+  for (const row of [[["me-id", "me"]], []] as [string, string][][]) {
+    const s = session([...row, ["bridge", "bridge"]], undefined, "me-id");
+    s.hear("own", "thread-1", "me-id", "me");
+    const got = [await s.dm("own", "me"), await s.dm(undefined, "me"), await s.dm("own", "me-id"), await s.dm(undefined, "me-id"), await s.dm(undefined, "me-id", true)];
+    check(`a DM by this session's own name or id is refused as this session, ${row.length ? "with" : "without"} its row on the roster`,
+      got.every((text) => typeof text === "string" && /^"me(-id)?" is this session/.test(text)) && s.published.length === 0, got);
+  }
 }
 {
-  const s = session([]);
-  s.hear("one", "thread-1", "blank-1", "");
-  s.hear("two", "thread-2", "blank-2", "");
-  const blank = [await s.dm("one", ""), await s.dm("one", "  ")];
-  check("a blank target names no sender", blank.every((got) => typeof got === "string") && s.published.length === 0, blank);
+  // Another peer has this session's id, or nothing, as its display name.
+  for (const [target, listed, refusal] of [["me-id", false, '"me-id" is this session'], ["me-id", true, '"me-id" is this session'], ["", false, 'no peer ""'], [" ", false, 'no peer ""'], ["", true, 'no peer ""']] as const) {
+    const s = session(listed ? [["namesake", target]] : [["bridge", "bridge"]], undefined, "me-id");
+    s.hear("ask", "thread-1", "namesake", target.trim());
+    const got = [await s.dm("ask", target), await s.dm(undefined, target), await s.dm(undefined, target, true)];
+    check(`${JSON.stringify(target)} is not read as the name of a peer ${listed ? "on" : "without a row on"} the roster`, got.every((text) => typeof text === "string" && text.includes(refusal)) && s.published.length === 0, got);
+  }
 }
 {
   const s = session([]);

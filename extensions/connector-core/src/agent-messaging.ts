@@ -241,9 +241,12 @@ export class AgentMessaging {
    *  and it waits for an answer unless it answers our own question. */
   noteDirected(item: InboxItem): void {
     if (item.kind !== "dm" && item.kind !== "anycast") return;
-    this.senders.delete(item.fromId);
-    this.senders.set(item.fromId, item.fromName);
-    if (this.senders.size > MAX_CORRELATIONS) this.senders.delete(this.senders.keys().next().value!);
+    // A role request of this session can come back to it. That makes it no peer.
+    if (item.fromId !== this.id) {
+      this.senders.delete(item.fromId);
+      this.senders.set(item.fromId, item.fromName);
+      if (this.senders.size > MAX_CORRELATIONS) this.senders.delete(this.senders.keys().next().value!);
+    }
     if (item.historical || item.id === "") return;
     // An answer to our own question needs none.
     if (this.answersQuestion(item)) this.noteAnswered(item.id, item);
@@ -429,13 +432,13 @@ export class AgentMessaging {
     return resolvePeerInRoster(this.port.read.roster(), target, { selfId: this.id });
   }
 
-  /** The sender of the message `replyTo` names, when `target` is that sender's name on a `roster` that was
-   *  just read. The id is authenticated, so the answer reaches it whoever else has or had the name. */
+  /** The sender of the message `replyTo` names, when `target` is that sender's name on `roster`. The id is
+   *  authenticated, so the answer reaches it whoever else has or had the name. */
   private repliedSender(target: string, replyTo: string | undefined, roster: Presence[]): string | undefined {
     const fromId = replyTo && this.known(replyTo)?.fromId, want = target.trim().toLowerCase();
-    if (!fromId || fromId === this.id || !want) return undefined;
+    if (!fromId || fromId === this.id) return undefined;
     // An instance id is never read as another peer's name.
-    if (target === this.id || this.senders.has(target) || roster.some((p) => p.card.id === target)) return undefined;
+    if (this.senders.has(target) || roster.some((p) => p.card.id === target)) return undefined;
     const name = roster.find((p) => p.card.id === fromId)?.card.name ?? this.senders.get(fromId);
     return name?.toLowerCase() === want ? fromId : undefined;
   }
@@ -503,13 +506,18 @@ export class AgentMessaging {
     if (opts.newConversation && opts.replyTo?.trim())
       throw new Error(`"replyTo" names the message this DM answers, and "newConversation" says it answers none. Set only one of them. Nothing was sent.`);
     await this.requireConnected();
+    // Neither can be a peer, also where one has this session's id or nothing as its display name.
+    if (!target.trim() || target.trim() === this.id) throw new Error(this.noPeer(target.trim()));
     // #384: a sender's exact id is as unambiguous as a roster id, so it is never read as a roster
     // display name; a peer that took that id as its name would otherwise receive the reply.
     // #1229: a miss is only a real "no peer" when the roster read succeeded; under a failed read the
     // target refuses naming the read's error (never "no peer"), and the DM does not go out.
     const { roster, failure } = await this.readRoster();
-    if (!failure) target = this.repliedSender(target, opts.replyTo?.trim(), roster) ?? target;
+    const sender = this.repliedSender(target, opts.replyTo?.trim(), roster);
+    if (!failure) target = sender ?? target;
     const peer = this.senders.has(target) ? roster.find((p) => p.card.id === target) : this.resolvePeer(target);
+    // The last roster can still have an earlier session of the sender, or none, and nothing says which peer has the name now.
+    if (failure && sender && peer?.card.id !== sender) throw this.cannotVerify(`peer "${target}"`, failure, "The DM was not sent.");
     // #384: a target with no roster row may still be a peer that messaged us (its id is
     // authenticated), which a one-shot `cotal send` always is. The DM goes to that identity and the
     // space's DM stream keeps it, instead of refusing a reply nothing could ever deliver.
