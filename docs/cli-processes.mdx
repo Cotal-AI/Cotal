@@ -847,8 +847,9 @@ agent-app change starts while the lock is held.
 
 Each agent app has its own lock (`agent-app-<name>.lock`), so changes of different apps run side by
 side, and a second change of the same app is refused with `LIFECYCLE_BLOCKED`. The desktop app runs an
-install itself, whatever state the service is in. The service restarts to pick up a new app only when no
-other agent-app change runs; until then the answer carries
+install itself, whatever state the service is in. It hands the other changes to the service, and holds a
+second lock for the app (`agent-app-<name>.asked.lock`) from before it asks until the answer. The service
+restarts to pick up a new app only when no other agent-app change runs; until then the answer carries
 `serviceRefresh: {"state":"pending","reason":"apps-changing"}`.
 
 A desktop request that changes an agent app, checks the agent apps, signs in or sets up this computer

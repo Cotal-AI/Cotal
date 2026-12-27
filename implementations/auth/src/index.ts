@@ -1,4 +1,5 @@
 /** @module index */
+export { checkRecordedReads, type CheckRecordedReadsOptions, type RecordedReadResult, type RecordedReadsPage } from "./recorded-reads.js";
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
 export { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 export { foldManagerAuthorityRoute, ManagerAuthorityTransportError, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";

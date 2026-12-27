@@ -1,5 +1,46 @@
 # cotal-ai
 
+## 0.237.0
+
+### Minor Changes
+
+- 91197f6: `cotal spawn` in a terminal now runs the Claude Code inside the Claude desktop app, or the Codex inside the ChatGPT desktop app, when no command is installed. `cotal up -f` starts such agents too, and `cotal status` counts the program as there. An installed command always comes first. On Windows, the ChatGPT app isn't used.
+
+### Patch Changes
+
+- aa7f3a8: In the desktop app, **Cancel** ends a check for good. Before, a question could still open when the answer had just arrived, for example about turning off a space or signing out. And when you cancel a check of the background service after a change that nobody saw the end of, the row still says so. Before, it went back to normal.
+  
+  When Cotal couldn't read which agents run in a space you turn off, **Try again** now goes on and turns it off. Before, nothing happened. A space that is being turned off doesn't announce its next try any more, and `cotal daemon status` doesn't show an old agent app failure while a space can't be reached.
+  
+  During a restart of the background service, Settings no longer says that it isn't answering. An agent app's row says that Cotal can't tell how it stands in the chats you open yourself only where you can set them up from there.
+- 3a0c07d: On Windows, when something ended setup in its last step, Cotal now finishes it by itself the next time it opens: it checks the new files and starts the background service. Before, the service stayed off until you downloaded the installer and ran it again. If it finds a file that isn't complete, the window opens and still asks for the installer.
+- c29e1f3: The background service checks a stuck Manager on time while another space is being started. A space whose apps are missing or not ready restarts its Manager each time it is started, and every such restart put off the check of all other spaces. When starts came every few seconds, a Manager that had stopped answering was never found.
+- f86823a: `cotal daemon setup` now says why a new computer is not in the account yet. When its background service can't reach the account's host, setup names the host and says that the service does not see a certificate set only in your shell. When the host does not accept the registration, setup says that. Before, both ended with "the account did not confirm this computer's registration".
+- fba2c83: `cotal update --self` with the desktop app no longer moves the app's own note of an update. If you ran the command in the same moment as you pressed "Restart to update", it could take away the note of the update that had just started, and then report that update as not confirmed.
+- Updated dependencies [e7b2833]
+- Updated dependencies [fbc869c]
+- Updated dependencies [e990813]
+- Updated dependencies [91197f6]
+- Updated dependencies [d2c72bd]
+- Updated dependencies [4a12b1d]
+- Updated dependencies [760c568]
+- Updated dependencies [4758407]
+- Updated dependencies [e910333]
+- Updated dependencies [039c4e5]
+- Updated dependencies [dcdffee]
+- Updated dependencies [fba2c83]
+  - @cotal-ai/core@0.237.0
+  - @cotal-ai/auth@0.237.0
+  - @cotal-ai/cli@0.237.0
+  - @cotal-ai/manager@0.237.0
+  - @cotal-ai/workspace@0.237.0
+  - @cotal-ai/connector-core@0.237.0
+  - @cotal-ai/delivery@0.237.0
+  - @cotal-ai/registry@0.237.0
+  - @cotal-ai/runtime@0.237.0
+  - @cotal-ai/owner-session@0.237.0
+  - @cotal-ai/seat@0.237.0
+
 ## 0.236.1
 
 ### Patch Changes

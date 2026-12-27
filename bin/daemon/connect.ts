@@ -114,9 +114,6 @@ async function answeringAccount(space: string, home: string, signal?: AbortSigna
  *  earlier registration left still names the account that the space must answer with. One that is lost or damaged names none, and
  *  that holds up no agent. One that can't be read may name any, so Cotal can't tell whether this is still the same space. */
 export async function hostingCheck(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observeRefusal?: ObserveRefusal): Promise<HostingCheckResult> {
-  const answer = await answeringAccount(space, home, signal, observeRefusal);
-  if ("outcome" in answer) return answer;
-  const { accountPublicKey } = answer;
   let pinned: string | undefined;
   try { pinned = registeredAccount(space, home); }
   catch {
@@ -124,6 +121,9 @@ export async function hostingCheck(space: string, home: string = homeCotalDir(),
       message: "Cotal couldn't read this computer's earlier registration in this space, so it can't tell whether this is still the same space.",
       remedy: `check that this account can read ${codeSpan(daemonIdentityFile(space, home))}` };
   }
+  const answer = await answeringAccount(space, home, signal, observeRefusal);
+  if ("outcome" in answer) return answer;
+  const { accountPublicKey } = answer;
   if (pinned !== undefined && pinned !== accountPublicKey) return mismatch(space, pinned, accountPublicKey);
   return { outcome: "ready-to-host", space, accountPublicKey, message: "this machine can run agents for the space" };
 }

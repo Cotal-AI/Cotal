@@ -41,6 +41,8 @@ interface ReleasedAdoption {
   failures: number;
   refused: boolean;
   warned?: boolean;
+  /** The last unexpected error, so that the same one is said once. */
+  error?: string;
 }
 
 function readOwnedPrivateFile(path: string): string | undefined {
@@ -85,6 +87,19 @@ function custodyDirsBySeatName(space: string, managerInstanceId: string): Map<st
     } catch { continue; }
   }
   return byName;
+}
+
+/** The names of the seats a default stop released. Only a missing folder means there are none. */
+function listReleasedSeats(dir: string): string[] {
+  let files: string[];
+  try {
+    files = readdirSync(dir);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  const ending = ".runtime-ref";
+  return files.filter((file) => file.endsWith(ending) && file !== ending).map((file) => file.slice(0, -ending.length)).sort();
 }
 
 function custodianProvedGoneOrExited(reference: RuntimeReference): boolean {
@@ -873,9 +888,13 @@ export class Preservation {
   private async scanReleasedSeats(quiet: boolean): Promise<number> {
     if (Date.now() < this.adoptionLimitUntil) return this.adoptionLimitUntil;
     const dir = join(this.config.workspaceRoot, ".cotal", "seat-records", this.config.space);
-    const names = existsSync(dir)
-      ? readdirSync(dir).filter((file) => file.endsWith(".runtime-ref")).map((file) => file.slice(0, -".runtime-ref".length)).sort()
-      : [];
+    let names: string[], custodyDirs: Map<string, string[]>;
+    try {
+      names = listReleasedSeats(dir);
+      custodyDirs = names.length ? custodyDirsBySeatName(this.config.space, this.managerInstanceId) : new Map();
+    } catch (e) {
+      return this.failedAdoption("", "the released seats could not be listed", e);
+    }
     for (const name of this.releasedAdoptions.keys()) {
       if (!names.includes(name)) this.releasedAdoptions.delete(name);
     }
@@ -883,7 +902,6 @@ export class Preservation {
       this.clearAdoptionLimit();
       return Infinity;
     }
-    const custodyDirs = custodyDirsBySeatName(this.config.space, this.managerInstanceId);
     let next = Infinity;
     // Resume after the rate-limited seat, so the others get their turn too.
     const start = this.adoptionLimitedAt === undefined ? 0 : names.indexOf(this.adoptionLimitedAt) + 1;
@@ -915,7 +933,7 @@ export class Preservation {
         next = Math.min(next, attempt.retryAt);
       } catch (e) {
         if (e instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, e);
-        else console.error(`! ${name}: the released seat was not adopted: ${rejectionText(e)}`);
+        else next = Math.min(next, this.failedAdoption(name, `${name}: the released seat was not adopted`, e));
       }
     }
     this.clearAdoptionLimit();
@@ -926,6 +944,18 @@ export class Preservation {
     this.adoptionLimitFailures = 0;
     this.adoptionLimitUntil = 0;
     this.adoptionLimitedAt = undefined;
+  }
+
+  /** An unexpected error is tried again as an unanswered check is. Returns when. No seat has an empty name, so
+   *  that one stands for the listing. */
+  private failedAdoption(name: string, what: string, e: unknown): number {
+    const attempt = this.releasedAdoptions.get(name) ?? { key: "", retryAt: 0, failures: 0, refused: false };
+    this.releasedAdoptions.set(name, attempt);
+    const error = rejectionText(e);
+    if (attempt.error !== error) console.error(`! ${what}: ${error}`);
+    attempt.error = error;
+    if (attempt.retryAt <= Date.now()) this.delayReleasedSeat(name, attempt, false);
+    return attempt.retryAt;
   }
 
   private delayReleasedSeat(name: string, attempt: ReleasedAdoption, refused: boolean): void {

@@ -646,7 +646,8 @@ static int set_bool(napi_env env, napi_value object, const char *name, int flag)
 
 // One path's owner and access list, read from a handle opened on the entry itself, never through a
 // link or junction it may be. Returns { owner, dacl: [{ sid, type, mask, flags }] | null, directory,
-// reparse }. A missing entry or one this account cannot read throws; the caller refuses on any doubt.
+// reparse, inherits }. `inherits` says whether the list takes on entries of the folder above, also while
+// it holds none. A missing entry or one this account cannot read throws; the caller refuses on any doubt.
 static napi_value security_info(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1], holder;
@@ -666,6 +667,9 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   DWORD status = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &dacl, NULL, &descriptor);
   CloseHandle(handle);
   if (status != ERROR_SUCCESS) { SetLastError(status); return fail(env, "GetSecurityInfo"); }
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) { DWORD code = GetLastError(); LocalFree(descriptor); SetLastError(code); return fail(env, "GetSecurityDescriptorControl"); }
   napi_value result = NULL, list = NULL, value = NULL;
   // Every failure below throws: either a Windows error, or a Node-API error if one is pending, never
   // a silent undefined that a caller could mistake for an answer.
@@ -675,6 +679,7 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   ok = ok && owner_text != NULL && napi_set_named_property(env, result, "owner", owner_text) == napi_ok;
   ok = ok && set_bool(env, result, "directory", basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
   ok = ok && set_bool(env, result, "reparse", basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+  ok = ok && set_bool(env, result, "inherits", !(control & SE_DACL_PROTECTED));
   if (ok && dacl == NULL) ok = napi_get_null(env, &value) == napi_ok && napi_set_named_property(env, result, "dacl", value) == napi_ok;
   else if (ok) {
     ok = napi_create_array_with_length(env, dacl->AceCount, &list) == napi_ok;
