@@ -26,9 +26,29 @@ export function askAccount(made: SwitchOn | undefined): void { made?.asking(); }
 interface Entry { readonly space: string; readonly request?: string; readonly made: SwitchOn; readonly stop: () => void }
 const cancelledBefore = (): SwitchKept => new SwitchKept("This was cancelled before the space was turned on.");
 
-/** How long a Cancel is remembered for a request that comes after it. The service gives a request up long before. */
+/** How long the number of a request is remembered. The service gives a request up long before. */
 const REMEMBERED_MS = 10 * 60_000;
 const REMEMBERED = 1_000;
+
+/** Requests by their space and their number. None is dropped for another one. */
+class Remembered {
+  private readonly at = new Map<string, number>();
+
+  has(space: string, request: string): boolean {
+    const at = this.at.get(`${space}\n${request}`);
+    return at !== undefined && performance.now() - at < REMEMBERED_MS;
+  }
+
+  /** False where there is no room for it. */
+  add(space: string, request: string): boolean {
+    const now = performance.now();
+    for (const [key, at] of this.at) if (now - at >= REMEMBERED_MS) this.at.delete(key);
+    if (!this.has(space, request) && this.at.size >= REMEMBERED) return false;
+    this.at.set(`${space}\n${request}`, now);
+    return true;
+  }
+}
+
 /** How long the account has to answer a take-back. A start of the space and everything behind it in the queue wait for that. */
 const ANSWER_MS = 5_000;
 
@@ -37,15 +57,9 @@ export class SpaceSwitches {
   private readonly last = new Map<string, Entry>();
   /** The requests that haven't asked the account yet. Each of them may still switch its space, or fail before it does. */
   private readonly waiting = new Set<Entry>();
-  /** The number of every request that came for a space. A Cancel names its request by that, so it stands for one request only. */
-  private readonly used = new Set<string>();
-  /** When each request was cancelled, by its space and its number. */
-  private readonly cancelled = new Map<string, number>();
-
-  private wasCancelled(space: string, request: string): boolean {
-    const at = this.cancelled.get(`${space}\n${request}`);
-    return at !== undefined && performance.now() - at < REMEMBERED_MS;
-  }
+  /** The requests that asked the account. A Cancel names its request by the number, so another one can't have the same. */
+  private readonly asked = new Remembered();
+  private readonly cancelled = new Remembered();
 
   /** Something else has just switched the space, in the queue's turn: what a request turned on before that isn't taken back any more. */
   switched(space: string): void { this.last.delete(space); }
@@ -54,14 +68,16 @@ export class SpaceSwitches {
    *  there is nothing to take back. */
   async run(space: string, request: string | undefined, turn: (made: SwitchOn) => Promise<boolean>): Promise<boolean> {
     if (request !== undefined) {
-      if (this.wasCancelled(space, request)) throw cancelledBefore();
-      const number = `${space}\n${request}`;
-      if (this.used.has(number)) throw new SwitchKept("A request with this number has come before, so this one changes nothing.");
-      this.used.add(number);
+      const named = (entry: Entry | undefined) => entry?.space === space && entry.request === request;
+      if (this.cancelled.has(space, request)) throw cancelledBefore();
+      if (this.asked.has(space, request) || [...this.waiting].some(named)) throw new SwitchKept("A request with this number has come before, so this one changes nothing.");
+      // From here on the number is this request's. What an older one of that number changed stays.
+      if (named(this.last.get(space))) this.last.delete(space);
     }
     const stop = new AbortController();
     const entry: Entry = { space, request, stop: () => { stop.abort(); }, made: { signal: stop.signal, asking: () => {
       if (stop.signal.aborted) throw cancelledBefore();
+      if (request !== undefined && !this.asked.add(space, request)) throw new SwitchKept("Too many requests turned a space on within a few minutes. This one changes nothing.");
       this.waiting.delete(entry);
       this.last.set(space, entry);
     } } };
@@ -73,10 +89,7 @@ export class SpaceSwitches {
   /** Cancel that request. While it waits, it changes nothing any more, whatever else was asked for since. Where the account was asked, `undo`
    *  runs in the queue's turn and gets how to take back what the request changed. */
   async cancel(space: string, request: string, inTurn: (work: () => Promise<void>) => Promise<void>, undo: (takeBack: (still: () => boolean) => Promise<void>) => Promise<void>): Promise<void> {
-    const now = performance.now();
-    for (const [key, at] of this.cancelled) if (now - at >= REMEMBERED_MS) this.cancelled.delete(key);
-    if (this.cancelled.size >= REMEMBERED) throw new SwitchUnknown("Too many requests were cancelled within a few minutes. This one goes on.");
-    this.cancelled.set(`${space}\n${request}`, now);
+    if (!this.cancelled.add(space, request)) throw new SwitchUnknown("Too many requests were cancelled within a few minutes. This one goes on.");
     const named = (entry: Entry) => entry.space === space && entry.request === request;
     const waited = [...this.waiting].filter(named);
     for (const entry of waited) entry.stop();
@@ -102,6 +115,6 @@ export class SpaceSwitches {
 
   /** What stops a start of the space: the Cancel of the request that turned it on last, or of the request that asks for this start. */
   signal(space: string, request?: string): AbortSignal | undefined {
-    return request !== undefined && this.wasCancelled(space, request) ? AbortSignal.abort() : this.last.get(space)?.made.signal;
+    return request !== undefined && this.cancelled.has(space, request) ? AbortSignal.abort() : this.last.get(space)?.made.signal;
   }
 }

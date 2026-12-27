@@ -715,6 +715,30 @@ try {
     refused.push(await begin("twice")("asks"));
     assert.deepEqual([refused, switches.signal("side")?.aborted, await takeBack("twice"), back, switches.signal("side")], [["cancelled", "cancelled"], false, "undone", 4, undefined]);
     ok("a second request with the same number changes nothing, and the Cancel is the first one's");
+    // One that failed before it asked the account changed nothing, so its number is free at once.
+    assert.deepEqual([await begin("again")("fails"), await begin("again")("asks"), await takeBack("again"), back], ["failed", "on", "undone", 5]);
+    const later = (minutes: number) => { const at = performance.now() + minutes * 60_000; Object.defineProperty(performance, "now", { value: () => at, configurable: true }); };
+    try {
+      assert.deepEqual([await begin("1")("asks"), await begin("2")("asks")], ["on", "on"]);
+      later(9);
+      assert.equal(await begin("2")("asks"), "cancelled");
+      later(2);
+      assert.deepEqual([await begin("1")("asks"), await takeBack("1"), back], ["on", "undone", 6]);
+      assert.equal(await begin("2")("asks"), "on");
+      later(11);
+      // The new one fails, and its Cancel doesn't take back what the old one of that number changed.
+      assert.deepEqual([await begin("2")("fails"), await takeBack("2"), back], ["failed", "unknown", 6]);
+      const full = new SpaceSwitches();
+      let turned = 0;
+      const turn = async (made: import("../daemon/space-switch.js").SwitchOn) => { askAccount(made); turned++; return true; };
+      for (let i = 0; i < 1_000; i++) await full.run("side", `turn-${i}`, turn);
+      await assert.rejects(full.run("side", "one-more", turn), SwitchKept);
+      assert.equal(turned, 1_000);
+      later(11);
+      await full.run("side", "one-more", turn);
+      assert.equal(turned, 1_001);
+    } finally { Reflect.deleteProperty(performance, "now"); }
+    ok("a number stands for a request that asked the account for ten minutes, and then for the next one that comes with it");
   }
 
   {
@@ -743,4 +767,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 44);
+assert.equal(checks, 45);
