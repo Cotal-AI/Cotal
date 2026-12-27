@@ -9,7 +9,7 @@
  * `packed-*.js`. Packages stay apart, so each one is still loaded once. The packages of others keep all their modules.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build, transform } from 'esbuild';
@@ -76,13 +76,19 @@ async function pack(name, root, folder, entries, exported, { own = false, common
   const before = exportsOf(exported);
   // Node finds the names that a CommonJS file exports by reading it, and a packed one names none.
   const named = [...new Set(before.flat())].filter((item) => /^[A-Za-z_$][\w$]*$/.test(item) && item !== 'default');
-  const { metafile } = await build({
-    ...SETTINGS, absWorkingDir: root, entryPoints: entries, outdir: folder, outbase: folder, allowOverwrite: true,
+  const { metafile, outputFiles } = await build({
+    ...SETTINGS, absWorkingDir: root, entryPoints: entries, outdir: folder, outbase: folder, write: false,
     ...(commonjs
       ? { format: 'cjs', footer: { js: `0 && (module.exports = { ${named.join(', ')} });` } }
       : { format: 'esm', splitting: true, chunkNames: 'packed-[hash]' }),
     ...(own ? { banner: { js: OWN_ADDRESS }, plugins: [ownAddress(folder)] } : {}),
   });
+  // pnpm can link the files of the runtime to the ones in its store and in this checkout. Writing into one would change those too.
+  for (const { path, contents } of outputFiles) {
+    const mode = statSync(path, { throwIfNoEntry: false })?.mode;
+    rmSync(path, { force: true });
+    writeFileSync(path, contents, { mode });
+  }
   for (const [i, after] of exportsOf(exported).entries()) {
     const other = [...after.filter((item) => !before[i].includes(item)), ...before[i].filter((item) => !after.includes(item))];
     if (other.length) throw new Error(`${name}: ${relative(root, exported[i])} exports other names once it is packed: ${other.slice(0, 10).join(', ')}`);

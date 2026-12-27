@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -46,6 +46,15 @@ test("a module that is loaded later stays in its place, also where another packa
   const first = await import(pathToFileURL(join(one, "dist/index.js")).href) as { shared: object; later(): Promise<{ same(other: object): boolean }> };
   assert.equal((await first.later()).same(first.shared), true, "what both use is loaded once");
   assert.equal((await import(pathToFileURL(join(two, "dist/index.js")).href) as { apart: string }).apart, "two");
+});
+
+test("a file that the runtime shares with the checkout stays as it is there", async context => {
+  const { root, one } = runtime(context);
+  const module = join(one, "dist/index.js"), checkout = join(root, "the-same-file.js"), before = readFileSync(module, "utf8");
+  linkSync(module, checkout);
+  await packRuntime(root, {});
+  assert.notEqual(readFileSync(module, "utf8"), before, "it is packed in the runtime");
+  assert.equal(readFileSync(checkout, "utf8"), before);
 });
 
 test("a module whose name is put together stops the packing", async context => {
