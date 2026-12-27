@@ -794,7 +794,7 @@ export interface Connector extends Extension {
   /** A seat on this connector whose startup watch ended `ready` must prove another idle-wake path.
    *  The value names that requirement. A manager that reports startup outcome refuses the launch
    *  when no other path is proven. A connector that declares {@link idleWakeNeedsConfirmed} keeps
-   *  that legacy success-and-notice behavior instead. */
+   *  that legacy behavior instead: a plain spawn succeeds with the notice, a `once` spawn is refused. */
   readonly idleWakeProofRequired?: string;
   /** The most once task text one turn frame of this connector carries, in UTF-16 code units, as
    *  {@link renderOnceTask} renders it. A `once` spawn whose rendered task is longer is refused at

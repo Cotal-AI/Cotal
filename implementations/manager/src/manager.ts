@@ -2098,7 +2098,7 @@ export class Manager {
     const cause = { kind: "stopped-once", reason } as const;
     this.stopHandle(a, true, cause);
     this.seatStopComponent.trackStoppedHandle(a, false, cause);
-    void this.seatStopComponent.cancelAgentGoal(a.name, "graceful");
+    void this.seatStopComponent.cancelAgentGoal(a.name, "graceful", cause);
   }
 
   /** Stop a seat this spawn just placed and track its exit: the stop first, so the terminalizing

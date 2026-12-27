@@ -260,7 +260,7 @@ export class SeatStart {
     const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
     if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${managed.name} was stopped before its startup ended` }; }
     if (startup === "confirmed") return undefined;
-    if (startup === "ready" && connector.idleWakeProofRequired !== undefined) return this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
+    if (startup === "ready" && connector.idleWakeNeedsConfirmed === undefined && connector.idleWakeProofRequired !== undefined) return this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
     const watch = { ready: "opened its input screen without the prompt", failed: "failed", exited: "saw the seat exit", pending: "had not ended" }[startup];
     const error = `${managed.name} joined, but ${connector.onceNeedsConfirmed}: its startup watch ${watch}, so it cannot take a once task and does not keep running`;
     this.watchExit(managed);
