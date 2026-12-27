@@ -2,16 +2,16 @@
 // MCP config, relay server and env scrub. host.ts re-exports the public names so importers keep their paths.
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, openSync, closeSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, closeSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
-import { join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError } from "@1jehuang/jcode-sdk";
 import { hardenPrivate, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
 import { jcodeSeatHome } from "./session-fork.js";
 import { JcodeProjectMcpConfig, PROJECT_MCP_FILES, writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
-import { MeshAgent, briefing, parseToolArgs, cotalToolSpecs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { GATEWAY_FILE_TOOLS, MeshAgent, briefing, parseToolArgs, cotalToolSpecs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 
 const MAX_RELAY_BYTES = 4 * 1024 * 1024;
 
@@ -135,16 +135,7 @@ export function isJcodeBusyRefusal(error: unknown): boolean {
 export function privateAgentHome(space: string, name: string): string {
   const root = process.env.COTAL_JCODE_HOME?.trim();
   if (!root) throw new Error("COTAL_JCODE_HOME is not set — the connector must pin the agent's Jcode home");
-  const managedRoot = join(root, ".cotal", "jcode");
   const home = jcodeSeatHome(root, space, name);
-  if (!resolve(home).startsWith(resolve(managedRoot) + sep)) throw new Error(`jcode home ${home} escapes ${managedRoot} — refusing`);
-  for (const path of [join(root, ".cotal"), managedRoot, home]) {
-    try {
-      if (lstatSync(path).isSymbolicLink()) throw new Error(`refusing symlinked managed path: ${path}`);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
   mkdirSync(home, { recursive: true, mode: 0o700 });
   hardenPrivate(home, "dir");
   return home;
@@ -266,8 +257,13 @@ function constantTokenMatches(presented: unknown, expected: string): boolean {
   return actual.length === wanted.length && timingSafeEqual(actual, wanted);
 }
 
-export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint: RelayEndpoint): Promise<Server> {
+/** Serve the seat's Cotal tools to its MCP bridge. `folders` are the seat's workspace root and start folder. The
+ *  file tools alone get them, because this process's environment has lost them by the time a tool runs. */
+export async function startRelay(
+  agent: MeshAgent, config: AgentConfig, endpoint: RelayEndpoint, folders: Pick<NodeJS.ProcessEnv, "COTAL_WORKSPACE_ROOT" | "COTAL_SEAT_CWD">,
+): Promise<Server> {
   const specs = new Map(cotalToolSpecs(config, "jcode").map((spec) => [spec.name, spec]));
+  for (const spec of cotalToolSpecs(config, "jcode", folders)) if (GATEWAY_FILE_TOOLS.has(spec.name)) specs.set(spec.name, spec);
   ensureRelayDirectory(endpoint);
   if (process.platform !== "win32" && existsSync(endpoint.path)) rmSync(endpoint.path, { force: true });
   const server = createServer((socket) => {
@@ -293,8 +289,7 @@ export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint
           const spec = specs.get(frame.name)!;
           const args = parseToolArgs(spec, frame.args);
           // The Jcode host owns automatic inbox delivery, so this bridge pulls only its buffered
-          // ambient queue. Unlike the other host-owned variants, Jcode still exposes the shared
-          // `peek` control and must carry it through to the spec rather than replacing it.
+          // ambient queue. The caller's `peek` goes through to the spec.
           const result: ToolResult = await spec.run(
             agent,
             config,

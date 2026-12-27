@@ -33,6 +33,20 @@ process.on("message", async (msg) => {
     }
     return;
   }
+  if (msg.kind === "screen") {
+    try {
+      const session = manager.agents.get(seat)?.handle.attach?.();
+      process.send?.({ kind: "screen", text: session ? String(await session.backlog()) : "" });
+    } catch (error) {
+      process.send?.({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+  if (msg.kind === "seat-facts") {
+    const adopted = manager.agents.get(seat);
+    process.send?.({ kind: "seat-facts", hostPid: adopted?.handle.pid, lifecycleUid: adopted?.lifecycleUid });
+    return;
+  }
   if (msg.kind === "stop") {
     try {
       await manager.stop({ withAgents: true });

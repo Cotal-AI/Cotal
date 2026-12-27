@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { NATIVE_GATEWAY_TOOLS, registerCotalGatewayTools } from "./gateway.js";
+import { GATEWAY_READ_TOOLS, NATIVE_GATEWAY_TOOLS, registerCotalGatewayTools } from "./gateway.js";
 import { cotalToolSpecs } from "./tool-specs.js";
 
 function registeredToolNames(): Set<string> {
@@ -17,7 +17,7 @@ function registeredToolNames(): Set<string> {
   const unavailable = (): never => { throw new Error("The tool catalog does not serve calls."); };
   registerCotalGatewayTools(server, {
     account: unavailable, open: unavailable, find: unavailable, close: unavailable, participate: unavailable,
-  }, "catalog", { tools: NATIVE_GATEWAY_TOOLS });
+  }, "catalog", { tools: new Set([...NATIVE_GATEWAY_TOOLS, ...GATEWAY_READ_TOOLS]) });
   return names;
 }
 

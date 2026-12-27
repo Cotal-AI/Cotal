@@ -1,0 +1,116 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { AgentDef } from "@cotal-ai/core";
+import { LEGACY_WILDCARD_DEFAULT_AGENT } from "@cotal-ai/workspace";
+
+export function installLaunchWitness(home: string): string {
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  const fixture = join(import.meta.dirname, "fixtures", "default-persona-seat.mjs");
+  writeFileSync(join(bin, "claude"), `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 2.1.0; exit 0; fi
+case "$COTAL_NAME" in
+  foreground_default|managed_default|full_default|default_agent|launch_parent|empty_default|local_default|legacy_full_fg|legacy_full_managed) exec node '${fixture}' '${home}' ;;
+  *) echo COTAL_PLACEMENT_NATIVE_REACHED ;;
+esac
+`, { mode: 0o700 });
+  return bin;
+}
+
+type Context = {
+  cotal: (args: string[]) => Promise<{ status: number | null; out: string }>;
+  check: (name: string, cond: boolean, extra?: unknown) => void;
+  home: string;
+  root: string;
+  space: string;
+  grantFull: () => Promise<void>;
+  readGrant: (actor: string) => Pick<AgentDef, "allowSubscribe" | "allowPublish"> | undefined;
+};
+
+export async function checkDefaultPersonaLaunches({ cotal, check, home, root, space, grantFull, readGrant }: Context): Promise<void> {
+  const cli = (...args: string[]) => cotal([...args, "--space", space]);
+  const writePersona = (name: string, frontmatter: string) =>
+    writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\n${frontmatter}\n---\nLaunch witness.\n`);
+  const witness = (name: string) => {
+    const path = join(home, `${name}.channels.json`);
+    return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as Pick<AgentDef, "subscribe" | "allowSubscribe" | "allowPublish"> : undefined;
+  };
+  const inherited = (name: string) => {
+    const got = witness(name);
+    return got !== undefined && JSON.stringify([got.subscribe, got.allowSubscribe, got.allowPublish]) === '[[],["general"],["general"]]';
+  };
+  // An ordinary prompt edit must leave the policy declared by the file intact.
+  const defaultPath = join(root, ".cotal", "agents", "default.md");
+  writeFileSync(defaultPath, `${readFileSync(defaultPath, "utf8")}\nEdited prompt for the launch smoke.\n`);
+  const fg = await cli("spawn", "--name", "foreground_default");
+  check("a narrow member launches the standard persona in the foreground with only their channels", fg.status === 0 && inherited("foreground_default"), { out: fg.out, acl: witness("foreground_default") });
+  const managed = await cli("spawn", "-d", "--name", "managed_default");
+  check("a narrow member launches the standard persona through the Manager with only their channels", managed.status === 0 && inherited("managed_default"), { out: managed.out, acl: witness("managed_default") });
+  const narrowRow = readGrant("managed_default");
+  check("the managed row carries the same narrow grant as the launched connector", JSON.stringify([narrowRow?.allowSubscribe, narrowRow?.allowPublish]) === '[["general"],["general"]]', narrowRow);
+  writePersona("explicit_wide", 'allowSubscribe: [">"]\nallowPublish: [">"]');
+  const wide = await cli("spawn", "explicit_wide", "--no-events");
+  check("a written wildcard remains a delegation refusal for a narrow member", wide.status !== 0 && wide.out.includes("delegation only narrows") && wide.out.includes("read [>]"), wide.out);
+  const wideManaged = await cli("spawn", "-d", "explicit_wide", "--no-events");
+  check("the Manager also refuses a written wildcard for that member", wideManaged.status !== 0 && wideManaged.out.includes("delegation only narrows") && wideManaged.out.includes("read [>]"), wideManaged.out);
+  writePersona("empty_default", "");
+  const empty = await cli("spawn", "-d", "empty_default", "--no-events");
+  const emptyChannels = witness("empty_default");
+  check("a custom file with no channel fields still grants nothing through the CLI", empty.status === 0 && JSON.stringify([emptyChannels?.subscribe, emptyChannels?.allowSubscribe, emptyChannels?.allowPublish]) === '[[],[],[]]', { out: empty.out, emptyChannels });
+  if (empty.status === 0) await cli("stop", "--name", "empty_default");
+  if (managed.status === 0) await cli("stop", "--name", "managed_default");
+  const starterFile = readFileSync(defaultPath, "utf8");
+  const catalog = join(root, ".cotal", "agents");
+  writeFileSync(defaultPath, LEGACY_WILDCARD_DEFAULT_AGENT);
+  chmodSync(catalog, 0o500);
+  try {
+    for (const [route, flags] of [["fg", []], ["managed", ["-d"]]] as const) {
+      const refused = await cli("spawn", ...flags, "--name", `legacy_narrow_${route}`, "--no-events");
+      check(`a read-only legacy default with a narrow starter keeps its old delegation refusal (${route})`, refused.status !== 0
+        && refused.out.includes("delegation only narrows") && !refused.out.includes("cannot read persona"), refused);
+    }
+    await grantFull();
+    for (const [route, flags] of [["fg", []], ["managed", ["-d"]]] as const) {
+      const name = `legacy_full_${route}`;
+      const launched = await cli("spawn", ...flags, "--name", name, "--no-events");
+      const channels = witness(name);
+      check(`a read-only legacy default with a full starter still launches (${route})`, launched.status === 0
+        && JSON.stringify([channels?.subscribe, channels?.allowSubscribe, channels?.allowPublish]) === '[[],[">"],[">"]]'
+        && readFileSync(defaultPath, "utf8") === LEGACY_WILDCARD_DEFAULT_AGENT, { launched, channels });
+      if (route === "managed" && launched.status === 0) await cli("stop", "--name", name);
+    }
+  } finally {
+    chmodSync(catalog, 0o700);
+    writeFileSync(defaultPath, starterFile);
+  }
+  const full = await cli("spawn", "--name", "full_default", "--no-events");
+  const fullChannels = witness("full_default");
+  check("a full operator keeps wildcard channel access and starts with no subscriptions", full.status === 0 && JSON.stringify([fullChannels?.subscribe, fullChannels?.allowSubscribe, fullChannels?.allowPublish]) === '[[],[">"],[">"]]', { out: full.out, fullChannels });
+  writePersona("launch_parent", "allowSubscribe: [general]\nallowPublish: [general]\ncapabilities: [spawn, run, role:default]");
+  const parent = await cli("spawn", "-d", "launch_parent", "--no-events");
+  const ready = parent.status === 0 && inherited("launch_parent");
+  check("the narrow parent agent joins before calling cotal_spawn", ready, parent.out);
+  if (ready) {
+    writeFileSync(join(home, "spawn.request"), "default");
+    const result = join(home, "spawn.result.json");
+    for (let i = 0; i < 450 && !existsSync(result); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    const reply = existsSync(result) ? JSON.parse(readFileSync(result, "utf8")) as { isError?: boolean } : undefined;
+    check("a narrow agent launches the standard persona via cotal_spawn with only its channels", reply !== undefined && !reply.isError && inherited("default_agent"), { reply, acl: witness("default_agent") });
+    const childGrant = readGrant("default_agent");
+    check("the helper's ledger grant is narrow even though its parent's owner holds everything", JSON.stringify([childGrant?.allowSubscribe, childGrant?.allowPublish]) === '[["general"],["general"]]', childGrant);
+    if (reply && !reply.isError) await cli("stop", "--name", "default_agent");
+  }
+  if (parent.status === 0) await cli("stop", "--name", "launch_parent");
+}
+
+export async function checkLocalDefaultPersona(cotal: Context["cotal"], check: Context["check"], home: string, space: string, server: string, mode: string[]): Promise<void> {
+  try {
+    const start = await cotal(["up", "--no-manager", "--space", space, "--server", server, ...mode]);
+    if (start.status !== 0) throw new Error(start.out);
+    const path = join(home, "local_default.channels.json");
+    rmSync(path, { force: true });
+    const result = await cotal(["spawn", "--space", space, "--name", "local_default", "--no-events"]);
+    const acl = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as Pick<AgentDef, "subscribe" | "allowSubscribe" | "allowPublish"> : undefined;
+    check(`${mode.length ? "open" : "fixed-credential"} foreground keeps wildcard channels without joining any`, result.status === 0 && JSON.stringify([acl?.subscribe, acl?.allowSubscribe, acl?.allowPublish]) === '[[],[">"],[">"]]', { out: result.out, acl });
+  } finally { await cotal(["down", "--yes"]); }
+}

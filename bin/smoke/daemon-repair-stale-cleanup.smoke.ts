@@ -82,11 +82,11 @@ for (const [name, answer, reason] of [["permission-denied", refused("permission-
     finishDisconnect: async () => { throw new Error("Manager registration removal is unconfirmed"); },
   });
   const disconnect = await failing("disconnect");
-  assert.equal(disconnect.state, "removed-unfinished");
-  assert.equal(disconnect.message, "The old registration in team was removed, but disconnecting the space from this computer didn't finish. Choose Repair again to finish it.");
+  assert.deepEqual([disconnect.state, "left" in disconnect && disconnect.left], ["removed-unfinished", "disconnect"]);
+  assert.equal(disconnect.message, "The old registration in team was removed, but disconnecting the space from this computer didn't finish. Try again to finish it.");
   const start = await failing("start");
-  assert.equal(start.state, "removed-unfinished");
-  assert.equal(start.message, "The old registration in team was removed, but the agent host didn't start again. Choose Repair again to start it.");
+  assert.deepEqual([start.state, "left" in start && start.left], ["removed-unfinished", "start"]);
+  assert.equal(start.message, "The old registration in team was removed, but the agent host didn't start again. Try again to start it.");
   console.log("PASS removed then a failed finish: says it was removed and names what is left");
 }
 

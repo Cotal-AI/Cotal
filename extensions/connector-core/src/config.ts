@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
+import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, hasPinnedBaselineTurnPendingRoute, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
 import { readMaterial } from "./session-env.js";
+import { seatGuidance } from "./skill-sync.js";
 
 /** Keyed beta intake — used when a `COTAL_FEEDBACK_KEY` is configured. */
 export const FEEDBACK_URL = "https://broker.cotal.ai/v1/feedback";
@@ -66,6 +67,9 @@ export interface AgentConfig {
   role?: string;
   description?: string;
   tags?: string[];
+  /** The guidance of the agent's Operating Model for its role, and the owner's limits. Absent when the
+   *  owner chose neither, and then no text about how to work reaches the agent from its list. */
+  guidance?: string;
   /** Display-only metadata from unmodelled agent-file frontmatter keys (for example `theme`).
    *  Connector-owned keys such as `connector` and `model` are overlaid later and cannot be spoofed here. */
   meta?: Record<string, string>;
@@ -272,11 +276,7 @@ function staticManagerRouteFromEnv(
   const managerInstanceId = env.COTAL_MANAGER_INSTANCE?.trim() || undefined;
   if (managerInstanceId !== undefined) assertLifecycleToken(managerInstanceId, "COTAL_MANAGER_INSTANCE");
   const rows = initialCreds === undefined ? [] : credsClaims(initialCreds).nats?.pub?.allow ?? [];
-  const pinned = managerInstanceId !== undefined &&
-    rows.some((row) => row.includes(`.ep.inst.manager.${managerInstanceId}.turn-pending.self.`) ||
-      row.includes(`.ep.v1.inst.manager.${managerInstanceId}.turn-pending.self.`)) &&
-    !rows.some((row) => row.includes(".ep.one.manager.turn-pending.self.") ||
-      row.includes(".ep.v1.one.manager.turn-pending.self."));
+  const pinned = managerInstanceId !== undefined && hasPinnedBaselineTurnPendingRoute(rows, managerInstanceId);
   return { managerInstanceId, ...(pinned ? { staticManagerInstancePinned: true } : {}) };
 }
 
@@ -440,6 +440,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     role: env.COTAL_ROLE || def?.role || undefined,
     description: def?.description,
     tags: def?.tags,
+    guidance: seatGuidance(env),
     meta: def?.meta,
     capabilities: splitList(env.COTAL_CAPABILITIES).length ? splitList(env.COTAL_CAPABILITIES) : def?.capabilities,
     endpoints: env.COTAL_ENDPOINTS !== undefined ? endpointsEnv(env.COTAL_ENDPOINTS) : def?.endpoints,

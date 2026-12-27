@@ -2,7 +2,8 @@
  * Write the body of a GitHub Release from the changeset summaries in the workspace CHANGELOG.md
  * files. The notes GitHub generates are merged-PR titles only; this prints what each change does,
  * in two layers: one sentence per change under `## What changed` (the sentence a changeset opens
- * with, minor changes before patches), then every summary in full under a collapsed block. The
+ * with, grouped by product area, minor changes before patches in each), then every summary in full
+ * under a collapsed block. The
  * Discord announcement posts the first layer only (`scripts/release-announcement.mjs`).
  *
  * Usage: node scripts/release-notes-detail.mjs <version> [--since <previous released version>] [--max-bytes=<n>]
@@ -21,11 +22,12 @@
  * `--self-test` runs the suite at the bottom of this file against fixture changelogs.
  */
 import { readFileSync, readdirSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { isMainEntry } from "./main-entry.mjs";
 import assert from "node:assert/strict";
 import { marked } from "marked";
+import { fileURLToPath } from "node:url";
 
 const parseVersion = (text) => {
   const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(text.trim());
@@ -79,7 +81,22 @@ export const firstSentence = (text) => {
   return flat(out);
 };
 
-const changelogFiles = (root) => {
+/** The product areas of a release, in the order it lists them, each with the package folders that belong to it. */
+export const AREAS = [
+  ["Agents and the Manager", ["manager", "seat", "runtime", "lang", "tmux", "cmux", "orca", "herdr"]],
+  ["Agent apps and their tools", ["connector-core", "connector-claude-code", "connector-codex", "connector-hermes", "connector-jcode", "connector-opencode", "pi", "acp"]],
+  ["Desktop app and command line", ["bin", "cli", "web", "workspace"]],
+  ["Spaces, sign-in and messages", ["core", "auth", "delivery", "owner-session", "registry", "linear"]],
+];
+
+/** A change that names packages of several areas is listed once, under the first of them. */
+export const areaOf = (packages) => {
+  const area = AREAS.find(([, members]) => packages.some((name) => members.includes(name)));
+  if (!area) throw new Error(`no release area for ${packages.join(", ")}; add the package to AREAS in scripts/release-notes-detail.mjs`);
+  return area[0];
+};
+
+export const changelogFiles = (root) => {
   const files = [];
   if (existsSync(join(root, "bin/CHANGELOG.md"))) files.push(join(root, "bin/CHANGELOG.md"));
   for (const dir of ["packages", "extensions", "implementations"]) {
@@ -94,8 +111,8 @@ const changelogFiles = (root) => {
 };
 
 /**
- * Collect the summaries of every changelog section in (since, version], as `{ text, kind }` where
- * kind is "major", "minor" or "patch", deduped by text, major and minor before patch in the order
+ * Collect the summaries of every changelog section in (since, version], as `{ text, kind, packages }`
+ * where kind is "major", "minor" or "patch" and packages are the folders that list it, deduped by text, major and minor before patch in the order
  * the changelogs list them. A changeset that bumps one package minor and another patch is one
  * change, listed once under the larger bump.
  */
@@ -143,8 +160,12 @@ export const collectSummaries = (root, version, since) => {
       while (body.length && body[body.length - 1].trim() === "") body.pop();
       const text = [first, ...body].join("\n");
       const known = seen.get(text);
-      if (!known) seen.set(text, { text, kind });
-      else if (RANK[kind] < RANK[known.kind]) known.kind = kind;
+      const name = basename(dirname(file));
+      if (!known) seen.set(text, { text, kind, packages: [name] });
+      else {
+        known.packages.push(name);
+        if (RANK[kind] < RANK[known.kind]) known.kind = kind;
+      }
     }
   }
   if (!foundVersion) throw new Error(`no changelog section for version ${JSON.stringify(version)}`);
@@ -156,14 +177,18 @@ export const render = (summaries, maxBytes = Infinity) => {
   if (!(maxBytes > 0)) throw new Error("--max-bytes must be a positive number");
   if (summaries.length === 0) return "";
   const headlines = [], details = [];
+  const grouped = () => AREAS.flatMap(([area]) => {
+    const lines = headlines.filter((headline) => headline.area === area).map(({ line }) => line);
+    return lines.length ? ["", `**${area}**`, "", ...lines] : [];
+  });
   const body = () => {
     const left = summaries.length - headlines.length;
     const note = left ? ["", `_${left} more changes did not fit in this release body; each package's CHANGELOG.md lists them all._`] : [];
-    return ["## What changed", "", ...headlines, ...note, "", "<details>",
+    return ["## What changed", ...grouped(), ...note, "", "<details>",
       `<summary>${left ? "Shown changes" : "Every change"} in full</summary>`, "", ...details, "", "</details>", ""].join("\n");
   };
   for (const summary of summaries) {
-    headlines.push(`- ${firstSentence(summary.text)}`);
+    headlines.push({ area: areaOf(summary.packages), line: `- ${firstSentence(summary.text)}` });
     details.push(`- ${summary.text}`);
     if (Buffer.byteLength(body()) > maxBytes) {
       headlines.pop(); details.pop();
@@ -285,14 +310,22 @@ const selfTest = () => {
       [
         "## What changed",
         "",
+        "**Agent apps and their tools**",
+        "",
         "- A seat never leaves the mesh because its event plane stopped, e.g. on a torn line.",
         "- `cotal spawn -f` now reports a failed launch as partial.",
+        "",
+        "**Spaces, sign-in and messages**",
+        "",
         "- Core validates JSON object members as own properties, as the write path already did.",
         "",
         "",
       ].join("\n"),
-      "the first layer is one sentence per change",
+      "the first layer is one sentence per change, under the first area whose packages it names",
     );
+    check.throws(() => areaOf(["new-package"]), /no release area for new-package/);
+    for (const file of changelogFiles(join(dirname(fileURLToPath(import.meta.url)), "..")))
+      check.ok(areaOf([basename(dirname(file))]), "every released package has an area");
     check.ok(
       body.includes("<summary>Every change in full</summary>\n\n- A seat never leaves the mesh") &&
         body.includes("\n\n  A second paragraph of the same summary.\n- `cotal spawn -f`") &&

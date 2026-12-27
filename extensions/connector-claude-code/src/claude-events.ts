@@ -123,6 +123,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
     waitLive,
   });
   events.endStreams = () => journal.endStreams();
+  agent.eventHolder = events;
   return {
     events,
     openTurn: () => {

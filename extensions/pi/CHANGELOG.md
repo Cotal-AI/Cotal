@@ -1,5 +1,101 @@
 # @cotal-ai/pi
 
+## 0.239.1
+
+No changes in this release.
+
+## 0.239.0
+
+### Patch Changes
+
+- d4bd2aa: `cotal_inbox` of a Pi or Hermes agent that Cotal runs now takes `peek`, as on the other connectors. A peek shows the messages that wait for automatic delivery and clears nothing. The tool's reply told the agent to peek, but these two connectors offered no such argument, so an agent could not read a waiting message during a long turn.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+No changes in this release.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+## 0.234.0
+
+### Patch Changes
+
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+
+## 0.233.0
+
+No changes in this release.
+
+## 0.232.1
+
+No changes in this release.
+
+## 0.232.0
+
+### Minor Changes
+
+- 3e6e932: `cotal_connection_status` reports `eventChannelIssue` when the session's event publisher has failed and has not finished recovering: when the failure was first seen, and the latest reason, cut at 300 characters. Before, the status said `ready` with no sign of it. The field is not a health check, so activity can still go unpublished without it. A structured Claude Code seat does not report it.
+
+### Patch Changes
+
+- 737ed99: A connection with a static credential now takes its channel rights from the credential the broker accepted, so a channel that an owner adds or removes takes effect after the credential renews, without a restart. Where a connection cannot confirm its rights, its tools say that they are last known or unknown. A credential whose channel permissions cannot be read no longer falls back to the launch lists: channel posts and joins are refused with that reason, and stored channel copies wait. A channel family with an excluded channel is shown as partly allowed.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+### Patch Changes
+
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+
+## 0.229.1
+
+No changes in this release.
+
+## 0.229.0
+
+No changes in this release.
+
+## 0.228.1
+
+### Patch Changes
+
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+
+## 0.228.0
+
+No changes in this release.
+
+## 0.227.1
+
+No changes in this release.
+
+## 0.227.0
+
+### Minor Changes
+
+- bc8397b: An agent that a manager started in another folder than its own workspace root can now send files from that folder with `cotal_artifact_send`. Until now it could send only files under the manager's root, so an agent with its own checkout could not attach what it made there.
+  
+  Two things change for existing agents. A relative path now starts at the folder the agent was started in, so an agent in another folder has to give the absolute path of a file under the manager's root. And no file in a `.cotal` folder is sent any more, except from `.cotal/attachments` in the root, where fetched attachments are saved, because such a folder can hold a sign-in.
+
 ## 0.226.0
 
 ### Patch Changes

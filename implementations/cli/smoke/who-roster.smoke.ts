@@ -724,8 +724,7 @@ try {
   mkdirSync(join(remoteRoot, ".cotal"), { recursive: true });
   const remoteEnv = { ...cleanEnv, HOME: remoteHome, USERPROFILE: remoteHome, TMPDIR: remoteHome, COTAL_HOME: join(remoteHome, ".cotal"), XDG_CONFIG_HOME: join(remoteHome, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" };
   const remoteSpace = "remote-whoami";
-  const idpRequests: string[] = [];
-  const idp = createServer((req, res) => { idpRequests.push(req.url ?? ""); res.writeHead(503); res.end("offline fixture"); });
+  const idp = createServer((_req, res) => { res.writeHead(503); res.end("offline fixture"); });
   await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
   const idpUrl = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/auth`;
   const priorHome = process.env.COTAL_HOME;
@@ -733,12 +732,13 @@ try {
   // Import after the stub cells above: this registers the native provider only in this parent;
   // every CLI child starts with its own native provider and no stub.
   const { saveIdpSession } = await import("@cotal-ai/auth");
-  const read = (format: "--json" | "--plain"): Promise<{ code: number; stdout: string; stderr: string; env?: Envelope }> =>
-    new Promise((resolve) => execFile(process.execPath, [BIN, "whoami", "--space", remoteSpace, format], { cwd: remoteRoot, env: remoteEnv, timeout: 30_000 }, (err, stdout, stderr) => {
+  const read = (format: "--json" | "--plain", command = "whoami"): Promise<{ code: number; stdout: string; stderr: string; env?: Envelope }> =>
+    new Promise((resolve) => execFile(process.execPath, [BIN, command, "--space", remoteSpace, format], { cwd: remoteRoot, env: remoteEnv, timeout: 30_000 }, (err, stdout, stderr) => {
       resolve({ code: err && typeof err.code === "number" ? err.code : err ? 1 : 0, stdout, stderr, ...(format === "--json" && stdout.trim().startsWith("{") ? { env: JSON.parse(stdout) as Envelope } : {}) });
     }));
   try {
-    recordMesh({ space: remoteSpace, server: "nats://127.0.0.1:1", root: remoteRoot, mode: "user", origin: "manual", userAuth: { provider: "cotal", remote: true, idp: { url: idpUrl, issuer: idpUrl, audience: "cotal-mesh" }, endpoints: { url: `${idpUrl}/exchange` }, sentinelCredsPath: join(userAuthStateDir(remoteRoot, remoteSpace), "sentinel.creds") }, ts: new Date().toISOString() });
+    const remoteMesh: Parameters<typeof recordMesh>[0] = { space: remoteSpace, server: "nats://127.0.0.1:1", root: remoteRoot, mode: "user", userAuth: { provider: "cotal", remote: true, idp: { url: idpUrl, issuer: idpUrl, audience: "cotal-mesh" }, endpoints: { url: `${idpUrl}/exchange` }, sentinelCredsPath: join(userAuthStateDir(remoteRoot, remoteSpace), "sentinel.creds") }, ts: new Date().toISOString() };
+    recordMesh({ ...remoteMesh, origin: "manual" });
     const unsigned = await read("--plain");
     check("a remote registration without a cached login says not signed in", unsigned.code === 0 && /identity:\s+not signed in/.test(unsigned.stdout) && /sign in with `cotal login`/.test(unsigned.stdout), unsigned);
     const fixtureToken = "offline-whoami-fixture-not-a-live-credential";
@@ -748,7 +748,12 @@ try {
     const human = await read("--plain");
     check("a cached remote login with no locally derivable principal is not called signed out", human.code === 4 && /identity:\s+cached user login/.test(human.stdout) && /principal:\s+not known on this machine/.test(human.stdout) && !/not signed in|sign in with `cotal login`/.test(human.stdout), human);
     check("the remote reports never print the cached login token", ![signed.stdout, signed.stderr, human.stdout, human.stderr].some((text) => text.includes(fixtureToken)), {});
-    check("whoami does not refresh the remote space catalog", idpRequests.every((path) => !path.includes("spaces")), { idpRequests });
+    // Preparing a target refreshes the catalog of a space registered from one, and refuses the command when that fails.
+    recordMesh({ ...remoteMesh, origin: "catalog", catalogOwner: "fixture-account" });
+    const prepared = await read("--json", "who");
+    check("control: who refuses this catalog space because its catalog cannot be refreshed", prepared.env?.outcome === "refused" && prepared.env.error?.code === "DEPENDENCY_UNAVAILABLE" && prepared.env.error.message.startsWith(`space catalog for ${idpUrl} failed`), prepared);
+    const unprepared = await read("--json");
+    check("whoami reads a catalog space without refreshing its catalog", unprepared.code === 4 && unprepared.env?.outcome === "partial" && unprepared.env.result?.identity?.subject === "fixture-user", unprepared);
   } finally {
     if (priorHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = priorHome;

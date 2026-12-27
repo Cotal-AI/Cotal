@@ -8,15 +8,20 @@
  * commitAcl now CAS-overwrites a present-but-garbled row at its raw revision, and the exhausted
  * throw carries the last underlying KV error.
  *
+ * The second half covers `narrowGrantedReads`: after an edit of a grant the record keeps only what its own
+ * list, the committed grant and the ceiling share, whatever runs next to it, and only an accepted write
+ * counts as confirmed.
+ *
  * Run: pnpm smoke:acl-cas   (needs nats-server on PATH; part of smoke:ci)
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "@nats-io/transport-node";
+import { connect, headers } from "@nats-io/transport-node";
+import { jetstream } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
-import { isReachable, openAclRegistry, readAcl, commitAcl, reissueAcl, deleteAcl, aclKey } from "../src/index.js";
+import { isReachable, openAclRegistry, readAcl, commitAcl, reissueAcl, deleteAcl, fenceAcl, aclKey, intersectReadLists, narrowGrantedReads, provisionAgentDurables, readAclForAlias, AmbiguousAclAlias, type DurableProvisioner, type ProvisionDurablesOpts } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -83,6 +88,213 @@ try {
     const err = e as Error;
     c("exhausted throw names the owner", err.message.includes("local.wedged"), err.message);
     c("exhausted throw carries the last underlying error", err.message.includes("wrong last sequence") && err.cause === boom, err.message);
+  }
+
+  // ── two read lists: what both admit ──
+  const shared = (name: string, a: string[], b: string[], want: string[], pluginChannelsEnabled?: boolean) => {
+    const got = [intersectReadLists(a, b, pluginChannelsEnabled), intersectReadLists(b, a, pluginChannelsEnabled)].map((list) => JSON.stringify([...list].sort()));
+    c(`shared reads: ${name}`, got.every((list) => list === JSON.stringify([...want].sort())), got);
+  };
+  shared("equal lists", ["a.b", "c.>"], ["a.b", "c.>"], ["a.b", "c.>"]);
+  shared("nothing in common", ["a.b"], ["a.c", "a"], []);
+  shared("an empty list", ["a.b"], [], []);
+  shared("a wildcard is cut to what the other names", [">"], ["a.b", "team.*"], ["a.b", "team.*"]);
+  shared("one token against a subtree", ["a.*"], ["a.>"], ["a.*"]);
+  shared("a subtree does not hold its own root", ["a.>"], ["a"], []);
+  shared("patterns that only cross", ["a.*.c", "x.*.>"], ["a.b.*", "x.y"], ["a.b.c"]);
+  shared("an entry another one covers is dropped", ["a.>", "a.b"], ["a.>", "a.b"], ["a.>"]);
+  shared("a chat wildcard gives no plugin channel", [">", "*.p.room"], ["ext.p.room"], []);
+  shared("a plugin channel both name stays", [">", "ext.p.room"], ["ext.p.room"], ["ext.p.room"]);
+  shared("a malformed entry gives nothing", ["a.>.b"], ["a.x.b", ">"], []);
+  shared("nor when both lists hold it", ["a.>.b", "a.x"], ["a.>.b", "a.x"], ["a.x"]);
+  shared("a plugin wildcard is cut to the plugin channel the other names", ["ext.p.>"], ["ext.p.room", "ext.q.room"], ["ext.p.room"]);
+  shared("where the plugin route is off, a wildcard holds every name", [">"], ["ext.p.room"], ["ext.p.room"], false);
+
+  // ── an edit narrows the record ──
+  const uid = (n: number) => `narrow${String(n).padStart(20, "0")}`;
+  const agent = (n: number) => ({ owner: "local", actor: `agent${n}`, lifecycleUid: uid(n) });
+  const record = async (n: number) => (await readAcl(kv, `local.agent${n}`, uid(n)))?.record;
+  const lists = async (n: number) => { const r = await record(n); return r && JSON.stringify([r.allowSubscribe, r.issuedAllowSubscribe]); };
+  const row = (n: number, allowSubscribe: string[]) => async () => ({ ...agent(n), allowSubscribe });
+  const issue = (n: number, list: string[], currentReads?: () => Promise<string[]>, on = kv) => reissueAcl(on, `local.agent${n}`, uid(n), list, false, currentReads);
+
+  await issue(1, ["a.one", "a.two", "b.>"]);
+  c("a removed channel leaves the record, the ceiling stays",
+    await narrowGrantedReads(kv, agent(1), row(1, ["a.one", "b.>"])) === "narrowed" && await lists(1) === JSON.stringify([["a.one", "b.>"], ["a.one", "a.two", "b.>"]]), await lists(1));
+  await narrowGrantedReads(kv, agent(1), row(1, ["a.one", "a.two", "b.>"]));
+  c("a channel the grant names again stays out", (await record(1))?.allowSubscribe.join() === "a.one,b.>", await lists(1));
+  await narrowGrantedReads(kv, agent(1), row(1, ["b.x", "c.new"]));
+  c("one edit that takes, gives and splits a wildcard only takes", (await record(1))?.allowSubscribe.join() === "b.x", await lists(1));
+  const seen = (await record(1))!.revision;
+  await narrowGrantedReads(kv, agent(1), row(1, ["b.x"]));
+  c("an edit that takes nothing still moves the row", (await record(1))!.revision === seen + 1 && (await record(1))?.allowSubscribe.join() === "b.x", await lists(1));
+
+  await kv.put(aclKey("local.agent2", uid(2)), JSON.stringify({ allowSubscribe: ["a.one", "z.raised"], issuedAllowSubscribe: ["a.one"], revision: 1, updatedAt: 1 }));
+  await narrowGrantedReads(kv, agent(2), row(2, ["a.one", "z.raised"]));
+  c("a list past the ceiling is cut to it", await lists(2) === JSON.stringify([["a.one"], ["a.one"]]), await lists(2));
+
+  c("no record: none is created", await narrowGrantedReads(kv, agent(3), row(3, ["a.one"])) === "absent" && await kv.get(aclKey("local.agent3", uid(3))) === null);
+  await issue(3, ["a.one"]);
+  const marker = async () => { const e = await kv.get(aclKey("local.agent3", uid(3))); return `${e?.operation} ${e?.revision}`; };
+  await deleteAcl(kv, "local.agent3", uid(3));
+  const purged = await marker();
+  c("a removed record is not brought back, and its marker is not written again", await narrowGrantedReads(kv, agent(3), row(3, ["a.one"])) === "absent" && purged.startsWith("PURGE ") && await marker() === purged, purged);
+  await kv.delete(aclKey("local.agent3", uid(3)));
+  const deleted = await marker();
+  c("nor one that was deleted", await narrowGrantedReads(kv, agent(3), row(3, ["a.one"])) === "absent" && deleted.startsWith("DEL ") && await marker() === deleted, deleted);
+  await kv.put(aclKey("local.agent13", uid(13)), "this-is-not-json");
+  const unreadable = await narrowGrantedReads(kv, agent(13), row(13, ["a.one"])).then((r) => r as string, (e: Error) => e.message);
+  c("an unreadable record is unconfirmed, not absent, and stays as it is", /unconfirmed.*unreadable/.test(unreadable) && (await kv.get(aclKey("local.agent13", uid(13))))?.string() === "this-is-not-json", unreadable);
+  for (const [n, what, value] of [
+    [20, "a ceiling that is no list", { allowSubscribe: ["a.one"], issuedAllowSubscribe: "a.one", revision: 1, updatedAt: 1 }],
+    [21, "a list with an entry that is no name", { allowSubscribe: ["a.one", 7], issuedAllowSubscribe: ["a.one"], revision: 1, updatedAt: 1 }],
+  ] as const) {
+    const at = await kv.put(aclKey(`local.agent${n}`, uid(n)), JSON.stringify(value));
+    const said = await narrowGrantedReads(kv, agent(n), row(n, ["a.one"])).then((r) => r as string, (e: Error) => e.message);
+    c(`a record with ${what} is unconfirmed, and stays as it is`, /unconfirmed.*unreadable/.test(said) && (await kv.get(aclKey(`local.agent${n}`, uid(n))))?.revision === at, said);
+  }
+  {
+    const h = headers();
+    h.set("KV-Operation", "OTHER");
+    await jetstream(nc).publish(`$KV.cotal_acl_aclcas.${aclKey("local.agent22", uid(22))}`, JSON.stringify({ allowSubscribe: ["a.one"], issuedAllowSubscribe: ["a.one"], revision: 1, updatedAt: 1 }), { headers: h });
+    const said = await narrowGrantedReads(kv, agent(22), row(22, [])).then((r) => r as string, (e: Error) => e.message);
+    c("a record under an operation nobody knows is unconfirmed, not absent: readers still see it", /unconfirmed.*unreadable/.test(said) && (await record(22))?.allowSubscribe.join() === "a.one", said);
+    const replaced = await issue(22, ["a.two"]).then(() => "returned", (e: Error) => e.message);
+    c("and provisioning replaces it", replaced === "returned" && (await record(22))?.allowSubscribe.join() === "a.two", { replaced, lists: await lists(22) });
+  }
+  await issue(4, ["a.one"]);
+  await fenceAcl(kv, "local.agent4", uid(4));
+  const fencedAt = (await record(4))!.revision;
+  await narrowGrantedReads(kv, agent(4), row(4, ["a.one"]));
+  c("a fenced record stays fenced, and the write that confirms it lands", (await record(4))!.revision === fencedAt + 1 && await lists(4) === JSON.stringify([[], ["a.one"]]), await lists(4));
+
+  const twin = `twin${"0".repeat(22)}`;
+  await issue(14, ["a.one", "a.two"]);
+  await reissueAcl(kv, "local.agent14", twin, ["a.one", "a.two"]);
+  await narrowGrantedReads(kv, agent(14), row(14, ["a.one"]));
+  c("of two live lifecycles of one alias only the named one is narrowed, and the alias stays ambiguous",
+    (await record(14))?.allowSubscribe.join() === "a.one" && (await readAcl(kv, "local.agent14", twin))?.record.allowSubscribe.join() === "a.one,a.two"
+    && await readAclForAlias(kv, "local.agent14").then(() => false, (e) => e instanceof AmbiguousAclAlias));
+
+  await issue(5, ["a.one", "a.two"]);
+  for (const [what, wrong] of [["actor", { actor: "other" }], ["owner", { owner: "other" }], ["lifecycle", { lifecycleUid: uid(6) }]] as const) {
+    const said = await narrowGrantedReads(kv, agent(5), async () => ({ ...agent(5), allowSubscribe: ["a.one"], ...wrong })).then(() => "returned", (e: Error) => e.message);
+    c(`a grant of another ${what} is refused and nothing is written`, said.includes("belongs to") && (await record(5))?.revision === 1 && await lists(5) === '[["a.one","a.two"],["a.one","a.two"]]', said);
+  }
+
+  // ── next to other writers ──
+  await issue(7, ["a.one", "a.two", "a.three"]);
+  let grant7 = ["a.one", "a.two"], reads7 = 0;
+  await narrowGrantedReads(kv, agent(7), async () => {
+    const read = { ...agent(7), allowSubscribe: grant7 };
+    if (++reads7 === 1) { grant7 = ["a.one"]; await narrowGrantedReads(kv, agent(7), row(7, grant7)); }
+    return read;
+  });
+  c("a second edit wins over the first one's late write", reads7 === 2 && (await record(7))?.allowSubscribe.join() === "a.one", { reads7, lists: await lists(7) });
+
+  await issue(8, ["a.one"]);
+  let grant8 = ["a.one", "a.two"], reads8 = 0;
+  await issue(8, ["a.one", "a.two"], async () => {
+    const read = grant8;
+    if (++reads8 === 1) { grant8 = ["a.one"]; await narrowGrantedReads(kv, agent(8), row(8, grant8)); }
+    return read;
+  });
+  c("provisioning that read the grant before an edit does not write the channel back, also when the record never had it",
+    reads8 === 2 && await lists(8) === JSON.stringify([["a.one"], ["a.one"]]), { reads8, lists: await lists(8) });
+  await issue(8, ["a.one", "a.two"], async () => ["a.one", "a.two"]);
+  c("provisioning a channel the grant has opens it", await lists(8) === JSON.stringify([["a.one", "a.two"], ["a.one", "a.two"]]), await lists(8));
+  await issue(8, ["a.one"], async () => ["a.one", "a.two"]);
+  c("and never more than it was asked for", await lists(8) === JSON.stringify([["a.one"], ["a.one"]]), await lists(8));
+
+  // The first provisioning reads the grant twice: before it writes the closed record, and before it replaces it.
+  for (const [n, at, want] of [[9, 1, "absent"], [15, 2, "narrowed"]] as const) {
+    let grant = ["a.one", "a.two"], reads = 0, found: string | undefined;
+    await issue(n, ["a.one", "a.two"], async () => {
+      const read = grant;
+      if (++reads === at) { grant = ["a.one"]; found = await narrowGrantedReads(kv, agent(n), row(n, grant)); }
+      return read;
+    });
+    c(`an edit at read ${at} of the first provisioning is ${want}, and provisioning ends on the edited grant`,
+      found === want && await lists(n) === JSON.stringify([["a.one"], ["a.one"]]), { found, lists: await lists(n) });
+  }
+  const stops = { get: (key: string) => kv.get(key), create: (key: string, data: Uint8Array) => kv.create(key, data), update: async () => { throw new Error("stopped"); } } as unknown as KV;
+  const stopped = await issue(16, ["a.one"], async () => ["a.one"], stops).then(() => "returned", (e: Error) => e.message);
+  c("a first provisioning that stops halfway leaves the agent closed", stopped.includes("stopped") && await lists(16) === "[[],[]]", { stopped, lists: await lists(16) });
+  await issue(16, ["a.one"], async () => ["a.one"]);
+  c("and the next one opens it", await lists(16) === JSON.stringify([["a.one"], ["a.one"]]), await lists(16));
+  let refusedCreates = 4;
+  const late = { get: (key: string) => kv.get(key), update: (key: string, data: Uint8Array, revision: number) => kv.update(key, data, revision),
+    create: async (key: string, data: Uint8Array) => { if (refusedCreates-- > 0) throw new Error("timeout"); return kv.create(key, data); } } as unknown as KV;
+  const slow = await issue(17, ["a.one"], async () => ["a.one"], late).then(() => "returned", (e: Error) => e.message);
+  c("a closed record that lands only at the last try is still replaced", slow === "returned" && await lists(17) === JSON.stringify([["a.one"], ["a.one"]]), { slow, lists: await lists(17) });
+  const gone = await issue(10, ["a.one"], async () => { throw new Error("the grant is gone"); }).then(() => "returned", (e: Error) => e.message);
+  c("provisioning without a grant writes nothing", gone === "the grant is gone" && await record(10) === undefined, gone);
+
+  // ── only an accepted write confirms ──
+  await issue(11, ["a.one", "a.two"]);
+  /** The real bucket, with the answer of the next `lost` writes lost after they landed, or before. */
+  const losing = (lost: number, lands: boolean) => ({
+    get: (key: string) => kv.get(key),
+    update: async (key: string, data: Uint8Array, revision: number) => {
+      if (lost-- <= 0) return kv.update(key, data, revision);
+      if (lands) await kv.update(key, data, revision);
+      throw new Error("timeout");
+    },
+  }) as unknown as KV;
+  c("a lost answer is settled by another write", await narrowGrantedReads(losing(1, true), agent(11), row(11, ["a.one"])) === "narrowed" && (await record(11))?.allowSubscribe.join() === "a.one", await lists(11));
+  await issue(12, ["a.one", "a.two"]);
+  const unconfirmed = async (lands: boolean) => narrowGrantedReads(losing(Infinity, lands), agent(12), row(12, ["a.one"])).then(() => "returned", (e: Error) => e.message);
+  c("writes that never land are unconfirmed", /unconfirmed.*timeout/.test(await unconfirmed(false)) && (await record(12))?.allowSubscribe.join() === "a.one,a.two", await lists(12));
+  c("writes that land without an answer are unconfirmed too", /unconfirmed.*timeout/.test(await unconfirmed(true)) && (await record(12))?.allowSubscribe.join() === "a.one", await lists(12));
+  c("the same call again confirms it", await narrowGrantedReads(kv, agent(12), row(12, ["a.one"])) === "narrowed" && (await record(12))?.allowSubscribe.join() === "a.one", await lists(12));
+
+  // ── provisioning on a committed grant: the record, the consumer and the boot list agree ──
+  /** A provisioner over the real bucket that notes what it was asked for. `recording` leaves the grant out, as an older one does. */
+  const provisioner = (recording: "with the grant" | "alone" = "with the grant") => {
+    const did: string[] = [];
+    const p: DurableProvisioner = {
+      provisionDmInbox: async () => { did.push("dm"); }, provisionDlvInbox: async () => { did.push("dlv"); }, provisionTaskQueue: async () => { did.push("task"); },
+      commitAcl: async () => { did.push("commit"); },
+      reissueAcl: async (principal, lifecycle, allow, currentReads, pluginChannelsEnabled) => {
+        did.push("acl");
+        if (recording === "with the grant") return (await reissueAcl(kv, principal, lifecycle, allow, pluginChannelsEnabled, currentReads)).allowSubscribe;
+        await currentReads?.();
+        await reissueAcl(kv, principal, lifecycle, allow);
+      },
+    };
+    return { did, p };
+  };
+  const provision = (n: number, on: { p: DurableProvisioner }, opts: ProvisionDurablesOpts) => provisionAgentDurables(on.p, agent(n), opts).then((list) => JSON.stringify(list), (e: Error) => e.message);
+  {
+    const on = provisioner(), said = await provision(30, on, { allowSubscribe: ["a.one", "a.two"], currentReads: async () => ["a.one"] });
+    c("the list returned is the one recorded", said === '["a.one"]' && await lists(30) === '[["a.one"],["a.one"]]' && on.did.join() === "dm,acl,dlv", { said, did: on.did });
+  }
+  {
+    const on = provisioner("alone"), said = await provision(31, on, { allowSubscribe: ["a.one", "a.two"], currentReads: async () => ["a.one"] });
+    c("a provisioner that reads the grant but does not say what it recorded is refused", /does not return the read list it recorded/.test(said) && !on.did.includes("dlv"), { said, did: on.did, lists: await lists(31) });
+  }
+  {
+    const on = provisioner(), said = await provision(32, on, { allowSubscribe: ["a.one"], currentReads: async () => [] });
+    c("a grant without channels gets a closed record and no channel consumer", said === "[]" && await lists(32) === "[[],[]]" && on.did.join() === "dm,acl", { said, did: on.did });
+  }
+  {
+    const on = provisioner(), said = await provision(33, on, { subscribe: ["a.two"], allowSubscribe: ["a.one", "a.two"], currentReads: async () => ["a.one"] });
+    c("a boot channel the grant no longer has is refused before anything is provisioned", said === 'subscribe "a.two" is not within allowSubscribe [a.one]' && on.did.length === 0 && await record(33) === undefined, { said, did: on.did });
+    let reads = 0;
+    const during = await provision(33, on, { subscribe: ["a.two"], allowSubscribe: ["a.one", "a.two"], currentReads: async () => (++reads === 1 ? ["a.one", "a.two"] : ["a.one"]) });
+    c("and when it goes during provisioning the record has the edited list, and there is no channel consumer",
+      during === 'subscribe "a.two" is not within allowSubscribe [a.one]' && await lists(33) === '[["a.one"],["a.one"]]' && !on.did.includes("dlv"), { during, did: on.did, lists: await lists(33) });
+  }
+  {
+    const on = provisioner(), said = await provision(34, on, { allowSubscribe: ["a.one", "a.two"], durableMembership: false, currentReads: async () => ["a.one"] });
+    c("a live-only agent gets no record, and the list returned is limited to its grant", said === '["a.one"]' && await record(34) === undefined, { said, did: on.did });
+  }
+  for (const [n, pluginChannelsEnabled, want] of [[35, false, '["ext.p.room"]'], [36, true, "[]"], [37, undefined, "[]"]] as const) {
+    const said = await provision(n, provisioner(), { allowSubscribe: [">"], pluginChannelsEnabled, currentReads: async () => ["ext.p.room"] });
+    await issue(n + 10, [">"]);
+    await narrowGrantedReads(kv, agent(n + 10), row(n + 10, ["ext.p.room"]), { pluginChannelsEnabled });
+    c(`a wildcard against a plugin channel, plugin route ${pluginChannelsEnabled === undefined ? "not named" : pluginChannelsEnabled ? "on" : "off"}: provisioning and narrowing agree`,
+      said === want && JSON.stringify((await record(n + 10))?.allowSubscribe) === want, { said, narrowed: await lists(n + 10) });
   }
 
   await nc.drain().catch(() => {});

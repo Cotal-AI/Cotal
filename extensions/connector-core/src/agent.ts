@@ -49,7 +49,7 @@ import { emitReadCommitted } from "./read-committed-event.js";
 import { applyAgentHandoff, exportAgentHandoff } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
 import { AgentChannels } from "./agent-channels.js";
-import { AgentMessaging } from "./agent-messaging.js";
+import { AgentMessaging, type DmOptions } from "./agent-messaging.js";
 import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
@@ -59,6 +59,7 @@ import { holdLogicPort } from "./agent-port-held.js";
 import type { EventPlanePort } from "./agent-owner-events.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
+  awaitEdge,
   buildMeta,
   CONNECT_GRACE_MS,
   ENDPOINT_ERROR_LOG_WINDOW_MS,
@@ -170,6 +171,8 @@ export class MeshAgent extends EventEmitter {
     principal: () => this.logicPort.read.principal(),
     events: () => this.logicPort.events(),
   });
+  /** The event publisher this process set up last, for the connection status. The connector sets it. */
+  eventHolder?: { readonly outage: { since: number; reason: string } | undefined };
   /** Labelling from the first message, while the seat's launch asked for it and its connector can. */
   private readonly naming?: AutoNaming;
   private readonly quiesceGate: AgentQuiesce;
@@ -210,8 +213,9 @@ export class MeshAgent extends EventEmitter {
       tls: config.tls,
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
       readChannelRoutingProjection: true,
-      channels: config.subscribe, // the endpoint's live filter = the active read set
-      allowSubscribe: config.allowSubscribe, // the complete ACL decides whether a DLV durable exists
+      channels: [...config.subscribe], // boot intent; endpoint joins and leaves edit the live set
+      allowSubscribe: config.allowSubscribe,
+      allowPublish: config.allowPublish,
       channelModes: this.channelModeEntries(), // seed presence so file defaults are visible at boot
       // A seat reads the roster when it acts (readRoster) instead of watching it: a watch delivers
       // every member's heartbeat to every member, K² per heartbeat in a space of K (SPEC §6).
@@ -567,10 +571,9 @@ export class MeshAgent extends EventEmitter {
   private connectFlight?: Promise<void>;
   private startupError?: EventStateConflictError;
   private agentEndpoint?: AgentEndpoint;
-  private agentEndpointOpened = false;
+  private agentEndpointFlight?: Promise<void>;
   private eventStartupChecked = false;
   private eventPlaneBlocked?: string;
-
   private async connectLoop(retryMs: number): Promise<void> {
     while (!this._stopping && !this._connected) {
       try {
@@ -588,7 +591,7 @@ export class MeshAgent extends EventEmitter {
             (this.config.backfillFloor !== undefined ? ` (backfill floor ${this.config.backfillFloor})` : ""),
         );
         this.armTurnRelay();
-        void this.serveAgentEndpoint();
+        void this.ensureAgentEndpoint().catch((e: Error) => this.log(`the agent endpoint is not served: ${e.message}`));
       } catch (e) {
         const error = e instanceof Error ? e : new Error(String(e));
         // stop() can win while the initial endpoint start is still pending. A rejection arriving
@@ -629,33 +632,35 @@ export class MeshAgent extends EventEmitter {
     }
   }
 
-  /** Served on every mesh mode (SPEC 13.21). A credential without the serve rows, one minted before
-   *  they existed, is refused by the broker, and the log line names the remedy. */
+  private ensureAgentEndpoint(): Promise<void> {
+    return this.agentEndpointFlight ??= this.serveAgentEndpoint();
+  }
   private async serveAgentEndpoint(): Promise<void> {
-    if (this.agentEndpointOpened) return;
-    this.agentEndpointOpened = true;
-    try {
-      const served = await openAgentEndpoint(this.ep, {
-        warn: (msg) => this.log(msg),
-        onNamed: () => this.naming?.end(),
-        showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
-        policed: this.config.modelPolicy,
-        authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
-        mcpConsent: this.options.mcpConsent ?? "off",
-        dispatcher: this.options.commands,
-        onQueued: () => {
-          if (!this.quiesced) this.emit("command");
-        },
-        first: takeFirstCommand(),
-      });
-      if (this._stopping) return void served.close();
-      this.agentEndpoint = served;
-      // A command that arrived before the broker confirmed the serve was announced to a connector
-      // that could not take it yet.
-      if (served.commands.queued > 0 && !this.quiesced) this.emit("command");
-    } catch (e) {
-      this.log(`the agent endpoint is not served: ${(e as Error).message}`);
-    }
+    const served = await openAgentEndpoint(this.ep, this.agentEndpointOptions());
+    if (this._stopping) { await served.close(); throw new Error("the agent stopped before its endpoint became ready"); }
+    this.agentEndpoint = served;
+    if (served.commands.queued > 0 && !this.quiesced) this.emit("command");
+  }
+  private agentEndpointOptions(): Parameters<typeof openAgentEndpoint>[1] {
+    return {
+      warn: (msg) => this.log(msg), onNamed: () => this.naming?.end(),
+      showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
+      policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
+      mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
+      onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(), asleep: () => this.quiesced, watchChanges: (changing) => { this.turns.ownerChanging = changing; },
+      onOptionPendingChanged: (pending) => this.emit("option-pending", pending),
+    };
+  }
+  /** Wait until the broker accepted this process's agent endpoint serve. */
+  async waitUntilAgentEndpoint(timeoutMs = 15_000): Promise<void> {
+    if (this.agentEndpoint) return;
+    if (this._stopping) throw new Error("the agent stopped before its endpoint became ready");
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`agent endpoint did not become ready within ${timeoutMs}ms`)), Math.max(1, timeoutMs));
+      timer.unref?.();
+    });
+    await Promise.race([this.ensureAgentEndpoint(), timeout]).finally(() => clearTimeout(timer));
   }
 
   /** The prompt desk of this process's `agent` endpoint, where a harness adapter opens the dialogs it
@@ -670,14 +675,27 @@ export class MeshAgent extends EventEmitter {
     return this.agentEndpoint?.commands.queued ?? 0;
   }
 
+  /** Whether this runtime's settings lane holds a reserved, active or unanswered write. */
+  get hasPendingOptionWrite(): boolean {
+    return this.agentEndpoint?.hasPendingOptionWrite() ?? false;
+  }
+
+  /** Fence new settings work before the final live-handoff latch check. */
+  pauseOptionAdmissions(): void {
+    this.agentEndpoint?.pauseOptionAdmissions();
+  }
+
+  /** Remove the handoff fence when a candidate remains latched or the drain is cancelled. */
+  resumeOptionAdmissions(): void {
+    this.agentEndpoint?.resumeOptionAdmissions();
+  }
+
   /** Local command availability is independent of mesh liveness. */
   get commandIssue() {
     return this.options.commands?.commandIssue?.();
   }
 
-  /** Where this connector's dispatcher holds a turn's images, for a harness that takes no image
-   *  bytes with a prompt. `cotal_turn_images` reads it for the connection it belongs to; a
-   *  connector that hands its harness the images themselves keeps none. */
+  /** Where this connector holds images for a harness that takes no image bytes with a prompt. */
   get turnImages(): TurnImageStore | undefined {
     return this.options.commands?.turnImages;
   }
@@ -686,9 +704,9 @@ export class MeshAgent extends EventEmitter {
   get ownerFirst(): boolean {
     return this.agentEndpoint?.commands.ownerFirst ?? false;
   }
-
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
-  dispatchNextCommand(): Promise<CommandDispatch> {
+  dispatchNextCommand(starts?: (value: boolean) => void): Promise<CommandDispatch> {
+    starts?.(this.agentEndpoint?.commands.nextStartsTurn() ?? true);
     return this.agentEndpoint?.commands.dispatchNext() ?? Promise.resolve("empty");
   }
 
@@ -930,89 +948,35 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.oldestAutomaticReceivedAt();
   }
 
-  /**
-   * How far this session has read the focus-mode channel recall.
-   *
-   * {@link recallAmbient} re-derives the same items from an unchanged frontier on every call, so a
-   * reader that shows only what fits in one response would show the same prefix forever. This mark
-   * moves when a response actually delivered recall items, and it belongs to ONE walk over ONE
-   * frontier: it says how far this focus episode has read, not what the stream still holds, and
-   * {@link setAttention} forgets it whenever the frontier under it changes.
-   *
-   * WHAT THIS MARK DOES NOT OWN, said here so nothing above it claims otherwise. It orders what
-   * {@link recallAmbient} hands over; it does not decide what becomes recallable. A message that only
-   * becomes readable after this mark has passed its timestamp, through late persistence, is below the
-   * watermark and will not be walked to. That is governed by the frontier `recallAmbient` derives from
-   * ({@link chatFrontier} and the focus watermark), not here, and it is the same for any
-   * timestamp-ordered reader of that stream.
-   *
-   * What the mark DOES own is where it can be moved to, and only this session's own traffic may move
-   * it: an item stamped ahead of the local clock is walked by {@link recallAhead}, not by this mark,
-   * so no sender can push it past the messages it has not read yet.
-   */
+  /** How far this session has read the focus-mode channel recall. See {@link RecallWalk.cursor}. */
   get recallCursor(): RecallMark {
-    return this.inboxState.recallCursor;
+    return this.inboxState.recall.cursor;
   }
 
-  /**
-   * Record the last recall item actually handed to the caller.
-   *
-   * The mark is a PAIR, not a timestamp, because two recall items can share a millisecond: a
-   * timestamp alone either filters the twin out for good, if it advances past both, or re-serves the
-   * one already delivered, if it stops below them. Ordering by `(ts, id)` gives every item a place of
-   * its own, so the next call resumes strictly after the last one delivered.
-   */
+  /** Record the last recall item handed to the caller. See {@link RecallWalk.noteRecalled}. */
   noteRecalled(mark: RecallMark): void {
-    return this.inboxState.noteRecalled(mark);
+    this.inboxState.recall.noteRecalled(mark);
   }
 
-  /**
-   * Does this recall item claim a time this session has not reached?
-   *
-   * `ts` is stamped by the SENDING endpoint, so it is neither trustworthy nor bounded, and a mark
-   * that walks it is a mark a peer can move. One message stamped far ahead otherwise parks
-   * {@link recallCursor} in the future: every ordinary message after it sorts below the mark, is
-   * filtered out of recall for the rest of the session, and the reply says there is no chatter. That
-   * is one peer suppressing OTHER peers' recall, which makes it a security property and not only a
-   * clock one, and the defence has to hold when the field is chosen rather than merely wrong.
-   *
-   * So the walk splits. An item at or behind this session's clock is ordered by its timestamp and
-   * moves the mark. An item ahead of it is not ordered at all and NEVER moves the mark: it is handed
-   * over once and remembered by id ({@link noteRecalledAhead}), so it neither leads the walk nor
-   * comes back on the next call.
-   *
-   * THE LANES SWAP MEMBERSHIP, and the record is what keeps them honest with each other. An item
-   * stamped just ahead of the clock crosses into the ordered lane the moment the clock passes it,
-   * arriving above a mark that never moved for it, so the reader has to consult
-   * {@link recallAheadSeen} there too or hand it over a second time. That crossing is the one part of
-   * this mechanism that cannot be staged by choosing timestamps, so its cell waits for real time
-   * rather than reasoning about it.
-   */
+  /** Does this recall item claim a time this session has not reached? See {@link RecallWalk.isAhead}. */
   recallAhead(item: { ts: number }): boolean {
-    return this.inboxState.recallAhead(item);
+    return this.inboxState.recall.isAhead(item);
   }
 
   /** Has this future-stamped recall item already been handed over in this session? */
   recallAheadSeen(id: string): boolean {
-    return this.inboxState.recallAheadSeen(id);
+    return this.inboxState.recall.aheadSeen(id);
   }
 
-  /**
-   * How many more future-stamped recall items this session will take responsibility for.
-   *
-   * Exactness costs memory, and that memory is what a flood of forged stamps would grow, so it is
-   * bounded. A caller must not hand over what it cannot record, or it will hand it over again on
-   * every call forever; past this bound it has to say so instead. Note where the cost lands: an item
-   * at or behind the clock never enters this set, so a peer that spends the whole bound spends it on
-   * ITS OWN messages and cannot use it to silence anyone else's.
-   */
+  /** How many more future-stamped recall items this session will take responsibility for. See
+   *  {@link RecallWalk.aheadRoom}. */
   recallAheadRoom(): number {
-    return this.inboxState.recallAheadRoom();
+    return this.inboxState.recall.aheadRoom();
   }
 
   /** Record that a future-stamped recall item was actually handed to the caller. */
   noteRecalledAhead(id: string): void {
-    return this.inboxState.noteRecalledAhead(id);
+    this.inboxState.recall.noteAhead(id);
   }
 
   /** Buffered receive-time lane for one delivery, addressed by its receive key. Undefined means it
@@ -1276,6 +1240,11 @@ export class MeshAgent extends EventEmitter {
     return this.logicPort.read.joinedChannels();
   }
 
+  /** The channel access and its currency on this agent's own connection. */
+  channelAccess(): ReturnType<CotalEndpoint["channelAccess"]> {
+    return this.logicPort.read.channelAccess();
+  }
+
   // ---- internals -----------------------------------------------------------
 
   /** The connectedness gate every mesh op goes through. Waits out the initial connect window
@@ -1297,27 +1266,22 @@ export class MeshAgent extends EventEmitter {
     if (!(await this.awaitConnection(timeoutMs))) throw new Error(this.notConnectedMessage());
   }
 
+  /** The channel rights a post, a join or a spawn is checked against. A static session has them only from
+   *  the connection the broker accepted, so once that one ends or its credential expires they are not known,
+   *  which is no refusal: the call waits for the next bind, and otherwise fails as not connected. */
+  async settledChannelAccess(): Promise<ReturnType<CotalEndpoint["channelAccess"]>> {
+    do {
+      await this.whenConnected();
+      if (!(await awaitEdge(this, "transport", () => !this.channelAccess().ended, CONNECT_GRACE_MS))) throw new Error(this.notConnectedMessage());
+    } while (!this._connected); // a rebuild raises the transport before its bind ends
+    return this.channelAccess();
+  }
+
   /** Resolves true on the endpoint's real post-bind connection signal, false if the window closes
    *  first. Listens on the ENDPOINT because its (re)binds are the single source of truth (see the
-   *  constructor), and re-checks after binding the listener so a connection that lands between the
-   *  guard above and the subscription cannot be missed. */
+   *  constructor). */
   private awaitConnection(timeoutMs: number): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-      const finish = (ok: boolean): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.ep.off("connection", onConnection);
-        resolve(ok);
-      };
-      const onConnection = (e: { connected: boolean }): void => {
-        if (e.connected) finish(true);
-      };
-      const timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
-      this.ep.on("connection", onConnection);
-      if (this._connected) finish(true); // closes the check→listen race
-    });
+    return awaitEdge(this.ep, "connection", (e) => e?.connected ?? this._connected, timeoutMs);
   }
 
   /** `cotal up` starts a broker on THIS machine, so it is only advice when the configured one is
@@ -1370,6 +1334,7 @@ export class MeshAgent extends EventEmitter {
     listManagerEndpoints: (input, instance) => this.managerCalls.listManagerEndpoints(input, instance),
     managerInvoke: (...args) => this.managerInvoke(...args),
     requireConnected: (...args) => this.requireConnected(...args),
+    settledChannelAccess: () => this.settledChannelAccess(),
     send: (...args) => this.send(...args),
   });
 
@@ -1408,6 +1373,7 @@ export class MeshAgent extends EventEmitter {
     inboxState: () => this.inboxState,
     joinedChannels: (...args) => this.joinedChannels(...args),
     requireConnected: (...args) => this.requireConnected(...args),
+    settledChannelAccess: () => this.settledChannelAccess(),
   });
 
   channelBriefing(): string | undefined { return this.channels.channelBriefing(); }
@@ -1438,6 +1404,7 @@ export class MeshAgent extends EventEmitter {
     id: () => this.id,
     readRoster: (...args) => this.readRoster(...args),
     requireConnected: (...args) => this.requireConnected(...args),
+    settledChannelAccess: () => this.settledChannelAccess(),
     roleHolders: (...args) => this.roleHolders(...args),
     unanswered: () => this.unanswered,
   });
@@ -1458,7 +1425,7 @@ export class MeshAgent extends EventEmitter {
   async anycastStatus(seq: number): Promise<AnycastStatus> { return this.messaging.anycastStatus(seq); }
   async cancelAnycast(seq: number): Promise<AnycastStatus> { return this.messaging.cancelAnycast(seq); }
   resolvePeer(target: string): Presence | undefined { return this.messaging.resolvePeer(target); }
-  dm(target: string, text: string, opts: { replyTo?: string } = {}) { return this.messaging.dm(target, text, opts); }
+  dm(target: string, text: string, opts: DmOptions = {}) { return this.messaging.dm(target, text, opts); }
 
   /** Run turns: the native lease, the turn relay and pull, surfacing, once claims and yields. Every dependency reads through at its use. */
   private readonly turns = new AgentTurns({
@@ -1492,7 +1459,7 @@ export class MeshAgent extends EventEmitter {
   async participateInTurns(): Promise<NativeTurnParticipationLease> { return this.turns.participateInTurns(); }
   nativeTurnParticipationExpiresAt(): number | undefined { return this.turns.nativeTurnParticipationExpiresAt(); }
   activeTurnCount(): number { return this.turns.activeTurnCount(); }
-  /** Why a quiesce must be refused right now: a held workflow turn or a turn pull in flight. */
+  /** Why a quiesce must be refused right now: a held workflow turn, a turn pull or an owner's change in flight. */
   quiesceTurnRefusalReason(): string | undefined { return this.turns.quiesceRefusalReason(); }
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
@@ -1528,5 +1495,6 @@ export class MeshAgent extends EventEmitter {
   async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> { return this.presence.setCardMeta(changes); }
   noteActivity(at?: number): void { return this.presence.noteActivity(at); }
   async setModel(model: string, variant?: string, provider?: string): Promise<void> { return this.presence.setModel(model, variant, provider); }
+  async showModelSwitch(model: string, variant?: string): Promise<void> { return this.presence.switchModel(model, variant); }
   async setCwd(cwd: string): Promise<void> { return this.presence.setCwd(cwd); }
 }

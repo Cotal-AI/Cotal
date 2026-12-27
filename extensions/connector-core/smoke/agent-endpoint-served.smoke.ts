@@ -114,6 +114,36 @@ console.log("\nthe endpoint refuses what presence does not show");
   lane.close();
 }
 
+console.log("\na change that arrives before the endpoint is ready");
+{
+  let ready!: () => void, answer!: () => void, changing: (() => boolean) | undefined;
+  type Served = { command: string; handler: (ctx: never) => Promise<unknown> }[];
+  let handlers: Served = [];
+  const fakeEp = {
+    maxPayload: 1 << 20, runtimeId: "rt-early", on() {}, off() {}, nextPromptsSeq: () => 0, setCardModel: async () => {},
+    setPromptsPresence: async () => {}, setAgentEndpointPresence: async () => {},
+    setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {}, setSentPresence: async () => {},
+    servePrincipal: (o: { handlers: Served }) => {
+      handlers = o.handlers;
+      return { ready: new Promise<void>((resolve) => { ready = resolve; }), failed: new Promise<Error>(() => {}), stop: async () => {} };
+    },
+  };
+  const held = new Promise<void>((resolve) => { answer = resolve; });
+  const d = { ...dispatcher(PI_LIKE), setModel: async (model: string | undefined) => { await held; return { model: model ?? "m" }; } };
+  const opening = openAgentEndpoint(fakeEp as never, { warn: () => {}, dispatcher: d, watchChanges: (c) => { changing = c; } });
+  for (let i = 0; i < 1_000 && handlers.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+  const before = changing?.();
+  const ctx = { request: { args: { model: "early" } }, principal: { owner: "u_a", actor: "coder" }, caller: { owner: "u_a", actor: "web" } } as never;
+  const switching = handlers.find((h) => h.command === "set-model")!.handler(ctx);
+  const during = changing?.();
+  answer();
+  await switching;
+  const after = changing?.();
+  ready();
+  await (await opening).close();
+  check("the check handed to the agent says the change is with the harness, before the endpoint is ready", before === false && during === true && after === false, { before, during, after });
+}
+
 console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
 {
   const shown: PresenceAgentEndpoint[] = [];
@@ -337,12 +367,16 @@ console.log("\nopenAgentEndpoint and the settings lane (R10 cold read)");
     options: async () => ({ supported: true as const, options: [{ id: "mode", name: label, type: "boolean" as const, applies: "now" as const, value: true }] }),
     unsupported: () => cause,
   });
-  const first = await openAgentEndpoint(ep as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), options: settings("First connector"), watch: (f: () => void) => void watchers.push(f) } });
+  let changing: (() => boolean) | undefined;
+  const watchChanges = (check: () => boolean): void => { changing = check; };
+  const first = await openAgentEndpoint(ep as never, { warn: () => {}, watchChanges, dispatcher: { ...dispatcher(PI_LIKE), options: settings("First connector"), watch: (f: () => void) => void watchers.push(f) } });
+  const handed = changing;
   let refused = false;
-  try { await openAgentEndpoint(ep as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), options: settings("Duplicate connector") } }); } catch { refused = true; }
+  try { await openAgentEndpoint(ep as never, { warn: () => {}, watchChanges, dispatcher: { ...dispatcher(PI_LIKE), options: settings("Duplicate connector") } }); } catch { refused = true; }
   const read = await call("options");
   const name = read.ok ? (read.data as { options: { name: string }[] }).options[0]?.name : undefined;
   check("R10-1 a second serve on the endpoint is refused and the first serve still reads its own connector", refused && name === "First connector", { refused, read });
+  check("R10-1 ...and the first serve's check for an owner's change stays the one the agent asks", handed !== undefined && changing === handed);
   check("R10-4 a seat that starts serving options shows the cursor", cursors.at(-1) !== undefined && shownFlags.at(-1)?.options === true, { cursor: cursors.at(-1), flags: shownFlags.at(-1) });
   cause = "adapter paused";
   for (const w of watchers) w();

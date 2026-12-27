@@ -30,6 +30,8 @@ const quoted = (text: string | undefined): string[] => [...(text ?? "").matchAll
 const MINT_CREDS_NON_LITERAL: readonly string[] = [
   // The generic mint command: the person's --profile, held to agent, observer or admin by validateCredentialMintArguments (behaviour cell).
   "implementations/cli/src/commands/mint.ts :: profile",
+  // issueProvisionedMint, the --provision half of the same command: its one caller passes that same --profile.
+  "implementations/cli/src/commands/mint.ts :: args.profile",
   // doctor auth --fix: the profile column of REMINTABLE_DAEMON_CREDS (delivery and membership-rw).
   "implementations/cli/src/commands/doctor.ts :: entry.profile",
   // The same table, read by the renewal owner.
@@ -71,7 +73,7 @@ const PUBLIC_JWT_NON_LITERAL: readonly string[] = ["implementations/auth/src/ser
 /** The non-literal profile arguments of permissionsFor in shipped source. */
 const PERMISSIONS_FOR_NON_LITERAL: readonly string[] = [
   // The callout's injected hook (a validated token, not a profile name): it reads the token's own view.
-  "implementations/auth/src/callout.ts :: validated",
+  "implementations/auth/src/callout.ts :: token",
   // calloutPermissions: the bearer's view, a closed enum (USER_TOKEN_VIEWS, read at run time below).
   "implementations/auth/src/permissions.ts :: t.act.view",
 ];
@@ -180,7 +182,8 @@ function seeMintCells(cell: CellFn, sources: readonly Parsed[]): void {
   const authority = "implementations/auth/src/callout-authority.ts";
   const sites = (name: string, index: number) => argumentsAt(sources, name, index);
   // The other signers are authority clients, bootstrap/observer material, the dedicated
-  // native service signer, and renewal of the callout account's own service and sentinel.
+  // native service signer, renewal of the callout account's own service and sentinel, and the reader of
+  // the request account, a user of another account that reads one endpoint's requests and publishes nothing.
   const signers = listDiff(collectCalls(sources, "encodeUser", 0, 3).map(siteLabel), [
     "encodeUser @ implementations/auth/src/authority-client.ts :: opts.label",
     'encodeUser @ implementations/auth/src/callout.ts :: "callout"',
@@ -188,6 +191,7 @@ function seeMintCells(cell: CellFn, sources: readonly Parsed[]): void {
     "encodeUser @ implementations/auth/src/callout.ts :: name",
     'encodeUser @ implementations/auth/src/service-caller-payload-bootstrap.ts :: "service-caller-payload-observer"',
     "encodeUser @ implementations/auth/src/store.ts :: name",
+    'encodeUser @ packages/core/src/request-account.ts :: "request-reader"',
     ...["profile", "profile", "identity.name", '"membership-observer"', '"account-census"', '"claims-updater"', '"connection-evictor"']
       .map(label => `encodeUser @ ${jwt} :: ${label}`),
   ]);
@@ -201,7 +205,7 @@ function seeMintCells(cell: CellFn, sources: readonly Parsed[]): void {
   const calloutListings = sites("issueListing", 0).filter(site => site.startsWith(`${callout} :: `));
   const dormantInputs = activation?.getText() === '"not-activated"' &&
     sites("mintPermissionsFor", 3).filter(site => site.startsWith(`${jwt} :: `)).every(site => site.endsWith('seeActivation: "not-activated" }')) &&
-    calloutListings.length === 3 && calloutListings.every(site => /, seeActivation(?:: "not-activated")?, mint:/.test(site));
+    calloutListings.length === 4 && calloutListings.every(site => /, seeActivation(?:: "not-activated")?, (?:defer: [^,]+, )?mint:/.test(site));
   const analytical = listDiff(collectCalls(sources, "permissionsFor", 0, 3)
     .filter(s => s.literal === "agent" || s.literal === "deployer").map(siteLabel), [
     'permissionsFor @ packages/core/src/grant-bound.ts :: "agent"',
@@ -210,7 +214,7 @@ function seeMintCells(cell: CellFn, sources: readonly Parsed[]): void {
   ]);
   const listing = listDiff(collectCalls(sources, "prepareListing", 0, 1).map(s => `${s.file} :: ${s.keys.join(",")}`), [
     `${jwt} :: space,owner,actor,uid,connId,horizon,sources,expiresAt,seeActivation`,
-    `${authority} :: space,owner,actor,uid,connId,horizon,sources,expiresAt,seeActivation,...(beforeRelease ? { beforeRelease } : {})`,
+    `${authority} :: space,owner,actor,uid,connId,horizon,sources,expiresAt,seeActivation,beforeRelease`,
   ]);
   const productionActivation = sources.filter(({ sf }) => /\bseeActivation(?:\s*:\s*SeeActivation\s*=|\s*:)\s*["']activated["']/.test(sf.text)).map(p => p.file);
   cell("static and callout mints pass explicit dormant see inputs through to the permission and listing builders",

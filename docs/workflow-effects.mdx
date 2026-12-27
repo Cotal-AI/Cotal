@@ -260,10 +260,12 @@ For every effect kind, the host reads the run's journal before it hands the effe
 and reads it again after the handler records a binding, to check that the binding landed. A
 NATS client timeout on either read is retried the same way: with bounded backoff, six unanswered
 attempts fail the step with L4026, six attempts affected by measured host starvation fail it with
-L4025, and the two counters are separate. Other errors from that read are not retried. The fetch
-that reads the journal's records ends with a client timeout 20 seconds after it starts, which is the
-broker's 15 second expiry plus 5 seconds, so a broker link that drops during the fetch is reported
-after at most that time. The other requests in the read keep their 5 second client timeout. A step
+L4025, and the two counters are separate. Other errors from that read are not retried. The read
+of the journal's records waits up to 20 seconds for each new record. After that it asks the broker what it
+has delivered, which can take 5 seconds more, and ends. If at least one record arrived and none is
+outstanding, the error says that records are missing, and names the first one where it can tell.
+Otherwise the read ends with a client timeout, or as incomplete when the journal is known to have a hole.
+The other requests in the read keep their 5 second client timeout. A step
 that fails on the read after its binding fails with the work already submitted, so a spawn that fails
 this way can leave its seat up.
 

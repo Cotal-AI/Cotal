@@ -12,7 +12,7 @@ import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, i
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
-import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
+import { installedDaemonIdentity, linuxMissingProgram, nativeDaemonPresence, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachineConnectionVersion, waitForHostedGeneration, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { whileWorkerSwitches } from "./update-switch-wait.js";
@@ -125,6 +125,14 @@ function hasNoWindowsUpdateDaemon(): boolean {
       encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5_000, windowsHide: true,
     }) === "absent";
   } catch { return false; } // Ambiguous lifetime evidence still requires authenticated continuity.
+}
+
+/** Whether the daemon did not answer because no service is set up: nothing listens at its address, and no service is found, on a Mac by
+ *  the setup check, which takes no lock, and on Windows by its receipt and lifetime lock. Any doubt answers false. */
+function noServiceSetUp(error: unknown): boolean {
+  if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") return false;
+  if (process.platform === "win32") return hasNoWindowsUpdateDaemon();
+  try { return process.platform === "darwin" && nativeDaemonPresence(daemonPaths(), undefined, true) === "absent"; } catch { return false; }
 }
 
 /** Retry only status. A disappearing socket after an interruption is not proof of absence. */
@@ -666,7 +674,7 @@ const composed: Command = { ...command, async run(args) {
       try {
         const answer = await queryDaemon({ paths: daemonPaths(), timeoutMs: 5_000 });
         return answer.ok ? answer.result.version : undefined;
-      } catch { return undefined; }
+      } catch (error) { return noServiceSetUp(error) ? null : undefined; }
     },
     finishDeferredActivation(version: string) {
       const entry = logicalExecutionEntry();

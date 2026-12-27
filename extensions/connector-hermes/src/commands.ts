@@ -66,10 +66,13 @@ export function hermesCommands(bridge: () => BridgeServer | undefined, opts: { m
       }
       await live().submitTurn(args ? `/${name} ${args}` : `/${name}`);
     },
+    prepare: () => live().beforeTurn(),
     images: true,
     turn: ({ text, images }) => live().submitTurn(text, images),
     async interrupt(): Promise<InterruptOutput["state"]> {
-      const { state } = await live().ask("interrupt");
+      const gateway = live();
+      if (gateway.quiet) return "idle";
+      const { state } = await gateway.ask("interrupt");
       if (state !== "interrupted" && state !== "idle") throw new Error(`the gateway answered an unknown interrupt state: ${JSON.stringify(state)}`);
       return state;
     },

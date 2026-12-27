@@ -148,10 +148,18 @@ try {
   assert.equal(subscriptions, 1, "authenticated gateway subscription marks readiness");
   assert.equal((incoming.msg as { id?: string }).id, "dm", "older quiet ambient must not block or join automatic Hermes delivery");
 
+  client.write(JSON.stringify({ t: "tool", id: "peek", name: "cotal_inbox", args: { peek: true } }) + "\n");
+  const peeked = await waitFrame((frame) => frame.t === "tool_result" && frame.id === "peek");
+  assert.match(String(peeked.text), /quiet body[\s\S]*dm body|dm body[\s\S]*quiet body/, "a peek must show the queued automatic message too");
+  assert.deepEqual(agent.items.map((item) => item.id), ["quiet", "dm"], "a peek must clear nothing");
+
   client.write(JSON.stringify({ t: "tool", id: "pull", name: "cotal_inbox", args: {} }) + "\n");
   const tool = await waitFrame((frame) => frame.t === "tool_result" && frame.id === "pull");
   assert.match(String(tool.text), /quiet body/, "cotal_inbox must destructively surface quiet ambient");
   assert.deepEqual(agent.items.map((item) => item.id), ["dm"], "the pull must leave connector-managed automatic traffic untouched");
+
+  client.write(JSON.stringify({ t: "tool", id: "queued", name: "cotal_inbox", args: {} }) + "\n");
+  assert.match(String((await waitFrame((frame) => frame.t === "tool_result" && frame.id === "queued")).text), /1 connector-managed automatic message is still queued; peek to read it now/, "an empty pull must name the queued message and the peek that this host offers");
 
   client.write(JSON.stringify({ t: "delivered", recvKey: "dm" }) + "\n");
   for (let i = 0; i < 50 && agent.items.length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -164,7 +172,7 @@ try {
   assert.equal(bridge.answerPrompt({ t: "clarify_answer", id: "q1", response: "soon" }), true, "an answer goes to the subscribed adapter");
   assert.deepEqual(await waitFrame((frame) => frame.t === "clarify_answer"), { t: "clarify_answer", id: "q1", response: "soon" }, "the adapter must get the owner's answer as sent");
   client.destroy();
-  console.log("✓ hermes quiet bridge: pull-only traffic is isolated from automatic delivery");
+  console.log("✓ hermes quiet bridge: pull-only traffic is isolated from automatic delivery, and a peek shows both");
   console.log("✓ hermes bridge: clarify frames reach the question handler and its answers reach the adapter");
 } finally {
   bridge.close();

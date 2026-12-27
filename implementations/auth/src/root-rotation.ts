@@ -94,7 +94,7 @@ async function revokeBeforeCas(reg: LifecycleRegistry, lifecycleUid: string, fro
 }
 
 /** After the head moved: the replacement's own row must still read active, or nothing is released. Every active
- *  root row staged before it is then stale (its reissue read an older head and can no longer win) and is revoked. A
+ *  root row staged before it is then stale (its reissue read an older head and cannot win) and is revoked. A
  *  row staged after it may belong to a later reissue and is left alone. */
 async function revokeOlderRoots(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<void> {
   const key = credRowKey(lifecycleUid, credentialId);
@@ -191,7 +191,7 @@ export async function completeRootRenewalCleanup(reg: LifecycleRegistry, lifecyc
   await revokeOlderRoots(reg, lifecycleUid, credentialId);
 }
 
-/** Close one staged renewal candidate that can no longer win its pinned head revision. */
+/** Close one staged renewal candidate that cannot win its pinned head revision. */
 export async function closeRootRenewalCandidate(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<void> {
   await revokeAndVerify(reg, lifecycleUid, [credRowKey(lifecycleUid, credentialId)]);
 }

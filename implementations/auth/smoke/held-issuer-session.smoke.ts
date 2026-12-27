@@ -25,7 +25,7 @@ import { Kvm } from "@nats-io/kv";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
   acceptedBucket, acceptedReadGrant, connectionAcceptedToken, connzRequestSubject, issuedBucket, issuedUserCaller, MEMBERSHIP_INBOX_PREFIX,
-  mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, registry, serverKickSubject, setupSpaceStreams,
+  mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, registry, serverKickSubject, setupSpaceStreams, unansweredDial,
   type AgentHandle, type Connector, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult, type RuntimeProvider,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -242,10 +242,10 @@ async function storeKeys(acct: HostedAuthAccount): Promise<{ evidence: Set<strin
 }
 
 const AUTH_REFUSAL = /Authorization Violation|Authentication/i;
-/** After a close nothing answers a connect, so it ends on the broker's refusal or on the client's own
- *  connect timeout, a nats `TimeoutError` with the message "timeout". Any other error is not accepted. */
+/** After a close nothing answers a connect, so it ends on the broker's refusal or with no answer at
+ *  all: the client's own connect timeout, or the broker's close. Any other error is not accepted. */
 const NOT_ADMITTED = (e: unknown): boolean =>
-  e instanceof Error && (AUTH_REFUSAL.test(e.message) || (e.name === "TimeoutError" && e.message === "timeout"));
+  e instanceof Error && (AUTH_REFUSAL.test(e.message) || unansweredDial(e) !== undefined);
 
 /** `n` concurrent connects. `cut` runs once, on the first evidence row the burst writes, so it lands
  *  while the burst's issuances are between their writes. Counts the connects admitted with their

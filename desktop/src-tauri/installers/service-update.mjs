@@ -53,10 +53,13 @@ let keeping = 0;
 let retaining = false;
 let skippedProcesses = [];
 let executableNames = [];
+// The programs a refusal names, so the app can tell when they have closed.
+let blocking;
+const programs = rows => rows.map(({ name, pid, birth }) => ({ kind: 'program', name, pid, birth }));
 function outcome(code, message, name = code === 0 ? 'updated' : 'refused', activeAgents = 0, service = undefined) {
   lastStep = `outcome:${code}`;
   message = message.replace(/[\r\n\x00-\x1f]/g, ' ').slice(0, 1800);
-  write(resultFile, { schema: 1, outcome: name, code, message, activeAgents, service, fromVersion: state?.oldVersion ?? null, toVersion: targetVersion, skippedProcesses: state?.skippedProcesses ?? skippedProcesses, executableNames: state?.executableNames ?? executableNames, completedAt: new Date().toISOString() });
+  write(resultFile, { schema: 1, outcome: name, code, message, activeAgents, service, blocking, fromVersion: state?.oldVersion ?? null, toVersion: targetVersion, skippedProcesses: state?.skippedProcesses ?? skippedProcesses, executableNames: state?.executableNames ?? executableNames, completedAt: new Date().toISOString() });
   writeFileSync(messageFile, `${message}\r\n`);
   process.stdout.write(`${message}\n`);
   process.exitCode = code;
@@ -182,6 +185,7 @@ function census(servicePid) {
     for (const row of rows) if (allowed.has(row.parentPid) && !allowed.has(row.pid)) { allowed.add(row.pid); changed = true; }
   } while (changed);
   const foreign = rows.filter(row => !allowed.has(row.pid));
+  if (foreign.length) blocking = programs(foreign);
   if (foreign.length) throw Object.assign(new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`), { foreign });
   // The app and its bridges are allowed to run now, but they must be gone before any file is replaced.
   // Only the app's own bridges are ever recorded for drain to end: the installation's node.exe whose
@@ -300,6 +304,7 @@ async function drain() {
     }
     if (elapsed >= DRAIN_LIMIT_MS) {
       const names = running.map(row => `${row.name} (${row.pid})`).join(', ');
+      blocking = programs(running);
       const error = new Error(`Programs from this installation were still running when setup was ready to replace its files: ${names}.`);
       error.code = 'STILL_RUNNING';
       throw error;
@@ -320,6 +325,8 @@ async function finish(rollback = false, quiet = false) {
   lastStep = rollback ? 'rollback' : 'finish';
   state = JSON.parse(readFileSync(stateFile, 'utf8'));
   if (state.schema !== 1 || state.installPath !== root || state.targetVersion !== targetVersion || !['preparing', 'copying', 'ready'].includes(state.phase)) throw new Error('The setup handover is missing, invalid or belongs to another installation. Run the installer again.');
+  // An earlier run may have got as far as `ready`. Everything is checked again, and until then nothing may start from these files.
+  if (!rollback && state.phase === 'ready') { state.phase = 'copying'; write(stateFile, state); }
   const native = task('inspect');
   if (Boolean(native.installed) !== state.installed || state.installed && native.receiptDigest !== state.receiptDigest) throw new Error('The owned installation changed during setup. No task was started.');
   const version = JSON.parse(readFileSync(join(root, 'runtime', 'package.json'), 'utf8')).version;
@@ -458,7 +465,8 @@ try {
     // A refused prepare already released its fence, and a retaining stop's hold ends with this connection.
     if (prepared && !committed && socket && !keeping) await request('managers-abort-restart');
     if (paused && !committed && state.taskEnabled) task('enable');
-    if (!committed && state?.phase === 'preparing') rmSync(stateFile, { force: true });
+    // Only the run that wrote it takes it back. For a later one that couldn't finish, the setup is still open.
+    if (mode === 'prepare' && !committed && state?.phase === 'preparing') rmSync(stateFile, { force: true });
     if (committed && mode === 'prepare') { await waitDead(); await finish(true); recovery = ' The previous service was restored.'; }
   } catch (rollback) { recovery = ` Recovery was not confirmed: ${rollback.message}. Run the installer again.`; }
   const unsupported = error.code === 'UNKNOWN_OP' ? ' This older service has no graceful stop request. After stopping its agents, run cotal daemon uninstall --yes with the old installed CLI, then run setup again.' : '';

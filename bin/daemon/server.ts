@@ -23,7 +23,7 @@ import { generationOf, holdLifetime, holdSocketEndpoint, processBirth, reclaimSo
 import { encode, parseRequest, type DaemonGenerationMeta, type DaemonResponse, type DaemonStatus, type ParsedDaemonRequest } from "./protocol.js";
 import type { LoginCoordinator } from "./login.js";
 import { createServiceConnections, type ServiceConnections } from "./service.js";
-import { homeCotalDir } from "@cotal-ai/workspace";
+import { homeCotalDir, lookBeforeHardening } from "@cotal-ai/workspace";
 import { idpTimeoutMs, withIdpSessionDir } from "@cotal-ai/auth";
 import { createDiskFullState } from "./disk-state.js";
 import type { ObserveWrite } from "./write-observation.js";
@@ -132,6 +132,7 @@ function listen(server: Server, path: string): Promise<void> {
 
 export async function serveDaemon(opts: ServeOptions): Promise<RunningDaemon> {
   assertSupportedPlatform();
+  lookBeforeHardening();
   // Refuse local IdP configuration before publishing readiness or resuming any connection.
   idpTimeoutMs();
   const uid = process.platform === "win32" ? undefined : (opts.uid ?? process.geteuid!());

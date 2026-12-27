@@ -139,6 +139,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     return l.stopTask ??= stopChildOnce(l, deadline).finally(() => { l.stopTask = undefined; });
   }
   async function stopChildOnce(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
+    l.asking?.abort();
     closeProbeSession(l);
     const child = l.child;
     if (!child) return;

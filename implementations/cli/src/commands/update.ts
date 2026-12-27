@@ -249,8 +249,9 @@ export interface UpdateRuntime {
   onOfflineVersionCheckSkipped?(): void;
   /** Set when a manual version-changing update has already waited for the installed generation. */
   generationWaited?: boolean;
-  /** The version the machine daemon runs now, or undefined when it does not answer. Read after the desktop app reports an install. */
-  desktopServiceVersion?(): Promise<string | undefined>;
+  /** The version the machine daemon runs now, null when no service is set up, or undefined when it does not answer. Read after the
+   *  desktop app reports an install. */
+  desktopServiceVersion?(): Promise<string | null | undefined>;
   /** Replaces parts of the desktop app's update host; only a test sets it. */
   desktopApp?: Partial<DesktopUpdateHost>;
   collectCompletedConnectorSets?(verifiedVersion: string): Promise<void>;

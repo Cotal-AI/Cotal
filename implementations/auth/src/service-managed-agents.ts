@@ -1,6 +1,6 @@
 /** The authority plane's managed-agent family: retained-agent validation, managed-agent enrollment and
  *  its verification, prepare-retirement, and the managed runtime check. */
-import { CotalEndpoint, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession } from "@cotal-ai/core";
+import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession } from "@cotal-ai/core";
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
@@ -228,9 +228,10 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           return { lifecycleUid, row, wrote: true };
         });
         const { lifecycleUid, row } = decided;
+        let recorded: string[];
         try {
-           await provisionManagedAgent(deps, { owner, actor: t.actor, lifecycleUid },
-             { subscribe, allowSubscribe, role: row.role, pluginChannelsEnabled: enabled });
+          recorded = await provisionManagedAgent(deps, { owner, actor: t.actor, lifecycleUid },
+            { subscribe, allowSubscribe, role: row.role, pluginChannelsEnabled: enabled, currentReads: committedReads(opts.dir, owner, t.actor, lifecycleUid) });
         } catch (e) {
           // A retried enrollment's first answer may already have reached the participant, so its
           // grant stays. A grant this call wrote gave the participant no uid, so it can never be
@@ -243,7 +244,8 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           }
           throw e;
         }
-        return { lifecycleUid, row, allowSubscribe };
+        // The answer keeps the request's own spelling unless an edit took something from it.
+        return { lifecycleUid, row, allowSubscribe: allowSubscribe.every((channel) => patternInAllow(recorded, channel, enabled)) ? allowSubscribe : recorded };
   });
   return {
     v: 1,
@@ -340,8 +342,17 @@ async function authorizeHostedParent(deps: ManagedAgentDeps, served: string | un
   }
 }
 
+/** The read list of one lifecycle's committed grant, read again on every call. An edit after the enrollment decided
+ *  reaches the read record this way, and a grant that is gone or of another lifecycle stops the provisioning. */
+const committedReads = (dir: string, owner: string, actor: string, lifecycleUid: string) => async (): Promise<readonly string[]> => {
+  const row = findManagedActor(dir, owner, actor);
+  if (row?.lifecycleUid !== lifecycleUid)
+    throw new EpEnvelopeError("conflict", `managed agent "${actor}" lost its grant at lifecycle ${lifecycleUid} while it was provisioned`);
+  return row.allowSubscribe;
+};
+
 async function provisionManagedAgent({ space, server, onConnection, issuerAuth }: ManagedAgentDeps,
-  agent: Parameters<typeof provisionAgentDurables>[1], grant: Parameters<typeof provisionAgentDurables>[2]): Promise<void> {
+  agent: Parameters<typeof provisionAgentDurables>[1], grant: Parameters<typeof provisionAgentDurables>[2]): Promise<string[]> {
   const identity = newIdentity();
   const provisioner = new CotalEndpoint({
     space,
@@ -357,7 +368,7 @@ async function provisionManagedAgent({ space, server, onConnection, issuerAuth }
   });
   await provisioner.start();
   try {
-    await provisionAgentDurables(provisioner, agent, grant);
+    return await provisionAgentDurables(provisioner, agent, grant);
   } finally {
     await provisioner.stop();
   }

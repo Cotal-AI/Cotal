@@ -6,7 +6,10 @@ import { loadAgentFile, processRuntime, type PresenceCondition } from "@cotal-ai
 import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type ShortSocketHome } from "./private-state.js";
 import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
 import { connectSteerClient } from "./steer-replies.js";
-import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
+import { watchJcodeSkills } from "./seat-skills.js";
+import { jcodeSessionCheckpoint, persistJcodeSession, readJcodeSessionTarget } from "./managed-session.js";
+import { openJcodeSession } from "./host-session.js";
+import { jcodeHostControl } from "./host-control.js";
 import { jcodeForkSource } from "./fork-source.js";
 import { forkJcodeSession, markJcodeForkBriefed, type JcodeFork } from "./session-fork.js";
 import { activeModelRoute, describeRoute, effectiveProvider } from "./route-identity.js";
@@ -18,19 +21,9 @@ import {
   JcodeConnectorError,
   JcodeModelMismatch,
   JcodeCursorStateUnreadable,
-  JcodeSessionsEnumerationFailure,
-  JcodeSessionsUnwritableFailure,
   jcodeEffortRefusal,
   writeJcodeDiagnostic,
 } from "./startup-diagnostics.js";
-import {
-  boundStoredSessionCause,
-  classifyStoredSessionPanic,
-  inspectStoredSessions,
-  isEmptyStoredSessionsDirectory,
-  storedSessionsPath,
-  unwritableStoredSessions,
-} from "./stored-sessions.js";
 import {
   MeshAgent,
   configFromEnv,
@@ -116,7 +109,8 @@ export async function runJcodeHost(): Promise<void> {
   if (!control) throw new Error("jcode connector: managed session has no control endpoint");
   const binary = process.env.COTAL_JCODE_BIN?.trim() || "jcode";
   const tuiOverride = envFlag(process.env, "COTAL_JCODE_TUI");
-  const bootPrompt = process.env.COTAL_JCODE_PROMPT?.trim();
+  const target = readJcodeSessionTarget(process.env);
+  const bootPrompt = target ? undefined : process.env.COTAL_JCODE_PROMPT?.trim();
   // A once seat records each native launch under its uid, and stops its Jcode tree before anything
   // else when it exits, so neither a stalled teardown nor its own death leaves the task running.
   const onceUid = process.env.COTAL_JCODE_ONCE === "1" ? config.lifecycleUid : undefined;
@@ -137,6 +131,7 @@ export async function runJcodeHost(): Promise<void> {
   const cwd = process.cwd();
   assertNoProjectMcpConfig(cwd);
   const home = privateAgentHome(config.space, config.name);
+  const checkpoint = jcodeSessionCheckpoint(process.env, home, config.lifecycleUid);
   installJcodeDiagnosticLog(home);
   if (config.model?.includes("/")) await checkJcodeLaunchModel(binary, config.model, noCotalEnv());
   // A lifecycle killed without its teardown leaves its Jcode server holding this seat's runtime
@@ -147,6 +142,7 @@ export async function runJcodeHost(): Promise<void> {
     if (stopped.length)
       writeJcodeDiagnostic(`[cotal-jcode] stopped ${stopped.length} Jcode process(es) left running by a previous lifecycle of this seat\n`);
   } catch (error) {
+    if (target) throw new JcodeConnectorError("session_refused", `cannot ${target.mode} Jcode session ${target.sessionId}: the seat's prior Jcode processes did not stop`, { cause: error });
     // Connector-owned text naming only PIDs. Launch anyway: Jcode's own lock refuses next, and it
     // names the runtime directory it is refusing on in the seat's private log.
     writeJcodeDiagnostic(`[cotal-jcode] ${(error as Error).message}\n`);
@@ -159,6 +155,7 @@ export async function runJcodeHost(): Promise<void> {
   // Jcode gets its home by real path: from 1.1 a shell command loads the project's saved environment
   // through JCODE_HOME and fails if any part of that path is a symlink. The alias names only sockets.
   const jcodeHome = realpathSync(home);
+  const skills = watchJcodeSkills(jcodeHome, hostState);
   /** Only after a verified stop: nothing of this lifecycle can read the seat's credential copies any
    *  more, and the next launch mirrors them afresh (#5641). The home itself stays for its resume record. */
   const removeCredentials = (): void => {
@@ -169,6 +166,8 @@ export async function runJcodeHost(): Promise<void> {
     }
   };
   const relay = relayEndpoint(config.space, config.name);
+  // The file tools run in this process and look these two up. The strip below takes them from Jcode.
+  const { COTAL_WORKSPACE_ROOT, COTAL_SEAT_CWD } = process.env;
 
   // The endpoint is the sole reader of Cotal material. Once it has parsed config/control, neither
   // Jcode itself nor the MCP child can inherit the material pointer or its broker credential; only
@@ -185,8 +184,9 @@ export async function runJcodeHost(): Promise<void> {
   let runOwnerTurn: ((turn: AgentTurn) => Promise<void>) | undefined;
   // Bound once drive exists: a model switch that released the session drives what waited for it.
   let switchReleased: (() => void) | undefined;
-  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.(), cwd) });
-  const relayServer = await startRelay(agent, config, relay);
+  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.(), cwd, () => skills?.beforeTurn()) });
+  hostState.isQuiesced = () => agent.quiesced;
+  const relayServer = await startRelay(agent, config, relay, { COTAL_WORKSPACE_ROOT, COTAL_SEAT_CWD });
   writeMcpConfig(home, relay, config);
 
   const { events, deltaStream, eventWaitStop, releaseEventFiles } = createJcodeEventPlane({ agent, config, hostState, socketHome, eventsArmed, eventsWorkspaceRoot });
@@ -218,7 +218,7 @@ export async function runJcodeHost(): Promise<void> {
   hostState.driving = false;
   hostState.hostRun = false;
   hostState.turnActive = false;
-  hostState.briefed = false;
+  hostState.briefed = target !== undefined;
   hostState.initialized = false;
   hostState.wakeQueued = false;
   // Focus mentions have no automatic inbox item. Keep their wake-only hint until a turn succeeds.
@@ -519,7 +519,7 @@ export async function runJcodeHost(): Promise<void> {
     return client;
   };
 
-  const onTuiExit = (code: number | null): void => void shutdown(code ?? 0);
+  const onTuiExit = (code: number | null): void => void shutdown(code === 0 ? 0 : 1);
   const launchTui = (): void => {
     const runtime = join(socketHome.jcodeHome, "run");
     hostState.tui = spawn(binary, ["--socket", join(runtime, "jcode.sock"), "--resume", hostState.sessionId!], {
@@ -556,10 +556,16 @@ export async function runJcodeHost(): Promise<void> {
   const shutdown = async (code = 0, signal?: "SIGINT" | "SIGTERM" | "SIGHUP"): Promise<void> => {
     if (hostState.stopping) return;
     hostState.stopping = true;
+    skills?.stop();
     // The private tree goes first for every seat, right after the TUI that would restart it. A
     // runtime stop SIGTERMs the seat and SIGKILLs it after a short grace, and the event drain or the
     // broker close can use that whole grace. What this misses, its manager's retireAfterExit finds.
     let exit = code;
+    // A signal can end the process cleanly without ending the conversation.
+    if (code === 0 && signal === undefined && !agent.quiesced) {
+      try { persistJcodeSession(checkpoint, hostState.sessionId, "quit"); }
+      catch (error) { writeJcodeDiagnostic(`[cotal-jcode] ${(error as Error).message}\n`); }
+    }
     await stopTui();
     try {
       await stopPrivateJcode({ skipClientClose: true });
@@ -726,6 +732,7 @@ export async function runJcodeHost(): Promise<void> {
     sessionBusy,
     publishInboundHealth,
     finishHostIdleTurn,
+    beforeTurn: skills && (() => skills.beforeTurn()),
   });
   runOwnerTurn = ownerTurn;
   switchReleased = () => {
@@ -755,20 +762,10 @@ export async function runJcodeHost(): Promise<void> {
     if (!automatic) return;
     hostState.wakeQueued = true;
     if (!receivedAt.has(item.recvKey)) receivedAt.set(item.recvKey, Date.now());
-    // EVERY automatic arrival gets the level-triggered server, which is what #1233 added it for:
-    // the edges that serve this queue (a steer, an idle transition, a settled turn) can all be
-    // absent forever while work is owed, and only a trigger armed by the state of the queue cannot
-    // be missed the way an edge can. It used to be armed in the `else` below, so only ambient
-    // traffic had it, and `armQueueFallback` returns at once when nothing is owed, so arming it
-    // here costs an arrival that is about to be served nothing.
-    //
-    // Measured on 2026-12-19 with the arm in the `else`: `sessionBusy()` is this host's OWN turn
-    // state, so a DM reaching a seat whose NATIVE session is busy but whose host has not started a
-    // turn reads `busy=false` and takes `drive()` below instead of the steer. `drive()` then refuses
-    // at its head guard for `initialized=false`, the startup kickoff turn opens 2ms later, and from
-    // then on nothing re-examines the item: the steer path is reached only from this handler, which
-    // has already fired. The DM waited out the whole 30s smoke bound, and 60,046ms in an earlier
-    // reading, while a message arriving after startup was steered in 50ms.
+    // Every automatic arrival gets the level-triggered fallback, a directed one included: the edges
+    // that serve this queue (a steer, an idle transition, a settled turn) can all be absent while work
+    // is owed, as when a directed message arrives before the startup turn opens. It returns at once
+    // when nothing is owed.
     armQueueFallback();
     const directed = item.kind !== "channel" || item.mentionsMe;
     if (sessionBusy()) {
@@ -796,6 +793,7 @@ export async function runJcodeHost(): Promise<void> {
     runtimeId: () => processRuntime(config.lifecycleUid).id,
   }) : undefined;
   startControl = startControlServer(agent, control, async () => ({ ok: false, error: "jcode has no lifecycle hook relay" }), {
+    ...jcodeHostControl(agent, hostState, jcodeHome, checkpoint, () => { if (hasDriveWork()) void drive(); }),
     fatalBind: true,
     onShutdown: () => void shutdownControl(),
     ...(onForkSource && { onForkSource }),
@@ -809,90 +807,18 @@ export async function runJcodeHost(): Promise<void> {
 
   try {
     hostState.client = await launchPrivateJcode();
-    // A restart must come back to the session it left. Calling createSession unconditionally forked
-    // a blank session and orphaned the real transcript, so a restarted seat reported for duty looking
-    // healthy while remembering nothing - and the TUI, spawned with --resume below, showed a human the
-    // very history the agent could not recall (#789). listSessions failing is not fatal: a seat that
-    // cannot enumerate still deserves to start, it just starts fresh and says so.
-    let prior: ResumeCandidate | undefined;
-    const sessionsPath = storedSessionsPath(socketHome.jcodeHome);
-    const stored = inspectStoredSessions(socketHome.jcodeHome);
-    let listingFailed = false;
-    if (fork) {
-      // An operator fork names its session. It is never chosen by size among the home's others,
-      // which may be left from an earlier seat of the same name.
-      prior = { session_id: fork.forkId };
-    } else if (onceUid !== undefined) {
-      // A once seat is never restarted, so it has no session of its own to come back to. A session
-      // in its home is an earlier seat's of the same name, and that seat's task is not this one.
-      writeJcodeDiagnostic(`[cotal-jcode] a once seat starts a fresh session, never an earlier seat's\n`);
-    } else if (isEmptyStoredSessionsDirectory(stored)) {
-      writeJcodeDiagnostic(
-        `[cotal-jcode] stored sessions directory is empty (${stored.path}); starting fresh without listing\n`,
-      );
-    } else {
-      // A directory the connector cannot read is not fatal by itself, but it is a fact worth
-      // naming: the harness reads and WRITES the same path, so if startup fails afterwards this
-      // is very likely why, and the operator should not have to infer it from a harness message.
-      // Carrying it further, so that a later harness death is renamed from `unknown`, is #1538:
-      // that failure lands outside any guard this connector owns and main behaves identically.
-      if (stored.kind === "unreadable")
-        writeJcodeDiagnostic(
-          `[cotal-jcode] stored sessions directory could not be read (${stored.path}: ${stored.code}); asking the harness anyway\n`,
-        );
-      try {
-        prior = chooseSessionToResume(await hostState.client.listSessions(), cwd);
-      } catch (error) {
-        listingFailed = true;
-        const panic =
-          classifyStoredSessionPanic(bridgeStderr) ??
-          classifyStoredSessionPanic(String((error as Error).message ?? ""));
-        const cause = boundStoredSessionCause(panic ?? (error as Error).message);
-        writeJcodeDiagnostic(
-          `[cotal-jcode] could not list prior sessions at ${sessionsPath}: ${cause}; starting fresh on a new harness\n`,
-        );
+    const { session, resumed } = await openJcodeSession({
+      client: hostState.client, home: socketHome.jcodeHome, cwd, target, fork, resumeSource, once: onceUid !== undefined,
+      bridgeStderr: () => bridgeStderr,
+      replaceClient: async () => {
         await stopPrivateJcode();
         hostState.client = await launchPrivateJcode();
-      }
-    }
-    // The harness accepts create_session on a sessions/ it cannot write and dies only while
-    // persisting the session during the first turn, outside every guard this connector owns, so
-    // the seat renders as `startup failed (unknown)` (#1538). Ask the kernel what the harness
-    // will need, not what a readdir reports: a readable-but-unwritable directory is the same
-    // defect as an unreadable one. A missing directory is a first launch and stays untouched;
-    // permissions are never repaired or widened here — the refusal names them for the operator.
-    const unwritable = unwritableStoredSessions(stored);
-    if (unwritable) throw new JcodeSessionsUnwritableFailure(unwritable.path, unwritable.code);
-    let session;
-    try {
-      if (prior) {
-        session = await hostState.client.attachSession(prior.session_id);
-        writeJcodeDiagnostic(
-          fork
-            ? `[cotal-jcode] ${fork.created ? "forked" : "continued its fork of"} session ${resumeSource}${fork.title ? ` ${JSON.stringify(fork.title)}` : ""} (transcript sha256:${fork.transcriptSha256}) as ${prior.session_id}\n`
-            : `[cotal-jcode] resumed session ${prior.session_id} (${prior.transcript_bytes} bytes of transcript)\n`,
-        );
-      } else {
-        session = await hostState.client.createSession(cwd);
-        writeJcodeDiagnostic(`[cotal-jcode] started a fresh session (no resumable prior session in this home)\n`);
-      }
-    } catch (error) {
-      // The seat could not get a session, and the stored-sessions path is the known suspect:
-      // listing died on it. Name that path and the bounded cause; `unknown` is what sent
-      // operators to rename the seat (#1293).
-      if (!listingFailed) throw error;
-      const panic =
-        classifyStoredSessionPanic(bridgeStderr) ??
-        classifyStoredSessionPanic(String((error as Error).message ?? ""));
-      throw new JcodeSessionsEnumerationFailure(
-        sessionsPath,
-        boundStoredSessionCause(panic ?? `${(error as Error).message ?? ""}\n${bridgeStderr}`),
-      );
-    }
-    // A fork carries the source's history but not this seat's briefing until a launch has sent it.
-    // That is tracked on its own, because a first launch can fork and then fail before briefing.
-    const resumed = prior !== undefined && (fork ? fork.briefed : true);
+        return hostState.client;
+      },
+    });
+    if (hostState.stopping) return;
     hostState.sessionId = session.session_id;
+    persistJcodeSession(checkpoint, hostState.sessionId, "running");
     agent.setContextId(hostState.sessionId);
     if (events) {
       hostState.eventJournal = jcodeJournalPath(socketHome.jcodeHome, hostState.sessionId);
@@ -1029,6 +955,7 @@ export async function runJcodeHost(): Promise<void> {
       return turn;
     };
     const proveReadiness = async (): Promise<void> => {
+      if (skills) await skills.settle();
       // Prove on the orientation call itself; do not wait for this turn to end (#1440).
       const firstTurn = runReadinessTurn();
       await Promise.race([orientationObserved, firstTurn]);
@@ -1105,6 +1032,7 @@ export async function runJcodeHost(): Promise<void> {
     // proof turn must look idle, or the first mesh DM never drives.
     watchClient(hostState.client);
     hostState.turnActive = readinessTurnOpen;
+    skills?.start();
     await agent.start();
     // A readiness proof may join on tool_done while its native turn is still open. Binding there
     // would publish the pre-join orientation tool records and merge the next requested turn into the
@@ -1132,7 +1060,7 @@ export async function runJcodeHost(): Promise<void> {
       } catch (notice) {
         writeJcodeDiagnostic(`[cotal-jcode] post-join notice not delivered: ${(notice as Error).message}\n`);
       }
-    } else {
+    } else if (!target) {
       // No spawn prompt means nothing else schedules a turn after join: a persona that subscribes
       // to nothing would otherwise sit on this notice as an unread append forever, never woken
       // except by a directed mesh message (#1199). Route it through the same pendingKickoff/
@@ -1152,6 +1080,7 @@ export async function runJcodeHost(): Promise<void> {
     // this drain, or the replacement never observes it (#1440 / #910).
     if (hasDriveWork()) await drive();
   } catch (error) {
+    skills?.stop();
     // A shutdown requested mid-startup closes the client and rejects whatever startup step was in
     // flight. That is the shutdown completing, not a startup failure: let its teardown own the
     // process exit code instead of racing it to process.exit with a failure report.

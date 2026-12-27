@@ -14,8 +14,8 @@
  * forwards the effect seam over a MessagePort (`bridge.ts`): every `EffectHandler` member except
  * `now()` is async, and the journal's durable half (`JournalStore.append`) is a Promise the
  * journal awaits before any effect fires, so both survive a port hop with the awaits lining up
- * exactly as they line up over a PubAck. What is genuinely synchronous is `now()` and the stop
- * flag, and both go over shared memory.
+ * exactly as they line up over a PubAck. What is genuinely synchronous is `now()`, the
+ * host's `beforeEffect` policy and the stop flag, and they go over shared memory.
  *
  * CANCELLATION IS THE ONE EXCEPTION, and it is why there is a SharedArrayBuffer here. `shouldStop`
  * is read synchronously, between effects, so it cannot be a message either. The host writes a reason
@@ -32,7 +32,8 @@ import { MessageChannel, Worker, type MessagePort } from "node:worker_threads";
 import type { EffectHandler } from "../effects.js";
 import type { JournalEntry, JournalStore } from "./../journal.js";
 import type { RunPins, EffectCeilings } from "../pins.js";
-import { serviceBridge } from "./bridge.js";
+import type { RunOptions } from "../interpret.js";
+import { serviceBridge, type BridgeHost, type RefusedAppend } from "./bridge.js";
 import type { InspectionSnapshot } from "./inspection.js";
 import { PACKAGE_VERSION as hostPackageVersion } from "./package-version.js";
 
@@ -120,8 +121,9 @@ export type WorkerFailure =
   // `kind` is what failure handling branches on; `detail` is a recorded value, fenced at its throw site.
   | { readonly class: "effect"; readonly code: string; readonly kind: string; readonly detail?: Readonly<Record<string, unknown>> }
   | { readonly class: "too-large"; readonly stepKey: string; readonly bytes: number; readonly bound: number }
-  // L5010: the host rebuilds it from the append it witnessed, so nothing else crosses.
-  | { readonly class: "rejected" }
+  // L5010: the host rebuilds it from the append it saw refused, which `WorkerRun.refused` answers by this number.
+  // A run without a bridge has none.
+  | { readonly class: "rejected"; readonly append?: number }
   // The language code where there is one (`L4013`, `L5011`), so a caller can branch as it always has.
   | { readonly class: "error"; readonly code?: string };
 
@@ -139,6 +141,8 @@ export interface WorkerRun {
   stop(reason: string): void;
   /** Cancel the root, including effects already parked on the bridge. First reason wins. */
   cancel(reason: string): void;
+  /** The entry and the store's own error of a refused append of a bridged run. */
+  refused(append: number): RefusedAppend | undefined;
 }
 
 /** The host-to-worker control rail is separate from the effect bridge and stop buffer. */
@@ -201,7 +205,11 @@ export interface WorkerRunOptions {
    * The live seam a `"bridged"` request runs against: the host's handler and its durable store.
    * Required exactly when the request says `"bridged"`; see {@link WorkerRunRequest.handler}.
    */
-  readonly bridge?: { readonly handler: EffectHandler; readonly store: JournalStore };
+  readonly bridge?: {
+    readonly handler: EffectHandler;
+    readonly store: JournalStore;
+    readonly beforeEffect?: RunOptions["beforeEffect"];
+  };
 }
 
 /**
@@ -229,15 +237,15 @@ export function runInWorker(request: WorkerRunRequest, options: WorkerRunOptions
     );
   }
   const stop = new SharedArrayBuffer(STOP_HEADER + STOP_CAPACITY);
-  let host: { readonly clock: SharedArrayBuffer; close(): void } | undefined;
-  let bridge: { port: MessagePort; clock: SharedArrayBuffer } | undefined;
+  let host: BridgeHost | undefined;
+  let bridge: { port: MessagePort; clock: SharedArrayBuffer; beforeEffect: boolean } | undefined;
   // Assigned when the run's answer is set up below; the bridge hears only the thread, which does
   // not exist yet, so no disagreement can arrive before the assignment.
   let disagree: (e: Error) => void = () => {};
   if (options.bridge !== undefined) {
     const channel = new MessageChannel();
     host = serviceBridge(channel.port1, options.bridge, (e) => disagree(e));
-    bridge = { port: channel.port2, clock: host.clock };
+    bridge = { port: channel.port2, clock: host.clock, beforeEffect: options.bridge.beforeEffect !== undefined };
   }
   // Two literal spellings rather than one spread, so the crossing audit in the engine suite reads
   // exactly what the thread is handed in each route off this source.
@@ -301,6 +309,7 @@ export function runInWorker(request: WorkerRunRequest, options: WorkerRunOptions
   return {
     done,
     stop: (reason) => publishStop(stop, reason),
+    refused: (append) => host?.refused(append),
     cancel: (reason) => {
       if (cancellationReason !== undefined) return;
       cancellationReason = reason;

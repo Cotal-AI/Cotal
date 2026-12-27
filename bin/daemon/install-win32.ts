@@ -16,9 +16,9 @@
  * daemon's own state directory, as UTF-16 with a byte order mark, and records the digest of. The
  * task name carries the user's SID, so two users of one machine never collide. `uninstall` acts
  * only while that file is unchanged and the task registered under its name still runs that file's
- * exact command and arguments. That read uses `Get-ScheduledTask` through a fixed PowerShell script
- * that takes the task name from its environment, because `schtasks /Query /XML` does not reliably
- * state the encoding of what it prints.
+ * exact command and arguments. That read asks the Task Scheduler's own scripting interface through a
+ * fixed PowerShell script that takes the task name from its environment, because `schtasks /Query /XML`
+ * does not reliably state the encoding of what it prints.
  *
  * The desktop package uses its GUI-subsystem launcher to keep Node hidden. An unpackaged CLI
  * uses Node directly and can show a console window. The headless
@@ -34,6 +34,7 @@ import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local
 import { xmlText } from "./install-xml.js";
 import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
+import { leftoverChanged, removing } from "./install-native-run.js";
 import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
@@ -129,26 +130,25 @@ interface RegisteredTask {
   readonly runLevel?: number;
 }
 
-/** Fixed: the task name arrives only through `COTAL_DAEMON_TASK`, never as script text. It lists
- *  every task and filters, because a filtered `Get-ScheduledTask` that matches nothing is an error
- *  rather than an empty answer. */
+/** Fixed: the task name arrives only through `COTAL_DAEMON_TASK`, never as script text. It asks for that one task instead of
+ *  `Get-ScheduledTask`, whose module alone takes seconds the first time and which reads every task on the computer. Only "file not
+ *  found" is an absent task; any other failure is no answer. Task names ignore case, so a task in another case is this one too. */
 const READ_TASK = [
-  windowsPowerShellModules("Utility", "Management", "ScheduledTasks"),
+  windowsPowerShellModules("Utility"),
   "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
-  "$task = @(Get-ScheduledTask | Where-Object { $_.TaskPath -ceq '\\' -and $_.TaskName -ceq $env:COTAL_DAEMON_TASK })",
-  "if ($task.Count -eq 0) { '{\"present\":false}'; exit 0 }",
-  "$actions = @($task[0].Actions)",
-  "$principal = $task[0].Principal",
+  "$scheduler = New-Object -ComObject 'Schedule.Service'",
+  "$scheduler.Connect()",
+  "$root = $scheduler.GetFolder('\\')",
+  "try { $task = $root.GetTask($env:COTAL_DAEMON_TASK) } catch { $failure = $_.Exception; while ($failure.InnerException) { $failure = $failure.InnerException }; if ($failure.HResult -ne -2147024894) { throw }; '{\"present\":false}'; exit 0 }",
+  "$definition = $task.Definition",
+  "$action = $definition.Actions.Item(1)",
+  "$principal = $definition.Principal",
   "$principalSid = [string]$principal.UserId",
   "if ($principalSid -notmatch '^S-1-') { $principalSid = ([System.Security.Principal.NTAccount]::new($principalSid)).Translate([System.Security.Principal.SecurityIdentifier]).Value }",
   "$enabled = $null; $instances = $null; $engines = $null",
-  "if ($env:COTAL_DAEMON_TASK_INSTANCES -eq '1') {",
-  "$scheduler = New-Object -ComObject 'Schedule.Service'",
-  "$scheduler.Connect()",
-  "$registered = $scheduler.GetFolder('\\').GetTask($env:COTAL_DAEMON_TASK)",
-  "$enabled = [bool]$registered.Enabled; $engines = @(foreach ($run in $registered.GetInstances(0)) { [int]$run.EnginePID }); $instances = [int]$engines.Count",
-  "}",
-  "ConvertTo-Json -Compress -InputObject @{ enabled = $enabled; instances = $instances; engines = $engines; present = $true; state = [string]$task[0].State; actions = $actions.Count; execute = [string]$actions[0].Execute; arguments = [string]$actions[0].Arguments; workingDirectory = [string]$actions[0].WorkingDirectory; userId = $principalSid; logonType = [int]$principal.LogonType; runLevel = [int]$principal.RunLevel }",
+  "if ($env:COTAL_DAEMON_TASK_INSTANCES -eq '1') { $enabled = [bool]$task.Enabled; $engines = @(foreach ($run in $task.GetInstances(0)) { [int]$run.EnginePID }); $instances = [int]$engines.Count }",
+  "$state = @('Unknown', 'Disabled', 'Queued', 'Ready', 'Running')[[int]$task.State]",
+  "ConvertTo-Json -Compress -InputObject @{ enabled = $enabled; instances = $instances; engines = $engines; present = $true; state = $state; actions = [int]$definition.Actions.Count; execute = [string]$action.Path; arguments = [string]$action.Arguments; workingDirectory = [string]$action.WorkingDirectory; userId = $principalSid; logonType = [int]$principal.LogonType; runLevel = [int]$principal.RunLevel }",
 ].join("\n");
 
 /** Windows refresh pauses the owned task without deleting its installation. */
@@ -290,6 +290,53 @@ function runsDefinition(task: RegisteredTask, text: string): boolean {
     && task.userId === element(text, "UserId") && task.logonType === 3 && task.runLevel === 0;
 }
 
+/** A command line split as `windowsArgument` joined it. Undefined for one it would not have written. */
+function windowsArguments(text: string): string[] | undefined {
+  const args = (text.match(/"[^"]*"|[^ \t"]+/g) ?? []).map((part) => part.startsWith('"') ? part.slice(1, -1).replace(/\\+$/, (run) => run.slice(run.length / 2)) : part);
+  try { return args.map(windowsArgument).join(" ") === text ? args : undefined; }
+  catch { return undefined; }
+}
+
+/** Whether a task runs, as this user and for this daemon home, one of the two commands `daemonServeArgv` and `renderScheduledTask`
+ *  generate, whichever copy of Cotal they name: the app's launcher, or Node with the service entry. */
+function runsCotalService(task: RegisteredTask, sid: string, daemonHome: string | undefined): boolean {
+  if (task.actions !== 1 || task.userId !== sid || task.logonType !== 3 || task.runLevel !== 0) return false;
+  const program = task.execute ?? "", args = windowsArguments(task.arguments ?? "");
+  if (!args || !win32.isAbsolute(program) || !win32.isAbsolute(task.workingDirectory ?? "")) return false;
+  const app = win32.basename(program).toLowerCase() === "cotal-desktop.exe";
+  const serve = [...(app ? ["--daemon"] : ["daemon", "serve"]), ...(daemonHome === undefined ? [] : ["--daemon-home", daemonHome])];
+  const lead = args.slice(0, -serve.length), entry = lead.at(-1) ?? "";
+  if (JSON.stringify(args.slice(lead.length)) !== JSON.stringify(serve)) return false;
+  return app ? lead.length === 0 : win32.isAbsolute(entry) && win32.basename(entry).toLowerCase() === "daemon-native.js" && lead.slice(0, -1).every((flag) => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag));
+}
+
+/** What a definition file registers, in the terms of a registered task. Undefined for one that is not Cotal's own. */
+function definedTask(text: string): RegisteredTask | undefined {
+  const users = new Set([...text.matchAll(/<UserId>([^<]*)<\/UserId>/g)].map((match) => match[1]));
+  if (users.size !== 1 || text.split("<Actions").length !== 2 || !text.includes("<RegistrationInfo><Description>Cotal machine daemon</Description></RegistrationInfo>")
+    || !/<Actions Context="Author">\s*<Exec><Command>[^<]*<\/Command><Arguments>[^<]*<\/Arguments><WorkingDirectory>[^<]*<\/WorkingDirectory><\/Exec>\s*<\/Actions>/.test(text)) return undefined;
+  return { present: true, actions: 1, execute: element(text, "Command"), arguments: element(text, "Arguments"), workingDirectory: element(text, "WorkingDirectory"), userId: element(text, "UserId"),
+    ...(element(text, "LogonType") === "InteractiveToken" ? { logonType: 3 } : {}), ...(element(text, "RunLevel") === "LeastPrivilege" ? { runLevel: 0 } : {}) };
+}
+
+interface FoundTask { readonly digest?: string; readonly task: RegisteredTask; readonly seen: string }
+
+/** What an earlier Cotal left under this task's name when no record describes it. A task or a definition that is not Cotal's own
+ *  refuses. The task goes on being registered after its folder is deleted, so its program may be gone. */
+function foundTask(unit: string, unitPath: string, sid: string, daemonHome: string | undefined, registered: () => RegisteredTask): FoundTask | undefined {
+  let file;
+  try { file = lstatSync(unitPath, { throwIfNoEntry: false }); }
+  catch { throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `${unitPath} could not be inspected; no absent task definition was inferred`); }
+  const source = file?.isFile() ? readLocalRecordSource(unitPath, SOURCE_LIMIT, true) : undefined;
+  const defined = source && source[0] === 0xff && source[1] === 0xfe ? definedTask(source.subarray(2).toString("utf16le")) : undefined;
+  if (file && !(defined && runsCotalService(defined, sid, daemonHome))) throw new CommandFailure("refused", "CONFLICT", `${unitPath} already exists and does not define Cotal's background service for this user and daemon home; it was left alone`);
+  const task = registered();
+  if (task.present && !runsCotalService(task, sid, daemonHome)) throw new CommandFailure("refused", "CONFLICT", `a task named ${unit} is already registered and does not run Cotal's background service for this user and daemon home; it was left alone`);
+  if (!source && !task.present) return undefined;
+  const digest = source && createHash("sha256").update(source).digest("hex");
+  return { ...(digest ? { digest } : {}), task, seen: JSON.stringify([digest ?? null, task.present ? [task.execute, task.arguments, task.workingDirectory] : null]) };
+}
+
 /** The definition on disk, refused unless it is the one the receipt names. */
 function recordedDefinition(receipt: UnitReceipt, sid: string): string {
   // A receipt names only the task and definition this daemon home and user derive, so it can
@@ -298,6 +345,15 @@ function recordedDefinition(receipt: UnitReceipt, sid: string): string {
   const bytes = readLocalRecordSource(receipt.unitPath, SOURCE_LIMIT, true);
   if (!bytes || createHash("sha256").update(bytes).digest("hex") !== receipt.unitSha256 || bytes[0] !== 0xff || bytes[1] !== 0xfe) throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the task definition this daemon installed; nothing was removed`);
   return bytes.subarray(2).toString("utf16le");
+}
+
+/** End a task and delete its registration. */
+function deregister(step: (args: readonly string[]) => void, unit: string, task: RegisteredTask): void {
+  if (!task.present) return;
+  // Disabled first, so its one-minute repetition cannot start it between the end and the delete.
+  step(["/Change", "/TN", unit, "/DISABLE"]);
+  if (task.state === "Running") step(["/End", "/TN", unit]);
+  step(["/Delete", "/TN", unit, "/F"]);
 }
 
 /** Change a task between the two definitions a move recorded. */
@@ -428,14 +484,11 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
       const user = sid();
       const unit = scheduledTaskName(daemonHome, user);
       const unitPath = join(paths.state, "service-task.xml");
-      let present = false;
-      try { lstatSync(unitPath); present = true; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `${unitPath} could not be inspected; no absent task definition was inferred`); }
-      if (present) throw new CommandFailure("refused", "CONFLICT", `${unitPath} already exists and no install of this daemon recorded it; it was not written over`);
-      // The first PowerShell launch can be slow. Wait for the read before publishing a definition.
-      if (registered(unit, false, 60_000).present) throw new CommandFailure("refused", "CONFLICT", `a task named ${unit} is already registered and no install of this daemon recorded it; nothing was written`);
       const { text, bytes, sha256 } = renderScheduledTask({ sid: user, argv, workingDirectory: homedir() });
-      return { mechanism: "scheduled-task", unit, unitPath, bytes, sha256, user: userInfo().username,
+      // The first PowerShell launch can be slow. Wait for the read before publishing a definition.
+      const found = foundTask(unit, unitPath, user, daemonHome, () => registered(unit, false, 60_000));
+      const same = found?.digest === sha256 && (!found.task.present || runsDefinition(found.task, text));
+      return { mechanism: "scheduled-task", unit, unitPath, bytes, sha256, ...(found ? { leftover: { same, seen: found.seen } } : {}), user: userInfo().username,
         restart: `every ${element(text, "Interval")} unless running (${element(text, "MultipleInstancesPolicy")})`, wantedBy: `logon of ${element(text, "UserId")}` };
     },
     publish(plan) {
@@ -468,14 +521,19 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
     ...personTaskControls(owned, step, enable, pending),
     ...moveTaskControls(registered, recorded, owned, step),
     remove(receipt, preserveSource = false) {
-      const task = owned(receipt);
-      if (task.present) {
-        // Disabled first, so its one-minute repetition cannot start it between the end and the delete.
-        step(["/Change", "/TN", receipt.unit, "/DISABLE"]);
-        if (task.state === "Running") step(["/End", "/TN", receipt.unit]);
-        step(["/Delete", "/TN", receipt.unit, "/F"]);
-      }
+      deregister(step, receipt.unit, owned(receipt));
       if (!preserveSource) rmSync(receipt.unitPath, { force: true });
+    },
+    removeLeftover({ unit, unitPath, leftover }, daemonHome) {
+      const find = () => foundTask(unit, unitPath, sid(), daemonHome, () => registered(unit));
+      const found = find();
+      if (!found || found.seen !== leftover?.seen) throw leftoverChanged();
+      removing(unit, unitPath, () => {
+        deregister(step, unit, found.task);
+        const rest = find();
+        if (rest?.task.present || rest && rest.digest !== found.digest) throw leftoverChanged();
+        rmSync(unitPath, { force: true });
+      });
     },
   };
 }

@@ -22,6 +22,7 @@ const LOGIC_MODULES = [
   "agent-inbox.ts",
   "agent-inbox-model.ts",
   "agent-inbox-commits.ts",
+  "recall-walk.ts",
   "agent-presence.ts",
   "agent-quiesce.ts",
   "agent-channels.ts",
@@ -54,13 +55,12 @@ const AGENT_OWNER_SIDE: Record<string, string> = {
   "await this.ep.start();": "lifecycle",
   "await this.ep.stop();": "lifecycle",
   "const presence = this._transportConnected ? this.ep.presenceWriteFailure() : undefined;": "lifecycle: connection health",
-  "const served = await openAgentEndpoint(this.ep, {": "principal serve: the agent endpoint",
+  "const served = await openAgentEndpoint(this.ep, this.agentEndpointOptions());": "principal serve: the agent endpoint",
   "const departure = this.inOrder(() => this.ep.stop({ publishOffline }), true);": "lifecycle: ordered shutdown",
   "await this.ep.stop({ publishOffline });": "lifecycle: stop even if the ordered shutdown is delayed",
   "await this.ep.reconnect();": "lifecycle",
   "this.ep.retryNow();": "lifecycle",
-  'this.ep.off("connection", onConnection);': "edge listener",
-  'this.ep.on("connection", onConnection);': "edge listener",
+  'return awaitEdge(this.ep, "connection", (e) => e?.connected ?? this._connected, timeoutMs);': "edge listener",
 };
 
 /** Source with comments removed, so a sentence that mentions a type is not a use of it. */

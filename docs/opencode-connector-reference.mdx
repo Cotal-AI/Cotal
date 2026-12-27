@@ -408,8 +408,10 @@ instead: every tool asks except question, read, glob, grep, lsp, todowrite, task
 agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. Such a
 launch refuses a `permission` launch option, which would override those rules. A persona whose
 `launchOptions` set an asking permission, such as `{permission: {bash: ask}}`, also makes OpenCode
-ask. Each ask then opens a prompt on the agent's `agent` endpoint, on 1.x and 2.x, while
-OpenCode's own dialog stays open. The first reply wins.
+ask. An ask then opens a prompt on the agent's `agent` endpoint, on 1.x and 2.x, while
+OpenCode's own dialog stays open. The first reply wins. An ask Cotal cannot turn into a
+prompt stays with OpenCode, to be answered in its dialog. A worker without a terminal viewer
+shows no dialog.
 
 - **A permission ask** offers Allow once, Allow always and Reject. Its subject is the tool call it
   gates, with the tool's name and input as the call started, so a client can show the command or
@@ -417,8 +419,9 @@ OpenCode's own dialog stays open. The first reply wins.
   patterns for the rest of the OpenCode session. On 2.x it saves an allow rule for the project. A
   note on Reject reaches the model as OpenCode's rejection message. Reject without a note sends
   `The user declined this tool call`, because OpenCode ends the turn on a rejection with no message.
-  Either way the agent can answer in the same turn. An ask whose input is too large to show leaves
-  the input out and offers only Reject.
+  Either way the agent can answer in the same turn. An ask that is too large to show leaves out the
+  input, what the call would touch or both, says how large that is, and offers only Reject. An ask
+  whose text holds half an emoji opens no prompt.
 - **A question** from OpenCode's question tool opens a form with one field per question. A
   question's listed choices are offered as a choice, and typing an answer of your own works only
   in OpenCode's dialog. Dismiss rejects the question. A 2.x form with a field the form profile has
@@ -426,7 +429,9 @@ OpenCode's own dialog stays open. The first reply wins.
 - An answer given in OpenCode's dialog closes the prompt, and the end of the turn withdraws a
   prompt nobody answered.
 
-Asks from subagent sessions under the seat's session are served too, scoped to that session.
+Asks from subagent sessions under the seat's session are served too, scoped to that session. An
+unanswered one is withdrawn when that session's turn ends or the session is deleted. So the ask of a
+subagent in the background stays open after the agent's own turn.
 
 ## Startup diagnostics
 

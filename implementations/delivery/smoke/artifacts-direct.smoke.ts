@@ -293,8 +293,11 @@ try {
     await wait(1500);
     release();
     const [committed, renewed] = await Promise.all([committing, renewing]);
+    // The renewal answers while the bind it replaced still closes, so the old store space goes a little later.
+    const atAnswer = referenceOpenFacets(), closing = Date.now();
+    while (referenceOpenFacets() !== facetsBefore && Date.now() - closing < 15_000) await wait(20);
     check("a commit paused inside the store while the endpoint is re-adopted finishes on the store it began with, the re-adoption completes, and no store space is left open",
-      committed === "ok" && renewed === "ok" && referenceOpenFacets() === facetsBefore, { committed, renewed, facetsBefore, after: referenceOpenFacets() });
+      committed === "ok" && renewed === "ok" && referenceOpenFacets() === facetsBefore, { committed, renewed, facetsBefore, atAnswer, after: referenceOpenFacets() });
   }
 
   // ---- revision 2 clients, and the read gate ----

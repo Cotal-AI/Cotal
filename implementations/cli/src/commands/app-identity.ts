@@ -204,8 +204,9 @@ function missingPersonaNext(persona: string, t: MeshTarget): string {
  *  only narrows, and an item the persona does not hold refuses the whole request. */
 function localGrant(def: AgentDef, selection?: ConversationSelection, pluginChannelsEnabled = false): { subscribe: string[]; grant: ConversationGrant } {
   const subscribe = def.subscribe ?? [];
-  const allowSubscribe = resolveReadAcl(subscribe, def.allowSubscribe, pluginChannelsEnabled);
-  const allowPublish = def.allowPublish ?? [];
+  const operatorDefault = def.channelAccess === "starter" ? [">"] : undefined;
+  const allowSubscribe = resolveReadAcl(subscribe, def.allowSubscribe ?? operatorDefault, pluginChannelsEnabled);
+  const allowPublish = def.allowPublish ?? operatorDefault ?? [];
   const role = def.role ?? null;
   const scope = def.capabilities ?? [];
   if (!selection) return { subscribe, grant: { scope, role, allowSubscribe, allowPublish, subscribe: [] } };

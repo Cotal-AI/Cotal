@@ -477,7 +477,7 @@ if (process.argv[2] === "child-renewal") {
       const signedOut = await signOut(true);
       const result = await connecting;
       check("local sign-out after the first refusal stops the second probe even after the actor row recovers",
-        signedOut.includes("unconfirmedConversations") && result.error && result.text.includes("Sign in again") &&
+        signedOut.includes('"conversationCheck":"unavailable"') && result.error && result.text.includes("Sign in again") &&
         !loadIdpSession(home, idpUrl) && idpSignOuts === signOuts &&
         counts.resumeProbes === probes + 1 && counts.posts === posts && readFileSync(identityFile, "utf8") === saved &&
         await granted(actorOf(session)!), result.text);
@@ -1080,13 +1080,15 @@ if (process.argv[2] === "child-renewal") {
       await stopped(g7.child);
 
       authority.availability.retirement = false;
-      const failedLogout = await signOut(true);
-      check("local sign-out reports each unreachable retirement and clears the login", failedLogout.includes(recoveryName) && failedLogout.includes(name) &&
-        !loadIdpSession(home, idpUrl) && await granted(replacement), failedLogout);
+      const attemptsBeforeLocal = counts.retirementAttempts;
+      const localLogout = await signOut(true);
+      check("local sign-out clears the login, attempts no retirement and says conversations were not checked", localLogout.includes('"serverRevoked":false') &&
+        localLogout.includes('"conversationCheck":"unavailable"') && !loadIdpSession(home, idpUrl) && counts.retirementAttempts === attemptsBeforeLocal &&
+        record(recoverySession)?.state === "ready" && await granted(replacement), localLogout);
       const g8 = await gateway([recoverySession]);
       const loggedOut = await g8.call("cotal_connect", { name: recoveryName, context: recoverySession });
       check("reopening after sign-out asks for sign-in without resuming or issuing", loggedOut.error && loggedOut.text.includes("Sign in again") &&
-        record(recoverySession)?.state === "retiring" && !authority.pending(recoveryName).length, loggedOut.text);
+        record(recoverySession)?.state === "ready" && !authority.pending(recoveryName).length, loggedOut.text);
       await stopped(g8.child);
       saveIdpSession(home, idpUrl, login);
       const attemptsBeforeLogout = counts.retirementAttempts;

@@ -6,11 +6,13 @@
  * answers with one of the closed typed refusals (revoked, retired, superseded, unknown-lifecycle), the seat
  * can never come back: the Manager claims it, stops it gracefully and retires it as a despawn does, and its
  * seat record and released reference are removed. Any other failure, a read error or timeout included, is
- * never typed: the seat stays held, untouched, for a later start. No process is started: the runtime and the
- * Manager's hooks are fakes, and the records live under a temporary workspace root.
+ * never typed: the seat stays held, untouched, for a later start. The lines below start no process: the runtime
+ * and the Manager's hooks are fakes, and the records live under a temporary workspace root. The cases of
+ * `_released-seat-retries.ts` run first, through a real Manager; one of them starts two seats that end at once.
  *
- * Lines (T1 to T4 one per typed reason, P1, U1 and U2 guards):
+ * Lines (T1 to T4 one per typed reason, W1, P1, U1 and U2 guards):
  *  - Tn a typed refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed;
+ *  - W1 a refused seat whose pending retirement cannot be written down is still cleaned up, once;
  *  - P1 a typed refusal of a seat with a live retained control endpoint sends that endpoint no request;
  *  - U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk;
  *  - U2 guard: a timeout reading the authority does the same.
@@ -29,6 +31,9 @@ import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference,
 import type { ManagerConfig } from "../src/manager-config.js";
 import type { ManagerStartState } from "../src/manager-start-state.js";
 import type { ManagedAgent } from "../src/manager.js";
+import { releasedSeatRetries } from "./_released-seat-retries.js";
+
+await releasedSeatRetries();
 
 const graded = new Map<string, boolean>();
 const lines: string[] = [];
@@ -75,8 +80,9 @@ function refusalOf(name: string, lifecycleUid: string, reason: (typeof REMOTE_RE
     managerLifecycleUid: uidOf(99), requestId: "r", registrationProof: "p", serveEpoch: 1, target: { owner, actor: name, lifecycleUid }, reason } as RemoteRetainedAgentRefusalResult);
 }
 
-/** One Manager start over one released seat, whose authority read fails with `failure`. */
-async function start(name: string, lifecycleUid: string, failure: Error): Promise<{ seat: Seat; deprovisions: number; adopted: boolean; authorityChecks: number }> {
+/** One Manager start and a second check over one released seat, whose authority read fails with `failure`. Its pending
+ *  retirement can be written down only when `written`. */
+async function start(name: string, lifecycleUid: string, failure: Error, written = true): Promise<{ seat: Seat; deprovisions: number; adopted: boolean; authorityChecks: number }> {
   const id = `${"c".repeat(31)}${lifecycleUid.slice(-1)}`;
   seed(name, lifecycleUid, id);
   const seat: Seat = { claims: 0, stops: 0, running: true };
@@ -93,6 +99,7 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
   const agents = new Map<string, ManagedAgent>();
   let deprovisions = 0;
   let authorityChecks = 0;
+  let pending = false;
   const runtime = { kind: "pty" as const, adopt: () => { seat.claims++; return handle(); }, reap: async () => ({ outcome: "reaped", detail: "fake" }) };
   const deps = {
     agents: () => agents,
@@ -109,7 +116,11 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
       removeSeatRecord(root, space, a.name, a.lifecycleUid);
       removeReleasedSeatReference(root, space, a.name, a.lifecycleUid);
     },
+    recordPendingRetirement: () => { pending = true; return written; },
+    retirementPending: () => pending,
     logSeatReaped: () => {},
+    serveBound: () => true,
+    shredUserSecrets: async () => {},
     dropInlineSnapshot: () => true,
     deprovision: async () => { deprovisions++; },
   } as unknown as PreservationDeps;
@@ -118,8 +129,10 @@ async function start(name: string, lifecycleUid: string, failure: Error): Promis
   const preservation = new Preservation(config, deps, state, { seatStop: { teardownTarget: (a: ManagedAgent) => ({ name: a.name, lifecycleUid: a.lifecycleUid }) } } as never);
   const quiet = console.error;
   console.error = () => {};
-  try { await preservation.adoptReleasedSeats(); }
-  finally { console.error = quiet; }
+  try {
+    await preservation.adoptReleasedSeats();
+    if (!written) await preservation.adoptReleasedSeats();
+  } finally { console.error = quiet; }
   return { seat, deprovisions, adopted: agents.has(name), authorityChecks };
 }
 
@@ -136,6 +149,15 @@ try {
     const disk = onDisk(name);
     grade(line, seat.claims === 1 && seat.stops === 1 && !seat.running && deprovisions === 1 && !disk.record && !disk.reference && !adopted,
       { claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });
+  }
+  {
+    const line = "W1 a refused seat whose retirement cannot be written down is cleaned up once and keeps its record, and the next check leaves it to that retirement";
+    lines.push(line);
+    const name = `unwritten_${i}`, uid = uidOf(i++);
+    const { seat, deprovisions, authorityChecks } = await start(name, uid, refusalOf(name, uid, "revoked"), false);
+    const disk = onDisk(name);
+    grade(line, authorityChecks === 1 && seat.claims === 1 && seat.stops === 1 && deprovisions === 1 && disk.record && disk.reference,
+      { authorityChecks, claims: seat.claims, stops: seat.stops, deprovisions, ...disk });
   }
   if (process.platform === "linux") {
     const line = "P1 a typed refusal of a seat with a live retained control endpoint sends that endpoint no request";
@@ -179,4 +201,4 @@ try {
 let passed = 0, failed = 0;
 for (const line of lines) { if (graded.get(line)) passed++; else failed++; }
 console.log(`adopt typed refusal: ${passed} passed, ${failed} failed`);
-process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 2 + (process.platform === "linux" ? 1 : 0) ? 0 : 1;
+process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 3 + (process.platform === "linux" ? 1 : 0) ? 0 : 1;

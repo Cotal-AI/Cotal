@@ -13,7 +13,8 @@ export interface ExecutionIdentity {
   readonly retainedPnpmRoot?: string;
 }
 
-function privateWindowsHostedDirectories(dirs: readonly string[]): boolean {
+/** Whether only this account, the system and administrators can use each of these real folders. */
+export function privateWindowsHostedDirectories(dirs: readonly string[]): boolean {
   const native = win32ProcessBinding();
   const trusted = new Set([native.userSid(), "S-1-5-18", "S-1-5-32-544"]);
   return dirs.every(dir => {

@@ -326,6 +326,15 @@ mock.timers.reset();
     same(answers, ["dispatched", "busy", "dispatched"]), answers);
 }
 {
+  const dispatcher: CommandDispatcher = {
+    targets: new Set(["command"]), startsTurn: () => false,
+    async list() { return []; }, async dispatch() { return { turn: false }; },
+  };
+  const lane = createCommandLane(dispatcher, () => {});
+  await call(lane, "command", { target: "command", name: "setting" });
+  check("a command declared turnless ends started and returns completed", lane.nextStartsTurn() === false && await lane.dispatchNext() === "completed");
+}
+{
   // A take that fails does not stop the next one.
   let first = true;
   const ran: string[] = [];

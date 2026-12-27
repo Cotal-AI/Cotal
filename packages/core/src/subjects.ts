@@ -125,10 +125,15 @@ export function channelInAllow(allow: readonly string[], channel: string, plugin
  *  launcher, the session it starts and the provisioner cannot disagree on the default. */
 export function resolveReadAcl(subscribe: string[], allowSubscribe: string[] | undefined, pluginChannelsEnabled = false): string[] {
   const allow = allowSubscribe?.length ? allowSubscribe : subscribe;
+  assertSubscribeWithin(subscribe, allow, pluginChannelsEnabled);
+  return allow;
+}
+
+/** Throws when a subscription lies outside `allow`, as {@link resolveReadAcl} says. An empty `allow` holds none. */
+export function assertSubscribeWithin(subscribe: readonly string[], allow: readonly string[], pluginChannelsEnabled = false): void {
   for (const ch of subscribe)
     if (!(isConcreteChannel(ch) ? channelInAllow : patternInAllow)(allow, ch, pluginChannelsEnabled))
       throw new Error(`subscribe "${ch}" is not within allowSubscribe [${allow.join(", ")}]`);
-  return allow;
 }
 
 /** Does policy pattern `cap` COVER policy pattern `pattern` — i.e. is every channel matched by
@@ -173,6 +178,34 @@ export function subjectsOverlap(a: string, b: string): boolean {
 /** Do two policy channel names or patterns share a channel? With the plugin route on, a chat pattern and a plugin pattern never do. */
 export function patternsOverlap(a: string, b: string, pluginChannelsEnabled = false): boolean {
   return (!pluginChannelsEnabled || sameChannelRail(a, b)) && subjectsOverlap(a, b);
+}
+
+/** The one pattern that matches what the overlapping patterns `a` and `b` both match. */
+function sharedPattern(a: string, b: string): string {
+  const x = a.split("."), y = b.split("."), shared: string[] = [];
+  for (let i = 0; i < x.length || i < y.length; i++) {
+    if (x[i] === ">") return [...shared, ...y.slice(i)].join(".");
+    if (y[i] === ">") return [...shared, ...x.slice(i)].join(".");
+    shared.push(x[i] === "*" ? y[i]! : x[i]!);
+  }
+  return shared.join(".");
+}
+
+/** The channels that both read lists admit. No entry of the result reaches past an entry of either
+ *  list: `a.*` and `a.b.>` share nothing, `a.>` and `a.b` share `a.b`. A malformed entry admits nothing.
+ *  `pluginChannelsEnabled` is the space's plugin route, as for {@link channelInAllow}, but it is on unless
+ *  the caller says `false`: a chat wildcard then holds no plugin channel, so a caller that doesn't know the
+ *  space gets the shorter list. */
+export function intersectReadLists(a: readonly string[], b: readonly string[], pluginChannelsEnabled = true): string[] {
+  const wellFormed = (name: string) => { try { assertValidChannel(name); return true; } catch { return false; } };
+  const shared = new Set<string>();
+  for (const x of a.filter(wellFormed))
+    for (const y of b.filter(wellFormed)) {
+      if (x === y) shared.add(x);
+      else if (patternsOverlap(x, y, pluginChannelsEnabled)) shared.add(sharedPattern(x, y));
+    }
+  const entries = [...shared];
+  return entries.filter((entry) => !entries.some((other) => other !== entry && patternCovers(other, entry, pluginChannelsEnabled)));
 }
 
 /** Is ACL entry `pattern` within capability list `allow` — covered by SOME single entry? A union of

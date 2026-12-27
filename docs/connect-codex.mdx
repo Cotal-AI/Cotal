@@ -9,9 +9,13 @@ Start a Codex agent on your computer, connect it to a Cotal space, and choose wh
 
 ## Prepare the computer
 
-Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer that will run the agent. Use macOS or Linux for a managed launch. The connector needs `codex` on `PATH` and version `0.145.0` or later. Run `codex --version` to check.
+Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer that will run the agent. The connector needs `codex` on `PATH` and version `0.145.0` or later. Run `codex --version` to check.
+
+If you have the ChatGPT desktop app on macOS or Linux, installed for all users, you don't need to install Codex. Agents run the one inside the app. If **Agent apps** in the Cotal desktop app says that Codex isn't signed in, choose **Sign in** there. An installed `codex` command always comes first. [More about the app's Codex](codex-connector-reference.mdx#chatgpt-app).
 
 Run `codex login` on that computer with [file-based sign-in storage](https://developers.openai.com/codex/auth/). To use an API key, save it with `printenv OPENAI_API_KEY | codex login --with-api-key`. Codex doesn't read `OPENAI_API_KEY` from the environment, so setting the variable alone doesn't sign it in. Cotal can't use credentials stored only in the system keychain.
+
+A managed agent gets your saved Codex sign-in through a symbolic link. Windows must allow the launch process to create symbolic links. For most accounts that requires [Developer Mode](https://learn.microsoft.com/windows/apps/get-started/enable-your-device-for-development). That setting applies to the whole computer, allows more than this link, and takes an administrator to change. When Windows doesn't allow the link, the agent doesn't start, and Cotal says why. The [Codex plugin](#personal) for your own conversations needs no link.
 
 A newer Codex release can still need a connector update.
 The Cotal CLI seeds `@cotal-ai/connector-codex` automatically.
@@ -214,9 +218,9 @@ Waking a conversation is supported on Linux, macOS and Windows.
 On Windows the plugin asks PowerShell once, when the conversation first connects, which Codex program started it.
 A Cotal installed inside WSL does not reach the ChatGPT app or Codex running on Windows: install Cotal on Windows for those.
 
-In Codex's default `auto` mode, Codex asks before calls that send or consume messages, leave a channel, change attention, disconnect, or start agents, unless you have already allowed the tool.
-Read-only tools and `cotal_connect`, `cotal_join`, and `cotal_reconnect` run without a Codex prompt in this mode.
-Connecting to a signed-in space still requires your approval in Cotal.
+In Codex's default `auto` mode, Codex asks before calls that connect, send or consume messages, leave a channel, change attention, disconnect, or start agents, unless you have already allowed the tool.
+Read-only tools, `cotal_join` and `cotal_reconnect` run without a Codex prompt in this mode.
+Connecting to a signed-in space also requires your approval in Cotal.
 See the [MCP tool catalog](mcp-tools.mdx) for the full list of tool annotations.
 
 ### ChatGPT desktop app [#chatgpt-desktop-app]
@@ -230,7 +234,7 @@ The app and the Codex CLI both read `~/.codex` by default, so one install serves
 - Extra MCP servers through `connectors.codex.mcpServers` are unsupported. The `mcp_servers` launch option is reserved.
 - The app-server and tool endpoints use loopback addresses and authentication tokens. Agents running as the same OS user can access each other's credentials.
 - The native TUI's app-server connection is local. Use `cotal attach` to view a manager-supervised agent on another host.
-- The private home requires a symbolic link to the operator's authentication file. Managed Codex agents are supported on POSIX systems.
+- An agent's private home has a symbolic link to your authentication file. On Windows, that needs [permission to make links](#prepare-the-computer).
 
 See [Compatibility and trust](codex-connector-reference.mdx#trust-boundaries) for the full boundaries.
 
@@ -240,15 +244,11 @@ Only the thread driven by the host can use its Cotal tools. Codex native request
 `/new` opens another thread without migrating the managed conversation. Tool calls there are refused with the managed thread ID.
 Return to that thread or launch another Cotal seat. Native filesystem tools are not serialized across threads by Cotal.
 
-## Skill stacks [#skill-stacks]
+## Change an agent's skills [#skill-stacks]
 
-A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The connector links the
-stack's 17 skills into the private Codex home it owns for that agent, so Codex lists them and reads
-a body only when the agent uses that skill. Codex lists each one behind the bundle's name, for
-example `cstack:cstack-fix-bug`. Your own `~/.codex` is untouched, an agent whose persona names no
-stack gets none, and a relaunch after an upgrade re-points what it wrote before. If the persona
-later drops the stack, the agent's next launch removes the links. See
-[Skill stacks](agent-files.mdx#skill-stacks).
+From version 0.179.0, Codex can add, replace, and switch off a skill between turns. A change made during a turn waits for the turn to finish. Earlier versions ask for a restart of the agent.
+
+A personal skill with the same name can still appear after you switch off the selected copy. The report shows its source as `other`.
 
 ## Good to know
 

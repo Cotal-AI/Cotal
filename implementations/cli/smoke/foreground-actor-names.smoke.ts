@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
-import { emitSentinel, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { createSuite, emitSentinel, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 // The real foreground command re-executes its provider's bearer command before launch.
@@ -72,13 +72,14 @@ if (process.argv[2] === "worker") {
         ? writeLaunchArtifact(artifacts, "cotal-foreground-signal-", "launch.json", "{}") : "";
       return {
         command: process.env.FIXTURE_EXECUTABLE ?? process.execPath,
-        args: ["-e", "console.log('FIXTURE_PID '+process.pid);console.log('FIXTURE_BEARER '+process.env.COTAL_BEARER_CMD);console.log('FIXTURE_CREDS '+process.env.FIXTURE_CREDS_PATH);console.log('FIXTURE_ARTIFACT '+process.env.FIXTURE_ARTIFACT);process.on('SIGTERM',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.on('SIGHUP',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.stdin.on('data',()=>process.exit(Number(process.env.FIXTURE_EXIT_CODE)));process.stdin.resume();console.log('FIXTURE_READY '+process.env.COTAL_NAME+' '+process.env.COTAL_ACTOR+' '+process.env.COTAL_BEARER_ACTOR);"],
+        args: ["-e", "console.log('FIXTURE_PID '+process.pid);console.log('FIXTURE_BEARER '+process.env.COTAL_BEARER_CMD);console.log('FIXTURE_CREDS '+process.env.FIXTURE_CREDS_PATH);console.log('FIXTURE_ARTIFACT '+process.env.FIXTURE_ARTIFACT);console.log('FIXTURE_CHANNELS '+process.env.FIXTURE_CHANNELS);process.on('SIGTERM',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.on('SIGHUP',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.stdin.on('data',()=>process.exit(Number(process.env.FIXTURE_EXIT_CODE)));process.stdin.resume();console.log('FIXTURE_READY '+process.env.COTAL_NAME+' '+process.env.COTAL_ACTOR+' '+process.env.COTAL_BEARER_ACTOR);"],
         env: {
           COTAL_NAME: options.name,
           COTAL_ACTOR: options.userAuth?.actor ?? "",
           COTAL_BEARER_ACTOR: options.userAuth?.bearerCmd[options.userAuth.bearerCmd.indexOf("--actor") + 1] ?? "",
           COTAL_BEARER_CMD: JSON.stringify(options.userAuth?.bearerCmd ?? []),
           FIXTURE_CREDS_PATH: options.creds ?? "",
+          FIXTURE_CHANNELS: JSON.stringify([options.subscribe, options.allowSubscribe, options.allowPublish]),
           FIXTURE_ARTIFACT: artifact,
           FIXTURE_IGNORE_SIGNALS: process.env.FIXTURE_IGNORE_SIGNALS ?? "",
           FIXTURE_EXIT_CODE: process.env.FIXTURE_EXIT_CODE ?? "0",
@@ -121,7 +122,8 @@ const provisioning = createServer(async (request, response) => {
     redeemed.push(enrollment[1]);
     response.end(JSON.stringify({
       space, brokerAccess: { kind: "direct", url: server }, authServiceUrl: provisioningUrl, idp,
-      actor: enrollment[1], owner, lifecycleUid: mintLifecycleUid(), actorToken: "fixture-enrolled-token", sentinelCreds: "fixture-enrolled-sentinel", allowSubscribe: [], allowPublish: [],
+      actor: enrollment[1], owner, lifecycleUid: mintLifecycleUid(), actorToken: "fixture-enrolled-token", sentinelCreds: "fixture-enrolled-sentinel",
+      ...(enrollment[1] === "host_joins" ? { subscribe: ["host"] } : enrollment[1] === "host_omits" ? {} : { allowSubscribe: [], allowPublish: [] }),
     }));
     return;
   }
@@ -226,6 +228,43 @@ async function stop(worker: Worker): Promise<void> {
   clearTimeout(timer);
 }
 const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+async function checkHostedStarter(): Promise<{ passed: number; failed: number }> {
+  const { check, passed, failed } = createSuite();
+  const config = join(root, "starter.md");
+  writeFileSync(config, "---\nname: starter\nagent: foreground-names-fixture\nsubscribe: [general]\nchannelAccess: starter\n---\nBody.\n");
+  const file = join(home, "enrollment-url");
+  const launchArgs = (name: string, mesh: string) => ["--file", config, "--name", name, "--space", mesh];
+  const withEnrollment = (name: string, mesh: string) => {
+    writeFileSync(file, `${provisioningUrl}/enroll/${name}\n`, { mode: 0o600 });
+    return [...launchArgs(name, mesh), "--enrollment-file", file];
+  };
+  for (const [mesh, usesEnrollment, flag] of [
+    [space, false, "--allow-subscribe=other"], [space, false, "--allow-subscribe="],
+    [space, true, "--allow-subscribe=other"], ["bootstrapped", true, "--allow-subscribe="],
+  ] as const) {
+    const name = `invalid_${requests.length}_${redeemed.length}`;
+    const before = [requests.length, redeemed.length].join();
+    const args = usesEnrollment ? withEnrollment(name, mesh) : launchArgs(name, mesh);
+    const worker = launch([...args, flag]);
+    const started = await worker.ready;
+    if (started) await stop(worker);
+    const exit = await worker.closed;
+    check(`conflicting starter read override refuses before host writes (${mesh}, ${usesEnrollment ? "enrollment" : "provisioning"}, ${flag})`,
+      !started && exit === 1 && worker.output.includes('subscribe "general" is not within allowSubscribe')
+      && !worker.output.includes("Direct application") && [requests.length, redeemed.length].join() === before, worker.output);
+  }
+  const preview = launch(["--file", config, "--name", "preview", "--space", "bootstrapped", "--enrollment-file", file, "--dry-run", "--allow-subscribe=", "--json"]);
+  check("bootstrap dry-run also refuses the empty explicit read override", await preview.closed === 1
+    && preview.output.includes('"code":"USAGE_INVALID"') && preview.output.includes("is not within allowSubscribe"), preview.output);
+  for (const [name, expected] of [["host_omits", [[], [], []]], ["host_joins", [["host"], ["host"], []]]] as const) {
+    const worker = launch([...withEnrollment(name, space), "--allow-subscribe=general", "--allow-publish=general"]);
+    const ready = await worker.ready;
+    check(`starter enrollment uses only host channel lists (${name})`, ready && redeemed.includes(name)
+      && worker.output.includes(`FIXTURE_CHANNELS ${JSON.stringify(expected)}`), worker.output);
+    await stop(worker);
+  }
+  return { passed: passed(), failed: failed() };
+}
 const staticRoot = mkdtempSync(join(tmpdir(), "cotal-foreground-names-static-"));
 let staticBroker: Awaited<ReturnType<typeof bootBroker>> | undefined;
 let passed = false;
@@ -462,8 +501,10 @@ try {
   }
   assert.deepEqual(results, exits.map(([exit]) => ({ exit, codeMatches: true, diagnosticMatches: true })), "foreground exit telemetry classification");
   console.log("FOREGROUND ACTOR NAMING: all real-process collision and exit controls passed");
-  emitSentinel({ passed: 52 + relinkChecks + signalChecks + exits.length, failed: 0 });
-  passed = true;
+  const starter = await checkHostedStarter();
+  emitSentinel({ passed: 52 + relinkChecks + signalChecks + exits.length + starter.passed, failed: starter.failed });
+  passed = starter.failed === 0;
+  if (!passed) process.exitCode = 1;
 } finally {
   for (const worker of workers) await stop(worker);
   await staticBroker?.stop();

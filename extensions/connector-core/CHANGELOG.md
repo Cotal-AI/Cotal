@@ -1,5 +1,150 @@
 # @cotal-ai/connector-core
 
+## 0.239.1
+
+### Patch Changes
+
+- 93c79cb: A `once` task now also runs on a Claude Code agent in a terminal that starts without Channels, for example on an account billed through the API. Cotal's command module wakes the agent for the task, as it already does for its messages. The start still fails when the module can't attach either, and the error names what to do. A start that is stopped while it waits for the module now ends at once and says that it was stopped. A start that ends because its parent agent left or because the agent stopped itself is now reported as cancelled with that reason; before, its caller never got a result.
+
+## 0.239.0
+
+### Patch Changes
+
+- 1eb3f88: An agent that announces a new persona in a channel where it may not post is now told that the announcement was refused and did not go out. It was told that the announcement may or may not have been delivered.
+- 9133369: A `cotal_inbox` peek no longer tells an agent to read without `peek` for messages that its connector delivers itself, on every connector but an interactive Claude Code session. Such a read takes only pull-only messages, and in focus mode also the channel posts held since the agent entered it. The peek now says so and that the connector delivers the others. It doesn't name the end of the turn, because Pi and Hermes deliver earlier.
+- 4c13984: `cotal_overview` with `agent` now finds every participant that `cotal_roster` lists, by display name or by instance ID, and says what one is that is no agent. It looked only at agents, so it said "No agent named … is present" about a person in `cotal chat` or an endpoint that the roster showed. Without `agent`, it now counts and shows chat sessions beside the agents. When several participants share the name, the reply lists them with their instance IDs. A gateway host may return the optional `id` and `kind` of each participant in `OverviewPresence`, so that its viewer finds the same participants without a connection.
+- 5400773: An agent's call to its Manager, as to stop itself or to yield its turn, no longer fails because signing in took long. The time to connect began before the credential was there and could run out while the credential was still on its way. Unless the caller names a deadline, that time now begins when the credential is there.
+  
+  `cotal agent-bearer` now also asks a second time when nobody answered its first connection, and its error names the reason, such as `fetch failed: ETIMEDOUT`. When the message server doesn't answer in time, the call to the Manager says so.
+
+## 0.238.0
+
+### Minor Changes
+
+- 57f7f11: An agent can send a peer a direct message that answers none of the peer's messages: `cotal_dm` takes `newConversation: true`. Without it, a DM to a peer whose waiting messages belong to several conversations is refused, and the refusal now names this way out beside `replyTo`. The waiting messages keep waiting.
+- 7bfcef1: The text that connected agents receive at the start now puts your way of working first: when the task, the persona, an Operating Model or the person says who reports what, and where, the agent follows that. Without such a rule, shared work still goes to the channel and private details go by direct message. The start text no longer tells agents to prefer Cotal peers over an app's own helpers, to leave a channel when their part is done, or to stay silent; it says what each of these does. The descriptions of `cotal_anycast`, `cotal_channel_info`, `cotal_channels`, `cotal_join`, `cotal_leave`, `cotal_persona` and `cotal_spawn`, and of the `mentions` field of `cotal_send`, lose similar advice.
+
+### Patch Changes
+
+- 8994b1a: An agent can now answer one direct message with several. After the first `cotal_dm` that named a message in `replyTo`, a second one naming the same message was refused as "not a message from this peer that is waiting for an answer", so progress and the final result could not be filed under the question they belong to. A message that answered the agent's own question can be named too. A DM to another peer, sent from a Hermes session whose question already had an answer, does not carry that question's ids any more.
+- e7e639b: A `cotal_dm` to a name was refused as ambiguous once a peer had reconnected under a new instance ID, because its earlier sessions still counted. A DM whose `replyTo` names a message from a peer with that name now goes to that message's sender. A DM with `newConversation: true` goes to the peer on the roster. Any other DM to a shared name is still refused. When one peer with that name is on the roster, the refusal now says which one it is, lists the others newest first, and names both options. A DM to a blank name or to the session's own instance ID is now always refused, also where another peer has that as its display name.
+
+## 0.237.0
+
+### Patch Changes
+
+- 4a12b1d: When an agent joins a channel again, `cotal_join` said that it put the earlier messages into the inbox, also when the agent had already read them and the inbox stayed empty. The reply now says that posts already read are not put in the inbox again.
+- 4758407: When an agent can't take a `once` task because its startup did not show channels on, the error now says that the agent does not keep running. The `role` parameter of `cotal_spawn` says which roles you can hand on.
+- e910333: Changing an agent's skills handles five small cases better:
+  
+  - A skill you choose and take off again before the agent could take it is no longer reported as still listed when the program has a skill of its own by that name.
+  - A change of a Claude Code agent's skills that Claude Code confirmed is no longer reported as failed when the folder of the earlier set cannot be removed, for example because a program on Windows has it open.
+  - An agent gets the templates of its Operating Model also when the guidance file of its role is blank.
+  - When you take the persona and the limits of a Hermes agent away, the profile it keeps for a continued conversation no longer holds the old text in `SOUL.md`.
+  - A skill package whose `plugin.json` has `"displayName": null` is refused, as it is for any other value that is not text.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+### Patch Changes
+
+- dc3ce87: Claude Code: the Cotal tools now start when the temp folder (`TMPDIR`) has a long path. The sockets that wake the session and carry its commands then go to a private folder in `/tmp`. Until now the tool server ended with "listen EINVAL: invalid argument". Connecting to a space needs one more socket, which stays in the temp folder. If the path is too long for that one too, the connection is refused with a sentence that names the limit, as it already is for a session that Cotal starts.
+- 058c398: A conversation that is already connected can find its connection again. When a person interrupted `cotal_connect`, the connection could still come up while its `connection_id` never reached the conversation. The next `cotal_connect` was refused with "disconnect it before connecting again", which needs that ID. The refusal now names the agent's current name, its space and the `connection_id`, so the conversation can use the connection or disconnect it. While several Claude Code conversations are bound to one connector, the refusal names no connection.
+- f4006bb: In a space that serves no files, `cotal_artifact_send` and `cotal_artifact_fetch` now say that no file service answered, that the request did not run, and whom to ask. Before, they said "no describe reply from artifacts within 10000ms on the ep rail". When a file was posted but its confirmation fails, `cotal_artifact_send` now says not to send the file again, because that would create another post.
+- ec420f5: When the outcome of a `cotal_spawn` is not known yet, its answer now gives the agent only the tool call that reads the outcome. Before, it also told the agent to inspect `'ps'/'inspect'`, which reads like a command line, and for an accepted spawn it did not write out the call.
+
+## 0.234.0
+
+### Patch Changes
+
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+
+## 0.233.0
+
+### Patch Changes
+
+- 20295c8: `cotal_artifact_fetch` saves an attachment whose long name is in a script such as Chinese or Japanese. Before, it downloaded the file and then failed with `ENAMETOOLONG`.
+
+## 0.232.1
+
+### Patch Changes
+
+- 1482b24: A question or request with a long text can be answered from Cotal also when an emoji stands where its title is cut. Before, the title ended in half an emoji and Cotal opened no prompt: Codex cancelled the MCP server's request, Hermes told the model to ask in its reply, and OpenCode asked only in its own dialog.
+
+## 0.232.0
+
+### Minor Changes
+
+- 3e6e932: `cotal_connection_status` reports `eventChannelIssue` when the session's event publisher has failed and has not finished recovering: when the failure was first seen, and the latest reason, cut at 300 characters. Before, the status said `ready` with no sign of it. The field is not a health check, so activity can still go unpublished without it. A structured Claude Code seat does not report it.
+
+### Patch Changes
+
+- 737ed99: A connection with a static credential now takes its channel rights from the credential the broker accepted, so a channel that an owner adds or removes takes effect after the credential renews, without a restart. Where a connection cannot confirm its rights, its tools say that they are last known or unknown. A credential whose channel permissions cannot be read no longer falls back to the launch lists: channel posts and joins are refused with that reason, and stored channel copies wait. A channel family with an excluded channel is shown as partly allowed.
+
+## 0.231.0
+
+### Patch Changes
+
+- cf91830: Hosted chats can preview unread messages and check workflow runs, role requests, and their own presence without changing them. Hosts choose which of these tools to offer, and each requires the same access as the existing tool.
+
+## 0.230.0
+
+### Patch Changes
+
+- 4937159: Tool help on a conversation gateway now names the endpoint tools only when the gateway offers them, and a spawn result gives a check that the connection can make. The gateway marks `cotal_connect` as destructive because a new request can replace a pending one, and marks `cotal_docs`, `cotal_spawn` and `cotal_run` as reaching outside the mesh. With Codex's default approval mode, the personal plugin's `cotal_connect` now asks for approval, as `cotal_send` already does.
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+
+## 0.229.1
+
+### Patch Changes
+
+- 4b0d932: Codex permission writes now keep every answered post-send error unresolved until runtime replacement, preserve set-option refusal codes for unsent changes, report taken permissions commands as refused for unsent changes, keep confirmed commands successful and unanswered commands unknown, defer live connector upgrades until admitted setting writes settle, and hold a runtime whose app-server exits before a sent write settles.
+
+## 0.229.0
+
+No changes in this release.
+
+## 0.228.1
+
+### Patch Changes
+
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+
+## 0.228.0
+
+No changes in this release.
+
+## 0.227.1
+
+### Patch Changes
+
+- 4921086: Remote composers can switch a Codex thread with its `model` command. The connector checks Codex's live model catalog and updates the loaded thread through the app-server instead of typing into its composer.
+- 4921086: Remote composers can change one Codex permission with its `permissions` command. The connector checks the approval policy or sandbox against the launch limits before updating the loaded thread through the app-server.
+
+## 0.227.0
+
+### Minor Changes
+
+- bc8397b: An agent that a manager started in another folder than its own workspace root can now send files from that folder with `cotal_artifact_send`. Until now it could send only files under the manager's root, so an agent with its own checkout could not attach what it made there.
+  
+  Two things change for existing agents. A relative path now starts at the folder the agent was started in, so an agent in another folder has to give the absolute path of a file under the manager's root. And no file in a `.cotal` folder is sent any more, except from `.cotal/attachments` in the root, where fetched attachments are saved, because such a folder can hold a sign-in.
+
+### Patch Changes
+
+- 8f0e272: On Windows, Cotal now works with a Claude Code or Codex installed through npm or pnpm. Those installs put a command file on PATH that Cotal could not start, so "Set up chats" and `cotal setup` reported the app as unavailable, the model list could not be read, and Codex agents could not start. Cotal now runs the program behind the command file.
+- 0ceaf10: Move static Manager route detection into the core grant builders. Connector behavior is unchanged.
+
 ## 0.226.0
 
 ### Patch Changes

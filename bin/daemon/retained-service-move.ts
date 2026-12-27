@@ -16,8 +16,8 @@ import { encode, type DaemonStatus } from "./protocol.js";
 import { moveHost, type MoveHost } from "./retained-service-host.js";
 import { assertServiceRepairPair, repairReplies, repairReplyResult, sourceBytes, sourceDigest, sourceText } from "./service-repair.js";
 
-const UNKNOWN_WORDS = "The background service was switched to this app, but it hasn't answered yet. Cotal didn't stop your agents. Run Repair again in a moment.";
-const UNANSWERED_WORDS = "The background service didn't answer whether it can keep your agents running. Run Repair again.";
+const UNKNOWN_WORDS = "The background service was switched to this app, but it hasn't answered yet. Cotal didn't stop your agents. Check again in a moment.";
+const UNANSWERED_WORDS = "The background service didn't answer whether it can keep your agents running. Try again.";
 export type RetainedMoveReview = { readonly pid: number; readonly birth: string; readonly version: string; readonly managers: readonly RetainedManagerIdentity[]; readonly receiptKey: string };
 type MoveIntent = SourceEdit & { readonly retainedMove: NonNullable<SourceEdit["retainedMove"]> };
 type SettledMove = { spaces: string[]; held: string[]; restored: boolean };
@@ -37,7 +37,7 @@ export function retainedMoveRestored(held: readonly string[]): CommandFailure {
 }
 
 function changed(): CommandFailure {
-  return new CommandFailure("refused", "CONFLICT", "The background service could not be moved as reviewed. Look at the Repair plan again. Cotal didn't stop your agents.", { native: { code: "PLAN_CHANGED" } });
+  return new CommandFailure("refused", "CONFLICT", "The background service could not be moved as reviewed. Check it again. Cotal didn't stop your agents.", { native: { code: "PLAN_CHANGED" } });
 }
 
 function unknown(): CommandFailure {
@@ -45,7 +45,7 @@ function unknown(): CommandFailure {
 }
 
 function incomplete(): CommandFailure {
-  return new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service change could not be confirmed. Cotal didn't stop your agents. Run Repair again in a moment.", { native: { code: "RETAINED_MOVE_INCOMPLETE" } });
+  return new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service change could not be confirmed. Cotal didn't stop your agents. Check again in a moment.", { native: { code: "RETAINED_MOVE_INCOMPLETE" } });
 }
 
 function busy(error: CommandFailure): CommandFailure {

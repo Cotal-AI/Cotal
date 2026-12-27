@@ -5,7 +5,7 @@ import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { proposeTagSave } from "../src/channel-tag-save-records.js";
 import { recoverChannelTagEntries, type RegistrationSnapshot } from "../src/channel-tag-store.js";
 import type { StoredTagTerminal } from "../src/channel-tag-terminal.js";
-import { decide, fixture, memberKey, operationId, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, fixtureAudit, memberKey, operationId, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
@@ -172,16 +172,21 @@ async function genesisPreflight(broker: HostedAuthFixture, account: HostedAuthAc
     const placement = new RequestFixtureAuthority(limits);
     const incarnation = randomUUID(), space = `${f.openOptions.space}-genesis`;
     const init = { ...f.openOptions, space, incarnation, proofs: { authority: placement, witness: placement.witness }, ...f.writer };
-    const seed = { ...before.head, space, incarnation };
+    const { audit: _audit, ...oldHead } = before.head;
+    const seed = { ...oldHead, space, incarnation };
     const stream = `KV_cotal_tag_operations_${space}`, subject = `$KV.cotal_tag_operations_${space}.entry.v1`;
     for (const unreadable of [{ ...seed, v: 2 }, { ...seed, members: [] }, { ...seed, agents: [] }]) {
-      await assert.rejects(() => policyModule!.provisionChannelTagPolicyStore(init, unreadable as unknown as typeof seed, limits), /invalid first-use genesis/);
+      await assert.rejects(() => policyModule!.provisionChannelTagPolicyStore(init, unreadable as unknown as typeof seed, limits, 48 * 1024 * 1024), /invalid first-use genesis/);
       await assert.rejects(() => f.manager.streams.info(stream), /stream not found/i);
+      await assert.rejects(() => f.manager.streams.info(`KV_cotal_tag_audit_${space}`), /stream not found/i);
     }
-    await policyModule.provisionChannelTagPolicyStore(init, seed, limits);
+    await policyModule.provisionChannelTagPolicyStore(init, seed, limits, 48 * 1024 * 1024);
     const genesis = await f.manager.streams.getMessage(stream, { last_by_subj: subject });
-    assert.deepEqual({ position: genesis?.seq, head: genesis?.json() }, { position: 1, head: seed });
+    assert(genesis);
+    const audit = await fixtureAudit(f.manager, account.accountPublicKey, space, incarnation);
+    assert.deepEqual({ position: genesis.seq, head: genesis.json() }, { position: 1, head: { ...seed, audit } });
     await f.manager.streams.delete(stream);
+    await f.manager.streams.delete(`KV_cotal_tag_audit_${space}`);
   } finally { await f.close(); }
 }
 

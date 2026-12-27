@@ -19,6 +19,7 @@ import { Manager } from "../src/manager.js";
 import {
   createSpaceAuth,
   eventChannel,
+  mintAcceptedToken,
   mintCreds,
   mintGeneration,
   mintLifecycleUid,
@@ -27,6 +28,8 @@ import {
   registry,
   setupSpaceStreams,
   DEV_OWNER,
+  STANDING_RENEWABLE_TTL_SEC,
+  STATIC_GENERATION_HORIZON_SEC,
   type AgentHandle,
   type Connector,
   type ControlReply,
@@ -34,6 +37,7 @@ import {
   type IssuedCaller,
   type LaunchSpec,
 } from "@cotal-ai/core";
+import { MeshAgent } from "@cotal-ai/connector-core";
 import { agentLifecycleSecretFilePaths, mintControlInstrument } from "@cotal-ai/workspace";
 import { bootBroker } from "./_boot-broker.js";
 import { credAcl } from "./_cred-acl.js";
@@ -58,6 +62,8 @@ const persona = (file: string, body: string) => writeFileSync(join(agentsDir, `$
 persona("lead", "allowSubscribe: [review, ops]\nallowPublish: [review]\ncapabilities: [spawn]\n");
 // The same spawner, started with its own event plane armed, and one to retire.
 persona("herald", "allowSubscribe: [review, ops]\nallowPublish: [review]\ncapabilities: [spawn]\n");
+// Reads one family with an excluded channel, and one channel in full.
+persona("keeper", "allowSubscribe: [access.>, general]\nallowPublish: [general]\ncapabilities: [spawn]\n");
 persona("retiree", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn]\n");
 persona("boss", "capabilities: [admin]\n");
 persona("inside", "subscribe: [review]\nallowPublish: [review]\n");
@@ -77,10 +83,12 @@ const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot
 const fakeSession = { cols: 80, rows: 24, backlog: () => Buffer.alloc(0), onData: () => () => {}, onExit: () => () => {}, write: () => {}, resize: () => {} };
 const fakeHandle = (name: string): AgentHandle => ({ name, kind: "fake", status: () => "running", stop: () => {}, interrupt: () => {}, attach: () => fakeSession });
 (mgr as unknown as { runtime: { kind: string; spawn: (n: string, s: LaunchSpec) => AgentHandle } }).runtime = { kind: "fake", spawn: (name) => fakeHandle(name) };
-type Seat = { id: string; name: string; lifecycleUid: string; issued?: { generation: string }; secretPaths?: { creds?: string } };
+type Seat = { id: string; seed: string; name: string; lifecycleUid: string; issued?: { generation: string }; secretPaths?: { creds?: string }; launch: { allowSubscribe?: string[]; allowPublish?: string[]; capabilities?: string[] } };
 const M = mgr as unknown as {
   managerInstanceId: string;
   agents: Map<string, Seat>;
+  withIssuer: <T>(run: (issuer: unknown) => Promise<T>) => Promise<T>;
+  brokerTransportComponent: { issuanceSeam: (issuer: unknown, kind: "issue", seat: Seat, exp: number) => never };
   retirement: {
     retiring: Map<string, unknown>;
     deprovision: (a: Seat) => Promise<void>;
@@ -198,6 +206,44 @@ try {
     check("it hands the role on", w.ok === true, w);
     const dt = await spawnAs(issuedCallerOf("dispatcher"), "deputy");
     check("and the role:worker token", dt.ok === true, dt);
+  }
+
+  console.log("a family read only partly");
+  {
+    const up = await spawnAs(undefined, "keeper");
+    check("control: the composition root spawns the spawner", up.ok === true, up);
+    const seat = seatOf("keeper"), now = Math.floor(Date.now() / 1000), expiresAt = now + STANDING_RENEWABLE_TTL_SEC;
+    const issued = { generation: mintGeneration(now + STATIC_GENERATION_HORIZON_SEC), acceptedToken: mintAcceptedToken(), listing: true as const };
+    const creds = await M.withIssuer((issuer) => mintCreds(auth, { id: seat.id, seed: seat.seed }, "agent", {
+      allowSubscribe: seat.launch.allowSubscribe, allowPublish: seat.launch.allowPublish, capabilities: seat.launch.capabilities, denySubscribe: ["access.denied"],
+      lifecycleUid: seat.lifecycleUid, expiresAt, issued, issuance: M.brokerTransportComponent.issuanceSeam(issuer, "issue", seat, expiresAt),
+    }));
+    seat.issued = issued;
+    // The spawner's own connector over the broker, so the request is the one its accepted credential leads to.
+    const agent = new MeshAgent({ space, name: "keeper", servers: SERVERS, kind: "agent", tls: false, id: seat.id, creds, lifecycleUid: seat.lifecycleUid, subscribe: [], allowSubscribe: ["access.>", "general"], allowPublish: ["general"] });
+    agent.on("error", () => {});
+    try {
+      await agent.start(100);
+      const access = agent.channelAccess();
+      check("control: it reads the family except one channel", access.state === "current" && access.canRead("access.other") && !access.canRead("access.denied") && access.canRead("general"), access);
+      let sent = 0;
+      (agent as unknown as { invokeEndpointRaw: (endpoint: string, command: string, args: Record<string, unknown>) => Promise<unknown> }).invokeEndpointRaw = async (_endpoint, _command, args) => {
+        sent++;
+        const { ok, data, error } = await spawnAs(issuedCallerOf("keeper"), String(args.name), { join: args.join, callerAcl: args.callerAcl });
+        return { reply: ok ? { ok, data } : { ok, error: { code: "failed-precondition", message: error } }, responder: { endpoint: "manager", instanceId: M.managerInstanceId, epoch: 0 } };
+      };
+      const r = await agent.spawn("helper");
+      check("a helper of its spawner starts", r.ok === true, r);
+      const acl = minted(r);
+      check("it holds the spawner's full reads and nothing of the family", reads(acl, "general") && !reads(acl, "access.>") && !reads(acl, "access.other") && !reads(acl, "access.denied"), acl);
+      // The spawner names its full reads as the helper's ceiling, and the partly allowed family is not one of them.
+      const seats = M.agents.size, one = await agent.spawn("helper", undefined, { join: ["access.other"] });
+      check("the manager refuses one channel of the family, and nothing starts", one.ok === false && /"access\.other" is not within allowSubscribe \[general\]/.test(one.error ?? "") && M.agents.size === seats, one);
+      const before = sent, d = await agent.spawn("helper", undefined, { join: ["access.denied"] });
+      check("the excluded channel is refused before a request", d.ok === false && /outside your read ACL \(allowSubscribe: #general, #access\.> \(partly\)\)/.test(d.error ?? "") && sent === before, d);
+    } finally {
+      await agent.stop();
+    }
   }
 
   console.log("no evidence");

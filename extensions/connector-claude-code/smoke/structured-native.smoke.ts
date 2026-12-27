@@ -8,7 +8,7 @@ import { claudeCheckpointRow, claudeHistoryRow } from "../src/structured-history
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
 import { structuredTasks } from "../src/structured-tasks.js";
-import { structuredModelChoices } from "../src/structured-commands.js";
+import { StructuredOptions, structuredModelChoices } from "../src/structured-commands.js";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 
 const counted = countedAssert(nodeAssert);
@@ -73,8 +73,98 @@ assert.notEqual(changed.snapshot, first.snapshot);
 assert.deepEqual(changed.items.map((row) => row.id), inventory.map((row) => row.id));
 assert.ok(changed.items.some((row) => "connection" in row && row.connection === "connecting"));
 
+// The permission mode is asked for each time. One that cannot be read is unknown, never the last one, and is not written over.
+{
+  let mode = "default", answers = true, breaks = false;
+  const sent: string[] = [];
+  const options = new StructuredOptions(async (request) => {
+    sent.push(request.subtype);
+    if (request.subtype === "set_permission_mode") { mode = String(request.mode); answers = !breaks; return { mode }; }
+    if (!answers) throw new Error("Claude Code did not answer.");
+    return { current_permission_mode: mode };
+  }, { "permission-mode": ["default", "acceptEdits", "plan"] });
+  options.observe("default");
+  const shown = async (): Promise<unknown> => { const read = await options.options(); return read.supported ? read.options[0]!.value : "unknown"; };
+  const write = (value: string): Promise<string> => options.setOption("permission-mode", value).then(() => "confirmed", (error: Error) => error.message);
+  const seen: Record<string, unknown> = { atStart: await shown() };
+  mode = "plan";
+  seen.movedInClaude = await shown();
+  seen.written = [await write("default"), await shown()];
+  breaks = true;
+  seen.notConfirmed = [await write("acceptEdits"), await shown()];
+  const before = sent.length;
+  seen.unreadable = [await write("default"), sent.slice(before).includes("set_permission_mode")];
+  answers = true;
+  seen.readableAgain = await shown();
+  assert.deepEqual(seen, {
+    atStart: "default", movedInClaude: "plan", written: ["confirmed", "default"],
+    notConfirmed: ["Claude Code did not confirm the permission mode it applied.", "unknown"],
+    unreadable: ["Claude Code does not say which permission mode it is in, so it was not changed.", false],
+    readableAgain: "acceptEdits",
+  });
+}
+
+// Full access is only given at the start. A running seat shows it while it is in it, and is never switched to it.
+{
+  let mode = "bypassPermissions";
+  const sent: string[] = [];
+  const options = new StructuredOptions(async (request) => {
+    if (request.subtype === "set_permission_mode") { mode = String(request.mode); sent.push(mode); return { mode }; }
+    return { current_permission_mode: mode };
+  }, { "permission-mode": ["bypassPermissions", "default", "auto"] });
+  const shown = async (): Promise<unknown> => { const read = await options.options(); return read.supported ? [read.options[0]!.value, read.options[0]!.choices.map((choice) => choice.name)] : "unknown"; };
+  const write = (value: string): Promise<string> => options.setOption("permission-mode", value).then(() => "confirmed", (error: Error) => error.message);
+  const atStart = await shown(), left = await write("default");
+  assert.deepEqual({ atStart, left, after: await shown(), back: await write("bypassPermissions"), stays: await shown(), sent }, {
+    atStart: ["bypassPermissions", ["Default", "Auto", "Full access"]], left: "confirmed", after: ["default", ["Default", "Auto"]],
+    back: "Claude Code only gets Full access when the agent starts.", stays: ["default", ["Default", "Auto"]], sent: ["default"],
+  });
+}
+// A seat that can go to no other mode says so, and takes no write then. Leaving Full access can take the last other one away.
+{
+  const locked = async (fixed: string[], ...writes: string[]): Promise<unknown[]> => {
+    let mode = fixed[0]!, sent = 0;
+    const options = new StructuredOptions(async (request) => {
+      if (request.subtype === "set_permission_mode") { mode = String(request.mode); sent++; }
+      return request.subtype === "set_permission_mode" ? { mode } : { current_permission_mode: mode };
+    }, { "permission-mode": fixed }), seen: unknown[] = [];
+    const look = async (): Promise<void> => { const read = await options.options(); seen.push(read.supported && [read.options[0]!.value, read.options[0]!.locked !== undefined]); };
+    await look();
+    for (const value of writes) {
+      const before = sent, code = await options.setOption("permission-mode", value).then(() => undefined, (error: { code?: string }) => error.code);
+      if (code !== undefined) seen.push([code, sent - before]);
+      await look();
+    }
+    return seen;
+  };
+  assert.deepEqual(await locked(["bypassPermissions", "default"], "default", "default"), [["bypassPermissions", false], ["default", true], ["failed-precondition", 0], ["default", true]]);
+  assert.deepEqual(await locked(["bypassPermissions", "default", "auto"], "default", "auto"), [["bypassPermissions", false], ["default", false], ["auto", false]]);
+  assert.deepEqual([await locked(["bypassPermissions"]), await locked(["default"], "default"), await locked(["default", "default"])], [[["bypassPermissions", true]], [["default", true], ["failed-precondition", 0], ["default", true]], [["default", true]]]);
+}
+// The one mode left to choose is not always the one in force. Then nothing is locked, and going there is a change.
+{
+  let mode = "plan", sent = 0;
+  const options = new StructuredOptions(async (request) => {
+    if (request.subtype !== "set_permission_mode") return { current_permission_mode: mode };
+    mode = String(request.mode); sent++;
+    return { mode };
+  }, { "permission-mode": ["bypassPermissions", "default"] });
+  const look = async (): Promise<unknown> => { const read = await options.options(); return read.supported && [read.options[0]!.value, read.options[0]!.choices.map((choice) => choice.value), read.options[0]!.locked !== undefined]; };
+  const before = await look();
+  await options.setOption("permission-mode", "default");
+  assert.deepEqual([before, sent, await look()], [["plan", ["default"], false], 1, ["default", ["default"], true]]);
+}
+
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);
+// A seat that started without the folder's own settings says so in the same list.
+{
+  const without = await structuredNative(async () => replies.get_settings!, () => "default", undefined, undefined, undefined, undefined, false).read({ kind: "settings", limit: 20 });
+  checkRows("settings", without.items);
+  assert.deepEqual(without.items.map((row) => "setting" in row && [row.setting, row.value, row.scope, row.editable]), [
+    ["permission-mode", "default", "session", false], ["folder-settings", false, "project", false], ["effort", "high", "session", false],
+  ]);
+}
 const effective = { autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
   customSettings: hidden, env: accountKey };
 replies.get_settings = { ...replies.get_settings, effective, sources: [{ path: `/private/${hidden}`, settings: effective }] };

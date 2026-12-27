@@ -130,9 +130,11 @@ export function managedLaunchView(r: ManagedLaunchResult, server?: string): Repo
   const broker = explicitServer === undefined ? "" : ` --server ${shellWord(explicitServer)}`;
   const target = concrete ? `${r.name} --space ${r.space}${broker} --on ${r.managerInstanceId}` : `<name> --space <space>${broker} --on <manager-instance>`;
   const mesh = r.streamsTerminal === false ? noTerminalCommands(r.name, r.space, server) : undefined;
+  // The built-in runtime has a terminal to show, so there it is this agent that runs without one.
+  const agentHasNone = r.streamsTerminal === false && r.runtime === "pty";
   return { sections: [
     { title: "Agent joined", blocks: [
-      { kind: "fields", rows: [["Agent", psSeatLabel({ name: r.name, id: r.id })], ["Identity", r.id], ["Lifecycle", r.lifecycleUid], ["Space", r.space], ["Manager receipt", r.managerInstanceId], ["Original request", r.intent?.requestId ?? r.request?.requestId ?? "not recorded"], ["Accepted goal", r.request?.goalId ?? "not reported"], ["Application", r.harness], ["Runtime", mesh ? `${r.runtime} · no terminal stream` : r.runtime], ["Role", r.role ?? "not recorded"], ...(r.acl ? [["Granted", `read ${channelList(r.acl.effective.allowSubscribe)} · post ${channelList(r.acl.effective.allowPublish)}; asked for read ${channelList(r.acl.requested.allowSubscribe)} · post ${channelList(r.acl.requested.allowPublish)}`] as [string, string]] : []), ["Model request", r.requestedModel ?? "persona/manager precedence; not inspected"], ["View", mesh ? `not attached; the seat runs in the manager's ${r.runtime} session` : r.detached ? "not attached" : "attaching to the allocated incarnation"]] },
+      { kind: "fields", rows: [["Agent", psSeatLabel({ name: r.name, id: r.id })], ["Identity", r.id], ["Lifecycle", r.lifecycleUid], ["Space", r.space], ["Manager receipt", r.managerInstanceId], ["Original request", r.intent?.requestId ?? r.request?.requestId ?? "not recorded"], ["Accepted goal", r.request?.goalId ?? "not reported"], ["Application", r.harness], ["Runtime", mesh ? `${r.runtime} · no terminal stream` : r.runtime], ["Role", r.role ?? "not recorded"], ...(r.acl ? [["Granted", `read ${channelList(r.acl.effective.allowSubscribe)} · post ${channelList(r.acl.effective.allowPublish)}; asked for read ${channelList(r.acl.requested.allowSubscribe)} · post ${channelList(r.acl.requested.allowPublish)}`] as [string, string]] : []), ["Model request", r.requestedModel ?? "persona/manager precedence; not inspected"], ["View", agentHasNone ? "not attached; this agent runs without a terminal" : mesh ? `not attached; the seat runs in the manager's ${r.runtime} session` : r.detached ? "not attached" : "attaching to the allocated incarnation"]] },
       { kind: "lines", lines: [{ text: "The manager confirmed presence readiness. This is not proof that the kickoff task completed.", tone: "hint" }] },
     ] },
     ...(mesh ? [{ title: "Next", blocks: [
@@ -141,7 +143,7 @@ export function managedLaunchView(r: ManagedLaunchResult, server?: string): Repo
         { command: mesh.send, description: "Give the agent work over the mesh" },
         { command: `${displayCmd()} status ${target}`, description: "Read the agent's reported state" },
       ] },
-      { kind: "lines" as const, lines: [{ text: `${displayCmd()} attach is not available here: the ${r.runtime} runtime streams no terminal.`, tone: "hint" as const }] },
+      { kind: "lines" as const, lines: [{ text: `${displayCmd()} attach is not available here: ${agentHasNone ? "this agent runs without a terminal" : `the ${r.runtime} runtime streams no terminal`}.`, tone: "hint" as const }] },
     ] }] : r.detached ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [
       { command: `${displayCmd()} attach ${target}`, description: concrete ? "Return to this allocated incarnation's manager" : "Use the full identities recorded above" },
       { command: `${displayCmd()} status ${target}`, description: "Read the agent's reported state" },

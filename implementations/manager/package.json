@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/manager",
   "description": "Cotal agent supervisor: spawns and manages mesh nodes via a pluggable runtime (pty/tmux/cmux/orca/herdr).",
-  "version": "0.226.0",
+  "version": "0.239.1",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -15,6 +15,10 @@
     "./vitals": {
       "types": "./dist/vitals.d.ts",
       "import": "./dist/vitals.js"
+    },
+    "./service-adapter": {
+      "types": "./dist/service-adapter.d.ts",
+      "import": "./dist/service-adapter.js"
     },
     "./remote-authority": {
       "types": "./dist/remote-authority.d.ts",
@@ -40,18 +44,18 @@
     "@cotal-ai/seat": "workspace:*",
     "@cotal-ai/workspace": "workspace:*",
     "@lydell/node-pty": "1.2.0-beta.12",
-    "@nats-io/jetstream": "3.4.0",
-    "@nats-io/kv": "3.4.0",
-    "@nats-io/nats-core": "3.4.0",
-    "@nats-io/transport-node": "3.4.0",
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/kv": "3.5.0",
+    "@nats-io/nats-core": "3.5.0",
+    "@nats-io/transport-node": "3.5.0",
     "@xterm/addon-attach": "^0.11.0",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-serialize": "^0.13.0",
     "@xterm/headless": "^5.5.0",
     "@xterm/xterm": "^5.5.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.4",
     "yaml": "^2.9.0",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@cotal-ai/auth": "workspace:*",
@@ -63,7 +67,7 @@
     "@cotal-ai/delivery": "workspace:*",
     "@cotal-ai/runtime": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*",
-    "@modelcontextprotocol/sdk": "1.29.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@types/ws": "^8.18.1",
     "esbuild": "^0.28.1"
   },

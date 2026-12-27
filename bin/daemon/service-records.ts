@@ -1,4 +1,4 @@
-import { lstatSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { assertLifecycleToken, isAccountNkey, mkSecretDir } from "@cotal-ai/core";
 import { homeCotalDir, readLocalRecordSource, spaceFromSegment, spaceSegment } from "@cotal-ai/workspace";
@@ -39,6 +39,18 @@ export function parseDaemonServiceIdentity(space: string) {
 function identityEntry(space: string, home: string) {
   const file = daemonIdentityFile(space, home);
   return { file, stat: lstatSync(file, { throwIfNoEntry: false, bigint: true }) };
+}
+
+/** The account that this computer's registration in `space` was made with. Undefined where there is none, and where its record is lost or
+ *  damaged. It throws where the record can't be read. */
+export function registeredAccount(space: string, home: string): string | undefined {
+  const { file, stat } = identityEntry(space, home);
+  if (!stat?.isFile()) return undefined;
+  let saved: string;
+  try { saved = readFileSync(file, "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  try { return parseDaemonServiceIdentity(space)(JSON.parse(saved))?.accountPublicKey; }
+  catch { return undefined; }
 }
 
 export function serviceIdentityRepairState(space: string, home: string) {

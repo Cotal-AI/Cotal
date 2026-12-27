@@ -1,0 +1,3 @@
+# One window of a history read against a real broker: what it asks for, messages stored under a higher
+# payload limit, and a link that breaks during the read. Live-broker only: the counts are the broker's.
+smoke:pull-window:live

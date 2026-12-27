@@ -380,6 +380,7 @@ async function executeCustodiedMove(
     try { await d.generationCall(child, attempt, "abort"); d.retries.settle(child, attempt); }
     catch (error) { d.retries.keep(child, attempt, error); }
     l.stopping = false;
+    d.notify(); // the agent list, unreadable while the Manager was held, is back
     d.resume();
     if (!l.child && !l.starting && !l.timer && !d.closed() && !d.held()) d.schedule(l);
   };

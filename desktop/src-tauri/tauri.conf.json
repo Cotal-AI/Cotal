@@ -67,6 +67,8 @@
       "nsis": {
         "installMode": "currentUser",
         "startMenuFolder": "Cotal",
+        "languages": ["English"],
+        "customLanguageFiles": { "English": "installers/English.nsh" },
         "installerHooks": "installers/hooks.nsh",
         "template": "installers/installer.nsi"
       },

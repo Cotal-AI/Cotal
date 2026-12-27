@@ -1,0 +1,1 @@
+export const STOPPED_WAKE_WORK_WARNING = "Work the earlier run handed off can still be running, including through a service that runs isolated apps, another service, a scheduled task, a program opened by the desktop, or another computer.";

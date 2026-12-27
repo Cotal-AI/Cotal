@@ -15,8 +15,8 @@
  * renewal source and reports it connected only once the broker and the space's ready both accept it. A
  * connection it reached records that intent, so a restarted daemon connects those spaces again.
  * `install` (`install.ts`) runs it as a systemd user service that starts at login, restarts on its
- * own and survives logout through linger. `setup` (`setup.ts`) is those steps plus sign-in,
- * registration and connection in one command, for a machine with no browser on it. A killed daemon comes back by itself: its lifetime lock
+ * own and survives logout through linger. `setup` (`setup.ts`) is that plus sign-in and the agent host
+ * in one command, for a machine with no browser on it. A killed daemon comes back by itself: its lifetime lock
  * is kernel-held, so the restart knows its predecessor is gone and removes the exact socket that
  * predecessor published (`lifetime.ts`). `state: "ready"` means the local control listener is bound
  * and verified; it says nothing about any mesh or Cloud connection.
@@ -40,14 +40,17 @@ import { holdStopRequests } from "./stop-requests.js";
 import { holdUpdateForRetainStop } from "./retain-admission.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation, runningHeldSentence } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
-import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
+import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, serviceToStop, startInstalled, stopInstalled } from "./install.js";
 import { recoveryHomeAbsent, refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
+import { uninstallLeftover } from "./install-leftover.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
-import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
+import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup, setupTitle } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, waitsOnManagers } from "./repair.js";
 import { daemonCommandCopy, daemonEndpointFailure, daemonServiceRequirement, missingSpaceRemedy, otherRuntimeRefusal, serviceHomeMismatch, unhostedManagerStatusRefusal, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
+import { installableApplications, withoutAgentApp } from "./manager-status.js";
+import { agentAppFailure } from "./account-state.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, SPACE_PATTERN, type ServiceDisconnectReview } from "./protocol.js";
@@ -162,20 +165,32 @@ function generationSummary(generation: NonNullable<DaemonStatus["generation"]>):
 function managerStartupRows(startup: NonNullable<DaemonStatus["managers"]>[number]["startup"]): [string, string][] {
   return startup ? [["Startup elapsed", `${startup.elapsedSeconds}s`], ["Last startup line", startup.lastLine ?? "none received"]] : [];
 }
-function statusView(s: DaemonStatus & { heldAgents: HeldAgents }): Report {
+/** What puts right that a space can run no agent here: the apps it can run and the setup that looks for them again, or what is wrong
+ *  with the ones it has. Setup for the space itself works whichever account lists it. */
+export function agentAppRows(manager: NonNullable<DaemonStatus["managers"]>[number], home: string | undefined): [string, string][] {
+  if (withoutAgentApp(manager)) {
+    const apps = new Intl.ListFormat("en", { type: "disjunction" }).format(installableApplications(manager));
+    return [["Next", `Install an agent application${apps ? ` (${apps})` : ""}, then run ${codeSpan(daemonCommandCopy("setup", home, [["--space", manager.space]]))} in a terminal that finds it.`]];
+  }
+  // While the space can't be reached, that is what is wrong, and the list of apps may be older.
+  const failure = manager.state === "answering" && manager.connection === undefined ? agentAppFailure(manager.connectors) : undefined;
+  return failure ? [["Agent applications", failure]] : [];
+}
+function statusView(s: DaemonStatus & { heldAgents: HeldAgents }, home: string | undefined): Report {
   const held = runningHeldSentence(s.heldAgents);
   return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`], ...(s.diskFull ? [["Disk", "full. Free up space on this computer. Cotal continues by itself once there is room."]] as [string, string][] : [])] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [generationSummary(s.generation)] }] : [])] },
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),
     ...(s.vitalsError ? [{ title: "Computer vitals error", blocks: [{ kind: "lines" as const, lines: [s.vitalsError] }] }] : []),
     ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : s.update.channel === "desktop" ? "set in Cotal Desktop" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ...(s.update.fallback ? [["Release that did not start", `${s.update.fallback.version}: ${s.update.fallback.reason}. Its error text is in the service log (journalctl --user -u cotal-daemon on Linux, daemon.log in the daemon folder on macOS)`]] as [string, string][] : []), ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
-    ...(s.account ? (s.account.accounts?.length ? s.account.accounts : [s.account]).map(account => ({ title: `Account computer${account.machineId ? `: ${account.machineId}` : ""}`, blocks: [{ kind: "fields" as const, rows: [["Computer", account.machineId ?? "not registered"], ["Mode", account.mode], ["Host support", account.hostSupport], ["Last registration", account.lastRegistration ?? "none"], ["Desired revision", String(account.desiredRevision ?? "unknown")], ...(account.message ? [["Next", account.message]] : []), ...(account.spaces.some(space => space.lastRefusal === "no available application") ? [["Next", `Install an agent application, then run \`cotal daemon setup${(s.account?.accounts?.length ?? 0) > 1 && account.idpUrl ? ` --idp ${account.idpUrl}` : ""}\` again in a terminal that finds it.`]] : []), ...account.spaces.map((space) => [space.space, `${space.desired ? "desired" : "connected here, not in the account's list"}: ${space.observed}${space.lastRefusal ? ` (${space.lastRefusal})` : ""}${space.custodyRecovery ? "; open the app and choose Move to this account to confirm moving this connection" : ""}${space.machineService === "approval-pending" ? "; machine status service waits for the space owner's approval" : space.machineService ? `; machine status service ${space.machineService}` : ""}`])] as [string, string][] }] })) : []),
+    ...(s.account?.unread && s.account.unread !== s.account.message ? [{ title: "Saved accounts", blocks: [{ kind: "lines" as const, lines: [s.account.unread] }] }] : []),
+    ...(s.account ? (s.account.accounts?.length ? s.account.accounts : [s.account]).map(account => ({ title: `Account computer${account.machineId ? `: ${account.machineId}` : ""}`, blocks: [{ kind: "fields" as const, rows: [["Computer", account.machineId ?? "not registered"], ["Mode", account.mode], ["Host support", account.hostSupport], ["Last registration", account.lastRegistration ?? "none"], ["Desired revision", String(account.desiredRevision ?? "unknown")], ...(account.message ? [["Next", account.message]] : []), ...account.spaces.map((space) => [space.space, `${space.desired ? "desired" : "connected here, not in the account's list"}: ${space.observed}${space.lastRefusal ? ` (${space.lastRefusal})` : ""}${space.custodyRecovery ? "; open the app and choose Move to this account to confirm moving this connection" : ""}${space.machineService === "approval-pending" ? "; machine status service waits for the space owner's approval" : space.machineService ? `; machine status service ${space.machineService}` : ""}`])] as [string, string][] }] })) : []),
     ...(held ? [{ title: "Agents without a Manager (all spaces on this computer)", blocks: [{ kind: "lines" as const, lines: [held] }] }] : []),
     ...(s.agents ?? []).map(inventory => ({ title: `Agents: ${inventory.space}`, blocks: inventory.state === "unreadable"
       ? [{ kind: "lines" as const, lines: [inventory.message] }]
       : inventory.agents.length ? inventory.agents.map(agent => ({ kind: "fields" as const, rows: [["Name", agent.name], ["Application", agent.application], ["Model", agent.model ?? "not pinned"], ["Space", inventory.space], ["Folder", agent.cwd], ["Started", agent.startedAt], ["State", agent.state]] as [string, string][] }))
         : [{ kind: "lines" as const, lines: [heldNeedsConfirmation(s.heldAgents) ? "No agents listed." : "No agents running. Start agents from the dashboard."] }] })),
-    ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...managerStartupRows(manager.startup), ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.managerVersion ? [["Version", manager.retained ? `${manager.managerVersion} (retained)` : manager.managerVersion]] : []), ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : [])] as [string, string][] }] })),
+    ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...managerStartupRows(manager.startup), ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.managerVersion ? [["Version", manager.retained ? `${manager.managerVersion} (retained)` : manager.managerVersion]] : []), ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : agentAppRows(manager, home))] as [string, string][] }] })),
   ] };
 }
 
@@ -236,16 +251,12 @@ async function runningAgentNames(paths: DaemonPaths, home: string | undefined): 
   return names;
 }
 
-function sameNames(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((name, index) => name === right[index]);
-}
-
 /** Turn off automatic start and stop the recorded service. Files, sign-in and spaces stay. */
 async function stop(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
   const values = args.values as { "dry-run"?: boolean; yes?: boolean };
   const { paths, home } = resolveTarget(args);
-  const plan = planUninstall(paths, home);
+  const { plan } = serviceToStop(paths, home, true);
   if (values["dry-run"] === true) {
     writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { ...plan, state: "would-stop" } }, () => ({ sections: [
       { title: "Would stop", blocks: [
@@ -255,33 +266,34 @@ async function stop(args: ParsedArgs): Promise<void> {
     ] }));
     return;
   }
+  // What will stop is shown when it can be read. A list that cannot be read never keeps the service running.
   const shown = await runningAgentNames(paths, home);
-  if (shown === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
-  if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY)) {
-    const listed = shown.length ? ` Stopping the background service also stops these: ${shown.join(", ")}.` : "";
-    throw new CommandFailure("refused", "USAGE_INVALID", `There is no terminal to ask.${listed} Confirm with --yes; nothing was stopped`);
-  }
-  if (shown.length && values.yes !== true) {
+  const agents = shown === undefined ? "Cotal could not read which agents are running; any that are stop with the background service."
+    : shown.length ? `Stopping the background service also stops these: ${shown.join(", ")}.` : undefined;
+  if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY))
+    throw new CommandFailure("refused", "USAGE_INVALID", `There is no terminal to ask.${agents ? ` ${agents}` : ""} Confirm with --yes; nothing was stopped`);
+  if (agents && values.yes !== true) {
     const { createInterface } = await import("node:readline/promises");
     const io = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = (await io.question(`Stopping the background service also stops these: ${shown.join(", ")}. Their managers are asked to stop. Stop it? [y/N] `)).trim().toLowerCase();
+    const answer = (await io.question(`${agents} Stop it? [y/N] `)).trim().toLowerCase();
     io.close();
     if (answer !== "y" && answer !== "yes") {
-      writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { state: "not-stopped", agents: shown } }, () => ({ sections: [
+      writeResult(presentation, { command: "daemon stop", target: { unit: plan.unit }, result: { state: "not-stopped", agents: shown ?? null } }, () => ({ sections: [
         { title: "Not stopped", blocks: [{ kind: "lines", lines: [{ text: "Nothing was stopped.", tone: "hint" }] }] },
       ] }));
       return;
     }
   }
-  if (values.yes === true && shown.length) process.stderr.write(`Stopping these: ${shown.join(", ")}.\n`);
-  const fresh = await runningAgentNames(paths, home);
-  if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
-  if (!sameNames(shown, fresh)) throw new CommandFailure("refused", "CONFLICT", `the running agents changed to: ${fresh.length ? fresh.join(", ") : "none"}. Nothing was stopped`, { remedy: "run the stop again so it names the current agents" });
-  const result = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths, home));
-  writeResult(presentation, { command: "daemon stop", target: { unit: result.unit }, result: { ...result, state: "stopped", agents: fresh } }, () => ({ sections: [
+  if (values.yes === true && agents) process.stderr.write(shown ? `Stopping these: ${shown.join(", ")}.\n` : `${agents}\n`);
+  const { autostart, unconfirmed, ...stopped } = await stopInstalled(paths, home);
+  const left = [
+    ...(autostart === "off" ? [] : [{ text: `${autostart === "on" ? "Automatic start could not be turned off" : "Cotal could not confirm that automatic start is off"}, so the service may start again by itself.`, tone: "waiting" as const }]),
+    ...(unconfirmed.length ? [{ text: `Cotal could not confirm that the agents in these spaces stopped, so they may still be running: ${unconfirmed.join(", ")}.`, tone: "waiting" as const }] : []),
+  ];
+  writeResult(presentation, { command: "daemon stop", target: { unit: stopped.unit }, result: { ...stopped, state: "stopped", agents: shown ?? null, autostart, unconfirmed } }, () => ({ sections: [
     { title: "Stopped", blocks: [
-      { kind: "fields", rows: [["Service", result.unit]] },
-      { kind: "lines", lines: [{ text: `The background service is stopped. Start it again with ${codeSpan(daemonCommandCopy("start", home))}. Nothing was removed.`, tone: "hint" }] },
+      { kind: "fields", rows: [["Service", stopped.unit]] },
+      { kind: "lines", lines: [...left, { text: `The background service is stopped. Start it again with ${codeSpan(daemonCommandCopy("start", home))}. Nothing was removed.`, tone: "hint" }] },
     ] },
   ] }));
 }
@@ -349,7 +361,7 @@ async function status(args: ParsedArgs): Promise<void> {
   const recovered = recovery?.state === "recovered" ? `The background service started its worker after an earlier launch failure: ${recovery.reason}.` : undefined;
   const heldAgents = await heldAgentsForDisplay(home);
   writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result: { ...result, heldAgents }, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, s => {
-    const view = statusView(s);
+    const view = statusView(s, home);
     return recovered ? { ...view, sections: [...view.sections, { title: "Service recovery", blocks: [{ kind: "lines", lines: [recovered] }] }] } : view;
   });
 }
@@ -619,23 +631,24 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   }
   const dry = values["dry-run"] === true;
   if (!dry && values.yes !== true && !process.stdout.isTTY) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon uninstall needs --yes outside a terminal; nothing was removed");
-  const plan = planUninstallCommand(paths, home);
-  const r = dry ? { ...plan, state: "would-remove" as const } : await applyUninstall(paths, home).catch((error: unknown) => {
+  const leftover = await uninstallLeftover(paths, home, dry);
+  const plan = leftover ? undefined : planUninstallCommand(paths, home);
+  const r = leftover ?? (dry ? { ...plan!, state: "would-remove" as const } : await applyUninstall(paths, home).catch((error: unknown) => {
     if (!isDaemonConnectBusy(error, paths.socket)) throw error;
     const status = codeSpan(daemonCommandCopy("status", home));
     const retry = codeSpan(daemonCommandCopy("uninstall", home, values.yes ? ["--yes"] : []));
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the local daemon endpoint is busy; uninstall was not confirmed", {
       remedy: `check ${status} and the native service, then retry ${retry} if the service is still installed`,
     });
-  });
+  }));
   if (!dry) forgetHostedManagerIntents(home ?? homeCotalDir());
   writeResult(presentation, { command: "daemon uninstall", target: { unit: r.unit }, result: r }, () => ({ sections: [
     { title: dry ? "Would remove" : "Removed", blocks: [
-      { kind: "fields", rows: [["Unit", r.unit], ["Path", r.unitPath], ["Installed", r.installedAt]] },
+      { kind: "fields", rows: [["Unit", r.unit], ["Path", r.unitPath], ["Installed", "installedAt" in r ? r.installedAt : "not recorded"]] },
       { kind: "lines", lines: [{ text: dry
         ? "Nothing was stopped, disabled or removed."
         : r.mechanism === "systemd-user" ? "The daemon is stopped and will not start at login. Linger is left enabled, because other user services may rely on it." : "The owned daemon job is stopped and will not start at login. Other user services were not changed.", tone: "hint" },
-        ...("removedServiceRecords" in r ? [{ text: `Removed local service credentials and identity records: ${r.removedServiceRecords.length ? r.removedServiceRecords.join(", ") : "none remained"}. Remote records may remain; remove the computer in the dashboard to revoke its authority.`, tone: "hint" as const }] : [])] },
+        ...("removedServiceRecords" in r && r.removedServiceRecords ? [{ text: `Removed local service credentials and identity records: ${r.removedServiceRecords.length ? r.removedServiceRecords.join(", ") : "none remained"}. Remote records may remain; remove the computer in the dashboard to revoke its authority.`, tone: "hint" as const }] : [])] },
     ] },
   ] }));
 }
@@ -779,11 +792,12 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   const target = { space };
   const warnings = setupAutostartWarnings(paths, home, r.unit, target);
   writeResult(presentation, { command: "daemon setup", target, result: r, warnings }, () => ({ sections: [
-    { title: r.manager?.state === "answering" ? "Ready to launch" : "Connected", blocks: [
+    { title: setupTitle(r), blocks: [
       { kind: "fields", rows: [["Space", r.space], ...(r.manager?.instanceId ? [["Manager instance", r.manager.instanceId] as [string, string]] : []), ...(r.instanceId ? [["Instance", r.instanceId] as [string, string]] : []), ...(r.unit ? [["Unit", r.unit] as [string, string]] : [])] },
       { kind: "lines", lines: [
         ...r.steps.map((s) => ({ text: `${s.step}: ${s.outcome}`, tone: "hint" as const })),
-        ...(r.manager ? [{ text: `Agents can now be launched on this computer from space ${r.space} through Manager instance ${r.manager.instanceId}.`, tone: "hint" as const }, { text: `Machine service: ${r.state}.`, tone: "hint" as const }] : []),
+        ...(r.manager ? [{ text: r.launchReady ? `Agents can now be launched on this computer from space ${r.space} through Manager instance ${r.manager.instanceId}.`
+          : `Agents can't be launched on this computer yet: ${r.steps.find(s => s.step === (r.manager!.connection ? "manager" : "applications"))?.detail ?? r.manager.reason ?? "no agent app is available"}.`, tone: "hint" as const }] : []),
         { text: `${warnings.length ? "" : "The daemon runs as a user service, restarts on its own and reconnects after a restart. "}Read it with ${codeSpan(daemonCommandCopy("service-status", home, [["--space", space]]))}, and close the connection with ${codeSpan(daemonCommandCopy("service-disconnect", home, [["--space", space]]))}.`, tone: "hint" as const },
       ] },
     ] },
@@ -1058,7 +1072,10 @@ async function run(args: ParsedArgs): Promise<void> {
   }
   if (mode !== "desktop") presentationOf(args.values);
   if (mode === "desktop") {
-    return runDesktopBridge({ resolveTarget: () => target(args), version: binVersion(), peerUid, peerPid });
+    const stopped = await runDesktopBridge({ resolveTarget: () => target(args), daemonHome: (args.values as { "daemon-home"?: string })["daemon-home"], version: binVersion(), peerUid, peerPid });
+    // The answer to a stopped request is out. A read it gave up may still run, and the app waits for this process to end.
+    if (stopped) process.stdout.write("", () => process.exit());
+    return;
   }
   if (mode === "name") {
     const { paths, home } = resolveTarget(args);

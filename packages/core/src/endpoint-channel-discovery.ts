@@ -51,7 +51,7 @@ export class EndpointChannelDiscovery {
   /**
    * Read the channel registry from the broker now, for a consumer that reads presence on demand. One
    * batched Direct Get that binds no consumer, decoded as the watch decodes; the result replaces the
-   * cache, so an entry removed since the last read is gone. {@link listChannels} and a join or leave
+   * cache, so an entry removed since the last read is gone. {@link listChannels} and a join
    * read through here first; other cache readers see the last read.
    *
    * Calls made while a read is in flight share it, and every other call reads anew. A failed read
@@ -90,6 +90,12 @@ export class EndpointChannelDiscovery {
   /** This channel's registry config from the local cache (undefined if unset). */
   getChannelConfig(channel: string): ChannelConfig | undefined {
     return isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel) ? undefined : this.channelRegistry.channelConfigs.get(channel);
+  }
+
+  /** Every channel's registry config from the local cache, by channel name: what {@link getChannelConfig}
+   *  answers for one. A copy, so it doesn't follow later changes. */
+  channelConfigs(): ReadonlyMap<string, ChannelConfig> {
+    return new Map([...this.channelRegistry.channelConfigs].filter(([channel]) => !isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)));
   }
 
   /** Effective replay-on-join policy for a channel: per-channel override ?? space default ??

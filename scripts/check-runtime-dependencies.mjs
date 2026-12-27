@@ -59,8 +59,8 @@ const COMPUTED_LOADS = new Map([
   ['@cotal-ai/connector-codex/dist/host.js/pathToFileURL(privateCopy).href', 'private file copy of the Codex worker'],
   ['@cotal-ai/connector-codex/dist/host.js/devUrl', 'source-mode host-worker.ts beside the Codex host'],
   ['@cotal-ai/connector-opencode/dist/personal/index.js/pathToFileURL(join(dir,"current","plugin.js")).href', 'current local plugin beside the OpenCode loader'],
-  ['@cotal-ai/connector-opencode/dist/plugin/shared-seat.mjs/new URL("./index.js", import.meta.url).href', 'adjacent OpenCode plugin for the shared seat'],
-  ['@cotal-ai/connector-opencode/dist/shared/index.js/new URL("../plugin/index.js", import.meta.url).href', 'bundled OpenCode plugin for the shared server'],
+  ['@cotal-ai/connector-opencode/dist/plugin/shared-seat.mjs/new URL("./index.js",import.meta.url).href', 'adjacent OpenCode plugin for the shared seat'],
+  ['@cotal-ai/connector-opencode/dist/shared/index.js/new URL("../plugin/index.js",import.meta.url).href', 'bundled OpenCode plugin for the shared server'],
   ['@cotal-ai/lang/dist/engine/worker-entry.js/module', 'host-provided workflow effect module'],
   ['@cotal-ai/lang/dist/engine/worker-entry.retained.js/module', 'host-provided workflow effect module in the bundled entry'],
   ['@cotal-ai/seat/dist/peercred.js/path', 'shipped native binding path'],
@@ -111,9 +111,9 @@ export function auditPackage(directory) {
       // The bundled broker selects one of the manifest's platform-specific optional dependencies.
       if (key === '@cotal-ai/cli/dist/lib/nats-bin.js/pkg' &&
           Object.keys(manifest.optionalDependencies ?? {}).some(name => name.startsWith('@eplightning/nats-server-'))) continue;
-      // Bundled @1jehuang/jcode-sdk probes its own optional platform binary package via createRequire.
-      if (key === '@cotal-ai/connector-jcode/dist/host.js/`${packageName}/package.json`' &&
-          declared.has('@1jehuang/jcode-sdk')) continue;
+      // The bundled @1jehuang/jcode-sdk looks for its own platform program only when a launch names none, and
+      // the connector always names the person's `jcode`, so that program is not a dependency.
+      if (key === '@cotal-ai/connector-jcode/dist/host.js/`${packageName}/package.json`') continue;
       violations.push({ package: manifest.name, file: builtFile, ...item, specifier: item.expression, dependency: '<computed load requires classification>' });
       continue;
     }

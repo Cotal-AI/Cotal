@@ -25,6 +25,10 @@ export const MAX_PAUSE_SLICE_MS = 30_000;
 
 const MAX_BOUNDARY_PAUSER_TTL_SEC = 600;
 const IDLE_POLL_MS = 50;
+/** How long, and how often, a given-up attempt is taken back. The Manager keeps it while a start it accepted is
+ *  still running, which can take over half a minute. */
+const DROP_WAIT_MS = 60_000;
+const DROP_POLL_MS = 1_000;
 const NON_CARRYABLE_CONNECTORS = new Set(["hermes", "jcode"]);
 
 /** Seat metadata evaluated for a local legacy-Manager cutover attempt. */
@@ -57,7 +61,8 @@ export interface LocalLegacyCutoverDeps {
   readonly hasMaintenanceJournal?: (root: string) => boolean;
   readonly checkSeatIdle: (seat: LocalLegacyCutoverSeat) => Promise<boolean>;
   readonly preparePreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
-  readonly abortPreservation: (attemptId: string) => Promise<void>;
+  /** Whether the Manager confirmed that it has let the attempt go. */
+  readonly abortPreservation: (attemptId: string) => Promise<boolean>;
   readonly commitPreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
   readonly fenceDelivery: () => Promise<() => Promise<void>>;
   readonly stopSourceManager: (attemptId: string) => Promise<void>;
@@ -93,12 +98,12 @@ export interface LocalLegacyCutoverOptions {
 
 /** Closed outcome of a local CLI legacy-Manager boundary-hold cutover attempt.
  *
- *  `interrupted` is every failure from the call that stops the source Manager onward. It is a
- *  separate kind because a stay says the agent host is still serving on its earlier release, and
- *  from that call on nothing here knows that. */
+ *  `interrupted` is every failure from the call that stops the source Manager onward, and a commit
+ *  that failed and that the Manager does not take back. It is a separate kind because a stay says
+ *  the agent host is still serving on its earlier release, and there nothing here knows that. */
 export interface LocalLegacyCutoverOutcome {
   readonly kind: "moved" | "stayed" | "skipped" | "interrupted";
-  readonly reason?: "cap-reached" | "aborted-post-prepare" | "refused" | "custodied" | "outside-custody" | "post-stop-failure";
+  readonly reason?: "cap-reached" | "aborted-post-prepare" | "refused" | "custodied" | "outside-custody" | "commit-unconfirmed" | "post-stop-failure";
   readonly detail?: string;
   readonly userLine?: string;
   readonly attemptId?: string;
@@ -130,7 +135,7 @@ export function legacyStayLine(space: string, oldVersion: string): string {
 }
 
 /** Exact user-facing CLI line for a cutover that failed at or after the call that stops the source
- *  Manager.
+ *  Manager, or in a commit the Manager does not take back.
  *
  *  It states only what this scope knows. Whether the source Manager died, whether the delivery
  *  daemon is serving, and which seats resumed are all unobserved here, so none of them is named,
@@ -297,41 +302,6 @@ async function executeCommittedCut(
   releaseDelivery: () => Promise<void>,
   logs: readonly string[],
 ): Promise<LocalLegacyCutoverOutcome> {
-  const committed = await opts.deps.commitPreservation(attemptId);
-  if (!committed.ok) {
-    const rawReason = committed.reason ?? "commit-preservation-failed";
-    return {
-      kind: "stayed",
-      reason: "refused",
-      detail: rawReason.includes(attemptId) ? "commit-preservation-refused" : rawReason,
-      userLine: legacyStayLine(opts.space, opts.oldVersion),
-      attemptId,
-      holdsPlaced,
-      stops: 0,
-      prepareCalls,
-      abortCalls: 0,
-      deliveryRestarted: false,
-      lift: await finishLift(),
-      logs,
-    };
-  }
-  const preLaunchErr = checkCandidateInstallGate(opts);
-  if (preLaunchErr) {
-    return {
-      kind: "stayed",
-      reason: "refused",
-      detail: preLaunchErr,
-      userLine: legacyStayLine(opts.space, opts.oldVersion),
-      attemptId,
-      holdsPlaced,
-      stops: 0,
-      prepareCalls,
-      abortCalls: 0,
-      deliveryRestarted: false,
-      lift: await finishLift(),
-      logs,
-    };
-  }
   const startAttempt: ServiceAdapterAttempt | { resumeAttempt: string } = opts.stackKind === "controller"
     ? { kind: "maintenance-resume", attemptId }
     : { resumeAttempt: attemptId };
@@ -473,28 +443,37 @@ export async function runLocalLegacyBoundaryCutover(
   let cutLock: MaintenanceLock | undefined;
   let lift: BoundaryHoldReleaseResult | undefined;
   let currentAttemptId: string | undefined;
+  let committing = false;
 
   const finishLift = async (): Promise<BoundaryHoldReleaseResult> => {
     if (!lift) lift = await holdLoop.liftAll();
     await holdLoop.close();
     return lift;
   };
+  /** Take the attempt back. A Manager that keeps it refuses every new agent. A request that fails confirms nothing. */
+  const dropAttempt = async (attemptId: string): Promise<boolean> => {
+    for (const giveUpAt = clock() + DROP_WAIT_MS; ; await pause(DROP_POLL_MS)) {
+      abortCalls++;
+      try { if (await opts.deps.abortPreservation(attemptId)) return true; } catch { /* It confirms nothing. */ }
+      if (clock() >= giveUpAt) return false;
+    }
+  };
   const stayed = (
     reason: "cap-reached" | "aborted-post-prepare" | "refused",
-    resolvedLift: BoundaryHoldReleaseResult,
-    extra: { detail?: string; attemptId?: string } = {},
+    resolvedLift: BoundaryHoldReleaseResult | undefined,
+    extra: { detail?: string; attemptId?: string; kept?: boolean } = {},
   ): LocalLegacyCutoverOutcome => ({
     kind: "stayed",
     reason,
     ...(extra.detail ? { detail: extra.detail } : {}),
-    userLine: legacyStayLine(opts.space, opts.oldVersion),
+    userLine: legacyStayLine(opts.space, opts.oldVersion) + (extra.kept ? " It may refuse new agents until it restarts." : ""),
     ...(extra.attemptId ? { attemptId: extra.attemptId } : {}),
     holdsPlaced,
     stops: 0,
     prepareCalls,
     abortCalls,
     deliveryRestarted,
-    lift: resolvedLift,
+    ...(resolvedLift ? { lift: resolvedLift } : {}),
     logs,
   });
 
@@ -516,19 +495,23 @@ export async function runLocalLegacyBoundaryCutover(
     releaseDelivery = await opts.deps.fenceDelivery();
     prepareCalls = 1;
     const prepared = await opts.deps.preparePreservation(attemptId);
-    if (!prepared.ok || !(await allSeatsStillIdle(opts))) {
-      abortCalls = 1;
-      await opts.deps.abortPreservation(attemptId);
+    // Looked at while the agents still run: the commit below stops them.
+    const incomplete = prepared.ok ? checkCandidateInstallGate(opts) : undefined;
+    if (!prepared.ok || incomplete || !(await allSeatsStillIdle(opts))) {
       const abortRelease = releaseDelivery;
       releaseDelivery = undefined;
       await abortRelease();
       deliveryRestarted = true;
-      const abandonLift = await holdLoop.abandon();
+      lift = await holdLoop.abandon();
       await holdLoop.close();
-      const rawReason = prepared.reason ?? "post-prepare-turn-opened";
+      const rawReason = prepared.reason ?? incomplete ?? "post-prepare-turn-opened";
       const detail = rawReason.includes(attemptId) ? "prepare-preservation-refused" : rawReason;
-      return stayed("aborted-post-prepare", abandonLift, { detail, attemptId });
+      return stayed("aborted-post-prepare", lift, { detail, attemptId, kept: !(await dropAttempt(attemptId)) });
     }
+
+    committing = true;
+    const committed = await opts.deps.commitPreservation(attemptId);
+    if (!committed.ok) throw new Error(committed.reason ?? "commit-preservation-failed");
 
     // The handle is cleared before the call so no path can run it twice, and `deliveryRestarted` is
     // set only once the call has RETURNED. A call that threw restarted nothing anyone here saw.
@@ -545,16 +528,22 @@ export async function runLocalLegacyBoundaryCutover(
     // that call on and returns its own outcome. The fence still has to come back, and a release
     // that throws leaves `deliveryRestarted` false rather than recording a restart nobody saw.
     if (releaseDelivery) {
-      const fn = releaseDelivery;
-      releaseDelivery = undefined;
       try {
-        await fn();
+        await releaseDelivery();
         deliveryRestarted = true;
       } catch { /* the release failed; the field stays false */ }
     }
     const rawDetail = error instanceof Error ? error.message : String(error);
     const detail = currentAttemptId && rawDetail.includes(currentAttemptId) ? "cutover-step-refused" : rawDetail;
-    return stayed("refused", await finishLift(), { detail });
+    // A release that throws must not keep the attempt from being taken back.
+    const liftedAll = await finishLift().catch(() => lift);
+    // A request that was lost can still have reached the Manager.
+    const kept = prepareCalls > 0 && !(await dropAttempt(currentAttemptId!));
+    // A Manager asked to stop its agents that does not take the attempt back may have stopped some.
+    if (kept && committing)
+      return { ...stayed("refused", liftedAll, { detail, attemptId: currentAttemptId }), kind: "interrupted", reason: "commit-unconfirmed",
+        userLine: legacyInterruptedLine(opts.space, opts.oldVersion, opts.targetVersion) };
+    return stayed("refused", liftedAll, { detail, kept });
   } finally {
     if (cutLock) {
       try { releaseMaintenanceLock(cutLock); } catch { /* ignore */ }

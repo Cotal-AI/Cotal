@@ -143,9 +143,11 @@ task's goal in its result, and `goal-result` reads its outcome. A helper with no
 name and its seat slot until its task ends or it is despawned.
 
 Jcode, OpenCode and pi helpers can take a once task. A Claude Code helper takes one when its
-startup shows channels on: Claude's development-channels prompt, then its notice that `server:cotal`
-messages reach the session. Without both, the spawn fails at startup and names the reason, and the
-task is cancelled without running. When a Claude Code helper has to stop itself, it ends the
+startup shows that the task can wake it. With Channels that is Claude's development-channels prompt,
+then its notice that `server:cotal` messages reach the session. Without Channels, Cotal's command
+module has to attach to the session, as for any
+[managed launch](connect-claude.mdx). Otherwise the spawn fails at startup and names the reason, and
+the task is cancelled without running. When a Claude Code helper has to stop itself, it ends the
 `claude` process it was launched as. If it cannot prove that process is still the one launched, it
 leaves it running until a person or its runtime stops it.
 

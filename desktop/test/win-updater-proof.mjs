@@ -166,6 +166,7 @@ async function until(name, observe, accept, timeout = 240_000) {
 const launchApp = (args = []) => {
   const child = spawn(appExe, args, { env, detached: true, stdio: 'ignore', windowsHide: false });
   child.unref();
+  return child.pid;
 };
 const quitApp = async name => {
   const current = await ui('describe');
@@ -270,6 +271,63 @@ async function recoverInterruptedCopy() {
     try { record('Install again final service', await call('daemon', 'status')); } catch (error) { record('Install again final service error', error.message); }
     try { record('Install again final UI', await ui('dump')); } catch (error) { record('Install again final UI error', error.message); }
   }
+}
+
+/** Setup's last step is ended before it checked a file or after the check, with the service still off. Then the app starts: as at sign-in, or as
+ *  setup starts it again after an update, where the update's record says whether its window opens, or by hand. It finishes setup by itself,
+ *  and a window that is open meanwhile says that setup runs. Last, files are damaged after the check, or before setup copied any. Then it
+ *  starts nothing and says what to do. */
+async function proveLastStepFinishes() {
+  const target = join(root, 'N1-setup.exe');
+  const preload = new URL('win-updater-interrupt-finish.mjs', import.meta.url).href;
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const endLastStep = async (name, before) => {
+    const marker = join(out, `${name}.json`);
+    await assert.rejects(() => run(target, ['/S', '/UPDATE'], { env: { ...env, NODE_OPTIONS: `--import=${preload}`, WIN_UPDATER_INTERRUPT_MARKER: marker, WIN_UPDATER_INTERRUPT_BEFORE: before }, timeout: 420_000 }));
+    const service = await nativeService();
+    record(`${name}: last step ended`, { interrupted: JSON.parse(readFileSync(marker, 'utf8')), handover: readHandover(), service, version: installed() });
+    assert.deepEqual([installed(), readHandover()?.phase, service.enabled, service.instances], ['0.164.9', before === 'enable' ? 'ready' : 'copying', false, 0]);
+  };
+  const endApp = async pid => { process.kill(pid); await until('app ended', async () => alive(pid), value => !value, 30_000); };
+  mode = 'valid';
+  const updateRecord = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-apply.json');
+  for (const [name, before, args, reopen] of [['no file checked', 'inspect', ['--background']], ['service still off', 'enable', ['--background'], true], ['quiet update', 'inspect', [], false], ['opened by hand', 'enable', []]]) {
+    await endLastStep(name, before);
+    if (reopen !== undefined) writeFileSync(updateRecord, JSON.stringify({ schema: 1, from: '0.164.8', target: '0.164.9', phase: 'installing', reopen, relaunchPending: true, reason: null }));
+    const app = launchApp(args), shown = reopen ?? !args.includes('--background');
+    if (reopen === undefined && shown) await until(`${name}: says that setup runs`, () => ui('dump'), value => value.pid === app && value.nodes.some(row => row.text.includes('Installing Cotal')), 60_000);
+    await until(`${name}: service runs again`, () => call('daemon', 'status'), value => value.ok && value.result.version === '0.164.9' && value.result.state === 'ready' && readHandover() === null);
+    const window = await ui('describe');
+    record(`${name}: finished`, { setup: readSetupResult(), service: await nativeService(), window });
+    assert.deepEqual([readSetupResult()?.code, window.pid, window.visible], [0, app, shown], 'finished by the app that runs now, with its window as the update left it');
+    // The app takes the update's record away once it has read it. One that stayed would decide for the next app whether its window opens.
+    if (reopen !== undefined) await until(`${name}: result read`, async () => existsSync(updateRecord), value => !value);
+    if (reopen) {
+      await until(`${name}: says that it updated`, () => ui('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+      const view = await ui('dump');
+      record(`${name}: main view`, view);
+      assert.deepEqual(view.nodes.filter(row => ['Download installer', 'Install again'].includes(row.text)), [], 'nothing asks for the installer again');
+    }
+    await endApp(app);
+  }
+  const last = JSON.parse(readFileSync(join(runtime, 'desktop-runtime.json'), 'utf8')).files.at(-1).path;
+  for (const [name, before, file, phase] of [['damaged file', 'enable', last], ['damaged package', 'enable', 'package.json'], ['damaged before the copy', 'inspect', last, 'preparing']]) {
+    await endLastStep(name, before);
+    if (phase) writeFileSync(join(setupHome, 'service-update.json'), JSON.stringify({ ...readHandover(), phase }));
+    writeFileSync(join(runtime, file), 'damaged');
+    const app = launchApp(['--background']);
+    await until(`${name}: window opened`, () => ui('describe'), value => value.pid === app && value.visible);
+    await until(`${name}: offers the installer`, () => ui('text', 'recover'), text => text === 'Download installer');
+    record(`${name}: main view`, await ui('dump'));
+    const service = await nativeService();
+    record(`${name}: refused`, { setup: readSetupResult(), handover: readHandover(), service });
+    assert.deepEqual([readSetupResult()?.code, readHandover()?.phase, service.enabled, service.instances], [21, phase ?? 'copying', false, 0]);
+    if (file === last) assert.ok(readSetupResult().message.includes(file), 'the refusal names the damaged file');
+    await endApp(app);
+  }
+  await run(target, ['/S', '/UPDATE'], { timeout: 420_000 });
+  await until('damaged files: installer repaired them', () => call('daemon', 'status'), value => value.ok && value.result.version === '0.164.9' && value.result.state === 'ready' && readHandover() === null);
+  assert.equal(requests.filter(item => item.path === '/update.exe').length, 0, 'the app downloaded nothing');
 }
 
 let fixture, seat, manager;
@@ -539,6 +597,11 @@ proof: try {
   record('service N kernel lifetime', { pid: before.result.pid, birth: await processBirth(before.result.pid) });
   if (resumeServiceProof) {
     await proveResumeService();
+    break proof;
+  }
+  if (recoveryMode === 'finish') {
+    await proveLastStepFinishes();
+    writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, lastStepFinishedByTheApp: true }, null, 2));
     break proof;
   }
   if (installAgainProof) {

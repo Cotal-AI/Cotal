@@ -16,21 +16,22 @@ import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
 import { watchCleanupScope } from "./endpoint-reply-waits.js";
-import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, kvWatchConsumer } from "./endpoint-dial.js";
+import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, isPublishPermissionDenied, kvWatchConsumer } from "./endpoint-dial.js";
 import type { TransportState } from "./endpoint-options.js";
-import { credsRenewalDelayMs, credsClaims } from "./identity.js";
-import { type IssuedSubjectPermission, type IssuedSubjectPermissions, importNativeSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
-import { isStreamNotFound } from "./jetstream-missing.js";
+import { credsRenewalDelayMs } from "./identity.js";
+import { type IssuedSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
+import { isJetStreamMissing, isStreamNotFound } from "./jetstream-missing.js";
 import { type NativeConnectionBinding, nativeBindingAfter, nativeConnectionBinding, watchNativeConnection } from "./native-connection.js";
 import { nextHeartbeat } from "./presence-heartbeat.js";
 import { ChannelRegistryReadRefusedError, projectionReadSubject, readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 import { PLUGIN_CHANNEL_ROOT } from "./plugin-channel-route.js";
+import { acceptedChannelAccess, declaredChannelAccess, readPresentedCredential, type AcceptedChannelAccess, type ChannelAccess, type PresentedCredential } from "./endpoint-channel-access.js";
 import { PRESENCE_STORAGE } from "./streams.js";
 import { presenceBucket, dmStream, dmDurable, parseSubject } from "./subjects.js";
 import { isFromSubjectSender, authenticatedMessage, isReadableMessagePart } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import type { CotalMessage } from "./types.js";
-import { type Consumer, type ConsumerInfo, type PushConsumer, jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { type Consumer, type ConsumerInfo, type PushConsumer, JetStreamApiCodes, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { type KV, Kvm } from "@nats-io/kv";
 import { PermissionViolationError, RequestError, type NatsConnection } from "@nats-io/transport-node";
 
@@ -56,7 +57,6 @@ export interface EndpointConnectionDeps {
   emitRecoverable: (err: Error) => void;
   emit: (event: string, ...args: unknown[]) => boolean;
   listenerCount: (event: string) => number;
-  deleteOwnConsumer: (consumer: Consumer | PushConsumer) => Promise<void>;
 }
 
 /** One endpoint's connection bind and teardown. Internal: it owns its timers, taps and watch-consumer
@@ -89,7 +89,14 @@ export class EndpointConnection {
   private readonly kvWatchBinds = new Set<Promise<unknown>>();
   private readonly projectionWires = new WeakMap<NatsConnection, ReturnType<typeof watchNativeConnection>>();
   private readonly admittedProjection = new WeakMap<NatsConnection, NativeConnectionBinding & { permissions?: IssuedSubjectPermissions }>();
-  private readonly presentedPermissions = new WeakMap<NatsConnection, () => IssuedSubjectPermissions | undefined>();
+  /** The rights the presented credential states: no `permissions` when it states none, `undefined` when they cannot be read. */
+  private readonly presentedPermissions = new WeakMap<NatsConnection, () => PresentedCredential["rights"]>();
+  /** What the last admitted credential says about channels. No `access` means that it states no rights, or
+   *  with `unreadable` that they could not be read. */
+  private lastChannelAccess?: { access?: AcceptedChannelAccess; unreadable?: true; current: () => boolean };
+  /** The connection whose stored-copy pump a disconnect stopped while its bind was still running. The
+   *  bind starts the pump again before it completes. */
+  private dlvOwed?: NatsConnection;
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly cred: CredentialState, private readonly channelRegistry: ChannelRegistryState, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointConnectionDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "channelDiscovery" | "consumers" | "credentials" | "deliveryLease" | "deliveryPlane" | "liveness" | "presence" | "principalServe" | "provisioning" | "reconnection" | "subscriptions">) {}
 
@@ -133,7 +140,8 @@ export class EndpointConnection {
       this.projectionWires.set(nc, wire);
     }
     const { serverId, cid } = wire.binding();
-    const permissions = this.presentedPermissions.get(nc)?.();
+    const presented = this.presentedPermissions.get(nc)?.();
+    const permissions = presented?.permissions;
     const result = await readPluginChannelRouteProjection(nc, this.identity.space).then(
       (projection) => ({ projection }),
       (error: unknown) => ({ error }),
@@ -156,23 +164,61 @@ export class EndpointConnection {
       throw new Error("plugin channel routing changed; a full endpoint bind is required");
     this.conn.pluginChannelsEnabled = enabled;
     this.conn.pluginChannelEpoch = epoch;
-    this.admittedProjection.set(nc, { serverId, cid, permissions });
+    const admitted = { serverId, cid, permissions };
+    this.admittedProjection.set(nc, admitted);
+    if (!this.identity.userMode) {
+      const last: NonNullable<EndpointConnection["lastChannelAccess"]> = {
+        ...(presented ? { access: permissions && acceptedChannelAccess(this.identity, permissions, enabled) } : { unreadable: true as const }),
+        current: () => (presented?.exp === undefined || Date.now() < presented.exp * 1_000) && this.isAdmittedWire(nc, admitted),
+      };
+      // The credential before it is retired only here, once the broker admitted this one, expired since or not.
+      this.lastChannelAccess = last;
+      if (last.unreadable && this.identity.doConsume) this.emit("warning", new Error("the channel permissions of this connection's credential could not be read, so its channel rights are unknown and stored channel copies wait; connect with a credential whose permissions this client can read"));
+    }
     return true;
   }
+
+  private isAdmittedWire(nc: NatsConnection, admitted: NativeConnectionBinding): boolean {
+    if (this.conn.nc !== nc || this.lifecycle.stopped || this.admittedProjection.get(nc) !== admitted) return false;
+    try {
+      const current = this.projectionWires.get(nc)?.binding();
+      return current?.serverId === admitted.serverId && current.cid === admitted.cid;
+    } catch { return false; }
+  }
+
+  channelAccess(): ChannelAccess {
+    const last = this.lastChannelAccess;
+    const ended = last && !last.current() ? { ended: true as const } : undefined;
+    if (last?.access) return ended ? { ...last.access.view, ...ended, state: "last-known", canRead: () => false, canPost: () => false } : last.access.view;
+    // Neither the launch lists nor an earlier credential's rights stand in for rights that could not be read.
+    if (last?.unreadable) return { ...declaredChannelAccess([], [], "unknown"), unreadable: true, ...ended };
+    // A bound credential that states no rights leaves the launch lists as the only ones known, as a bearer does.
+    if (!this.authed || ((last || this.identity.userMode) && this.identity.allowSubscribe !== undefined && this.identity.allowPublish !== undefined))
+      return { ...declaredChannelAccess(this.identity.allowSubscribe ?? [], this.identity.allowPublish ?? [], this.authed ? "last-known" : "open"), ...ended };
+    return { ...declaredChannelAccess([], [], "unknown"), ...ended };
+  }
+
+  acceptedChannelAccess(): (AcceptedChannelAccess & { current: () => boolean }) | undefined {
+    const last = this.lastChannelAccess;
+    if (last?.access && last.current()) return { ...last.access, current: last.current };
+  }
+
+  /** Whether the last admitted credential's rights decide about stored copies, those it could not be read for included. */
+  hasChannelAccessObservation(): boolean {
+    return this.lastChannelAccess?.access !== undefined || this.lastChannelAccess?.unreadable === true;
+  }
+
+  /** Whether a static credential's rights start and stop this endpoint's stored-copy pump. */
+  private get rightsDriveCopies(): boolean { return this.lastChannelAccess !== undefined && this.identity.doConsume; }
 
   channelRoutingMode(): "legacy" | "isolated" | undefined {
     const nc = this.conn.nc;
     if (!nc || nc.isClosed() || this.lifecycle.stopped || !this.conn.nativeBound || this.identity.dmOnly) return undefined;
     if (!this.authed) return "legacy";
     const admitted = this.admittedProjection.get(nc);
-    if (!admitted) return undefined;
-    try {
-      const current = this.projectionWires.get(nc)?.binding();
-      if (current?.cid !== admitted.cid || current.serverId !== admitted.serverId) return undefined;
-      return this.conn.pluginChannelsEnabled ? "isolated" : "legacy";
-    } catch {
-      return undefined;
-    }
+    return admitted && this.isAdmittedWire(nc, admitted)
+      ? this.conn.pluginChannelsEnabled ? "isolated" : "legacy"
+      : undefined;
   }
 
   /** Authenticated publishers may share reserved names only on a confirmed legacy connection. */
@@ -207,7 +253,7 @@ export class EndpointConnection {
     });
   }
 
-  async bindConnection(): Promise<void> {
+  async bindConnection(refreshStatic = false): Promise<void> {
     this.clearConnectionScoped();
     // Bearer-source endpoints fetch before the FIRST connect, and renew first on a rebuild whose
     // cached token is past its renewal window (a rebuild after a long outage would otherwise
@@ -221,7 +267,8 @@ export class EndpointConnection {
     // whose cached cred is expired or inside its renewal window.
     if (this.identity.credsSource) {
       const stale = !this.cred.currentCreds || credsRenewalDelayMs(this.cred.currentCreds) <= 0;
-      if (stale) await this.parts.credentials.refreshCreds(!this.cred.currentCreds);
+      if (stale || (refreshStatic && this.identity.doConsume && this.identity.allowPublish !== undefined))
+        await this.parts.credentials.refreshCreds(!this.cred.currentCreds);
     }
     // Never dial with material we can already prove is dead. The refresh above is best-effort (a
     // failed renewal emits and retries rather than throwing, so a dead auth service does not
@@ -250,8 +297,7 @@ export class EndpointConnection {
     // The refusal still surfaces on this path: the authenticator throws during the CONNECT, the
     // library closes that attempt, and the reestablish loop's capped backoff re-enters here — where
     // the source re-fetch above is what recovers a renewable endpoint.
-    let watchDeletePermission: IssuedSubjectPermission | undefined;
-    let presentedPermissions: IssuedSubjectPermissions | undefined;
+    let presented: PresentedCredential = {};
     this.conn.nc = await dialerFor(this.identity.servers)({
       servers: this.identity.servers,
       // Keep native failures without eagerly capturing a request-origin stack on every operation.
@@ -281,25 +327,13 @@ export class EndpointConnection {
       // (an empty credential) was never named. Routing it into the checked getter fails it loud
       // instead. Anonymous access stays reachable the only way it should be: by passing no creds.
       ...authOpts({ token: this.identity.token, user: this.identity.user, pass: this.identity.pass, creds: this.cred.currentCreds !== undefined || this.identity.credsSource ? () => this.parts.credentials.presentCreds() : undefined, bearer: this.identity.userMode ? () => this.parts.credentials.presentBearer() : undefined, sentinelCreds: this.identity.sentinelCreds, tls: this.identity.tls,
-        onCreds: (creds) => {
-          watchDeletePermission = undefined;
-          presentedPermissions = undefined;
-          try {
-            const nats = credsClaims(creds).nats;
-            if (nats?.pub !== undefined)
-              watchDeletePermission = importNativeSubjectPermissions({ pub: nats.pub }).publish;
-            if (nats?.sub !== undefined)
-              presentedPermissions = importNativeSubjectPermissions({ ...(nats.pub === undefined ? {} : { pub: nats.pub }), sub: nats.sub });
-          } catch {
-            // Unknown/malformed claims cannot prove a denial. Keep the existing broker check.
-          }
-        },
+        onCreds: (creds) => { presented = readPresentedCredential(creds); },
       }),
     });
     // SPEC §13.12: the control surface requires nats-server >= 2.12; this runs on every
     // fresh connection, including the reconnects the library performs on its own here.
-    this.conn.watchDeletePermissions.set(this.conn.nc, () => watchDeletePermission);
-    this.presentedPermissions.set(this.conn.nc, () => presentedPermissions);
+    this.conn.watchDeletePermissions.set(this.conn.nc, () => presented.watchDelete);
+    this.presentedPermissions.set(this.conn.nc, () => presented.rights);
     this.conn.ownedConnections.add(this.conn.nc);
     const owned = this.conn.nc;
     void owned.closed().then(() => this.conn.ownedConnections.delete(owned));
@@ -474,6 +508,11 @@ export class EndpointConnection {
     this.parts.principalServe.rebindPrincipalServes(false);
     for (const tap of this.taps) this.bindTap(tap);
 
+    while (this.dlvOwed !== undefined && this.dlvOwed === this.conn.nc) {
+      this.dlvOwed = undefined;
+      await this.parts.deliveryPlane.pumpDlv();
+    }
+
     // Bound and live — covers initial start, manual reconnect, AND background self-heal (every
     // path lands here). The single signal an in-process agent's connected flag tracks.
     //
@@ -602,9 +641,9 @@ export class EndpointConnection {
    *  watch + heartbeat, channel registry, and the durable consumers. Re-runnable — a
    *  reconnect calls it again after {@link EndpointConnection.clearConnectionScoped}; every binding is
    *  idempotent (durables bind by name, JetStream dedups by msgID, KV opens are idempotent). */
-  async connectAndBind(): Promise<void> {
+  async connectAndBind(refreshStatic = false): Promise<void> {
     try {
-      await this.bindConnection();
+      await this.bindConnection(refreshStatic);
     } catch (error) {
       await this.closeFailedBind();
       throw error;
@@ -691,7 +730,10 @@ export class EndpointConnection {
         // from that old epoch says nothing about the replacement and must not flip its liveness.
         if (this.conn.nc !== nc) continue;
         // A requested reconnect is reported before the socket closes and `disconnect` follows.
-        if (nativeBindingAfter(s.type) === false) this.conn.nativeBound = false;
+        if (nativeBindingAfter(s.type) === false) {
+          this.conn.nativeBound = false;
+          if (this.rightsDriveCopies) this.parts.deliveryPlane.stopDlv();
+        }
         if (s.type === "disconnect") {
           this.emit("transport", { connected: false, server: s.server } satisfies TransportState);
           continue;
@@ -712,6 +754,14 @@ export class EndpointConnection {
             continue;
           }
           if (this.lifecycle.stopped || this.conn.nc !== nc || nc.isClosed()) continue;
+          const admitted = this.admittedProjection.get(nc);
+          if (this.rightsDriveCopies && this.conn.bound !== nc) this.dlvOwed = nc;
+          else if (this.rightsDriveCopies) {
+            await this.parts.deliveryPlane.pumpDlv().catch((error: Error) => {
+              if (admitted && this.isAdmittedWire(nc, admitted)) this.emitRecoverable(error);
+            });
+            if (!admitted || !this.isAdmittedWire(nc, admitted)) continue;
+          }
           this.recoverPluginChannelsOnNativeReconnect(nc);
           if (this.mayCreatePresenceBucket) this.parts.presence.presenceTransportReconnected();
           // A broker that restarted takes its consumers with it, and the client notices only after
@@ -810,6 +860,24 @@ export class EndpointConnection {
     return Boolean(permission && !issuedPermitsSubject(permission, subject));
   }
 
+  /** Skip only a delete the authenticated connection's well-formed publish claims exclude.
+   *  This is request avoidance, not authority: the broker still enforces every request we send. */
+  watchConsumerDeleteDenied(stream: string, name: string, owner: object | undefined): boolean {
+    const permission = owner && this.conn.watchDeletePermissions.get(owner)?.();
+    return Boolean(permission && !issuedPermitsSubject(permission, `$JS.API.CONSUMER.DELETE.${stream}.${name}`));
+  }
+
+  /** Delete one of this connection's own KV-watch consumers. If the broker refuses the delete,
+   *  it reaps the consumer at its inactive threshold. */
+  async deleteOwnConsumer(consumer: Consumer | PushConsumer): Promise<void> {
+    const { stream_name, name } = await consumer.info(true);
+    if (this.watchConsumerDeleteDenied(stream_name, name, consumer)) return;
+    try { await consumer.delete(); }
+    catch (e) {
+      if (!isJetStreamMissing(e, JetStreamApiCodes.ConsumerNotFound) && !isPublishPermissionDenied(e)) throw e;
+    }
+  }
+
   /** Stop a presence or channel-registry watch and delete its ordered consumer, which the stop
    *  alone leaves on the broker until its five-minute inactive threshold (#3914). A connection
    *  that closed on its own cannot carry the delete, so that consumer is left to the threshold. A
@@ -818,7 +886,7 @@ export class EndpointConnection {
   retireKvWatch(iter: Awaited<ReturnType<KV["watch"]>>, nc = this.conn.nc ?? this.conn.retiringConnection?.nc): void {
     try { iter.stop(); } catch { /* already closed with its connection */ }
     if (!nc || nc.isClosed()) return;
-    const deleting = watchCleanupScope.run(nc, () => this.deps.deleteOwnConsumer(kvWatchConsumer(iter))).catch((e: Error) => this.emitRecoverable(
+    const deleting = watchCleanupScope.run(nc, () => this.deleteOwnConsumer(kvWatchConsumer(iter))).catch((e: Error) => this.emitRecoverable(
       new Error(`a retired KV watch consumer was not deleted (${e.message}); the broker reaps it at its inactive threshold`),
     ));
     this.kvWatchDeletes.add(deleting);
@@ -866,6 +934,8 @@ export class EndpointConnection {
   /** Disarm connection timers, consumers and watches. A connection kept for replies also
    *  disarms its serve and tap subscriptions before waiting. */
   clearConnectionScoped(): void {
+    if (this.conn.nc) this.admittedProjection.delete(this.conn.nc);
+    this.parts.deliveryPlane.stopDlv();
     this.conn.pluginChannelsEnabled = false;
     this.conn.pluginChannelEpoch = undefined;
     if (this.cred.authExpiryReconnectTimer) {

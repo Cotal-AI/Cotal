@@ -82,7 +82,7 @@ async function hostStopsIdle($) {
 
 async function monitor($) {
   const record = JSON.parse(await $.fs.read($.plugin.root + '/dist/cli.json'));
-  const node = record?.argv?.[0];
+  const node = record?.node ?? record?.argv?.[0];
   if (typeof node !== 'string' || !node) throw new Error('missing Cotal CLI record');
   return { node, script: $.plugin.root + '/dist/monitor.cjs' };
 }

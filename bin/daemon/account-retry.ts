@@ -7,6 +7,7 @@ import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { REPAIR_CAPABILITY, type CloudRepair } from "./cloud-repair.js";
+import { changedSince } from "./space-switch.js";
 
 const ACCOUNT_RETRY_EARLY_WINDOW_MS = 600_000;
 const ACCOUNT_RETRY_CEILING_MS = 300_000;
@@ -122,6 +123,7 @@ interface AccountPollHooks {
   beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => void;
   finishRetry: (context: AccountPollContext) => void;
   requireSignIn: (context: AccountPollContext, reason?: "computer-removed") => void;
+  log: (line: string) => void;
 }
 
 /** Ask the token route whether this cached session still stands. The call carries a cancel signal, so the answer is not a JWT held from an earlier call. A rejection is final. A transport problem is not. */
@@ -154,6 +156,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
   const sampled = vitals;
+  // While this poll runs, a change of one space can learn that this computer must sign in again. An older answer then says nothing any more.
+  const overtaken = () => state.mode === "sign-in-required";
   const call = async (method: "PUT" | "GET") => {
     const reading: AccountRead = { method };
     context.reading = reading;
@@ -163,8 +167,9 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     return result;
   };
   const settle = async (method: "PUT" | "GET", result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
-    const bareRefusal = result.status === 401 || result.status === 403;
+    const bareRefusal = (result.status === 401 || result.status === 403) && !accountRemoval(result.body);
     const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
+    if (overtaken()) return { kind: "sign-in" };
     const outcome = classifyAccountRead(result.status, result.body, rejected, result.retryAfterMs);
     if (outcome.kind === "sign-in") { hooks.requireSignIn(context, outcome.reason); return outcome; }
     if (outcome.kind === "transient") hooks.beginRetry(context, outcome.reason, outcome.retryAfterMs, { method, status: result.status });
@@ -180,6 +185,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
+    if (result.repairOmitted && ackKey !== context.sentAck) hooks.log(`daemon: the answer to Repair request ${ack!.revision} does not fit in this computer's report to the account, so the account cannot show it`);
     context.lastHeartbeat = Date.now(); context.sentName = name; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();
@@ -187,11 +193,11 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const current = () => context.intentGeneration === generation;
   const result = await call("GET");
   context.abort.signal.throwIfAborted();
-  if (!current()) return { transient: false };
+  if (!current() || overtaken()) return { transient: false };
   if (result.status === 304) {
     repair?.offer(repairAccount, undefined, false);
     if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal, current));
-    if (!current()) return { transient: false };
+    if (!current() || overtaken()) return { transient: false };
     // The host answered with the same snapshot, so this read is finished and its notice is cleared.
     hooks.finishRetry(context);
     delete state.message;
@@ -206,6 +212,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   context.bindingRevisions = snapshot.bindingRevisions;
   hooks.finishRetry(context);
   state.mode = "account"; delete state.message; state.desiredRevision = Number(snapshot.revision);
+  // The earlier list's tag goes with it. The new list gets its own only once it is applied.
+  delete context.etag;
   context.snapshot = snapshot as unknown as SpaceCatalogSnapshot;
   context.revision = Number(snapshot.revision);
   await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, true, context.abort.signal, current));
@@ -236,27 +244,47 @@ async function withSession<T>(home: string, run: () => Promise<T>): Promise<T> {
   return withIdpSessionDir(home, run);
 }
 
-/** Write one space on or off. A conflict reads again once. A removed computer stops and asks for a sign-in. */
-export async function writeAccountSpaceIntent(home: string, account: AuthSpaceCatalogAccount, machineId: string, spaceId: string, enabled: boolean, context: AccountPollContext, signal: AbortSignal, hooks: Pick<AccountPollHooks, "requireSignIn">): Promise<void> {
+/** What the account says about this computer's spaces now, checked. */
+async function readAccountSpaces(home: string, account: AuthSpaceCatalogAccount, machineId: string, context: AccountPollContext, stop: AbortSignal, hooks: Pick<AccountPollHooks, "requireSignIn">): Promise<{ revision: number; bindingRevisions: Record<string, number> }> {
+  const fresh = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method: "GET", signal: stop });
+  const freshOutcome = classifyAccountRead(fresh.status, fresh.body, false);
+  if (freshOutcome.kind === "sign-in") { hooks.requireSignIn(context, freshOutcome.reason); throw new Error("Sign in again before changing this computer's spaces."); }
+  if (fresh.status === 401 || fresh.status === 403) throw new Error("The account host could not read this computer's spaces. Try again.");
+  const body = bodyOf(fresh.body);
+  if (fresh.status !== 200 || !body || body.machineId !== machineId || !Number.isSafeInteger(body.revision) || Number(body.revision) < 0) throw new Error("The account host could not read this computer's spaces. Try again.");
+  validateCatalogSnapshot(body, account);
+  try { acceptDesiredSpaces(body, machineId); }
+  catch (error) { if (error instanceof Error && error.message === "invalid computer binding revisions") throw new Error("The account host returned invalid space revisions. Refresh your spaces and try again."); throw error; }
+  return body;
+}
+
+/** Whether the account still has this space on by that very switch: turned off, or off and on again, it has not. */
+export async function accountSpaceUnchanged(home: string, account: AuthSpaceCatalogAccount, machineId: string, spaceId: string, revision: number, context: AccountPollContext, signal: AbortSignal, hooks: Pick<AccountPollHooks, "requireSignIn">): Promise<boolean> {
+  const { bindingRevisions } = await readAccountSpaces(home, account, machineId, context, AbortSignal.any([signal, context.abort.signal]), hooks);
+  return bindingOf(bindingRevisions, spaceId) === revision;
+}
+const bindingOf = (revisions: Record<string, number>, spaceId: string): number | undefined => Object.hasOwn(revisions, spaceId) ? revisions[spaceId] : undefined;
+
+/** Write one space on or off. A conflict reads again once. A removed computer stops and asks for a sign-in. `asking` runs right before each
+ *  write and can still refuse it. With `only` the space is turned off as long as its binding has that revision, and a conflict ends it. One that
+ *  is off by then needs no write, but `asking` still runs. Answers the space's binding from before, and the new one where this write turned the space on. */
+export async function writeAccountSpaceIntent(home: string, account: AuthSpaceCatalogAccount, machineId: string, spaceId: string, enabled: boolean, context: AccountPollContext, signal: AbortSignal,
+  hooks: Pick<AccountPollHooks, "requireSignIn"> & { asking?: () => void; only?: number }): Promise<{ before?: number; turnedOn?: number }> {
   const stop = AbortSignal.any([signal, context.abort.signal]);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const fresh = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method: "GET", signal: stop });
-    const freshOutcome = classifyAccountRead(fresh.status, fresh.body, false);
-    if (freshOutcome.kind === "sign-in") { hooks.requireSignIn(context, freshOutcome.reason); throw new Error("Sign in again before changing this computer's spaces."); }
-    if (fresh.status === 401 || fresh.status === 403) throw new Error("The account host could not read this computer's spaces. Try again.");
-    const body = bodyOf(fresh.body);
-    if (fresh.status !== 200 || !body || body.machineId !== machineId || !Number.isSafeInteger(body.revision) || Number(body.revision) < 0) throw new Error("The account host could not read this computer's spaces. Try again.");
-    validateCatalogSnapshot(body, account);
-    try { acceptDesiredSpaces(body, machineId); }
-    catch (error) { if (error instanceof Error && error.message === "invalid computer binding revisions") throw new Error("The account host returned invalid space revisions. Refresh your spaces and try again."); throw error; }
-    const written = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method: "PUT", signal: stop, intent: { spaceId, enabled, expectedRevision: Number(body.revision) } });
+    const { revision, bindingRevisions } = await readAccountSpaces(home, account, machineId, context, stop, hooks), before = bindingOf(bindingRevisions, spaceId);
+    if (hooks.only !== undefined && before !== undefined && before !== hooks.only) throw changedSince();
+    hooks.asking?.();
+    if (hooks.only !== undefined && before === undefined) return {};
+    const written = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method: "PUT", signal: stop, intent: { spaceId, enabled, expectedRevision: revision } });
+    if (written.status === 409 && hooks.only !== undefined) throw changedSince();
     if (written.status === 409 && attempt === 0) continue;
     const writtenOutcome = classifyAccountRead(written.status, written.body, false);
     if (writtenOutcome.kind === "sign-in") { hooks.requireSignIn(context, writtenOutcome.reason); throw new Error("Sign in again or ask the space owner to allow this computer, then try again."); }
     if (written.status === 401 || written.status === 403) throw new Error("The account host refused this space change. Refresh your spaces and try again.");
     const result = bodyOf(written.body);
     if (written.status !== 200 || result?.v !== 1 || result.machineId !== machineId || !Number.isSafeInteger(result.revision)) throw new Error("The account host refused this space change. Refresh your spaces and try again.");
-    return;
+    return { before, turnedOn: enabled && before === undefined && result.revision === revision + 1 ? revision + 1 : undefined };
   }
   throw new Error("This computer's spaces changed again. Refresh your spaces and try again.");
 }

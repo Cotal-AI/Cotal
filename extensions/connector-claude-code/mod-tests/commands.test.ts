@@ -993,6 +993,16 @@ describe('policy', () => {
       plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
     })
   })
+  test('a skill of a plugin whose name is loaded twice is marked, and no plugin is named for it', async ($, on) => {
+    const from = (name: string, plugin: string) => ({ name: `${plugin}:${name}`, source: 'plugin', plugin }) as Entry
+    const { ask } = seat(on, { version: '2.1.358', list: [from('one', 'chosen'), from('two', 'twice'), from('three', 'own')], engine: {
+      plugins: [{ name: 'chosen', scope: 'session', state: 'enabled' }, { name: 'twice', scope: 'session', state: 'enabled' }, { name: 'twice', scope: 'user', state: 'enabled' }, { name: 'own', scope: 'user', state: 'enabled' }],
+    } })
+    await start($)
+    expect((await ask({ op: 'skills' })).skills).toEqual([
+      { name: 'chosen:one', source: 'plugin', plugin: 'chosen' }, { name: 'twice:two', source: 'plugin', ambiguous: true }, { name: 'own:three', source: 'plugin' },
+    ])
+  })
   test('a server list that kept every engine row says it is complete', async ($, on) => {
     const full = seat(on, { version: '2.1.346', engine: { servers: [{ name: 'docs', scope: 'user', state: 'connected' }] } })
     await start($)

@@ -256,7 +256,7 @@ function labelPurgeFailure(error: ChannelLabelPurgeError, target: { space: strin
   if (error.outcome === "unknown")
     return new CommandFailure("unknown", "OPERATION_UNKNOWN", error.message, { target, native, remedy: labelListCommand(target, server), remedyIsCommand: true });
   const unreadable = error.message.startsWith("The display label record for #");
-  const code = unreadable ? "DEPENDENCY_UNAVAILABLE" : error.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(error.code) ?? "DEPENDENCY_UNAVAILABLE";
+  const code = unreadable ? "DEPENDENCY_UNAVAILABLE" : nativeEndpointRefusal(error.code) ?? "DEPENDENCY_UNAVAILABLE";
   return new CommandFailure("refused", code, error.message, { target, native,
     ...(error.code === "unimplemented" && { remedy: "Update the auth service before purging a channel." }) });
 }

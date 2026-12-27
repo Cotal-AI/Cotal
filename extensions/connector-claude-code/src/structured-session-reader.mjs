@@ -1,5 +1,5 @@
 import { dirname, isAbsolute, join } from "node:path";
-import { forkSession, getSessionMessages, listSessions } from "@anthropic-ai/claude-agent-sdk";
+import { forkSession, getSessionMessages, listSessions } from "claude-agent-sdk-files";
 
 const MAX_ITEMS = 257;
 const [kind, dir, sessionId, ...extra] = process.argv.slice(2);

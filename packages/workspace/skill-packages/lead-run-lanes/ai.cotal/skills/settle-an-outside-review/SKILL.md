@@ -1,0 +1,38 @@
+---
+name: settle-an-outside-review
+description: "Decide openly what happens with each problem an outside reviewer found, without overruling it yourself. Use when a review returns problems, or when someone thinks a finding is wrong."
+---
+
+# Settle an outside review
+
+**Use this when** the reviewer returned problems, or when you think that a finding is wrong. A finding is
+not a veto. It is a question that needs an open answer.
+
+## Steps
+
+1. **Wait for the final result.** It says "accepted" or lists problems, and it names the version. Silence
+   or a stopped reviewer is not a result, and it does not mean "no problems".
+2. **For each problem, choose one of two ways:**
+
+   | Way | How |
+   | --- | --- |
+   | **Correct it** | a worker makes a new version. The new version gets its own check |
+   | **Answer it** | someone who may decide checks the finding on the work itself and writes down, with evidence, why it does not apply |
+
+3. **Who may answer a finding:** someone who did not make the work, lead the lane or review it before. They
+   look at the work and the finding, not at the author's explanation. The orchestrator can choose this
+   person. If the project asks for a reviewer with a model from another maker, this applies here too.
+4. **Who may not:** the worker, the lead and the reviewer's own request. You cannot overrule a finding about
+   your own work, and you do not ask the reviewer to change their mind.
+5. **Leave both in the record:** the finding, and the answer with its evidence, name and version. Nothing is
+   removed.
+6. **After a new version, begin again.** Neither an acceptance nor an answer counts for another version.
+   Tell the reviewer what changed and what is no longer in question. If only something unrelated changed,
+   show that it does not touch what was checked.
+
+A problem is closed when the reviewer accepted a corrected version, or when there is an open answer by
+someone who may give it. There is no third way.
+
+## Result
+
+Each problem has a correction with a new check, or an open answer with evidence.

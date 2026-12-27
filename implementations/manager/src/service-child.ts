@@ -31,7 +31,7 @@ export function managerServiceLaunchSpec(path: string, digest: string, space: st
   const bytes = readLocalRecordSource(path, 256 * 1024, true);
   if (!bytes || createHash("sha256").update(bytes).digest("hex") !== digest) throw new CommandFailure("refused", "CONFLICT", "the owned manager launch spec is absent or changed from its declared digest; no agent launch was selected");
   let spec: MeshLaunchSpec;
-  try { spec = parseLaunchSpec(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), "owned manager launch"); }
+  try { spec = parseLaunchSpec(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), "owned manager launch", true); }
   catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the owned manager launch spec is not valid native launch data; document contents were not echoed"); }
   if (spec.space !== space) throw new CommandFailure("refused", "CONFLICT", "the owned manager launch spec names another space; no target was substituted");
   return spec;

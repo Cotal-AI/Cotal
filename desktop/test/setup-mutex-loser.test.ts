@@ -27,7 +27,7 @@ function winner(directory: string, code: number, message: string, name?: string)
   const run = runInNewContext(`${text}; (code, message, name) => outcome(code, message, name)`, {
     JSON, Date, writeFileSync, renameSync, join,
     resultFile: join(directory, 'result.json'), messageFile: join(directory, 'message.txt'), targetVersion: target,
-    state: undefined, skippedProcesses: [], executableNames: [], process: { pid: process.pid, stdout: { write: () => true }, exitCode: undefined },
+    state: undefined, skippedProcesses: [], executableNames: [], blocking: undefined, process: { pid: process.pid, stdout: { write: () => true }, exitCode: undefined },
     lastStep: 'entry',
   }) as (code: number, message: string, name?: string) => void;
   run(code, message, name);

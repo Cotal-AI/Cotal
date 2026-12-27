@@ -27,7 +27,7 @@ import { SPAWN_TIMEOUT_MS } from "../src/agent-supervision.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import { registerCotalTools } from "../src/tools.js";
 import type { AgentConfig } from "../src/config.js";
-import { describeEndpoint, EpEnvelopeError, EP_UNANSWERED } from "@cotal-ai/core";
+import { declaredChannelAccess, describeEndpoint, EpEnvelopeError, EP_UNANSWERED, type ChannelAccess } from "@cotal-ai/core";
 
 let failures = 0, checks = 0;
 function check(label: string, cond: boolean, extra?: unknown): void {
@@ -46,12 +46,22 @@ type InvokeEp = {
   ep: {
     invokeService: (endpoint: string, command: string, args?: Record<string, unknown>, opts?: { target?: unknown; deadlineMs?: number; instanceId?: string }) => Promise<unknown>;
     principal: { owner: string; actor: string };
+    channelAccess: () => ChannelAccess;
+    channelRoutingMode: () => "legacy";
   };
 };
+
+function fixtureChannelAccess(config: AgentConfig) {
+  return {
+    channelAccess: () => declaredChannelAccess(config.allowSubscribe, config.allowPublish, config.userAuth || config.creds ? "last-known" : "open"),
+    channelRoutingMode: () => "legacy" as const,
+  };
+}
 
 function record(agent: MeshAgent, inspectModel?: string): Recorded[] {
   const calls: Recorded[] = [];
   (agent as unknown as InvokeEp).ep = {
+    ...fixtureChannelAccess(agent.config),
     invokeService: (endpoint, command, args, opts) => {
       calls.push({ endpoint, command, args, opts });
       if (command === "inspect") {
@@ -65,7 +75,7 @@ function record(agent: MeshAgent, inspectModel?: string): Recorded[] {
   // This suite grades spawn/audit composition. Owner resolution is exercised on the live broker
   // by named-read-owner, so the constructed raw command boundary does not invent a presence roster.
   (agent as unknown as { invokeEndpointRaw: typeof agent.ep.invokeService }).invokeEndpointRaw = agent.ep.invokeService.bind(agent.ep);
-  (agent as unknown as { _connected: boolean })._connected = true;
+  Object.assign(agent, { _connected: true, _transportConnected: true });
   return calls;
 }
 
@@ -163,10 +173,11 @@ const malformed = await Promise.all(["0s", "abc", "-2", "99999999999999999999d"]
 check("a deadline that is not a positive duration or -1 is refused and nothing is sent", malformed.every((m) => m.reply.isError === true && m.sent === undefined), malformed.map((m) => m.reply.text));
 const taskAgent = new MeshAgent(cfg);
 (taskAgent as unknown as InvokeEp).ep = {
+  ...fixtureChannelAccess(taskAgent.config),
   invokeService: (endpoint) => Promise.resolve({ reply: { ok: true, data: { name: "helper", mode: "pty", once: { goalId: "task-goal", deadlineAt: Date.UTC(2030, 0, 1) } } }, responder: { endpoint, instanceId: "i", epoch: 0 } }),
   principal: { owner: "local", actor: "caller" },
 };
-(taskAgent as unknown as { _connected: boolean })._connected = true;
+Object.assign(taskAgent, { _connected: true, _transportConnected: true });
 const taskReply = await spawnTool!.run(taskAgent, cfg, { name: "helper", prompt: "Do one thing.", once: true });
 check("a once spawn's result names its task goal, its deadline and how to read the outcome",
   /Its task is goal "task-goal", with a deadline of 2030-01-01T00:00:00.000Z/.test(taskReply.text) && /command="goal-result", args=\{"goalId":"task-goal"\}/.test(taskReply.text), taskReply.text);
@@ -202,7 +213,7 @@ const callsUser: Omit<Recorded, "endpoint">[] = [];
   callsUser.push({ command, args, opts });
   return { ok: true, data: command === "inspect" ? { name: args?.name, model: "sonnet" } : { name: args?.name, mode: "pty" } };
 };
-(u as unknown as { _connected: boolean })._connected = true;
+Object.assign(u, { _connected: true, _transportConnected: true });
 const recUserReply = await u.spawn("rev", "reviewer", { agent: "opencode", model: "sonnet" });
 const recUser = callsUser.find((call) => call.command === "spawn");
 check("user mode: spawn forwards harness and model at the command boundary",
@@ -218,7 +229,7 @@ const callsDisagreeing: Omit<Recorded, "endpoint">[] = [];
   callsDisagreeing.push({ command, args, opts });
   return { ok: true, data: { name: args?.name, mode: "pty" } };
 };
-(disagreeing as unknown as { _connected: boolean })._connected = true;
+Object.assign(disagreeing, { _connected: true, _transportConnected: true });
 const disagreementReply = await disagreeing.spawn("rev", undefined, { instance: explicit });
 check(
   "user mode: an explicit instance that differs from credential authority is refused before invoke",
@@ -234,14 +245,16 @@ check("a refused catalog pin identifies the launching Manager without invoking i
 // A personal connection gets its Manager id from a participation lease, so no Manager launched it.
 const participantUid = "llllllllllllllllllllllllll";
 const participant = new MeshAgent({ ...cfg, turnRelay: false, lifecycleUid: participantUid, userAuth: { bearerCmd: ["not-executed"], sentinelCreds: "sentinel", owner: "u_x", actor: "cli" } } as AgentConfig);
-(participant as unknown as { ep: unknown }).ep = { card: { name: cfg.name }, principal: { owner: "u_x", actor: "cli" } };
+(participant as unknown as { ep: unknown }).ep = {
+  ...fixtureChannelAccess(participant.config), card: { name: cfg.name }, principal: { owner: "u_x", actor: "cli" },
+};
 participant.authorizeNativeTurnParticipation({ owner: "u_x", actor: "cli", lifecycleUid: participantUid, name: cfg.name, managerInstanceId: authority, expiresAt: Date.now() + 60_000 });
 const callsParticipant: Omit<Recorded, "endpoint">[] = [];
 (participant as unknown as { managerInvoke: (command: string, args?: Record<string, unknown>, opts?: Recorded["opts"]) => Promise<unknown> }).managerInvoke = async (command, args, opts) => {
   callsParticipant.push({ command, args, opts });
   return { ok: true, data: { name: args?.name, mode: "pty" } };
 };
-(participant as unknown as { _connected: boolean })._connected = true;
+Object.assign(participant, { _connected: true, _transportConnected: true });
 const participantSpawn = await participant.spawn("rev", undefined, { instance: explicit });
 console.log(`participant spawn refusal: ${participantSpawn.error}`);
 check(
@@ -304,13 +317,14 @@ type Result = { text: string; isError?: boolean; structured?: Structured };
 /** `spawn` answers `spawned` from MANAGER; `inspect` throws `failure`. */
 function auditFails(agent: MeshAgent, failure: unknown, spawned: Record<string, unknown> = launched): MeshAgent {
   (agent as unknown as InvokeEp).ep = {
+    ...fixtureChannelAccess(agent.config),
     invokeService: (endpoint, command) => command === "inspect"
       ? Promise.reject(failure)
       : Promise.resolve({ reply: spawned, responder: { endpoint, instanceId: MANAGER, epoch: 0 } }),
     principal: { owner: "local", actor: "caller" },
   };
   (agent as unknown as { invokeEndpointRaw: typeof agent.ep.invokeService }).invokeEndpointRaw = agent.ep.invokeService.bind(agent.ep);
-  (agent as unknown as { _connected: boolean })._connected = true;
+  Object.assign(agent, { _connected: true, _transportConnected: true });
   return agent;
 }
 const spawnWith = async (failure: unknown, spawned?: Record<string, unknown>) =>
@@ -435,7 +449,7 @@ const callsOutside = record(outside);
 const outsideReply = await outside.spawn("helper", undefined, { join: ["ops"] });
 check(
   "a join outside the caller's read ACL is refused before invoke",
-  outsideReply.ok === false && /join: "ops" is not within your read ACL/.test(outsideReply.error ?? "") && callsOutside.length === 0,
+  outsideReply.ok === false && /join: #ops: it's outside your read ACL/.test(outsideReply.error ?? "") && callsOutside.length === 0,
   outsideReply,
 );
 const wild = new MeshAgent(reader);
@@ -511,10 +525,11 @@ check("and endpoints the same way", JSON.stringify(recDefineEp?.args?.endpoints)
 const startedWith = async (args: Record<string, unknown>, data: Record<string, unknown>) => {
   const agent = new MeshAgent(reader);
   (agent as unknown as InvokeEp).ep = {
+    ...fixtureChannelAccess(agent.config),
     invokeService: (endpoint) => Promise.resolve({ reply: { ok: true, data }, responder: { endpoint, instanceId: "i", epoch: 0 } }),
     principal: { owner: "local", actor: "caller" },
   };
-  (agent as unknown as { _connected: boolean })._connected = true;
+  Object.assign(agent, { _connected: true, _transportConnected: true });
   return spawnTool!.run(agent, reader, args);
 };
 const onChannel = await startedWith({ name: "helper", join: ["review"] }, { name: "helper", mode: "tmux" });

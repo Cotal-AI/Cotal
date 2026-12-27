@@ -528,7 +528,7 @@ async function readMachine(selected: Selected, gaps: Gaps, hints: string[]): Pro
     natsProblem: m.natsProblem,
     integrations,
     defaults,
-    connectors: connectors?.map((h) => ({ name: h.name, requires: [...h.requires], missing: h.missing })) ?? null,
+    connectors: connectors?.map((h) => ({ name: h.name, requires: [...h.requires], missing: h.missing, ...(Object.keys(h.desktop).length ? { desktop: h.desktop } : {}), ...(h.unread.length ? { unread: h.unread } : {}) })) ?? null,
     skills: readSkills(gaps),
     web: { installed, installedError, url, urlError },
   };
