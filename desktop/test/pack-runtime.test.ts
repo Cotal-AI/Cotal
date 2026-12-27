@@ -58,17 +58,18 @@ test("a file that the runtime shares with the checkout stays as it is there", as
   assert.equal(readFileSync(checkout, "utf8"), before);
 });
 
-// The rule refuses more than it must, so the last two stop it too.
+// The rule refuses more than it must. A comparison with `.js`, a script that a text holds and a template with a tag stop it too.
 for (const name of ["`./${which}.js`", '"./" + which + ".js"', "`./${which}-worker.js`", '"./" + which + "-worker.js"', '"./" + which + (".js")', '"./" + which + (which ? "-one.js" : ".js")', '`./${which}${which || ".js"}`',
   '"./" + which + "%2Dworker.js"', '"./said-" + (which ? "twice.js" : "later.js")', '`./said-${which || "twice.js"}`',
   '`./${which}-agents/run.js`', `'export const open = (which) => import("./" + which + ".js")'`,
-  '`./${which === ".js"}`', 'which + "index.js"', 'which += "index.js"', 'which.endsWith(`${which}index.js`)', '`${which}${which ? "one.js" : "two.js"}`']) test(`a module whose name is put together as ${name} stops the packing`, async context => {
+  '`./${which === ".js"}`', 'which + "index.js"', 'which += "index.js"', 'which.endsWith(`${which}index.js`)', '`${which}${which ? "one.js" : "two.js"}`',
+  'which.endsWith(".js", which + "index.js")', 'String.raw`./said-twice.js`', 'tag`./${which}\\x2ejs`', 'tag`./\\x68elper.js`', 'tag`./helper\\x2ejs`', 'tag`./said-${"twice.js"}`']) test(`a module whose name is put together as ${name} stops the packing`, async context => {
   const { root } = runtime(context, { "dist/chosen.js": `export const open = (which) => import(${name});\n` });
   await assert.rejects(packRuntime(root, {}), /^Error: @cotal-ai\/one\/dist\/chosen\.js puts the name of a module together\./);
 });
 
-// How the end comes to the rest isn't seen.
-for (const name of ['["./", which, ".js"].join("")', 'which.replace(/[.]ts$/, ".js")']) test(`the end of a name stops the packing wherever it stands, as in ${name}`, async context => {
+// How the end comes to the rest isn't seen here.
+for (const name of ['["./", which, ".js"].join("")', 'which.replace(/[.]ts$/, ".js")']) test(`the end of a name stops the packing by itself, as in ${name}`, async context => {
   const { root } = runtime(context, { "dist/chosen.js": `export const open = (which) => import(${name});\n` });
   await assert.rejects(packRuntime(root, {}), /^Error: @cotal-ai\/one\/dist\/chosen\.js puts the name of a module together\./);
 });
@@ -81,7 +82,7 @@ test("the program itself, which isn't packed, has to write out its names too", a
 
 test("what doesn't put a name together is packed", async context => {
   const { root } = runtime(context, { "dist/looks.js": `export const two = /[a-z]{2}.js/; // \`\${which}.js\`
-export const inside = (folder) => [\`\${folder}/index.js\`, folder + '/' + 'index.js', './' + (folder ? 'one.js' : 'two.js'), 'a\\0index.js', folder.endsWith('.js'), \`\${folder ? './one.js' : './two.js'}?v=1\`];
+export const inside = (folder) => [\`\${folder}/index.js\`, folder + '/' + 'index.js', './' + (folder ? 'one.js' : 'two.js'), 'a\\0index.js', folder.endsWith('.js'), folder.endsWith('.js', 9), \`\${folder ? './one.js' : './two.js'}?v=1\`];
 export const empty = (a, b) => a + (b ? \`\${""}\` : "x") + \`\${a}\${b || \`\${""}\`}\`;
 ` });
   await packRuntime(root, {});
@@ -122,7 +123,7 @@ async function helperStays(context: TestContext, program: string): Promise<boole
 test("a module that nothing names is removed", async context => { assert.equal(await helperStays(context, "export {};\n"), false); });
 
 for (const by of ['import { help } from "./helper.js";', 'import { help } from "./helper.js?v=1";', 'const load = () => import("./helper.js#x");', 'const load = (options) => import("./helper.js", options);', 'const load = () => import(("./helper.js"));',
-  'const load = (options) => import("./%68elper.js", options);', 'const load = () => import("./Helper.js");', 'const place = "dist/HELPER%2Ejs";', 'const place = String.raw`dist\\helper.js`;']) test(`a module stays in its place for ${by}`, async context => { assert.equal(await helperStays(context, `${by}\n`), true); });
+  'const load = (options) => import("./%68elper.js", options);', 'const load = () => import("./Helper.js");', 'const place = "dist/HELPER%2Ejs";']) test(`a module stays in its place for ${by}`, async context => { assert.equal(await helperStays(context, `${by}\n`), true); });
 
 test("a program that imports a module that isn't there stops the packing", async context => {
   await assert.rejects(helperStays(context, 'import { help } from "./helpers.js";\n'), { message: "cotal-ai/dist/cotal.js imports ./helpers.js, and that isn't there." });
