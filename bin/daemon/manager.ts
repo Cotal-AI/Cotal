@@ -1217,7 +1217,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           if (work.seats > 0) throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${work.seats} active seat(s); its applications cannot be refreshed`, command(`stop the seats through Manager ${l.view.instanceId} in space ${space}, then run \`cotal daemon setup --space ${space}\``));
           if (generationAttempts.has(child)) throw generationPendingRefusal(space);
           const attempt = randomUUID();
-          generationAttempts.set(child, attempt);
+          retries.local(attempt); generationAttempts.set(child, attempt); // Holds this space's Manager only.
           l.stopping = true;
           if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
           try {
