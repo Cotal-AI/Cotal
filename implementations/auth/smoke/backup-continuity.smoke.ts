@@ -375,7 +375,12 @@ try {
   const unproved = /^(?!expired: ).*unknown agent or wrong secret/;
   await says("the current lifecycle is valid", /^valid$/);
   writeRevocationTombstone(dir, { owner: OWNER, actor: "worker_c", lifecycleUid: endedUid });
-  await says("a row that still names a revoked lifecycle does not end it", unproved);
+  await says("a row that still names a revoked lifecycle does not end it", /^(?!expired: ).*live grant for it and also has a removal record/);
+  await says("without the agent's token the two records aren't named", unproved, { actorToken: "wrong" });
+  const kept = readFileSync(tombstonePath, "utf8");
+  writeFileSync(tombstonePath, "{");
+  await says("a live row with an unreadable removal record says so", /^(?!expired: ).*live grant for it and can't read its removal record/);
+  writeFileSync(tombstonePath, kept);
   rmSync(endedPath);
   await says("a revoked lifecycle without a row is over", /^expired: .*was revoked$/);
   await says("another space's name does not end it", /^(?!expired: ).*missing/, { space: "other-space" });
