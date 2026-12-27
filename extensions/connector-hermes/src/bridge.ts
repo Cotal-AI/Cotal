@@ -79,7 +79,6 @@ import {
   cotalToolSpecs,
   fmtReplyExcerpt,
   parseToolArgs,
-  NO_TOOL_ARGS,
   type MeshAgent,
   type AgentConfig,
   type Correlation,
@@ -319,17 +318,15 @@ function deskFrame(sock: Socket, frame: Record<string, unknown>, desk: ReturnTyp
 /** Bind the bridge's shared tool surface. The frame arguments have not been validated against
  *  the published descriptor yet. Refuse unmodelled keys here before entering its correlation.
  *
- *  Hermes publishes `cotal_inbox` with no arguments. Validate that narrower shape before supplying
- *  `scope: "pull-only"`, so a caller's `peek` or `scope` cannot be accepted and silently dropped.
- *  Pull-only traffic cannot race the connector's automatic per-turn delivery ack. */
+ *  `cotal_inbox` takes the caller's `peek`, and the bridge adds `scope: "pull-only"`: a pull of quiet
+ *  traffic cannot race the connector's automatic per-turn delivery ack, and a peek clears nothing. */
 function bridgeTools(agent: MeshAgent, config: AgentConfig) {
   const specs = new Map<string, CotalToolSpec>(cotalToolSpecs(config, "hermes").map((s) => [s.name, s]));
   return async (name: string, args: Record<string, unknown>, correlation: Correlation): Promise<{ text: string; isError: boolean }> => {
     const spec = specs.get(name);
     if (!spec) throw new Error(`unknown cotal tool: ${name}`);
-    const published = name === "cotal_inbox" ? { ...spec, schema: NO_TOOL_ARGS } : spec;
-    const caller = parseToolArgs(published, args);
-    const a = name === "cotal_inbox" ? { scope: "pull-only" } : caller;
+    const caller = parseToolArgs(spec, args);
+    const a = name === "cotal_inbox" ? { ...caller, scope: "pull-only" } : caller;
     const r = await agent.withCorrelation(correlation, () => spec.run(agent, config, a));
     return { text: r.text, isError: !!r.isError };
   };
