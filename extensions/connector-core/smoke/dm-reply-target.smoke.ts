@@ -73,21 +73,41 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
   const s = session();
   await s.messaging.withCorrelation({ contextId: "mine", peerId: "bridge" }, () => s.dm());
   s.hear("answer", "mine");
+  const waits = s.unanswered.has("answer");
   const got = await s.dm("answer");
-  check("a peer's answer to this session's own question can be named", same(got, { replyTo: "answer", contextId: "mine" }), got);
+  check("a peer's answer to this session's own question waits for nothing and can be named", !waits && same(got, { replyTo: "answer", contextId: "mine" }), { waits, got });
 }
 {
-  const s = session(), next = session();
+  const s = session();
   s.hear("ask", "thread-1");
   await s.dm("ask");
+  const [again, elsewhere] = await s.messaging.withCorrelation({ replyTo: "ask" }, async () => [await s.dm(), await s.dm(undefined, "other")]);
+  check("a call bound to an answered message still reaches its conversation", same(again, { replyTo: "ask", contextId: "thread-1" }), again);
+  check("a DM to another peer in that call carries neither", same(elsewhere, {}), elsewhere);
+}
+{
+  const s = session(), next = session(), damaged = session(), long = session();
+  s.hear("ask", "thread-1");
+  await s.dm("ask");
+  let imports = 0;
   const rest = {
-    inbox: { exportHandoffState: () => ({ handledIds: [], handledIdsPrev: [], channelModes: [] }), importHandoffState: () => {} },
+    inbox: { exportHandoffState: () => ({ handledIds: [], handledIdsPrev: [], channelModes: [] }), importHandoffState: () => { imports++; } },
     activeTurns: new Map(), settledTurns: new Map(), presence: { exportSwitchedModel: () => undefined, restoreSwitchedModel: () => {} },
   };
   const state = JSON.parse(JSON.stringify(exportAgentHandoff({ ...rest, unanswered: s.unanswered, messaging: s.messaging } as unknown as AgentHandoffParts, [])));
   applyAgentHandoff(state, { ...rest, unanswered: next.unanswered, messaging: next.messaging } as unknown as AgentRestoreTargets);
   const got = await next.dm("ask");
   check("an answered message can still be named after a connector update", same(got, { replyTo: "ask", contextId: "thread-1" }), got);
+  damaged.hear("waiting");
+  imports = 0;
+  const targets = { ...rest, unanswered: damaged.unanswered, messaging: damaged.messaging } as unknown as AgentRestoreTargets;
+  for (const row of [null, ["ask"], ["ask", null], ["ask", {}], [1, { fromId: "bridge" }], ["ask", { fromId: "bridge", contextId: 123 }]])
+    applyAgentHandoff({ ...state, answered: [row] }, targets);
+  check("a handoff with a damaged answered message changes nothing", imports === 0 && damaged.unanswered.has("waiting") && damaged.messaging.answered.size === 0, { imports, answered: [...damaged.messaging.answered] });
+  const many = Array.from({ length: 1_100 }, (_, i) => [`m-${i}`, { fromId: "bridge", contextId: `c-${i}` }]);
+  applyAgentHandoff({ ...state, answered: many }, { ...rest, unanswered: long.unanswered, messaging: long.messaging } as unknown as AgentRestoreTargets);
+  const keys = [...long.messaging.answered.keys()];
+  check("a handoff keeps the newest 1,024 answered messages", keys.length === 1_024 && keys[0] === "m-76" && keys.at(-1) === "m-1099", { size: keys.length, first: keys[0] });
 }
 {
   const s = session();
@@ -95,7 +115,8 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
     s.hear(`m-${i}`, `c-${i}`);
     await s.dm(`m-${i}`);
   }
-  const [oldest, newest] = [await s.dm("m-0"), await s.dm("m-1099")];
-  check("a session forgets the oldest of more than 1,024 answered messages", typeof oldest === "string" && same(newest, { replyTo: "m-1099", contextId: "c-1099" }), { oldest, newest });
+  const [forgotten, oldest] = [await s.dm("m-75"), await s.dm("m-76")];
+  check("a session forgets the oldest of more than 1,024 answered messages",
+    typeof forgotten === "string" && forgotten.includes("not a message from this peer") && same(oldest, { replyTo: "m-76", contextId: "c-76" }), { forgotten, oldest });
 }
 finish();

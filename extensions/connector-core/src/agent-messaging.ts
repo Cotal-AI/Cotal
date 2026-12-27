@@ -24,7 +24,7 @@ import { channelAccessNotice, defaultPostChannel, outsideChannelAccess } from ".
 
 /** How many unanswered directed messages, asked questions, and DM or anycast senders one session
  *  remembers for reply correlation. */
-const MAX_CORRELATIONS = 1024;
+export const MAX_CORRELATIONS = 1024;
 const MAX_REPLY_EXCERPT = 120;
 /** A copy of an excerpt that holds only its own text. V8 keeps a slice as a view of the whole message
  *  and an appended string as a chain of its parts. UTF-16 keeps half a surrogate pair as it is. */
@@ -176,7 +176,7 @@ export class AgentMessaging {
    *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). */
   private stamp(answered?: { id: string; contextId?: string }, recipientId?: string): { stamp: Correlation; own?: string } {
     const c = this.correlation.getStore();
-    const bound = recipientId !== undefined && c?.replyTo ? this.unanswered.get(c.replyTo) : undefined;
+    const bound = recipientId !== undefined && c?.replyTo ? this.known(c.replyTo) : undefined;
     // A DM's own `replyTo` wins, and a bound message from another peer cannot supply this DM's correlation.
     if (c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
       return { stamp: { replyTo: c.replyTo, contextId: c.contextId ?? answered?.contextId ?? this._contextId } };
@@ -184,6 +184,11 @@ export class AgentMessaging {
     // A scope's `contextId` is the caller's own only when the scope names no message it answers.
     const own = c?.replyTo ? undefined : c?.contextId;
     return { stamp: { replyTo: answered?.id, contextId: own ?? this._contextId }, own };
+  }
+
+  /** A message from a peer that a DM can still name, whether or not it waits for an answer. */
+  private known(id: string): { fromId: string; contextId?: string } | undefined {
+    return this.unanswered.get(id) ?? this.answered.get(id);
   }
 
   /** Remember a question this seat asked, so {@link answersQuestion} can recognize its answer. */
@@ -204,14 +209,14 @@ export class AgentMessaging {
    *  caller with its own `contextId` answers only in the conversation its scope names. */
   private answering(peerId: string, replyTo?: string): { id: string; contextId?: string } | undefined {
     if (replyTo) {
-      const e = this.unanswered.get(replyTo) ?? this.answered.get(replyTo);
+      const e = this.known(replyTo);
       if (!e || e.fromId !== peerId)
         throw new Error(`replyTo "${attributionSafe(replyTo)}" is not a message from this peer that this session knows`);
       return { id: replyTo, contextId: e.contextId };
     }
     const c = this.correlation.getStore();
     if (c?.replyTo) {
-      const e = this.unanswered.get(c.replyTo);
+      const e = this.known(c.replyTo);
       return e && e.fromId === peerId ? { id: c.replyTo, contextId: e.contextId } : undefined;
     }
     if (c?.contextId && c.peerId !== peerId) return undefined;

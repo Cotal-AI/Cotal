@@ -1,6 +1,6 @@
 import type { AttentionMode, ChannelMode } from "@cotal-ai/core";
 import type { RecallMark } from "./agent-inbox-model.js";
-import type { AgentMessaging } from "./agent-messaging.js";
+import { MAX_CORRELATIONS, type AgentMessaging } from "./agent-messaging.js";
 import type { ActiveTurn, SettledTurn } from "./agent-turns.js";
 
 /** Private serializable inbox bookkeeping handed across an in-process worker swap. */
@@ -42,7 +42,9 @@ export function parseAgentHandoff(raw: unknown): AgentHandoffState | undefined {
     !pluginFocusSince.every((row) => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" &&
       Number.isSafeInteger(row[1]) && row[1] >= 0))) return undefined;
   if (!Array.isArray(r.unanswered) || !Array.isArray(r.activeTurns) || !Array.isArray(r.settledTurns)) return undefined;
-  if (r.answered !== undefined && !Array.isArray(r.answered)) return undefined;
+  if (r.answered !== undefined && (!Array.isArray(r.answered) ||
+    !r.answered.every((row) => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" &&
+      typeof row[1]?.fromId === "string" && (row[1].contextId === undefined || typeof row[1].contextId === "string")))) return undefined;
   return r as AgentHandoffState;
 }
 
@@ -86,7 +88,7 @@ export function applyAgentHandoff(raw: unknown, targets: AgentRestoreTargets): v
   if (!restored) return;
   targets.inbox.importHandoffState(restored.inbox);
   restoreMap(targets.unanswered, restored.unanswered);
-  restoreMap(targets.messaging.answered, restored.answered ?? []);
+  restoreMap(targets.messaging.answered, (restored.answered ?? []).slice(-MAX_CORRELATIONS));
   restoreActiveTurns(targets.activeTurns, restored.activeTurns);
   restoreMap(targets.settledTurns, restored.settledTurns);
   if (restored.contextId) targets.messaging.setContextId(restored.contextId);
