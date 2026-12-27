@@ -8,7 +8,8 @@
  * platform, without a slow network. The first cell shows that a plain request fails there.
  *
  * In the last cells the first address never answers, as on a line whose IPv6 is broken: a listener there leaves every
- * connection in its full queue. Only Linux drops the packets then, so they run there.
+ * connection in its full queue. Only Linux drops the packets then, so they run there. A question that has half a second or
+ * one second in all must still reach the second address.
  *
  * Needs `openssl` on PATH and a build. Run: pnpm smoke:slow-connect
  */
@@ -93,7 +94,7 @@ syncBuiltinESMExports();
 writeFileSync(tokenFile, "fixture-actor-secret", { mode: 0o600 });
 mkdirSync(join(root, "home"));
 const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: join(root, "home"), USERPROFILE: join(root, "home"),
-  COTAL_HOME: join(root, "home", ".cotal"), COTAL_NO_PROMPT: "1", NODE_EXTRA_CA_CERTS: cert, ...smokeTelemetryOff };
+  COTAL_HOME: join(root, "home", ".cotal"), COTAL_NO_PROMPT: "1", COTAL_SKIP_CONNECTOR_SEED: "1", NODE_EXTRA_CA_CERTS: cert, ...smokeTelemetryOff };
 
 async function run(args: string[], lookup = held): Promise<{ code: number | null; out: string; err: string }> {
   const child = spawn(process.execPath, ["--import", "tsx", "--import", pathToFileURL(lookup).href, ...args], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -104,7 +105,8 @@ async function run(args: string[], lookup = held): Promise<{ code: number | null
   return { code, out: out.trim(), err: err.trim() };
 }
 const evaluate = (source: string, ...flags: string[]) => run([...flags, "--input-type=module", "--eval", source]);
-const core = JSON.stringify(pathToFileURL(join(repo, "packages/core/dist/index.js")).href);
+const built = (file: string) => JSON.stringify(pathToFileURL(join(repo, file)).href);
+const core = built("packages/core/dist/index.js"), workspace = built("packages/workspace/dist/index.js"), endpointCut = built("implementations/cli/dist/lib/endpoint-cut.js");
 const dial = `import net from "node:net"; import { dialerFor } from ${core};
 const servers = SERVERS;
 const nc = await dialerFor(servers)({ servers, maxReconnectAttempts: 0, timeout: 10_000 }).catch((e) => e);
@@ -125,7 +127,7 @@ try {
   check("the question whether the server is reachable is answered there with yes", probed.out === '{"ok":true}', probed);
 
   const plainTcp = await evaluate(dial.replace("ws://localhost:" + port, "nats://localhost:" + plainPort));
-  check("a connection over plain TCP opens there too", plainTcp.out.startsWith("connected"), plainTcp);
+  check("a connection over plain TCP gives the later requests of its process one second too", plainTcp.out === "connected 1000", plainTcp);
 
   const own = await evaluate(dial, "--network-family-autoselection-attempt-timeout=300");
   check("another limit that a person has set stays", own.out.startsWith("could not open a websocket to ws://localhost") && own.out.endsWith(" 300"), own);
@@ -137,6 +139,18 @@ try {
       const [webSocket, tcp] = await Promise.all(answers);
       check("a first address that never answers leaves time for the second, for a WebSocket server", webSocket!.out === '{"ok":true}', webSocket);
       check("and for a server on plain TCP, where the question has one second in all", tcp!.out === "true", tcp);
+
+      const server = `nats://localhost:${plainPort}`;
+      const short = await run(["--input-type=module", "--eval", `import net from "node:net";
+        import { readNatsInfoGreeting, recordMesh } from ${workspace}; import { assertEndpointUnreachable } from ${endpointCut};
+        net.setDefaultAutoSelectFamilyAttemptTimeout(1000); // as the \`cotal\` command does
+        recordMesh({ space: "gone", server: ${JSON.stringify(server)}, root: ${JSON.stringify(join(root, "deleted"))}, mode: "open", origin: "up", ts: new Date(0).toISOString() });
+        const cut = await assertEndpointUnreachable(${JSON.stringify(server)}).then(() => "unreachable", (e) => e.message);
+        console.log(JSON.stringify([(await readNatsInfoGreeting(${JSON.stringify(server)}))?.version, cut])); process.exit(0);`], deadFirst);
+      check("the greeting of a server at the second address is read within one second", short.out.startsWith('["2.12.0",'), short);
+      check("a listener at the second address is found within half a second", short.out.endsWith('to have no listener"]'), short);
+      const forget = await run([join(repo, "bin/cotal.ts"), "space", "forget", "gone", "--json"], deadFirst);
+      check("cotal space forget keeps a space whose server still listens at the second address", forget.code !== 0 && forget.out.includes("LIFECYCLE_BLOCKED") && forget.out.includes("something still listens"), forget);
     } finally { stop(); }
   } else console.log(`not run on ${process.platform}: the cells whose first address never answers`);
 } finally {

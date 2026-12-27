@@ -1,6 +1,6 @@
 import { createConnection } from "node:net";
 import { existsSync } from "node:fs";
-import { dialerFor, mintCreds, newIdentity, probeConnect, isReachable, token } from "@cotal-ai/core";
+import { dialerFor, mintCreds, newIdentity, probeConnect, isReachable, slowConnectWithin, token } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { brokerAddressKey, brokerUrlKey, canonicalRoot, readCurrentSelection, loadMeshes } from "./mesh-registry.js";
 import { isGenuineSpace, type MeshTarget } from "./mesh-target.js";
@@ -271,7 +271,7 @@ export async function readNatsInfoGreeting(
     return null;
   }
   return new Promise((resolve) => {
-    const sock = createConnection({ host, port });
+    const sock = createConnection({ host, port, ...slowConnectWithin(timeoutMs) });
     if (onConnect) sock.once("connect", onConnect);
     let buf = "";
     let done = false;

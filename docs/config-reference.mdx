@@ -335,6 +335,13 @@ other non-empty value when it starts, naming the variable. A blank value uses th
 
 </Callout>
 
+Cotal gives each address of a host one second to connect before it tries the next one. Node's own limit
+is 250 ms, too short for some mobile, satellite or long-distance lines. Set another limit for a command or
+a Manager with `NODE_OPTIONS=--network-family-autoselection-attempt-timeout=<ms>`. A value of 250 counts as
+Node's own limit and is raised too. Where Cotal only asks whether a server answers, an address gets no more
+than a quarter of the time that question has, or 250 ms if that is longer. A launched agent gets
+`NODE_OPTIONS` only when `spawn.env` lists it.
+
 ### Launcher variables
 
 The connector or launcher sets these variables for the spawned child. Sessions read them at startup.
@@ -500,11 +507,6 @@ refuses the old names. An older Hermes launcher mints its own key, so given a ne
 own older sidecar and gateway together. A session launched before the upgrade must be restarted. The lifecycle hook relay
 catches this error, writes one warning to stderr without the values, and skips the relay so the hook
 does not block the session.
-
-Cotal gives each address of a host one second to connect before it tries the next one. Node's own limit
-is 250 ms, too short for some mobile, satellite or long-distance lines. Set another limit with
-`NODE_OPTIONS=--network-family-autoselection-attempt-timeout=<ms>`. A value of 250 counts as Node's own
-limit and is raised too.
 
 ## On-disk layout
 

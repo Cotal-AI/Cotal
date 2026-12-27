@@ -12,8 +12,9 @@ export function allowSlowConnects(): void {
   if (net.getDefaultAutoSelectFamilyAttemptTimeout?.() === NODE_DEFAULT_MS) net.setDefaultAutoSelectFamilyAttemptTimeout(1_000);
 }
 
-/** The same for one socket whose question has `budgetMs` in all. An address gets a quarter of that at most, so that one
- *  that never answers leaves time for the next one and for the dial that may follow. It is never less than Node's 250 ms. */
+/** The same for one socket whose question has `budgetMs` in all. An address gets no more than a quarter of that, or
+ *  250 ms where that is longer, so that one that never answers leaves time for the next one and for the dial that may
+ *  follow. */
 export function slowConnectWithin(budgetMs: number): { autoSelectFamilyAttemptTimeout?: number } {
   allowSlowConnects();
   const limit = net.getDefaultAutoSelectFamilyAttemptTimeout?.();
