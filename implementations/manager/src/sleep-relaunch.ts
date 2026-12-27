@@ -51,7 +51,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagedAgent, Manager, ManagerResumeAgent } from "./manager.js";
-import { removeAsleepSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord, type StoppedSeat } from "./resume.js";
+import { removeAsleepSeatRecord, removeReleasedSeatReference, writeAsleepSeatRecord, type AsleepSeatRecord, type StoppedSeat } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
 import { removeOwned } from "./runtime/index.js";
 import { originalProcessGroup, processHost } from "./runtime/stopped-processes.js";
@@ -256,6 +256,8 @@ export async function retireFencedSleepingSeat(
       ? { creds: idObj.credential.path }
       : agentLifecycleSecretFilePaths(config.workspaceRoot, config.space, name, uid);
 
+  // An agent that ended after its release still has the reference to its process, which names no record from here on.
+  removeReleasedSeatReference(config.workspaceRoot, config.space, name, uid);
   removeAsleepSeatRecord(config.workspaceRoot, config.space, name, state.managerInstanceId!, uid);
   m["turnRelay"].failSeatTurns(name, uid);
   const snapshotSettled = record.agent.launch.source.kind !== "inline" || m["dropInlineSnapshot"](name, uid);

@@ -28,7 +28,7 @@ import { startSidecar } from "./sidecar.js";
 import { hermesLiveSkills } from "./seat-skills.js";
 import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef, moveLegacyHermesFork } from "./seat-home.js";
 import { claimHermesProfile, cleanHermesProfile, profileRequest } from "./profile-session.js";
-import { gatewayChildren, gatewayChildrenGone, gatewayParentAlive, gatewayProcess, killGatewayChildren, type ProcessPin } from "./profile-process.js";
+import { gatewayChildren, gatewayChildrenGone, gatewayParentAlive, gatewayProcess, killGatewayChildren, terminalGroup, type GatewayProcess } from "./profile-process.js";
 import { runWindowsGateway, windowsHostFromPreload, type WindowsHost } from "./windows-gateway.js";
 
 /** Hermes API range this connector is written against (keep in sync with pyproject.toml).
@@ -601,7 +601,7 @@ function runUnixGateway(childEnv: NodeJS.ProcessEnv, sidecar: ReturnType<typeof 
   };
 
   let shuttingDown = false;
-  let recordedParent: ProcessPin | undefined;
+  let recordedParent: GatewayProcess | undefined;
   const shutdown = async (code: number): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -690,19 +690,26 @@ function runUnixGateway(childEnv: NodeJS.ProcessEnv, sidecar: ReturnType<typeof 
   }
 }
 
-async function drainProfileGateway(parent: ProcessPin, terminate: () => void): Promise<void> {
+async function drainProfileGateway(parent: GatewayProcess, terminate: () => void): Promise<void> {
   // Snapshot before uv receives SIGTERM and can leave the gateway reparented.
-  let children: ReturnType<typeof gatewayChildren>;
+  let children: ReturnType<typeof gatewayChildren>, before: Set<number>;
   try {
+    before = terminalGroup(parent.group.pid);
     if (!gatewayParentAlive(parent)) throw new Error("the recorded gateway launcher could not be verified before reading its process tree");
     children = [parent, ...gatewayChildren(processTree(parent.pid).slice(1))];
     if (!gatewayParentAlive(parent)) throw new Error("the recorded gateway launcher exited while reading its process tree");
   } finally { terminate(); }
+  // uv can still start the gateway after this read, and then exit before it. The gateway stays in the terminal's group.
+  const gone = () => {
+    try { return gatewayChildrenGone(children) && [...terminalGroup(parent.group.pid)].every((pid) => before.has(pid)); }
+    catch { return false; }
+  };
   const wait = async (ms: number) => {
     const deadline = performance.now() + ms;
-    while (!gatewayChildrenGone(children) && performance.now() < deadline)
+    let ended = gone();
+    for (; !ended && performance.now() < deadline; ended = gone())
       await new Promise((resolve) => setTimeout(resolve, 25));
-    return gatewayChildrenGone(children);
+    return ended;
   };
   if (await wait(GATEWAY_DRAIN_MS)) return;
   killGatewayChildren(children);

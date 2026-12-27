@@ -68,12 +68,16 @@ async function profileSmoke() {
     fs.writeFileSync(home + '/.env', 'OPENAI_API_KEY=fixture');
     fs.writeFileSync(home + '/auth.json', '{"api_key":"fixture"}');
     fs.writeFileSync(home + '/gateway-ready', '');
-    setInterval(async () => {
-      if (!fs.existsSync(home + '/exit-uv')) return;
-      fs.unlinkSync(home + '/exit-uv');
+    const leaveGateway = async () => {
       const { spawn } = await import('node:child_process');
       const gateway = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], {stdio: 'ignore'});
       gateway.once('spawn', () => process.exit(0));
+    };
+    process.on('SIGTERM', () => fs.existsSync(home + '/start-on-stop') ? void leaveGateway() : process.exit(0));
+    setInterval(() => {
+      if (!fs.existsSync(home + '/exit-uv')) return;
+      fs.unlinkSync(home + '/exit-uv');
+      void leaveGateway();
     }, 20);
   });\n`, { mode: 0o700 });
   const base = { space: "profile-smoke", name: "seat", workspaceRoot: root, cwd: root, model: "smoke", events: false,
@@ -159,6 +163,7 @@ async function profileSmoke() {
   } finally { await stop(fork.child, fork.exited); }
   check("stopping keeps the fork's provenance", existsSync(fork.spec.resumeRecordPath!));
   await orphanedGatewaySmoke({ ...base, name: "orphan-check", lifecycleUid: mintLifecycleUid() });
+  await orphanedGatewaySmoke({ ...base, name: "late-gateway", lifecycleUid: mintLifecycleUid() }, true);
   await earlyStopSmoke({ ...base, name: "early-stop", lifecycleUid: mintLifecycleUid() });
   await failedStartSmoke({ ...base, name: "failed-start", lifecycleUid: mintLifecycleUid() }, uv);
 }
@@ -192,7 +197,8 @@ async function earlyStopSmoke(base: LaunchOpts): Promise<void> {
   else if (left.pid) process.kill(left.pid, "SIGKILL");
 }
 
-async function orphanedGatewaySmoke(base: LaunchOpts): Promise<void> {
+/** uv is gone and its gateway still runs: uv ended by itself, or it started the gateway while the launcher stopped it (`onStop`). */
+async function orphanedGatewaySmoke(base: LaunchOpts, onStop = false): Promise<void> {
   const running = launchFixture(base, true);
   const { home, statePath } = profileOf(base);
   const processPath = join(dirname(dirname(home)), "cotal-gateway-process.json");
@@ -206,11 +212,12 @@ async function orphanedGatewaySmoke(base: LaunchOpts): Promise<void> {
       return JSON.parse(text).process?.group?.pid === group ? text : undefined;
     });
     record = JSON.parse(saved);
-    writeFileSync(join(home, "exit-uv"), "");
+    writeFileSync(join(home, onStop ? "start-on-stop" : "exit-uv"), "");
+    if (onStop) running.child.kill("SIGTERM");
     await until(() => running.child.exitCode ?? undefined);
     await running.exited;
     const sessionId = JSON.parse(readFileSync(statePath, "utf8")).sessionId;
-    check("a self-ended uv leaves the live gateway's proof and credentials in place",
+    check(`${onStop ? "a gateway started during the stop" : "a self-ended uv"} leaves the live gateway's proof and credentials in place`,
       readFileSync(processPath, "utf8") === saved && existsSync(join(home, "auth.json")) && !recordedGatewayExited(record, host));
     assert.throws(() => hermesConnector.buildLaunch({ ...base, reopenSession: sessionId }), /cannot prove the previous gateway exited/);
   } finally {

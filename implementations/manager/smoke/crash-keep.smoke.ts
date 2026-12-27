@@ -835,7 +835,7 @@ async function checkInterruptedOrdinaryWake(manager: TestManager, root: string):
   const boot = bootIdentity()!, earlier = differentBoot(boot), host = processHost();
   assert.ok(host);
   const starter = { pid: first.pid, start: "1" };
-  const unproved = [{ ...starter, boot: earlier }, { ...starter, boot: earlier, host: "0".repeat(64) },
+  const unproved = [{ ...starter, boot, host: "0".repeat(64) }, { ...starter, boot: earlier }, { ...starter, boot: earlier, host: "0".repeat(64) },
     ...(process.platform === "win32" ? [{ ...starter, boot: String(Number(boot) + 1), host }] : [])];
   for (const wakeProcess of unproved) {
     interruptOrdinaryWake(root, entry, wakeProcess);
@@ -845,7 +845,11 @@ async function checkInterruptedOrdinaryWake(manager: TestManager, root: string):
   interruptOrdinaryWake(root, entry, { ...starter, boot: earlier, host });
   assert.equal(sleep["restoreInterruptedWake"](entry), true);
   assert.equal(entry.record.state, "asleep");
+  // An agent that ended after its Manager released it is kept with the reference to its process.
+  const { space } = manager["config"];
+  writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid: first.uid, kind: "pty", id: "0".repeat(32) });
   assert.ok((await manager.despawn(name)).ok);
+  assert.equal(readReleasedSeatReference(root, space, name), undefined, "its removal takes the reference too");
 }
 
 /** An agent can be kept before the Manager's endpoint is registered. Its presence follows the registration. */

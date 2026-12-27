@@ -48,6 +48,12 @@ export function gatewayProcess(pid: number): GatewayProcess {
   return { ...pin(pid), group: pin(group) };
 }
 
+/** The live members of a terminal's process group, without what this launcher itself runs to read them. */
+export function terminalGroup(group: number): Set<number> {
+  const rows = systemRead("/bin/ps", ["-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="]).split("\n").map((line) => line.trim().split(/\s+/));
+  return new Set(rows.filter(([, parent, pgid, state]) => Number(pgid) === group && Number(parent) !== process.pid && !state?.startsWith("Z")).map(([pid]) => Number(pid)));
+}
+
 export function gatewayParentAlive(entry: ProcessPin): boolean {
   try {
     const state = systemRead("/bin/ps", ["-o", "stat=", "-p", String(entry.pid)]);
