@@ -179,6 +179,8 @@ export function sameProvider(left: string | undefined, right: string | undefined
 
 /** What a person calls the place they sign in to. */
 export const hostOf = (provider: string): string => isCotalCloudIdp(provider) ? "Cotal Cloud" : new URL(provider).host;
+/** The same for what may be no address, which has none. */
+const placeOf = (provider: unknown): string => { try { return typeof provider === "string" ? hostOf(provider) : ""; } catch { return ""; } };
 
 export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string }; spaces: ComputerSpace[] }
 
@@ -361,24 +363,19 @@ export function collisionNotice(result: Record<string, unknown>): string {
  *  computer is left out. */
 export const everyAccountAnswered = (result: Record<string, unknown>): boolean => !(Array.isArray(result.failedProviders) && result.failedProviders.length) && result.refresh === "complete";
 
-/** Return a non-blocking notice only when the active provider refreshed successfully. */
-export function catalogRefreshNotice(result: Record<string, unknown>, provider?: string): string {
-  const failed = Array.isArray(result.failedProviders) && result.failedProviders.every(item => typeof item === "string") ? result.failedProviders as string[] : undefined;
-  // A refresh is partial when an account failed or when a listed name is already taken here. Only
-  // the first stops the window; a taken name is reported as a notice below.
-  const collided = Number(result.collisions) > 0;
-  const partial = result.refresh === "failed" || (result.refresh === "partial" && !collided);
-  if (partial && !failed) throw new Error("Some space catalogs could not be refreshed. Saved entries may be out of date.");
-  if (failed?.length && (!provider || failed.some(item => canonicalProvider(item) === canonicalProvider(provider)))) {
-    const host = provider ? new URL(provider).host : failed.map(url => new URL(url).host).join(", ");
-    throw new Error(`Spaces from ${host} could not be refreshed. Saved entries from that host may be out of date.`);
-  }
-  if (Number(result.unreadable) > 0) throw new Error("Some local space registrations could not be read. They were not changed.");
-  const notices = [
-    failed?.length ? `Spaces from ${[...new Set(failed.map(url => new URL(url).host))].join(", ")} could not be refreshed. Saved entries from that host may be out of date.` : "",
-    collisionNotice(result),
-  ].filter(Boolean);
-  return notices.join(" ");
+/** Whose lists a refresh of the accounts couldn't read, by the address of their sign-in. "" stands for somebody that nobody can name. */
+export function unreadLists(result: Record<string, unknown>): string[] {
+  const failed = (Array.isArray(result.failedProviders) ? result.failedProviders : []).map(provider => placeOf(provider) ? provider as string : "");
+  // Something wasn't refreshed and nobody can say whose. A space whose name is taken here makes a refresh partial as well, and has its own sentence.
+  const unnamed = !failed.length && (result.refresh === "failed" || result.refresh === "partial" && !(Number(result.collisions) > 0));
+  return unnamed ? [""] : failed;
+}
+
+/** What is said about those lists. It names the places that the person signed in to. */
+export function unreadNotice(whose: readonly string[]): string {
+  const places = new Set(whose.map(placeOf).filter(Boolean));
+  const spaces = places.size ? `Your spaces from ${new Intl.ListFormat("en", { type: "conjunction" }).format(places)}` : "Some of your spaces";
+  return whose.length ? `${spaces} couldn't be refreshed. The list may be out of date.` : "";
 }
 
 /** Report files left after a successful account switch without exposing local file details. */

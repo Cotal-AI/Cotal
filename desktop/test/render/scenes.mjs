@@ -80,6 +80,7 @@ export const scenes = [
   { name: "no-space-yet", native: { ...working, status: { account: account(), managers: [], agents: [] } } },
   { name: "no-spaces-at-all", native: { ...working, spaces: [], status: { account: account(), managers: [], agents: [] } } },
   { name: "spaces-unread", native: { ...working, spaces: [], status: { account: account(), managers: [], agents: [] }, refusals: { spaces: { code: "OPERATION_UNKNOWN", message: "Cotal stopped waiting." } } }, expect: waitForText("Your spaces couldn't be read") },
+  { name: "adding-the-first-space", native: { ...working, status: { account: account(), managers: [], agents: [] }, hold: ["setup"] }, act: turn("Acme Research"), expect: waitForText("Connecting your spaces") },
   { name: "adding-spaces", native: { ...working, hold: ["setup"], events: { setup: [{ event: "setup-progress", progress: { step: "applications", outcome: "", detail: "" } }] } }, act: steps(turn("Ada's space"), turn("Launch week")), expect: waitForText("Looking for your agent apps") },
   // What is still to come is counted from the moment the window opens.
   { name: "connecting", get native() { return { ...working, status: { ...working.status, account: account([away("acme"), away("personal"), away("launch")]), agents: [], managers: [
@@ -103,6 +104,7 @@ export const scenes = [
   { name: "sign-in-expired", native: { ...working, status: { ...working.status, account: account([connected], { mode: "sign-in-required" }) } }, expect: waitForText("to keep this computer connected") },
   { name: "service-stopped", native: silent("NOT_RUNNING", { installed: true, stopped: "by-you" }), expect: waitForText("The background service is") },
   { name: "service-stopped-spaces", native: working, act: stopped, expect: waitForText("while the background service is stopped") },
+  { name: "service-stopping", native: { ...working, hold: ["stop"] }, act: steps(settings, press("button", "Stop the background service"), press("button", /^Stop$/), press("button", "Home")), expect: waitForText("The background service is stopping") },
   { name: "service-starting", native: { ...working, hold: ["start"] }, act: steps(stopped, press("button", "Start background service")), expect: waitForText("Waiting for the background service") },
   { name: "service-not-running", native: { ...silent("NOT_RUNNING", { account: { idpUrl: CLOUD, label: "ada@example.com" } }), platform: "win32" }, expect: waitForText("The background service") },
   { name: "service-not-running-settings", native: { ...silent("NOT_RUNNING", { account: { idpUrl: CLOUD, label: "ada@example.com" } }), platform: "win32", replies: { service: { ...portrait, availability: "unknown", version: null, location: null, kind: null, own: false, identityKnown: false, agents: null, lines: null } } }, act: settings, expect: waitForText("ada@example.com") },
