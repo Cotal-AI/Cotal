@@ -12,8 +12,10 @@ export interface HomeSurface extends SurfaceState { readonly action?: HomeAction
 
 export interface HomeInput {
   readonly service: ServiceState;
-  /** The person started the service, and it says nothing itself until it runs. */
-  readonly begins: boolean;
+  /** The person started the service, and it says nothing itself until it runs. Or they stop it. */
+  readonly turns?: "on" | "off";
+  /** The person turns a space on here, and the service may not list it yet. */
+  readonly connects: boolean;
   readonly rows: readonly SpaceRow[];
   readonly accounts: readonly ComputerAccount[];
   readonly update: HomeUpdate;
@@ -39,7 +41,7 @@ function problemSurface({ service }: HomeInput): HomeSurface {
   return { ...surfaceOf(full ? "disk-full" : "needs-fix"), title, description: text, ...(next === "none" ? {} : { action: { step: next, label } }) };
 }
 
-function readySurface({ service, rows, accounts }: HomeInput): HomeSurface {
+function readySurface({ service, connects, rows, accounts }: HomeInput): HomeSurface {
   // A space can wait for the person while its agents run. It still works.
   const page = accounts.some(hasDashboard) ? { action: DASHBOARD } : {}, using = rows.filter(row => row.group !== "other"), works = using.some(row => row.word === "Working" || row.word === "Needs you" && row.works);
   if (using.some(row => row.network === "offline")) return surfaceOf("offline");
@@ -68,7 +70,7 @@ function readySurface({ service, rows, accounts }: HomeInput): HomeSurface {
   const signedOut = accounts.find(isSignedOutComputerAccount);
   if (signedOut && accounts.every(isSignedOutComputerAccount)) return { ...surfaceOf("signed-out"), action: signIn(signedOut.idpUrl) };
   if (!accounts.length && !rows.length) return { ...surfaceOf("not-set-up"), action: signIn(undefined) };
-  return { ...surfaceOf(rows.length ? "no-space" : "account-only"), ...page };
+  return { ...surfaceOf(connects ? "starting" : rows.length ? "no-space" : "account-only"), ...page };
 }
 
 /** A computer that was used before only needs its service back. The sign-in and the spaces are still here. */
@@ -82,11 +84,12 @@ function notSetUpSurface({ service, rows }: HomeInput): HomeSurface {
 const unheardSurface = (text: string, again: boolean): HomeSurface => ({ ...surfaceOf("update-failed"), title: "Cotal may not have finished updating", description: text, ...(again ? { action: { step: "result", label: "Check again" } } : {}) });
 
 export function homeSurface(input: HomeInput): HomeSurface {
-  const { service, begins, rows, update: { progress, finish, ended } } = input;
+  const { service, turns, rows, update: { progress, finish, ended } } = input;
   if (finish) return { ...surfaceOf("update-failed"), title: finish.title, description: finish.text, action: { step: finish.action.step === "reinstall" ? "reinstall" : "installer", label: finish.action.label } };
   if (progress) return progress.failed ? { ...surfaceOf("update-failed"), description: progress.text, action: progress.action?.step === "connectors" ? { step: "connectors", label: progress.action.label } : RESTART } : { ...surfaceOf("updating"), description: progress.text };
+  if (turns === "off" && service.phase !== "stopped" && service.phase !== "not-set-up") return surfaceOf("service-stopping");
   // A computer without a space or a sign-in has nothing that connects again, so it goes on asking for that.
-  if (begins && service.phase !== "ready" && (rows.length || service.account || service.overdue)) return surfaceOf("service-starting");
+  if (turns === "on" && service.phase !== "ready" && (rows.length || service.account || service.overdue)) return surfaceOf("service-starting");
   switch (service.phase) {
     case "checking": return surfaceOf("checking");
     case "ready": return readySurface(input);

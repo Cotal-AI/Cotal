@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvalUrl, canonicalProvider, catalogRefreshNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, type Frame } from "../src/model.ts";
+import { approvalUrl, canonicalProvider, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, refreshNotice, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel } from "../src/model.ts";
 
 test("sign-out identifies one or several unconfirmed conversations and an unavailable check", () => {
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space. Its space owner can end it.");
@@ -147,9 +147,14 @@ test("two spellings of one sign-in address are one account", () => {
 });
 
 test("a list that was refreshed in part names the host that failed", () => {
-  assert.equal(catalogRefreshNotice({}), "");
-  assert.throws(() => catalogRefreshNotice({ refresh: "failed" }), /could not be refreshed/);
-  assert.match(catalogRefreshNotice({ refresh: "partial", collisions: 1, collisionSpaces: ["acme"] }), /^acme uses a name another registration on this computer already has/);
+  const said = (whose: string) => `${whose} couldn't be refreshed. The list may be out of date.`, other = "https://cloud.example.com/api/auth";
+  assert.equal(refreshNotice({}), "");
+  assert.equal(refreshNotice({ refresh: "complete", failedProviders: [] }), "");
+  assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP, other] }), said("Your spaces from Cotal Cloud and cloud.example.com"));
+  assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP, other] }, provider => provider === other), said("Your spaces from cloud.example.com"));
+  assert.equal(refreshNotice({ refresh: "failed", failedProviders: [COTAL_CLOUD_IDP] }, () => false), "", "it was about nobody who counts");
+  for (const nobody of [{ refresh: "failed" }, { refresh: "partial" }, { refresh: "complete", failedProviders: [3] }, { refresh: "partial", failedProviders: ["no address"] }]) assert.equal(refreshNotice(nobody), said("Some of your spaces"), JSON.stringify(nobody));
+  assert.match(refreshNotice({ refresh: "partial", collisions: 1, collisionSpaces: ["acme"] }), /^acme uses a name another registration on this computer already has/);
 });
 
 test("a sign-out that stopped at one space names what is still connected and what stopped", () => {

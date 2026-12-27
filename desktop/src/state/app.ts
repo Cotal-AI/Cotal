@@ -105,10 +105,11 @@ export class App implements Context {
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
     this.service.subscribe(() => { this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); this.askForSpaces(); this.readPresence(); this.countAgents(); });
     this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });
-    // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts while it does.
+    // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts or stops, and
+    // that a space is being turned on, while it is.
     let busy = "";
     this.operations.subscribe(() => {
-      const now = [...Object.keys(this.operations.get().all).filter(key => key.startsWith("space:")), this.service.begins()].join();
+      const now = [...Object.values(this.operations.get().all).filter(({ key }) => key.startsWith("space:")).map(({ key, state, turns }) => `${key} ${state} ${turns}`), this.service.turns()].join();
       if (now !== busy) { busy = now; draw(); }
     });
     this.apps.subscribe(() => this.lookIntoTrouble());

@@ -2,7 +2,7 @@ import { uncertain, unknownToService, type Answer } from "../lib/bridge";
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { accountSpace, catalogRefreshNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameProvider, type AccountSpace, type ComputerAccount } from "../model";
+import { accountSpace, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, refreshNotice, sameProvider, type AccountSpace, type ComputerAccount } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, reviewedDisconnect, type DisconnectReview } from "../removal";
 import { accountsOf, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
 import { ADD_QUESTION, MOVE_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
@@ -52,8 +52,6 @@ const HOST_STATES = ["STARTING", "RESTARTING", "STOPPING", "STOPPED", "REFUSED"]
 const leftNothingOn = (error: unknown): boolean => error instanceof DaemonRefusal && error.detail?.turnedOn === false;
 export const spaceKey = (space: string): string => `space:${space}`;
 const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idpUrl, sub]);
-/** What the refresh couldn't do. That the saved entries have gaps is said by the list itself. */
-const refreshNotice = (result: Answer): string => { try { return catalogRefreshNotice({ ...result, unreadable: 0 }); } catch (error) { return (error as Error).message; } };
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */
 export class Spaces extends Store<SpacesState> {
@@ -63,6 +61,8 @@ export class Spaces extends Store<SpacesState> {
   private followed = 0;
   /** The accounts were asked for their lists, by the window or by the person. */
   private begun = false;
+  /** What the last refresh answered, or what is said about one that failed as a whole. */
+  private outcome: Answer | string = "";
   /** How it stands with the list of each account that is signed in. A sign-out ends the record, so an answer to what was asked before that counts
    *  for nobody. `owed`: nobody has asked since the account's host was last away. `given`: it gave its list the last time. */
   private readonly lists = new Map<string, { owed: boolean; given: boolean }>();
@@ -96,6 +96,13 @@ export class Spaces extends Store<SpacesState> {
   }
 
   private owes(account: ComputerAccount): boolean { return !isAway(account) && this.list(account).owed; }
+
+  /** What the last refresh couldn't do for the accounts that are signed in now. */
+  private unheard(): string {
+    const { status } = this.service.get(), signedIn = this.signedIn();
+    if (status && !signedIn.length) return "";
+    return typeof this.outcome === "string" ? this.outcome : refreshNotice(this.outcome, provider => !status || signedIn.some(({ idpUrl }) => sameProvider(idpUrl, provider)));
+  }
 
   /** Whether the accounts have to be asked: for the first time, or because one owes its list. That is one that somebody signed in to in a
    *  terminal, or one whose host was away, which the service says. What runs for an account here goes first. */
@@ -143,7 +150,8 @@ export class Spaces extends Store<SpacesState> {
       // The list says by itself that it has gaps, so what else the refresh has to say comes first.
       if (!refresh) return;
       answered(everyAccountAnswered(result));
-      this.set({ notice: refreshNotice(result) || (partial ? UNREADABLE : "") });
+      this.outcome = result;
+      this.set({ notice: this.unheard() || (partial ? UNREADABLE : "") });
     } catch (error) {
       const unseen = uncertain(error);
       if (signal?.aborted && !unseen) throw error;
@@ -153,7 +161,8 @@ export class Spaces extends Store<SpacesState> {
       this.set({ unread: !this.get().loaded });
       if (!refresh) return;
       answered(false);
-      this.set({ notice: unseen ? "Cotal stopped waiting before the refresh ended. The list may be out of date." : error instanceof DaemonRefusal ? "Your spaces couldn't be refreshed. The list may be out of date." : (error as Error).message });
+      this.outcome = `${unseen ? "Cotal stopped waiting before the refresh ended." : "Your spaces couldn't be refreshed."} The list may be out of date.`;
+      this.set({ notice: this.outcome });
       // It may have saved a newer list before it ended.
       if (unseen) await this.load(false);
     } finally { if (refresh) this.set({ asking: this.get().asking - 1 }); }
@@ -184,7 +193,10 @@ export class Spaces extends Store<SpacesState> {
     if (phase !== "ready" || !status || reading === this.followed) return;
     this.followed = reading;
     const signedIn = this.signedIn(), names = signedIn.map(nameOf);
-    for (const name of this.lists.keys()) if (!names.includes(name)) this.lists.delete(name);
+    const gone = [...this.lists.keys()].filter(name => !names.includes(name));
+    for (const name of gone) this.lists.delete(name);
+    // What the last refresh couldn't do for somebody who signed out since is over.
+    if (gone.length) this.set({ notice: this.unheard() || (this.get().partial ? UNREADABLE : "") });
     for (const account of signedIn) if (isAway(account)) this.list(account).owed = true;
     for (const space of Object.keys(this.get().attempts)) this.settle(space);
     // That a space didn't connect is over once it has.
@@ -464,6 +476,7 @@ export class Spaces extends Store<SpacesState> {
 
   /** The button on a row, whatever it is for. */
   fix(row: SpaceRow): Promise<void> {
+    const stands = () => this.now(row.space)?.fix?.label === row.fix?.label;
     switch (row.fix?.action) {
       case "recover": return Promise.resolve(this.askMove(row));
       case "start": return this.start(row);
@@ -471,8 +484,8 @@ export class Spaces extends Store<SpacesState> {
       case "remove": return this.askRemove(row);
       case "restart-service": return Promise.resolve(this.app.ask("restart"));
       // The connections belong to the computer and not to one space, and so does what puts them right.
-      case "connectors": return this.fixes.settle("", row.fix.label, "Setting up agent apps…");
-      case "fix": return this.fixes.settle(row.space, row.fix.label, DOING[row.fix.label] ?? "Finishing…");
+      case "connectors": return this.fixes.settle("", row.fix.label, "Setting up agent apps…", stands);
+      case "fix": return this.fixes.settle(row.space, row.fix.label, DOING[row.fix.label] ?? "Finishing…", stands);
       default: return Promise.resolve();
     }
   }

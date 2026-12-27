@@ -26,7 +26,7 @@ export class Home extends Store<HomeState> {
 
   /** `now` shows everything as it is at this moment, because the person asked. So does a start they asked for. */
   refresh = (now = false): void => {
-    const service = this.service.get(), at = Date.now(), status = service.status ?? {}, begins = this.service.begins();
+    const service = this.service.get(), at = Date.now(), status = service.status ?? {}, turns = this.service.turns(), begins = turns === "on";
     const quiet = begins ? ROW_COPY.waitsForService : service.phase === "stopped" || unsureOf(service) ? ROW_COPY.serviceStopped : service.phase === "not-set-up" ? ROW_COPY.serviceNotSetUp : ROW_COPY.waitsForService;
     const gone = service.phase !== "ready", read = this.spaces.rows(status, at).map((row): SpaceRow => {
       if (!gone || row.group === "other" && !row.unsaid) return row;
@@ -43,7 +43,11 @@ export class Home extends Store<HomeState> {
       return { ...row, ...surface, ...(surface.word === word ? {} : { fix: undefined }) };
     });
     this.rows = held;
-    const { surface, memory } = holdSurface(this.surface, homeSurface({ service, begins, rows: read, accounts: accountsOf(service.status), update: this.update() }), at, now || begins);
+    const connects = this.app.operations.running().some(item => item.key.startsWith("space:") && item.state === "running" && item.turns === "on");
+    const next = homeSurface({ service, turns, connects, rows: read, accounts: accountsOf(service.status), update: this.update() });
+    // Where no space was in use, one that comes is no connection that was lost.
+    const first = next.cause === "starting" && ["no-space", "account-only"].includes(String(this.surface?.shown.cause));
+    const { surface, memory } = holdSurface(this.surface, next, at, now || turns !== undefined || first);
     this.surface = memory;
     this.set({ surface, rows });
     clearTimeout(this.timer);

@@ -361,24 +361,15 @@ export function collisionNotice(result: Record<string, unknown>): string {
  *  computer is left out. */
 export const everyAccountAnswered = (result: Record<string, unknown>): boolean => !(Array.isArray(result.failedProviders) && result.failedProviders.length) && result.refresh === "complete";
 
-/** Return a non-blocking notice only when the active provider refreshed successfully. */
-export function catalogRefreshNotice(result: Record<string, unknown>, provider?: string): string {
-  const failed = Array.isArray(result.failedProviders) && result.failedProviders.every(item => typeof item === "string") ? result.failedProviders as string[] : undefined;
-  // A refresh is partial when an account failed or when a listed name is already taken here. Only
-  // the first stops the window; a taken name is reported as a notice below.
-  const collided = Number(result.collisions) > 0;
-  const partial = result.refresh === "failed" || (result.refresh === "partial" && !collided);
-  if (partial && !failed) throw new Error("Some space catalogs could not be refreshed. Saved entries may be out of date.");
-  if (failed?.length && (!provider || failed.some(item => canonicalProvider(item) === canonicalProvider(provider)))) {
-    const host = provider ? new URL(provider).host : failed.map(url => new URL(url).host).join(", ");
-    throw new Error(`Spaces from ${host} could not be refreshed. Saved entries from that host may be out of date.`);
-  }
-  if (Number(result.unreadable) > 0) throw new Error("Some local space registrations could not be read. They were not changed.");
-  const notices = [
-    failed?.length ? `Spaces from ${[...new Set(failed.map(url => new URL(url).host))].join(", ")} could not be refreshed. Saved entries from that host may be out of date.` : "",
-    collisionNotice(result),
-  ].filter(Boolean);
-  return notices.join(" ");
+/** What a refresh of the accounts couldn't do, in words for the person. It names the accounts that `counts` lets count. */
+export function refreshNotice(result: Record<string, unknown>, counts: (provider: string) => boolean = () => true): string {
+  const listed: unknown[] = Array.isArray(result.failedProviders) ? result.failedProviders : [], named = listed.filter((item): item is string => typeof item === "string");
+  const failed = named.filter(counts);
+  // Something wasn't refreshed and nobody is named. A space whose name is taken here makes a refresh partial as well, and has its own sentence.
+  const unnamed = !named.length && (listed.length > 0 || result.refresh === "failed" || result.refresh === "partial" && !(Number(result.collisions) > 0));
+  const hosts = new Set(failed.flatMap(provider => { try { return [hostOf(provider)]; } catch { return []; } }));
+  const whose = hosts.size ? `Your spaces from ${new Intl.ListFormat("en", { type: "conjunction" }).format(hosts)}` : "Some of your spaces";
+  return [failed.length || unnamed ? `${whose} couldn't be refreshed. The list may be out of date.` : "", collisionNotice(result)].filter(Boolean).join(" ");
 }
 
 /** Report files left after a successful account switch without exposing local file details. */

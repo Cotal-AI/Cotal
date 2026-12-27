@@ -297,8 +297,8 @@ export class Service extends Store<ServiceState> {
     throw new DaemonRefusal("OPERATION_UNKNOWN", "The background service didn't say how this ended.");
   }
 
-  /** Whether it is being started because the person asked for it. */
-  begins(): boolean { const running = this.app.operations.of("service"); return running?.state === "running" && running.turns === "on"; }
+  /** Whether the person's start of it is under way, or their stop. */
+  turns(): "on" | "off" | undefined { const running = this.app.operations.of("service"); return running?.state === "running" ? running.turns : undefined; }
 
   start(again = false): Promise<void> {
     return this.app.operations.run("service", { label: "Starting the background service…", failure: "The background service didn't start", turns: "on", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
@@ -316,7 +316,7 @@ export class Service extends Store<ServiceState> {
 
   /** The person has seen which agents stop. It stops whatever runs by then. */
   stop(agents: readonly string[] = []): Promise<void> {
-    return this.app.operations.run("service", { label: "Stopping the background service…", failure: "The background service is still running", way: "leave", again: () => void this.stopAgain() }, async () => {
+    return this.app.operations.run("service", { label: "Stopping the background service…", failure: "The background service is still running", way: "leave", turns: "off", again: () => void this.stopAgain() }, async () => {
       const result = await this.app.bridge.request({ op: "stop", confirm: true, agents: [...agents] });
       await this.done(result, ["stopped"]);
       await this.read();
@@ -353,7 +353,7 @@ export class Service extends Store<ServiceState> {
 
   /** Only after the person answered what it stops, also when they try a failed one again. */
   remove(agents: readonly string[] = [], run: AskedRun = "none"): Promise<void> {
-    return this.app.operations.run("service", { label: "Removing the background service…", failure: "The background service is still set up", way: "leave", again: error => void (uncertain(error) ? this.check() : this.app.ask("remove")) }, async ({ live }) => {
+    return this.app.operations.run("service", { label: "Removing the background service…", failure: "The background service is still set up", way: "leave", turns: "off", again: error => void (uncertain(error) ? this.check() : this.app.ask("remove")) }, async ({ live }) => {
       const removed = this.app.bridge.request({ op: "remove-service", confirm: true, agents: [...agents], run });
       if (await this.replaced("remove", removed, live)) return;
       if ((await removed).state === "kept") throw new DaemonRefusal("CONFLICT", "Another copy of Cotal set it up, so this app left it in place.", "SERVICE_KEPT");

@@ -28,9 +28,9 @@ test("a service that doesn't answer holds nothing back", async context => {
   it.app.ask("stop");
   it.app.answer();
   await settle();
-  assert.equal(it.sent("stop").length, 1, "Stop goes out while the first read is still waiting");
+  assert.deepEqual([it.sent("stop").length, it.app.home.get().surface.title], [1, "The background service is stopping"], "Stop goes out while the first read is still waiting");
   await it.pass(5_000);
-  assert.equal(it.app.home.get().surface.title, "The background service is restarting");
+  assert.deepEqual([it.app.service.get().phase, it.app.home.get().surface.title], ["silent", "The background service is stopping"]);
 });
 
 test("the list of agent apps waits for nothing else the window reads as it opens", async context => {
