@@ -422,6 +422,8 @@ class CotalAdapter(BasePlatformAdapter):
             work = lambda: self._skill_request(str(frame["t"]))  # noqa: E731
         elif frame.get("t") == "sleep_check":
             work = self._sleep_check
+        elif frame.get("t") == "room":
+            work = lambda: self._room(frame.get("msg") or {})  # noqa: E731
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
@@ -601,13 +603,32 @@ class CotalAdapter(BasePlatformAdapter):
             # Not taken: free the bridge's in-flight slot without an ack, so the answer is kept.
             self._client.deferred(recv_key)
 
-    async def _inject(self, msg: dict) -> None:
-        # A profile-level MCP write stays exclusive until its registry read-back finishes.
-        if self._session_control.locked():
-            raise InjectionRefused("the gateway is applying an owner control")
+    async def _room(self, msg: dict) -> dict:
+        """The chat a message runs in, whether a turn runs there, and whether there is no place behind that
+        turn. The gateway holds one message there, and from Hermes 0.18 to 0.21 it can lose any further one."""
+        asker = self._asker(msg)
+        if asker and "session_key" in asker:
+            return {"chat": asker["session_key"], "turn": False, "next": False}
+        key = self._session_key(self._source(msg, asker))
+        listed, task = key in self._active_sessions, self._session_tasks.get(key)
+        # After a `/stop` the next message already runs while its chat counts as free, and one handed over
+        # then would run beside it.
+        unlisted = not listed and task is not None and not task.done()
+        return {
+            "chat": key,
+            "turn": listed or unlisted,
+            "next": unlisted or key in self._pending_messages or self._session_control.locked(),
+        }
+
+    def _asker(self, msg: dict) -> Optional[dict]:
+        """The session that a message answers: the answer to a question one of our sessions asked runs in
+        that session. The sidecar has checked that its sender is the peer the question went to."""
+        return replies.asking_session(msg.get("contextId")) if msg.get("answersQuestion") is True else None
+
+    def _source(self, msg: dict, asker: Optional[dict]) -> Any:
+        """Where the gateway runs a message: in the session it answers, or in the chat it came from."""
         kind = msg.get("kind")
         sender = shown_sender(msg)
-
         if kind == "channel":
             ch = msg.get("channel") or "general"
             chat_id, chat_name = f"channel:{ch}", f"#{ch}"
@@ -615,11 +636,24 @@ class CotalAdapter(BasePlatformAdapter):
             chat_id, chat_name = f"notice:{msg['notice']}", f"{msg['notice']} notices"
         else:  # dm / anycast → a turn whose reply goes straight back to the sender
             chat_id, chat_name = f"dm:{msg.get('fromId')}", sender
-        chat_type = chat_type_for(chat_id)
+        source_fields = asker or dict(
+            chat_id=chat_id,
+            chat_name=chat_name,
+            chat_type=chat_type_for(chat_id),
+            user_id=msg.get("fromId"),
+            user_name=sender,
+        )
+        # Hermes keys groups on the alternate participant ID first. Use the channel for that
+        # part of the key, including answers routed back here, and keep the real sender for auth.
+        if source_fields["chat_type"] == "group":
+            source_fields["user_id_alt"] = source_fields["chat_id"]
+        return self.build_source(**source_fields)
 
-        # The answer to a question one of our sessions asked runs in that session. The sidecar has
-        # checked that its sender is the peer the question went to.
-        asker = replies.asking_session(msg.get("contextId")) if msg.get("answersQuestion") is True else None
+    async def _inject(self, msg: dict) -> None:
+        # A profile-level MCP write stays exclusive until its registry read-back finishes.
+        if self._session_control.locked():
+            raise InjectionRefused("the gateway is applying an owner control")
+        asker = self._asker(msg)
         if asker and "session_key" in asker:  # a session on another platform
             try:
                 taken = replies.inject(format_injection(msg), asker["session_key"])
@@ -639,25 +673,11 @@ class CotalAdapter(BasePlatformAdapter):
                 asker["session_key"],
             )
             raise InjectionRefused(asker["session_key"])
-        if asker:
-            source_fields = asker
-        else:
-            if msg.get("id"):
-                self._answering[msg["id"]] = msg.get("contextId")
-                if len(self._answering) > MAX_ANSWERING:
-                    del self._answering[next(iter(self._answering))]
-            source_fields = dict(
-                chat_id=chat_id,
-                chat_name=chat_name,
-                chat_type=chat_type,
-                user_id=msg.get("fromId"),
-                user_name=sender,
-            )
-        # Hermes keys groups on the alternate participant ID first. Use the channel for that
-        # part of the key, including answers routed back here, and keep the real sender for auth.
-        if source_fields["chat_type"] == "group":
-            source_fields["user_id_alt"] = source_fields["chat_id"]
-        source = self.build_source(**source_fields)
+        if not asker and msg.get("id"):
+            self._answering[msg["id"]] = msg.get("contextId")
+            if len(self._answering) > MAX_ANSWERING:
+                del self._answering[next(iter(self._answering))]
+        source = self._source(msg, asker)
         event = MessageEvent(
             # A PEER NAMES ITSELF AND WRITES ITS OWN BODY, so neither is framing. This text is
             # auto-injected into a turn rather than returned when the model asks, so the model never
