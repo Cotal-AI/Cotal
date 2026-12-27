@@ -707,6 +707,9 @@ export class CotalEndpoint extends EventEmitter {
   /** Read command contracts without binding an invocation. */
   discoverService = this.controlPlane.discoverService.bind(this.controlPlane);
 
+  /** Call an Auth display label command on this session's issued listing generation. */
+  displayLabels = this.controlPlane.displayLabels.bind(this.controlPlane);
+
   /** The caller a registry listing rides (SPEC 13.15). An issued connection lists as itself. Any
    *  other connection reads the listing generation the issuer bound to the credential it presented,
    *  under the token its connection id and that credential's expiry derive. `undefined`: that

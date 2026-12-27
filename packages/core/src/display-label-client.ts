@@ -1,10 +1,9 @@
 import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { bearerExpiryMs, decodeBearerPrincipal } from "./endpoint-dial.js";
-import { DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
-import { DISPLAY_LABEL_CONTRACTS, type DisplayLabelEditData, type DisplayLabelListData } from "./display-label-contract.js";
+import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, DISPLAY_LABEL_SERVICE_UPDATE, TAGS_CAPABILITY } from "./display-label-commands.js";
+import { DISPLAY_LABEL_CONTRACTS, type DisplayLabelBatchData, type DisplayLabelCommand, type DisplayLabelEditData, type DisplayLabelListData } from "./display-label-contract.js";
 import type { EpAttributedReply } from "./endpoint-call.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
-import { DISPLAY_LABEL_COMMANDS, TAGS_CAPABILITY } from "./endpoint-grants.js";
 import { invokeCommand, resolveService } from "./endpoint-invoke.js";
 import type { ResolvedCommand } from "./endpoint-caller.js";
 import { assertLifecycleToken, AUTH_ENDPOINT, type EpCaller } from "./endpoint-subjects.js";
@@ -89,24 +88,34 @@ export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
   }
 }
 
-/** Prepare a single bound call on the ordinary user credential's accepted generation. */
-export async function resolveDisplayLabelCall<Action extends keyof typeof DISPLAY_LABEL_COMMANDS>(nc: NatsConnection, space: string,
-  credential: { bearer: string; connId: string; caller: EpCaller }, action: Action, deadlineMs = 10_000): Promise<
-    (args: Record<string, unknown>) => Promise<EpAttributedReply & { reply: { data?: Action extends "list" ? DisplayLabelListData : DisplayLabelEditData } }>
-  > {
-  const command = DISPLAY_LABEL_COMMANDS[action];
+export type SessionDisplayLabelCommand = Exclude<DisplayLabelCommand, typeof DISPLAY_LABEL_PURGE>;
+
+/** Successful replies have passed the pinned stock output contract. */
+export type SessionDisplayLabelReply<Command extends SessionDisplayLabelCommand> = EpAttributedReply & {
+  reply: { ok: false } | { ok: true; data: Command extends typeof DISPLAY_LABEL_LIST_MANY ? DisplayLabelBatchData
+    : Command extends typeof DISPLAY_LABEL_COMMANDS.list ? DisplayLabelListData : DisplayLabelEditData };
+};
+
+/** Resolve the label contract and the caller this connection may use on its class rail. */
+export async function prepareDisplayLabelCall(nc: NatsConnection, space: string,
+  credential: { caller: EpCaller; connId: string; readonly exp: number }, command: SessionDisplayLabelCommand, deadlineMs: number,
+) {
   const deadline = performance.now() + deadlineMs;
   const remaining = () => {
     const ms = Math.floor(deadline - performance.now());
     if (ms <= 0) throw new EpEnvelopeError("unavailable", "The display label request expired before it was sent.", undefined, "not-executed");
     return ms;
   };
-  const service = await resolveService(nc, space, AUTH_ENDPOINT, credential.caller, { commands: [command], optionalCommands: [command], deadlineMs });
-  const declared = service.commands.get(command);
-  if (!declared)
-    throw new EpEnvelopeError("unimplemented", DISPLAY_LABEL_SERVICE_UPDATE, undefined, "not-executed");
-  assertSupportedContract(declared, command, TAGS_CAPABILITY);
-  const exp = bearerExpiryMs(credential.bearer) / 1000;
+  const resolve = async (deadlineMs: number) => {
+    const service = await resolveService(nc, space, AUTH_ENDPOINT, credential.caller, { commands: [command], optionalCommands: [command], deadlineMs });
+    const declared = service.commands.get(command);
+    if (!declared)
+      throw new EpEnvelopeError("unimplemented", DISPLAY_LABEL_SERVICE_UPDATE, undefined, "not-executed");
+    assertSupportedContract(declared, command, TAGS_CAPABILITY);
+    return service;
+  };
+  const service = await resolve(deadlineMs);
+  const { exp } = credential;
   const caller = await registryListingCaller(nc, space, credential.caller, { connId: credential.connId, exp }, Math.min(3000, remaining()))
     .catch((error: unknown) => {
       if (error instanceof TimeoutError)
@@ -116,6 +125,19 @@ export async function resolveDisplayLabelCall<Action extends keyof typeof DISPLA
   remaining();
   if (!caller)
     throw new EpEnvelopeError("permission-denied", `The credential cannot use display labels. ${DISPLAY_LABEL_UPGRADE}`, undefined, "not-executed");
+  return { service, caller, resolve, remaining };
+}
+
+/** Prepare a single bound call on the ordinary user credential's accepted generation. */
+export async function resolveDisplayLabelCall<Action extends keyof typeof DISPLAY_LABEL_COMMANDS>(nc: NatsConnection, space: string,
+  credential: { bearer: string; connId: string; caller: EpCaller }, action: Action, deadlineMs = 10_000): Promise<
+    (args: Record<string, unknown>) => Promise<EpAttributedReply & { reply: { data?: Action extends "list" ? DisplayLabelListData : DisplayLabelEditData } }>
+  > {
+  const command = DISPLAY_LABEL_COMMANDS[action];
+  const { service, caller, remaining } = await prepareDisplayLabelCall(nc, space, {
+    // Keep bearer decoding after Auth discovery and contract verification.
+    caller: credential.caller, connId: credential.connId, get exp() { return bearerExpiryMs(credential.bearer) / 1000; },
+  }, command, deadlineMs);
   return async (args) => await invokeCommand(nc, space, service, command, args, { caller, deadlineMs: remaining(), noInstanceRepair: true }) as
     EpAttributedReply & { reply: { data?: Action extends "list" ? DisplayLabelListData : DisplayLabelEditData } };
 }

@@ -27,6 +27,7 @@ import { managerToolSpecs, runReadToolSpecs } from "./tool-specs-manager.js";
 import { gatewayReadParent, inboxPeekToolSpec } from "./tool-specs-gateway-reads.js";
 import { anycastStatusToolSpec, anycastToolSpec, getStatusToolSpec, statusToolSpec } from "./tool-specs-status.js";
 import { artifactFetchSpec, artifactSendSpec, artifactUnshareSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
+import { tagsOffered, tagsToolSpec } from "./tool-specs-tags.js";
 import { turnImagesSpec } from "./tool-specs-turn-images.js";
 import { TURN_IMAGES_TOOL } from "./turn-image-store.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
@@ -893,6 +894,7 @@ export function cotalToolSpecs(
         return ok(notes.length ? `${head}\n${notes.join("\n")}` : head);
       },
     },
+    tagsToolSpec,
     {
       name: "cotal_channel_mode",
       title: "Cotal: silence or mute a channel",
@@ -1033,6 +1035,6 @@ export function cotalToolSpecs(
     // connector holds them. A seat a manager launched is handed the images themselves, so a host
     // that names no tool set offers nothing here.
     .filter((spec) => spec.name !== TURN_IMAGES_TOOL || offered?.has(TURN_IMAGES_TOOL) === true)
-    .filter((spec) => artifactsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
+    .filter((spec) => artifactsOffered(config, spec.name) && tagsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
     .map((spec) => ({ ...spec, schema: z.strictObject(spec.schema ?? {}) }));
 }

@@ -911,7 +911,7 @@ try {
       ok("and its Next names the seat's space and broker, never a reattach", scopedHints(refusal?.remedy ?? "") && !/reattach/.test(refusal?.remedy ?? ""), said);
       for (const name of ["pane", "pane2", "ptyseat"]) await capture(() => run("stop", ["--name", name, "--space", SPACE]));
     } finally {
-      await mgr2.stop().catch(() => {});
+      await mgr2.stop({ withAgents: true }).catch(() => {});
     }
   }
 
@@ -1009,7 +1009,7 @@ try {
       for (const name of ["oldpane0", "oldpane1", "oldpane2", "oldpane3", "brokenseat"]) await capture(() => run("stop", ["--name", name, "--space", SPACE]));
     } finally {
       process.exitCode = exitBefore;
-      await mgr3.stop().catch(() => {});
+      await mgr3.stop({ withAgents: true }).catch(() => {});
     }
   }
 
@@ -1134,7 +1134,7 @@ try {
 
   console.log(`\nspawn-detach live e2e: ${pass} checks passed`);
 } finally {
-  await mgr?.stop().catch(() => {});
+  await mgr?.stop({ withAgents: true }).catch(() => {});
   console.log("spawn-detach:live manager-stop-returned");
   await Promise.all(kids.map((k) => {
     k.kill("SIGKILL");

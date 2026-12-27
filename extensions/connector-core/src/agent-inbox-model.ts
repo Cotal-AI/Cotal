@@ -186,8 +186,9 @@ export function afterRecallMark(a: RecallMark, b: RecallMark): boolean {
   return a.ts !== b.ts ? a.ts > b.ts : a.id > b.id;
 }
 
-/** How many pending messages one session buffers before the overflow valve in
- *  {@link AgentInbox.buffer} evicts. Exported so the overflow smokes read the bound they exercise. */
+/** How many pending messages one session buffers, besides the held ones, before the overflow valve in
+ *  {@link AgentInbox.buffer} evicts. Both together stay within {@link MAX_IN_FLIGHT}. Exported so the
+ *  overflow smokes read the bound they exercise. */
 export const MAX_INBOX = 200;
 /** How long {@link AgentInbox.takeChosen} waits for the delivery daemon before it lets a caller show
  *  what is already taken. A take not decided by then stays held for a later read. */

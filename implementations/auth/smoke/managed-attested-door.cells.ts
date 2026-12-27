@@ -11,15 +11,16 @@
  * At the base the door answers a body with `commit` as 400 `unknown field "commit"`, so every cell here is red on that sentence.
  * The function-level pins for the same behaviour are D2f to D6f and D16f in managed-attested-write.cells.ts.
  */
-import { readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { contractDigest, mintLifecycleUid } from "@cotal-ai/core";
-import { findManagedActor, grantActor, grantManagedActor, newActorToken, revokeActor } from "../src/ledger.js";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
+import { commitAcl, contractDigest, eventChannel, managedRetirementOpId, mintLifecycleUid, narrowGrantedReads, openAclRegistry, readAcl } from "@cotal-ai/core";
+import { findManagedActor, grantActor, grantManagedActor, ledgerRowFilename, loadActorLedger, managedActorLedgerDir, narrowAttestedManagedChild, newActorToken, restoreAttestedManagedChannels, revokeActor, StoredGrantChanged, withManagedGrantTransaction } from "../src/ledger.js";
 import { captureGrantOccurrence, recordParentAdmission } from "../src/managed-parent-admission.js";
 import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
 import { tryReserveUid } from "../src/lifecycle-registry.js";
 import {
-  INSTANCE, PARENT_ACL, PARENT_SCOPE, inner, must, precondition, recordingKv, reservationBytes, same, untouched,
+  INSTANCE, PARENT_ACL, PARENT_SCOPE, inner, must, precondition, recordingKv, refuses, reservationBytes, same, untouched,
   type Cell, type DoorAnswer, type Narrower, type Rig, type Started,
 } from "./managed-attested-write.cells.js";
 
@@ -76,6 +77,163 @@ const nothingTaken = (answer: DoorAnswer): void => {
 export function managedAttestedDoorCells(r: Rig): Cell[] {
   const fresh = async (over: Parameters<Rig["start"]>[1] = {}) => { const parent = r.parent(), s = await r.start(parent, over); return { parent, s, uid: mintLifecycleUid() }; };
   return [
+    ...(["own-event", "admin", "legacy"] as const).map(mode => ({ id: `D19-${mode}`, label: `restore channels under the native ${mode} delegation rules`, run: async () => {
+      const actor = r.name();
+      let parent = r.parent(mode === "admin" ? { scope: ["admin"], allowSubscribe: [], allowPublish: [] }
+        : mode === "legacy" ? { allowSubscribe: ["general", "chan.a", "ext.>"] } : {});
+      if (mode === "own-event") parent = grantActor(r.dir, { ...parent, allowPublish: ["general", "chan.a", eventChannel(parent)] });
+      const s = await r.start(parent, { actor, target: {
+        subscribe: [], allowSubscribe: ["general", "chan.a", ...(mode === "legacy" ? ["ext.>"] : [])],
+        allowPublish: ["general", "chan.a", ...(mode === "own-event" ? [eventChannel({ owner: r.owner, actor })] : [])],
+      } });
+      const uid = mintLifecycleUid(), target = { owner: r.owner, actor, lifecycleUid: uid };
+      answered(await r.door(commitBody(r, s.request, uid)));
+      const held = findManagedActor(r.dir, r.owner, actor)!;
+      const cut = narrowAttestedManagedChild(r.dir, target, held, { allowSubscribe: ["general", ...(mode === "legacy" ? ["ext.>"] : [])] });
+      const restored = restoreAttestedManagedChannels(r.dir, target, cut, { allowSubscribe: held.allowSubscribe }, false);
+      must(same(restored.allowSubscribe, held.allowSubscribe) && same(restored.allowPublish, held.allowPublish), "restore did not preserve the admitted channel lists");
+    } })),
+    { id: "D19-split", label: "a legacy admission ceiling cannot restore a plugin channel under a chat wildcard once the route is on", run: async () => {
+      const parent = r.parent({ allowSubscribe: [">"] });
+      const plugin = "ext.slack.room";
+      const s = await r.start(parent, { target: { allowSubscribe: ["general", plugin] } });
+      const uid = mintLifecycleUid(), target = { owner: r.owner, actor: s.actor, lifecycleUid: uid };
+      answered(await r.door(commitBody(r, s.request, uid)));
+      const cut = narrowAttestedManagedChild(r.dir, target, findManagedActor(r.dir, r.owner, s.actor)!, { allowSubscribe: ["general"] });
+      const bytes = r.rowBytes(s.actor);
+      await refuses(async () => restoreAttestedManagedChannels(r.dir, target, cut, { allowSubscribe: ["general", plugin] }, true));
+      must(r.rowBytes(s.actor) === bytes, "a chat wildcard restored plugin access with the route on");
+      const restored = restoreAttestedManagedChannels(r.dir, target, cut, { allowSubscribe: ["general", plugin] }, false);
+      must(restored.allowSubscribe.includes(plugin), "the legacy route did not recognize the same channel as chat");
+    } },
+    { id: "D19-retire", label: "retirement prepares exact recovery of a copied restricted grant", run: async () => {
+      const { s, uid } = await fresh();
+      const target = { owner: r.owner, actor: s.actor, lifecycleUid: uid };
+      answered(await r.door(commitBody(r, s.request, uid)));
+      const row = findManagedActor(r.dir, r.owner, s.actor)!;
+      const cut = narrowAttestedManagedChild(r.dir, target, row, { allowSubscribe: ["general"] });
+      const copy = mkdtempSync(join(r.dir, "copy-"));
+      try {
+        // Copy only the grant under test and its pin; other cells share the rig ledger.
+        const rowFile = ledgerRowFilename(r.owner, s.actor);
+        mkdirSync(managedActorLedgerDir(copy), { mode: 0o700 });
+        mkdirSync(join(copy, "parent-evidence"), { mode: 0o700 });
+        cpSync(join(managedActorLedgerDir(r.dir), rowFile), join(managedActorLedgerDir(copy), rowFile));
+        cpSync(pinFile(r, s.actor), join(copy, "parent-evidence", basename(pinFile(r, s.actor))));
+        await refuses(async () => loadActorLedger(copy));
+        await refuses(async () => findManagedActor(copy, r.owner, s.actor));
+        let footprint = 0;
+        const { spawn: _spawn, ...manager } = s.request;
+        const request = { ...manager, kind: "manager-managed-agent-prepare-retirement", target, opId: managedRetirementOpId(uid) };
+        const deprovision = async (owner: string, actor: string, lifecycleUid: string, channels: string[]) => {
+          must(same({ owner, actor, lifecycleUid }, target) && same(channels, cut.allowSubscribe), "the retirement prepared another footprint");
+          footprint++;
+        };
+        const wrongUid = mintLifecycleUid();
+        await r.prepareRetirement(copy, { ...request, target: { ...target, lifecycleUid: wrongUid }, opId: managedRetirementOpId(wrongUid) }, deprovision);
+        must(footprint === 0, "a different lifecycle triggered footprint removal");
+        await refuses(async () => loadActorLedger(copy));
+        const answer = await r.prepareRetirement(copy, request, deprovision);
+        must(footprint === 1 && (answer as { prepared?: boolean }).prepared === true, "retirement was not prepared");
+        must(loadActorLedger(copy).every(({ actor }) => actor !== s.actor) && same(findManagedActor(r.dir, r.owner, s.actor), cut), "listing did not recover or the source was changed");
+        rmSync(pinFile(r, s.actor));
+        await refuses(async () => findManagedActor(r.dir, r.owner, s.actor));
+        await r.prepareRetirement(r.dir, request, deprovision);
+        must(footprint === 2 && findManagedActor(r.dir, r.owner, s.actor) === undefined, "the normal door did not retire the row after pin loss");
+      } finally { rmSync(copy, { recursive: true, force: true }); }
+    } },
+    { id: "D19", label: "a trusted host can give back channels within both ceilings, without restoring tags", run: async () => {
+      const { parent, s, uid } = await fresh({ target: { capabilities: ["run", "tags"] } });
+      const body = commitBody(r, s.request, uid);
+      answered(await r.door(body));
+      const held = findManagedActor(r.dir, r.owner, s.actor);
+      if (!held?.originalDelegation) throw new Error("fixture did not enroll an attested agent");
+      const target = { owner: r.owner, actor: s.actor, lifecycleUid: uid };
+      const cut = narrowAttestedManagedChild(r.dir, target, held, { scope: ["run"], allowSubscribe: ["general"], allowPublish: ["general"] });
+      const bytes = r.rowBytes(s.actor);
+      await inner("D19", 9, [
+        ["a channel outside the original ceiling is refused", async () => { await refuses(async () => restoreAttestedManagedChannels(r.dir, target, cut, { allowSubscribe: ["general", "chan.b"] }, false)); }],
+        ["widening mixed with a cut is refused", async () => { await refuses(async () => restoreAttestedManagedChannels(r.dir, target, cut, { allowSubscribe: ["general", "chan.a"], allowPublish: [] }, false)); }],
+        ["putting tags back through channel restoration is refused", async () => { await refuses(async () => restoreAttestedManagedChannels(r.dir, target, cut, { scope: ["run", "tags"] } as never, false)); }],
+        ["the pre-cut expected row is stale", async () => must((await refuses(async () => restoreAttestedManagedChannels(r.dir, target, held, {}, false))) instanceof StoredGrantChanged, "stale expected grant was accepted")],
+        ["a different lifecycle is refused and none of these calls wrote", async () => must((await refuses(async () => restoreAttestedManagedChannels(r.dir, { ...target, lifecycleUid: mintLifecycleUid() }, cut, {}, false))) instanceof StoredGrantChanged && r.rowBytes(s.actor) === bytes, "wrong lifecycle or a refusal changed storage")],
+        ["an inherited role or channel list cannot change the stored grant", () => {
+          const channels = Object.create({ role: null, allowPublish: held.allowPublish }) as { allowPublish?: string[] };
+          const restored = restoreAttestedManagedChannels(r.dir, target, cut, channels, false);
+          must(restored.role === cut.role && same(restored.allowPublish, cut.allowPublish) && r.rowBytes(s.actor) === bytes, "inherited fields changed the grant");
+        }],
+        ["channel restoration keeps the exact edge, lifecycle and narrowed scope", () => {
+          const restored = restoreAttestedManagedChannels(r.dir, target, cut, { allowSubscribe: held.allowSubscribe, allowPublish: held.allowPublish }, false);
+          must(same(restored.allowSubscribe, held.allowSubscribe) && same(restored.allowPublish, held.allowPublish) && same(restored.scope, ["run"]) && same(restored.originalDelegation, held.originalDelegation) && restored.lifecycleUid === uid, "restore changed more than channels");
+        }],
+        ["an enrollment replay sees restored channels but does not restore tags", async () => {
+          const replay = await r.door(body);
+          answered(replay);
+          const final = replay.body.final as Record<string, unknown>;
+          must(replay.body.wrote === false && same(final.allowSubscribe, held.allowSubscribe) && same(final.scope, ["run"]), "replay lost the channel restoration or revived tags");
+        }],
+        ["a parent edit cannot restore authority to its replaced starter occurrence", async () => {
+          const cutAgain = narrowAttestedManagedChild(r.dir, target, findManagedActor(r.dir, r.owner, s.actor)!, { allowSubscribe: ["general"], allowPublish: ["general"] });
+          const afterCut = r.rowBytes(s.actor);
+          grantActor(r.dir, { ...parent, allowSubscribe: ["general"], allowPublish: ["general"] });
+          await refuses(async () => restoreAttestedManagedChannels(r.dir, target, cutAgain, { allowSubscribe: held.allowSubscribe }, false));
+          grantActor(r.dir, parent);
+          await refuses(async () => restoreAttestedManagedChannels(r.dir, target, cutAgain, { allowSubscribe: held.allowSubscribe }, false));
+          must(r.rowBytes(s.actor) === afterCut, "a replaced starter occurrence was adopted");
+        }],
+      ]);
+    } },
+    { id: "D18", label: "a live enrollment's attested grant can be narrowed at the same lifecycle", run: async () => {
+      const { s, uid } = await fresh({ target: { capabilities: ["run", "tags"] } });
+      const body = commitBody(r, s.request, uid);
+      answered(await r.door(body));
+      const current = findManagedActor(r.dir, r.owner, s.actor);
+      if (!current?.originalDelegation || !current.tokenHash || !current.custody || !current.scope.includes("tags"))
+        throw new Error("fixture did not enroll an attested agent with tags");
+      const { originalDelegation } = current;
+      const target = { owner: r.owner, actor: s.actor, lifecycleUid: uid };
+      const cutChannels = { allowSubscribe: ["general"], allowPublish: ["general"] };
+      const intermediate = withManagedGrantTransaction(r.dir, tx => tx.narrowAttestedManagedChild(target, current, cutChannels));
+      const narrowed = narrowAttestedManagedChild(r.dir, target, intermediate, { scope: ["run"] });
+      const next = findManagedActor(r.dir, r.owner, s.actor);
+      const stored = r.rowBytes(s.actor);
+      await inner("D18", 11, [
+        ["the channel cut keeps tags", () => must(same(intermediate.allowSubscribe, ["general"]) && intermediate.scope.includes("tags"), "channel cut changed scope or kept the removed channel")],
+        ["the tags cut removes tags and keeps the remaining channel", () => must(same(next, narrowed) && same(narrowed.scope, ["run"]) && same(narrowed.allowSubscribe, ["general"]), "fresh read did not see the cut")],
+        ["the starter edge, original occurrence, custody and lifecycle survive", () => must(next?.lifecycleUid === uid && same(next.originalDelegation, originalDelegation) && same(next.custody, current.custody) && next.tokenHash === current.tokenHash && captureGrantOccurrence(r.dir, { ...target, uid })?.grantOccurrence === originalDelegation.grantOccurrence, "cut changed the lifecycle or starter edge")],
+        ["a wider grant is refused", async () => { await refuses(async () => narrowAttestedManagedChild(r.dir, target, narrowed, { allowSubscribe: ["general", "chan.a"] })); }],
+        ["a change to the starter is refused", async () => { await refuses(async () => narrowAttestedManagedChild(r.dir, target, narrowed, { parent: `${r.owner}.other` } as never)); }],
+        ["an older expected row is refused", async () => must((await refuses(async () => narrowAttestedManagedChild(r.dir, target, current, {}))) instanceof StoredGrantChanged, "stale expected grant was accepted")],
+        ["another lifecycle is refused against the stored row", async () => {
+          const lifecycleUid = mintLifecycleUid();
+          must((await refuses(async () => narrowAttestedManagedChild(r.dir, { ...target, lifecycleUid }, { ...narrowed, lifecycleUid }, {}))) instanceof StoredGrantChanged, "foreign lifecycle was accepted");
+        }],
+        ["a no-op keeps the revision and the row bytes", () => must(same(narrowAttestedManagedChild(r.dir, target, narrowed, {}), narrowed) && r.rowBytes(s.actor) === stored, "a refusal or no-op changed storage")],
+        ["the persisted restriction advances its revision for each cut", () => must(intermediate.restrictionRevision === 1 && narrowed.restrictionRevision === 2, "unexpected restriction revisions")],
+        ["a fresh process reads only the stored grant", () => {
+          const ledgerUrl = new URL("../src/ledger.ts", import.meta.url).href;
+          const read = `const { findManagedActor } = await import(process.argv[1]);
+            const row = findManagedActor(...process.argv.slice(2));
+            console.log(JSON.stringify({ scope: row.scope, allowSubscribe: row.allowSubscribe, revision: row.restrictionRevision }));`;
+          const output = execFileSync(process.execPath, [...process.execArgv, "--input-type=module", "-e", read, ledgerUrl, r.dir, r.owner, s.actor], { encoding: "utf8", timeout: 15_000 });
+          must(same(JSON.parse(output), { scope: ["run"], allowSubscribe: ["general"], revision: 2 }), "a fresh process saw a different grant");
+        }],
+        ["the existing broker read cut consumes the effective row", async () => {
+          const acls = await openAclRegistry(r.wire.nc, r.space, { create: true });
+          await commitAcl(acls, `${r.owner}.${s.actor}`, uid, current.allowSubscribe);
+          const outcome = await narrowGrantedReads(acls, target, async () => {
+            const grant = findManagedActor(r.dir, r.owner, s.actor);
+            if (!grant || grant.lifecycleUid === undefined) throw new Error("fixture grant is missing");
+            return { ...grant, lifecycleUid: grant.lifecycleUid };
+          });
+          must(outcome === "narrowed" && same((await readAcl(acls, `${r.owner}.${s.actor}`, uid))?.record.allowSubscribe, ["general"]), "broker ACL retained the removed channel");
+        }],
+      ]);
+      const replay = await r.door(body);
+      answered(replay);
+      const final = replay.body.final as Record<string, unknown>;
+      must(replay.body.wrote === false && same(final.scope, ["run"]) && same(final.subscribe, ["general"]) && same(final.allowSubscribe, ["general"]) && same(final.allowPublish, ["general"]), "replay returned the original wider grant");
+    } },
     { id: "D2", label: "through the door: a valid proof with a fresh uid commits with wrote true, the row has the edge to the observed spawner, the pin is written, final equals the request's grant, the uid is claimed and the handoff is consumed once", run: async () => {
       const { parent, s, uid } = await fresh(), log: string[] = [];
       const res = await r.door(commitBody(r, s.request, uid), { parentHandoffKv: recordingKv(r.handoffs, log) });

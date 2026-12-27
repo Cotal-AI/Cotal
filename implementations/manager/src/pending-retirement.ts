@@ -108,9 +108,9 @@ export class PendingRetirements {
     if (this.succeeded(name)) return undefined;
     return [...this.entries.values()].find(({ target }) => target.name === name)?.hold;
   }
-  /** The hold of a principal, whoever has the name now. */
-  heldPrincipal(principal: string): RetirementHold | undefined {
-    return [...this.entries.values()].find(({ target }) => target.id === principal)?.hold;
+  /** The hold of a principal, or of one lifecycle of it, whoever has the name now. */
+  heldPrincipal(principal: string, lifecycleUid?: string): RetirementHold | undefined {
+    return [...this.entries.values()].find(({ target }) => target.id === principal && (lifecycleUid ?? target.lifecycleUid) === target.lifecycleUid)?.hold;
   }
 
   /** How many retirements keep the Manager from stopping: those of `retiring`, each one whose file does not say yet what

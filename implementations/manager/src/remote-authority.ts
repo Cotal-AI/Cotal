@@ -28,6 +28,8 @@ import {
   type Identity,
   type RemoteManagerAdminAuthorizationRequest,
   type RemoteManagerAdminAuthorizationResult,
+  type RemoteManagerSkillsAuthorizationRequest,
+  type RemoteManagerSkillsAuthorizationResult,
   type RemoteManagerParticipationAuthorizationRequest,
   type RemoteManagerParticipationAuthorizationResult,
   type RemoteManagerAuthorityMaterial,
@@ -287,6 +289,25 @@ export function remoteManagerAdminAuthorized(
       JSON.stringify(result.identities) !== JSON.stringify(request.identities) || JSON.stringify(result.caller) !== JSON.stringify(request.caller) ||
       typeof result.authorized !== "boolean")
     throw new Error("manager admin authorization returned different lifecycle, identity, caller, owner, or boolean coordinates");
+  return result.authorized;
+}
+
+export function remoteManagerSkillsAuthorizationRequest(
+  state: RemoteManagerIdentityState, proof: string, epoch: number, subject: string,
+): RemoteManagerSkillsAuthorizationRequest {
+  return { v: 1, kind: "manager-skills-authorization", space: state.space, actor: "cli", instanceId: state.instanceId,
+    managerLifecycleUid: state.lifecycleUid, requestId: mintLifecycleUid(), registrationProof: proof, serveEpoch: epoch,
+    identities: publicIdentities(state), subject };
+}
+
+export function remoteManagerSkillsAuthorized(
+  result: RemoteManagerSkillsAuthorizationResult, request: RemoteManagerSkillsAuthorizationRequest, owner: string,
+): boolean {
+  exactKeys(result, [...Object.keys(request), "owner", "authorized"], "skills authorization");
+  for (const key of Object.keys(request) as (keyof RemoteManagerSkillsAuthorizationRequest)[]) {
+    if (JSON.stringify(result[key]) !== JSON.stringify(request[key])) throw new Error("Skills authorization returned different request coordinates.");
+  }
+  if (result.owner !== owner || typeof result.authorized !== "boolean") throw new Error("Skills authorization returned an invalid decision.");
   return result.authorized;
 }
 

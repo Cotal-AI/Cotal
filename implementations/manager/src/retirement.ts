@@ -184,8 +184,9 @@ export class Retirement {
     }
   }
 
-  membershipRefusal(caller: string): string | undefined {
-    const held = [...this.retiring.values()].find(({ target }) => (target.userOwner ? target.id : principalKey(DEV_OWNER, target.id).key) === caller) ?? this.pending.heldPrincipal(caller);
+  membershipRefusal(caller: string, lifecycleUid?: string): string | undefined {
+    const held = [...this.retiring.values()].find(({ target }) => (target.userOwner ? target.id : principalKey(DEV_OWNER, target.id).key) === caller && (lifecycleUid ?? target.lifecycleUid) === target.lifecycleUid)
+      ?? this.pending.heldPrincipal(caller, lifecycleUid);
     if (held)
       return `the caller's lifecycle ${held.target.lifecycleUid} (name "${held.target.name}") is retiring; a retiring incarnation's credential holds no control authority`;
     if (this.retiredPrincipals.has(caller))

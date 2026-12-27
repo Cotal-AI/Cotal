@@ -15,15 +15,17 @@ reasons can see what they all missed. That only works if nobody steers the revie
 
 1. **Choose someone who did not make the work or judge it before.** If the reviewer is an AI agent,
    prefer a model from another maker. Two agents with the same model tend to miss the same things.
-2. **Name one exact version.** A result counts only for this version.
+2. **Name one exact version.** A result counts only for this version. Finish its own checks first, make sure
+   that the reviewer can open and run it, and do not change it until the result is there.
 3. **Ask an open question.** For example: "What does this accept that it should not, and what does it
    refuse that it should accept?" Never ask "Do you agree that …?"
 4. **Give everything needed to work without asking back:** where the work is, what is included and
-   what is not, what the reviewer must not do, where the result goes, and what form it has.
+   what is not, what the reviewer must not do, where the result and the evidence go, and what form the
+   result has.
 5. **Leave these out:** your reasons, your own suspicion, what others found, and what was already
    ruled out. Each of them steers the reviewer, even when it is meant to save time.
 6. **Let the reviewer deliver the result directly.** A result that someone else passes on cannot be
-   told apart from an invented one. Check that it arrived where it should be.
+   told apart from an invented one. Check at an agreed time that it arrived. No answer is not a result.
 
 ## If you review
 
@@ -39,8 +41,11 @@ reasons can see what they all missed. That only works if nobody steers the revie
 
 ## If the work changes afterwards
 
-The old result does not count for the new version. Ask again, and name what changed and what is no
-longer in question.
+The old result does not count for the new version. Ask again:
+
+- **The same reviewer** gets the new version and hears what changed.
+- **A new reviewer** gets the same request as the first one, only with the new version. Do not mention
+  earlier findings. Someone who knows them checks those instead of looking for themselves.
 
 ## Before you finish
 

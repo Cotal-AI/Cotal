@@ -198,6 +198,86 @@ test("while the service is stopped the spaces leave the one button to the top, a
   assert.deepEqual([top(it)[1], rows()], ["The background service isn't running", all(ROW_COPY.serviceStopped)], "nobody could tell whether one is set up");
 });
 
+test("Home says that a space connects from the moment the person turns the first one on, until it is over", async context => {
+  const none = working({ account: account([]), managers: [], agents: [] }), says = (it: Stage) => top(it).slice(0, 2);
+  const starts = working({ account: account([connected("acme", { observed: "starting" })]), managers: [host("acme", { state: "starting" })], agents: [] });
+  const idle = ["Working", "No space is using this computer"], connecting = ["Reconnecting", "Connecting your spaces"];
+  const open = (each: typeof context, status = none) => started(each, status, it => { it.replies.spaces = { spaces: [listed("acme"), listed("lab")] }; it.replies.setup = undefined; });
+  const turnOn = async (it: Stage, space = "acme") => { void it.app.spaces.add(it.app.home.get().rows.find(row => row.space === space)!); await settle(); };
+  await context.test("it connects", async each => {
+    const it = await open(each);
+    assert.deepEqual(says(it), idle);
+    await turnOn(it);
+    assert.deepEqual([it.state("space:acme"), says(it)], ["running", connecting], "before the service lists it");
+    await it.say(starts);
+    assert.deepEqual(says(it), connecting);
+    await it.say(working());
+    assert.deepEqual(says(it), ["Working", "This computer is connected"]);
+  });
+  await context.test("the person cancels it", async each => {
+    const it = await open(each);
+    await turnOn(it);
+    it.app.operations.end("space:acme");
+    assert.deepEqual([it.state("space:acme"), says(it)], ["stopping", idle]);
+  });
+  await context.test("it fails", async each => {
+    const it = await open(each);
+    await turnOn(it);
+    it.last("setup").answer(refused("OPERATION_FAILED", { message: "no" }));
+    await settle();
+    assert.deepEqual([it.state("space:acme"), says(it)], ["failed", idle], "its row says what happened");
+  });
+  await context.test("somebody turns it on in the dashboard", async each => {
+    const it = await open(each);
+    await it.say(starts);
+    assert.deepEqual(says(it), connecting);
+  });
+  await context.test("another space works meanwhile", async each => {
+    const it = await open(each, working());
+    await turnOn(it, "lab");
+    assert.deepEqual([it.state("space:lab"), says(it)], ["running", ["Working", "This computer is connected"]]);
+  });
+  await context.test("the service is gone for a moment while no space is on", async each => {
+    const it = await open(each);
+    it.status = silent();
+    await it.app.service.read();
+    assert.deepEqual([it.app.service.get().phase, says(it)], ["silent", idle], "a short gap shows nothing");
+  });
+});
+
+test("Home says that the service stops from the moment the person stops it, and not that spaces connect", async context => {
+  const stopping = ["Reconnecting", "The background service is stopping", undefined, undefined];
+  const leaving = working({ account: account([connected("acme", { observed: "starting" })]), managers: [host("acme", { state: "stopping", hostingIntent: true })] });
+  await context.test("it stops", async each => {
+    const it = await started(each);
+    it.replies.stop = undefined;
+    void it.app.service.stop();
+    await settle();
+    assert.deepEqual(top(it), stopping);
+    await it.say(leaving);
+    assert.deepEqual(top(it), stopping, "while its spaces go");
+    it.status = stoppedByYou();
+    await it.app.service.read();
+    assert.deepEqual([it.state("service"), top(it)[1]], ["running", "The background service is stopped"], "the stop's own answer comes later");
+  });
+  await context.test("it doesn't", async each => {
+    const it = await started(each);
+    it.replies.stop = undefined;
+    void it.app.service.stop();
+    await settle();
+    it.last("stop").answer(refused("OPERATION_FAILED", { message: "no" }));
+    await settle();
+    assert.deepEqual([it.state("service"), top(it)[1]], ["failed", "This computer is connected"]);
+  });
+  await context.test("it is removed", async each => {
+    const it = await started(each);
+    it.replies["remove-service"] = undefined;
+    void it.app.service.remove();
+    await settle();
+    assert.deepEqual(top(it), stopping);
+  });
+});
+
 test("Start is seen on Home at once where a space or a sign-in is, also within the minute that a drop is held back", async context => {
   const starting = ["Reconnecting", "The background service is starting", undefined, undefined];
   await context.test("nobody ever signed in here", async each => {
@@ -322,4 +402,18 @@ test("the sign-in button belongs to the account that needs it", async context =>
   const other = "https://id.example/api/auth";
   const it = await started(context, working({ account: { idpUrl: CLOUD, mode: "account", accounts: [account([connected("acme")]), account([], { idpUrl: other, mode: "sign-in-required" })] } }));
   assert.equal(it.app.home.get().surface.action?.provider, other);
+});
+
+test("a space that stops with the service asks for nothing while the person restarts it", async context => {
+  const running = working({ account: account([connected("acme")]), managers: [host("acme")] }), stopped = working({ account: account([connected("acme", { observed: "starting" })]), managers: [host("acme", { state: "stopped", hostingIntent: true })] });
+  const it = await started(context, running), acme = () => { const { word, text, fix } = it.app.home.get().rows.find(({ space }) => space === "acme")!; return [word, text, fix?.label]; };
+  it.replies.restart = undefined;
+  void it.app.service.restart();
+  await settle();
+  await it.say(stopped);
+  assert.deepEqual([acme(), top(it)[0]], [["Reconnecting", ROW_COPY.waitsForService, undefined], "Working"]);
+  it.status = stopped;
+  it.last("restart").answer({ state: "restarted" });
+  await settle();
+  assert.deepEqual([acme(), top(it).slice(0, 2)], [["Needs you", ROW_COPY.stopped, "Try again"], ["Needs you", "Can't connect to your spaces"]], "after the restart it stands for itself");
 });

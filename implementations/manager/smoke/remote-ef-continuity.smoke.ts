@@ -250,6 +250,7 @@ try {
       prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement,
       scanManagerGoalIndex: plane.scanManagerGoalIndex,
       authorizeManagerAdmin: plane.authorizeManagerAdmin,
+      authorizeManagerSkills: plane.authorizeManagerSkills,
       admitManagerRun: plane.admitManagerRun,
       issueManagerRunAttempt: wrappedIssueRunAttempt,
     }, {

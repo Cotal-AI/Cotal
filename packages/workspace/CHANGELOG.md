@@ -1,5 +1,22 @@
 # @cotal-ai/workspace
 
+## 0.240.0
+
+### Patch Changes
+
+- 64ce5bd: A computer that can't reach the npm registry can connect its first space. The connectors that come with Cotal are installed without the registry. Saved Claude chats, the history of structured Claude agents and forks of Claude sessions need one more package. Cotal says when it couldn't get that, and `cotal ext seed --repair` tries again.
+- 6c753c6: Fix a bug now asks the agent to look for the same fault in neighbouring places first, to set the boundary, and to run the required checks before a review. Verify a user flow uses the project's own test setup first, sends a costly step only once, proves a refusal by unchanged data and checks its cleanup. Coding skills has version 1.0.2.
+- 64ca9a9: The background service leaves the files of your spaces alone while nothing about them changes. It used to write them again every five seconds, and on Windows it started six small programs per space each time. On macOS it still writes them each time.
+- 73077bd: Lead-run lanes names an owner for three duties that a real lane missed: who sets the limits of a lane, who makes a version ready for the reviewer, and who notices a reviewer that ended without a result. Review independently says the same for any review. General skills has version 1.0.2, and Lead-run lanes has version 1.0.3.
+- 7fe8f42: Review independently and the Lead-run lanes Operating Model are clearer about repeated reviews. A new reviewer hears nothing about earlier findings. A problem that the unchanged version has too, and that is outside the goal, can become its own work. After two versions that were not accepted, someone outside the lane sets the boundary before the next correction. The lead also checks that a review is still running. General skills has version 1.0.1, and Lead-run lanes has version 1.0.2.
+- b6dc3b4: On Windows, a second `cotal update --self` waits until the first one has finished. Before, it gave up after ten minutes, also while the first one was still at work.
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [4b3c546]
+- Updated dependencies [cd77ad0]
+  - @cotal-ai/core@0.240.0
+  - @cotal-ai/owner-session@0.240.0
+
 ## 0.239.1
 
 ### Patch Changes

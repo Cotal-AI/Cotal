@@ -1,3 +1,4 @@
+import { TAGS_CAPABILITY } from "@cotal-ai/core";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GATEWAY_READ_TOOLS, NATIVE_GATEWAY_TOOLS, registerCotalGatewayTools } from "./gateway.js";
 import { cotalToolSpecs } from "./tool-specs.js";
@@ -5,7 +6,7 @@ import { cotalToolSpecs } from "./tool-specs.js";
 function registeredToolNames(): Set<string> {
   const names = new Set(cotalToolSpecs({
     space: "catalog", name: "catalog", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
-    subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: ["spawn", "run", "artifacts"],
+    subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: ["spawn", "run", "artifacts", TAGS_CAPABILITY],
   }).map(spec => spec.name));
   // Collect the gateway's actual registrations without connecting its server or running any tools.
   const server = new McpServer({ name: "catalog", version: "0" });

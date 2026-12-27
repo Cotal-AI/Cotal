@@ -1,5 +1,15 @@
 # @cotal-ai/connector-core
 
+## 0.240.0
+
+### Patch Changes
+
+- 1e19bc4: Agents that hold `tags` can change a channel's tags from their own session, with the new `cotal_tags` tool.
+- 035bd87: A Codex agent keeps the messages of its running turn. In a turn longer than a minute, the broker delivered each of them again once a minute, and a role request also went to another agent with the same role, so both worked on it.
+  
+  The messages that a running turn holds no longer use up the room of the agent's inbox. With 200 of them, each new post or mention was dropped as soon as it arrived.
+- 8124295: An agent that finishes a workflow step before its session was shown the run's turn learns what to do. `cotal_yield` answered "no turn is active", although a turn was waiting for that session, so the agent asked again or gave up and the run got no result. The refusal now names the waiting turn and says that it is shown once the current turn ends.
+
 ## 0.239.1
 
 ### Patch Changes

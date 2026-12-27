@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { memorySubjectFrontier } from "@cotal-ai/smoke-kit";
@@ -196,6 +196,9 @@ const ownToolNames = [
   "cotal_artifact_unshare",
   "mcp__cotal__cotal_artifact_unshare",
   "mcp__plugin_cotal_cotal__cotal_artifact_unshare",
+  "cotal_tags",
+  "mcp__cotal__cotal_tags",
+  "mcp__plugin_cotal_cotal__cotal_tags",
 ];
 const ownToolRails = [];
 for (const name of ownToolNames) {
@@ -213,6 +216,20 @@ console.log("PASS registered Cotal tools publish metadata only across host name 
   assert.equal(isCotalPayloadExcludedTool("mcp__plugin_cotal_cotal__cotal_artifact_fetch"), true, "and in the plugin's MCP form");
   assert.equal(isCotalPayloadExcludedTool("mcp__other__read_file"), false, "a tool this package does not register keeps its payload");
   console.log("PASS the artifact fetch tool is a registered Cotal tool in every name form");
+
+  for (const name of ["cotal_tags", "mcp__cotal__cotal_tags", "mcp__plugin_cotal_cotal__cotal_tags"])
+    assert.equal(isCotalPayloadExcludedTool(name), true, name);
+  assert.equal(isCotalPayloadExcludedTool("mcp__other__read_file"), false);
+  console.log("PASS the channel tags tool is excluded in every name form");
+
+  const catalog = await readFile(new URL("../../../docs/mcp-tools.mdx", import.meta.url), "utf8");
+  const names = new Set(Array.from(catalog.matchAll(/^## `(cotal_[a-z0-9_]+)`\s*$/gm), match => match[1]));
+  assert.ok(names.has("cotal_tags") && names.has("cotal_send"), "the catalog includes channel tags and send");
+  for (const name of names) {
+    assert.equal(isCotalPayloadExcludedTool(name), true, name);
+    assert.equal(isCotalPayloadExcludedTool(`mcp__cotal__${name}`), true, `mcp__cotal__${name}`);
+  }
+  console.log(`PASS all ${names.size} documented tools are excluded under their bare and MCP names`);
 }
 
 const unregistered = await viewRun({ label: "unregistered", limit: 100000, name: "mcp__other__cotal_unregistered", argsView: view });

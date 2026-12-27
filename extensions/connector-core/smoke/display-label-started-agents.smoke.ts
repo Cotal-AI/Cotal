@@ -44,7 +44,7 @@ const channels = ["labels.person", "labels.control", "labels.started", "labels.l
   "labels.withdrawn", "labels.ancestor", "labels.successor", "labels.lists", "labels.unreadchild", "labels.unreadparent", "labels.runedge", "labels.spawnedge",
   "labels.foreground", "labels.supplied", "labels.chat", "labels.ownrevoke", "labels.adminstarter", "labels.listperson", "labels.listown", "labels.listsecond",
   "labels.malentry", "labels.malgrammar", "labels.malrole", "labels.malchild", "labels.malpair",
-  "labels.midtags", "labels.midread", "labels.revokedroot", "labels.foreignroot"];
+  "labels.midtags", "labels.midread", "labels.revokedroot", "labels.foreignroot", "labels.tool", "labels.toolwithdrawn", "labels.toolclosed"];
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
 const unreadableGrant = { code: "unavailable", outcome: "not-executed", message: "Display label authority could not be checked." };
 const tag = "status:ready";
@@ -112,9 +112,16 @@ async function openConnector(config: AgentConfig) {
   await client.connect(caller);
   await agent.start();
   await agent.waitUntilConnected(15_000);
-  return { agent, invokeAdd: (channel: string) => client.callTool({ name: "cotal_invoke", arguments: {
-    endpoint: "auth", command: "label-add", args: { channel, tag }, timeoutMs: 4000,
-  } }) };
+  return {
+    agent,
+    invokeAdd: (channel: string) => client.callTool({ name: "cotal_invoke", arguments: {
+      endpoint: "auth", command: "label-add", args: { channel, tag }, timeoutMs: 4000,
+    } }),
+    listTools: () => client.listTools(),
+    editTag: (action: EditAction, channel: string, value: string) => client.callTool({
+      name: "cotal_tags", arguments: { action, channel, tag: value },
+    }),
+  };
 }
 
 type Seat = Awaited<ReturnType<typeof openConnector>>;
@@ -359,7 +366,7 @@ async function storedRecord(channel: string) {
   return { ...record, audit: { ...record.audit, principal } };
 }
 
-async function assertStored(who: Principal, channel: string, version: number, operation: EditAction, value: string, labels: string[]) {
+async function assertStored(who: { caller: EpCaller }, channel: string, version: number, operation: EditAction, value: string, labels: string[]) {
   assert.deepEqual(await storedRecord(channel), { kind: "channel-display-labels", v: 1, space, channel, version, labels,
     audit: { operation, tag: value, principal: { kind: "agent", ...who.caller } } });
   checked++;
@@ -614,6 +621,87 @@ async function withdrawn(channel: string) {
   const detail = await narrowAndRestore(send, channel, actor, uid);
   assert.ok(seat.agent.transportConnected, "the child stays connected");
   return detail;
+}
+
+async function toolOffered(channel: string) {
+  const { seat, starter } = await hostedPair("tag_tools_parent", "tag_tools_child", channel);
+  const without = await startChild(starter, "tag_tools_without", [channel], []);
+  const [withTags, withoutTags] = await Promise.all([seat.listTools(), without.seat.listTools()]);
+  assert.ok(withTags.tools.some(tool => tool.name === "cotal_tags"));
+  assert.ok(withoutTags.tools.some(tool => tool.name === "cotal_invoke"), "the session without tags still lists its tools");
+  assert.ok(!withoutTags.tools.some(tool => tool.name === "cotal_tags"));
+  return "the connector offers cotal_tags only to the child with tags";
+}
+
+async function toolEdits(channel: string) {
+  const actor = "tag_edit_child";
+  const { seat, row } = await hostedPair("tag_edit_parent", actor, channel);
+  assert.ok(row.lifecycleUid);
+  const who = { caller: { owner, actor, uid: row.lifecycleUid } };
+  assert.equal(await audit(channel), undefined);
+  for (const [action, value, version, labels] of [["add", tag, 1, [tag]], ["set", "status:done", 2, ["status:done"]], ["remove", "status:done", 3, []]] as const) {
+    const reply = await seat.editTag(action, `#${channel}`, value);
+    assert.deepEqual(reply, { content: [{ type: "text", text: `Saved the tag change for ${value} on #${channel} (label version ${version}).` }] });
+    await assertStored(who, channel, version, action, value, [...labels]);
+    if (action === "add") {
+      const before = await audit(channel);
+      const duplicate = await seat.editTag("add", channel, value);
+      assert.deepEqual(duplicate, { content: [{ type: "text", text: `Nothing to change for ${value} on #${channel} (label version 1).` }] });
+      assert.deepEqual(await audit(channel), before, "a duplicate must not change the stored record");
+      checked++;
+    }
+  }
+  return "Auth saved add, set and remove at versions 1, 2 and 3 with the child in the audit; the duplicate add kept version 1";
+}
+
+async function toolWithdrawn(channel: string) {
+  const parent = "tag_revoke_parent", actor = "tag_revoke_child";
+  const { seat, row, uid } = await hostedPair(parent, actor, channel);
+  assert.ok(row.lifecycleUid);
+  const edit = () => seat.editTag("add", channel, tag);
+  const control = await edit();
+  assert.deepEqual(control, { content: [{ type: "text", text: `Saved the tag change for ${tag} on #${channel} (label version 1).` }] });
+  const removed = await seat.editTag("remove", channel, tag);
+  assert.deepEqual(removed, { content: [{ type: "text", text: `Saved the tag change for ${tag} on #${channel} (label version 2).` }] });
+  await assertStored({ caller: { owner, actor, uid: row.lifecycleUid } }, channel, 2, "remove", tag, []);
+  const before = await audit(channel);
+  let disconnected = false;
+  const watch = ({ connected }: { connected: boolean }) => { if (!connected) disconnected = true; };
+  seat.agent.on("transport", watch);
+  try {
+    assert.equal(grant(parent, ["spawn", "run"], [channel], uid), uid);
+    const reply = await edit();
+    assert.deepEqual(reply, { content: [{ type: "text", text: `${denial.code}: ${denial.message}` }], isError: true });
+    assert.ok(seat.agent.transportConnected && !disconnected, "the child stays connected");
+    assert.deepEqual(await audit(channel), before, "a refused edit must not change the stored record");
+    checked++;
+    return showReply(reply);
+  } finally { seat.agent.off("transport", watch); }
+}
+
+async function toolWithoutAuth(channel: string) {
+  const actor = "tag_closed_child";
+  const { seat, row } = await hostedPair("tag_closed_parent", actor, channel);
+  assert.ok(row.lifecycleUid);
+  const edit = () => seat.editTag("add", channel, tag);
+  const control = await edit();
+  assert.deepEqual(control, { content: [{ type: "text", text: `Saved the tag change for ${tag} on #${channel} (label version 1).` }] });
+  await assertStored({ caller: { owner, actor, uid: row.lifecycleUid } }, channel, 1, "add", tag, [tag]);
+  const removed = await seat.editTag("remove", channel, tag);
+  assert.deepEqual(removed, { content: [{ type: "text", text: `Saved the tag change for ${tag} on #${channel} (label version 2).` }] });
+  await assertStored({ caller: { owner, actor, uid: row.lifecycleUid } }, channel, 2, "remove", tag, []);
+  const before = await audit(channel);
+  await service.close();
+  assert.ok(seat.agent.transportConnected, "the child's connection is live after Auth closes");
+  const reply = await edit();
+  const text = showReply(reply);
+  assert.equal(reply.isError, true);
+  assert.match(text, /^deadline-exceeded: no describe reply from auth within \d+ms on the ep rail$/);
+  assert.doesNotMatch(text, /may have been made/);
+  assert.ok(seat.agent.transportConnected, "discovery failed while the child's connection was live");
+  assert.deepEqual(await audit(channel), before, "failed discovery must not change the stored record");
+  checked++;
+  return text;
 }
 
 async function ancestor(channel: string) {
@@ -1020,6 +1108,10 @@ try {
   await cell("REFUSAL a child whose own grant lacks tags is refused by the broker, not by the label service", () => missingTags("labels.scope"));
   await cell("REFUSAL a parent that holds tags but not the channel read cannot hand it on", () => missingRead("labels.read"));
   await cell("TODAY the generic invoke tool cannot reach a label command", () => genericInvoke("labels.invoke"));
+  await cell("MCP offers the tags tool to a started child with tags and not to one without", () => toolOffered("labels.tool"));
+  await cell("MCP tag edits are stored with the started child's audit", () => toolEdits("labels.tool"));
+  await cell("MCP receives the label service's refusal after the starter loses tags", () => toolWithdrawn("labels.toolwithdrawn"));
+  await cell("MCP reports failed discovery after Auth closes", () => toolWithoutAuth("labels.toolclosed"));
 } finally {
   try { for (const stop of stops.reverse()) await stop().catch(error => { counts.FAIL++; console.error("FAIL cleanup:", error.message); }); }
   finally { await fx.close(); }
@@ -1028,5 +1120,5 @@ try {
 console.log(`STARTED AGENT DISPLAY LABELS: ${JSON.stringify(counts)}; ${checked} stored-record comparisons`);
 emitSentinel({ passed: counts.PASS, failed: counts.FAIL + counts.NOT_REACHED });
 if (counts.FAIL || counts.NOT_REACHED) process.exitCode = 1;
-assert.deepEqual(counts, { PASS: 35, FAIL: 0, NOT_REACHED: 0 });
-assert.equal(checked, 55);
+assert.deepEqual(counts, { PASS: 39, FAIL: 0, NOT_REACHED: 0 });
+assert.equal(checked, 64);

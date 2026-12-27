@@ -489,6 +489,12 @@ record:
   `overrides` to the prefix that put an empty package from the prefix, `unused-program.tgz`, in its
   place. npm then never asks the registry for the program. Another extension that needs the same SDK
   still gets the program.
+- The built-ins come with the program, so installing them needs a registry for one package only: the
+  SDK above, which is optional. Where only built-ins are to be installed, Cotal first asks the
+  registry for it once, for up to 15 seconds. Where that fails, npm works from its cache. Every
+  built-in is installed either way, and a warning names the package if npm couldn't get it. Saved
+  Claude chats, the history of structured Claude agents and forks of Claude sessions are then not
+  available. The next release or `cotal ext seed --repair` tries again.
 - It reinstalls a built-in only when something differs, so a current install pays no reinstall. An
   operator-managed entry always counts as a difference.
 

@@ -61,7 +61,7 @@ export interface SelectionChange {
 
 export type SelectionRefusal =
   | { reason: "stale"; message: string; revision: number }
-  | { reason: "unknown-package" | "unknown-skill" | "duplicate-skill" | "replaced-package" | "missing-value" | "role" | "nothing-to-change"; message: string };
+  | { reason: "unknown-package" | "unknown-skill" | "duplicate-skill" | "replaced-package" | "missing-value" | "role" | "nothing-to-change" | "size"; message: string };
 
 export type SelectionResult = { ok: true; stored: StoredSelection } | { ok: false; refusal: SelectionRefusal };
 
@@ -150,7 +150,7 @@ function removeSkills(selection: AgentSelection, remove: NonNullable<SelectionCh
     const gone = skill === undefined ? all : all.filter((item) => item === skill);
     const left = all.filter((item) => !gone.includes(item));
     if (left.length && gone.length) entry.only = left;
-      else if (!left.length) selection.skills = selection.skills.filter((item) => item !== entry);
+    else if (!left.length) selection.skills = selection.skills.filter((item) => item !== entry);
   }
 }
 
@@ -213,12 +213,40 @@ export function onlyTakesAway(change: SelectionChange): boolean {
   return (remove !== undefined || operatingModel === null) && !operatingModel && Object.values(rest).every((value) => value === undefined);
 }
 
+export const MAX_SELECTION_BYTES = 64 * 1024;
+
+function recentSubtraction(current: StoredSelection, from: number, change: SelectionChange, changed: Set<string>): string | undefined {
+  const recent = (key: string) => !Object.hasOwn(current.touched, key) || current.touched[key]! > from;
+  const updated = [...changed].find(recent);
+  if (updated) return updated;
+  if (change.operatingModel === null && recent("model")) return "model";
+  for (const { package: name, skill } of change.remove ?? []) {
+    if (skill !== undefined) {
+      const key = `skill:${name}/${skill}`;
+      if (recent(key)) return key;
+      continue;
+    }
+    if (current.selection.skills.some((entry) => entry.package === name)) continue;
+    const recorded = Object.keys(current.touched).filter((key) => key.startsWith(`skill:${name}/`));
+    const updated = recorded.find(recent);
+    if (updated || !recorded.length) return updated ?? name;
+  }
+  return undefined;
+}
+
+function stale(revision: number, from: number, part?: string): SelectionResult {
+  const what = part ? ` and ${part.replace(/^skill:/, "")} was chosen again since` : "";
+  return { ok: false, refusal: { reason: "stale", revision, message: `the list is at revision ${revision}, this change started from revision ${from}${what}; read the list again` } };
+}
+
 /**
  * Apply one change. `from` is the revision the change was made against. A change against an older
  * revision is refused, with one exception: it only takes away ({@link onlyTakesAway}), and the record
  * shows for every item that it was last chosen at or before `from`. Nothing is merged silently.
  */
 export function changeSelection(current: StoredSelection, from: number, change: SelectionChange, lookup: PackageLookup): SelectionResult {
+  const revision = current.selection.revision;
+  if (from > revision || (from < revision && !onlyTakesAway(change))) return stale(revision, from);
   const selection = structuredClone(current.selection);
   const changed = new Set<string>();
   try {
@@ -227,22 +255,24 @@ export function changeSelection(current: StoredSelection, from: number, change: 
     if (change.remove) removeSkills(selection, change.remove, lookup);
     for (const skill of changedSkills(current.selection.skills, selection.skills, lookup)) changed.add(skill);
     changeAnswers(selection, change, changed);
-    const takesAway = onlyTakesAway(change);
-    const crossed = [...changed].filter((part) => !Object.hasOwn(current.touched, part) || current.touched[part]! > from);
-    if (from !== selection.revision && (from > selection.revision || !takesAway || crossed.length)) {
-      const what = takesAway && crossed.length ? ` and ${crossed.map((part) => part.replace(/^skill:/, "")).join(", ")} was chosen again since` : "";
-      return { ok: false, refusal: { reason: "stale", revision: selection.revision, message: `the list is at revision ${selection.revision}, this change started from revision ${from}${what}; read the list again` } };
+    if (from < revision) {
+      const recent = recentSubtraction(current, from, change, changed);
+      if (recent) return stale(revision, from, recent);
     }
     if (!changed.size) refuse("nothing-to-change", "the list already says that");
     selectedSkills(selection, lookup);
     assertOperatingModel(selection, lookup);
+    selection.revision += 1;
+    if (new TextEncoder().encode(JSON.stringify(selection)).byteLength > MAX_SELECTION_BYTES) refuse("size", "the list is larger than 64 KiB");
   } catch (error) {
     if (error instanceof Refused) return { ok: false, refusal: error.refusal };
     throw error;
   }
-  selection.revision += 1;
   const touched = { ...current.touched };
   for (const part of changed) touched[part] = selection.revision;
+  if (changed.has("model")) for (const model of [current.selection.operatingModel, selection.operatingModel]) {
+    if (model) for (const name of lookup(model)?.operatingModel?.roles[model.role]?.skills ?? []) touched[`model-skill:${name}`] ??= selection.revision;
+  }
   return { ok: true, stored: { selection, touched } };
 }
 

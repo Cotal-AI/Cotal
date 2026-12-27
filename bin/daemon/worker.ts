@@ -385,7 +385,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
         return undefined;
       };
       managerResult(() => req.op === "manager-start" ? startInTurn(req, admitted, { home: machineHome, managers, reconciler }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
-        : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
+        : req.afterRemoval ? reconciler.serial(async () => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }
     if (req.op === "managers-stop" || req.op === "connectors-repair") {

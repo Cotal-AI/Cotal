@@ -71,7 +71,9 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the
   broker address and latest connection error. If the app-server restarted during startup, the
   host stops the replacement on the same failure. It does not open the TUI.
-- **At-least-once delivery.** A turn's surfaced messages are acked (by exact id) when the turn
+- **At-least-once delivery.** While a turn runs, the host keeps the messages it carries: the broker
+  does not deliver them again, no other holder of the role is handed a role request among them, and
+  the bounded inbox does not drop them. They are acked (by exact id) when the turn
   completes, and also when the operator interrupts it (Escape in the attached TUI): that dismisses
   the batch rather than redelivering it. A failed turn retries with backoff for three turns total,
   counting the first attempt and two retries for each buffered message. Broker redelivery of the
@@ -86,8 +88,7 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   consumer. It retries the unacknowledged batch on the resumed thread. More than three crashes in
   two minutes stop the seat. A retirement (the host shutting itself down)
   interrupts any live turn too, but that batch stays un-acked and redelivery to it is not promised:
-  a later same-name spawn is a successor with its own delivery frontier. (The shared bounded-inbox
-  overflow rule applies: under extreme bursts an evicted in-flight id cannot redeliver.)
+  a later same-name spawn is a successor with its own delivery frontier.
 - **Isolated, never written.** Each agent gets a private `CODEX_HOME` (one hashed directory
   per space+name under `.cotal/codex/`, rooted at the manager's workspace): your `~/.codex`
   config.toml, hooks, and MCP servers never load into a managed agent, and Codex's per-project

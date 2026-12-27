@@ -103,6 +103,7 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
   authorizeManagerAdmin: (args: ManagerAuthorityHolder & {
     request: RemoteManagerAdminAuthorizationRequest;
   }) => Promise<import("@cotal-ai/core").RemoteManagerAdminAuthorizationResult>;
+  authorizeManagerSkills: (args: { owner: string; scope: string[]; request: unknown }) => Promise<import("@cotal-ai/core").RemoteManagerSkillsAuthorizationResult>;
   authorizeManagerParticipation: (args: ManagerAuthorityHolder & {
     request: import("@cotal-ai/core").RemoteManagerParticipationAuthorizationRequest;
   }) => Promise<import("@cotal-ai/core").RemoteManagerParticipationAuthorizationResult>;

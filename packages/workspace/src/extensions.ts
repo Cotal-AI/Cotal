@@ -502,6 +502,7 @@ export interface InstalledExtensionPackage {
   main: string | undefined;
   exports?: unknown;
   dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
 }
 
@@ -533,6 +534,7 @@ export function installedExtensionPackage(pkg: string): InstalledExtensionPackag
     main: typeof main === "string" && main ? main : undefined,
     ...(meta.exports === undefined ? {} : { exports: meta.exports }),
     ...(meta.dependencies === undefined ? {} : { dependencies: meta.dependencies as Record<string, string> }),
+    ...(meta.optionalDependencies === undefined ? {} : { optionalDependencies: meta.optionalDependencies as Record<string, string> }),
     ...(meta.peerDependencies === undefined ? {} : { peerDependencies: meta.peerDependencies as Record<string, string> }),
   };
 }

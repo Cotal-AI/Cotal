@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { GRACE_MS, processStatFields } from "@cotal-ai/seat";
+import { GRACE_MS, processEnded, processStatFields } from "@cotal-ai/seat";
 
 /**
  * The processes a stopped seat started, recorded as (pid, start field) pairs. A pid alone can be
@@ -62,15 +62,15 @@ export function livingRecorded(recorded: ReadonlyMap<string, RecordedPair>): Rec
   return [...recorded.values()].filter(isLive);
 }
 
-/** The children of one live process, from the files of its own threads. A missing task folder means
- *  the process ended and it has none. A children file that cannot be read while the thread is there
+/** The children of one live process, from the files of its own threads. A process that ended
+ *  meanwhile has none. A children file that cannot be read while the thread is there
  *  refuses by name: nothing else stands in for it. */
 function childrenOf(pid: number): number[] {
   let tasks: string[];
   try {
     tasks = readdirSync(`/proc/${pid}/task`);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if (processEnded(error)) return [];
     throw new ChildrenListUnreadable("unreadable");
   }
   const children: number[] = [];
@@ -80,8 +80,7 @@ function childrenOf(pid: number): number[] {
     try {
       text = readFileSync(`/proc/${pid}/task/${task}/children`, "utf8");
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") {
+      if (processEnded(error)) {
         if (readTaskGone(pid, task)) continue;
         throw new ChildrenListUnreadable("missing");
       }
@@ -98,7 +97,7 @@ function readTaskGone(pid: number, task: string): boolean {
     readdirSync(`/proc/${pid}/task/${task}`);
     return false;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
+    return processEnded(error);
   }
 }
 

@@ -63,6 +63,7 @@ const COMPUTED_LOADS = new Map([
   ['@cotal-ai/connector-opencode/dist/shared/index.js/new URL("../plugin/index.js",import.meta.url).href', 'bundled OpenCode plugin for the shared server'],
   ['@cotal-ai/lang/dist/engine/worker-entry.js/module', 'host-provided workflow effect module'],
   ['@cotal-ai/lang/dist/engine/worker-entry.retained.js/module', 'host-provided workflow effect module in the bundled entry'],
+  ['@cotal-ai/pi/dist/spawn-discovery.js/api.href', 'index.js file URL beside the real path of the process entry script'],
   ['@cotal-ai/seat/dist/peercred.js/path', 'shipped native binding path'],
   ['@cotal-ai/workspace/dist/darwin-process.js/fileURLToPath(path)', 'shipped native binding file URL'],
   ['@cotal-ai/workspace/dist/win32-process.js/fileURLToPath(path)', 'shipped native binding file URL'],
@@ -83,6 +84,8 @@ function isClassifiedComputedLoad(prefix, expression) {
 export function runtimeDependencyExemption(name, file, specifier) {
   if (name === '@cotal-ai/connector-jcode' && file === 'dist/index.js' && specifier === 'tsx')
     return 'The source-launch branch resolves the TypeScript loader; published dist selects host.js without evaluating that branch.';
+  if (name === '@cotal-ai/connector-claude-code' && ['dist/saved-session-reader.mjs', 'dist/structured-session-reader.mjs'].includes(file) && specifier === 'claude-agent-sdk-files')
+    return 'npm leaves this optional package out where it cannot reach a registry. The connector looks for it before it starts one of these readers.';
   return undefined;
 }
 

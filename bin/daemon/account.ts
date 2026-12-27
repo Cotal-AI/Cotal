@@ -120,7 +120,8 @@ async function runAccountSpaceIntent(
         }
         if (!await accountSpaceUnchanged(home, account, machineId, spaceId, before!, context, AbortSignal.any([abortSignal, limit]), { requireSignIn })) throw changedSince();
         unchanged();
-        if (held?.id !== spaceId || held.revision !== before) throw changedSince();
+        const now = reconciler.held(space);
+        if (now?.owner !== account.ownerKey || now.removed || now.id !== spaceId || now.revision !== before) throw changedSince();
         reconciler.localRemoval(space);
       } finally { changed(); void settlePoll(account.ownerKey).catch(() => {}); }
     };
@@ -130,6 +131,7 @@ async function runAccountSpaceIntent(
   while (context.work) await context.work;
   context.retryAt = 0;
   await settlePoll(account.ownerKey);
+  await reconciler.queue.begun(space);
   return true;
 }
 
@@ -372,9 +374,9 @@ export function createAccountComputer(home: string, version: string, reconciler:
     runAccountSpaceIntent(home, reconciler, contexts, settlePoll, abort.signal, requireSignIn, space, enabled, made, observe));
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
-    async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
+    async start() { run(); await work; await Promise.all([...tasks]); await reconciler.settled(); if (!vitals && !vitalsError) void sample(); }, intent,
     async pause() { paused = true; clearTimeout(timer); await work; await Promise.all([...tasks]); await reconciler.settled(); },
-    retainStopBusy: () => work !== undefined || tasks.size !== 0,
+    retainStopBusy: () => work !== undefined || tasks.size !== 0 || reconciler.queue.busy(),
     resume() { paused = false; run(); },
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,

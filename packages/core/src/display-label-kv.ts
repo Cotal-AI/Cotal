@@ -33,7 +33,9 @@ function validateLabelInfo(space: string, name: string, config: StreamConfig, al
   validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels });
 }
 
-async function readDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore; lost: boolean } | undefined> {
+export async function readDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{
+  config: StreamConfig; created: string; lastSeq: number; restore?: DisplayLabelRestore; lost: boolean;
+} | undefined> {
   const name = displayLabelStream(space);
   // Only the INFO request that asks for deleted details carries the broker's loss record.
   const info = await jsm.streams.info(name, { deleted_details: true }).catch(error => {
@@ -41,15 +43,15 @@ async function readDisplayLabelStream(jsm: JetStreamManager, space: string): Pro
     return undefined;
   });
   if (!info) return undefined;
-  const lost = info.state.lost !== undefined;
-  const { config } = info;
+  const { config, created, state } = info;
+  const store = { config, created, lastSeq: state.last_seq, lost: state.lost !== undefined };
   validateLabelInfo(space, name, config, true);
   const cut = restoredDisplayLabelCut({ ...config });
-  if (cut === undefined) return { config, lost };
+  if (cut === undefined) return store;
   const restore: DisplayLabelRestore = config.description === DISPLAY_LABEL_RESTORE_EMPTY
     ? { restored: true, readOnly: true, history: "empty", cut: null }
     : { restored: true, readOnly: true, history: "snapshot", cut };
-  return { config, restore, lost };
+  return { ...store, restore };
 }
 
 export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore } | undefined> {

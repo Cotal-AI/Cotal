@@ -374,7 +374,7 @@ one channel per call, with its own credential, when every start in its chain is 
 spawn up to a person's own signed-in session and each link holds `tags` and covers that channel.
 A started agent cannot use `label-list`, `label-list-many` or `label-purge`. Connected chats cannot use these
 commands, and an agent started by a run is refused. An eligible Manager-started agent can call these
-three edit commands directly through `resolveDisplayLabelCall` with its own credential.
+three edit commands with its own credential through `cotal_tags` or directly through `resolveDisplayLabelCall`.
 
 For a person's own session, use the signed-in person's own user-auth exchange bearer, the space's
 sentinel credential, and the registered broker and TLS settings. A started agent connects with its own

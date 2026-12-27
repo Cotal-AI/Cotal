@@ -181,6 +181,7 @@ export interface SeatLaunchDeps {
   canReadPersona: (owner: string | undefined, caller: string, admin: boolean) => boolean;
   epAdminReach: (caller: EpCaller) => Promise<boolean>;
   startAgent: (opts: StartAgentOpts) => Promise<ControlReply>;
+  awaitHandleExit: (...args: Parameters<Manager["awaitHandleExit"]>) => ReturnType<Manager["awaitHandleExit"]>;
   awaitReadiness: (...args: Parameters<Manager["awaitReadiness"]>) => ReturnType<Manager["awaitReadiness"]>;
   awaitStartupOutcome: (...args: Parameters<Manager["awaitStartupOutcome"]>) => ReturnType<Manager["awaitStartupOutcome"]>;
   capabilityRefusal: (...args: Parameters<Manager["capabilityRefusal"]>) => ReturnType<Manager["capabilityRefusal"]>;
@@ -234,6 +235,7 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
     epAdminReach: (caller) => m["epAdminReach"](caller),
     startAgent: (opts) => m["startAgent"](opts),
 
+    awaitHandleExit: (...args) => m["awaitHandleExit"](...args),
     awaitReadiness: (...args) => m["awaitReadiness"](...args),
     awaitStartupOutcome: (...args) => m["awaitStartupOutcome"](...args),
     capabilityRefusal: (...args) => m["capabilityRefusal"](...args),

@@ -10,7 +10,7 @@
     {
       "name": "an explicit id bypasses the surfaced gate",
       "file": "extensions/connector-core/src/agent-turns.ts",
-      "find": "    if (!t.surfaced) return { ok: false, error: `turn \"${t.goalId}\" has not been surfaced into this session yet; nothing was seen, so nothing can be yielded for it` };\n",
+      "find": "    if (!t.surfaced) return { ok: false, error: this.unshownTurns().includes(t) ? unshownTurnError(t.goalId) : `turn \"${t.goalId}\" has not been surfaced into this session yet; nothing was seen, so nothing can be yielded for it` };\n",
       "replace": "",
       "expectRed": "an explicit id yields nothing the session has not been shown yet",
       "cell": "an explicit id yields nothing the session has not been shown yet",

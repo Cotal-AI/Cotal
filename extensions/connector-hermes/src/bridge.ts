@@ -47,6 +47,8 @@
  *                                              adapter's operator chat (see submitTurn)
  *     {t:"interrupt"|"usage"|"commands", id}   a request the adapter answers (see ask)
  *     {t:"model", id, model?, variant?}        the owner's set-model (plugin/cotal/model_switch.py)
+ *     {t:"room", id, msg}                      whether the gateway has room for a message, asked without
+ *                                              its text before it is taken (src/chat-room.ts)
  *     {t:"native", id, kind, key?, offset?, limit?}
  *                                              a native read (plugin/cotal/native.py)
  *     {t:"native_act", id, action, key, title?, archived?}
@@ -74,6 +76,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { CONTROL_SERVER_AUTH_DEADLINE_MS, MAX_CONTROL_REQUEST_BYTES, assertControlSocketDir, serverExchange, type ControlEndpoint } from "@cotal-ai/core";
 import type { TurnImage } from "@cotal-ai/core";
 import { bridgeSleep, createTurnDesk } from "./bridge-turns.js";
+import { chatRoom } from "./chat-room.js";
 import {
   CommandRefused,
   cotalToolSpecs,
@@ -140,7 +143,7 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
 }
 
 /** A request the adapter answers. */
-export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act" | "fork_source" | "session_command" | "busy_mode" | "skills_apply" | "skills_list" | "sleep_check";
+export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act" | "fork_source" | "session_command" | "busy_mode" | "skills_apply" | "skills_list" | "sleep_check" | "room";
 
 /** The refusal codes an adapter answer may carry. */
 const REFUSALS = new Set(["bad-request", "not-found", "failed-precondition"]);
@@ -411,17 +414,21 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
 
   /** Push the oldest buffered message to the adapter, one at a time. Acks happen only on the
    *  adapter's `delivered` (see below), so a turn that never surfaces a message redelivers it. A
-   *  deferred one waits out its delay while the messages behind it go first. A role request is
-   *  pushed only once its take is recorded (SPEC §8.1); one whose take is refused gives way to the
-   *  next. */
+   *  deferred one waits out its delay, and one that its chat has no room for waits for the chat, while
+   *  the messages behind them go first. A role request is pushed only once its take is recorded (SPEC
+   *  §8.1); one whose take is refused gives way to the next. */
   const pump = (): void => {
     if (sleep.held || !adapter || awaitingId || ((busy ?? 0) !== 0 && events.skillsPending?.())) return;
-    const next = agent.inboxPreview("automatic").find((i) => !deferred.has(i.recvKey));
+    const inbox = agent.inboxPreview("automatic");
+    const next = room.next(inbox, (i) => deferred.has(i.recvKey));
     if (!next) return;
     const to = adapter;
     const push = ++pushes;
     awaitingId = next.recvKey;
-    void agent.takeChosen("automatic", () => [next]).then(([shown]) => {
+    void room.has(next, inbox, { ...wireItem(agent, next), text: "" }).then((has) => {
+      if (push !== pushes || adapter !== to || !has) return [];
+      return agent.takeChosen("automatic", (preview) => preview.filter((i) => i.recvKey === next.recvKey));
+    }).then(([shown]) => {
       if (push !== pushes || adapter !== to) return;
       if (!shown) {
         awaitingId = undefined;
@@ -433,7 +440,24 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
         awaitingDelivery = true;
         sendFrame(to, { t: "incoming", msg: wireItem(agent, shown) });
       });
+    }, (e: Error) => {
+      if (push !== pushes || adapter !== to) return;
+      log(`a message was not pushed: ${e.message}`);
+      defer();
     });
+  };
+
+  /** Hold the delivery in flight back for a while: it stays buffered and unacked. */
+  const defer = (): void => {
+    const key = awaitingId!;
+    deferred.add(key);
+    awaitingId = undefined;
+    awaitingDelivery = false;
+    setTimeout(() => {
+      deferred.delete(key);
+      pump();
+    }, DEFER_MS).unref();
+    pump();
   };
 
   let checkpointChanged: (() => void) | undefined, checkpointPending = false;
@@ -448,6 +472,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     if (busy === 0) pump();
   };
   const desk = createTurnDesk(() => adapter, sendFrame, maybeIdle);
+  const room = chatRoom((msg) => desk.ask("room", { msg }), () => pump());
 
   agent.on("incoming", () => pump());
   // The Stop→idle batch flush (see the hook handle): an idle gateway has nothing in flight, so a
@@ -515,18 +540,8 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
         }
         return;
       case "deferred":
-        // The host would not run it where it belongs (see adapter.py). It stays buffered and unacked.
-        if (typeof frame.recvKey === "string" && frame.recvKey !== "" && frame.recvKey === awaitingId) {
-          const key = awaitingId;
-          deferred.add(key);
-          awaitingId = undefined;
-          awaitingDelivery = false;
-          setTimeout(() => {
-            deferred.delete(key);
-            pump();
-          }, DEFER_MS).unref();
-          pump();
-        }
+        // The host would not run it where it belongs (see adapter.py).
+        if (typeof frame.recvKey === "string" && frame.recvKey !== "" && frame.recvKey === awaitingId) defer();
         return;
       case "reply":
         pendingOutbound++;

@@ -10,8 +10,8 @@ cases at once. **Not for** small tasks, or work where every step waits for the o
 
 | Role | Owns | Decides | Tells whom |
 | --- | --- | --- | --- |
-| **Orchestrator** | the goal across all lanes | how the goal is split, and what lanes share | the responsible person |
-| **Lead** | one lane | scope and order inside the lane, and when it is finished | the orchestrator |
+| **Orchestrator** | the goal across all lanes | how the goal is split, the limits of each lane, and what lanes share | the responsible person |
+| **Lead** | one lane | what is done inside its limits, the order, and when it is finished | the orchestrator |
 | **Worker** | one part of a lane | how the part is done | the lead |
 | **Reviewer** | one judgment about one version | accepted, or a list of problems | the place named in the request |
 
@@ -25,11 +25,13 @@ its lead can own and check a separate result, not to pass on messages.
 
 1. **Split.** The orchestrator splits the goal into lanes that can move alone, gives each one lead, and
    settles what they share.
-2. **Brief.** The lead opens the lane record, splits the lane if needed and gives each part to one worker.
+2. **Brief.** The lead opens the lane record, writes down what belongs to the lane and what does not,
+   splits the lane if needed and gives each part to one worker.
 3. **Start.** The worker confirms and reports a first finding. Only then does the work count as started.
-4. **Work.** The worker changes only their own part. The lead checks at the agreed time.
+4. **Work.** The worker changes only their own part. The lead checks at the agreed time, with a reminder.
 5. **Hand in.** The worker sends the lead the version, the proof and any doubts.
-6. **Outside check.** The reviewer judges the exact version. After a correction, the new version needs a
+6. **Outside check.** The lead makes sure that the reviewer can open and run the exact version, and does
+   not change it during the check. The reviewer judges it. After a correction, the new version needs a
    new check.
 7. **Close.** The lead closes the lane with the result, the proof and the open points.
 8. **Join.** The orchestrator checks that the closed lanes work together, and reports to the person.
@@ -47,10 +49,11 @@ its lead can own and check a separate result, not to pass on messages.
 | Question | Who decides |
 | --- | --- |
 | goal, money, access, publishing | the responsible person, unless they have passed it on |
-| the split, shared parts, disputes between lanes | the orchestrator |
-| scope and order inside a lane, a change of worker | the lead |
+| the split, the goal and limits of a lane, shared parts, disputes between lanes | the orchestrator |
+| what is done inside these limits, the order, a change of worker | the lead |
 | how a part is done | the worker |
 | whether a version is good enough | the reviewer, for that version. See "Settle an outside review" |
+| whether a problem from a review belongs to the lane | the orchestrator. If they led the lane or worked in it, the responsible person |
 
 Leading a lane gives no access. If a step needs a right that nobody has, ask the person.
 
@@ -101,17 +104,21 @@ name.
 The person, the orchestrator, the lead of each lane, the workers, where the record is, and where the
 reviewer sends the result.
 
-**If someone else starts a worker for a lead,** the first message to the worker names the lead and the
-record. The starter has no other duty in the lane.
+**If someone else starts an agent for a lead:** the first message to a worker names the lead and the
+record. A reviewer gets only the review request, not the record, because the record shows earlier
+findings. In both cases the starter tells the lead when that agent ends, and has no other duty in the
+lane.
 
 ## Setting it up
 
 These are needs, not permissions. Somebody has to set them up:
 
-- the orchestrator can reach the leads and read the records
+- the orchestrator can reach the leads, and read and write the records
 - leads can reach or start workers and write to the record
+- the orchestrator and the leads can set a reminder that wakes them, or someone takes over their checks
 - workers can read the record, change their own part and reach the lead
-- the reviewer can read the version, but cannot change it
+- the lead can see whether workers and reviewers still run, or hears it from the one who started them
+- the reviewer can open and run the version in a place of their own, but cannot change it
 
 ## Stopping
 

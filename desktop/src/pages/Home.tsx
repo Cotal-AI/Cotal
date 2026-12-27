@@ -222,7 +222,7 @@ function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeS
   const shownAs = running && turning === "on" && operation!.state === "running" && word === "Reconnecting" ? { ...operation!, label: text, line: undefined } : operation;
   const below = question?.kind === "move" ? <Ask lead={question.lead} confirm="Move to this account" harmless onConfirm={() => void app.spaces.move(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
     : question?.kind === "add" ? <Ask lead={question.lead} confirm="Turn on" harmless onConfirm={() => void app.spaces.addAgain(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
-    : question ? <Ask lead={question.lead} confirm="Turn off" onConfirm={() => void app.spaces.remove(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
+    : question ? <Ask lead={question.lead} confirm="Turn off" cancel={question.late ? "Keep it on" : undefined} onConfirm={() => void app.spaces.remove(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
     : settle?.asking ? <FixQuestion fix={settle} space={space} />
     : running && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined;
   return (
