@@ -1,6 +1,5 @@
-/** Whether a run's broker is out of reach, asked of the connection itself, and work that outlasts it. */
+/** Whether a run's broker is out of reach, asked of the connection itself, and requests that outlast it. */
 import { EpEnvelopeError, unansweredRequest } from "@cotal-ai/core";
-import { EffectError } from "@cotal-ai/lang";
 import { JetStreamError } from "@nats-io/jetstream";
 import { ConnectionError, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
@@ -19,18 +18,13 @@ export async function brokerAway(nc: NatsConnection): Promise<boolean> {
   return !answered && !nc.isClosed();
 }
 
-/** Whether a refusal decides nothing about the request: the Manager could not do its own work, as when its requests to
- *  the broker got no answer either. The error a step ends with keeps the refusal as its `cause`. */
-const undecided = (refusal: unknown): boolean => ["internal", "unavailable"].includes(String((refusal as { code?: unknown } | undefined)?.code));
+const noResponders = (e: unknown): boolean => e instanceof RequestError && e.isNoResponders();
 
-/** What a request ends with when the broker went away under it, or does not serve its streams yet. A long pause
- *  that has met several outages can end with `L4026`, which counts the reads that got no answer in each. */
+/** What a request ends with when the broker went away under it, or does not serve its streams yet. */
 export function brokerLost(e: unknown): boolean {
   return e instanceof TimeoutError || e instanceof ConnectionError || e instanceof JetStreamError
-    || e instanceof RequestError && e.isNoResponders()
-    || e instanceof EpEnvelopeError && e.code === "deadline-exceeded" && unansweredRequest(e)
-    || e instanceof EffectError && e.code === "L4026"
-    || e instanceof Error && undecided(e.cause);
+    || noResponders(e) || e instanceof Error && noResponders(e.cause)
+    || e instanceof EpEnvelopeError && unansweredRequest(e);
 }
 
 /** Each connection as it was last looked at, and when it was last found to have broken. */
@@ -46,26 +40,43 @@ function lastBreak(nc: NatsConnection, broken = false): number {
   return brokeAt;
 }
 
-/**
- * Make `attempt`, and make it again when the broker went away under it, once the broker answers. Every attempt
- * has to find what the one before left, as a resumed run's step does. A failure on a connection that held is the
- * attempt's own and is thrown, and so is every failure on a connection that is closed for good. A Manager's own
- * connections come back later than this one, so work that begins right after an outage is covered too.
- */
-export async function throughOutages<T>(nc: NatsConnection, attempt: () => Promise<T>): Promise<T> {
-  lastBreak(nc);
+/** Take note of the connection a request begins on, so that `outlasted` can tell whether it broke since. */
+export function watchBreaks(nc: NatsConnection): void { lastBreak(nc); }
+
+/** Wait until the broker answers on `nc`, and say whether a failure just before is the outage's. On a connection that
+ *  held, or that is closed for good, it is not. A Manager's own connections come back later than this one, so a
+ *  request that begins right after an outage is covered too. */
+export async function outlasted(nc: NatsConnection): Promise<boolean> {
+  // A broker that stops says so on its streams before it ends the connection.
+  await delay(AGAIN_MS);
+  while (await brokerAway(nc)) {
+    lastBreak(nc, true);
+    await delay(AGAIN_MS);
+  }
+  return !nc.isClosed() && performance.now() - lastBreak(nc) < SETTLE_MS;
+}
+
+/** Make `request`, and make it again when the broker went away under it, once the broker answers. Only for one that
+ *  may be made twice. */
+export async function throughOutages<T>(nc: NatsConnection, request: () => Promise<T>): Promise<T> {
+  watchBreaks(nc);
   for (;;) {
     try {
-      return await attempt();
+      return await request();
     } catch (error) {
-      if (!brokerLost(error)) throw error;
-      // A broker that stops says so on its streams before it ends the connection.
-      await delay(AGAIN_MS);
-      while (await brokerAway(nc)) {
-        lastBreak(nc, true);
-        await delay(AGAIN_MS);
-      }
-      if (nc.isClosed() || performance.now() - lastBreak(nc) >= SETTLE_MS) throw error;
+      if (!brokerLost(error) || !await outlasted(nc)) throw error;
     }
   }
+}
+
+/**
+ * Let every request on `nc` outlast the broker. For the connection a run's effects use, and no other: all its reads
+ * and record writes are requests, and each write says which revision it replaces. One that landed without its answer
+ * is refused the second time, and its writer reads what is there, as it does after any lost race. The one write that
+ * names no revision asks for a pause's schedule, and asking twice arms it once. Pulls and calls to a Manager are not
+ * requests of this kind.
+ */
+export function outlastOutages(nc: NatsConnection): void {
+  const request = nc.request.bind(nc);
+  nc.request = (...args) => throughOutages(nc, () => request(...args));
 }

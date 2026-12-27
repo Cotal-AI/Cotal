@@ -48,11 +48,16 @@ import {
   readCheckpointSettle,
   readCheckpointStatus,
   eptReqStreamName,
+  eptStreamName,
+  eptSubject,
+  recordsBucket,
 } from "@cotal-ai/core";
-import { Cancelled, EffectError } from "@cotal-ai/lang";
+import { EffectError } from "@cotal-ai/lang";
 import { JetStreamError } from "@nats-io/jetstream";
 import { NoRespondersError, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { MeshHandler, EpfSettleWatcher } from "../src/index.js";
+import { outlastOutages, throughOutages } from "../src/broker-away.js";
+import { createRunPauseHost } from "../src/run-pause-host.js";
 import {
   classifyPauseFailure,
   isDeadlineShaped,
@@ -64,8 +69,6 @@ import {
   type LoopLagWindow,
 } from "../src/host-starvation.js";
 import * as starvation from "../src/host-starvation.js";
-import { throughOutages } from "../src/broker-away.js";
-import { PauseTimers, type PauseTimerDeps } from "../src/mesh-pause-timers.js";
 import { pickFreePort } from "./_free-port.js";
 import { withDeadline, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -566,9 +569,9 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     returned.out instanceof EffectError && returned.out.code === "L4026" && returned.reads === 2 + POLL_ATTEMPTS, `${String(returned.out)} after ${returned.reads} reads`);
 }
 
-// ── 1h) work that the broker went away under is made again, and only that ─────────────────────
+// ── 1h) a request that the broker went away under is made again, and only that ────────────────
 {
-  console.log("• 1h: work is made again when the broker went away under it");
+  console.log("• 1h: a request is made again when the broker went away under it");
   /** One attempt that fails with `error`, then one that succeeds, on a connection the case breaks or not. */
   const through = async (error: unknown, during: (link: { away: boolean; id: number; closed: boolean }) => void = () => {}) => {
     const link = { away: false, id: 1, closed: false };
@@ -585,53 +588,64 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     return { out, attempts };
   };
   const back = (link: { away: boolean; id: number }) => { link.away = false; link.id += 1; };
-  const unanswered = new EffectError("L4026", "pause-unanswered", "the plane did not answer 6 reads");
-  const [held, fault, stopping, returned, long, closed] = await Promise.all([
+  const silent = new RequestError("no responders", { cause: new NoRespondersError("$JS.API.INFO") });
+  const [held, fault, stopping, returned, starting, closed] = await Promise.all([
     through(new TimeoutError()),
     through(new Error("refused"), back),
     // The broker's streams end some moments before its connections do.
     through(new JetStreamError("server shutdown"), (link) => { setTimeout(() => { link.away = true; }, 300); setTimeout(() => back(link), 2_500); }),
     through(new TimeoutError(), back),
-    through(unanswered, back),
+    // What the JetStream client makes of a broker that answers pings and does not serve its streams yet.
+    through(new Error("jetstream is not enabled", { cause: silent }), back),
     through(new TimeoutError(), (link) => { back(link); link.closed = true; }),
   ]);
-  c("a request that times out on a connection that held is the work's own failure", held.out instanceof TimeoutError && held.attempts === 1, held);
+  c("a request that times out on a connection that held is its own failure", held.out instanceof TimeoutError && held.attempts === 1, held);
   c("so is a refusal, whatever the connection did", (fault.out as Error)?.message === "refused" && fault.attempts === 1, fault);
-  c("work that hears that the broker stops is made again when the broker answers", stopping.out === "ok" && stopping.attempts === 2, stopping);
-  c("so is work whose broker was back before its request timed out", returned.out === "ok" && returned.attempts === 2, returned);
-  c("and a pause that lost its reads to several outages", long.out === "ok" && long.attempts === 2, long);
-  // The connection has come back since the last step, and the Manager's own ones have not.
-  const refusal = (code: string) => new Error("refused by the manager endpoint", { cause: { code, message: "timeout" } });
-  const next = async (error: unknown) => {
-    const link = { id: 1 };
-    const nc = { isClosed: () => false, rtt: () => Promise.resolve(1), get info() { return { server_id: `S${link.id}`, client_id: 8 }; } } as unknown as NatsConnection;
-    await throughOutages(nc, async () => "the step before");
-    link.id += 1;
-    let attempts = 0;
-    const out = await withDeadline(throughOutages(nc, async () => { if (++attempts > 1) return "ok"; throw error; }).catch((e: unknown) => e), 20_000, "the next step");
-    return { out, attempts };
-  };
-  const [unable, decided, quiet] = await Promise.all([next(refusal("internal")), next(refusal("failed-precondition")), through(refusal("internal"))]);
-  c("a step that begins right after an outage asks again when the Manager could not do its work", unable.out === "ok" && unable.attempts === 2, unable);
-  c("what a Manager refuses for a reason is not asked again", decided.out instanceof Error && decided.attempts === 1, decided);
-  c("nor is a Manager's failure on a connection that held", quiet.out instanceof Error && quiet.attempts === 1, quiet);
+  c("a read that hears that the broker stops is made again when the broker answers", stopping.out === "ok" && stopping.attempts === 2, stopping);
+  c("so is a request whose broker was back before it timed out", returned.out === "ok" && returned.attempts === 2, returned);
+  c("and one that finds the broker back without its streams", starting.out === "ok" && starting.attempts === 2, starting);
   c("a connection that is closed for good is not waited for", closed.out instanceof TimeoutError && closed.attempts === 1, closed);
 
-  /** A relayed pause that is cancelled while the broker is away. Each read fails with `error`. */
-  const cancelledPause = async (error: unknown) => {
-    const signal = { cancelled: false, reason: undefined as string | undefined, onCancel: () => {} };
-    const withdrawn: string[] = [];
-    const failing = async () => { signal.cancelled = true; signal.reason = "the race was lost"; throw error; };
-    const timers = new PauseTimers({
-      services: () => ({ pauses: { readSettle: failing } }), lag: () => loopLagObserver(50), onStarved: () => {}, now: () => Date.now(),
-      awayUntil: async () => true, withdrawCancelledRelay: async (goalId: string) => { withdrawn.push(goalId); },
-    } as unknown as PauseTimerDeps);
-    const out = await withDeadline(timers.settle({ endpoint: EP, token: "relayed" }, signal, true).catch((e: unknown) => e), 20_000, "the cancelled pause");
-    return { out, withdrawn };
-  };
-  const ended = await Promise.all([cancelledPause(new TimeoutError()), cancelledPause(new JetStreamError("server shutdown"))]);
-  c("a relayed pause cancelled during an outage ends as cancelled, and its relay is withdrawn",
-    ended.every(({ out, withdrawn }) => out instanceof Cancelled && withdrawn.join() === "relayed"), ended.map(({ out, withdrawn }) => `${String(out)} [${withdrawn}]`));
+  // On the real planes: a record write lands, and its answer is lost with the connection.
+  const own = await connect({ servers: `nats://127.0.0.1:${PORT}`, reconnectTimeWait: 100 });
+  try {
+    const raw = own.request.bind(own);
+    let losing = false, lost = 0;
+    own.request = async (subject, ...rest) => {
+      const answer = await raw(subject, ...rest);
+      if (!losing || !subject.startsWith(`$KV.${recordsBucket(SPACE)}.`)) return answer;
+      losing = false;
+      lost += 1;
+      await own.reconnect();
+      throw new TimeoutError();
+    };
+    outlastOutages(own);
+    const planes = { nc: own, js: jetstream(own), jsm: await jetstreamManager(own), kv: await openRecordsBucket(own, SPACE), space: SPACE };
+    const pauses = createRunPauseHost(planes, { endpoint: EP, instanceId: IID, epoch: EPOCH, holder: HOLDER }, { pause: async () => ({}) } as never);
+    const ref = { endpoint: EP, token: "h".repeat(43) }, first = Date.now() + 600_000;
+    /** The timer the suite's writer armed for `deadline`. */
+    const timer = async (deadline: number) => {
+      for (let i = 0; i < 5; i += 1) {
+        await armPending(4);
+        const message = await jsm.streams.getMessage(eptStreamName(SPACE), { last_by_subj: eptSubject(SPACE, EP, IID, EPOCH, ref.token, "armed") }).catch(() => null);
+        const body = message ? JSON.parse(new TextDecoder().decode(message.data)) as { generation: number; deadline: number } : undefined;
+        if (body?.deadline === deadline) return body;
+      }
+      return undefined;
+    };
+    losing = true;
+    const armed = await withDeadline(pauses.arm(ref.token, first).then(() => "armed", (e: unknown) => e), 20_000, "the mint");
+    const minted = await readCheckpointStatus(kv, ref);
+    c("a pause whose first write lost its answer is minted and armed once", lost === 1 && armed === "armed" && minted?.value.state === "waiting" && minted.value.deadline === first && await timer(first) !== undefined, { lost, armed, minted: minted?.value });
+    losing = true;
+    const pushed = await withDeadline(pauses.heartbeat(ref.token, first + 60_000).then(() => "pushed", (e: unknown) => e), 20_000, "the push");
+    const now = (await readCheckpointStatus(kv, ref))?.value, schedule = await timer(first + 60_000);
+    c("a deadline that was pushed out once although its answer was lost is recorded once, and its timer is armed",
+      lost === 2 && pushed === "pushed" && now?.deadline === first + 60_000 && now.deadlineGeneration === minted!.value.deadlineGeneration + 1
+        && schedule?.generation === now.deadlineGeneration, { lost, pushed, now, schedule });
+  } finally {
+    await own.close();
+  }
 }
 
 // ── 2) THE PAIRED CELL: a genuine host fault under the same wait still fails as L4000 ────────
@@ -844,7 +858,7 @@ done();
 // from this file produced exactly that, a passing run one cell lighter. An assertion silently
 // stops being paid for the moment nobody counts it, which is the same way a displaced mutation
 // anchor stops grading without anything going red.
-const EXPECTED_CELLS = 77;
+const EXPECTED_CELLS = 75;
 const ran = ok + fail;
 if (ran !== EXPECTED_CELLS) {
   console.error(

@@ -18,8 +18,9 @@ for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete pro
 process.env.COTAL_HOME = home;
 
 const { connect } = await import("@nats-io/transport-node");
+const { jetstream } = await import("@nats-io/jetstream");
 const {
-  DEV_OWNER, EP_UNANSWERED, EpEnvelopeError, createSpaceAuth, eventChannel, invokeCommand, mintAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, newIdentity,
+  DEV_OWNER, EP_UNANSWERED, EpEnvelopeError, chatSubject, createSpaceAuth, eventChannel, invokeCommand, mintAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, newIdentity,
   registry, resolveService, setupSpaceStreams, standaloneConnectOpts, withIssuerSession,
 } = await import("../../packages/core/dist/index.js");
 const { agentLifecycleSecretFilePaths, authDir, saveSpaceAuth, workspaceSecretStore } = await import("@cotal-ai/workspace");
@@ -92,7 +93,7 @@ try {
   const issued = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: mintAcceptedToken() };
   const caller = { owner: DEV_OWNER, actor: identity.id, uid, generation: issued.generation } as EpCaller;
   const creds = await withIssuerSession({ servers: broker.servers, space, auth, tls: false }, (s) => mintCreds(auth, identity, "agent", {
-    lifecycleUid: uid, capabilities: ["run", "role:worker"], allowPublish: [eventChannel({ owner: DEV_OWNER, actor: identity.id })], expiresInSeconds: 3600,
+    lifecycleUid: uid, capabilities: ["run", "role:worker"], allowPublish: [eventChannel({ owner: DEV_OWNER, actor: identity.id }), "build"], allowSubscribe: ["build"], expiresInSeconds: 3600,
     issued, issuance: { mode: "issue", store: s.store, accepted: s.accepted, sources: [] },
   }));
   nc = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: -1, reconnectTimeWait: 250 });
@@ -129,6 +130,8 @@ try {
   await pending(long, "turn");
   const nap = await start('await sleep("90s", { name: "nap" });');
   await pending(nap, "sleep");
+  const listening = await start('const m = await wait(message(channel("build")), { name: "news" }); log("heard", m.id);');
+  await pending(listening, "wait");
   const short = await start('const seat = await spawn("short", { events: false }); await turn(seat, { name: "work", deadline: "45s" });');
   const shortTurn = await pending(short, "turn");
   const before = await until(async () => { const turns = await turnsOf("long"); return turns.length ? turns : undefined; }, 15_000);
@@ -153,6 +156,14 @@ try {
   check("a turn whose deadline passed meanwhile ends by its deadline", late?.errorCode === "L4003", late);
   const slept = await until(async () => { const v = await view(nap); return ["completed", "failed"].includes(v?.status?.state ?? "") ? v : undefined; }, 60_000);
   check("a sleep outlasts it too", slept?.status?.state === "completed", (slept ?? await view(nap))?.journal.filter((row) => row.kind === "step"));
+
+  const posted = "01outage-news";
+  await jetstream(nc).publish(chatSubject(space, DEV_OWNER, identity.id, "build"), JSON.stringify({
+    id: posted, ts: Date.now(), space, from: { id: `${DEV_OWNER}.${identity.id}`, name: "caller" }, channel: "build", parts: [{ kind: "text", text: "green" }],
+  }));
+  const heard = await until(async () => { const v = await view(listening); return ["completed", "failed"].includes(v?.status?.state ?? "") ? v : undefined; }, 30_000);
+  check("a wait for a message that went through the outage gets the one posted after it", heard?.status?.state === "completed" && heard.status.epoch === 1,
+    { status: (heard ?? await view(listening))?.status });
 
   // The broker goes away with a turn's request, so nobody has it.
   sent.length = bytes.length = 0;

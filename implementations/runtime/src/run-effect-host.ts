@@ -1,6 +1,5 @@
 import type { RunHostPlanes, RunAdmissionView } from "@cotal-ai/core";
 import { Cancelled, RunReleased, digest, type EffectContext, type EffectHandler, type JournalEntry } from "@cotal-ai/lang";
-import { throughOutages } from "./broker-away.js";
 import { loopLag, servedDespiteStarvation } from "./host-starvation.js";
 import { EpfSettleWatcher, MeshHandler, type MeshHandlerBinding } from "./mesh-handler.js";
 import type { SeatEnd } from "./mesh-handler-support.js";
@@ -172,46 +171,39 @@ export function createRunEffectHost(
   const handler = new MeshHandler(broker.nc, broker.kv, broker.js, broker.jsm, pinned, new EpfSettleWatcher((ref) => pauses.pollSettle(ref.token)), Date.now, { pauses, waits, authority, admission, ...(cancellationObserved !== undefined ? { cancellationObserved } : {}) });
   const restore = <T>(operation: () => Promise<T>): Promise<T> => resuming ? authority.duringRestoration(operation) : operation();
 
-  async function enter<R, T>(kind: string, req: R, ctx: EffectContext, call: (request: R, context: EffectContext) => Promise<T>): Promise<T> {
-    const request = structuredClone(req);
-    const key = structuredClone(ctx.key);
-    const captured = { ...ctx, key };
-    // A read and a comparison, nothing written, so reading again is safe. A reply that is merely
-    // late is read again rather than recorded as the effect's failure, and the effect has not been
-    // handed to a handler yet.
-    const entry = await servedDespiteStarvation(
-      () => authority.effect(kind, captured), loopLag(), `reading the run's journal before ${kind}`);
-    const held = isHold(kind, entry, captured);
-    // Before the hold's first bind, end the pause the held step's first dispatch armed, so the hold
-    // is the step's only open pause. A crash before the bind leaves `hold` unset and claims again.
-    if (held && entry.hold === undefined) await handler.endPause(entry);
-    const context: EffectContext = {
-      ...captured,
-      resume: held ? entry.hold : entry.external,
-      async bind(external) {
-        const snapshot = structuredClone(external);
-        await ctx.bind(snapshot);
-        // The binding is already appended, and this is a read that writes nothing: a late reply is
-        // read again, and the append above is never repeated.
-        const recorded = await servedDespiteStarvation(
-          () => authority.effect(kind, captured), loopLag(), `reading the run's journal back after binding ${kind}`);
-        if (digest((held ? recorded.hold : recorded.external) ?? null) !== digest(snapshot))
-          throw new Error(`run ${pinned.runId} did not persist the binding for ${captured.requestId}`);
-      },
-    };
-    return await call(request, context);
-  }
-
   async function dispatch<R, T>(kind: string, req: R, ctx: EffectContext, call: (request: R, context: EffectContext) => Promise<T>): Promise<T> {
     await gate.waitUnlessReleased(ctx.signal);
     gate.enter();
     const parkable = kind === "checkpoint" || kind === "sleep";
     if (parkable) gate.markParkable(ctx.requestId);
     try {
-      // A broker that goes away under a step has said nothing about it. The step is entered again as a resumed
-      // run enters it: under the same request id, with what the journal holds of it. It stays one dispatch
-      // (spec/cotal-lang.md section 7.8).
-      return await throughOutages(broker.nc, () => enter(kind, req, ctx, call));
+      const request = structuredClone(req);
+      const key = structuredClone(ctx.key);
+      const captured = { ...ctx, key };
+      // A read and a comparison, nothing written, so reading again is safe. A reply that is merely
+      // late is read again rather than recorded as the effect's failure, and the effect has not been
+      // handed to a handler yet.
+      const entry = await servedDespiteStarvation(
+        () => authority.effect(kind, captured), loopLag(), `reading the run's journal before ${kind}`);
+      const held = isHold(kind, entry, captured);
+      // Before the hold's first bind, end the pause the held step's first dispatch armed, so the hold
+      // is the step's only open pause. A crash before the bind leaves `hold` unset and claims again.
+      if (held && entry.hold === undefined) await handler.endPause(entry);
+      const context: EffectContext = {
+        ...captured,
+        resume: held ? entry.hold : entry.external,
+        async bind(external) {
+          const snapshot = structuredClone(external);
+          await ctx.bind(snapshot);
+          // The binding is already appended, and this is a read that writes nothing: a late reply is
+          // read again, and the append above is never repeated.
+          const recorded = await servedDespiteStarvation(
+            () => authority.effect(kind, captured), loopLag(), `reading the run's journal back after binding ${kind}`);
+          if (digest((held ? recorded.hold : recorded.external) ?? null) !== digest(snapshot))
+            throw new Error(`run ${pinned.runId} did not persist the binding for ${captured.requestId}`);
+        },
+      };
+      return await call(request, context);
     } finally {
       gate.leave(ctx.requestId, parkable);
     }

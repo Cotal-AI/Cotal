@@ -9,6 +9,7 @@ import {
 } from "@cotal-ai/core";
 import { Cancelled, EffectError, stepKeyString, type CancelSignal, type CheckpointRequest, type EffectContext } from "@cotal-ai/lang";
 import type { KV } from "@nats-io/kv";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
 import { whenServed } from "./when-served.js";
 import {
@@ -58,6 +59,7 @@ export interface SeatWatchDeps {
   roster(): ReadonlyMap<string, { uid: string; owner?: string; actor?: string; goalId?: string; host?: string }>;
   managerServices(): Map<string, Promise<ResolvedService>>;
   now(): number;
+  nc(): NatsConnection;
   actionCtx(): Promise<ActionContext>;
   presenceRegistry(): Promise<KV>;
   seatAddress(name: string, uid?: string): { address: SeatAddress; why?: undefined } | { address?: undefined; why: "not-in-roster" | "no-floor" };
@@ -151,19 +153,20 @@ export class SeatWatch {
     const ref: GoalRef = { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId };
     const actx = await this.actionCtx();
     if ((await readGoalStatus(actx, ref)) !== undefined) return;
-    const service = await this.deps.relayManagerBeforeSubmit(seat, ref, kind, `${kind}(${step})`, signal, deadlineAt);
     let reply: EpAttributedReply;
     try {
+      const service = await this.deps.relayManagerBeforeSubmit(seat, ref, kind, `${kind}(${step})`, signal, deadlineAt);
       reply = await whenServed(() => this.invokeManager(service, "turn",
         { payload, deadlineAt }, {
           id: goalId,
           deadlineMs: TURN_ACCEPT_DEADLINE_MS,
           target: { mode: "owner", owner: seat.owner, actor: seat.actor, lifecycleUid: uid },
-        }), { own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt, now: () => this.now() });
+        }), { nc: this.deps.nc(), own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt, now: () => this.now() });
     } catch (err) {
-      if (err instanceof Cancelled) throw err;
-      // The invoke did not come back — the goal record is the arbiter, exactly as in `turn`.
-      if ((await readGoalStatus(actx, ref)) === undefined) throw err;
+      if (err instanceof Cancelled || err instanceof EffectError) throw err;
+      // The invoke did not come back — the goal record is the arbiter, exactly as in `turn`. Once the pause is
+      // due there is nobody left to tell, whoever did not answer until then.
+      if (this.now() < deadlineAt && (await readGoalStatus(actx, ref)) === undefined) throw err;
       return;
     }
     if (reply.reply.ok === false) {
@@ -171,7 +174,7 @@ export class SeatWatch {
       if (err.code === "expired")
         throw new EffectError("L4002", kind, `${kind}(${step}): ${name}#${uid} ${seatDownReading(err, seat.host)} before its relay began: ${err.message}`);
       if (err.code === "deadline-exceeded" && this.now() >= deadlineAt) return;
-      throw new Error(`${kind}(${step}) was refused by the ${this.binding.endpoint} endpoint: ${err.message}`, { cause: err });
+      throw new Error(`${kind}(${step}) was refused by the ${this.binding.endpoint} endpoint: ${err.message}`);
     }
   }
 

@@ -31,14 +31,13 @@ export interface RunPauseHost {
   rearm(): Promise<readonly string[]>;
 }
 
-/** A pause asked to arm at an instant its clock has passed, with nothing minted under its token, or with
- *  a mint of its own holder that stopped between the spec and the status, as when the broker goes away.
+/** A pause asked to arm at an instant its clock has passed, with nothing minted under its token.
  *  The plane mints only a future deadline, so there is no pause to settle. It is raised on the
  *  clock reading the mint would have used, so a caller whose deadline is its own outcome can take
  *  it as that outcome with no window in which the mint refuses instead. */
 export class PauseOverdue extends Error {
   constructor(token: string, deadline: number, now: number) {
-    super(`pause ${token} was due at ${deadline} and was not minted by ${now}`);
+    super(`pause ${token} was due at ${deadline} and nothing was minted for it by ${now}`);
   }
 }
 
@@ -75,8 +74,7 @@ export function createRunPauseHost(
         await mintCheckpoint(kv, js, space, { ref: pause, ...pinned, deadline: prior.initialDeadline, now });
         return;
       }
-      const status = await readCheckpointStatusLeader(jsm, space, pause);
-      if (status === undefined && mine) throw new PauseOverdue(token, prior.initialDeadline, now);
+      const status = await readCheckpointStatus(kv, pause);
       if (status === undefined)
         throw new Error(`checkpoint ${token} has a spec without status; only its recorded holder can complete the identical mint`);
       if (status.value.state !== "waiting") return;
@@ -85,9 +83,17 @@ export function createRunPauseHost(
     },
     async heartbeat(token: string, deadline: number): Promise<void> {
       await authority.pause(token, "heartbeat");
-      await heartbeatCheckpoint(kv, js, jsm, space, {
-        ref: ref(token), instanceId: pinned.instanceId, epoch: pinned.epoch, deadline, now: clock(),
-      });
+      const coordinates = { ref: ref(token), instanceId: pinned.instanceId, epoch: pinned.epoch };
+      try {
+        await heartbeatCheckpoint(kv, js, jsm, space, { ...coordinates, deadline, now: clock() });
+      } catch (error) {
+        if (!(error instanceof EpEnvelopeError && error.code === "conflict")) throw error;
+        // A write that was made again after an outage loses to itself. Its deadline is recorded, and only the
+        // schedule for it is still missing.
+        const status = await readCheckpointStatusLeader(jsm, space, coordinates.ref);
+        if (status?.value.state !== "waiting" || status.value.deadline !== deadline) throw error;
+        await reconcileCheckpointSchedule(kv, js, jsm, space, coordinates);
+      }
     },
     async readSettle(token: string): Promise<CheckpointSettleFact | undefined> {
       await authority.pause(token, "read");

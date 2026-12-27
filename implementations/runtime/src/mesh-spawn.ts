@@ -26,7 +26,6 @@ import {
   journalEntryKeyString,
 } from "@cotal-ai/lang";
 import { delay } from "./delay.js";
-import { brokerLost } from "./broker-away.js";
 import { whenServed } from "./when-served.js";
 import {
   type CwdResolution,
@@ -193,10 +192,10 @@ export class MeshSpawn {
     for (let attempt = 1; ; attempt += 1) {
       if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
       try {
-        reply = await invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
+        reply = await whenServed(() => invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
           deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
           signal: request.signal,
-        });
+        }), { nc: this.nc, own: this.binding.instanceId, host: instanceId, accepted: async () => undefined, signal, now: () => this.now() });
       } catch (err) {
         if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
         // Repeat only a lookup that reached its deadline without a reply for this request.
@@ -411,7 +410,7 @@ export class MeshSpawn {
         // resolve recorded and cannot drift under a re-resolve. A spawn naming no cwd has nothing
         // to resolve and skips both the invoke and the bind, so its behaviour is unchanged.
         let resolution = readCwdResolution(recorded?.resolution);
-        const served = { own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() };
+        const served = { nc: this.nc, own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() };
         // PERSIST BEFORE SUBMITTING, as the resolution below is: the definition a resume submits is
         // the one this bind recorded.
         if (inline !== undefined && recordedInline === undefined) await ctx.bind({ inline });
@@ -453,9 +452,9 @@ export class MeshSpawn {
           // (L4001); every other refusal (persona unknown, name taken) is the host declining the
           // request (L4000), the manager's own code carried in the detail.
           const err = reply.reply.error;
-          throw Object.assign(new EffectError(err.code === "resource-exhausted" ? "L4001" : "L4000", "spawn",
+          throw new EffectError(err.code === "resource-exhausted" ? "L4001" : "L4000", "spawn",
             `spawn(${req.persona}) was refused by the ${this.binding.endpoint} endpoint: ${err.message}`,
-            { code: err.code }), { cause: err });
+            { code: err.code });
         }
         const floor = reply === undefined ? undefined : (reply.reply.data as Record<string, unknown> | undefined);
         if (floor !== undefined && floor.goalId !== goalId)
@@ -501,15 +500,15 @@ export class MeshSpawn {
       return handle;
     } catch (e) {
       const tree = typeof ext?.worktree === "string" ? ext.worktree : req.worktree;
-      if (tree !== undefined) this.releaseWorktree(tree, ref.goalId, ext, e instanceof Cancelled || brokerLost(e));
+      if (tree !== undefined) this.releaseWorktree(tree, ref.goalId, ext, e instanceof Cancelled);
       throw e;
     }
   }
 
   /**
    * A spawn that ends without a handle gives its tree back. The one exception is a cancellation
-   * or a broker outage while parked on an ACCEPTED submission: the seat may well be up in the tree
-   * until its discharge lands or the step is entered again, so the reservation becomes a hold by the accepted identity, which presence
+   * while parked on an ACCEPTED submission: the seat may well be up in the tree until its
+   * discharge lands, so the reservation becomes a hold by the accepted identity, which presence
    * liveness then releases the way it releases any holder.
    */
   private releaseWorktree(worktree: string, goalId: string, ext: Readonly<Record<string, unknown>> | undefined, parked: boolean): void {

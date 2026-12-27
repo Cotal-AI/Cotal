@@ -1,7 +1,9 @@
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { assertAdmittedSubscribe, chatStream, chatSubject, hasStoredOrigin, isConsumerNotFound, subjectMatches, waitConsumerConfig, waitConsumerName, type RunAdmissionView } from "@cotal-ai/core";
 import { RunScopeAuthority, RunScopeDenied, WaitReceipts, type WaitReceipt } from "./run-scope-authority.js";
 import { Cancelled } from "@cotal-ai/lang";
+import { throughOutages } from "./broker-away.js";
 
 interface RunWaitMessage {
   readonly sequence: number;
@@ -23,7 +25,7 @@ export interface RunWaitHost {
 }
 
 export function createRunWaitHost(
-  broker: { js: JetStreamClient; jsm: JetStreamManager; space: string },
+  broker: { nc: NatsConnection; js: JetStreamClient; jsm: JetStreamManager; space: string },
   authority: RunScopeAuthority,
   admission: () => Promise<RunAdmissionView>,
   cancellationObserved?: () => string | undefined,
@@ -61,22 +63,26 @@ export function createRunWaitHost(
       if (info.config.filter_subject !== expected || (info.config.filter_subjects?.length ?? 0) !== 0)
         throw new RunScopeDenied(entry.run, requestId, "fetch changed wait filter");
       const messages: RunWaitMessage[] = [];
-      const batch = await consumer.fetch({ max_messages: 16, expires: 2_000 });
-      try {
-        for await (const message of batch) {
-          if (!subjectMatches(expected, message.subject))
-            throw new RunScopeDenied(entry.run, message.subject, "receive outside wait channel");
-          if (hasStoredOrigin(message.headers)) { message.ack(); continue; }
-          messages.push(Object.freeze({
-            sequence: message.seq,
-            subject: message.subject,
-            data: message.data.slice(),
-            receipt: receipts.issue(requestId, () => message.ack()),
-          }));
+      await throughOutages(broker.nc, async () => {
+        // What a pull brought before its broker went away is not delivered again soon, so it is handed on.
+        if (messages.length > 0) return;
+        const batch = await consumer.fetch({ max_messages: 16, expires: 2_000 });
+        try {
+          for await (const message of batch) {
+            if (!subjectMatches(expected, message.subject))
+              throw new RunScopeDenied(entry.run, message.subject, "receive outside wait channel");
+            if (hasStoredOrigin(message.headers)) { message.ack(); continue; }
+            messages.push(Object.freeze({
+              sequence: message.seq,
+              subject: message.subject,
+              data: message.data.slice(),
+              receipt: receipts.issue(requestId, () => message.ack()),
+            }));
+          }
+        } finally {
+          batch.stop();
         }
-      } finally {
-        batch.stop();
-      }
+      });
       // The read before the fetch does not order a marker written during the broker's long poll,
       // so the admission is read again before any bytes the poll returned reach the run.
       if (messages.length > 0) await admitted(channel);

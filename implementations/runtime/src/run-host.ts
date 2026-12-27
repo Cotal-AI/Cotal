@@ -48,6 +48,7 @@ import {
   EpEnvelopeError,
 } from "@cotal-ai/core";
 import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, outline, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
+import { outlastOutages } from "./broker-away.js";
 import { startRun, driveRun, PauseToken, type DriveOutcome } from "./run-driver.js";
 import { createRunEffectHost } from "./run-effect-host.js";
 import { createRunScopeAuthority } from "./run-scope-authority.js";
@@ -347,6 +348,7 @@ export const cotalLangRunHost: RunHost = {
     const cancellationObserved = () => req.cancellationObserved?.() ?? cancellation.reason;
     if (mediator === undefined || mediator.nc === planes.nc || mediator.space !== planes.space)
       throw new Error("a hosted run requires a separate trusted mediator connection in the same space");
+    outlastOutages(mediator.nc);
     const authority = createRunScopeAuthority(mediator, req.runId, req.lease, req.restorationCloseSignal);
     // The admission the HOST loaded is pinned to this drive's coordinates; every channel effect
     // then re-reads it leader-served over the mediator (SPEC 14.8), so a revocation marker lands

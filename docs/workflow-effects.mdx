@@ -257,25 +257,28 @@ deadline has passed, so a turn waits out a broker restart or a network break. A 
 `checkpoint` and an `ask` wait the same way until theirs. The broker keeps presence in memory only.
 While presence is missing after a restart, the turn goes on waiting too, and the 30 seconds of a
 [lapse](#presence-and-down-waits) start over.
-Other read errors are not retried on a connection that held. A turn that fails on a read claims its primary timer and
+Other read errors are not retried. A turn that fails on a read claims its primary timer and
 withdraws its relay before returning, so a later yield cannot report that it continued an
 abandoned turn. A cleanup failure reports both errors without replacing L4025 or L4026 with
 L4000. Withdrawal must finish before the failure returns and can wait until the relay's
 deadline if the manager is unreachable.
 
-When the broker goes away under a step of any kind, the host waits until the broker answers and
-enters the step again with what the journal holds of it, as a resume does. It is still the same step
-of the same attempt. A turn or a spawn that had no answer yet is submitted again under the same goal
-id with the same content, and a manager that had accepted it answers from its record, so the agent
-gets one turn. A manager that refuses because it could not do its own work, as when it had not reached
-the broker again, is asked again too. The step fails on such an error only if the failures go on 30
-seconds after the broker is back.
+When the broker goes away under a step of any kind, the step stays where it is. The request that got no
+answer waits until the broker answers again and is made once more. A record that was written before
+the answer got lost is not written a second time. A turn, a question, an escalation or a spawn is submitted again under
+the same goal id with the same content. A manager that had accepted it answers from its record, so
+the agent gets one turn. A manager that refuses because it could not do its own work, as when it had
+not reached the broker again, is asked again too. The step fails on such an error only if the failures
+go on 30 seconds after the broker is back. Deadlines go on in the meantime. A pause, a question, a
+wait or a turn whose deadline passed ends by its deadline, and a turn whose agent has used up its
+`wallClock` permit is not submitted any more.
 
 For every effect kind, the host reads the run's journal before it hands the effect to its handler,
 and reads it again after the handler records a binding, to check that the binding landed. A
 NATS client timeout on either read is retried the same way: with bounded backoff, six unanswered
 attempts fail the step with L4026, six attempts affected by measured host starvation fail it with
-L4025, and the two counters are separate. Other errors from that read are not retried. The read
+L4025, and the two counters are separate. Apart from a broker that went away, as above, other errors
+from that read are not retried. The read
 of the journal's records waits up to 20 seconds for each new record. After that it asks the broker what it
 has delivered, which can take 5 seconds more, and ends. If at least one record arrived and none is
 outstanding, the error says that records are missing, and names the first one where it can tell.

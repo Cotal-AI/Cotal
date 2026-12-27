@@ -1399,8 +1399,8 @@ if (!placedHostOnly) {
   const address = { name: name!, uid: uid!, owner: alloc.owner, actor: alloc.actor };
   const started = Date.now();
   const past = await withDeadline(safe(relay.relayToSeat(address, token("Q20d"), "{}", started + 3_000, "checkpoint", "back")), 10_000, "the relay past its deadline");
-  c("20 a checkpoint's relay waits no longer than the checkpoint's own deadline",
-    (past as { code?: string })?.code === "unavailable" && Date.now() - started <= 3_500, JSON.stringify({ past, ms: Date.now() - started }));
+  c("20 a checkpoint's relay waits no longer than the checkpoint's own deadline, and leaves the outcome to it",
+    past === undefined && Date.now() - started >= 3_000 && Date.now() - started <= 4_500, JSON.stringify({ past, ms: Date.now() - started }));
   const relayed = safe(relay.relayToSeat(address, token("Q20e"), "{}", Date.now() + 300_000, "checkpoint", "back"));
   const early = await settledIn(relayed, 1_500);
   serving = open(); await nc.flush();
@@ -1430,35 +1430,7 @@ if (!placedHostOnly) {
     (lost as { name?: string })?.name === "Cancelled" && at() === sentBefore, JSON.stringify({ lost, invokes: at() - sentBefore }));
   c("20 one cancelled during its last try ends as cancelled too", (lostRelay?.v as { name?: string })?.name === "Cancelled", JSON.stringify(lostRelay));
   c("20 a relay's second look for the commands ends with the checkpoint's own deadline",
-    (dueRelay?.v as { code?: string })?.code === "deadline-exceeded" && dueRelay!.ms >= 12_000 && dueRelay!.ms <= 13_600, JSON.stringify(dueRelay));
-  await serving.stop();
-}
-
-// ── 22) a turn entered again submits what it began with ───────────────────────────────────────
-// A step whose broker went away before the manager answered is entered again under the same goal. The manager
-// refuses other content under that goal.
-if (!placedHostOnly) {
-  console.log("• 22 — a turn is entered again after its first request got no answer");
-  const serving = serveEndpoint(nc, SPACE, grant, defs, { public: true }, { resolveTarget: (t) => mappings.get(`${t.owner}.${t.actor}`) });
-  const handler = mk("tn-again");
-  const seat = (await spawnSeat(handler, "R22s"))!;
-  const inner = handler as unknown as { invokeManager(service: unknown, command: string, args: { payload: string }, opts: unknown): Promise<unknown> };
-  const invokeManager = inner.invokeManager;
-  const submitted: string[] = [];
-  inner.invokeManager = function (service, command, args, opts) {
-    if (command !== "turn") return invokeManager.call(this, service, command, args, opts);
-    submitted.push(args.payload);
-    if (submitted.length > 1) return invokeManager.call(this, service, command, args, opts);
-    return Promise.reject(new EpEnvelopeError("deadline-exceeded", "no reply", [{ kind: EP_UNANSWERED, endpoint: EP, command: "turn", rail: "versioned" }] as never, "unknown"));
-  };
-  turnEndings.push({ state: "succeeded", status: "done", delayMs: 50 });
-  const enter = () => withDeadline(safe(handler.turn({ agent: seat, deadline: "5m" }, stepCtx(token("R22t")).ctx)), 20_000, "the turn");
-  const first = await enter();
-  await handler.notify({ agents: [seat], fact: { decision: "ship", outcome: "approved" } }, stepCtx(token("R22n")).ctx);
-  const again = await enter();
-  c("22 a turn entered again submits the content it began with, also after a new notice, and ends with its answer",
-    (first as { code?: string })?.code === "deadline-exceeded" && submitted.length === 2 && submitted[0] === submitted[1] && isTurnResult(again) && again.status === "done",
-    JSON.stringify({ first, again, submitted }));
+    dueRelay !== undefined && dueRelay.v === undefined && dueRelay.ms >= 12_000 && dueRelay.ms <= 13_600, JSON.stringify(dueRelay));
   await serving.stop();
 }
 
@@ -1488,6 +1460,83 @@ if (!placedHostOnly) {
   c("instrument: with its window passed, the same seat reads as lapsed", await read() === "lapsed");
 }
 
+// ── 22) a request the broker went away under is made again, and only that ─────────────────────
+if (!placedHostOnly) {
+  console.log("• 22 — a turn's request is lost with its connection");
+  const serving = serveEndpoint(nc, SPACE, grant, defs, { public: true }, { resolveTarget: (t) => mappings.get(`${t.owner}.${t.actor}`) });
+  // A connection of its own, which the cells drop. The client's next one counts as another.
+  const own = await connect({ servers: `nats://127.0.0.1:${PORT}`, reconnectTimeWait: 100 });
+  const ownJsm = await jetstreamManager(own);
+  const handler = new MeshHandler(own, await openRecordsBucket(own, SPACE), jetstream(own), ownJsm,
+    { space: SPACE, endpoint: EP, runId: "tn-away", caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    new EpfSettleWatcher(ownJsm, SPACE, 3_000), () => Date.now());
+  const inner = handler as unknown as { invokeManager(service: unknown, command: string, args: { payload: string }, opts: unknown): Promise<unknown> };
+  const { invokeManager } = inner;
+  let losing: ((send: () => Promise<unknown>) => Promise<unknown>) | undefined;
+  const sent: string[] = [];
+  inner.invokeManager = function (service, command, args, opts) {
+    const send = () => invokeManager.call(this, service, command, args, opts);
+    if (command !== "turn") return send();
+    sent.push(JSON.stringify(args));
+    const lose = losing;
+    losing = undefined;
+    return lose === undefined ? send() : lose(send);
+  };
+  const drop = async () => {
+    const before = own.info?.client_id;
+    await own.reconnect();
+    // Until the broker answers on the next connection. A flush that is under way when the old one ends is refused.
+    while (!await own.flush().then(() => own.info?.client_id !== before, () => false)) await wait(20);
+  };
+  const noAnswer = () => new EpEnvelopeError("deadline-exceeded", "no reply", [{ kind: EP_UNANSWERED, endpoint: EP, command: "turn", rail: "versioned" }] as never, "unknown");
+  const unable = () => { turnFaults.push({ where: "entry", err: new EpEnvelopeError("internal", "timeout") }); };
+  const seat = (await spawnSeat(handler, "A22s"))!;
+  /** One turn whose first request ends as `lose` says. */
+  const over = async (tag: string, lose: NonNullable<typeof losing>, answered = true, of = seat, deadline = "5m") => {
+    sent.length = 0;
+    const invokes = turnInvokes.length, accepts = turnAccepts.size, endings = turnEndings.length;
+    if (answered) turnEndings.push({ state: "succeeded", status: "done", delayMs: 50 });
+    losing = lose;
+    const out = await withDeadline(safe(handler.turn({ agent: of, deadline }, stepCtx(token(tag)).ctx)), 30_000, `the turn ${tag}`);
+    turnEndings.length = endings;
+    return { out, sent: sent.length, same: new Set(sent).size === 1, invokes: turnInvokes.length - invokes, accepts: turnAccepts.size - accepts };
+  };
+  const done22 = (got: { out: unknown }) => isTurnResult(got.out) && got.out.status === "done";
+  // First on a connection that has held since it was made.
+  const quiet = await over("A22a", async () => { throw noAnswer(); }, false);
+  c("22 a turn that gets no answer on a connection that held is not sent again", (quiet.out as { code?: string })?.code === "deadline-exceeded" && quiet.sent === 1, JSON.stringify(quiet));
+  unable();
+  const refused = await over("A22b", (send) => send(), false);
+  c("22 a Manager that could not do its own work then is not asked again either", String((refused.out as { message?: string })?.message).includes("was refused") && refused.sent === 1, JSON.stringify(refused));
+  const gone = await over("A22c", async () => {
+    await drop();
+    await handler.notify({ agents: [seat], fact: { decision: "filed", outcome: "in between" } }, stepCtx(token("A22n")).ctx);
+    throw noAnswer();
+  });
+  c("22 a turn whose request was lost with the connection is sent again with the same content, and ends with its answer",
+    done22(gone) && gone.sent === 2 && gone.same && gone.accepts === 1, JSON.stringify(gone));
+  const landed = await over("A22d", async (send) => { await send(); await drop(); throw noAnswer(); });
+  c("22 one that the Manager had accepted stays one turn", done22(landed) && landed.same && landed.accepts === 1, JSON.stringify(landed));
+  unable();
+  const early = await over("A22e", async (send) => { await drop(); return await send(); });
+  c("22 a Manager that is not at the broker again itself is asked again", done22(early) && early.sent === 2 && early.invokes === 2 && early.accepts === 1, JSON.stringify(early));
+  const clocked = await withDeadline(safe(handler.spawn({ persona: "builder", permits: { wallClock: "30s" } }, stepCtx(token("A22p")).ctx)), 20_000, "the clocked spawn") as typeof seat;
+  const spent = await over("A22f", async () => { await drop(); await wait(7_000); throw noAnswer(); }, false, clocked, "24s");
+  c("22 a turn whose permit runs out in that time is not sent any more", (spent.out as { code?: string })?.code === "L4001" && spent.sent === 1 && spent.accepts === 0, JSON.stringify(spent));
+  // The deadline passes before the turn's own pause is minted.
+  const late = async (tag: string, answered: boolean) => {
+    const step = stepCtx(token(tag)), ctx = step.ctx as { bind(facts: Record<string, unknown>): Promise<void> }, { bind } = ctx;
+    ctx.bind = async (facts) => { await bind(facts); await wait(1_500); };
+    if (answered) turnEndings.push({ state: "succeeded", status: "done", delayMs: 50 });
+    return await withDeadline(safe(handler.turn({ agent: seat, deadline: "1s" }, step.ctx)), 20_000, `the turn ${tag}`);
+  };
+  const missed = await late("A22g", false), kept = await late("A22h", true);
+  c("22 a turn that is due before its pause exists ends by its deadline, or with the answer it has",
+    (missed as { code?: string })?.code === "L4003" && isTurnResult(kept) && kept.status === "done", JSON.stringify({ missed, kept }));
+  await serving.stop();
+  await own.close();
+}
+
 // A wait supplies an assertion's input; it must not manufacture another assertion.
 {
   const before = ok + fail;
@@ -1501,7 +1550,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 18 : 120;
+const EXPECTED_CELLS = placedHostOnly ? 18 : 126;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
