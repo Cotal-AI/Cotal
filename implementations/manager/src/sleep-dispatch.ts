@@ -1,0 +1,34 @@
+import { EpEnvelopeError, type ControlReply, type EpErrorCode } from "@cotal-ai/core";
+
+const refusalCodes = new Map<string, EpErrorCode>([
+  ["BAD_REQUEST", "bad-request"],
+  ["PERMISSION_DENIED", "permission-denied"],
+  ["TARGET_NOT_FOUND", "not-found"],
+  ["LIFECYCLE_BLOCKED", "failed-precondition"],
+  ["failed-precondition", "failed-precondition"],
+  ["UNSUPPORTED", "unimplemented"],
+  ["CONFLICT", "conflict"],
+  ["DEPENDENCY_UNAVAILABLE", "unavailable"],
+  ["OPERATION_FAILED", "internal"],
+  ["OPERATION_UNKNOWN", "internal"],
+]);
+
+export function sleepResult(command: "sleep" | "wake", reply: ControlReply, privateSessionIds: readonly string[]): unknown {
+  if (reply.ok && reply.data && typeof reply.data === "object") {
+    const data = reply.data as Record<string, unknown>;
+    const { name, lifecycleUid } = data;
+    return command === "sleep"
+      ? { name, lifecycleUid, asleepAt: data.asleepAt, ...(data.wakeBy !== undefined ? { wakeBy: data.wakeBy } : {}) }
+      : { name, lifecycleUid, asleepForMs: data.asleepForMs, conversation: data.conversation };
+  }
+  if (reply.ok) return undefined;
+  const code = refusalCodes.get(reply.code ?? "") ?? "internal";
+  const outcome = reply.outcome ?? (reply.code === "OPERATION_UNKNOWN" ? "unknown" : undefined);
+  const message = reply.error ?? "the operation failed";
+  const safeMessage = privateSessionIds.reduce((text, id) => text.replaceAll(id, "[conversation]"), message);
+  const details = reply.details?.filter((detail) => {
+    const text = JSON.stringify(detail) ?? "";
+    return !privateSessionIds.some((id) => text.includes(id));
+  });
+  throw new EpEnvelopeError(code, safeMessage, details, outcome);
+}

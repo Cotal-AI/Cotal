@@ -255,12 +255,18 @@ export class AgentTurns {
     return this.activeTurns.size;
   }
 
-  /** Why a quiesce must be refused right now: a workflow turn the manager has not settled, or a
-   * turn pull still in flight (its reply can add or settle turns, so the seat is not yet at rest).
-   * Undefined when neither holds. Both settle on their own, so a caller that waits re-asks. */
+  /** Whether an owner's change is unanswered or has not settled. The agent endpoint sets it. */
+  ownerChanging: () => boolean = () => false;
+
+  /** Why a quiesce must be refused right now: a workflow turn the manager has not settled, a
+   * turn pull still in flight (its reply can add or settle turns, so the seat is not yet at rest), or
+   * an owner's change, which the next start would not have. Undefined when none holds. The first two
+   * settle on their own, so a caller that waits re-asks. A setting or a native action whose outcome
+   * stays unknown can hold it until the agent restarts. */
   quiesceRefusalReason(): string | undefined {
     if (this.activeTurns.size > 0) return "holding workflow turn";
     if (this.turnPollBusy) return "turn pull in flight";
+    if (this.ownerChanging()) return "an owner's change is in flight";
     return undefined;
   }
 

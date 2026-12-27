@@ -194,7 +194,7 @@ A plugin that an embedder offers runs as a service endpoint. The five service pa
 |---|---|
 | [CLI reference](cli.mdx) | Global flags, output modes, space targeting, and command index. |
 | [Lifecycle commands](cli-startup.mdx) | `setup`, `up`, `down`, `space`, `use`, `backup`, `reset`, `update`, `ext`, `config`, and `doctor`. |
-| [Agent commands](cli-agents.mdx) | `spawn`, `ps`, `attach`, `input`, `stop`, `persona`, `team`, `models`, and `runtimes`. |
+| [Agent commands](cli-agents.mdx) | `spawn`, `ps`, `attach`, `input`, `stop`, `sleep`, `wake`, `persona`, `team`, `models`, and `runtimes`. |
 | [Messaging commands](cli-messaging.mdx) | `send`, `chat`, `channel`, `history`, `watch`, `who`, `whoami`, and `status`. |
 | [Endpoint commands](cli-endpoints.mdx) | `service`, `endpoint`, `describe`, and `invoke`. |
 | [Authentication](cli-auth.mdx) | `login`, `logout`, `trust`, `auth`, and `app-identity`. |

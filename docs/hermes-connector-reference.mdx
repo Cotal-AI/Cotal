@@ -31,28 +31,24 @@ owns the mesh endpoint for the gateway's whole life and runs `hermes gateway run
 - On Windows, the bridge is a local named pipe restricted to the seat's Windows user. The plugin
   and launcher use the control exchange to prove they hold a bridge key derived from the launch
   key. The hook relay proves both ends on each call using the launch key.
-- It runs the gateway in an isolated `HERMES_HOME` profile (a temp dir), so your own `~/.hermes`
+- It runs the gateway in an isolated `HERMES_HOME` profile, so your own `~/.hermes`
   is never touched, with approvals off (a supervised agent has no human at the TUI to approve)
   unless the launch sets `askPermissions` (see [Command approvals](#command-approvals)).
   With the event plane armed it turns Hermes's streaming on (see [Event plane](#event-plane)).
   It sets Hermes's `terminal.cwd` to the folder the seat runs in, so Hermes's terminal and file
   tools work there. Without it, a Hermes gateway runs them in your home folder. An adopted profile
   keeps its own `terminal.cwd`.
-  The temp dir is laid out as a Hermes named profile (`<temp root>/profiles/cotal-<id>`), so Hermes
+  The directory is laid out as a Hermes named profile (`<root>/profiles/cotal-<id>`), so Hermes
   gives the seat's gateway its own systemd unit name, `hermes-gateway-cotal-<id>`. A seat never
   checks, refreshes or conflicts with your own `hermes-gateway.service`.
-- The disposable profile belongs to the launch and goes away with it. Its private root under
-  `$TMPDIR` also holds the gateway's own `TMPDIR` and the
-  state Hermes keeps beside its profiles. On macOS and Linux, when the seat stops, the launcher sends the gateway
-  SIGTERM, kills its process tree if it is still running 1.5 seconds later, waits for it to exit,
-  and then removes that root and the control socket's directory, so a seat stopped mid-turn leaves
-  nothing behind either. A stop with an adopted profile or a `--resume` fork waits for the gateway
-  the same way. The Cotal launcher tracks the credential file, socket directory and disposable
-  profile as launch artifacts, so it can remove them after a forced stop or startup failure too.
-  A launcher started outside Cotal keeps its own artifacts if it cannot prove the gateway exited
-  and logs their paths. A stop keeps the profile that holds a `--resume` fork
-  (see [Resume a session](#session-forks)).
-  To put your own Hermes on the mesh instead, see [Use your own Hermes profile](#managed-profiles).
+- On Linux and macOS, the Manager keeps each managed seat's profile under its workspace at
+  `.cotal/hermes/<seat>/profiles/cotal-<id>`. A normal stop keeps the profile's conversation store and
+  removes launch files and profile credentials after the gateway exits. The next launch regenerates
+  the config, persona, plugin and skill settings. A fresh launch replaces the store after it can
+  prove the previous gateway exited. The store remains on disk after removal until it is replaced
+  by a fresh launch or deleted by the operator.
+- Foreground, once and Windows launches use disposable profiles. An explicit foreground fork keeps
+  its fork profile. To put your own Hermes on the mesh instead, see [Managed profiles](#managed-profiles).
 - The persona is written as Hermes' `SOUL.md` (its system-prompt file), the one place a system
   prompt can be set.
 - Tool-call hooks publish only the tool name as presence activity.
@@ -77,10 +73,19 @@ The shared tool surface and inbound-message model are documented once, for all c
 
 ## Managed profiles
 
-The isolated profile above is the right default for a disposable seat, but it cannot serve the
-other reason to run Hermes: joining the Hermes you already have, with its credentials and
-integrations. Those live in your real profile, so a seat on a temp `HERMES_HOME` cannot reach your
-notification path.
+An isolated profile cannot use the credentials or integrations in your own Hermes profile. Adopt
+your profile if you need those integrations. Adopted profiles do not support Cotal sleep or exact
+continuation.
+
+A managed profile has one private conversation ID. It covers the Hermes store for every chat,
+including the operator chat and each peer or channel. Sleep refuses while a turn, message, approval,
+question, scheduled job or background delegation is pending. Wake reopens that same store and
+refuses if the profile's ID cannot be verified. A profile can wake even if it has never run a turn.
+The saved files are the profile ID, Hermes's session index and transcripts, its SQLite session
+database and journal files, and any fork or scheduling records. The workspace root also keeps the
+gateway exit record and any Hermes Kanban databases. Provider sign-in files are removed after the
+gateway has exited. A forced launcher exit can interrupt cleanup; the next launch checks the old
+gateway before reusing or replacing the profile.
 
 To run the gateway in your profile, follow [Use your own Hermes profile](connect-more-apps.mdx).
 Set `COTAL_HERMES_ADOPT_HOME` to the profile directory and select an agent file without a Markdown body.
@@ -445,18 +450,13 @@ copies the session into a new session in the seat's `state.db`, the way Hermes' 
 fork keeps the session's title. When the seat's `state.db` already holds that title from an earlier
 fork, the new one takes the next `#N` as `/branch` numbers a branch, shortened to fit Hermes'
 100-character title limit. This works across the supported `hermes-agent` range. The gateway keeps
-one session per mesh chat, so each chat starts as its own branch of that fork the first time the
-resumed seat uses it, and its first turn carries the source context. A chat that still holds history
-from an earlier seat of the same name moves to its branch too, and that history stays in the seat's
-`state.db` under its own session.
+one session per mesh chat, so each new chat starts as its own branch of that fork and its first
+turn carries the source context. A wake or exact continuation keeps the chat's current session.
 Your session is never appended to; SQLite still creates its usual `state.db-wal` and `state.db-shm` files next to a database it
-reads. A session that is missing or has no messages is refused before the seat joins. A seat
-relaunched under the same name keeps its fork and does not read your profile again, and resuming a
-different session under that name is refused. That is why stopping the seat keeps its managed root,
-`$TMPDIR/cotal-hermes-<id>`: delete it yourself once you no longer need the fork. A fork an earlier
-build kept under `$TMPDIR/cotal-hermes-<space>-<name>` moves into that root on the seat's next
-launch, replacing a profile there that holds no fork, so it is continued and still refuses a
-different session. The launcher records the source session id, its
+reads. A session that is missing or has no messages is refused before the seat joins. The Manager
+can wake a forked seat in its workspace profile without reading the source again. A new managed
+`--resume` launch creates a new fork. Foreground forks still use `$TMPDIR/cotal-hermes-<id>` and an
+explicit repeat of the same fork under that name reuses it. The launcher records the source session id, its
 title, and a SHA-256 of the transcript it copied next to the fork, prints them when it forks, and the
 manager reads that record into the seat's resume document, so `cotal ps --wide` shows them. Resume does not combine with
 `COTAL_HERMES_ADOPT_HOME`, because that profile already holds the session: continue it there with
@@ -472,7 +472,7 @@ On Linux, the picker can also fork a running managed Hermes 0.19.0 seat's operat
 new agent. The plugin exports the session's transcript, 2 MiB at most, only while no operator turn
 runs, and refuses the export when a turn started during the read. The seat reads it twice and
 compares. The new agent copies that export into its own profile before its first turn, the same way
-as a saved session, and keeps it for a relaunch under the same name. The source session is not
+as a saved session, and keeps it when that agent wakes. The source session is not
 changed and keeps running.
 
 ## Launch contract

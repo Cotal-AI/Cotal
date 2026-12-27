@@ -21,5 +21,7 @@ export { flockExclusiveNb, peerCredentials, type PeerCredentials } from "./peerc
 export { connectPipe, darwinLaunchdJob, darwinUserCacheDir, execCurrentProcess, listenPipe, localPeerCredentials, lockExclusiveNb, processStartTime, windowsDirSecurity, windowsUserSid, type DarwinLaunchdJob, type DarwinLaunchdLookup, type PipeListener, type PipePeer, type PipeRefused, type WindowsAce, type WindowsDirSecurity } from "./host.js";
 export { runCustodian, type CustodianLaunch } from "./custodian.js";
 export { SEAT_OOM_SCORE_ADJ, preferSeatForOomKill, type OomPreference } from "./oom.js";
+export { readRecordedSeatExit } from "./reap.js";
 export { ConnectorDiagnosticReader } from "./diagnostic.js";
+export { hasWorkScope, prepareWorkScope, probeWorkScopes, reapWorkScope, reserveWorkScope, type WorkScopeRunner } from "./work-scope.js";
 export { StartupConfirmGate, StartupConfirmMatcher, StartupConfirmSequence, type StartupReply, type StartupBlocker, type StartupOutcome, type StartupWatchOutcome, normalizeConfirmText, unmatchedConfirmMessage } from "./startup-confirm.js";

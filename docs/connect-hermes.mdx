@@ -197,13 +197,15 @@ SQLite can still create `state.db-wal` and `state.db-shm` beside the source data
 cotal spawn --harness hermes --model <model> --resume <session-id>
 ```
 
-Use the same seat name to continue its saved fork on a later launch.
-The source must exist and contain messages on the first launch.
-A different source under a name that already holds a fork is refused.
+The source must exist and contain messages on the first launch. A managed agent keeps its fork
+when it wakes. A fresh managed launch under the same name starts a new profile.
 Inspect the source ID, title, and transcript hash with `cotal ps --wide`.
 
-Stopping a resumed seat keeps its managed root at `$TMPDIR/cotal-hermes-<id>`.
-Remove that root only when the seat has stopped and you no longer need its fork.
+On Linux and macOS, use `cotal sleep <name>` and `cotal wake <name>` for a managed agent to keep its
+conversations. The profile lives in the Manager's workspace and survives a computer restart.
+Sleep is unavailable for an adopted, foreground or once seat and on Windows. Foreground forks
+stay under `$TMPDIR/cotal-hermes-<id>` until you delete them.
+Wake after an interrupted turn still requires the Manager's proof that the old execution ended.
 Resume cannot be combined with `COTAL_HERMES_ADOPT_HOME`; use Hermes' `/resume` within your own profile instead.
 See [Session forks](hermes-connector-reference.mdx#session-forks) for per-chat branches and saved state.
 
@@ -264,7 +266,9 @@ See [Answer routing](hermes-connector-reference.mdx#answer-routing) for correlat
 
 ## Unsupported launches [#limits]
 
-Hermes refuses arbitrary `--opt` values and exact-session continuation.
+Hermes refuses arbitrary `--opt` values. Exact-session continuation requires a managed profile on
+Linux or macOS with a matching saved profile ID. Adopted, foreground, once, and Windows launches
+cannot continue a saved profile.
 An adopted profile also refuses a model variant.
 It cannot run in the current deployment image.
 You supply `uv` and the supported Python environment.

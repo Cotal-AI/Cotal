@@ -119,7 +119,8 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
   const caller = issuedCallerFor({ owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) }, opts);
   // The sets overlap on one instance (a person's rows and the spawn set, admin and spawn), and a
   // subject is minted once.
-  const rows = epCallerGrantRows(space, instanceOnlyManagerCapabilities(ordinary, instanceId), caller);
+  const pinned = opts.omitManagerSleepWake ? ordinary.filter((cap) => cap.command !== "sleep" && cap.command !== "wake") : ordinary;
+  const rows = epCallerGrantRows(space, instanceOnlyManagerCapabilities(pinned, instanceId), caller);
   rows.pub = [...new Set(rows.pub)];
   const listing = opts.listing ? listingGrantRows(space, caller, opts.listing) : { pub: [], sub: [] };
   return {

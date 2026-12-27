@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CONTROL_PROTOCOL_VERSION, controlCall, discardLaunchArtifacts, readLaunchMaterial, writeLaunchMaterial, type LaunchOpts } from "@cotal-ai/core";
+import { CONTROL_PROTOCOL_VERSION, controlCall, discardLaunchArtifacts, mintLifecycleUid, readLaunchMaterial, writeLaunchMaterial, type LaunchOpts } from "@cotal-ai/core";
 import { hermesUvCommand, spawnHermesGateway } from "../src/binary.js";
 import { hermesConnector } from "../src/extension.js";
 import { bridgeToken, startBridgeServer } from "../src/bridge.js";
@@ -54,8 +54,8 @@ const assert: typeof nodeAssert = new Proxy(nodeAssert, {
  * guarantee is the false-green shape this package keeps being bitten by. Pinning the floor turns a
  * smaller green into a red. Raise it deliberately when you add a cell; a drop means one vanished.
  */
-const EXPECTED_CELLS = process.platform === "linux" ? 217 : 207;
-const EXPECTED_WINDOWS_CELLS = 29;
+const EXPECTED_CELLS = process.platform === "linux" ? 234 : process.platform === "darwin" ? 224 : 213;
+const EXPECTED_WINDOWS_CELLS = 33;
 
 if (process.platform === "win32") {
   await checkWindowsLaunch();
@@ -98,6 +98,10 @@ async function checkWindowsLaunch(): Promise<void> {
     process.env.PATH = root;
     writeFileSync(join(root, "uv.cmd"), "");
     assert.equal(hermesConnector.launchUnavailable?.(), "Hermes on Windows needs uv.exe on PATH. Install uv before launching Hermes.");
+    assert.equal(hermesConnector.supportsSessionContinuation, false);
+    assert.equal(hermesConnector.supportsSessionReopen, false);
+    assert.equal(hermesConnector.supportsSleep, false);
+    assert.throws(() => hermesConnector.buildLaunch({ ...opts, reopenSession: `hcs1_${"a".repeat(24)}` }), /Windows|win32/);
     const managedRefusal = hermesConnector.launchUnavailable?.({ cwd: root, resume: "session" });
     assert.match(managedRefusal ?? "", /does not support detached or manager-attached launches/);
     assert.throws(() => hermesConnector.buildLaunch({ ...opts, cwd: root, resume: "session" }), { message: managedRefusal });
@@ -173,6 +177,7 @@ const PER_SESSION = [
   "COTAL_CREDS", "COTAL_SERVERS", "COTAL_CONTROL_KEY",
   "COTAL_OWNER", "COTAL_ACTOR", "COTAL_SENTINEL_CREDS", "COTAL_BEARER_CMD",
   "COTAL_HERMES_UV_BIN", "COTAL_HERMES_RESUME_SOURCE",
+  "COTAL_HERMES_DURABLE_PROFILE", "COTAL_HERMES_CONTINUE_SESSION", "COTAL_HERMES_REOPEN_SESSION",
   "COTAL_LIFECYCLE_UID", "COTAL_ID", "COTAL_ROLE", "COTAL_MODEL", "COTAL_VARIANT",
   "COTAL_AGENT_FILE", "COTAL_LINK", "COTAL_SUBSCRIBE", "COTAL_ALLOW_SUBSCRIBE",
   "COTAL_ALLOW_PUBLISH", "COTAL_CAPABILITIES", "COTAL_EVENTS", "COTAL_WORKSPACE_ROOT", "COTAL_SEAT_CWD",
@@ -222,6 +227,32 @@ assert.ok(spec.artifacts?.includes(dirname(env.COTAL_CONTROL_SOCKET!)), "the soc
 assert.ok(spec.artifacts?.includes(dirname(env.COTAL_LAUNCH_MATERIAL!)), "the carrier directory is tracked");
 assert.ok(spec.artifacts?.includes(dirname(dirname(env.COTAL_HERMES_SEAT_HOME!))), "the disposable profile is tracked");
 assert.notEqual(env.COTAL_HERMES_SEAT_HOME, process.env.COTAL_HERMES_SEAT_HOME, "the child receives its own profile");
+if (process.platform === "linux" || process.platform === "darwin") {
+  const workspace = mkdtempSync(join(tmpdir(), "hermes-launch-env-"));
+  const managed = { space: "smoke", name: "persistent", cwd: workspace, workspaceRoot: workspace, lifecycleUid: mintLifecycleUid(), model: "smoke" };
+  const adopt = process.env.COTAL_HERMES_ADOPT_HOME;
+  delete process.env.COTAL_HERMES_ADOPT_HOME;
+  try {
+    const durable = buildLaunch(managed);
+    assert.equal(durable.env?.COTAL_HERMES_DURABLE_PROFILE, "1");
+    assert.equal(durable.env?.COTAL_HERMES_SEAT_HOME, undefined);
+    assert.match(durable.sessionStatePath!, /\/\.cotal\/hermes\/[^/]+\.session-[a-f0-9]{16}\.json$/);
+    const once = buildLaunch({ ...managed, once: true });
+    assert.equal(once.sessionStatePath, undefined);
+    assert.ok(once.env?.COTAL_HERMES_SEAT_HOME);
+    assert.throws(() => buildLaunch({ ...managed, reopenSession: `hcs1_${"a".repeat(24)}` }), /missing or unreadable/);
+    process.env.COTAL_HERMES_ADOPT_HOME = workspace;
+    assert.equal(hermesConnector.supportsSessionContinuation, false);
+    assert.equal(hermesConnector.supportsSessionReopen, false);
+    assert.equal(hermesConnector.supportsSleep, false);
+    assert.throws(() => buildLaunch({ ...managed, continueSession: `hcs1_${"a".repeat(24)}` }), /COTAL_HERMES_ADOPT_HOME/);
+    assert.deepEqual(readdirSync(workspace), [], "build and refused reopen leave the profile untouched");
+  } finally {
+    if (adopt === undefined) delete process.env.COTAL_HERMES_ADOPT_HOME;
+    else process.env.COTAL_HERMES_ADOPT_HOME = adopt;
+    rmSync(workspace, { recursive: true, force: true });
+  }
+}
 assert.ok(readLaunchMaterial(env.COTAL_LAUNCH_MATERIAL!).controlKey, "the same carrier contains the control key");
 assert.equal(hermesConnector.supportsReasoningEvents, true, "the connector takes reasoningEvents: its journal records the reasoning a provider returns");
 assert.equal(readLaunchMaterial(env.COTAL_LAUNCH_MATERIAL!).reasoningEvents, undefined, "a launch that does not ask carries no reasoningEvents");

@@ -3,7 +3,8 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { discardLaunchArtifacts, type AgentHandle, type AttachSession, type LaunchSpec, type RuntimeReference } from "@cotal-ai/core";
 import type { CustodialRuntime, RuntimeReapEvidence } from "./index.js";
-import { adoptSeatSync, launchSeat, loadSeat, reapSeat, seatId, unsupportedTransport, type LaunchSeatOpts, type SeatRecord } from "@cotal-ai/seat";
+import { adoptSeatSync, launchSeat, loadSeat, readRecord, readRecordedSeatExit, reapSeat, recordPath, seatId, unsupportedTransport, type LaunchSeatOpts, type SeatRecord } from "@cotal-ai/seat";
+import { withOriginalGroup } from "./stopped-processes.js";
 
 /** Where custodial pty seats keep their records: `COTAL_SEAT_ROOT`, else `~/.cotal/seats`. */
 export function custodyRoot(): string {
@@ -54,7 +55,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
 
   /** {@link spawn}, with the custodian started through `wrapper` (see `LaunchSeatOpts.wrapper`), and held
    *  for the next claim after its holder releases it when `holdLifecycleUid` is given. */
-  spawnWrapped(name: string, spec: LaunchSpec, cwd: string, reference: RuntimeReference | undefined, wrapper: LaunchSeatOpts["wrapper"], holdLifecycleUid?: string): AgentHandle {
+  spawnWrapped(name: string, spec: LaunchSpec, cwd: string, reference: RuntimeReference | undefined, wrapper: LaunchSeatOpts["wrapper"], holdLifecycleUid?: string, workScope?: LaunchSeatOpts["workScope"]): AgentHandle {
     try {
       if (spec.headless) throw new Error("The custodial terminal runtime cannot supervise a headless connector.");
       if (process.platform !== "linux") throw unsupportedTransport();
@@ -74,11 +75,12 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       ...(reference ? { id: reference.id } : {}),
       ...this.assignment,
       ...(wrapper ? { wrapper } : {}),
+      workScope,
       ...(holdLifecycleUid === undefined ? {} : { holdLifecycleUid }),
     });
     this.records.set(rec.id, rec);
     const seat = adoptSeatSync(rec);
-    return {
+    return withOriginalGroup({
       ...seat,
       release: () => {
         this.records.delete(rec.id);
@@ -88,7 +90,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
         this.records.delete(rec.id);
         return seat.releaseConfirmed(timeoutMs);
       },
-    } as AgentHandle;
+    } as AgentHandle, rec.childPid);
   }
 
   adopt(reference: RuntimeReference): AgentHandle {
@@ -97,7 +99,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
     const rec = loadSeat(this.root, reference.id);
     this.records.set(rec.id, rec);
     const seat = adoptSeatSync(rec);
-    return {
+    return withOriginalGroup({
       ...seat,
       release: () => {
         this.records.delete(rec.id);
@@ -107,7 +109,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
         this.records.delete(rec.id);
         return seat.releaseConfirmed(timeoutMs);
       },
-    } as AgentHandle;
+    } as AgentHandle, rec.childPid);
   }
 
   async reap(reference: RuntimeReference): Promise<RuntimeReapEvidence> {
@@ -123,3 +125,24 @@ export class CustodialPtyRuntime implements CustodialRuntime {
 }
 
 export type { AttachSession };
+
+export function custodyStopWasRequested(reference: RuntimeReference | undefined): boolean {
+  return process.platform === "linux" && reference?.kind === "pty" && /^[a-f0-9]{32}$/.test(reference.id) &&
+    readRecordedSeatExit(custodyRoot(), reference.id)?.requested === true;
+}
+
+export function observedCustodyExit(reference: RuntimeReference, assignment: { name: string; space: string; instanceId: string }): AgentHandle | undefined {
+  if (process.platform !== "linux" || reference.kind !== "pty") return undefined;
+  try {
+    const root = custodyRoot();
+    const record = readRecord(recordPath(root, reference.id));
+    if (record.name !== assignment.name || record.space !== assignment.space || record.managerInstanceId !== assignment.instanceId) return undefined;
+    const exit = readRecordedSeatExit(root, reference.id);
+    if (!exit || exit.requested) return undefined;
+    return withOriginalGroup({
+      kind: "pty", reference, name: record.name, pid: record.childPid,
+      status: () => "exited", exitInfo: () => exit, stop: () => {}, interrupt: () => {},
+      waitForExit: async () => {}, attach: () => { throw new Error("the original process exited"); },
+    }, record.childPid);
+  } catch { return undefined; }
+}

@@ -22,6 +22,7 @@ import { refuseRemovedStart } from "./commands/removed-start.js";
 import { appIdentity, appIdentityFlags } from "./commands/app-identity.js";
 import { registerConversationSignOut } from "./lib/conversation-sign-out.js";
 import { attach, attachFlags, managedAgentComplete, managedTarget } from "./commands/agents.js";
+import { sleepWakeCommands } from "./commands/sleep-wake.js";
 import { models, modelsComplete, modelsFlags, validateModelsArguments } from "./commands/models.js";
 import { watch, watchComplete, watchFlags, validateWatchArguments } from "./commands/watch.js";
 import { persona, personaComplete, personaFlags, validatePersonaArguments } from "./commands/persona.js";
@@ -651,6 +652,7 @@ const baseCommands: Command[] = [
     run: async (args) => refuseRemovedStart(args),
   },
   stopCommand,
+  ...sleepWakeCommands,
   psCommand,
   {
     kind: "command",

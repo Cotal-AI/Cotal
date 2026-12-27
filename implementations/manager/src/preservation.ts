@@ -1,7 +1,7 @@
 import { copyPersonaEndpoints, describeCleanupFailures, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CleanupFailure, CotalEndpoint, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, identityVerdict, readRecord, recordPath, socketPath } from "@cotal-ai/seat";
-import { agentLifecycleSecretFilePaths, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
@@ -14,7 +14,8 @@ import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { RELEASED_LIMIT_STEPS_MS, RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay, type ReleasedAdoptionOutcome } from "./released-adoption-retry.js";
 import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
-import { custodyRoot } from "./runtime/custodial-pty.js";
+import { custodyRoot, custodyStopWasRequested, observedCustodyExit } from "./runtime/custodial-pty.js";
+import { launchEvidence, processHostRefusal } from "./runtime/stopped-processes.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
 import type { ReleaseOutcome } from "@cotal-ai/seat";
 import { requireRuntimeReap } from "./runtime/index.js";
@@ -119,8 +120,8 @@ function custodianProvedGoneOrExited(reference: RuntimeReference): boolean {
     return false;
   }
   const boot = bootToken();
-  if (rec.bootId === undefined || boot === undefined || rec.custodianStart === undefined) return false;
-  if (rec.bootId !== boot) return true;
+  if (!isBootIdentity(rec.bootId) || !isBootIdentity(boot) || rec.custodianStart === undefined) return false;
+  if (rec.bootId.toLowerCase() !== boot.toLowerCase()) return true;
   return identityVerdict(rec.custodianPid, rec.custodianStart) === "gone";
 }
 
@@ -165,6 +166,9 @@ export interface PreservationDeps {
   startupRecovery: () => Promise<void> | undefined;
   stopHandle: (...args: Parameters<Manager["stopHandle"]>) => ReturnType<Manager["stopHandle"]>;
   validateRetainedAuthority: (...args: Parameters<Manager["validateRetainedAuthority"]>) => ReturnType<Manager["validateRetainedAuthority"]>;
+  recoverStoppedLaunch: (record: NonNullable<ReturnType<typeof readSeatRecord>>) => Promise<boolean>;
+  keepAdoptedExit: (record: NonNullable<ReturnType<typeof readSeatRecord>>, handle: AgentHandle) => Promise<boolean>;
+  watchAdoptedExit: (agent: ManagedAgent, record: NonNullable<ReturnType<typeof readSeatRecord>>) => void;
   watchExit: (...args: Parameters<Manager["watchExit"]>) => ReturnType<Manager["watchExit"]>;
   withProvisioner: <T>(fn: (prov: CotalEndpoint) => Promise<T>) => Promise<T>;
   owner?: Manager;
@@ -211,6 +215,9 @@ export function preservationDeps(m: Manager): PreservationDeps {
     startupRecovery: () => m["staticLifecycle"].startupRecovery,
     stopHandle: (...args) => m["stopHandle"](...args),
     validateRetainedAuthority: (...args) => m["validateRetainedAuthority"](...args),
+    recoverStoppedLaunch: (record) => m["sleepComponent"].recoverStoppedLaunch(record),
+    keepAdoptedExit: (record, handle) => m["sleepComponent"].keepAdoptedExit(record, handle),
+    watchAdoptedExit: (agent, record) => m["sleepComponent"].watchAdoptedExit(agent, record),
     watchExit: (...args) => m["watchExit"](...args),
     withProvisioner: (fn) => m["withProvisioner"](fn),
   };
@@ -775,7 +782,7 @@ export class Preservation {
           // A static manager records an adoptable seat at launch and keeps that record current. A
           // user-mode manager records nothing until here.
           if (this.userMode)
-            writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, crashes: a.restart?.crashes ?? [], agent: this.resumeEntryOf(a) });
+            writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, crashes: a.restart?.crashes ?? [], lastStoppedAt: a.lastStoppedAt, ...(a.handle.workReference ? launchEvidence(a.handle) : {}), agent: this.resumeEntryOf(a) });
           writeReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name, { version: "cotal-released-seat/v1", lifecycleUid: a.lifecycleUid, kind: reference.kind, id: reference.id });
         } catch (e) {
           if (e instanceof HeldSeatRecordError) {
@@ -993,6 +1000,12 @@ export class Preservation {
       if (!quiet) console.error(`! ${name}: custody record and seat record disagree on space, instance, or lifecycle; leaving the seat untouched`);
       return "done";
     }
+    if (record.state === "asleep" || record.state === "waking") return "done";
+    const hostRefusal = processHostRefusal({ host: record.launchHost });
+    if (hostRefusal) {
+      reportHeldSeatRecord(this.state, new HeldSeatRecordError(seatPath, hostRefusal));
+      return "done";
+    }
     const reference: RuntimeReference = { kind: pointerRef.kind, id: pointerRef.id };
     if (record.version === "cotal-seat-record/v2")
       checkV2SeatRecordLaunch(seatPath, record, identity.lifecycleUid);
@@ -1030,6 +1043,9 @@ export class Preservation {
         if (!quiet) console.error(`! ${name}: the released seat was not adopted (${rejectionText(e)}); leaving its record for a later start`);
         return "retry";
       }
+      const exited = observedCustodyExit(reference, { name, space: this.config.space, instanceId: this.managerInstanceId });
+      if (!refused && record.launchBoot && !custodyStopWasRequested(reference) &&
+          await (exited ? this.deps.keepAdoptedExit(record, exited) : this.deps.recoverStoppedLaunch(record))) return "done";
       try {
         await requireRuntimeReap(runtime, reference);
       } catch {
@@ -1048,7 +1064,17 @@ export class Preservation {
         attach: () => { throw new Error(`released seat ${name} has exited`); },
       };
     }
-    const launch = record.agent.launch;
+    if (!refused && record.launchBoot && handle.status() === "exited" && await this.deps.keepAdoptedExit(record, handle)) return "done";
+    return this.finishReleasedSeatAdoption(record, identity, handle, refused !== undefined);
+  }
+
+  private async finishReleasedSeatAdoption(
+    record: NonNullable<ReturnType<typeof readSeatRecord>>,
+    identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }>,
+    handle: AgentHandle,
+    refused: boolean,
+  ): Promise<ReleasedAdoptionOutcome> {
+    const { name, launch } = record.agent;
     // The proof only serves the live connector move, which a refused seat never gets.
     const adoptedControl = refused ? undefined : await adoptRetainedControlEndpoint({
       root: this.config.workspaceRoot,
@@ -1076,6 +1102,7 @@ export class Preservation {
       spawner: record.agent.spawner,
       authorityParent: record.agent.authorityParent,
       startedAt: Date.parse(record.agent.startedAt) || Date.now(),
+      lastStoppedAt: record.lastStoppedAt,
       handle,
       ...(adoptedControl ? { control: adoptedControl.control } : {}),
       launch: {
@@ -1104,7 +1131,8 @@ export class Preservation {
     };
     if (refused) return this.endRefusedSeat(agent);
     this.agents.set(name, agent);
-    this.watchExit(agent);
+    if (record.launchBoot) this.deps.watchAdoptedExit(agent, record);
+    else this.watchExit(agent);
     if (agent.control) {
       void triggerLiveConnectorMove({
         ep: this.ep,

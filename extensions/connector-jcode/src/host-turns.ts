@@ -42,6 +42,7 @@ export interface HostTurnState {
   historyPoints?: boolean;
   tui: ChildProcess | undefined;
   stopping: boolean;
+  isQuiesced?(): boolean;
   reconnecting: boolean;
   bridgeRecoveryUsed: boolean;
   sessionId: string | undefined;
@@ -183,12 +184,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   };
 
   const drive = async (): Promise<void> => {
-    if (hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive || !hostState.client || !hostState.sessionId) return;
+    if (agent.quiesced || hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive || !hostState.client || !hostState.sessionId) return;
     if (events) {
       await ensureEventsBound();
       await events.settled();
       // Another drive, or a model switch, may have claimed the session during those awaits.
-      if (hostState.stopping || hostState.driving || hostState.turnActive) return;
+      if (agent.quiesced || hostState.stopping || hostState.reconnecting || hostState.driving || hostState.turnActive) return;
     }
     hostState.driving = true;
     if (hostState.pendingKickoff !== undefined && hostState.steering)
@@ -420,7 +421,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    * send before that is a refusal; a turn that failed or lapsed first leaves the outcome unknown.
    */
   const runOwnerTurn = (turn: AgentTurn): Promise<void> => {
-    if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId)
+    if (agent.quiesced || hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId)
       return Promise.reject(new CommandRefused("failed-precondition", "Jcode's session is not ready"));
     closeTurnBoundary();
     const parts = turn.text ? [turn.text] : [];
@@ -490,7 +491,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    *  stays buffered for the next turn. Exact-id accounting makes the accepted set independent of
    *  physical inbox order, and the containing turn's clean completion remains the only commit. */
   const steerPending = async (): Promise<void> => {
-    if (hostState.steering || !sessionBusy() || !hostState.client || !hostState.sessionId) return;
+    if (agent.quiesced || hostState.steering || !sessionBusy() || !hostState.client || !hostState.sessionId) return;
     hostState.steering = true;
     try {
       for (;;) {
@@ -875,7 +876,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    * At most one timer, never while stopping, and unref'd so it can never hold the process open.
    */
   const rearmQueueFallback = (): void => {
-    if (hostState.stopping || hostState.fallbackTimer !== undefined) return;
+    if (agent.quiesced || hostState.stopping || hostState.fallbackTimer !== undefined) return;
     if (!fallbackStillOwed(fallbackState())) return;
     const delay = hostState.fallbackDelayMs;
     hostState.fallbackDelayMs = nextFallbackDelay(hostState.fallbackDelayMs);
@@ -898,7 +899,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   };
 
   const serveQueueFallback = async (): Promise<void> => {
-    if (hostState.fallbackRunning) return;
+    if (agent.quiesced || hostState.fallbackRunning) return;
     hostState.fallbackRunning = true;
     try {
       const before = fallbackState();

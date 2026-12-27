@@ -259,12 +259,16 @@ export async function resolveSeatControlTarget(flags: ConnectFlags, instanceId?:
   const jwt = jwtFromCreds(creds);
   if (!jwt) throw new Error(`managed seat credential at ${path} carries no NATS user JWT`);
   const held = new Set<string>((JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8")) as { nats?: { pub?: { allow?: string[] } } }).nats?.pub?.allow ?? []);
-  const spawn = epCallerGrantRows(mesh.space, spawnCallerCapabilities(DEV_OWNER), epCaller).pub.every((row) => held.has(row));
+  const spawnCaps = spawnCallerCapabilities(DEV_OWNER);
+  const lifecycleCaps = spawnCaps.filter((cap) => cap.command === "sleep" || cap.command === "wake");
+  const baseSpawn = spawnCaps.filter((cap) => !lifecycleCaps.includes(cap));
+  const hasRows = (caps: typeof spawnCaps) => epCallerGrantRows(mesh.space, caps, epCaller).pub.every((row) => held.has(row));
   const view = await mintCreds(mesh.auth, newIdentity(), "manager-caller", {
     principal: { owner: DEV_OWNER, actor },
     lifecycleUid: uid,
     managerInstanceId: instanceId,
-    capabilities: spawn ? ["spawn"] : [],
+    capabilities: hasRows(baseSpawn) ? ["spawn"] : [],
+    ...(hasRows(lifecycleCaps) ? {} : { omitManagerSleepWake: true }),
     expiresInSeconds: 5 * 60,
   });
   return { ...at, auth: { creds: view, tls: mesh.tlsRequired, epCaller: { owner: DEV_OWNER, actor, uid }, managerInstanceId: instanceId } };

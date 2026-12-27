@@ -197,6 +197,7 @@ export interface TurnRelayDeps {
   adoptsSeats(): boolean;
   /** Reports whether static reconciliation still owes a verdict for this exact lifecycle. */
   onceSeatReconciling(uid: string): boolean;
+  lastStoppedAt?(seat: PendingTurn["seat"]): number | undefined;
   /** Refuses terminal writes whose accepted epoch is no longer current. */
   assertGoalWriterEpochCurrent(epoch: number): Promise<void>;
   /** Publishes advisory progress without changing the durable terminal outcome. */
@@ -289,7 +290,7 @@ export class TurnRelay {
   hasAcceptance(key: string): boolean { return this.turnAcceptances.has(key); }
 
   pendingForSeat(c: { owner: string; actor: string; uid: string }): PendingTurn | undefined {
-    return [...this.pendingTurns.values()].find((p) => p.seat.owner === c.owner && p.seat.actor === c.actor && p.seat.uid === c.uid);
+    return [...this.pendingTurns.values()].find((p) => p.seatDiedAt === undefined && p.seat.owner === c.owner && p.seat.actor === c.actor && p.seat.uid === c.uid);
   }
 
   pendingSeats(): PendingTurn["seat"][] {
@@ -333,6 +334,8 @@ export class TurnRelay {
 
     const prior = this.turnAcceptances.get(key)?.acceptance;
     if (prior !== undefined) {
+      if (this.pendingTurns.get(key)?.seatDiedAt !== undefined)
+        throw new EpEnvelopeError("failed-precondition", `turn "${goalId}" cannot be accepted again after its process stopped`);
       if (prior.fingerprint !== fingerprint)
         throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" was accepted under a different submission; one goalId never carries two specs (SPEC 13.6)`);
       return prior;
@@ -439,12 +442,15 @@ export class TurnRelay {
       holdToken, holdEpoch: executor.epoch,
       ...(handoffFrom !== undefined ? { handoffFrom } : {}),
     };
+    this.notePriorProcessStop(pending);
     this.pendingTurns.set(key, pending);
     this.ensureTurnSweep();
-    this.deps.noticeSeatTurns(pending.seat);
+    if (pending.seatDiedAt === undefined) this.deps.noticeSeatTurns(pending.seat);
     const acceptance: TurnAcceptance = { name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid, goalId, fingerprint, deadlineAt, executor };
     this.turnAcceptances.set(key, { acceptance, ref });
     this.deps.emitGoalProgress(ref, executor.epoch, { phase: "relayed" });
+    if (pending.seatDiedAt !== undefined)
+      throw new EpEnvelopeError("failed-precondition", `turn "${goalId}" cannot be accepted after its process stopped`);
     return acceptance;
   }
   /** The seat's pull: every pending turn addressed to the CALLER's incarnation, oldest first.
@@ -475,7 +481,7 @@ export class TurnRelay {
     const now = Date.now();
     const head = [...this.pendingTurns.values()]
       .filter((p) => p.seat.owner === c.owner && p.seat.actor === c.actor && p.seat.uid === c.uid)
-      .filter((p) => (p.deadlineAt === undefined || now < p.deadlineAt) && p.once?.deliverable !== false)
+      .filter((p) => p.seatDiedAt === undefined && (p.deadlineAt === undefined || now < p.deadlineAt) && p.once?.deliverable !== false)
       .sort((x, y) => x.acceptedAt - y.acceptedAt)
       .slice(0, 1);
     for (const p of head) p.pulledAt ??= now;
@@ -591,6 +597,7 @@ export class TurnRelay {
   private async completeTurn(key: string, p: PendingTurn, status: string, to?: string, yieldNote?: string): Promise<{ goalId: string; state: string }> {
     const gw = this.goalWriter;
     if (!gw) throw new EpEnvelopeError("unavailable", "the manager goal-writer connection is not standing (SPEC 13.6)");
+    if (p.seatDiedAt !== undefined) throw new EpEnvelopeError("expired", `turn "${p.goalId}" cannot yield after its process stopped`);
     await this.claimTurnHold(p);
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);
@@ -604,7 +611,8 @@ export class TurnRelay {
       ref: p.ref, now: at, cause: "complete", state: "succeeded", data,
       committer: { instanceId: this.deps.managerInstanceId(), epoch },
       executor: { lifecycleUid: p.seat.uid, epoch: 0 },
-      resolveCurrentEpoch: (target) => this.deps.turnExecutorEpoch(p.seat.name, p.seat.owner, p.seat.actor, target.lifecycleUid),
+      resolveCurrentEpoch: (target) => p.seatDiedAt === undefined
+        ? this.deps.turnExecutorEpoch(p.seat.name, p.seat.owner, p.seat.actor, target.lifecycleUid) : null,
     });
     this.deps.emitGoalProgress(p.ref, epoch, { phase: "terminal", state: fact.state, ...(fact.data !== undefined ? { data: fact.data } : {}) });
     // A once task's index entry is its seat's debt, dropped at the seat's proved exit.
@@ -793,12 +801,17 @@ export class TurnRelay {
    *  and the deny then records both facts. The addressee's own client observes the death from
    *  presence long before that, which is the run's L4002. A once task is left out: its seat's
    *  proved exit cancels it, and this hook runs before that exit is proved. */
-  failSeatTurns(name: string, uid: string): void {
+  failSeatTurns(name: string, uid: string, at = Date.now()): void {
     for (const p of this.pendingTurns.values()) {
       if (p.once !== undefined || p.seat.name !== name || p.seat.uid !== uid || p.seatDiedAt !== undefined) continue;
-      p.seatDiedAt = Date.now();
+      p.seatDiedAt = at;
       console.error(`turn ${p.goalId}: addressed seat ${name}/${uid} died before yielding; the deadline terminal will record it`);
     }
+  }
+
+  private notePriorProcessStop(p: PendingTurn): void {
+    const stoppedAt = p.once ? undefined : this.deps.lastStoppedAt?.(p.seat);
+    if (stoppedAt !== undefined && p.acceptedAt <= stoppedAt) p.seatDiedAt = stoppedAt;
   }
   /** Settle one DUE hold as its owner: the manager minted it, so once the deadline has passed it
    *  expires the pause itself ({@link expireCheckpoint}, the guard-hold precedent) rather than
@@ -871,7 +884,7 @@ export class TurnRelay {
     // Repeat the notice until it does; a seat that pulled is not told again for that turn.
     const heads = new Map<string, PendingTurn>();
     for (const p of this.pendingTurns.values()) {
-      if ((p.deadlineAt !== undefined && now >= p.deadlineAt) || p.once?.deliverable === false) continue;
+      if (p.seatDiedAt !== undefined || (p.deadlineAt !== undefined && now >= p.deadlineAt) || p.once?.deliverable === false) continue;
       const k = `${p.seat.owner}.${p.seat.actor}.${p.seat.uid}`;
       const h = heads.get(k);
       if (h === undefined || p.acceptedAt < h.acceptedAt) heads.set(k, p);
@@ -967,6 +980,7 @@ export class TurnRelay {
       return;
     }
     const key = goalKey(p.ref);
+    this.notePriorProcessStop(p);
     this.pendingTurns.set(key, p);
     // THE ACCEPTANCE TOO, or the adopted turn's answer is never remembered: `rememberSettledTurn`
     // writes only against an acceptance this incarnation holds, and adoption rebuilt the pending

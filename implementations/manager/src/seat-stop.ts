@@ -9,6 +9,7 @@ import { noteModelSet } from "./seat-model.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { FreeSlotCause, Manager } from "./manager.js";
 import type { TeardownTarget } from "./retirement.js";
+import type { FailedReplacement } from "./sleep.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -502,21 +503,44 @@ export class SeatStop {
     // A Linux pty seat whose stop was requested is freed by that stop, once the processes it recorded
     // have ended, and not by the launcher's own exit.
     if (a.terminalizing && provesRecordedProcesses(a)) return;
+    // Without a runtime-owned work-exit proof, keep an exited Hermes seat for an explicit wake.
+    if (!a.terminalizing && a.agent === "hermes" && a.restart?.armed && a.restart.sessionStatePath && !a.handle.waitForWorkExit) {
+      this.retireAfterExit(a, a.stopCause ?? "process-exit");
+      return;
+    }
     if (a.restart?.armed && !a.terminalizing) {
       if (a.restart.policy !== undefined) {
         this.recoverManagedSession(a);
         return;
       }
+      let status: ReturnType<SeatStopDeps["readManagedSessionState"]>["status"] | undefined;
       try {
-        if (this.readManagedSessionState(a).status === "running") {
-          this.recoverManagedSession(a);
-          return;
-        }
+        status = this.readManagedSessionState(a).status;
       } catch (error) {
-        console.error(`! ${a.name}: cannot tell from its session state whether to recover it: ${rejectionText(error)} - retiring the seat`);
+        console.error(`! ${a.name}: cannot tell from its session state whether to recover it: ${rejectionText(error)}`);
+      }
+      if (status === "quit") {
+        this.reapExitedAgent(a, "process-exit");
+        return;
+      }
+      if (status === "running") {
+        this.recoverManagedSession(a);
+        return;
       }
     }
-    this.freeSlot(a, true, a.stopCause ?? "process-exit");
+    this.retireAfterExit(a, a.stopCause ?? "process-exit");
+  }
+
+  retireAfterExit(a: ManagedAgent, cause: FreeSlotCause, replacement?: FailedReplacement, stoppedSessionId?: string): void {
+    const retire = (refusal?: string): void => {
+      if (refusal) console.error(`! ${a.name}: not kept after exit: ${refusal}`);
+      this.reapExitedAgent(a, cause);
+    };
+    if (!this.deps.sleep().keepAfterExit(a, retire, replacement, stoppedSessionId)) retire();
+  }
+
+  private reapExitedAgent(a: ManagedAgent, cause: FreeSlotCause): void {
+    this.freeSlot(a, true, a.stopCause ?? cause);
     this.reapChildrenOf(this.managedPrincipal(a));
   }
 
