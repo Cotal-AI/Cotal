@@ -1,11 +1,11 @@
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DEV_OWNER, managedRetirementOpId, parsePrincipalKey, principalKey, rejectionText, spawnNameError, writeSecretFileAtomic, type AgentHandle } from "@cotal-ai/core";
+import { DEV_OWNER, isDerivedOwner, managedRetirementOpId, parsePrincipalKey, principalKey, rejectionText, spawnNameError, writeSecretFileAtomic, type AgentHandle } from "@cotal-ai/core";
 import { z } from "zod";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay } from "./released-adoption-retry.js";
-import { readOwnedPrivateFile, readSeatRecord } from "./resume.js";
+import { readOwnedPrivateFile, readSeatRecord, seatRecordPath } from "./resume.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
 import { exitProof } from "./runtime/index.js";
 
@@ -113,12 +113,12 @@ export class PendingRetirements {
     return [...this.entries.values()].find(({ target }) => target.id === principal)?.hold;
   }
 
-  /** How many retirements keep the Manager from stopping: those of `retiring`, and each other one until the service has
-   *  answered. One that waits only for its process does not, since the next Manager finds its file. One that is done and
-   *  whose file is still there does. */
+  /** How many retirements keep the Manager from stopping: those of `retiring`, each one whose file does not say yet what
+   *  is known, and each other one until the service has answered. One that waits only for its process does not, since the
+   *  next Manager finds its file. One that is done and whose file is still there does. */
   count(retiring: ReadonlyMap<string, RetirementHold>): number {
-    const waits = ({ confirmed, record }: Entry) => confirmed && !record.exited;
-    const owed = new Set([...this.entries.values()].filter((entry) => !waits(entry) && (entry.confirmed || !entry.answered)).map(({ target }) => target.lifecycleUid));
+    const waits = ({ confirmed, record, unsaved }: Entry) => confirmed && !record.exited && !unsaved;
+    const owed = new Set([...this.entries.values()].filter((entry) => !waits(entry) && (entry.confirmed || entry.unsaved || !entry.answered)).map(({ target }) => target.lifecycleUid));
     for (const { target: { lifecycleUid } } of retiring.values()) {
       const entry = this.entries.get(lifecycleUid);
       if (!entry || !waits(entry)) owed.add(lifecycleUid);
@@ -181,6 +181,7 @@ export class PendingRetirements {
         if (`${record.lifecycleUid}${ENDING}` !== file) throw new Error("it names another lifecycle than its file name");
         if (record.space !== this.config.space || record.instanceId !== this.state.managerInstanceId || record.account !== this.account)
           throw new Error("another Manager or account wrote it");
+        if (record.actor !== record.name || !isDerivedOwner(record.owner)) throw new Error("its name, actor and owner are not those of one agent");
         this.resume(record);
       } catch (e) {
         console.error(`! pending retirement ${join(this.dir, file)} was left as it is: ${rejectionText(e)}`);
@@ -195,14 +196,18 @@ export class PendingRetirements {
   }
 
   /** Whether another agent has the name on this computer: one that runs, or one whose record says that a stop released it
-   *  or that it sleeps. Nothing else frees the name, an ended or unreadable record included. This decides who uses the
-   *  name, and never that the earlier agent is retired. */
+   *  or that it sleeps, where this Manager could take it back from that record. Nothing else frees the name, an ended or
+   *  unreadable record included. This decides who uses the name, and never that the earlier agent is retired. */
   private succeeded(name: string): boolean {
     const running = this.deps.running(name);
     if (running) return !this.entries.has(running.lifecycleUid);
     try {
-      const record = readSeatRecord(this.config.workspaceRoot, this.config.space, name);
-      return record !== undefined && record.state !== "ended" && !this.entries.has(record.agent.identity.lifecycleUid);
+      const { workspaceRoot, space } = this.config;
+      if (readOwnedPrivateFile(seatRecordPath(workspaceRoot, space, name)) === undefined) return false;
+      const record = readSeatRecord(workspaceRoot, space, name);
+      if (!record || record.state === "ended" || record.instanceId !== this.state.managerInstanceId) return false;
+      const { agent } = record;
+      return agent.identity.mode === "user" && agent.space === space && agent.name === name && !this.entries.has(agent.identity.lifecycleUid);
     } catch {
       return false;
     }

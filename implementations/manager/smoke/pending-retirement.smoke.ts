@@ -309,10 +309,25 @@ try {
     computer.answer = "retired";
     computer.stop(manager, agent);
     await pass(5);
+    const unwritten = manager["retirement"].pendingCount;
     rmSync(file, { recursive: true });
     await pass(300);
     check("a confirmed one is written later too, keeps the seat record until the exit is proved, and asks the service no more", computer.asked.length === 1 && manager["retirement"].hasHold("builder")
       && computer.files().join() === ["builder.json", `${uid}.retirement`].sort().join() && computer.pending(uid)?.exited === false, { asked: computer.asked, files: computer.files() });
+    check("until it is written it keeps the Manager from stopping", unwritten === 1 && manager["retirement"].pendingCount === 0, { unwritten, now: manager["retirement"].pendingCount });
+    manager["retirement"].pending.stop();
+  }
+  {
+    // A released seat that was ended because the service refused it: its retirement is written down and nothing else holds it.
+    const computer = new Computer(), manager = computer.manager().startPending(), uid = await computer.seed("builder"), file = join(computer.records, `${uid}.retirement`);
+    mkdirSync(join(file, "taken"), { recursive: true });
+    computer.answer = "refused";
+    manager["retirement"].pending.record({ id: principalKey(owner, "builder").key, name: "builder", lifecycleUid: uid, userOwner: owner }, true);
+    await pass(5);
+    const unwritten = manager["retirement"].pendingCount, asked = computer.asked.length;
+    rmSync(file, { recursive: true });
+    await pass(hour / 1_000);
+    check("so does one that the service answered without confirming it", asked > 0 && unwritten === 1 && manager["retirement"].pendingCount === 0 && computer.pending(uid)?.exited === true, { asked, unwritten, now: manager["retirement"].pendingCount, files: computer.files() });
     manager["retirement"].pending.stop();
   }
   {
@@ -392,6 +407,26 @@ try {
     check(`${title} ${free ? "frees" : "does not free"} the name of an earlier one whose retirement is pending`, staged && now.held === !free && now.count === 1, { staged, uid, ...now });
   }
   {
+    // Each seat record is readable and has one thing for which this Manager would not take the agent back.
+    const computer = new Computer(), path = join(computer.records, "builder.json"), held: string[] = [];
+    await computer.seed("builder");
+    computer.leave("builder");
+    type Stored = { instanceId: string; agent: { space: string; name: string; identity: Record<string, unknown> } };
+    const text = readFileSync(path, "utf8"), holds = () => computer.manager().loadPending()["retirement"].hasHold("builder"), free = !holds();
+    const credential = (JSON.parse(text) as Stored).agent.identity.sentinelCredential;
+    const changes: [string, (record: Stored) => void][] = [["another Manager", (record) => { record.instanceId = mintLifecycleUid(); }], ["another space", (record) => { record.agent.space = "another"; }],
+      ["another name", (record) => { record.agent.name = "reader"; }], ["no signed-in agent", (record) => { record.agent.identity = { mode: "static", id: newIdentity().id, lifecycleUid: mintLifecycleUid(), credential }; }]];
+    for (const [title, change] of changes) {
+      const record = JSON.parse(text) as Stored;
+      change(record);
+      writeFileSync(path, JSON.stringify(record), { mode: 0o600 });
+      if (readSeatRecord(computer.root, space, "builder") && holds()) held.push(title);
+    }
+    writeFileSync(path, text);
+    if (process.platform !== "win32") { chmodSync(path, 0o644); if (holds()) held.push("readable by others"); }
+    check("only a seat record from which this Manager could take the agent back frees the name", free && held.length === changes.length + (process.platform === "win32" ? 0 : 1), { free, held });
+  }
+  {
     // Who may control the Manager while the retirement of an agent is pending.
     const computer = new Computer(), uid = computer.leave("builder"), manager = computer.manager().loadPending(), other = `u_${"b".repeat(26)}`;
     const refused = () => !!manager["lifecycleMembershipRefusal"](principalKey(owner, "builder").key)?.includes(`lifecycle ${uid} (name "builder") is retiring`);
@@ -433,7 +468,7 @@ try {
     // Each file is a valid one with one thing wrong.
     const computer = new Computer(), uid = mintLifecycleUid(), other = mintLifecycleUid();
     const valid = { version: "cotal-pending-retirement/v1", space, instanceId: computer.instanceId, account: owner, name: "builder", owner, actor: "builder", lifecycleUid: uid, exited: true };
-    const wrong: Record<string, unknown> = { space: "another", instanceId: other, account: `u_${"b".repeat(26)}`, version: "cotal-pending-retirement/v2", name: "../builder", lifecycleUid: other, path: "/etc" };
+    const wrong: Record<string, unknown> = { space: "another", instanceId: other, account: `u_${"b".repeat(26)}`, version: "cotal-pending-retirement/v2", name: "../builder", lifecycleUid: other, path: "/etc", actor: "reader", owner: "local" };
     const left: string[] = [];
     mkdirSync(computer.records, { recursive: true, mode: 0o700 });
     const file = join(computer.records, `${uid}.retirement`);
@@ -449,7 +484,7 @@ try {
       if (computer.asked.length === 0 && !manager["retirement"].hasHold("builder") && readFileSync(file, "utf8") === text && logs.length === said + 1) left.push(title);
       manager["retirement"].pending.stop();
     }
-    check("a file of another space, Manager or account, a damaged one and one others can read are left alone and reported", left.length === cases.length, left);
+    check("a file of another space, Manager or account, one that names two agents, a damaged one and one others can read are left alone and reported", left.length === cases.length, left);
   }
   {
     // An earlier Manager released this agent, and this one took it back. The agent ends while the service is away.
