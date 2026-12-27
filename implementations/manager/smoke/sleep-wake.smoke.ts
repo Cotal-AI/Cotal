@@ -182,7 +182,7 @@ async function checkOlderManager(root: string, space: string, servers: string) {
       check(`${command} refuses before submission when an older Manager lacks it`, reply.exit === 2 && /Update that Manager/.test(reply.stdout), reply);
     }
   } finally {
-    await manager.stop();
+    await manager.stop({ withAgents: true });
   }
 }
 
