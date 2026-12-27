@@ -3,7 +3,7 @@
  *  live, superseded or lapsed. The mesh handler composes it; every input, the handler's own
  *  members included, is read through the handler at its use. */
 import {
-  AGENT_ASLEEP_CODE, EpEnvelopeError, IncompleteKvScan, isPresenceRow, liveKvEntries, principalKey, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
+  AGENT_ASLEEP_CODE, EpEnvelopeError, IncompleteKvScan, isPresenceRow, isStreamNotFound, liveKvEntries, principalKey, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
   replyRefusedBeforeEffect, unansweredRequest,
   type ActionContext, type EpAttributedReply, type EpErrorCode, type EpVerbTarget, type GoalRef, type Presence, type ResolvedService,
 } from "@cotal-ai/core";
@@ -272,7 +272,7 @@ export class SeatWatch {
    *  {@link LAPSE_CONFIRM_MS}. A missing incarnation is `"superseded"` when another row holds the
    *  name and `"lapsed"` when nothing does.
    *  `watch` is the caller's own window, written here and read on the next poll. An incomplete scan
-   *  decides nothing and returns `undefined`; every other read failure is raised. */
+   *  and a missing bucket decide nothing and return `undefined`; every other read failure is raised. */
   async presenceDeath(
     name: string,
     uid: string,
@@ -289,7 +289,12 @@ export class SeatWatch {
       // so the next poll is the retry; a link that stays down keeps surfacing here rather than
       // as a false DOWN, and the caller's deadline still ends the wait.
       if (e instanceof IncompleteKvScan) return undefined;
-      throw e;
+      if (!isStreamNotFound(e)) throw e;
+      // The broker keeps presence in memory only, so after its restart the bucket is missing until the
+      // space's setup makes it again. That says nothing about the seat, and a heartbeat written before
+      // the restart is gone with the bucket, so the lapse window starts over.
+      watch.lapsedSince = undefined;
+      return undefined;
     }
     if (!rows.some((p) => p.card.name === name && p.lifecycleUid === uid)) {
       const reason = rows.some((p) => p.card.name === name) ? "superseded" : "lapsed";

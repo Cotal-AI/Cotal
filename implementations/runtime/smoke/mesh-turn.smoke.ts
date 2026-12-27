@@ -1365,6 +1365,26 @@ async function readGoalResultData(goalId: string): Promise<Record<string, unknow
   return fact?.data as Record<string, unknown> | undefined;
 }
 
+// ── 21) a lapse is not counted across a presence bucket the broker lost ───────────────────────
+// The registry is memory-backed, so a broker restart takes every heartbeat with it, one written
+// after the last read included.
+if (!placedHostOnly) {
+  console.log("• 21 — the broker loses the presence bucket while a seat is quiet");
+  const opened = Date.now();
+  const watch: { lapsedSince?: number; lastReadAt?: number } = { lapsedSince: opened - 35_000, lastReadAt: opened - 500 };
+  const deathWatch = mk("tn-wiped") as unknown as {
+    presenceDeath(name: string, uid: string, watch: { lapsedSince?: number; lastReadAt?: number }, decided: () => Promise<boolean>): Promise<unknown>;
+  };
+  const read = () => deathWatch.presenceDeath("quiet", "q".repeat(26), watch, async () => false);
+  await jsm.streams.delete(`KV_${presenceBucket(SPACE)}`);
+  const missing = await read();
+  await new Kvm(nc).create(presenceBucket(SPACE));
+  const emptied = await read();
+  c("a quiet seat gets its whole lapse window again after the bucket was lost", missing === undefined && emptied === undefined && (watch.lapsedSince ?? 0) >= opened, { missing, emptied, watch, opened });
+  watch.lapsedSince = opened - 35_000;
+  c("instrument: with its window passed, the same seat reads as lapsed", await read() === "lapsed");
+}
+
 // A wait supplies an assertion's input; it must not manufacture another assertion.
 {
   const before = ok + fail;
@@ -1378,7 +1398,7 @@ async function readGoalResultData(goalId: string): Promise<Record<string, unknow
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 18 : 109;
+const EXPECTED_CELLS = placedHostOnly ? 18 : 111;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

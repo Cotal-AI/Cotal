@@ -83,6 +83,7 @@ import { PauseOverdue } from "./run-pause-host.js";
 import { loopLag, type LoopLagObserver } from "./host-starvation.js";
 import { observeToken, pauseTokens, waitTimeoutToken, waitTimers } from "./pause-tokens.js";
 import { delay } from "./delay.js";
+import { brokerAway } from "./broker-away.js";
 import { PauseTimers, decodeMessage } from "./mesh-pause-timers.js";
 import { SeatWatch, type DeathWatch } from "./mesh-seat-watch.js";
 import { TurnAsk } from "./mesh-turn-ask.js";
@@ -1173,6 +1174,7 @@ export class MeshHandler {
   private readonly pauseTimers = new PauseTimers({
     binding: () => this.binding, kv: () => this.kv, js: () => this.js, jsm: () => this.jsm, watcher: () => this.watcher,
     services: () => this.services, lag: () => this.lag, onStarved: (note) => this.onStarved(note), now: () => this.now(),
+    awayUntil: (until) => this.awayUntil(until),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),
   });
 
@@ -1183,6 +1185,7 @@ export class MeshHandler {
   private async cancelTimer(ref: CheckpointRef): Promise<void> { return this.pauseTimers.cancelTimer(ref); }
   private async messageAt(seq: number, requestId: string): Promise<unknown> { return this.pauseTimers.messageAt(seq, requestId); }
   private async settle(ref: CheckpointRef, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> { return this.pauseTimers.settle(ref, signal, relayed); }
+  private async awayUntil(until: number): Promise<boolean> { return this.now() < until && await brokerAway(this.nc); }
 
   /** The relay and presence watch own no handler state: each input, the handler's own members
    *  included, is read through the handler at its use. */
@@ -1230,6 +1233,7 @@ export class MeshHandler {
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
+    awayUntil: (until) => this.awayUntil(until),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
     relayToSeat: (...args) => this.relayToSeat(...args),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),

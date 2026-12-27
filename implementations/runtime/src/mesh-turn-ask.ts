@@ -104,6 +104,8 @@ export interface TurnAskDeps {
   expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined>;
   cancelTimer(ref: CheckpointRef): Promise<void>;
   settle(ref: CheckpointRef, signal?: CancelSignal, relayed?: boolean): Promise<CheckpointSettleFact>;
+  /** Whether the broker is out of reach and `until` has not passed. */
+  awayUntil(until: number): Promise<boolean>;
   presenceDeath(name: string, uid: string, watch: DeathWatch, decided: () => Promise<boolean>): Promise<"superseded" | "lapsed" | undefined>;
   relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask", step: string, signal: CancelSignal): Promise<void>;
   withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void>;
@@ -282,7 +284,7 @@ export class TurnAsk {
     const poll = <T>(what: string, read: () => Promise<T>): Promise<T> => servedDespiteStarvation(async () => {
       if (ctx.signal.cancelled) throw new Cancelled(ctx.signal.reason ?? "cancelled");
       return await read();
-    }, this.lag, `turn(${name}#${uid}) ${what}`, this.onStarved);
+    }, this.lag, `turn(${name}#${uid}) ${what}`, this.onStarved, () => this.deps.awayUntil(deadlineAt));
     const result = () => poll("readGoalResult", () => readGoalResult(actx, ref));
     const expired = () => poll("expired", () => this.expired(primary));
     const decided = async (): Promise<boolean> =>

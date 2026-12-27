@@ -9,6 +9,7 @@ import {
   readCheckpointSettle,
   readCheckpointSpec,
   readCheckpointStatus,
+  readCheckpointStatusLeader,
   reconcileCheckpointSchedule,
   resumeCheckpoint,
   type CheckpointAnswerValue,
@@ -21,6 +22,8 @@ export interface RunPauseHost {
   arm(token: string, deadline: number): Promise<void>;
   heartbeat(token: string, deadline: number): Promise<void>;
   readSettle(token: string): Promise<CheckpointSettleFact | undefined>;
+  /** The deadline this pause's record names now. */
+  readDeadline(token: string): Promise<number | undefined>;
   pollSettle(token: string): Promise<CheckpointSettleFact | undefined>;
   readAnswer(token: string): Promise<CheckpointAnswerValue | undefined>;
   takeFire(token: string): Promise<boolean>;
@@ -87,6 +90,10 @@ export function createRunPauseHost(
     async readSettle(token: string): Promise<CheckpointSettleFact | undefined> {
       await authority.pause(token, "read");
       return readCheckpointSettle(jsm, space, ref(token));
+    },
+    async readDeadline(token: string): Promise<number | undefined> {
+      await authority.pause(token, "read");
+      return (await readCheckpointStatusLeader(jsm, space, ref(token)))?.value.deadline;
     },
     async pollSettle(token: string): Promise<CheckpointSettleFact | undefined> {
       // The wait checks its token before it starts. Empty polls expose no settlement.

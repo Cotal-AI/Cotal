@@ -363,14 +363,20 @@ const POLL_BACKOFF_MAX_MS = 2_000;
  * no retry and no inspection of the loop, keeping `L4000` and its message exactly as they are
  * today. And neither retry is unbounded: each condition carries its own count, and exhausting
  * either fails under a code that names what was measured.
+ *
+ * A READ THAT CANNOT REACH THE BROKER SAYS NOTHING ABOUT THE PLANE. `away` tells whether the broker is
+ * out of reach and the step may still wait. Such a read is repeated and not counted, so a step outlasts
+ * an outage of any length up to its own deadline, which bounds this too.
  */
 export async function servedDespiteStarvation<T>(
   operation: () => Promise<T>,
   lag: LoopLagObserver,
   what: string,
   onStarved: (note: string) => void = (note) => console.error(note),
+  away: () => Promise<boolean> = async () => false,
 ): Promise<T> {
   let last: LoopLagWindow | undefined;
+  let outage = false;
   let starved = 0;
   let unanswered = 0;
   for (let attempt = 1; ; attempt += 1) {
@@ -385,6 +391,13 @@ export async function servedDespiteStarvation<T>(
       last = verdict.window;
       const evidence = describe(last);
       if (verdict.condition === "transient") {
+        if (await away()) {
+          if (!outage) onStarved(`${what}: the broker is out of reach; the step goes on waiting for it`);
+          outage = true;
+          await delay(POLL_BACKOFF_MAX_MS);
+          continue;
+        }
+        outage = false;
         unanswered += 1;
         if (unanswered >= POLL_ATTEMPTS) {
           throw new EffectError(

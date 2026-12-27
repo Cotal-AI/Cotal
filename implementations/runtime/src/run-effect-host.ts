@@ -160,6 +160,7 @@ export function createRunEffectHost(
     },
     heartbeat: (token: string, deadline: number) => gate.trackPauseWrite(token, () => rawPauses.heartbeat(token, deadline)),
     readSettle: (token: string) => rawPauses.readSettle(token),
+    readDeadline: (token: string) => rawPauses.readDeadline(token),
     pollSettle: (token: string) => rawPauses.pollSettle(token),
     readAnswer: (token: string) => gate.guardConsumeWrite(token, () => rawPauses.readAnswer(token)),
     takeFire: (token: string) => gate.guardConsumeWrite(token, () => rawPauses.takeFire(token)),
