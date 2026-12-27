@@ -9,23 +9,22 @@ export const changedSince = (): SwitchKept => new SwitchKept("The space was chan
 /** Nobody can say here how that request left the space. The account's next list does. */
 export class SwitchUnknown extends Error {}
 
-/** The last request that turned a space on. */
+/** A request that turns a space on or off. */
 export interface SwitchOn {
-  readonly request: string;
   /** Aborted by its Cancel. What it hasn't done by then, it doesn't do any more. */
   readonly signal: AbortSignal;
-  /** The account was asked for it. */
-  asked: boolean;
+  /** The account is asked for it now. From here on it counts as what switched the space last. */
+  readonly asking: () => void;
   /** Takes back what it changed, as long as `still` holds right before that and `limit` hasn't passed. Unset while nobody knows what it changed. */
   takeBack?: (still: () => boolean, limit: AbortSignal) => Promise<void>;
 }
 
 /** Right before the account is asked. */
-export function askAccount(made: SwitchOn | undefined): void {
-  if (!made) return;
-  if (made.signal.aborted) throw new SwitchKept("This was cancelled before the space was turned on.");
-  made.asked = true;
-}
+export function askAccount(made: SwitchOn | undefined): void { made?.asking(); }
+
+/** Only a request with a number can be cancelled. It turns the space on. */
+interface Entry { readonly space: string; readonly request?: string; readonly made: SwitchOn; readonly stop: () => void }
+const cancelledBefore = (): SwitchKept => new SwitchKept("This was cancelled before the space was turned on.");
 
 /** How long a Cancel is remembered for a request that comes after it. The service gives a request up long before. */
 const REMEMBERED_MS = 10 * 60_000;
@@ -34,7 +33,10 @@ const REMEMBERED = 1_000;
 const ANSWER_MS = 5_000;
 
 export class SpaceSwitches {
-  private readonly last = new Map<string, { readonly made: SwitchOn; readonly stop: () => void }>();
+  /** For each space the request that asked the account last, as long as nothing else has switched the space since. */
+  private readonly last = new Map<string, Entry>();
+  /** The requests that haven't asked the account yet. Each of them may still switch its space, or fail before it does. */
+  private readonly waiting = new Set<Entry>();
   /** When each request was cancelled, by its space and its number. */
   private readonly cancelled = new Map<string, number>();
 
@@ -43,46 +45,51 @@ export class SpaceSwitches {
     return at !== undefined && performance.now() - at < REMEMBERED_MS;
   }
 
-  private end(space: string): void { this.last.delete(space); }
+  /** Something else has just switched the space, in the queue's turn: what a request turned on before that isn't taken back any more. */
+  switched(space: string): void { this.last.delete(space); }
 
-  /** Something else has just switched the space, in the queue's turn: what a request turned on before that isn't taken back any more. A request
-   *  that still waits for its turn switches the space after this, so its Cancel keeps its right. */
-  switched(space: string): void { if (this.last.get(space)?.made.asked) this.end(space); }
-
-  /** Turn the space on or off. `turn` answers false where the space's host keeps no record of this computer, so there is nothing to take back. */
-  async run(space: string, request: string | undefined, turn: (made: SwitchOn | undefined) => Promise<boolean>): Promise<boolean> {
-    if (request !== undefined && this.wasCancelled(space, request)) throw new SwitchKept("This was cancelled before the space was turned on.");
-    this.end(space);
-    if (request === undefined) return await turn(undefined);
-    const stop = new AbortController(), made: SwitchOn = { request, signal: stop.signal, asked: false };
-    this.last.set(space, { made, stop: () => { stop.abort(); } });
-    const recorded = await turn(made);
-    if (!recorded && this.last.get(space)?.made === made) this.end(space);
-    return recorded;
+  /** Turn the space on or off. `turn` answers false where the space's host keeps no record of this computer. The account isn't asked then, so
+   *  there is nothing to take back. */
+  async run(space: string, request: string | undefined, turn: (made: SwitchOn) => Promise<boolean>): Promise<boolean> {
+    if (request !== undefined && this.wasCancelled(space, request)) throw cancelledBefore();
+    const stop = new AbortController();
+    const entry: Entry = { space, request, stop: () => { stop.abort(); }, made: { signal: stop.signal, asking: () => {
+      if (stop.signal.aborted) throw cancelledBefore();
+      this.waiting.delete(entry);
+      this.last.set(space, entry);
+    } } };
+    this.waiting.add(entry);
+    try { return await turn(entry.made); }
+    finally { this.waiting.delete(entry); }
   }
 
-  /** Cancel that request. `undo` runs in the queue's turn and gets how to take back what the request changed. It isn't called where the account
-   *  wasn't asked yet: then the request changes nothing. */
+  /** Cancel that request. While it waits, it changes nothing any more, whatever else was asked for since. Where the account was asked, `undo`
+   *  runs in the queue's turn and gets how to take back what the request changed. */
   async cancel(space: string, request: string, inTurn: (work: () => Promise<void>) => Promise<void>, undo: (takeBack: (still: () => boolean) => Promise<void>) => Promise<void>): Promise<void> {
     const now = performance.now();
     for (const [key, at] of this.cancelled) if (now - at >= REMEMBERED_MS) this.cancelled.delete(key);
     if (this.cancelled.size >= REMEMBERED) throw new SwitchUnknown("Too many requests were cancelled within a few minutes. This one goes on.");
     this.cancelled.set(`${space}\n${request}`, now);
-    const last = this.last.get(space), still = () => this.last.get(space) === last;
-    if (last?.made.request !== request) throw new SwitchUnknown("This request isn't the last one that turned the space on here, or it hasn't come yet. If it still comes, it changes nothing.");
-    const { made } = last;
+    const named = (entry: Entry) => entry.space === space && entry.request === request;
+    const waited = [...this.waiting].filter(named);
+    for (const entry of waited) entry.stop();
+    if (waited.length) return;
+    const last = this.last.get(space);
+    if (!last || !named(last)) throw new SwitchUnknown("This request isn't the last one that turned the space on here, or it hasn't come yet. If it still comes, it changes nothing.");
     last.stop();
-    if (!made.asked) return this.end(space);
+    // A request that still waits for its turn is about to switch the space, so this one leaves the space to it.
+    const coming = () => [...this.waiting].some(entry => entry.space === space && !entry.made.signal.aborted);
+    const still = () => this.last.get(space) === last && !coming();
     await inTurn(async () => {
-      if (!still()) throw changedSince();
       try {
-        const { takeBack } = made;
+        if (!still()) throw changedSince();
+        const { takeBack } = last.made;
         if (!takeBack) throw new SwitchUnknown("The account didn't confirm whether this request turned the space on.");
         const limit = AbortSignal.timeout(ANSWER_MS);
         await undo(free => unlessStopped(takeBack(() => !limit.aborted && still() && free(), limit), limit));
       } catch (error) {
         throw error instanceof SwitchKept || error instanceof SwitchUnknown ? error : new SwitchUnknown("The account didn't confirm that the space is off again.", { cause: error });
-      } finally { if (still()) this.end(space); }
+      } finally { if (this.last.get(space) === last) this.last.delete(space); }
     });
   }
 

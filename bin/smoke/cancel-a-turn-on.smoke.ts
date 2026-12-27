@@ -159,7 +159,7 @@ const removedForOther = async (space: string, at: number) => {
 };
 /** Off on both sides, whatever a case left. */
 const clear = async (space: string) => { if (bindings.delete(space)) revision++; answerAll(space); await hosts.disconnect(space, { local: true }); };
-const SPACES = ["queued", "overtaken", "refused", "starting", "early", "late", "flight", "unlisted", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost", "gate", "silent", "mute", "one", "other", "removed", "leaving", "next", "elsewhere", "retry", "earlier", "shared", "both", "moved"];
+const SPACES = ["queued", "overtaken", "refused", "starting", "early", "late", "flight", "unlisted", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost", "gate", "silent", "mute", "one", "other", "removed", "leaving", "next", "elsewhere", "retry", "earlier", "shared", "both", "moved", "pair", "off"];
 try {
   saveIdpSession(home, idpUrl, { token: "fixture-session", sub: "person", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
   // This computer knew each of them before, so a start asks the space first.
@@ -177,6 +177,30 @@ try {
     go();
     assert.deepEqual([await ended, writes], ["This was cancelled before the space was turned on.", []]);
     ok("what the account wasn't asked for yet, it isn't asked for any more");
+  }
+  {
+    let go = () => {};
+    void reconciler.serial(() => new Promise<void>(done => { go = done; }));
+    const first = turnOn("pair"), second = turnOn("pair");
+    await pause(200);
+    assert.deepEqual([await cancel("pair", first.request), await cancel("pair", second.request)], ["undone", "undone"]);
+    go();
+    assert.deepEqual([await first.ended, await second.ended], Array(2).fill("This was cancelled before the space was turned on."));
+    await pause(500);
+    assert.deepEqual([writes, bindings.has("pair"), launched("pair")], [[], false, 0]);
+    ok("so are two requests that both wait for their turn");
+  }
+  {
+    let go = () => {};
+    void reconciler.serial(() => new Promise<void>(done => { go = done; }));
+    const { request, ended } = turnOn("off"), off = computer.intent("off", false);
+    await pause(200);
+    assert.equal(await cancel("off", request), "undone");
+    go();
+    assert.deepEqual([await ended, await off], ["This was cancelled before the space was turned on.", true]);
+    await pause(500);
+    assert.deepEqual([writes.splice(0), bindings.has("off"), launched("off")], [["off off"], false, 0]);
+    ok("and one that waits while the space is being turned off");
   }
   {
     const request = randomUUID().replaceAll("-", "");
@@ -412,8 +436,10 @@ try {
   }
   {
     const first = await held("twice"), second = turnOn("twice");
-    assert.equal(await cancel("twice", first.request), "unknown");
+    assert.equal(await cancel("twice", first.request), "kept", "the second one is about to turn it on");
     assert.deepEqual([await cancel("twice", second.request), bindings.has("twice")], ["undone", true], "the second one had changed nothing yet");
+    answerAll("twice");
+    await until("the start by the account's next list", () => launched("twice") === 1);
     await clear("twice");
     await Promise.all([first.ended, second.ended]);
     assert.deepEqual(writes.splice(0), ["twice on"]);
@@ -652,6 +678,39 @@ try {
   }
 
   {
+    // Each request asks the account when its own turn comes, whichever of them came first.
+    let back = 0;
+    const switches = new SpaceSwitches();
+    const begin = (request?: string) => {
+      let turn = (_: "asks" | "fails") => {};
+      const comes = new Promise<string>(done => { turn = done; });
+      const ended = switches.run("side", request, async made => {
+        if (await comes === "fails") throw new Error("refused before the account was asked");
+        askAccount(made);
+        made.takeBack = async still => { assert.ok(still()); back++; };
+        return true;
+      }).then(() => "on", (error: unknown) => error instanceof SwitchKept ? "cancelled" : "failed");
+      return (how: "asks" | "fails") => { turn(how); return ended; };
+    };
+    const takeBack = (request: string) => switches.cancel("side", request, work => work(), undo => undo(() => true)).then(() => "undone", (error: unknown) => error instanceof SwitchKept ? "kept" : error instanceof SwitchUnknown ? "unknown" : "failed");
+    for (const how of ["asks", "fails"] as const) {
+      const first = begin(`first-${how}`), later = begin();
+      assert.deepEqual([await later(how), await first("asks"), await takeBack(`first-${how}`)], [how === "asks" ? "on" : "failed", "on", "undone"]);
+    }
+    assert.equal(back, 2);
+    ok("a request that turned the space on last can be taken back, also where a later one had its turn before it or failed");
+    const early = begin(), before = begin("before");
+    assert.deepEqual([await before("asks"), await early("asks"), await takeBack("before"), back], ["on", "on", "unknown", 2]);
+    // One that still waits is about to switch the space. Where it fails, the space stays as it is, and its start isn't held back.
+    const asked = begin("asked"), waits = begin("waits");
+    assert.deepEqual([await asked("asks"), await takeBack("asked"), await waits("fails"), switches.signal("side")], ["on", "kept", "failed", undefined]);
+    // One that was cancelled while it waited doesn't count.
+    const third = begin("third"), fourth = begin("fourth");
+    assert.deepEqual([await third("asks"), await takeBack("fourth"), await takeBack("third"), await fourth("asks"), back], ["on", "undone", "undone", "cancelled", 3]);
+    ok("a request that has its turn afterwards or still waits for it ends that, and one that was cancelled doesn't");
+  }
+
+  {
     // A worker that is older than the service in front of it would turn the space off, whatever happened to it.
     const answers: unknown[] = [];
     let passed = 0;
@@ -677,4 +736,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 39);
+assert.equal(checks, 43);
