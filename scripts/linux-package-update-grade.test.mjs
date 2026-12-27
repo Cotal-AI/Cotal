@@ -833,8 +833,8 @@ test('the frame allowlist is built from the files the packages ship', async () =
   const { readdirSync } = await import('node:fs');
   const shipped = dir => readdirSync(new URL(dir, import.meta.url)).filter(name => name.endsWith('.js')).sort();
   assert.deepEqual([...seatFrameFiles.core].sort(), shipped('../packages/core/dist/'));
-  for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node'])
-    assert.deepEqual([...seatFrameFiles[pkg]].sort(), shipped(`../packages/core/node_modules/@nats-io/${pkg}/lib/`), pkg);
+  for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node']) for (const lib of ['lib', 'lib/esm'])
+    assert.deepEqual([...seatFrameFiles[pkg]].sort(), shipped(`../packages/core/node_modules/@nats-io/${pkg}/${lib}/`), `${pkg} ${lib}`);
 });
 
 test('the seat records its caller frame by running the grade module\'s own reader', async () => {
@@ -854,9 +854,39 @@ test('the seat records the frame from its own stack, without the path or the mes
     `    at async Presence.writePresence (file://${core}endpoint-presence.js:444:5)`,
   ].join('\n');
   assert.deepEqual(seatCrashFrame(stack), { pkg: 'nats-core', file: 'request.js', line: 115 });
+  // What core imports is each package's ES module.
+  const { readFileSync } = await import('node:fs');
+  for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node']) {
+    const manifest = new URL(`../packages/core/node_modules/@nats-io/${pkg}/package.json`, import.meta.url);
+    const entry = new URL(JSON.parse(readFileSync(manifest, 'utf8')).exports['.'].import.default, manifest);
+    assert.deepEqual(seatCrashFrame(`E\n    at x (${entry}:3:1)`), { pkg, file: 'mod.js', line: 3 });
+  }
   assert.deepEqual(seatCrashFrame(`E\n    at x (file://${core}endpoint-presence.js:444:5)`), { pkg: 'core', file: 'endpoint-presence.js', line: 444 });
   assert.equal(seatCrashFrame('E\n    at /tmp/seat.mjs:1:1'), null);
   assert.equal(seatCrashFrame(undefined), null);
+});
+
+test('a frame in a packed file is named by the module it came from', async () => {
+  const { seatCrashFrame, seatFaults } = await grade();
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'packed frames '));
+  try {
+    const core = join(root, 'node_modules/@cotal-ai/core/dist'), nats = join(root, 'node_modules/@nats-io/nats-core/lib/esm');
+    mkdirSync(core, { recursive: true }); mkdirSync(nats, { recursive: true });
+    writeFileSync(join(core, 'packed-A1B2.js'), ['import "x";', '// dist/subjects.js', 'one();', '// a note about dist/index.js', 'two();', '// dist/endpoint-presence.js', 'three();'].join('\n'));
+    writeFileSync(join(core, 'index.js'), 'export * from "./endpoint.js";\n// dist/unknown.js\nfour();\n');
+    writeFileSync(join(nats, 'mod.js'), '// ../../../.pnpm/@nats-io+nats-core@3.5.0/node_modules/@nats-io/nats-core/lib/esm/nats.js\nfive();\n// lib/esm/request.js\nsix();\n');
+    const at = (file, line) => seatCrashFrame(`E: secret\n    at x (file://${encodeURI(file)}:${line}:5)`);
+    assert.deepEqual(at(join(core, 'packed-A1B2.js'), 5), { pkg: 'core', file: 'subjects.js', line: 5, packed: true });
+    assert.deepEqual(at(join(core, 'packed-A1B2.js'), 7), { pkg: 'core', file: 'endpoint-presence.js', line: 7, packed: true });
+    assert.deepEqual(seatCrashFrame(`E\n    at ${join(nats, 'mod.js')}:2:1`), { pkg: 'nats-core', file: 'nats.js', line: 2, packed: true });
+    assert.deepEqual(at(join(core, 'packed-A1B2.js'), 1), { pkg: 'core', file: 'packed-A1B2.js', line: 1 }, 'above the first module there is no name');
+    const crash = frame => seatFaults(seatRecord({ crash: { origin: 'uncaughtException', name: 'Error', frame } })).crash;
+    assert.deepEqual([at(join(core, 'packed-A1B2.js'), 7), at(join(core, 'index.js'), 3), at(join(core, 'packed-A1B2.js'), 1)].map(frame => crash(frame).split(' / at ')[1]),
+      ['core endpoint-presence.js:7 of the packed file', 'other', 'other']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('the errors the seat endpoint emitted are counted by closed class, the rest as other', async () => {
