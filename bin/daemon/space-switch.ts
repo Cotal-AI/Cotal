@@ -13,8 +13,8 @@ export interface SwitchOn {
   asked: boolean;
   /** Ends with the request's turn in the queue, however that went. */
   written: Promise<unknown>;
-  /** Takes back what it changed. Unset where the space was on before. */
-  takeBack?: () => Promise<void>;
+  /** Takes back what it changed, as long as `still` holds right before that. Unset where the space was on before. */
+  takeBack?: (still: () => boolean) => Promise<void>;
 }
 
 /** Right before the account is asked. */
@@ -39,19 +39,21 @@ export class SpaceSwitches {
     return recorded;
   }
 
-  /** Cancel that request. Answers how to take back what it changed, or nothing where it changed nothing and won't any more. */
-  async cancel(space: string, request: string): Promise<(() => Promise<void>) | undefined> {
-    const made = this.last.get(space);
+  /** Cancel that request. `undo` gets how to take back what it changed, and isn't called where it changed nothing. That works only while this is
+   *  still the last request for the space and what `undo` gives holds, up to the moment the account is asked. */
+  async cancel(space: string, request: string, undo: (takeBack: (still: () => boolean) => Promise<void>) => Promise<void>): Promise<void> {
+    const made = this.last.get(space), last = () => this.last.get(space) === made;
     if (made?.request !== request) throw changedSince();
     made.cancelled = true;
-    if (made.asked) await made.written;
-    if (!made.asked) return undefined;
-    const { takeBack } = made;
-    if (!takeBack) throw new SwitchKept("The space was on before this request, or the account didn't confirm the change. It stays as it is.");
-    return async () => {
-      if (this.last.get(space) !== made) throw changedSince();
-      this.last.delete(space);
-      await takeBack();
-    };
+    try {
+      if (made.asked) await made.written;
+      if (!made.asked) return;
+      const { takeBack } = made;
+      if (!takeBack) throw new SwitchKept("The space was on before this request, or the account didn't confirm the change. It stays as it is.");
+      await undo(still => takeBack(() => last() && still()));
+    } finally { if (last()) this.last.delete(space); }
   }
+
+  /** Whether the last request that turned the space on is being cancelled right now. */
+  cancelling(space: string): boolean { return this.last.get(space)?.cancelled === true; }
 }

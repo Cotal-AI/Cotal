@@ -651,7 +651,7 @@ async function turnOn(opts: SetupOptions, refreshed: () => Promise<boolean>): Pr
     opts.report("connect: starting the agent host", { step: "connect", outcome: "running", detail: "Starting the agent host." });
     const manager = await reportWhileWaiting(opts.report, "connect", "still starting the agent host", () => ended(() => ensureHostedManager(space, {
       refresh: async space => await managerViaDaemon(opts, { op: "manager-status", space }) as HostedManager,
-      start: async space => await managerViaDaemon(opts, { op: "manager-start", space }) as HostedManager,
+      start: async space => { stopIfCancelled(signal); return await managerViaDaemon(opts, { op: "manager-start", space }) as HostedManager; },
     })));
     const inspectedExisting = ran.pid !== undefined && manager.state === "answering" && manager.pid === ran.pid;
     const again = hasNewApplications(manager) && await refreshed();

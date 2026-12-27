@@ -266,13 +266,14 @@ export async function accountSpaceUnchanged(home: string, account: AuthSpaceCata
 const bindingOf = (revisions: Record<string, number>, spaceId: string): number | undefined => Object.hasOwn(revisions, spaceId) ? revisions[spaceId] : undefined;
 
 /** Write one space on or off. A conflict reads again once. A removed computer stops and asks for a sign-in. `asking` runs right before each
- *  write and can still refuse it, `refused` once the account said no to one. With `only` the space is written as long as its binding has that
- *  revision, and a conflict ends it. Answers the space's binding from before, and the new one where this write turned the space on. */
+ *  write and can still refuse it, `refused` once the account said no to one. With `only` the space is turned off as long as its binding has that
+ *  revision, and a conflict ends it. One that is off by then needs nothing. Answers the space's binding from before, and the new one where this write turned the space on. */
 export async function writeAccountSpaceIntent(home: string, account: AuthSpaceCatalogAccount, machineId: string, spaceId: string, enabled: boolean, context: AccountPollContext, signal: AbortSignal,
   hooks: Pick<AccountPollHooks, "requireSignIn"> & { asking?: () => void; refused?: () => void; only?: number }): Promise<{ before?: number; turnedOn?: number }> {
   const stop = AbortSignal.any([signal, context.abort.signal]);
   for (let attempt = 0; attempt < 2; attempt++) {
     const { revision, bindingRevisions } = await readAccountSpaces(home, account, machineId, context, stop, hooks), before = bindingOf(bindingRevisions, spaceId);
+    if (hooks.only !== undefined && before === undefined) return {};
     if (hooks.only !== undefined && before !== hooks.only) throw changedSince();
     hooks.asking?.();
     const written = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method: "PUT", signal: stop, intent: { spaceId, enabled, expectedRevision: revision } });

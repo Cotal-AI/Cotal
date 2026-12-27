@@ -97,23 +97,22 @@ async function runAccountSpaceIntent(
     try { machineId = observedComputerId(home, account, observe); }
     catch { throw new Error(COMPUTER_RECORD_UNAVAILABLE); }
     if (machineId !== context.state.machineId) throw new Error("This computer's account changed. Refresh your spaces and try again.");
-    const removedHere = reconciler.held(space)?.removed === true;
+    const here = reconciler.held(space);
     const { before, turnedOn } = await writeAccountSpaceIntent(home, account, machineId, spaceId, enabled, context, abortSignal, { requireSignIn, asking: () => askAccount(made), refused: () => { if (made) made.asked = false; } });
     changed();
     if (enabled) reconciler.localAddition(space, account.ownerKey);
-    if (!made || (turnedOn === undefined && !(before !== undefined && removedHere))) return;
-    made.takeBack = async () => {
-      if (context.abort.signal.aborted || observedComputerId(home, account, observe) !== machineId) throw changedSince();
-      if (turnedOn !== undefined) {
-        await writeAccountSpaceIntent(home, account, machineId, spaceId, false, context, abortSignal, { requireSignIn, only: turnedOn });
-        changed();
-        void settlePoll(account.ownerKey).catch(() => {});
-        return;
-      }
-      // The account had the space on all along. Only its removal on this computer had ended.
-      if (!await accountSpaceUnchanged(home, account, machineId, spaceId, before!, context, abortSignal, { requireSignIn })) throw changedSince();
-      const held = reconciler.held(space);
-      if (held?.id !== spaceId || held.revision !== before || held.removed) throw changedSince();
+    // Where the account had the very same space on all along, only its removal on this computer ended.
+    if (!made || (turnedOn === undefined && !(here?.removed && here.id === spaceId && here.revision === before))) return;
+    made.takeBack = async still => {
+      const unchanged = () => { if (context.abort.signal.aborted || observedComputerId(home, account, observe) !== machineId || !still()) throw changedSince(); };
+      try {
+        unchanged();
+        if (turnedOn !== undefined) return void await writeAccountSpaceIntent(home, account, machineId, spaceId, false, context, abortSignal, { requireSignIn, only: turnedOn, asking: unchanged });
+        if (!await accountSpaceUnchanged(home, account, machineId, spaceId, before!, context, abortSignal, { requireSignIn })) throw changedSince();
+        unchanged();
+        const held = reconciler.held(space);
+        if (held?.id !== spaceId || held.revision !== before || held.removed) throw changedSince();
+      } finally { changed(); void settlePoll(account.ownerKey).catch(() => {}); }
     };
   });
   if (made) made.written = written.catch(() => {});
@@ -365,7 +364,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     runAccountSpaceIntent(home, reconciler, contexts, settlePoll, abort.signal, requireSignIn, space, enabled, made, observe));
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
-    async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent, cancel: (space: string, request: string) => switches.cancel(space, request),
+    async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent, cancel: switches.cancel.bind(switches), cancelling: switches.cancelling.bind(switches),
     async pause() { paused = true; clearTimeout(timer); await work; await Promise.all([...tasks]); await reconciler.settled(); },
     retainStopBusy: () => work !== undefined || tasks.size !== 0,
     resume() { paused = false; run(); },

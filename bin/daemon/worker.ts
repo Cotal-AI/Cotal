@@ -18,9 +18,8 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
-import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest, takeBackSpace } from "./service-request.js";
+import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest, startInTurn, takeBackSpace } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
-import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
@@ -387,10 +386,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
       // The space can be turned off before this one is admitted. Then it starts nothing and says how the space stands.
       managerResult(() => req.op === "manager-start" ? managers.status(req.space).nextTryAt !== undefined
         ? admitted(() => managers.startWaiting(req.space) ?? managers.status(req.space))
-        : reconciler.serial(() => admitted(() => {
-          clearCompletedLocalWithdrawal(machineHome, req.space);
-          return managers.start(req.space);
-        })) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
+        : startInTurn(req.space, admitted, { home: machineHome, managers, account, reconciler }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
         : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }

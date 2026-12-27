@@ -40,6 +40,8 @@ const bindings = new Map<string, number>(), writes: string[] = [];
 let instead: number | undefined;
 /** Runs before the account's host answers with its list. */
 let onList = () => {};
+/** The account's lists that its host has made but not sent yet, while it is slow. */
+let looks: (() => void)[] | undefined;
 /** The questions that a space hasn't answered yet, for each space that is in no hurry. */
 const slow = new Map<string, (() => void)[]>();
 const server = createServer((req, res) => {
@@ -54,7 +56,10 @@ const server = createServer((req, res) => {
   const [, machineId, rest = ""] = /^\/api\/(?:cli\/)?machines\/([0-9a-f-]+)(\/spaces(?:\/[a-z-]+)?)?$/.exec(req.url ?? "") ?? [];
   if (!machineId) return say({}, 404);
   if (req.method === "GET") onList();
-  if (req.method === "GET") return say({ v: 1, machineId, revision, account, bindingRevisions: Object.fromEntries([...bindings].map(([slug, on]) => [`id-${slug}`, on])), spaces: [...bindings.keys()].map(row) });
+  if (req.method === "GET") {
+    const list = { v: 1, machineId, revision, account, bindingRevisions: Object.fromEntries([...bindings].map(([slug, on]) => [`id-${slug}`, on])), spaces: [...bindings.keys()].map(row) };
+    return looks ? void looks.push(() => say(list)) : say(list);
+  }
   let body = "";
   req.on("data", chunk => { body += String(chunk); });
   req.on("end", () => {
@@ -85,7 +90,7 @@ const { createHostedManagers } = await import("../daemon/manager.js");
 const { daemonManagerRoot } = await import("../daemon/manager-root.js");
 const { parseRequest } = await import("../daemon/protocol.js");
 const { createServiceConnections } = await import("../daemon/service.js");
-const { takeBackSpace } = await import("../daemon/service-request.js");
+const { startInTurn, takeBackSpace } = await import("../daemon/service-request.js");
 const { SwitchKept } = await import("../daemon/space-switch.js");
 
 let checks = 0;
@@ -105,11 +110,34 @@ const cancel = async (space: string, request: string): Promise<string> => {
   assert.ok(performance.now() - from < 6_000, `Cancel took ${Math.round(performance.now() - from)} ms`);
   return answer;
 };
+/** Cancel, while the account's host is slow to say how the space stands. `sent` lets it answer. */
+const cancelSlowly = async (space: string, request: string) => {
+  looks = [];
+  const answered = cancel(space, request);
+  await until("the look before anything is taken back", () => looks!.length > 0);
+  await pause(500);
+  return { answered, sent: () => { const lists = looks!; looks = undefined; for (const give of lists) give(); } };
+};
+/** The space answers whatever it was asked, and isn't slow from now on. */
+const answerAll = (space: string): void => { const questions = slow.get(space) ?? []; slow.delete(space); for (const give of questions) give(); };
 /** The space's start asks before it launches, and gets no answer yet. The account's own look at the space asks the same first. */
 const held = async (space: string) => { slow.set(space, []); const on = turnOn(space); await until("the account's question", () => waiting(space) === 1); answer(space); await until("the start's question", () => waiting(space) === 1); return on; };
+/** The account turns the space on, and the person turns it off on this computer only. The account still has it on. */
+const offHere = async (space: string) => {
+  slow.set(space, []);
+  bindings.set(space, ++revision);
+  await until("the account's question", () => waiting(space) === 1);
+  answer(space);
+  await until("the start's question", () => waiting(space) === 1);
+  reconciler.localRemoval(space);
+  await hosts.disconnect(space, { local: true });
+  slow.get(space)!.splice(0).forEach(give => give());
+};
+/** Something else asks for the space's agent host. */
+const startToo = (space: string) => startInTurn(space, async start => await start(), { home, managers: hosts, account: computer, reconciler });
 /** Off on both sides, whatever a case left. */
-const clear = async (space: string) => { if (bindings.delete(space)) revision++; const questions = slow.get(space) ?? []; slow.delete(space); for (const give of questions) give(); await hosts.disconnect(space, { local: true }); };
-const SPACES = ["queued", "refused", "starting", "early", "changed", "conflict", "running", "before", "here", "kept", "twice", "lost"];
+const clear = async (space: string) => { if (bindings.delete(space)) revision++; answerAll(space); await hosts.disconnect(space, { local: true }); };
+const SPACES = ["queued", "refused", "starting", "early", "changed", "conflict", "running", "again", "beside", "first", "ahead", "gone", "anew", "before", "here", "kept", "twice", "lost"];
 try {
   saveIdpSession(home, idpUrl, { token: "fixture-session", sub: "person", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
   // This computer knew each of them before, so a start asks the space first.
@@ -166,8 +194,7 @@ try {
     // Somebody turned it off and on again in the dashboard.
     bindings.set("changed", revision += 2);
     assert.deepEqual([await cancel("changed", request), writes.splice(0), bindings.has("changed")], ["kept", ["changed on"], true]);
-    slow.get("changed")!.splice(0).forEach(give => give());
-    slow.delete("changed");
+    answerAll("changed");
     await until("the start that goes on", () => launched("changed") === 1);
     await clear("changed");
     await ended;
@@ -190,29 +217,88 @@ try {
     ok("a space whose agent host was launched stays on, because agents can run there");
   }
   {
+    const { request, ended } = await held("again"), { answered, sent } = await cancelSlowly("again", request);
+    // The person turns it on again while the account is still being asked how it stands.
+    const second = turnOn("again");
+    await pause(200);
+    sent();
+    assert.equal(await answered, "kept");
+    answerAll("again");
+    await until("the start for the second request", () => launched("again") === 1);
+    assert.deepEqual([writes.splice(0), bindings.has("again"), reconciler.held("again")?.removed], [["again on", "again on"], true, false]);
+    await clear("again");
+    await Promise.all([ended, second.ended]);
+    ok("a space that is turned on again while its Cancel asks the account stays on");
+  }
+  {
+    const { request, ended } = await held("beside"), { answered, sent } = await cancelSlowly("beside", request);
+    // Something else asks for its agent host meanwhile.
+    const started = startToo("beside");
+    answerAll("beside");
+    await pause(500);
+    assert.equal(launched("beside"), 0, "a start waits for its turn");
+    sent();
+    assert.equal(await answered, "undone");
+    assert.deepEqual([(await started).state, launched("beside"), writes.splice(0), bindings.has("beside"), reconciler.held("beside")?.removed ?? true], ["stopped", 0, ["beside on", "beside off"], false, true]);
+    await ended;
+    ok("a start that was asked for during a Cancel waits, and starts nothing in a space that is off by then");
+  }
+  {
+    const { request, ended } = await held("first"), started = startToo("first");
+    slow.delete("first");
+    assert.equal(await cancel("first", request), "undone");
+    await Promise.all([started, ended]);
+    assert.deepEqual([launched("first"), hosts.status("first").state, writes.splice(0), bindings.has("first")], [0, "stopped", ["first on", "first off"], false]);
+    ok("neither does one that waited for its turn before the Cancel");
+  }
+  {
+    const { request, ended } = await held("ahead");
+    // Another start has its turn before the space is taken back.
+    void reconciler.serial(async () => { answerAll("ahead"); void hosts.start("ahead").catch(() => {}); await until("the launch", () => launched("ahead") === 1); });
+    assert.deepEqual([await cancel("ahead", request), writes.splice(0), hosts.hasLiveChild("ahead")], ["kept", ["ahead on"], true]);
+    await clear("ahead");
+    await ended;
+    ok("a space whose agent host is launched before its turn comes stays on");
+  }
+  {
+    const { request, ended } = await held("gone");
+    // Somebody turned it off in the dashboard.
+    bindings.delete("gone");
+    revision++;
+    assert.equal(await cancel("gone", request), "undone");
+    answerAll("gone");
+    await ended;
+    await pause(500);
+    assert.deepEqual([writes.splice(0), launched("gone"), hosts.status("gone").state, reconciler.held("gone")?.removed ?? true], [["gone on"], 0, "stopped", true]);
+    ok("a space that somebody turned off meanwhile is off, and nothing starts there");
+  }
+  {
+    await offHere("anew");
+    // Somebody turns it off and on again in the dashboard right before this request does.
+    let lists = 0;
+    onList = () => { if (++lists === 2) bindings.set("anew", revision += 2); };
+    const { request, ended } = await held("anew");
+    onList = () => {};
+    assert.deepEqual([await cancel("anew", request), writes.splice(0), bindings.has("anew"), reconciler.held("anew")?.removed], ["kept", ["anew on"], true, false]);
+    await clear("anew");
+    await ended;
+    ok("a space that was off on this computer only and was turned on anew in between stays on");
+  }
+  {
     // Somebody turns it on in the dashboard right before this request does.
     let lists = 0;
     onList = () => { if (++lists === 2) bindings.set("before", ++revision); };
     const { request, ended } = await held("before");
     onList = () => {};
     assert.deepEqual([await cancel("before", request), writes.splice(0), bindings.has("before")], ["kept", ["before on"], true]);
-    slow.get("before")!.splice(0).forEach(give => give());
-    slow.delete("before");
+    answerAll("before");
     await until("its start", () => launched("before") === 1);
     await clear("before");
     await ended;
     ok("a space that was on before the request stays on, and its start wasn't held back");
   }
   {
-    slow.set("here", []);
-    bindings.set("here", ++revision);
-    await until("the account's question", () => waiting("here") === 1);
-    answer("here");
-    await until("the start's question", () => waiting("here") === 1);
-    // It is turned off on this computer only, so the account still has it on.
-    reconciler.localRemoval("here");
-    await hosts.disconnect("here", { local: true });
-    slow.get("here")!.splice(0).forEach(give => give());
+    await offHere("here");
     const { request, ended } = await held("here");
     assert.equal(reconciler.held("here")?.removed, false);
     assert.equal(await cancel("here", request), "undone");
@@ -248,12 +334,11 @@ try {
     instead = 503;
     const answered = await cancel("lost", request);
     assert.ok(!["undone", "kept"].includes(answered), answered);
-    slow.get("lost")!.splice(0).forEach(give => give());
-    slow.delete("lost");
-    await ended;
-    assert.deepEqual([writes.splice(0), launched("lost")], [["lost on", "lost off"], 0]);
-    await until("the start by the account's next list", () => launched("lost") === 1, 60_000);
+    answerAll("lost");
+    await until("the start by the account's next list", () => launched("lost") === 1);
+    assert.deepEqual([writes.splice(0), bindings.has("lost")], [["lost on", "lost off"], true]);
     await clear("lost");
+    await ended;
     ok("where nobody knows whether it went off, the account's next list decides");
   }
 
@@ -269,4 +354,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 13);
+assert.equal(checks, 19);

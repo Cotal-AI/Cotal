@@ -74,15 +74,12 @@ function noAgentKept(home: string, space: string): boolean {
 /** Hold back a start that hasn't launched its Manager. True where none was launched since the space was off, none before it left an agent, and
  *  none will be launched until the space is started again: no agent can run there or begin to. Undefined while no start has got that far. */
 export function holdUnlaunchedStart(l: Live | undefined, home: string, stop: (l: Live) => Promise<unknown>): boolean | undefined {
-  if (l?.launched === undefined) return undefined;
+  if (l?.launched === undefined && !l?.child) return undefined;
   if (l.launched || l.child || l.view.registrationCleanup !== undefined || !noAgentKept(home, l.view.space)) return false;
   l.stopping = true;
   if (l.starting) void stop(l).catch(() => {});
   return true;
 }
-
-/** Let a start that was held back go on. */
-export function releaseStart(l: Live | undefined): void { if (l?.launched === false) l.stopping = false; }
 
 export function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;

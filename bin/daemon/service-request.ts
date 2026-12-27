@@ -9,8 +9,9 @@ import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { pause } from "./cancelled.js";
 import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import type { createHostedManagers } from "./manager.js";
+import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
 import { reviewAgentRows } from "./logout-computer.js";
-import type { DaemonRequest, ReviewedServiceDisconnect, ServiceConnectionResult, ServiceDisconnectReview } from "./protocol.js";
+import type { DaemonRequest, HostedManager, ReviewedServiceDisconnect, ServiceConnectionResult, ServiceDisconnectReview } from "./protocol.js";
 import type { createServiceConnections } from "./service.js";
 import { SwitchKept } from "./space-switch.js";
 
@@ -56,29 +57,41 @@ const START_BEGINS_MS = 3_000, REMOVED_HERE_MS = 2_000;
 
 /** Cancel of the request that turned this space on. It goes off again if that request is what turned it on, nothing has changed it since and its
  *  agent host wasn't launched yet, so no agent runs there. Otherwise it stays on, and only the person turns it off. */
-export async function takeBackSpace(space: string, request: string, { home, managers, account, reconciler }: Pick<Dependencies, "home" | "managers" | "account" | "reconciler">): Promise<void> {
-  const takeBack = await account.cancel(space, request);
-  if (!takeBack) return;
-  // The account's answer begins the start within moments. This doesn't wait for the queue, which waits for that start.
+export const takeBackSpace = (space: string, request: string, { home, managers, account, reconciler }: Pick<Dependencies, "home" | "managers" | "account" | "reconciler">): Promise<void> => account.cancel(space, request, async takeBack => {
+  // The account's answer begins the start within moments. The queue waits for that start, so it is held back first.
   for (const end = Date.now() + START_BEGINS_MS; ;) {
     const held = managers.holdUnlaunched(space);
     if (held) break;
     if (held === false || Date.now() >= end) throw new SwitchKept("The space's agent host was launched already, so the space stays on.");
     await pause(50);
   }
-  try { await takeBack(); }
-  catch (error) {
-    // It stays on, so its start goes on. Where nobody knows, the account's next list decides.
-    if (error instanceof SwitchKept && !reconciler.held(space)?.removed) void managers.releaseHeld(space).catch(() => {});
-    throw error;
-  }
-  reconciler.localRemoval(space);
-  // The space is off. What its removal here leaves behind, its own row says.
-  await atMost(REMOVED_HERE_MS, reconciler.serial(async () => {
-    if (!managers.holdUnlaunched(space)) return;
-    // The start that ended meanwhile left its own reason.
+  let turnedOff = () => {};
+  const off = new Promise<void>(resolve => { turnedOff = resolve; });
+  // What turns the space on or starts it waits for the queue too, so nothing comes between this look, the account and the removal here.
+  const removed = reconciler.serial(async () => {
+    try { await takeBack(() => managers.holdUnlaunched(space) === true); }
+    catch (error) {
+      // It is on, or nobody knows. The account's next list says which, and starts it again.
+      if (!reconciler.held(space)?.removed) reconciler.localAddition(space);
+      throw error;
+    }
     reconciler.localRemoval(space);
+    turnedOff();
     await withIdpSessionDir(home, () => managers.disconnect(space)).then(() => {}, () => {});
+  });
+  await Promise.race([off, removed]);
+  // What its removal here leaves behind, its own row says.
+  await atMost(REMOVED_HERE_MS, removed);
+});
+
+/** Start the space's agent host when its turn in the queue comes. A space that was turned off meanwhile starts nothing, and neither does one
+ *  whose Cancel is under way: where that leaves it on, the account's next list starts it. This says how the space stands. */
+export function startInTurn<T>(space: string, admitted: (start: () => HostedManager | Promise<HostedManager>) => Promise<T>, { home, managers, account, reconciler }: Pick<Dependencies, "home" | "managers" | "account" | "reconciler">): Promise<T> {
+  const on = () => reconciler.held(space)?.removed === false, asked = on();
+  return reconciler.serial(() => admitted(() => {
+    if (asked && !on() || account.cancelling(space)) return managers.status(space);
+    clearCompletedLocalWithdrawal(home, space);
+    return managers.start(space);
   }));
 }
 

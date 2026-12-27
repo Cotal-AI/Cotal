@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
 import { mayLaunch } from "./hosting.js";
-import { accessUnconfirmed, childIsLive, endHostedStart, holdUnlaunchedStart, hostedManagerStatus, ownStart, releaseStart, startWaitingHost } from "./manager-status.js";
+import { accessUnconfirmed, childIsLive, endHostedStart, holdUnlaunchedStart, hostedManagerStatus, ownStart, startWaitingHost } from "./manager-status.js";
 import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
@@ -1262,7 +1262,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
     return attachHostedManagerUnit({ home, version, paths: independentUnits!, control, live, intent: space => daemonManagerIntentFile(space, home),
-      exited(l, child) {
+      exited(l, child) { l.launched = true;
         if (l.child === child) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); }
         if (settleAdoptedExit(child, generationAttempts, retries)) settleGeneration();
       },
@@ -1295,7 +1295,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     holdHandoffSeats: () => holdRetainedSeats(live, generationAttempts, generationCall, retries),
     releaseHandoffSeats: () => releaseRetainedSeats(live, generationAttempts, generationCall, retries),
     startWaiting(space: string) { if (closed || generationPending) throw generationPendingRefusal(space); return startWaitingHost(live.get(space), tryLaunch)?.then(() => status(space)); },
-    endStart: (space: string) => endHostedStart(live.get(space), stopChild), holdUnlaunched: (space: string) => holdUnlaunchedStart(live.get(space), home, stopChild), releaseHeld: (space: string) => { releaseStart(live.get(space)); return start(space); }, start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
+    endStart: (space: string) => endHostedStart(live.get(space), stopChild), holdUnlaunched: (space: string) => holdUnlaunchedStart(live.get(space), home, stopChild), start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
     agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits),
