@@ -268,6 +268,7 @@ export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
   "channel-writer": mintOf("channel-writer"),
   "channel-purger": mintOf("channel-purger", { listing: { generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: mintAcceptedToken() } }),
   "static-label-purger": mintOf("static-label-purger"),
+  "display-label-history-reader": mintOf("display-label-history-reader"),
   teardown: mintOf("teardown"),
   "membership-store-recreate": mintOf("membership-store-recreate"),
   "issued-store-recreate": mintOf("issued-store-recreate"),

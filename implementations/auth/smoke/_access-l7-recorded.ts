@@ -34,6 +34,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile channel-writer", was: "profile channel-writer", digest: "fb07db51e4899aef8b63a64eda1925adc82cc88e9bd816496a6b717593acb3a7" },
   { key: "profile channel-purger", was: "profile channel-purger", digest: "1fb9e185a3a80d06f236e6b584062860f2334a4763c3da2659cafe52b704c668" },
   { key: "profile static-label-purger", was: "profile static-label-purger", digest: "8ce76ff424b20a178a71ca6664c07dffb9c7b757f7859993ab6c5b926bcef1c8" },
+  { key: "profile display-label-history-reader", was: "profile display-label-history-reader", digest: "6d3ac9660742fbab83967980c32342970799ea92318a05ae95711bc11c14ad1d" },
   { key: "profile teardown", was: "profile teardown", digest: "622f3af5af4645ada6dd6eba2385666b998a6d19dc71125c4928fc9a601c14c7" },
   { key: "profile membership-store-recreate", was: "profile membership-store-recreate", digest: "e5940ff3b27a64e5c551473678eaeeb80493112361d23a142ff40cc041d706d6" },
   { key: "profile issued-store-recreate", was: "profile issued-store-recreate", digest: "fbd672b4e464eeafcf319288457c2b1edb5d7a2f229f2a70bf6da9b2ba6519f7" },

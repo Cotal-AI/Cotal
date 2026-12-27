@@ -485,6 +485,15 @@ export function staticLabelPurgePermissions(space: string, pr: MintPrincipal): R
     `$KV.${displayLabelBucket(space)}.${DISPLAY_LABEL_KEY_PREFIX}>`] }, sub: { allow: [`_INBOX_${pr.connId}.>`] } };
 }
 
+/** Host-only login for one space's label store. The request body chooses the entry, so these rows
+ *  allow reading the whole store. Keep the credential on the backend, out of browsers, agent
+ *  environments, and logs. */
+export function displayLabelHistoryReaderPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  const stream = displayLabelStream(space);
+  return { pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.STREAM.MSG.GET.${stream}`] },
+    sub: { allow: [`_INBOX_${pr.connId}.>`] } };
+}
+
 /** TEARDOWN — `cotal down -f` space teardown. The space-wide cred that keeps `STREAM.DELETE` (the
  *  tamper verb). `down -f` is multi-step: `connectProbe` (presence-watch + channel-registry read)
  *  → invoke the manager's `ps` + any-mode `despawn` over the ep rails to politely stop the managed
