@@ -19,18 +19,18 @@ const { check, finish } = createSuite();
 interface Published { to?: string; replyTo?: string; contextId?: string }
 
 /** A session whose roster holds `present`, by instance id and name. `failure` is why the roster could not be read. */
-function session(present: [id: string, name: string][] = [["bridge", "bridge"], ["other", "other"]], failure?: Error) {
+function session(present: [id: string, name: string][] = [["bridge", "bridge"], ["other", "other"]], failure?: Error, self = "me") {
   const unanswered: AgentRestoreTargets["unanswered"] = new Map();
   const published: Published[] = [];
   const peers = present.map(([id, name]) => ({ card: { id, name }, status: "idle" }));
   const messaging = new AgentMessaging({
     config: () => ({ space: "s" }),
-    id: () => "me",
+    id: () => self,
     unanswered: () => unanswered,
     requireConnected: async () => {},
     readRoster: async () => ({ roster: peers, failure }),
     port: () => ({
-      read: { roster: () => peers },
+      read: { roster: () => peers, card: () => ({ id: self, name: "me" }) },
       publish: {
         unicast: async (to: string, text: string, { replyTo, contextId }: Published) => {
           published.push({ to, replyTo, contextId });
@@ -181,11 +181,34 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
   check("an instance id is never read as another peer's name", typeof got === "string" && got.includes("not a message from this peer") && s.published.length === 0, got);
 }
 {
+  // While the roster cannot be read, nothing says whether a target is a name or the instance id of a peer.
   const s = session([], new Error("the read timed out"));
   s.hear("ask", "thread-1", "bridge-now", "bridge");
-  const [guess, answer] = [await s.dm(), await s.dm("ask")];
-  check("while the roster cannot be read an answer by name still reaches its sender",
-    typeof guess === "string" && guess.includes("cannot verify") && same(answer, { replyTo: "ask", contextId: "thread-1" }) && s.published.at(-1)?.to === "bridge-now", { guess, answer });
+  s.hear("from-namesake", "thread-2", "namesake", "alice-id");
+  const [byName, byId, sender] = [await s.dm("ask"), await s.dm("from-namesake", "alice-id"), await s.dm("ask", "bridge-now")];
+  check("while the roster cannot be read an answer by name is refused, and one by the sender's id is sent",
+    [byName, byId].every((got) => typeof got === "string" && got.includes("cannot verify")) && same(sender, { replyTo: "ask", contextId: "thread-1" }) && s.published.length === 1, { byName, byId, sender });
+}
+{
+  // A role request of this session can come back to it.
+  const s = session([["me-id", "me"], ["bridge", "bridge"]], undefined, "me-id");
+  s.hear("own", "thread-1", "me-id", "me");
+  const own = await s.dm("own", "me");
+  check("an answer by this session's own name is refused as this session", typeof own === "string" && own.includes('"me" is this session') && s.published.length === 0, own);
+}
+{
+  // Its own row can be missing from the roster.
+  const s = session([["bridge", "bridge"]], undefined, "me-id");
+  for (const id of ["namesake", "another"]) s.hear(`from-${id}`, `thread-${id}`, id, "me-id");
+  const got = await s.dm("from-namesake", "me-id");
+  check("this session's id is not read as another peer's name", typeof got === "string" && s.published.length === 0, got);
+}
+{
+  const s = session([]);
+  s.hear("one", "thread-1", "blank-1", "");
+  s.hear("two", "thread-2", "blank-2", "");
+  const blank = [await s.dm("one", ""), await s.dm("one", "  ")];
+  check("a blank target names no sender", blank.every((got) => typeof got === "string") && s.published.length === 0, blank);
 }
 {
   const s = session([]);

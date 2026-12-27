@@ -429,14 +429,15 @@ export class AgentMessaging {
     return resolvePeerInRoster(this.port.read.roster(), target, { selfId: this.id });
   }
 
-  /** The sender of the message `replyTo` names, when `target` is that sender's name. The id is
-   *  authenticated, so the answer reaches it whoever else has or had the name. */
+  /** The sender of the message `replyTo` names, when `target` is that sender's name on a `roster` that was
+   *  just read. The id is authenticated, so the answer reaches it whoever else has or had the name. */
   private repliedSender(target: string, replyTo: string | undefined, roster: Presence[]): string | undefined {
-    const fromId = replyTo && this.known(replyTo)?.fromId;
+    const fromId = replyTo && this.known(replyTo)?.fromId, want = target.trim().toLowerCase();
+    if (!fromId || fromId === this.id || !want) return undefined;
     // An instance id is never read as another peer's name.
-    if (!fromId || this.senders.has(target) || roster.some((p) => p.card.id === target)) return undefined;
+    if (target === this.id || this.senders.has(target) || roster.some((p) => p.card.id === target)) return undefined;
     const name = roster.find((p) => p.card.id === fromId)?.card.name ?? this.senders.get(fromId);
-    return name?.toLowerCase() === target.trim().toLowerCase() ? fromId : undefined;
+    return name?.toLowerCase() === want ? fromId : undefined;
   }
 
   /** #384: a peer that sent us a DM or anycast and has no roster row, by its exact id or, when the
@@ -507,7 +508,7 @@ export class AgentMessaging {
     // #1229: a miss is only a real "no peer" when the roster read succeeded; under a failed read the
     // target refuses naming the read's error (never "no peer"), and the DM does not go out.
     const { roster, failure } = await this.readRoster();
-    target = this.repliedSender(target, opts.replyTo?.trim(), roster) ?? target;
+    if (!failure) target = this.repliedSender(target, opts.replyTo?.trim(), roster) ?? target;
     const peer = this.senders.has(target) ? roster.find((p) => p.card.id === target) : this.resolvePeer(target);
     // #384: a target with no roster row may still be a peer that messaged us (its id is
     // authenticated), which a one-shot `cotal send` always is. The DM goes to that identity and the
