@@ -180,16 +180,16 @@ export async function validateRetainedManagedAgent(input: {
   const row = ledgerAuthorizeAgentExchange(input.dir, input.owner, input.actor, input.actorToken);
   if (!row.lifecycleUid)
     throw new Error(`retained agent ${input.owner}.${input.actor} has no lifecycleUid on its current ledger row; re-grant it (bearers are lifecycle-bound from v0.4)`);
-  // A live row paired with a revoke tombstone (or an unreadable tombstone) is a contradiction and
-  // refuses untyped rather than admitting the revoked lifecycle.
-  let tombstoned = false;
+  // A live row paired with a revoke tombstone (or an unreadable tombstone) is a contradiction and refuses untyped rather than
+  // admitting the revoked lifecycle. The caller's token matched the live row, so it may hear which records are at odds.
+  let removal: string | undefined;
   try {
-    tombstoned = readRevocationTombstone(input.dir, row.owner, row.actor, row.lifecycleUid) !== undefined;
+    if (readRevocationTombstone(input.dir, row.owner, row.actor, row.lifecycleUid) !== undefined) removal = "also has a removal record for that lifecycle";
   } catch {
-    tombstoned = true;
+    removal = "can't read its removal record for that lifecycle";
   }
-  if (tombstoned)
-    throw new Error("agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant");
+  if (removal)
+    throw new Error(`retained agent ${row.owner}.${row.actor} is refused: the space has a live grant for it and ${removal} - respawn it (\`cotal spawn\`) to give it a new lifecycle`);
   const rootExpiresAt = input.registry !== undefined
     ? await readRetainedRootExpiresAt(input.registry, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid })
     : parseOptionalRootExpiresAt(input.rootExpiresAt, "retained agent authority");
