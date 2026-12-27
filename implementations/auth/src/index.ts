@@ -149,6 +149,7 @@ export {
   findActorUnified,
   grantActor,
   grantManagedActor,
+  StoredGrantChanged,
   ledgerAclResolver,
   ledgerActorSourceIsLive,
   ledgerAuthorizeConnect,
