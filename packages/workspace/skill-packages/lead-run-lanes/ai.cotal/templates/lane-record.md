@@ -6,6 +6,7 @@
 | **Included** | |
 | **Not included** | |
 | **Lead** | |
+| **Channel** | |
 | **Worker for each part** | |
 | **Reviewer** | |
 | **Limits, and who is responsible for them** | |

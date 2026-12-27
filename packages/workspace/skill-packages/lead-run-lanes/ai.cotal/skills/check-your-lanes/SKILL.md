@@ -11,8 +11,8 @@ checks lanes. A lead checks the parts of one lane.
 ## Steps
 
 1. **Open the record** of each lane or part you are directly responsible for and whose check is due. A
-   review you asked for counts as such a part. Read what was agreed. If the owner, the last evidence or the next check is missing, fill it in there. Do
-   not start a second list.
+   review you asked for counts as such a part. Read what was agreed. If the owner, the last evidence or
+   the next check is missing, fill it in there. Do not start a second list.
 2. **Look at the real state:** the run, the work itself, the latest result. Compare it with the last
    entry.
 3. **Decide:**
@@ -37,6 +37,8 @@ checks lanes. A lead checks the parts of one lane.
    - Read the clock that the reminder uses, for example with `date` for a tool on this computer. It can be
      in another time zone than your record.
    - Read the reminder back: it must be active, lie in the future and wake you when the check is due.
+   - A reminder can end with your session. After a restart, look whether it still exists, and set it again
+     if not.
    - If you cannot set one, name someone who takes over the check, and write that down.
 
 When nothing is open any more, remove the reminder.
