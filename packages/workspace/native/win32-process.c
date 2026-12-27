@@ -149,6 +149,37 @@ static napi_value pin_process(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// Every running process: its number, the number of the process that started it and its file name. No process is opened.
+static napi_value process_rows(napi_env env, napi_callback_info info) {
+  (void)info;
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return fail(env, "CreateToolhelp32Snapshot");
+  napi_value result = NULL;
+  uint32_t count = 0;
+  const char *error = NULL;
+  PROCESSENTRY32W entry = {0};
+  entry.dwSize = sizeof(entry);
+  if (napi_create_array(env, &result) != napi_ok) error = "process list";
+  else if (!Process32FirstW(snapshot, &entry)) error = "Process32FirstW";
+  if (error == NULL) {
+    do {
+      // One without a thread has ended. Somebody only holds a handle to it.
+      if (entry.cntThreads == 0) continue;
+      napi_value row, pid, parent, name;
+      if (napi_create_object(env, &row) != napi_ok || napi_create_uint32(env, entry.th32ProcessID, &pid) != napi_ok ||
+          napi_create_uint32(env, entry.th32ParentProcessID, &parent) != napi_ok ||
+          napi_create_string_utf16(env, (const char16_t *)entry.szExeFile, NAPI_AUTO_LENGTH, &name) != napi_ok ||
+          napi_set_named_property(env, row, "pid", pid) != napi_ok || napi_set_named_property(env, row, "parent", parent) != napi_ok ||
+          napi_set_named_property(env, row, "name", name) != napi_ok || napi_set_element(env, result, count++, row) != napi_ok) { error = "process row"; break; }
+    } while (Process32NextW(snapshot, &entry));
+    if (error == NULL && GetLastError() != ERROR_NO_MORE_FILES) error = "Process32NextW";
+  }
+  DWORD code = GetLastError();
+  CloseHandle(snapshot);
+  if (error != NULL) { SetLastError(code); return fail(env, error); }
+  return result;
+}
+
 // Snapshot only the subtree that exists now. Retained handles keep these kernel
 // objects alive across PID reuse. Parent creation order rejects stale ancestry.
 static napi_value process_tree(napi_env env, napi_callback_info info) {
@@ -758,6 +789,7 @@ NAPI_MODULE_INIT() {
   napi_property_descriptor properties[] = {
     { "creationToken", NULL, creation_token, NULL, NULL, NULL, napi_enumerable, NULL },
     { "pinProcess", NULL, pin_process, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "processes", NULL, process_rows, NULL, NULL, NULL, napi_enumerable, NULL },
     { "processTree", NULL, process_tree, NULL, NULL, NULL, napi_enumerable, NULL },
     { "userSid", NULL, user_sid, NULL, NULL, NULL, napi_enumerable, NULL },
     { "securityInfo", NULL, security_info, NULL, NULL, NULL, napi_enumerable, NULL },

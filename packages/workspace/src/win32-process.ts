@@ -4,6 +4,9 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { copyVerifiedBinding } from "./win32-binding-copy.js";
 
+/** One running process. Windows keeps the number of an ended parent on its children, and may give it to another process. */
+export interface Win32ProcessRow { readonly pid: number; readonly parent: number; readonly name: string }
+
 /** What one job launch starts: an absolute executable, its full command line (see
  *  {@link windowsCommandLine}), its directory, its environment block (see
  *  {@link windowsEnvironmentBlock}) and the existing log file its output appends to. */
@@ -24,6 +27,7 @@ export interface Win32WorkJobPin { counts(): Win32WorkJobCounts; terminate(): vo
 export interface Win32ProcessBinding {
   creationToken(pid: number): string | undefined;
   pinProcess(pid: number): Win32ProcessPin;
+  processes(): Win32ProcessRow[];
   processTree(pid: number, token: string): Win32TreePin[];
   userSid(): string;
   /** One path's owner and access list, read on the entry itself without following a link. */
@@ -83,7 +87,7 @@ export function win32ProcessBinding(): Win32ProcessBinding {
 }
 
 function checkedBinding(loaded: unknown): Win32ProcessBinding {
-  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "accountPath", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processes", "processTree", "userSid", "securityInfo", "accountPath", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
     throw new Error("the shipped Windows creation identity binding is missing a reader");
   return loaded as Win32ProcessBinding;
 }
@@ -119,6 +123,11 @@ export function windowsHolderEvidence(pid: number): { boot: number; start: strin
     try { return { boot, start: pin.token, exited: pin.exited() }; }
     finally { pin.close(); }
   }, pid);
+}
+
+/** Every running process. None is opened for it, so other accounts' processes are listed too. */
+export function windowsProcesses(): Win32ProcessRow[] {
+  return readWindowsBinding((binding) => binding.processes(), null);
 }
 
 /** The PATH Windows keeps for the computer and for this account, each with the variables in it filled in. */
