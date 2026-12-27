@@ -101,10 +101,12 @@ export class Fixes extends Store<FixesState> {
   }
 
   /** The button on a space's own row already said what it does. It goes ahead when that is still the one change there is, and asks first
-   *  when there is another, or more to know. */
-  settle(space: string, pressed: string, doing: string): Promise<void> {
+   *  when there is another, or more to know. `stands` says by the service's last word whether what the button is for is still wrong. */
+  settle(space: string, pressed: string, doing: string, stands: () => boolean = () => true): Promise<void> {
     return this.run(space, doing, async work => {
       const fix = await this.settled(space, pressed, work);
+      // The service puts some things right by itself. The row says so then, and nothing failed.
+      if (!fix && await this.service.read({ signal: work.signal }) && !stands()) return;
       if (!fix?.button) throw new DaemonRefusal("OPERATION_FAILED", fix ? fix.found.join(" ") : "Cotal found nothing it can change here. Check again in a moment.");
       if (fix.question) this.put(space, { ...fix, asking: true });
       else if (fix.button.act === "apply") await this.apply(space, fix, work);
