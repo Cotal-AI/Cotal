@@ -125,7 +125,8 @@ export const scenes = [
     await waitForText("Opening Settings changes nothing.")(page);
     if (await page.getByRole("button", { name: "Open Windows Settings: Codex" }).count() !== 1) throw new Error("there is no way to the setting");
   } },
-  { name: "apps-windows-setting-asks", native: { ...setting, status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] } }, act: steps(apps_, press("button", "Set up chats: Codex")), expect: reasonBeside("Which space should your chats"), waits: true },
+  // Only an app from another package, or Claude Code, is set up for one space, so only those ask which.
+  { name: "apps-windows-setting-asks", native: { ...setting, apps: setting.apps.map(item => item.name === "codex" ? { ...item, package: "codex-for-teams" } : item), status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] } }, act: steps(apps_, press("button", "Set up chats: Codex")), expect: reasonBeside("Which space should your chats"), waits: true },
   { name: "apps-windows-setting-failed", native: { ...setting, refusals: { "agent-app-setup": { code: "OPERATION_FAILED", message: "The setup ended." } } }, act: steps(apps_, press("button", "Set up chats: Codex")), expect: reasonBeside("Your chats weren't set up") },
   { name: "apps-windows-unclear", native: { ...working, platform: "win32", apps: [apps[0], blocked({ reason: "Cotal couldn't check whether Windows lets Codex agents use your sign-in. The next agent you start shows it." }), ...none.slice(2, 3)] }, act: apps_, expect: async page => {
     await waitForText("couldn't check whether Windows")(page);
