@@ -100,12 +100,16 @@ export class TranscriptReceiver {
         return { state: "staged", claim: this.issue(input, new Date()), fetched: true };
       }
       if (got.state === "invalid") {
-        this.o.log(`transcript-receive: removed sha256:${input.sha256} from ${this.bucket}: ${got.reason}`);
+        this.logInvalid(input.sha256, got.reason);
         await removeTransfer(nc, this.bucket, input.sha256);
       }
       this.arm(Date.now() + TRANSFER_IDLE_MS);
       return { state: "upload" };
     }));
+  }
+
+  private logInvalid(hex: string, reason: string): void {
+    this.o.log(`transcript-receive: invalid transfer sha256:${hex} in ${this.bucket}: ${reason}`);
   }
 
   /** Look a claim up without spending it, so a launch can be refused before the claim is consumed.
@@ -165,15 +169,15 @@ export class TranscriptReceiver {
     }
   }
 
-  /** Design 4.5: remove a transfer whole when its bytes are already staged or its last write is older
-   *  than the idle limit, and set the next deadline for any transfer left in place. */
+  /** Finish interrupted purges, remove staged or idle transfers, and schedule the next sweep. */
   private async sweep(nc: NatsConnection): Promise<void> {
     const now = Date.now();
     let next: number | undefined;
     for (const t of await listTransfers(nc, this.bucket)) {
       const idleAt = t.lastWrite.getTime() + TRANSFER_IDLE_MS;
-      if (this.stagedSize(t.hex) !== undefined || idleAt <= now) await removeTransfer(nc, this.bucket, t.hex);
-      else next = next === undefined ? idleAt : Math.min(next, idleAt);
+      if (t.purging || this.stagedSize(t.hex) !== undefined || idleAt <= now) {
+        await removeTransfer(nc, this.bucket, t.hex, (reason) => this.logInvalid(t.hex, reason));
+      } else next = next === undefined ? idleAt : Math.min(next, idleAt);
     }
     if (next !== undefined) this.arm(next);
   }
