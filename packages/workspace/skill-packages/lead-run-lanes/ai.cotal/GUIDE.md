@@ -62,7 +62,8 @@ Leading a lane gives no access. If a step needs a right that nobody has, ask the
 - **A worker is blocked:** they stop that step and tell the lead. The lead solves it inside the lane.
 - **A lead cannot solve it:** they tell the orchestrator what they need, from whom, and what they
   recommend. The orchestrator goes to the person only for a real decision.
-- **One request, not several.** Send it again only when something has changed.
+- **One request, not several.** Send it again when something has changed, or once more when the time to
+  look again has come and there is still no answer. Until then the question stays open in the record.
 - **Everything else continues.** One blocked lane does not stop the others.
 - **No answer:** silence does not prove that nothing happened. Find out what was done before you give
   the work to someone else.
