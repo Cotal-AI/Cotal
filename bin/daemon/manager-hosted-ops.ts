@@ -85,10 +85,12 @@ type ApplicationRefresh = {
   stopChild: (l: Live) => Promise<unknown>;
   launch: (l: Live) => Promise<HostedManager>;
   observe: (l: Live) => void;
+  /** Called once the Manager's new start is under way. */
+  begun: () => void;
 };
 
 export async function refreshHostedApplications(l: Live, child: ManagerChild, deps: ApplicationRefresh): Promise<HostedManager> {
-  const { command, generationCall, generationAttempts, retries, pending, refusal, stopChild, launch, observe } = deps;
+  const { command, generationCall, generationAttempts, retries, pending, refusal, stopChild, launch, observe, begun } = deps;
   const { space } = l.view;
   const work = await generationCall(child, randomUUID(), "inspect");
   const changed = () => new Error("the hosted Manager changed before its applications could be refreshed");
@@ -100,7 +102,7 @@ export async function refreshHostedApplications(l: Live, child: ManagerChild, de
   if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
   // Restart preparation waits for this attempt's rollback or retirement before using the child.
   return l.refreshingApplications = (async () => {
-    let attempt: string | undefined;
+    let attempt: string | undefined, relaunched = false;
     try {
       await l.healthTask;
       if (pending() || generationAttempts.has(child)) throw refusal(space);
@@ -116,9 +118,12 @@ export async function refreshHostedApplications(l: Live, child: ManagerChild, de
       l.stopping = false;
       l.view = { ...l.view, state: "starting", restarts: l.view.restarts + 1 };
       l.starting = ownStart(l, launch(l).catch((error: unknown) => { l.startupFailure = managerStartupCode(error); throw error; }));
+      relaunched = true;
+      begun();
       return await l.starting;
     } finally {
-      l.stopping = false;
+      // From its new start on, `stopping` is set by whoever turns the space off meanwhile.
+      if (!relaunched) l.stopping = false;
       if (l.child === child) {
         try {
           if (attempt !== undefined) {

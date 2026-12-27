@@ -94,7 +94,7 @@ const start = (services: Services = createServiceConnections(home)): { services:
 let revision = 0;
 const apply = (reconciler: Reconciler, ...slugs: string[]) => {
   const spaces = slugs.map(row); revision++;
-  return reconciler.apply(account as never, { v: 1, account, spaces } as never, revision, Object.fromEntries(spaces.map(item => [item.id, revision])));
+  return reconciler.apply(account as never, { v: 1, account, spaces } as never, revision, Object.fromEntries(spaces.map(item => [item.id, revision]))).then(() => reconciler.settled());
 };
 const seen = (reconciler: Reconciler, space: string) => { const found = reconciler.view().find(item => item.space === space); return [found?.observed, found?.machineService, found?.lastRefusal]; };
 /** The agent hosts as the service runs them, each with a stand-in for the program it starts. What was started is written down by that program. */

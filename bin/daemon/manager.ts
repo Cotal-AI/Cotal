@@ -1165,12 +1165,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return { ...l.view };
   }
   /** A Manager looks for agent apps when it is launched. One that runs and found none is launched again, unless that was after `asked`. */
-  const start = async (space: string, asked = performance.now()): Promise<HostedManager> => {
-    const started = await startRaw(space, asked);
+  const start = async (space: string, begun?: () => void, asked = performance.now()): Promise<HostedManager> => {
+    const started = await startRaw(space, asked, begun);
     return isWorkflowUpdateWait(started.reason) ? { ...status(space), reason: started.reason } : status(space);
   };
   const generationPendingRefusal = (space: string) => new HostedManagerRefusal("GENERATION_PENDING", "the daemon is stopping or preparing an installed generation transition", command(`wait for the installed generation transition, then run \`cotal daemon setup --space ${space}\``));
-  const startRaw = async (space: string, asked: number): Promise<HostedManager> => {
+  /** `begun` is called once `disconnect` finds this start and can end it. */
+  const startRaw = async (space: string, asked: number, begun: () => void = () => {}): Promise<HostedManager> => {
     if (attachingUnits) await attachingUnits;
     if (blockedUnits.has(space)) await retryAdoption();
     if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", blockedUnits.get(space)!, "The background service will keep the existing Manager registration.");
@@ -1186,12 +1187,12 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       }, stopping: false, failures: 0, startupFailure: startupFailure(space) };
       live.set(space, l);
     }
-    if (l.starting) return l.starting;
+    if (l.starting) { begun(); return l.starting; }
     if (l.moving && !await awaitMove(l)) {
       ordinaryStarting(l, MOVE_REASON, MOVE_NEXT);
       return { ...l.view };
     }
-    if (l.starting) return l.starting;
+    if (l.starting) { begun(); return l.starting; }
     if (l.child && l.view.instanceId) {
       try {
         const reply = await probe(l, l.view.instanceId);
@@ -1214,7 +1215,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         }
         const retryClaudeSetup = l.view.connectors?.some(connector => connector.agent === "claude" && connector.state === "unavailable" && connector.reason?.startsWith("Claude wake channel setup failed:"));
         if ((l.launchedAt ?? -Infinity) < asked && (retryClaudeSetup || !l.view.connectors?.some(connector => connector.state === "available"))) {
-          return await refreshHostedApplications(l, l.child, { command, generationCall, generationAttempts, retries, pending: () => closed || generationPending, refusal: generationPendingRefusal, stopChild, launch, observe });
+          return await refreshHostedApplications(l, l.child, { command, generationCall, generationAttempts, retries, pending: () => closed || generationPending, refusal: generationPendingRefusal, stopChild, launch, observe, begun });
         }
       } catch (error) {
         if (error instanceof HostedManagerRefusal || isDiskFull(error)) throw error;
@@ -1232,6 +1233,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (l.healthTask) await l.healthTask;
     l.stopping = false;
     l.starting = tryLaunch(l);
+    begun();
     return l.starting;
   };
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
