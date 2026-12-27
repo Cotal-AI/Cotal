@@ -354,9 +354,11 @@ export function collisionNotice(result: Record<string, unknown>): string {
   return `${list} ${names.length === 1 ? "uses a name" : "use names"} another registration on this computer already has, so ${names.length === 1 ? "it was" : "they were"} not added. Your other spaces are up to date.`;
 }
 
-/** Whether the accounts were asked and every one of them gave its list, with all of it listed here. A space whose name is taken on this
- *  computer is left out. */
-export const everyAccountAnswered = (result: Record<string, unknown>): boolean => !(Array.isArray(result.failedProviders) && result.failedProviders.length) && result.refresh === "complete";
+/** Whether this account gave its list, with all of it listed here. A space whose name is taken on this computer is left out, and nobody can
+ *  tell whose it was. */
+export const gaveList = (result: Record<string, unknown>, provider: string | undefined): boolean =>
+  (result.refresh === "complete" || result.refresh === "partial" && !(Number(result.collisions) > 0))
+  && !(Array.isArray(result.failedProviders) && result.failedProviders.some(item => item === provider || sameProvider(item, provider)));
 
 /** Return a non-blocking notice only when the active provider refreshed successfully. */
 export function catalogRefreshNotice(result: Record<string, unknown>, provider?: string): string {
@@ -365,7 +367,7 @@ export function catalogRefreshNotice(result: Record<string, unknown>, provider?:
   // the first stops the window; a taken name is reported as a notice below.
   const collided = Number(result.collisions) > 0;
   const partial = result.refresh === "failed" || (result.refresh === "partial" && !collided);
-  if (partial && !failed) throw new Error("Some space catalogs could not be refreshed. Saved entries may be out of date.");
+  if (partial && !failed?.length) throw new Error("Some space catalogs could not be refreshed. Saved entries may be out of date.");
   if (failed?.length && (!provider || failed.some(item => canonicalProvider(item) === canonicalProvider(provider)))) {
     const host = provider ? new URL(provider).host : failed.map(url => new URL(url).host).join(", ");
     throw new Error(`Spaces from ${host} could not be refreshed. Saved entries from that host may be out of date.`);
