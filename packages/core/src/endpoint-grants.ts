@@ -434,6 +434,12 @@ export function mayFetchArtifacts(capabilities: readonly string[] | undefined): 
   return capabilities?.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY) ?? false;
 }
 
+/** The file permission a grant with `scope` can hand on: sending and opening, only opening, or none. */
+export function heldFileCapability(scope: readonly string[]): typeof ARTIFACTS_CAPABILITY | typeof ARTIFACTS_READ_CAPABILITY | undefined {
+  if (scope.includes("admin") || scope.includes(ARTIFACTS_CAPABILITY)) return ARTIFACTS_CAPABILITY;
+  return scope.includes(ARTIFACTS_READ_CAPABILITY) ? ARTIFACTS_READ_CAPABILITY : undefined;
+}
+
 export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE } from "./display-label-commands.js";
 
 /** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The

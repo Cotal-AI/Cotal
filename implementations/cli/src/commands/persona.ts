@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import * as prompts from "../lib/prompts.js";
 import { parseChannelFlag } from "../lib/channel-flags.js";
-import { assertValidRole, oneLine, personaDir, resolveReadAcl, spawnNameError, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
+import { ARTIFACTS_CAPABILITY, assertValidRole, mayFetchArtifacts, oneLine, personaDir, resolveReadAcl, spawnNameError, takesStarterFiles, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import {
   ConfirmationRequired,
   codeSpan, CommandFailure, jsonFlag, plainFlag, presentationOf, spaceFlag, serverFlag,
@@ -88,6 +88,7 @@ export async function persona(args: ParsedArgs): Promise<void> {
         ["Operating Model", result.definition.operatingModel ? `${result.definition.operatingModel.use} (${result.definition.operatingModel.role})` : "None"],
         ["Read", result.definition.channelAccess === "starter" ? "from the starter" : resolveReadAcl(result.definition.subscribe ?? [], result.definition.allowSubscribe).join(", ") || "no channels"],
         ["Post", result.definition.channelAccess === "starter" ? "from the starter" : (result.definition.allowPublish ?? []).join(", ") || "no channels"],
+        ["Files", takesStarterFiles(result.definition) ? "from the starter" : result.definition.capabilities!.includes(ARTIFACTS_CAPABILITY) ? "send and open" : mayFetchArtifacts(result.definition.capabilities) ? "open only" : "none"],
         ["File", result.path],
       ] }] },
       { title: "Instructions", blocks: [{ kind: "lines", lines: result.definition.persona?.trim() ? result.definition.persona.split(/\r?\n/) : [{ text: "No instructions in this definition.", tone: "hint" }] }] },

@@ -40,6 +40,7 @@ import {
   rejectionText,
   removeSeatStore,
   type CleanupFailure,
+  ARTIFACTS_CAPABILITY, mayFetchArtifacts, takesStarterFiles,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -570,7 +571,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   // A missing file, preference or other catalog name is still refused.
   const implicitDefault = ref === "default" && personaFrom === undefined && values.config === undefined && handoffText === undefined && redeemedEnrollment === undefined;
   const { def, refusal: personaOptionsRefused } = readDirectPersona(target, path, ref, personaFrom, personaProject, implicitDefault, handoffText !== undefined);
-  const starterAccess = def.channelAccess === "starter";
+  const starterAccess = def.channelAccess === "starter", starterFiles = !values["no-files"] && takesStarterFiles(def);
+  let capabilities = values["no-files"] ? def.capabilities?.filter((c) => !mayFetchArtifacts([c])) : def.capabilities;
   if (personaOptionsRefused) {
     stderrLine("✗ ", displayProjectTrustFailure(personaOptionsRefused), c.red);
     process.exit(1);
@@ -864,17 +866,20 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         allowSubscribe,
         allowPublish,
         starterAccess,
+        starterFiles,
         role,
-        capabilities: def.capabilities,
+        capabilities,
         lifecycleUid,
         liveOnly: values["live-only"] as boolean | undefined,
         requireEvents: eventsRequired || events === true,
         ...(launchEvents ? { eventChannel: connector.eventChannel! } : {}),
       }));
     name = selected.name;
-    ({ userAuth, cleanup: userCleanup, allowSubscribe, allowPublish, events: launchEvents } = selected.provisioned);
+    ({ userAuth, cleanup: userCleanup, allowSubscribe, allowPublish, capabilities, events: launchEvents } = selected.provisioned);
   } else if (auth) {
     const identity = newIdentity();
+    // Whoever holds the space's signing key here is its operator, who holds every file permission.
+    if (starterFiles) capabilities = [...new Set([...(capabilities ?? []), ARTIFACTS_CAPABILITY])];
     // What the retirement needs is recorded before the first durable exists, so a throw anywhere from
     // provisioning through the creds write can still find and remove the footprint.
     id = identity.id;
@@ -909,7 +914,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
             allowSubscribe,
             allowPublish,
             role,
-            capabilities: def.capabilities,
+            capabilities,
             ...(endpointCapabilities.length ? { endpointCapabilities } : {}),
             ...(values["live-only"] ? { durableMembership: false } : {}),
             lifecycleUid,
@@ -967,6 +972,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         subscribe,
         allowSubscribe,
         allowPublish,
+        // Only what the file does not say already: the session reads its own capabilities from the file.
+        ...(capabilities !== def.capabilities ? { capabilities } : {}),
         events: launchEvents,
       });
     } catch (error) {

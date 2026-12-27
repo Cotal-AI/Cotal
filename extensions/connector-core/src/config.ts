@@ -442,7 +442,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     tags: def?.tags,
     guidance: seatGuidance(env),
     meta: def?.meta,
-    capabilities: splitList(env.COTAL_CAPABILITIES).length ? splitList(env.COTAL_CAPABILITIES) : def?.capabilities,
+    capabilities: env.COTAL_CAPABILITIES !== undefined ? splitList(env.COTAL_CAPABILITIES) : def?.capabilities,
     endpoints: env.COTAL_ENDPOINTS !== undefined ? endpointsEnv(env.COTAL_ENDPOINTS) : def?.endpoints,
     model: env.COTAL_MODEL?.trim() || undefined,
     variant: env.COTAL_VARIANT?.trim() || undefined,

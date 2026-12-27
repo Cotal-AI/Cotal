@@ -1450,7 +1450,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 71. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 72. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1517,6 +1517,8 @@ changes no other command or grant, and no one who may read a run.
 Revision 71 adds the optional `callerCapabilities`, an array of capability tokens, to the closed
 `spawn` input, and an earlier revision rejects it. It is what the calling agent says it holds, for the
 file permission of a helper whose persona omits `capabilities` (§13.23). It grants nothing by itself.
+Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
+it. `false` starts the agent without a file permission, also when its persona lists one.
 
 Revision 68 adds `sleep` and `wake`. Both are targeted ephemeral commands with capability
 `manager.lifecycle` in `owner` and `any` modes. They use the same authorization as `despawn`.
@@ -9597,7 +9599,10 @@ Where a remote host is that authority, it decides the whole spawn: one that asks
 longer holds is refused (`permission-denied`, `not-executed`), and the caller may ask again with less.
 One name is the exception: where an earlier enrollment under it went unanswered, the manager MAY keep that
 request as it was sent, and it then refuses a request for the same name that asks for anything else.
-An explicit list, an empty one included, stands unchanged. No other grant is made implicitly. A request
+When a person starts an agent directly, the launcher adds the token that the person's own current grant
+covers, when the persona omits `capabilities` or asks for its starter's file permission; where the
+launcher cannot read that grant, it adds none. An explicit list, an empty one included, otherwise stands
+unchanged. No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
 Neither token decides which files its holder can open: the server checks each fetch against what the
 caller can read at that moment.
@@ -12489,6 +12494,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-27 | **An agent that a person starts takes that person's file permission by default (§13.23), additive.** The launcher adds `artifacts` or `artifacts-read`, whichever the person's own current grant covers, when the persona omits `capabilities` or asks for its starter's file permission. It adds none where it cannot read that grant. An explicit list otherwise stands unchanged. |
 | 2026-12-27 | **A helper gets its spawner's file permission by default (§13.23), additive.** On an agent's direct `spawn`, a manager adds `artifacts` or `artifacts-read`, whichever the caller reports, to a helper whose persona omits `capabilities`, when the authority that bounds the spawn permits the delegation. Manager revision 71 adds `callerCapabilities`, the report, to the closed `spawn` input. An explicit list stands unchanged, and no other grant is made implicitly. |
 | 2026-12-27 | **Persona tags can be set and read over the mesh (§6, §13.7), additive.** Manager revision 70 adds `tags` to `define-persona`, the inline `spawn` persona, and the authorized persona catalog replies. Persona tags are a claim by their author and give no access. |
 | 2026-12-27 | **A Manager-started agent can list channel display labels (§13.24), additive.** The same issued-spawn chain that authorizes edits authorizes `label-list` and `label-list-many`. A batch omits names outside any link's channel read grant and refuses the whole call if the chain fails or a link lacks `tags`. No subject, schema, digest or service revision changes. |

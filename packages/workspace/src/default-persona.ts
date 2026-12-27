@@ -3,7 +3,7 @@ import { createPrivateFileParts } from "@cotal-ai/core";
 
 export const DEFAULT_AGENT_NAME = "default_agent";
 
-/** The starter provides the channel ceiling. The agent starts without subscriptions. */
+/** The starter provides the channel ceiling and the file permission. The agent starts without subscriptions. */
 export const DEFAULT_AGENT = `---
 name: ${DEFAULT_AGENT_NAME}
 role: default
@@ -11,6 +11,7 @@ description: An agent on the mesh
 tags: []
 subscribe: []
 channelAccess: starter
+fileAccess: starter
 capabilities: [spawn, run]
 ---
 
@@ -38,6 +39,8 @@ const legacyDefault = (post: string, capabilities: string) => [
   "",
 ].join("\n");
 
+/** The template of the releases that had `channelAccess: starter` and no `fileAccess`. */
+export const LEGACY_STARTER_DEFAULT_AGENT = legacyDefault("[]", "[spawn, run]").replace('allowSubscribe: [">"]\nallowPublish: []\n', "channelAccess: starter\n");
 export const LEGACY_DEFAULT_AGENT = legacyDefault("[]", "[spawn]");
 export const LEGACY_WILDCARD_DEFAULT_AGENT = legacyDefault('[">"]', "[spawn, run]");
 
@@ -75,4 +78,4 @@ export function migrateDefaultPersonaFile(path: string, { keepExistingOnWriteFai
   }
 }
 
-const LEGACY_DEFAULTS = [Buffer.from(LEGACY_DEFAULT_AGENT), Buffer.from(LEGACY_WILDCARD_DEFAULT_AGENT)];
+const LEGACY_DEFAULTS = [LEGACY_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT, LEGACY_STARTER_DEFAULT_AGENT].map((text) => Buffer.from(text));
