@@ -198,15 +198,18 @@ test("while the service is stopped the spaces leave the one button to the top, a
   assert.deepEqual([top(it)[1], rows()], ["The background service isn't running", all(ROW_COPY.serviceStopped)], "nobody could tell whether one is set up");
 });
 
-test("Start is seen on Home at once, also without a space or one account, and within the minute that a drop is held back", async context => {
+test("Start is seen on Home at once where a space or a sign-in is, also within the minute that a drop is held back", async context => {
   const starting = ["Reconnecting", "The background service is starting", undefined, undefined];
-  await context.test("no space, and nobody says whose computer it is", async each => {
-    const it = await started(each, refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true, stopped: "by-you" } }));
-    assert.equal(top(it)[2], "start");
+  await context.test("nobody ever signed in here", async each => {
+    const it = await started(each, refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true, stopped: "by-you" } })), shown = () => [it.state("service"), top(it)[1]];
     it.replies.start = undefined;
     void it.app.service.start();
     await settle();
-    assert.deepEqual(top(it), starting);
+    assert.deepEqual(shown(), ["running", "The background service is stopped"], "the start's own row says that it starts");
+    it.status = silent();
+    it.last("start").answer({});
+    await settle();
+    assert.deepEqual(shown(), ["running", "Connect this computer"]);
   });
   await context.test("the service was removed, and the one that is set up again doesn't say whose sign-in is saved here", async each => {
     const it = await started(each, serviceRemoved());
@@ -219,6 +222,10 @@ test("Start is seen on Home at once, also without a space or one account, and wi
     it.last("install").answer({});
     await settle();
     assert.deepEqual([it.app.service.get().phase, it.state("service"), top(it)], ["silent", "running", starting]);
+    await it.pass(15_000);
+    assert.deepEqual([it.state("service"), top(it)], ["failed", starting], "the start ended without an answer, and nobody is asked to sign in again");
+    await it.pass(105_000);
+    assert.deepEqual(top(it), ["Needs you", "Can't reach the background service", "restart", "Restart background service"]);
   });
   await context.test("it was set up for the first time and has not run since", async each => {
     const it = await started(each, nothingSetUp());
@@ -272,7 +279,7 @@ test("a start that is asked for before the first answer says that this computer 
   void it.app.service.start();
   await settle();
   assert.deepEqual([it.app.service.get().phase, it.state("service"), top(it)[1]], ["checking", "running", "Checking this computer"]);
-  it.last("status").answer(refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true, stopped: "by-you" } }));
+  it.last("status").answer(stoppedByYou());
   await settle();
   assert.deepEqual([it.app.service.get().phase, it.state("service"), top(it)[1]], ["stopped", "running", "The background service is starting"]);
 });

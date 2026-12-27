@@ -64,6 +64,15 @@ test("a stopped service still says whose computer this is", async context => {
   assert.deepEqual(it.app.service.get().account, { idpUrl: CLOUD, label: "ada@example.com" });
 });
 
+test("a service that doesn't answer changes nothing about whose computer this is, and one that is known not to run does", async context => {
+  const it = stage(context, stoppedByYou()), { service } = it.app, reads = async (status: typeof it.status) => { it.status = status; await service.read(); return [service.get().phase, service.get().account?.label]; };
+  await service.read();
+  assert.deepEqual(await reads(silent()), ["silent", "ada@example.com"]);
+  assert.deepEqual(await reads(silent()), ["silent", "ada@example.com"], "however often");
+  assert.deepEqual(await reads(refused("NOT_RUNNING", { message: "No service.", detail: { installed: true } })), ["silent", undefined], "it was looked up, and nobody is signed in now");
+  assert.deepEqual(await reads(silent()), ["silent", undefined]);
+});
+
 test("a silence is waited out for two minutes, and one answer ends it", async context => {
   const it = stage(context, silent()), { service } = it.app;
   await service.read();
