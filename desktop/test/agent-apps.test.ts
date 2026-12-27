@@ -121,6 +121,12 @@ test("a sign-in that its agents can't use isn't ready, and neither is one that n
     const shown = appStatus(app("codex", state, obstacle ? { obstacle } : {}), "win32");
     assert.deepEqual([shown.tone, shown.obstacle, shown.action?.kind], [tone, obstacle, action], `${state} ${JSON.stringify(obstacle)}`);
   }
+  // The way to the setting is a page of Windows, and only this one is known.
+  const other = { reason: certain.reason, setting: "another" as string as "windows-developer-mode" };
+  for (const [platform, obstacle] of [["darwin", certain], ["linux", certain], ["win32", other]] as const) for (const state of ["signed-in", "installed"] as const) {
+    const shown = appStatus(app("codex", state, { obstacle }), platform);
+    assert.deepEqual([shown.tone, shown.obstacle], ["installed", { reason: certain.reason }], `${platform} ${obstacle.setting} ${state}`);
+  }
   // Another step comes first there, and it says nothing about starting agents.
   assert.equal(appStatus(app("codex", "signed-in", { obstacle: certain, pendingCodexUpdate: "C:\\Codex" }), "win32").obstacle, undefined);
 });

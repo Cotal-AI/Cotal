@@ -301,8 +301,8 @@ function obstacleOf(app: Declared, signed: boolean | undefined): LaunchObstacle 
   const connector = registry.all().find(ext => ext.kind === "connector" && ext.name === app.name) as Connector | undefined;
   if (!connector?.launchObstacle) return unchecked;
   try {
-    const found = connector.launchObstacle();
-    return typeof found?.reason === "string" ? { reason: found.reason, ...(found.setting === "windows-developer-mode" ? { setting: found.setting } : {}) } : undefined;
+    const found = connector.launchObstacle(), reason = typeof found?.reason === "string" ? found.reason.trim() : "";
+    return found && reason ? { reason, ...(found.setting === "windows-developer-mode" ? { setting: found.setting } : {}) } : undefined;
   } catch { return unchecked; }
 }
 

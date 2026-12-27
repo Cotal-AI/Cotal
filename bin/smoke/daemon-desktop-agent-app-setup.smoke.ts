@@ -130,7 +130,7 @@ try {
   // What the connector says is in the way of its agents here. Only a setting that the app knows makes it certain.
   const said = "A setting is in the way.", standsIn = (apps: unknown) => Object.fromEntries((apps as Array<{ name: string; obstacle?: unknown }>).map(({ name, obstacle }) => [name, obstacle]));
   check(standsIn(rows).fakechat === undefined && standsIn(rows).offchat === undefined, `an app whose connector knows of nothing, or can't say, lists nothing: ${JSON.stringify(standsIn(rows))}`);
-  for (const [given, shown] of [[{ reason: said, setting: "windows-developer-mode" }, { reason: said, setting: "windows-developer-mode" }], [{ reason: said }, { reason: said }], [{ reason: said, setting: "another", url: "https://x.example" }, { reason: said }], [{ setting: "windows-developer-mode" }, undefined]]) {
+  for (const [given, shown] of [[{ reason: said, setting: "windows-developer-mode" }, { reason: said, setting: "windows-developer-mode" }], [{ reason: said }, { reason: said }], [{ reason: said, setting: "another", url: "https://x.example" }, { reason: said }], [{ setting: "windows-developer-mode" }, undefined], [{ reason: " ", setting: "windows-developer-mode" }, undefined]]) {
     env = { ...baseEnvWithService(), CHAT_OBSTACLE: JSON.stringify(given) };
     const obstacle = standsIn(last(await request({ op: "agent-apps" })).result?.apps).fakechat;
     check(JSON.stringify(obstacle) === JSON.stringify(shown), `the list carries what the connector says is in the way (${Object.keys(given!).join(", ")}): ${JSON.stringify(obstacle)}`);

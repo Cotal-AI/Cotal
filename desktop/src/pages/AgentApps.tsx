@@ -86,6 +86,8 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
     }
   };
   const asks = !operation && action?.kind === "replace" && !item.pendingCodexUpdate && replace[name] !== undefined;
+  // The way to the setting gives way to whatever else goes on in the row. The reason then stands with the other lines.
+  const blocked = !operation && !asks && !spaces.length && obstacle?.setting ? obstacle : undefined;
   return (
     <Row name={title} id={`app-${name}`} title={<>{title}{item.maker && <span className="ml-2 font-normal text-muted-foreground">{item.maker}</span>}</>} media={<Logo item={item} />} operation={operation}
       instead={folder && <Button size="sm" onClick={() => void app.apps.openCodexFolder(item)}>Open folder</Button> || undefined}
@@ -94,10 +96,10 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         : spaces.length ? <Ask lead={`Which space should your chats in ${title} use?`} choices={spaces.map(({ space, label }) => ({ value: space, label }))} confirm="Set up chats" harmless onConfirm={chosen => void app.apps.setUpChats(item, chosen)} onCancel={() => app.apps.clear(name)} />
         : failed && older ? <p className="text-muted-foreground break-words">The older Codex is in {older}.</p>
         : run && pages[name] ? <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5"><p className="min-w-0 flex-1 basis-56">Your browser opened its sign-in page.</p><Button size="sm" variant="outline" onClick={() => app.apps.openPage(name)}>Open it again</Button></div>
-        : !operation && obstacle?.setting ? (
+        : blocked ? (
           <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
             <div className="min-w-0 flex-1 basis-56 space-y-1">
-              <p>{obstacle.reason}</p>
+              <p>{blocked.reason}</p>
               <p className="text-muted-foreground">Developer Mode allows more than Cotal needs, and your organization may block this setting. Opening Settings changes nothing.</p>
             </div>
             <Button size="sm" aria-label={`Open Windows Settings: ${title}`} onClick={() => app.apps.openDeveloperSettings()}>Open Windows Settings</Button>
@@ -107,7 +109,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         <Mark tone={TONES[tone]!} className="mt-0.5" />
         <div className="min-w-0">
           {finished && <p className="text-foreground">{finished}</p>}
-          {[text, copy, obstacle?.setting ? undefined : obstacle?.reason, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line} className="break-words">{line}</p>)}
+          {[text, copy, blocked ? undefined : obstacle?.reason, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line} className="break-words">{line}</p>)}
         </div>
       </div>
     </Row>

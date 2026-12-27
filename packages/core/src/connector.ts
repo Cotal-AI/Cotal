@@ -639,9 +639,10 @@ export interface Connector extends Extension {
   /** Return a host-specific refusal without taking action or writing anything. A defined `cwd`
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;
-  /** What on this computer keeps every agent of this type from starting here, whatever the launch asks for, for an app that shows it
-   *  before one is started. It speaks only of this process's own account and environment, and reads without changing anything. No
-   *  answer says only that nothing is known to be in the way. It is no permission, and {@link launchUnavailable} still decides. */
+  /** What on this computer keeps every agent of this type from starting here, whatever the launch asks for. The desktop app shows it
+   *  before one is started. It asks only a connector that declares {@link setup}, once Cotal has set up its connectors. It speaks only of
+   *  this process's own account and environment, and reads without changing anything. No answer says only that nothing is known to be
+   *  in the way. It is no permission, and {@link launchUnavailable} still decides. */
   launchObstacle?(): LaunchObstacle | undefined;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
   /** Whether this launch starts in a mode where the harness asks for nothing, and has no terminal to

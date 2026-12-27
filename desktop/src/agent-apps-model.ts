@@ -99,11 +99,13 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
   // That Cotal can't tell is worth a line only beside that button.
   const chats = chatsState(app), own = chats && chats !== "unknown" ? { note: OWN_CHATS[chats] } : {};
   const more: Pick<AppStatus, "note" | "action"> = app.chats?.setup === true && chats && chats !== "set-up" ? { note: OWN_CHATS[chats], action: { kind: "chats", label: "Set up chats" } } : own;
-  const { obstacle } = app, stands = { ...copy, ...(obstacle ? { obstacle } : {}) };
+  // The one setting the row can lead to is a page of Windows. Anything else is told by its reason alone.
+  const known = platform === "win32" && app.obstacle?.setting === "windows-developer-mode";
+  const obstacle = app.obstacle && !known ? { reason: app.obstacle.reason } : app.obstacle, stands = { ...copy, ...(obstacle ? { obstacle } : {}) };
   switch (app.state) {
     // A sign-in that its agents can't use, or that nobody could check for them, isn't ready.
-    case "signed-in": return { tone: obstacle?.setting ? "warn" : obstacle ? "installed" : "ready", text: `Signed in${version}`, ...stands, ...more };
-    case "installed": return { tone: obstacle?.setting ? "warn" : "installed", text: `${usesUv(app) ? "uv is installed" : "Installed"}${version}`, ...stands, ...more };
+    case "signed-in": return { tone: known ? "warn" : obstacle ? "installed" : "ready", text: `Signed in${version}`, ...stands, ...more };
+    case "installed": return { tone: known ? "warn" : "installed", text: `${usesUv(app) ? "uv is installed" : "Installed"}${version}`, ...stands, ...more };
     case "auth-unknown": return { tone: "warn", text: `Installed${version}. Cotal couldn't check whether you're signed in.`, ...stands, ...own, action: { kind: "check", label: "Check again" } };
     case "signed-out": return { tone: "warn", text: `Installed${version}, not signed in`, ...stands, ...own, action: { kind: "sign-in", label: "Sign in" } };
   }

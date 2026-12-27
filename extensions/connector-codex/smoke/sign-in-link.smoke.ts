@@ -166,7 +166,7 @@ try {
   const tried = thrown(() => symlinkSync(join(signedIn, "auth.json"), join(root, "try"))) as NodeJS.ErrnoException | undefined;
   const denied = process.platform === "win32" && tried?.code === "EPERM";
   check(`the check agrees with this computer, where a link ${tried ? `fails with ${tried.code}` : "works"}`, signInLinkRefusal() === (denied ? REFUSAL : undefined));
-  if (!tried || denied) check("and so does what an app shows", signInLinkObstacle()?.setting === (denied ? "windows-developer-mode" : undefined));
+  if (!tried || denied) check("and so does what an app shows", JSON.stringify(signInLinkObstacle()) === JSON.stringify(denied ? { reason: REFUSAL, setting: "windows-developer-mode" } : undefined));
   const linked = thrown(() => linkSignIn(signedIn, agent));
   if (!tried) check("the agent's folder has a link to the sign-in", !linked && readlinkSync(join(agent, "auth.json")) === join(signedIn, "auth.json") && existsSync(join(agent, "auth.json")));
   else check("the agent's link fails for the same reason", denied ? linked?.message === REFUSAL : !!linked?.message.includes(`own Codex folder: ${tried.code}:`), linked?.message);
