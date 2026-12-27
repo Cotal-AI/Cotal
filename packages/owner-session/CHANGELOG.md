@@ -1,5 +1,14 @@
 # @cotal-ai/owner-session
 
+## 0.239.1
+
+### Patch Changes
+
+- Updated dependencies [5fc407d]
+- Updated dependencies [93c79cb]
+- Updated dependencies [d6cb005]
+  - @cotal-ai/core@0.239.1
+
 ## 0.239.0
 
 ### Patch Changes

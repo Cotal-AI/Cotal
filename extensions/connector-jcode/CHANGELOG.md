@@ -1,5 +1,9 @@
 # @cotal-ai/connector-jcode
 
+## 0.239.1
+
+No changes in this release.
+
 ## 0.239.0
 
 ### Patch Changes

@@ -1,5 +1,33 @@
 # cotal-ai
 
+## 0.239.1
+
+### Patch Changes
+
+- bb6a620: Cancel while a space is connecting works at once. A space that this turned on in your account goes off again if its agent host hasn't been started yet. Otherwise it stays on, and its row says so.
+- 5fc407d: Members with limited channel grants can start the standard agent with their own channel permissions. The agent joins no channels at startup. Cotal updates untouched copies of the old standard persona when it can write them, and keeps edited files as written. Hosted foreground launches use the host's returned permissions. If a Manager's grant check fails, the launch tells you when to sign in again or how to retry. `cotal persona show` describes starter-based access, and `cotal spawn --dry-run` checks explicit read overrides.
+- 24e3da3: A space connects again after Cotal's first setup failed or was cut short. On Windows, one failed npm run, or a stop while npm was running, kept every space from connecting until a file was deleted by hand. On every system, a first setup that was cut off, for example by a power cut, waited for `cotal ext seed --repair`. The next try now goes on by itself, unless Cotal was updated in between.
+- 235ef30: The desktop app lists your spaces by itself after you sign in from a terminal, and when the connection is back. Before, it said that your spaces could not be read until you chose **Refresh**.
+- Updated dependencies [5fc407d]
+- Updated dependencies [14dcc95]
+- Updated dependencies [24e3da3]
+- Updated dependencies [93c79cb]
+- Updated dependencies [7a3131e]
+- Updated dependencies [b608a24]
+- Updated dependencies [d6cb005]
+- Updated dependencies [c51b53d]
+  - @cotal-ai/auth@0.239.1
+  - @cotal-ai/cli@0.239.1
+  - @cotal-ai/core@0.239.1
+  - @cotal-ai/manager@0.239.1
+  - @cotal-ai/workspace@0.239.1
+  - @cotal-ai/connector-core@0.239.1
+  - @cotal-ai/seat@0.239.1
+  - @cotal-ai/delivery@0.239.1
+  - @cotal-ai/registry@0.239.1
+  - @cotal-ai/runtime@0.239.1
+  - @cotal-ai/owner-session@0.239.1
+
 ## 0.239.0
 
 ### Minor Changes
