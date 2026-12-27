@@ -396,20 +396,25 @@ async function checkSeedWithoutRegistry(
 
 /** Where npm puts the package of a built-in depends on what else is installed. */
 function checkMissingOptional(root: string, check: (name: string, value: boolean) => void): void {
-  const prefix = join(root, "optional-places"), builtIn = join(prefix, "node_modules", "@cotal-ai", "built-in");
+  const outside = join(root, "optional-places"), prefix = join(outside, "extensions"), pkg = "@cotal-ai/built-in";
   const put = (folder: string, name: string, version: string) => {
     mkdirSync(join(folder, "node_modules", "short-name"), { recursive: true });
     writeFileSync(join(folder, "node_modules", "short-name", "package.json"), JSON.stringify({ name, version }));
   };
-  const missing = (wanted: unknown) => missingOptional({ optionalDependencies: { "short-name": wanted as string } }, builtIn).join();
+  const missing = (wanted: unknown) => missingOptional({ optionalDependencies: { "short-name": wanted as string } }, prefix, pkg).join();
   const none = missing("npm:@maker/package@1.2.3");
+  put(outside, "@maker/package", "1.2.3");
+  check("a copy above the folder that Cotal installs into doesn't count, also with the right name and version", missing("npm:@maker/package@1.2.3") === "@maker/package@1.2.3");
   put(prefix, "@maker/package", "9.0.0");
   const newer = missing("npm:@maker/package@1.2.3");
   put(prefix, "other-package", "1.2.3");
   const other = missing("npm:@maker/package@1.2.3");
-  put(builtIn, "@maker/package", "1.2.3");
-  check("a package that a built-in can do without counts where Node finds it for that built-in, under its own name and in its own version",
-    [none, newer, other].every((spec) => spec === "@maker/package@1.2.3") && missing("npm:@maker/package@1.2.3") === "" && missing(123) === "short-name@123");
+  put(join(prefix, "node_modules", pkg), "@maker/package", "1.2.3");
+  const own = missing("npm:@maker/package@1.2.3");
+  rmSync(join(prefix, "node_modules", pkg), { recursive: true });
+  put(prefix, "@maker/package", "1.2.3");
+  check("a package that a built-in can do without counts in its own folder and beside it, under its own name and in its own version",
+    [none, newer, other].every((spec) => spec === "@maker/package@1.2.3") && own === "" && missing("npm:@maker/package@1.2.3") === "" && missing(123) === "short-name@123");
 }
 
 function recordNpmSpawns(dir: string): { record: string; env: NodeJS.ProcessEnv } {
@@ -723,7 +728,7 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 67 : 61, "all expected copy/rollback checks ran");
+  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 68 : 62, "all expected copy/rollback checks ran");
   console.log(`ext-install-copies smoke: ${passed} passed, ${failed} failed`);
   emitSentinel({ passed, failed });
   process.exit(failed ? 1 : 0);

@@ -437,7 +437,7 @@ const REGISTRY_LOOK_MS = 15_000;
 
 /** The packages that these built-ins can do without and that `prefix` doesn't hold. */
 function leftOut(prefix: string, requests: readonly ExtensionInstallRequest[]): { pkg: string; missing: string }[] {
-  return requests.flatMap(({ pkg, spec }) => missingOptional(manifestIn(spec), join(prefix, "node_modules", pkg)).map((missing) => ({ pkg, missing })));
+  return requests.flatMap(({ pkg, spec }) => missingOptional(manifestIn(spec), prefix, pkg).map((missing) => ({ pkg, missing })));
 }
 
 /** The built-ins come with this program, and need a registry only for a package that they can do without. One that never answers holds npm up

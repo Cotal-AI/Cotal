@@ -1196,7 +1196,7 @@ function installState(name: string): "absent" | "torn" | "incomplete" | "intact"
   }
   if (!installed) return "absent";
   if (!entryPresent(pkg, installed)) return "torn";
-  return missingOptional(installed, extensionPackageDir(pkg)).length ? "incomplete" : "intact";
+  return missingOptional(installed, extensionsDir(), pkg).length ? "incomplete" : "intact";
 }
 
 function installedEntry(name: string): InstalledExtension | undefined {

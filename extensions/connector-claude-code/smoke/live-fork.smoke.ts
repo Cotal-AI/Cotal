@@ -13,7 +13,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { LOCAL_FORK_SNAPSHOT_MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
@@ -21,7 +21,7 @@ import { claudeForkSource, type ClaudeTurnState } from "../src/fork-source.js";
 import { retainClaudePickerFork } from "../src/retained-picker-fork.js";
 import { captureClaudeSavedSessionFork } from "../src/saved-session-fork.js";
 import { claudeLocalStore } from "../src/saved-session-record.js";
-import { assertForkPackage } from "../src/session-package.js";
+import { assertForkPackage, hasSessionPackage } from "../src/session-package.js";
 
 if (process.platform !== "linux") skipSuite("Claude Code live forks are offered on Linux only");
 const { check, finish } = createSuite();
@@ -110,10 +110,22 @@ try {
   const missing = fork();
   check("a fork without the package that reads Claude's sessions names it and the repair, and starts nothing",
     /package that Cotal could not get from the npm registry.*`cotal ext seed --repair`/.test(missing) && !existsSync(started), missing);
-  mkdirSync(join(alone, "node_modules", "claude-agent-sdk-files"), { recursive: true });
-  writeFileSync(join(alone, "node_modules", "claude-agent-sdk-files", "package.json"), JSON.stringify({ name: "claude-agent-sdk-files", version: "0.0.1", exports: "./index.mjs" }));
+  const put = (folder: string) => {
+    mkdirSync(join(folder, "node_modules", "claude-agent-sdk-files"), { recursive: true });
+    writeFileSync(join(folder, "node_modules", "claude-agent-sdk-files", "package.json"), JSON.stringify({ name: "claude-agent-sdk-files", version: "0.0.1", exports: "./index.mjs" }));
+  };
+  put(dir);
+  const outside = fork();
+  check("a copy in a folder above the connector doesn't count, and the reader isn't started for it", outside === missing && !existsSync(started), outside);
+  put(alone);
   const broken = fork();
   check("with the package in place the reader is started", existsSync(started) && /could not retain/.test(broken), broken);
+  const beside = join(dir, "installed", "node_modules", "@cotal-ai", "connector", "dist", "reader.mjs");
+  mkdirSync(dirname(beside), { recursive: true });
+  writeFileSync(beside, "");
+  const without = hasSessionPackage(beside);
+  put(join(dir, "installed"));
+  check("a copy beside the installed connector counts", !without && hasSessionPackage(beside));
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
