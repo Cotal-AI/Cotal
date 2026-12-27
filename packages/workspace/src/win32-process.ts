@@ -118,7 +118,8 @@ export function windowsAccountPath(): { machine?: string; user?: string } {
  * The callback must close over no values and return JSON data. */
 export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
   if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
-  const script = `const binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
+  // A bundler that keeps the names of functions wraps those inside this one in calls of `__name`.
+  const script = `const __name = (value) => value, binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
   const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], {
     timeout: helperMs, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   });
@@ -137,7 +138,7 @@ const WINDOWS_TREE_CAPTURES = 3;
  *  name. With no `token`, the root's token is read here, which is safe only while the caller holds the root as a child it has not
  *  reaped. A capture that fails, as when a member exits or is born during it, is tried again up to `tries` times; one that still fails
  *  ends nothing. True only when every captured member exited within `deadlineMs`. It runs in a self-update helper through its source
- *  text, so it closes over nothing; that text must come from tsc output, since a loader that adds name helpers would break it. */
+ *  text, so it closes over nothing. */
 export function endProcessTreeWith(binding: Pick<Win32ProcessBinding, "creationToken" | "processTree">, [pid, token, deadlineMs, tries]: [number, string | null, number, number]): boolean {
   const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   const root = token ?? binding.creationToken(pid);

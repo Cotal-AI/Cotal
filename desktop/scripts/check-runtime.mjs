@@ -146,6 +146,18 @@ function checkWrittenLauncher() {
   console.log('PASS the launcher script that Cotal writes starts its program and removes its folder');
 }
 
+// While Cotal updates itself, a helper ends a program that hangs. It gets the function for that as text.
+function checkEndedByHelper() {
+  if (process.platform !== 'win32') return;
+  const workspace = pathToFileURL(join(relocated, 'node_modules/@cotal-ai/workspace/dist/index.js')).href;
+  const script = `import { spawn } from 'node:child_process'; import { once } from 'node:events'; import { endWindowsProcessTree, withWindowsUpdateIdentity } from ${JSON.stringify(workspace)};
+    const child = spawn(process.execPath, ['--eval', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true }); await once(child, 'spawn');
+    const ended = withWindowsUpdateIdentity(() => endWindowsProcessTree(child)); if (!ended) child.kill(); console.log(ended);`;
+  const ran = spawnSync(node, ['--input-type=module', '--eval', script], { cwd: scratch, env, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(ran.stdout.trim(), 'true', ran.stderr);
+  console.log('PASS the helper of a running update ends a program that hangs');
+}
+
 // Every request of the app's window starts Node, and most of that time went into reading one file for each module.
 function checkLoadedFiles(cli) {
   const counter = join(scratch, 'count-files.mjs'), list = join(scratch, 'loaded-files.txt');
@@ -202,6 +214,7 @@ try {
   checkCrashNames();
   checkSetupModules();
   checkWrittenLauncher();
+  checkEndedByHelper();
   if (process.platform === 'win32') {
     // The app passes Tauri's resource path, which carries the extended-length prefix.
     const extended = spawnSync(node, [`\\\\?\\${realpathSync.native(cli)}`, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30000 });
