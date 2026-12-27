@@ -2,7 +2,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
@@ -623,9 +623,10 @@ export class SeatStart {
       return { ok: false, error: opts.resolved ? `launch agent: ${rejectionText(e)}` : `persona ${where}: ${rejectionText(e)}` };
     }
     // A persona that names no capabilities gets its spawner's file permission. A list it does name, `[]`
-    // included, stands as it is.
+    // included, stands as it is, and a manifest is its own authority.
+    const filesByDefault = !opts.resolved && capabilities === undefined;
     try {
-      capabilities ??= await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode);
+      if (filesByDefault) capabilities = await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode);
     } catch (e) {
       return { ok: false, code: "unavailable", outcome: "not-executed", error: `spawn: the spawner's grant could not be read: ${rejectionText(e)}` };
     }
@@ -995,7 +996,7 @@ export class SeatStart {
           allowSubscribe,
           allowPublish,
           role,
-          capabilities,
+          capabilities, filesByDefault,
           label: configPath === undefined ? ref : agentEnrollmentLabel(this.config.workspaceRoot, configPath, name),
           lifecycleUid,
           enrollmentCaller: authenticatedCaller ? { owner: authenticatedCaller.owner, actor: authenticatedCaller.actor } : undefined,
@@ -1023,6 +1024,7 @@ export class SeatStart {
         userLaunch = prep.launch;
         userOwner = prep.owner;
         enrolled = prep.enrolled;
+        if (filesByDefault && enrolled) capabilities = enrolled.capabilities;
         provisioned = { id: principalKey(prep.owner, name).key, name, lifecycleUid, userOwner: prep.owner, ...(opts.delegatedIntent ? { delegated: true as const } : {}), secretPaths: prep.files, ...(custody ? { runtime: custody } : {}) };
         if (hostedEnrollment) {
           try {
@@ -1189,8 +1191,10 @@ export class SeatStart {
           throw new Error(`lifecycle ${lifecycleUid} was already handed to runtime "${runtime.kind}"; a lifecycle is handed off at most once`);
         this.delegatedLaunched.add(lifecycleUid);
         const holder = await retainConnectorSeat(this.managerInstanceId, name);
+        // The child offers its tools from the text it gets, so the text carries the list that was granted.
+        const personaText = readFileSync(configPath, "utf8");
         handle = await runtime.spawnDelegated(
-          { agent, persona: readFileSync(configPath, "utf8"), managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
+          { agent, persona: capabilities ? withCapabilities(personaText, configPath, capabilities) : personaText, managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
           handoff,
         );
         watchConnectorHolder(handle, holder);

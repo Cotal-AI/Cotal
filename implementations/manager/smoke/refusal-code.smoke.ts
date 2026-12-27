@@ -135,7 +135,7 @@ try {
   await import("@cotal-ai/auth"); // register the real provider used by enrollUserAgent
   const hostState = manager as unknown as {
     userMode: boolean;
-    config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(): Promise<never> } | undefined };
+    config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(request: { target: { capabilities?: string[]; tokenHash: string }; requestId?: string }): Promise<never> } | undefined };
     userProvision: { delegatedMeshRecord(): unknown };
   };
   const savedMode = hostState.userMode;
@@ -204,6 +204,26 @@ try {
         });
       }
     }
+
+    await cell("a default file permission lost after an unanswered enrollment: the refusal says so, and the same start goes on with less", async () => {
+      const name = freshEnrollmentPersona(), seen: { capabilities: string[] | undefined; tokenHash: string; requestId?: string }[] = [];
+      const host = hostState.config.remoteAuthority, answers = [new Error("no answer"), new EpEnvelopeError("permission-denied", "scope [artifacts] beyond [spawn]", undefined, "not-executed")];
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { capabilities?: string[]; tokenHash: string }; requestId?: string }) => {
+        seen.push({ capabilities: request.target.capabilities, tokenHash: request.target.tokenHash, requestId: request.requestId });
+        throw answers[Math.min(seen.length, answers.length) - 1]!;
+      } };
+      try {
+        const asks = (callerCapabilities?: string[]) => manager.startAgent({ name, agent: "refusal-code", events: false, ...(callerCapabilities ? { callerCapabilities } : {}) });
+        const unanswered = await asks(["artifacts"]), refused = await asks(["artifacts"]);
+        await asks(["artifacts-read"]);
+        await asks();
+        assert.equal(unanswered.code, undefined);
+        assert.equal(refused.code, "permission-denied");
+        assert.match(refused.error ?? "", /is held by this manager's earlier enrollment/);
+        assert.deepEqual(seen.map((s) => s.capabilities), [["artifacts"], ["artifacts"], ["artifacts-read"], undefined]);
+        assert.equal(new Set(seen.map((s) => `${s.tokenHash} ${s.requestId}`)).size, 1);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
 
     // On another computer the seat starts through `cotal spawn`, which names no managed folder and asks
     // nobody about Full access. So one without a terminal can't start there, and one that opens in a

@@ -384,6 +384,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // `actual`, not silently address the wrong peer later (the tool result is the only channel).
           const lead = actual !== name ? `"${name}" was taken — spawning ${who} instead` : `Spawning ${who}`;
           const pin = d?.model ? ` recorded model ${JSON.stringify(d.model)}` : "";
+          const files = reply.fileNotice === undefined ? "" : ` ${reply.fileNotice}`;
           const partial = d && spawnPinAudit(lead, actual, d, d.executor?.lifecycleUid ?? reply.instanceId, pending, canInvoke);
           if (partial) return partial;
           if (pending) {
@@ -399,7 +400,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // The manager's word that nothing wakes the seat while idle: a DM to it waits for a turn
           // somebody else starts, so the spawner must not hand it work and go idle waiting.
           const wake = d?.startupNotice ? ` It joined, but ${d.startupNotice}. A message to it waits until someone starts its next turn.` : "";
-          return ok(spawnResult({ requested: name, started: who, renamed: actual !== name, agent: d?.agent, mode, model: d?.model, join, waitingFor: d?.waitingFor, once: d?.once !== undefined }) + task + wake);
+          return ok(spawnResult({ requested: name, started: who, renamed: actual !== name, agent: d?.agent, mode, model: d?.model, join, waitingFor: d?.waitingFor, once: d?.once !== undefined }) + task + wake + files);
         } catch (e) {
           return controlFailure(`Couldn't spawn ${name}`, e);
         }

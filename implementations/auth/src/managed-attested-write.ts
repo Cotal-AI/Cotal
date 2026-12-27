@@ -11,7 +11,7 @@
  * carries the durable state as the function knows it, which is not the same as what the caller was told.
  */
 import {
-  EpEnvelopeError, assertLifecycleToken, patternInAllow, resolveReadAcl,
+  EpEnvelopeError, assertLifecycleToken, capabilityWithin, patternInAllow, resolveReadAcl,
   type EpErrorCode, type RemoteManagedAgentEnrollmentRequest,
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
@@ -166,7 +166,7 @@ function within(allow: readonly string[], proposed: readonly string[], enabled: 
 function finalGrant(base: Omit<FinalGrant, "subscribe">, subscribe: string[], narrower: Narrower | undefined, enabled: boolean, refuse: (why: string) => never): FinalGrant {
   const n = narrower ?? {};
   const scope = n.capabilities ?? base.scope;
-  if (!scope.every(token => base.scope.includes(token))) refuse("the narrowing names a capability the request did not ask for");
+  if (!scope.every(token => capabilityWithin(base.scope, token))) refuse("the narrowing names a capability the request did not ask for");
   const allowSubscribe = n.allowSubscribe ?? base.allowSubscribe;
   if (!within(base.allowSubscribe, allowSubscribe, enabled)) refuse("the narrowing names a read channel the request did not ask for");
   const allowPublish = n.allowPublish ?? base.allowPublish;

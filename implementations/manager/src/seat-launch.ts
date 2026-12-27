@@ -27,18 +27,15 @@ import type { ManagerStartState } from "./manager-start-state.js";
  *  fit it, and is refused at admission when it cannot. */
 const TURN_NOTE_MAX = 65536;
 
+const LISTS = ["subscribe", "allowSubscribe", "allowPublish", "capabilities", "callerCapabilities", "shareTools"] as const;
+
 /** The caller keeps the arrays it passed, so a launch form is admitted with its own copies: a later
- *  write to the caller's array cannot change what the manager grants, shares or preserves. */
-export function ownLists<T extends { subscribe?: readonly string[]; allowSubscribe?: readonly string[]; allowPublish?: readonly string[]; capabilities?: readonly string[]; callerCapabilities?: readonly string[]; shareTools?: readonly string[] }>(form: T): T {
-  return {
-    ...form,
-    ...(form.subscribe && { subscribe: [...form.subscribe] }),
-    ...(form.allowSubscribe && { allowSubscribe: [...form.allowSubscribe] }),
-    ...(form.allowPublish && { allowPublish: [...form.allowPublish] }),
-    ...(form.capabilities && { capabilities: [...form.capabilities] }),
-    ...(form.callerCapabilities && { callerCapabilities: [...form.callerCapabilities] }),
-    ...(form.shareTools && { shareTools: [...form.shareTools] }),
-  };
+ *  write to the caller's array cannot change what the manager grants, shares or preserves. A value that
+ *  is no array is left as it is, and refused where it is read. */
+export function ownLists<T extends { [K in (typeof LISTS)[number]]?: readonly string[] }>(form: T): T {
+  const own: { [K in (typeof LISTS)[number]]?: readonly string[] } = { ...form };
+  for (const list of LISTS) if (Array.isArray(own[list])) own[list] = [...own[list]];
+  return own as T;
 }
 
 /** The inline record is admitted the same way, one level deeper: the record itself, its lists, and

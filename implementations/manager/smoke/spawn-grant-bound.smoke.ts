@@ -309,6 +309,10 @@ try {
     passed.length = 0;
     const kept = holds(await admitted);
     check("the report counts as it was passed, whatever its caller writes into the array afterwards", sendsToo(kept), kept);
+    for (const callerCapabilities of [123, "artifacts"]) {
+      const malformed = await spawnAs(sender, "helper", { callerCapabilities });
+      check(`a report that is no list, ${JSON.stringify(callerCapabilities)}, starts nothing`, !malformed.ok && malformed.code === "unavailable" && malformed.outcome === "not-executed", malformed);
+    }
     const channelless = holds(await spawnAs(sender, "helper", own));
     check("so does a helper without a channel", sendsToo(channelless), channelless);
     const scoped = holds(await spawnAs(sender, "helper", { ...own, callerAcl: { allowSubscribe: ["review"], allowPublish: [] } }));

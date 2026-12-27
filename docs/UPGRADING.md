@@ -4,6 +4,8 @@
 
 After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.
 To start a helper without it, write `capabilities: []` in its persona. A persona that lists capabilities gets the same as before.
+Earlier releases did not keep an empty list when `cotal_persona` or `save: true` wrote the file, so such a persona has no list on disk. Write `capabilities: []` in it again to keep its helpers without files.
+Where a mesh refuses to hand the permission on, `cotal_spawn` says so in its answer.
 Agents that already run keep what they have. With an older Manager or an older connector the helper gets no file permission, and the start still works.
 
 ## The default persona's channel access

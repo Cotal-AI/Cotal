@@ -56,6 +56,12 @@ export function capabilityWithin(parentScope: readonly string[], token: string):
     (token === "artifacts-read" && parentScope.includes("artifacts"));
 }
 
+/** Whether a refused delegation names the file permission. The ledger writes this text, and it is all that reaches
+ *  the spawner: a host in between passes the text on and no detail. */
+export function refusesFilePermission(refusal: string | undefined): boolean {
+  return /\bscope \[[^\]]*\bartifacts\b[^\]]*\] beyond \[/.test(refusal ?? "");
+}
+
 type MintExtra = Parameters<typeof permissionsFor>[3];
 
 /** Each part of a grant, with the mint options that project it alone. `project` is absent for a

@@ -28,6 +28,7 @@ import {
   mintLifecycleUid,
   newIdentity,
   principalKey,
+  refusesFilePermission,
   registry,
   runDriverCaller,
   setupSpaceStreams,
@@ -220,6 +221,11 @@ try {
     const shape = async (p: unknown, extra: Record<string, unknown> = {}) => spawnAs(undefined, "shape", { persona: p, ...extra });
     check("a persona that is not an object is refused", refused(await shape("be helpful"), /persona: expected an object/));
     check("an unknown key in the persona is refused by name", refused(await shape({ prompt: "x", owner: "someone" }), /persona: unknown key owner/));
+    for (const value of [123, "artifacts"]) {
+      const r = await shape({ prompt: "x", callerCapabilities: value });
+      check(`so is the spawner's report in a persona, also as ${JSON.stringify(value)}`, refused(r, /persona: unknown key callerCapabilities/) && r.code === "bad-request", r);
+      for (const list of ["subscribe", "allowSubscribe", "allowPublish", "capabilities"]) check(`a persona's ${list} that is ${JSON.stringify(value)} is refused by name`, refused(await shape({ prompt: "x", [list]: value }), new RegExp(list)));
+    }
     check("a persona without a prompt is refused", refused(await shape({ role: "r" }), /persona\.prompt: required/));
     check("a blank prompt is refused", refused(await shape({ prompt: "   " }), /persona\.prompt: expected a non-blank string/));
     check("a channel list item that is not a string is refused", refused(await shape({ prompt: "x", allowSubscribe: ["review", 7] }), /persona\.allowSubscribe: expected an array of strings/));
@@ -789,7 +795,7 @@ try {
   {
     // The ledger is the bound on a user-auth mesh, and it runs inside the grant: the real provider,
     // with the spawner's row reading review only and the record asking for general.
-    const { ensureCalloutAuth, findActorUnified, grantActor, saveServiceKeys } = await import("@cotal-ai/auth");
+    const { ensureCalloutAuth, findActorUnified, grantActor, grantManagedActor, newActorToken, saveServiceKeys } = await import("@cotal-ai/auth");
     const root = join(scratch, "user");
     mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
     const U = managerAt(root, { auth: true });
@@ -915,6 +921,14 @@ try {
     const local = { all: await asks("files_all", report), open: await asks("files_open", report), none: await asks("files_none", report), admin: await asks("files_admin", report), stranger: await asks("files_unknown", report), silent: await asks("files_all", undefined), narrower: await asks("files_all", open) };
     check("on a signed-in mesh the spawner's ledger row decides: it hands on what it reports and holds, only opening where it holds only that, and without the right or without a row nothing",
       local.all === all && local.admin === all && local.open === read && local.narrower === read && [local.none, local.stranger, local.silent].every((r) => r === undefined), local);
+    // A host answers with the ledger's own words, and the connector asks for less only when they name the file permission.
+    const ledgerSays = (actor: string, scope: string[], allowSubscribe: string[]) => {
+      try { grantManagedActor(ledger, { owner, actor: "files_child", parent: principalKey(owner, actor).key, scope, allowSubscribe, allowPublish: [], lifecycleUid: mintLifecycleUid(), tokenHash: newActorToken().tokenHash, custody: { kind: "foreground" } }); return "granted"; }
+      catch (e) { return (e as Error).message; }
+    };
+    const words = { sending: ledgerSays("files_open", ["spawn", "artifacts"], ["review"]), opening: ledgerSays("files_none", ["artifacts-read"], ["review"]), channel: ledgerSays("files_open", ["artifacts-read"], ["other"]), other: ledgerSays("files_all", ["admin"], ["review"]) };
+    check("the ledger's refusal of a file permission is told apart from every other one", refusesFilePermission(words.sending) && refusesFilePermission(words.opening) &&
+      [words.channel, words.other].every((w) => /delegation only narrows/.test(w) && !refusesFilePermission(w)), words);
     (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = {};
     const remote = { reported: await asks("files_unknown", report), silent: await asks("files_unknown", ["spawn"]) };
     (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;

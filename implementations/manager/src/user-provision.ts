@@ -44,6 +44,8 @@ export interface ProvisionUserAgentOpts {
   allowPublish?: string[];
   role?: string;
   capabilities?: string[];
+  /** The persona names no capabilities, so a file permission among them is its spawner's by default. */
+  filesByDefault?: boolean;
   label: string;
   /** The incarnation's lifecycle UID: recorded on the ledger row (the callout mints the agent's
    *  lifecycle-keyed grants from it) AND used for the provisioned durables/ACL row, so the
@@ -67,7 +69,8 @@ export interface ProvisionedUserAgent {
   lifecycleUid: string;
   files: { actorToken: string; sentinelCreds: string; health: string };
   launch: UserAuthLaunch;
-  enrolled?: { material: ManagedEnrollment; actorToken: string };
+  /** The capabilities the hosted arm enrolled. After an unanswered attempt they can be less than the launch asked. */
+  enrolled?: { material: ManagedEnrollment; actorToken: string; capabilities?: string[] };
 }
 
 /** A user-mode provisioning refusal. `refused` is the host's code when the host refused the
@@ -289,7 +292,7 @@ export class UserProvision {
     if (!opts.delegatedIntent) {
       try {
         pending = await pendingEnrollment({ store: secrets, space: this.config.space,
-          instanceId: this.managerInstanceId, actor: name, input,
+          instanceId: this.managerInstanceId, actor: name, input, filesByDefault: opts.filesByDefault,
           authority: { target: input.target, owner: this.remoteAuthority!.owner,
             managerLifecycleUid: this.remoteAuthority!.lifecycleUid, specOwner: opts.specOwner, spawner: opts.spawner,
             caller: opts.enrollmentCaller, runId: opts.spawnRequest?.runId } });
@@ -311,6 +314,8 @@ export class UserProvision {
       await secrets.put(agentSecretKeyForFile(staged.actorToken, this.config.space), actorToken);
       await materializeSecretToFile(secrets, agentSecretKeyForFile(staged.actorToken, this.config.space), staged.actorToken);
       const saved = pending?.record.input ?? input;
+      if (opts.filesByDefault) input.target = { ...input.target, capabilities: saved.target.capabilities };
+      if (input.target.capabilities === undefined) delete input.target.capabilities;
       if (canonicalJson(unlabelled(saved.target)) !== canonicalJson(unlabelled(input.target)))
         throw new Error(`pending enrollment for "${name}" names different target authority`);
       sent = true;
@@ -356,7 +361,7 @@ export class UserProvision {
         lifecycleUid: material.lifecycleUid,
         files,
         launch: { owner: material.owner, actor: name, sentinelCredsPath: files.sentinelCreds, bearerCmd },
-        enrolled: { material, actorToken },
+        enrolled: { material, actorToken, ...(saved.target.capabilities ? { capabilities: saved.target.capabilities } : {}) },
       };
     } catch (e) {
       // Remove launch-file materializations, but retain the pending token and request when the
@@ -377,7 +382,9 @@ export class UserProvision {
       const retained = pending && !discard;
       const leftover = unshredded.length ? `; cleanup failed: ${describeCleanupFailures(unshredded)}` : "";
       const remedy = retained ? `; the name "${name}" is held by this manager's earlier enrollment. Retry this persona with the same caller to replay it. Once it launches, stop it before changing its authority` : "";
-      const refusal = !retained && material === undefined && !unshredded.length ? rejected : undefined;
+      // Where the file permission was a default, the spawner may ask again for less, and the kept enrollment goes on
+      // with that. So it is told that this request was refused, also while the name is held.
+      const refusal = (!retained || opts.filesByDefault) && material === undefined && !unshredded.length ? rejected : undefined;
       return {
         error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}${remedy}`,
         ...(refusal?.outcome === "not-executed" ? { refused: refusal.code, ...(refusal.details ? { details: refusal.details } : {}) } : {}),

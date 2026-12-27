@@ -9589,6 +9589,8 @@ for them. `artifacts` adds the rows of all ten commands. `artifacts-read` adds t
 carries any of them. On an agent's direct `spawn` request, a manager adds the caller's own token,
 `artifacts` or `artifacts-read`, when the persona omits `capabilities`, the caller reports that token,
 and the authority that bounds the spawn permits that delegation independently of the report (§13.15).
+Where a remote host is that authority, it decides the whole spawn: one that asks for a token the caller no
+longer holds is refused (`permission-denied`, `not-executed`), and the caller may ask again with less.
 An explicit list, an empty one included, stands unchanged. No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
 Neither token decides which files its holder can open: the server checks each fetch against what the

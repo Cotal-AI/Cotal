@@ -27,7 +27,7 @@
  */
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from "yaml";
 import type { EndpointKind } from "./types.js";
 import { assertValidName } from "./resolve.js";
 import { createPrivateRecord, writePrivateRecord } from "./secret-fs.js";
@@ -452,6 +452,18 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   if (opts.createOnly) createPrivateRecord(path, text);
   else writePrivateRecord(path, text);
+}
+
+/** An agent file's text with `capabilities` as its list, for a launch that resolved the list itself and hands the
+ *  text on. The other fields and the body stay, and a text that already names this list comes back unchanged. */
+export function withCapabilities(src: string, path: string, capabilities: readonly string[]): string {
+  const m = AGENT_FILE_FENCE.exec(src.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"));
+  if (!m) throw new Error(`agent file ${path}: missing "---" frontmatter block`);
+  const frontmatter = parseDocument(m[1] ?? "");
+  const named = (frontmatter.toJS() as { capabilities?: unknown } | null)?.capabilities;
+  if (JSON.stringify(named) === JSON.stringify(capabilities)) return src;
+  frontmatter.set("capabilities", [...capabilities]);
+  return `---\n${frontmatter.toString({ lineWidth: 0 }).trimEnd()}\n---\n${m[2]}`;
 }
 
 /** An inline persona (SPEC 13.7): the helper's definition, carried on the spawn instead of read

@@ -1011,7 +1011,12 @@ function doorCells(r: Rig): Cell[] {
       const s = await r.start(r.parent(), { target: { eventPayloads: undefined } }), uid = mintLifecycleUid();
       const res = await r.write(s.request, { lifecycleUid: uid, narrower: { allowPublish: ["general"] } }, { eventPayloadsWithheld: true });
       const row = findManagedActor(r.dir, r.owner, s.actor);
-      await inner("D3f", 4, [
+      const files = (capability: string) => r.start(r.parent({ scope: [...PARENT_SCOPE, "artifacts"] }), { target: { capabilities: [capability], role: undefined } });
+      const sending = await files("artifacts"), opened = await r.write(sending.request, { lifecycleUid: mintLifecycleUid(), narrower: { capabilities: ["artifacts-read"] } });
+      const opening = await files("artifacts-read"), openingUid = mintLifecycleUid();
+      await inner("D3f", 6, [
+        ["a request to send files is narrowed to opening them", () => must(same(opened.final.scope, ["artifacts-read"]) && same(findManagedActor(r.dir, r.owner, sending.actor)?.scope, ["artifacts-read"]), JSON.stringify(opened.final))],
+        ["a request to open files is not widened to sending them", async () => { await refuses(() => r.write(opening.request, { lifecycleUid: openingUid, narrower: { capabilities: ["artifacts"] } })); await untouched(r, opening, openingUid); }],
         ["the row carries the narrowed post list", () => must(row !== undefined && same(row.allowPublish, ["general"]), JSON.stringify(row?.allowPublish))],
         ["the final grant carries the narrowed post list and the row's read list", () => must(same(res.final.allowPublish, ["general"]) && same(res.final.allowSubscribe, row?.allowSubscribe), JSON.stringify(res.final))],
         ["the edge's ceiling is the narrowed row", () => must(row?.originalDelegation !== undefined && same(row.originalDelegation.ceiling, { scope: row.scope, allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish, role: row.role }), JSON.stringify(row?.originalDelegation?.ceiling))],
