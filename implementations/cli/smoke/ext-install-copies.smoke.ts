@@ -8,9 +8,9 @@ import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { resolveOnPath, SEEDED_EXTENSIONS } from "@cotal-ai/workspace";
@@ -37,19 +37,11 @@ function buildOfflineFixtureTarballs(repo: string, root: string, realNpm: string
       // npm asks for an aliased dependency (`npm:<package>@<version>`) under the package's own name.
       const depName = /^npm:(.+)@[^@]+$/.exec(range)?.[1] ?? localName;
       if (depName.startsWith("@cotal-ai/") || out.has(depName)) continue;
-      let src: string, depVer: string;
-      if (depName === "yaml" || depName === "semver") {
-        // Hermes imports named YAML functions and Jcode checks its Node range at registration.
-        const manifest = createRequire(join(repo, srcDir, "package.json")).resolve(`${depName}/package.json`);
-        src = dirname(manifest);
-        depVer = JSON.parse(readFileSync(manifest, "utf8")).version;
-      } else {
-        depVer = range.match(/\d+\.\d+\.\d+/)?.[0] ?? "1.0.0";
-        src = join(tarDir, "src", depName.replace(/[^a-z0-9.-]/gi, "_"));
-        mkdirSync(src, { recursive: true });
-        writeFileSync(join(src, "package.json"), JSON.stringify({ name: depName, version: depVer, type: "module", main: "index.js" }));
-        writeFileSync(join(src, "index.js"), "export default {};\n");
-      }
+      const depVer = range.match(/\d+\.\d+\.\d+/)?.[0] ?? "1.0.0";
+      const src = join(tarDir, "src", depName.replace(/[^a-z0-9.-]/gi, "_"));
+      mkdirSync(src, { recursive: true });
+      writeFileSync(join(src, "package.json"), JSON.stringify({ name: depName, version: depVer, type: "module", main: "index.js" }));
+      writeFileSync(join(src, "index.js"), "export default {};\n");
       const packed = spawnSync(realNpm, ["pack", "--ignore-scripts", "--offline", "--silent", "--pack-destination", tarDir, src], {
         cwd: tarDir,
         env: { ...baseEnv, npm_config_cache: join(tarDir, "pack-cache"), npm_config_update_notifier: "false" },
@@ -316,8 +308,60 @@ async function checkPackageLockOverride(
       { staleFirst, staleSecond });
 
     assert.deepEqual(unexpectedRequests, []);
+    await checkSeedWithoutRegistry(registryUrl, version, makeIsolated, queryExtRoot, builtInPkgs, checkWithDiag);
   } finally {
     await new Promise<void>((resolveClose, reject) => server.close(err => err ? reject(err) : resolveClose()));
+  }
+}
+
+/** The built-ins come with the program, so a computer that can't reach a registry gets all of them. Only the package that reads Claude's saved
+ *  chats is left out, and a repair gets it later. */
+async function checkSeedWithoutRegistry(
+  reachable: string,
+  version: string,
+  makeIsolated: (dir: string) => { dir: string; env: NodeJS.ProcessEnv; entry: string },
+  extRoot: (entry: string, dir: string, env: NodeJS.ProcessEnv) => Promise<string>,
+  builtIns: readonly string[],
+  check: (name: string, value: boolean, diag: unknown) => void,
+): Promise<void> {
+  const asked: string[] = [], open = new Set<import("node:net").Socket>();
+  // It takes every request and never answers.
+  const silent = createServer(req => { asked.push(decodeURIComponent(req.url ?? "/")); });
+  silent.on("connection", socket => { open.add(socket); socket.once("close", () => open.delete(socket)); });
+  await new Promise<void>((done, reject) => silent.once("error", reject).listen(0, "127.0.0.1", done));
+  const refused = "http://127.0.0.1:1", unanswered = `http://127.0.0.1:${(silent.address() as { port: number }).port}`;
+  const scratch = mkdtempSync(join(realpathSync(tmpdir()), "cotal-no-registry-"));
+  try {
+    for (const [what, registry] of [["refuses every connection", refused], ["never answers", unanswered]] as const) {
+      const { dir, env, entry } = makeIsolated(join(scratch, what.replaceAll(" ", "-")));
+      const run = async (args: string[], npm_config_registry: string) => {
+        const from = performance.now();
+        const result = await execFileAsync(process.execPath, [entry, ...args], { cwd: dir, env: { ...env, npm_config_registry }, timeout: 180_000, maxBuffer: 16 * 1024 * 1024 })
+          .then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }), (error: { code?: number; stdout?: string; stderr?: string }) => ({ code: error.code ?? 1, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }));
+        return { ...result, seconds: (performance.now() - from) / 1000 };
+      };
+      const prefix = () => extRoot(entry, dir, env), modules = async () => join(await prefix(), "node_modules");
+      const inPlace = async () => { const at = await modules(); return builtIns.every(name => existsSync(join(at, name, "package.json"))); };
+      const session = async () => existsSync(join(await modules(), "claude-agent-sdk-files", "package.json"));
+      const seeded = await run(["ext", "seed"], registry), without = await session();
+      check(`a registry that ${what}: every built-in of ${version} is installed, and the one package that needs a registry is named and left out`,
+        seeded.code === 0 && await inPlace() && !without && /Could not get @anthropic-ai\/claude-agent-sdk@\S+ from the npm registry\. @cotal-ai\/connector-claude-code is installed without it\./.test(seeded.stderr) && seeded.seconds < 90, seeded);
+      if (registry === unanswered) check("a registry that never answers is asked once", asked.join() === "/@anthropic-ai/claude-agent-sdk", asked);
+      // pnpm names its own packages in NODE_PATH, and Node finds a package there too.
+      const chats = await execFileAsync(process.execPath, ["--input-type=module", "-e",
+        "const { claudeConnector } = await import(process.argv[1]); console.log(JSON.stringify(await claudeConnector.sessions.list({ cwd: process.argv[2], resolvedBinaries: { claude: process.execPath } })));",
+        pathToFileURL(join(await modules(), "@cotal-ai", "connector-claude-code", "dist", "index.js")).href, dir], { cwd: dir, env: { ...env, NODE_PATH: "" }, timeout: 60_000 });
+      check("the Claude connector loads without it, and says why it has no saved chats", process.platform !== "linux" || /"supported":false.*npm registry/.test(chats.stdout), chats);
+      const again = await run(["update"], registry);
+      check("an update there leaves the built-ins as they are", again.code === 0 && !/reinstalling every built-in|Reconciling built-in/.test(again.stdout + again.stderr), again);
+      const repaired = await run(["ext", "seed", "--repair"], reachable), whole = await session(), second = await run(["ext", "seed", "--repair"], registry);
+      check("a repair gets the package once a registry answers, and the next repair asks nobody for it",
+        repaired.code === 0 && whole && await inPlace() && second.code === 0 && await session() && !second.stderr.includes("Could not get"), { repaired, whole, second });
+    }
+  } finally {
+    for (const socket of open) socket.destroy();
+    await new Promise<void>(done => silent.close(() => done()));
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
@@ -491,15 +535,7 @@ async function main(): Promise<void> {
       assert.equal(added.status, 0, added.stderr);
       const manifestPath = join(prefix, "extensions.json");
       const manifestBefore = readFileSync(manifestPath, "utf8");
-      const dependencies = Object.values(SEEDED_EXTENSIONS).flatMap(({ srcDir }) =>
-        Object.entries((JSON.parse(readFileSync(join(repo, srcDir, "package.json"), "utf8")) as { dependencies?: Record<string, string> }).dependencies ?? {}));
-      const npm = resolveOnPath("npm", env);
-      assert.ok(npm, "npm must be on PATH");
-      const cacheEnv = { ...env, ...offline, npm_config_registry: registry };
-      await execFileAsync(npm, ["cache", "add", ...dependencies.map(([name, range]) => `${name}@${range}`)], {
-        cwd: dir, env: { ...cacheEnv, npm_config_offline: "false" }, shell: process.platform === "win32", timeout: 60_000,
-      });
-      const refused = cli(["ext", "seed", "--force"], { ...cacheEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" });
+      const refused = cli(["ext", "seed", "--force"], { ...env, ...offline, npm_config_registry: registry, COTAL_ALLOW_CHECKOUT_SEED: "1" });
       const collision = refused.status === 1 && refused.stderr.includes("failed to seed connectors claude")
         && refused.stderr.includes(`already provided by installed extension ${alternateName}@1.0.0`);
       if (!collision) console.error(refused.stdout + refused.stderr);
@@ -639,7 +675,7 @@ registry.register({ kind: "command", name: "greet-fallback", summary: "Fallback 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 51 : 45, "all expected copy/rollback checks ran");
+  assert.equal(passed + failed, process.platform === "linux" || process.platform === "darwin" ? 60 : 54, "all expected copy/rollback checks ran");
   console.log(`ext-install-copies smoke: ${passed} passed, ${failed} failed`);
   emitSentinel({ passed, failed });
   process.exit(failed ? 1 : 0);

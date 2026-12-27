@@ -294,9 +294,12 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
     builtIns.length === 7 && extensionsNow() === selected && snapshot() === before && readFileSync(stampPath(), "utf8") === stamp &&
     !/reinstalling every built-in|Reconciling built-in/.test(update.stderr), update.stderr);
 
-  const lock = JSON.parse(readFileSync(join(extensionsNow(), "package-lock.json"), "utf8"));
-  const retained = Object.keys(lock.packages).find(key => key.endsWith("node_modules/semver") && existsSync(join(extensionsNow(), key)));
-  if (!retained) throw new Error("the packed fixture needs a registry dependency of a built-in connector");
+  const retained = "node_modules/claude-agent-sdk-files";
+  if (!existsSync(join(extensionsNow(), retained))) throw new Error("the packed fixture needs a registry dependency of a built-in connector");
+  // A built-in of an earlier release needs its registry package, and that one is gone from the disk.
+  const lockFile = join(extensionsNow(), "package-lock.json"), lock = JSON.parse(readFileSync(lockFile, "utf8"));
+  lock.packages["node_modules/@cotal-ai/connector-claude-code"].dependencies = { "claude-agent-sdk-files": "*" };
+  writeFileSync(lockFile, JSON.stringify(lock));
   rmSync(join(extensionsNow(), retained), { recursive: true });
   const plain = refuseWithoutChanges();
   check("packed empty-cache removal with a missing retained dependency refuses before npm with one retry command",
@@ -304,7 +307,7 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
   const beforeMixed = snapshot();
   const mixed = run(["update"], offline);
   check("a failed built-in and operator repair leaves the selected copy unchanged with no new cursor",
-    mixed.status === 1 && /reinstalling every built-in.*semver/.test(mixed.stderr) &&
+    mixed.status === 1 && /reinstalling every built-in.*claude-agent-sdk-files/.test(mixed.stderr) &&
     mixed.stderr.includes("ENOTCACHED") && extensionsNow() === selected && snapshot() === beforeMixed &&
     !existsSync(join(selected, retained)) && !existsSync(cursorPath()) && readFileSync(stampPath(), "utf8") === stamp,
     mixed.stdout + mixed.stderr);
@@ -1049,7 +1052,7 @@ try {
   const reader = spawnSync(process.execPath, [join(prefixNow(), "node_modules", "@cotal-ai", "connector-claude-code", "dist", "saved-session-reader.mjs"), realpathSync(readerDir), "1"],
     { cwd: readerDir, env: { ...seedEnv, CLAUDE_CONFIG_DIR: readerDir }, encoding: "utf8" });
   check("the installed Claude connector lists saved sessions without that program", reader.status === 0 && reader.stdout === "[]", reader.stdout + reader.stderr);
-  const dependency = "node_modules/semver";
+  const dependency = "node_modules/claude-agent-sdk-files";
   if (!lock.packages[dependency]?.version) throw new Error(`the first seed's lock records no ${dependency}`);
   const updateEnv = seedEnv;
   mkdirSync(updateEnv.HOME, { recursive: true });

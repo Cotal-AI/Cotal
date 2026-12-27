@@ -36,6 +36,16 @@ test('source-launch loader classification matches only its published Jcode file 
   ]) assert.equal(runtimeDependencyExemption(name, file, specifier), undefined);
 });
 
+test('only the two readers of the Claude connector may load its optional package', () => {
+  const sdk = 'claude-agent-sdk-files', connector = '@cotal-ai/connector-claude-code';
+  for (const file of ['dist/saved-session-reader.mjs', 'dist/structured-session-reader.mjs']) assert.match(runtimeDependencyExemption(connector, file, sdk), /optional package/);
+  for (const [name, file, specifier] of [
+    [connector, 'dist/index.js', sdk],
+    [connector, 'dist/saved-session-reader.mjs', '@anthropic-ai/claude-agent-sdk'],
+    ['@cotal-ai/connector-codex', 'dist/saved-session-reader.mjs', sdk],
+  ]) assert.equal(runtimeDependencyExemption(name, file, specifier), undefined);
+});
+
 test('built-ins, file URLs, relative paths and self imports are not npm dependencies', () => {
   for (const specifier of ['node:fs', 'fs/promises', './local.js', '../local.js', '/absolute/file.js', 'file:///module.js', '#local']) assert.equal(packageName(specifier), undefined);
   assert.equal(packageName('@scope/name/entry'), '@scope/name');

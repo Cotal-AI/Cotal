@@ -431,7 +431,9 @@ if (args[0] === 'mcp' && args[1] === 'add') {
   const packages = inventory.extensions.map(entry => entry.pkg);
   assert.ok(packages.includes(jcodePkg) && packages.indexOf(jcodePkg) < packages.indexOf(piPkg), packages.join(", "));
   rmSync(jcode(), { recursive: true });
-  rmSync(join(root(), "node_modules/semver"), { recursive: true });
+  // Its shipped copy asks for a package that npm's cache doesn't hold.
+  const shipped = join(dirname(cliEntry), "../seeded-connectors/jcode/package.json");
+  writeFileSync(shipped, JSON.stringify({ ...JSON.parse(readFileSync(shipped, "utf8")), dependencies: { semver: "7.8.6" } }));
   rmSync(pi(), { recursive: true });
   env.npm_config_cache = join(home, "empty-cache");
   const partial = await update();
