@@ -121,10 +121,9 @@ export class Retirement {
   /** SINGLE-FLIGHT guard for {@link deprovision} (INT-2/C): one in-flight teardown per
    *  (name, lifecycleUid). The detached freeSlot teardown and every same-name-spawn nudge that
    *  re-drives it JOIN one promise instead of launching a SECOND, concurrent teardown. Without it,
-   *  two teardowns race the NAME-KEYED ledger revoke: once the first frees the alias and a successor
-   *  mints its own row, the second's delayed revoke (which carries no lifecycle coordinate) would
-   *  delete the SUCCESSOR's standing authority. Keyed by (name, uid) so a later same-name lifecycle
-   *  gets its own flight; a fresh trigger after settle re-drives only if the hold still stands. */
+   *  two teardowns would ask the broker and the auth plane for the same work at once. Keyed by
+   *  (name, uid) so a later same-name lifecycle gets its own flight; a fresh trigger after settle
+   *  re-drives only if the hold still stands. */
   private deprovisioningFlight = new Map<string, Promise<void>>();
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: RetirementDeps, private readonly state: ManagerStartState) {}
@@ -187,8 +186,7 @@ export class Retirement {
   async deprovision(a: TeardownTarget): Promise<void> {
     if (!this.auth && !this.remoteAuthority) return; // open mesh mints no creds/durables - nothing to tear down
     // SINGLE-FLIGHT per (name, lifecycleUid) (INT-2/C): join an in-flight teardown for this exact
-    // lifecycle rather than launching a second concurrent one whose delayed name-keyed revoke could
-    // outlive the hold-clear and delete a successor's row. A fresh trigger after settle re-drives.
+    // lifecycle rather than launching a second concurrent one. A fresh trigger after settle re-drives.
     const key = JSON.stringify([a.name, a.lifecycleUid]); // ASCII-safe, delimiter-collision-free
     const inflight = this.deprovisioningFlight.get(key);
     if (inflight) return inflight;
@@ -302,6 +300,8 @@ export class Retirement {
           dir: userAuthStateDir(this.config.workspaceRoot, this.config.space),
           owner: a.userOwner,
           actor: a.name,
+          // Only this lifecycle's grant: a repeated teardown must not reach a newer agent of that name.
+          lifecycleUid: a.lifecycleUid,
         });
         const done = this.retiring.get(a.name);
         if (done && done.target.lifecycleUid === a.lifecycleUid) done.standingAuthorityLive = false;
