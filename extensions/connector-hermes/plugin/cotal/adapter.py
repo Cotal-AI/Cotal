@@ -219,6 +219,15 @@ class CotalAdapter(BasePlatformAdapter):
         )
         return SendResult(success=True, message_id=uuid.uuid4().hex)
 
+    async def send_or_update_status(self, chat_id: str, status_key: str, content: str, metadata: Any = None) -> SendResult:
+        """A line about the gateway's own state, such as a provider retry or a compressed context. A peer
+        or a channel gets the turn's reply, which says so when the model could not answer. A status line
+        there is one more message that wakes whoever reads it, so it goes to the gateway log."""
+        if chat_id == OPERATOR_CHAT:
+            return await self.send(chat_id, content, metadata=metadata)
+        logger.info("cotal: status for %s kept off the mesh (%s): %s", chat_id, status_key, content)
+        return SendResult(success=True)
+
     def supports_draft_streaming(self, chat_type: Any = None, metadata: Any = None, **_: Any) -> bool:
         """Hermes streams a reply here as drafts when its streaming is on (streams.py). Hermes 0.21
         also passes the chat id."""
