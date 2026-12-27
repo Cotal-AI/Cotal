@@ -43,13 +43,13 @@
     "Nobody overrules a finding about their own work."
   ],
   "uses": [
-    { "package": "general-skills", "version": "^1.0.1", "skills": ["find-out-what-happened", "review-independently"] }
+    { "package": "general-skills", "version": "^1.0.2", "skills": ["find-out-what-happened", "review-independently"] }
   ],
   "needs": [
     { "role": "orchestrator", "text": "Can reach the leads and read every lane record." },
-    { "role": "lead", "text": "Can reach or start workers, and can write to the lane record." },
+    { "role": "lead", "text": "Can reach or start workers, can write to the lane record, and learns when a worker or reviewer has ended." },
     { "role": "worker", "text": "Can read the lane record, change its own part and reach the lead." },
-    { "role": "reviewer", "text": "Can read the exact version, but cannot change it." }
+    { "role": "reviewer", "text": "Can open and run the exact version in a place of its own, but cannot change it." }
   ],
   "templates": ["templates/lane-record.md", "templates/worker-brief.md", "templates/review-request.md"]
 }
