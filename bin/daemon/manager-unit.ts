@@ -310,7 +310,15 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
       const admissible = () => !socket.destroyed && (frame.kind === "hello" || frame.kind === "stop" || (receive !== undefined && !pending.has(frame.attemptId)));
       const deliver = () => {
         if (frame.kind === "hello") return answer(socket, { v: 1, version, launch: launchId(ticket), observations: [...observations.values()] });
-        if (frame.kind === "stop") { answer(socket, { ok: true }); setImmediate(() => process.emit("SIGTERM", "SIGTERM")); return; }
+        if (frame.kind === "stop") {
+          // While the Manager still starts, nothing listens for a stop yet. The system's own signal would end the process then, so this does too.
+          const stop = () => process.emit("SIGTERM", "SIGTERM") || process.exit(0);
+          // Whoever asked closes the connection once it has the answer. One that keeps it open cannot hold up the stop.
+          const late = setTimeout(stop, 1000);
+          socket.once("close", () => { clearTimeout(late); stop(); });
+          answer(socket, { ok: true });
+          return;
+        }
         const attemptId = frame.attemptId as string;
         pending.set(attemptId, socket);
         socket.once("close", () => { if (pending.get(attemptId) === socket) pending.delete(attemptId); });

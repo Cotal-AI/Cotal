@@ -9,6 +9,7 @@ import { isConnectRefusal, spaceFromSegment, workflowUpdateWait } from "@cotal-a
 import { managerCleanupFile } from "./manager-cleanup.js";
 import type { Live, ProbeSession } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
+import type { ManagerInvocation } from "./manager-withdrawal.js";
 
 /** What the child-control helpers read from createHostedManagers. Both are bound once before the
  *  helpers are built and never reassigned. */
@@ -74,6 +75,18 @@ async function awaitChildExit(exited: Promise<void>, ms: number): Promise<boolea
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([exited.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); })]); }
   finally { if (timer) clearTimeout(timer); }
+}
+
+/** The retained Manager that a removal of its space is about, confirmed by the system. A stop that is already under way can end the Manager
+ *  while the system is asked, and then there is none. */
+export async function hostToWithdraw(l: Live | undefined): Promise<ManagerInvocation | undefined> {
+  if (!(l?.child instanceof ManagerUnit)) return undefined;
+  try { return await l.child.withdrawalTarget(); }
+  catch (error) {
+    await l.stopTask?.catch(() => {});
+    if (l.child) throw error;
+    return undefined;
+  }
 }
 
 /** The child-control helpers over one daemon's hosted Managers. Bodies read their deps by the closure's names. */

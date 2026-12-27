@@ -12,6 +12,8 @@
  * system's confirmation that this is the recorded Manager, one Manager never keeps the others running, and the
  * stop returns only when nothing it started is still at work.
  *
+ * Between them, the look at the Manager before its space is removed here: a stop under way may end the Manager meanwhile.
+ *
  * Run: pnpm smoke:manager-refused-prepare
  */
 import assertBase from "node:assert/strict";
@@ -21,7 +23,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
-import { hostedManagerChildren } from "../daemon/manager-children.js";
+import { hostedManagerChildren, hostToWithdraw } from "../daemon/manager-children.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
 import { endIndependentManagers } from "../daemon/manager-unit-offline.js";
 import type { Live } from "../daemon/manager.js";
@@ -83,6 +85,53 @@ function fixture() {
     assert.deepEqual(f.frames, []);
     console.log("PASS positive control: the stop barrier stops a unit without its socket");
   } finally { f.done(); }
+}
+
+/** The Manager of a space that is removed here, which ends after `endsAfter` milliseconds once it is asked to stop. The system confirms it only while it runs. */
+function removed(endsAfter: number) {
+  const invocation = "0123456789abcdef0123456789abcdef";
+  let alive = true;
+  const host = {
+    alive: () => alive,
+    verify: async () => { await delay(20); if (!alive) throw new Error("the system did not confirm this Manager"); return invocation; },
+    signal: async () => { throw new Error("the system could not signal it"); },
+    readRecord: () => { throw new Error("no exit record"); },
+  };
+  const unit = new ManagerUnit(host as never, { file: "-", identity: "-", socket: "-", unit: "cotal-manager-removed-test.service" },
+    { v: 1, nonce: "a".repeat(64), version: "0.0.0", binding: { owner: "o", id: "i", revision: 1, session: "s" } }, { pid: 4242, birth: "b", launch: "l", invocation },
+    async (frame) => { if ((frame as { kind?: string }).kind !== "stop") throw new Error("it has no answer yet"); setTimeout(() => { alive = false; }, endsAfter); return { ok: true }; });
+  const live = { view: { space: "removed", state: "starting", restarts: 0 }, stopping: false, failures: 0, child: unit,
+    exited: new Promise<void>((resolve) => unit.once("exit", () => resolve())) } as unknown as Live;
+  return { unit, live, end: () => { alive = false; }, children: hostedManagerChildren({ home: "-", notify: () => {} }) };
+}
+{
+  const f = removed(0);
+  try {
+    assert.deepEqual(await hostToWithdraw(f.live), { unit: "cotal-manager-removed-test.service", invocation: "0123456789abcdef0123456789abcdef", launch: "l", binding: { owner: "o", id: "i", revision: 1, session: "s" } });
+    assert.equal(await hostToWithdraw({ ...f.live, child: undefined }), undefined);
+    console.log("PASS a running Manager is confirmed before its space is removed");
+  } finally { f.unit.release(); }
+}
+{
+  const f = removed(0);
+  try {
+    const stop = f.children.stopChild(f.live);
+    await delay(5);
+    assert.equal(await hostToWithdraw(f.live), undefined, "the stop that was under way ended it");
+    assert.equal(f.live.child, undefined, "and its end is confirmed before the answer");
+    await stop;
+    console.log("PASS a Manager that ends while the system is asked doesn't keep its space from being removed");
+  } finally { f.unit.release(); }
+}
+{
+  const f = removed(0);
+  try {
+    f.end();
+    await assert.rejects(hostToWithdraw(f.live), /the system did not confirm this Manager/, "no stop is under way, so nothing says that it has ended");
+    f.live.stopTask = delay(40).then(() => { throw new Error("the stop failed"); });
+    await assert.rejects(hostToWithdraw(f.live), /the system did not confirm this Manager/, "a stop that failed says nothing either");
+    console.log("PASS a Manager that the system doesn't confirm keeps its space as long as its end isn't confirmed");
+  } finally { f.unit.release(); }
 }
 
 /** `confirmed` is how many times the system confirms the Manager before it stops doing so. */

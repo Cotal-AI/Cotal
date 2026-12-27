@@ -21,7 +21,9 @@
  * - the supervisor changes only after a new invocation is attested and the previously accepted
  *   supervisor's exit is proved; a connection opened before that change, and a frame still waiting
  *   for its decision when the change is made, are refused; the Manager hears the change once, just
- *   before the new supervisor's first frame, and a reconnect alone produces no second notice.
+ *   before the new supervisor's first frame, and a reconnect alone produces no second notice;
+ * - an accepted `stop` ends the unit also while its Manager still starts and nothing listens for a
+ *   stop in it.
  *
  * Run: pnpm smoke:manager-unit-supervisor
  */
@@ -101,7 +103,7 @@ const receiverEntry = new URL("../../implementations/manager/src/parent-generati
  * The unit's main: the real serveManagerUnit over a host whose attestation is a file (each read waits
  * while the hold file exists), or, in mode `unsupported`, a host with no attestation method. The
  * launch pins come from argv (`-` for none). Every effect a frame can have (the stop signal, a frame
- * handed to the Manager) is appended to the events file.
+ * handed to the Manager) is appended to the events file. In mode `starting` nothing listens for a stop.
  */
 const FIXTURE = `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -111,7 +113,7 @@ import { parentGenerationHandler } from ${JSON.stringify(receiverEntry)};
 const [mode, dir, pinUnit, pinInvocation] = process.argv.slice(2, 6);
 const pins = pinUnit === "-" ? undefined : { unit: pinUnit, invocation: pinInvocation };
 const record = (event) => appendFileSync(dir + "/events.jsonl", JSON.stringify(event) + "\\n");
-process.on("SIGTERM", () => record({ kind: "stop-signal" }));
+if (mode !== "starting") process.on("SIGTERM", () => record({ kind: "stop-signal" }));
 setInterval(() => {}, 1000);
 const where = { file: dir + "/manager-unit.json", identity: dir + "/manager-unit.json.pid", socket: dir + "/m.sock", unit: "cotal-manager-" + mode + ".service" };
 const refuse = async () => { throw new Error("not used by this suite"); };
@@ -214,9 +216,10 @@ class Unit {
   }
   /** Starts the unit without waiting for it to serve. */
   spawn(fixture: string): void { this.launch(fixture); }
-  async start(fixture: string): Promise<void> {
-    this.launch(fixture);
+  async start(fixture: string): Promise<ChildProcess> {
+    const child = this.launch(fixture);
     if (!(await until(() => existsSync(join(this.dir, "ready")), 20_000))) throw new Error(`the ${this.mode} unit fixture did not start`);
+    return child;
   }
   effects(): Effect[] {
     try {
@@ -604,6 +607,24 @@ async function unsupported(fixture: string, peer: Peer): Promise<void> {
   check("M3 a host with no attestation method refuses a guarded op before any effect", refusedClean(o), o);
 }
 
+async function stopWhileStarting(fixture: string, peerFile: string): Promise<void> {
+  const supervisor = new Peer(peerFile);
+  const pinned = randomBytes(16).toString("hex");
+  attestPeer(supervisor, pinned);
+  nameInRecord(supervisor);
+  const unit = new Unit("starting", { unit: SUPERVISOR_UNIT, invocation: pinned });
+  const child = await unit.start(fixture);
+  const hello = await supervisor.send(unit, { kind: "hello" });
+  await wait(400);
+  const running = child.exitCode === null && child.signalCode === null;
+  const answer = await supervisor.send(unit, frameFor("stop"));
+  const ended = await until(() => child.exitCode !== null || child.signalCode !== null, 5_000);
+  check("S1 a stop that arrives while the Manager still starts, with nothing listening for it, is answered and ends the unit",
+    hello.reply?.version === VERSION && running && answer.reply?.ok === true && ended && child.exitCode === 0,
+    { hello: hello.reply?.version, running, answer, ended, code: child.exitCode, signal: child.signalCode });
+  await supervisor.exit();
+}
+
 let failedEarly: unknown;
 try {
   const fixture = join(root, "unit.mts");
@@ -628,6 +649,7 @@ try {
   await rebindOrder(fixture, peerFile);
   await recordChange(fixture, peerFile);
   await acceptOccurrence(fixture, peerFile);
+  await stopWhileStarting(fixture, peerFile);
 } catch (e) {
   failedEarly = e;
   fail++;

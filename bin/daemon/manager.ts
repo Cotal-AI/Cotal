@@ -42,7 +42,7 @@ import { CLEANUP_REPAIR, readStaleManagerCleanup } from "./manager-cleanup-recov
 import { type StaleCleanup, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
-import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
+import { hostedManagerChildren, hostToWithdraw, HostedWorkflowsActive } from "./manager-children.js";
 import { generationRetries } from "./generation-retry.js";
 import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, observeChildExit, redactConsoleLinks, safeDiagnostic } from "./manager-unit-log.js";
 import { nextExitRun, type ExitRun } from "./manager-exits.js";
@@ -1356,7 +1356,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
       const l = live.get(space);
-      const target = l?.child instanceof ManagerUnit ? await l.child.withdrawalTarget() : undefined;
+      const target = await hostToWithdraw(l);
       if (l?.child instanceof ManagerUnit && !target && options?.local) throw new Error("Cannot verify the retained Manager's sign-in");
       if (target) writeManagerWithdrawal(home, space, target, options?.local === true);
       remove(intent);
