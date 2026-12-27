@@ -253,7 +253,7 @@ try {
     c.check("O2 close releases the claim", (await claimState()) === "released");
   }
   {
-    // O3: the second fatal site (a failed native-issuance cleanup), then a scanner death: two trips.
+    // O3: the second fatal site (a failed native-issuance cleanup), then a scanner death on the fenced plane.
     const o = await openPlane({ ...enabled, nativeIssuancePruneMs: 200 });
     const host = o.plane.serviceEndpointHost!;
     const p = await registered(host);
@@ -265,9 +265,10 @@ try {
     const or1 = await call(host, opRead(serviceHostOperationId(space, rid())));
     c.check("O3 the cleanup failure tripped the engine: decide holds at open and a read is unavailable", latched(r1) && or1.state === "denied" && or1.reason === "unavailable", { r1, or1 });
     await o.kills!.ledger();
-    c.check("O3 a scanner death then trips it a second time", await died(o));
+    await wait(300);
+    c.check("O3 a scanner death on the fenced plane adds no second fatal line", o.logs.filter((l) => l.startsWith("auth-plane: native-issuance cleanup failed: ")).length === 1 && !o.logs.some((l) => l.includes("STOPPED scanning")), o.logs);
     const r2 = await call(host, decide(p.proposalId, p.revision, name.revision));
-    c.check("O3 after the second trip the answer is the same latch, and the plane's fatal reason is still the first", latched(r2) && (await o.plane.fenced) === first, r2);
+    c.check("O3 after the scanner death the answer is the same latch, and the plane's fatal reason is still the first", latched(r2) && (await o.plane.fenced) === first, r2);
     await wideKv.delete("natkey.not-a-user-key");
     await o.plane.close();
     c.check("O3 close releases the claim", (await claimState()) === "released");
@@ -436,9 +437,9 @@ try {
       && !o.logs.some((l) => l.includes("STOPPED scanning")) && (await claimState()) === "released", closed);
   }
   {
-    // Z4: a cleanup pass fails on a malformed issuance row (simulation) while close waits on it. The
+    // Z4: a cleanup pass is on its way to a malformed issuance row (simulation) when close begins. The
     // pass fires within 4 s of the open; the owned broker is paused from 2.5 s, so that pass is still
-    // in flight when close begins at 4.3 s and fails only after the broker resumes.
+    // in flight when close begins at 4.3 s. Close stops the pass, so the row is never judged.
     const g = gate();
     let armed = false, paused = false;
     const o = await openPlane({ ...enabled, nativeIssuancePruneMs: 4000 }, { effect: async () => { if (armed) { armed = false; paused = true; await g.p; } } });
@@ -463,8 +464,8 @@ try {
     c.check("Z4 setup: the cleanup pass had not run before close began", paused && fencedBefore === undefined, { paused, fencedBefore });
     g.open();
     const r = await inflight;
-    c.check("Z4 a cleanup failure while close drains holds the paused decide under its operation", r.state === "held" && r.operationId === serviceHostOperationId(space, req.requestId) && r.reason === "readiness", r);
-    c.check("Z4 nothing was written after the failure", (await wideKv.get(`svcop.${serviceHostOperationId(space, req.requestId)}`)) === null && (await revision(`svcprop.${p.proposalId}`)) === propRev);
+    c.check("Z4 close stops the cleanup pass, so the decide it drains is applied", r.state === "approved" && r.outcome === "applied", r);
+    c.check("Z4 the applied decide is in its records", (await wideKv.get(`svcop.${serviceHostOperationId(space, req.requestId)}`)) !== null && (await revision(`svcprop.${p.proposalId}`)) !== propRev);
     const closed = await rejects(() => closing);
     c.check("Z4 the closing plane did not go fatal and its close released the claim", closed === "" && (await within(o.plane.fenced, 300)) === undefined
       && !o.logs.some((l) => l.includes("native-issuance cleanup failed")) && (await claimState()) === "released", closed);
