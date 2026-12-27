@@ -755,6 +755,19 @@ try {
     ok("an older worker is asked to turn a space off, and never to take one back");
   }
 
+  {
+    let go = () => {}, given: number | undefined;
+    const ahead = reconciler.serial(() => new Promise<void>(resolve => { go = resolve; })), before = performance.now();
+    const waiting = startInTurn({ space: "asked-early", id: randomUUID() }, async start => await start(),
+      { home, managers: { ...hosts, start: async (space, asked) => { given = asked; return hosts.status(space); } }, reconciler });
+    const after = performance.now();
+    await pause(100);
+    go();
+    await Promise.all([ahead, waiting]);
+    assert.ok(given !== undefined && given >= before && given <= after, `asked at ${given}, between ${before} and ${after}`);
+    ok("a start that waited its turn says when it was asked for");
+  }
+
   const parsed = (more: object) => parseRequest(JSON.stringify({ v: 1, id: "ask", op: "space-intent", space: "queued", ...more })).ok;
   assert.deepEqual([{ enabled: false, undoes: "a1" }, { enabled: true, undoes: "a1" }, { enabled: false, undoes: 1 }, { enabled: false, undoes: "" }, { enabled: false }].map(parsed), [true, false, false, false, true]);
   ok("only a request that turns a space off can name the one that it takes back");
@@ -767,4 +780,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 45);
+assert.equal(checks, 46);

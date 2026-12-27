@@ -297,6 +297,8 @@ test("an add that failed is said once: on the row where that has the button for 
     ["the agent app connections couldn't be set up", { state: "refused", startupFailure: "connector-setup-failed" }, undefined, ["Cotal couldn't set up the connections to your agent apps.", "Set up agent apps again"]],
     ["it needs a sign-in", { state: "refused", startupFailure: "sign-in-required" }, undefined, ["Sign in again to use this space.", "Sign in"]],
     ["it stopped, and only trying again helps", { state: "stopped" }, "failed", ["Stopped. Choose Try again to connect it.", "Try again"]],
+    ["the service tries again by itself", { state: "restarting", nextTryAt: new Date(NOW + 2_000).toISOString() }, undefined, ["It didn't connect.", "Try now"]],
+    ["it is still starting", { state: "starting", connectors: undefined, startupPhase: { kind: "program", startedAt: new Date(NOW).toISOString() } }, undefined, ["Connecting. Getting Cotal ready for your agents. This takes longer the first time…", undefined]],
   ] as const) {
     it.status = working();
     await it.app.service.read();
@@ -305,6 +307,35 @@ test("an add that failed is said once: on the row where that has the button for 
     assert.deepEqual([it.state("space:launch"), row(it, "launch").group, row(it, "launch").text, row(it, "launch").fix?.label], [failed, "using", ...says], name);
     operations.dismiss("space:launch");
   }
+});
+
+test("why an agent host didn't start is said in its own words, without those of the setup that waited for it", async context => {
+  const it = await open(context);
+  const waited = refused("LIFECYCLE_BLOCKED", { message: "The agent host needs a newer version of Cotal. The background service cotal-daemon-1 answered. Setup could not confirm an answering Manager for launch on this computer.", native: { code: "REFUSED" } });
+  it.replies.setup = () => { it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, state: "refused", reason: "The agent host needs a newer version of Cotal." })] }); return waited; };
+  await it.app.spaces.add(row(it, "launch"));
+  assert.deepEqual([it.state("space:launch"), (it.app.operations.of("space:launch")?.error as Error | undefined)?.message], ["failed", "The agent host needs a newer version of Cotal."]);
+});
+
+test("that a space didn't connect is not said any more once it has, and that it wasn't turned off is", async context => {
+  const it = await open(context), { spaces, operations } = it.app;
+  const stands = (more: Record<string, unknown>) => working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch", { hostingIntent: true, ...more })] });
+  it.replies.setup = () => { it.status = stands({ state: "stopped" }); return refused("DEPENDENCY_UNAVAILABLE", { message: "The background service refused this request." }); };
+  it.replies["manager-start"] = { space: "launch", state: "refused", reason: "The agent host needs a newer version of Cotal." };
+  for (const [name, act] of [["the switch", () => spaces.add(row(it, "launch"))], ["Try again", () => spaces.start(row(it, "launch"))]] as const) {
+    await act();
+    assert.equal(it.state("space:launch"), "failed", name);
+    await it.say(stands({ state: "stopped" }));
+    assert.equal(it.state("space:launch"), "failed", `${name}: it still isn't connected`);
+    await it.say(stands({}));
+    assert.deepEqual([it.state("space:launch"), row(it, "launch").word], [undefined, "Working"], name);
+    await it.say(stands({ state: "stopped" }));
+  }
+  await it.say(stands({}));
+  it.replies["service-disconnect-review"] = refused("DEPENDENCY_UNAVAILABLE", { message: "The background service refused this request." });
+  await spaces.askRemove(row(it, "launch"));
+  await it.say(stands({}));
+  assert.deepEqual([it.state("space:launch"), operations.of("space:launch")?.failure], ["failed", "Launch week wasn't turned off"]);
 });
 
 test("an add that failed says so where nobody can say how the space stands now", async context => {

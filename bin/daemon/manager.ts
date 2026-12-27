@@ -153,6 +153,7 @@ export interface Live {
   exited?: Promise<void>;
   starting?: Promise<HostedManager>;
   launched?: boolean; // whether a Manager was launched since the space was off; unset while nobody can say
+  launchedAt?: number; // when this service last launched one
   takingBack?: Promise<void>; // ends once a Cancel has asked the account to turn the space off again
   startup?: ManagerStartProgress;
   refreshing?: Promise<HostedManager>;
@@ -1014,7 +1015,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const binding = login && { ...login, id: entry.catalogId ?? space, revision: savedBinding?.owner === login.owner ? savedBinding.revision : 0 };
     if (closed || generationPending || l.stopping) return held(l);
     const launched = await launchPinned(beforeLaunch(l, pins), () => closed || generationPending || l.stopping || l.takingBack ? undefined : acquireManagerAdmission(home, daemonHome), (pinArgs): ManagerChild | Promise<ManagerChild> => {
-      l.launched = true;
+      l.launched = true; l.launchedAt = performance.now();
       if (independentUnits) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
       return independentUnits ? launchManagerUnit(home, space, independentUnits, version, node!, [...args, ...pinArgs], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, binding, undefined, control) : spawn(node!, args, {
         cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -1163,12 +1164,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     schedule(l);
     return { ...l.view };
   }
-  const start = async (space: string): Promise<HostedManager> => {
-    const started = await startRaw(space);
+  /** A Manager looks for agent apps when it is launched. One that runs and found none is launched again, unless that was after `asked`. */
+  const start = async (space: string, asked = performance.now()): Promise<HostedManager> => {
+    const started = await startRaw(space, asked);
     return isWorkflowUpdateWait(started.reason) ? { ...status(space), reason: started.reason } : status(space);
   };
   const generationPendingRefusal = (space: string) => new HostedManagerRefusal("GENERATION_PENDING", "the daemon is stopping or preparing an installed generation transition", command(`wait for the installed generation transition, then run \`cotal daemon setup --space ${space}\``));
-  const startRaw = async (space: string): Promise<HostedManager> => {
+  const startRaw = async (space: string, asked: number): Promise<HostedManager> => {
     if (attachingUnits) await attachingUnits;
     if (blockedUnits.has(space)) await retryAdoption();
     if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", blockedUnits.get(space)!, "The background service will keep the existing Manager registration.");
@@ -1211,7 +1213,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           return { ...l.view };
         }
         const retryClaudeSetup = l.view.connectors?.some(connector => connector.agent === "claude" && connector.state === "unavailable" && connector.reason?.startsWith("Claude wake channel setup failed:"));
-        if (retryClaudeSetup || !l.view.connectors?.some(connector => connector.state === "available")) {
+        if ((l.launchedAt ?? -Infinity) < asked && (retryClaudeSetup || !l.view.connectors?.some(connector => connector.state === "available"))) {
           return await refreshHostedApplications(l, l.child, { command, generationCall, generationAttempts, retries, pending: () => closed || generationPending, refusal: generationPendingRefusal, stopChild, launch, observe });
         }
       } catch (error) {

@@ -34,6 +34,8 @@
  *     The update must own both fences and the refresh must decline to prepare.
  * (f) After the update releases admission, retrying the refresh replaces just its Manager.
  * (g) The update also takes precedence while a refresh waits for health, prepare, or retirement.
+ * (h) A start that was asked for before the running Manager was launched doesn't restart it: that Manager has
+ *     looked for the space's applications since. In (d) and (f) the same Manager is restarted by a later start.
  *
  * "Another space" is a second loopback participant space on the same broker. A cell that expects its
  * start to work asserts that its Manager starts and answers a status read; a cell that expects a
@@ -208,8 +210,13 @@ try {
     const managers = createHostedManagers(home);
     const aborts = () => switches.aborts(space!);
     try {
-      const started = await managers.start(space!);
+      const wanted = performance.now(), started = await managers.start(space!);
       if (started.state !== "answering") throw new Error(`the fixture Manager did not answer: ${started.state} ${started.reason ?? ""}`);
+
+      // (h) A start that waited its turn, asked for before this Manager was launched.
+      const first = managers.status(space!), late = await managers.start(space!, wanted);
+      check("(h) a start asked for before the Manager was launched leaves it running", late.state === "answering" && late.pid === first.pid && late.restarts === first.restarts
+        && !late.connectors?.some(connector => connector.state === "available"), { first, late });
 
       // (a) An update owner's transition.
       const update = owner("update");

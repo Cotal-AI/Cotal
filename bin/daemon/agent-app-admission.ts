@@ -99,14 +99,17 @@ export function repairLockHeld(paths: Pick<DaemonPaths, "state">): boolean {
   return held.state === "active" && held.owner.pid !== process.pid;
 }
 
+/** Whether a restart of the service holds its repair lock, which keeps every start out until the restart ends. */
+export function serviceRestarting(paths: DaemonPaths): boolean {
+  if (process.platform !== "linux") return false;
+  const repair = inspectLock(join(paths.state, "service-repair.lock"));
+  return repair.state === "active" && repair.owner.label === "service-restart";
+}
+
 /** Hold across the native operation so a replacement daemon can answer without starting Managers. */
 export function tryServiceAdmission(paths: DaemonPaths): (() => void) | undefined {
   ensureStateDir(paths);
-  if (process.platform === "linux") {
-    const repair = inspectLock(join(paths.state, "service-repair.lock"));
-    if (repair.state === "active" && repair.owner.label === "service-restart") return undefined;
-  }
-  return tryLock(join(paths.state, "service-admission.lock"));
+  return serviceRestarting(paths) ? undefined : tryLock(join(paths.state, "service-admission.lock"));
 }
 
 /** Whether the service or an agent app is being changed right now. */
