@@ -3,9 +3,9 @@ import { Store } from "../lib/store";
 import type { SurfaceWord } from "../model";
 import { accountsOf, type SpaceRow } from "../space-rows";
 import { holdDueAt, holdSurface, type Held } from "../surface-hold";
-import { surfaceOf } from "../surface-copy";
+import { ROW_COPY, surfaceOf } from "../surface-copy";
 import type { Context } from "./context";
-import type { Service } from "./service";
+import { unsureOf, type Service } from "./service";
 import type { Spaces } from "./spaces";
 
 export interface HomeState { readonly surface: HomeSurface; readonly rows: readonly SpaceRow[] }
@@ -24,24 +24,26 @@ export class Home extends Store<HomeState> {
     super({ surface: surfaceOf("checking"), rows: [] });
   }
 
-  /** `now` shows everything as it is at this moment, because the person asked. */
+  /** `now` shows everything as it is at this moment, because the person asked. So does a start they asked for. */
   refresh = (now = false): void => {
-    const service = this.service.get(), at = Date.now(), status = service.status ?? {};
+    const service = this.service.get(), at = Date.now(), status = service.status ?? {}, begins = this.service.begins();
+    const quiet = begins ? ROW_COPY.waitsForService : service.phase === "stopped" || unsureOf(service) ? ROW_COPY.serviceStopped : service.phase === "not-set-up" ? ROW_COPY.serviceNotSetUp : ROW_COPY.waitsForService;
     const gone = service.phase !== "ready", read = this.spaces.rows(status, at).map((row): SpaceRow => {
-      if (!gone || row.group === "other") return row;
+      if (!gone || row.group === "other" && !row.unsaid) return row;
+      // The one button at the top puts the service right for all of them.
       const { fix: _, network: __, instanceId: ___, since: ____, retryAt: _____, ...rest } = row;
-      return { ...rest, word: "Reconnecting", text: "Waiting for the background service.", works: false };
+      return row.unsaid ? { ...rest, text: quiet } : { ...rest, word: "Reconnecting", text: ROW_COPY.waitsForService, works: false };
     });
     const held = new Map<string, Held<Shown>>();
     const rows = read.map(row => {
       const { word, text, since, retryAt } = row;
       if (!word || row.group !== "using") return row;
-      const { surface, memory } = holdSurface(this.rows.get(row.space), { word, text, since, retryAt }, at, now || !gone && !row.network);
+      const { surface, memory } = holdSurface(this.rows.get(row.space), { word, text, since, retryAt }, at, now || begins || !gone && !row.network);
       held.set(row.space, memory);
       return { ...row, ...surface, ...(surface.word === word ? {} : { fix: undefined }) };
     });
     this.rows = held;
-    const { surface, memory } = holdSurface(this.surface, homeSurface({ service, rows: read, accounts: accountsOf(service.status), update: this.update() }), at, now);
+    const { surface, memory } = holdSurface(this.surface, homeSurface({ service, begins, rows: read, accounts: accountsOf(service.status), update: this.update() }), at, now || begins);
     this.surface = memory;
     this.set({ surface, rows });
     clearTimeout(this.timer);

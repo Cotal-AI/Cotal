@@ -26,6 +26,8 @@ export interface SpaceRow {
   note?: string;
   /** It is known to be off this computer, and nothing of it is left here. Not hearing of it is no such knowledge. */
   gone?: true;
+  /** Nobody says whether it is on for this computer. */
+  unsaid?: true;
   /** It is in review because of what was tried with it here, and nothing else is known of it. */
   tried?: true;
 }
@@ -117,7 +119,7 @@ export const unhosted = (status: Status, space: string): boolean => !unlisted(st
 const down = (manager: Host): boolean => manager.hostingIntent === true && ["refused", "stopped"].includes(String(manager.state));
 /** It answers and has its space, and nobody is taking it away. */
 const answers = (manager: Host | undefined): boolean => manager?.state === "answering" && manager.connection === undefined && manager.hostingIntent !== false && !manager.registrationCleanup;
-type View = SpaceView & Pick<SpaceRow, "group" | "gone">;
+type View = SpaceView & Pick<SpaceRow, "group" | "gone" | "unsaid">;
 
 /** One decision for the list, the sentence and the action. A failed removal never turns into an Add. `managers` is nothing where the
  *  service doesn't say which agent hosts it runs. */
@@ -135,7 +137,7 @@ const ADD_UNCONFIRMED = "Cotal couldn’t confirm whether this space is on for t
 const review = (action: SpaceRowRefusal["action"], label: string, text: string): View => ({ group: "review", word: "Needs you", text, fix: { action, label, text } });
 
 /** The service doesn't say which agent hosts it runs, so nobody knows whether the space is here. */
-const UNLISTED: View = { group: "other", text: ROW_COPY.unlisted, fix: { action: "restart-service", label: "Restart background service", text: ROW_COPY.unlisted } };
+const UNLISTED: View = { group: "other", unsaid: true, text: ROW_COPY.unlisted, fix: { action: "restart-service", label: "Restart background service", text: ROW_COPY.unlisted } };
 
 /** A space whose host keeps no record of this computer: only its agent host says whether it is used here. */
 function hostedView(manager: Host | undefined, { unsaved, unsaid, now }: { unsaved: boolean; unsaid: boolean; now: number }): View {

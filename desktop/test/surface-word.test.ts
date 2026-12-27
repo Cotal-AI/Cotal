@@ -54,8 +54,9 @@ const HOSTS: HostCase[] = [
   { name: "it connects, and says no more", host: starts(), word: "Reconnecting", text: "Connecting…" },
   connecting("asking", "Connecting. Asking the space to let this computer in…"),
   connecting("checking", "Connecting. Checking the space…", { done: 3, total: 9 }),
-  connecting("clearing", "Connecting. Clearing this computer's old sign-ins…"),
-  { ...connecting("clearing", "Connecting. Clearing this computer's old sign-ins (60%)…", { done: 15_434, total: 25_303 }), name: "it connects, and says how far it is" },
+  connecting("clearing", "Connecting. Tidying up after last time…"),
+  { ...connecting("clearing", "Connecting. Tidying up after last time…", { done: 9, total: 9 }), name: "it connects, and all of this part is done" },
+  { ...connecting("clearing", "Connecting. Tidying up after last time (60%)…", { done: 15_434, total: 25_303 }), name: "it connects, and says how far it is" },
   connecting("joining", "Connecting. Almost there…"),
   connecting("resuming", "Connecting. Picking up earlier work (50%)…", { done: 1, total: 2 }),
   connecting("a part of a newer service", "Connecting…"),
@@ -63,7 +64,7 @@ const HOSTS: HostCase[] = [
   { name: "it tries again", host: starts({ exitsInARow: 1, startup: { progress: 1, elapsedSeconds: 1, startedAt: at(-1_000), step: "asking" } }), word: "Reconnecting", text: "Trying again. Asking the space to let this computer in…", since: -1_000 },
   { name: "it waits for its next try", host: waits(), word: "Reconnecting", text: "It didn't connect.", label: "Try now", retryAt: 20_000 },
   { name: "it waits for a space that didn't answer", host: waits({ startupFailure: "space-unavailable" }), word: "Reconnecting", text: "The space didn't answer.", label: "Try now", retryAt: 20_000 },
-  { name: "it stopped several times", host: waits({ exitsInARow: 3 }), word: "Reconnecting", text: "Connecting stopped 3 times.", label: "Try now", retryAt: 20_000 },
+  { name: "it stopped several times", host: waits({ exitsInARow: 3 }), word: "Reconnecting", text: "It didn't connect 3 times in a row.", label: "Try now", retryAt: 20_000 },
   { name: "the system takes long to start it", host: starts({ startup: undefined, unitUnconfirmedSince: at(-130_000) }), word: "Reconnecting", text: "This computer is taking long to start it. Cotal keeps trying by itself.", since: -130_000 },
   { name: "an older service hasn't heard of it for long", host: starts({ startup: undefined, observedAt: at(-90_000) }), word: "Needs you", text: "This space hasn't answered for a while.", label: "Try again" },
   { name: "its access isn't confirmed", host: starts({ accessObservation: SPACE_ACCESS_UNCONFIRMED }), word: "Reconnecting", text: UNCONFIRMED },
@@ -113,7 +114,7 @@ test("every way an agent host can stand has its word, its sentence, its button a
     const { word: is, text: says, fix, since: from, retryAt: next } = view(seen("starting"), host);
     assert.deepEqual([is, says, fix?.label, from, next], [word, text, label, since === undefined ? undefined : NOW + since, retryAt === undefined ? undefined : NOW + retryAt], name);
   }
-  assert.equal(HOSTS.length, 35);
+  assert.equal(HOSTS.length, 36);
 });
 
 test("the agent host decides, and what the space's row says of its own registration changes nothing", () => {
@@ -137,13 +138,15 @@ for (const lastRefusal of ["account-mismatch", "unsupported-by-space"]) test(`a 
     assert.deepEqual(view(other({ windowsActivationDeferred: true }), host), expected, `an update waits, ${JSON.stringify(host)}`);
     assert.equal(view(other({ observed: "removed on this computer" }), host).fix, undefined, `it is off, ${JSON.stringify(host)}`);
   }
-  assert.equal(hosts.length, 42);
+  assert.equal(hosts.length, 43);
 });
 
 test("every part of a start that the service names has a sentence here", () => {
   const named = [...(/export type ManagerStartStep =([^;]+);/.exec(source("../../bin/daemon/manager-start-progress.ts"))?.[1] ?? "").matchAll(/"([^"]+)"/g)].map(match => match[1]!);
   assert.deepEqual(named, ["asking", "checking", "clearing", "joining", "resuming"]);
   assert.deepEqual(named.filter(step => connectingCopy(step) === connectingCopy()), []);
+  for (const [done, total] of [[-1, 0], [0, 0], [-5, -1], [-1, 5], [5, 5], [6, 5], [NaN, 5], [1, NaN], [1, Infinity], ["1", 5], [undefined, 5]]) assert.equal(connectingCopy("clearing", done, total), connectingCopy("clearing"), `${done} of ${total}`);
+  assert.equal(connectingCopy("clearing", 0, 5), "Connecting. Tidying up after last time (0%)…");
 });
 
 test("a button on a row names what it does and never says only Repair", () => {
