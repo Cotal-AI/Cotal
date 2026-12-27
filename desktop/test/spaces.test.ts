@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { otherSpaceMessage } from "../../bin/daemon/account-state.ts";
 import { accountsHere, spaceRows, type SpaceRow } from "../src/space-rows.ts";
 import { account, agent, CLOUD, connected, host, listed, Lost, nothingSetUp, refused, seats, settle, silent, started, stoppedByYou, working, NOW, type Stage } from "./stage.ts";
 
@@ -446,6 +447,16 @@ for (const [name, space, before, after, text] of [
   assert.deepEqual([it.sent("manager-start").length, it.state(`space:${space}`), it.app.home.get().rows.find(item => item.space === space)?.text], [1, undefined, text]);
 });
 
+test("a start in a space that is another one now ends in Turn off, and not in a failure", async context => {
+  const ended = { state: "refused", hostingIntent: true }, it = await open(context, working({ managers: [host("acme", ended)] }));
+  it.replies["manager-start"] = () => {
+    it.status = working({ account: account([connected("acme", { observed: "refused", lastRefusal: "account-mismatch" })]), managers: [host("acme", ended)] });
+    return { space: "acme", ...ended, reason: "This space isn't the one that this computer knew before." };
+  };
+  await it.app.spaces.start(row(it, "acme"));
+  assert.deepEqual([it.sent("manager-start").length, it.state("space:acme"), row(it, "acme").fix?.label], [1, undefined, "Turn off"]);
+});
+
 test("a start that was refused keeps its reason when the service doesn't answer afterwards", async context => {
   const waits = unlisted({ state: "refused", hostingIntent: true });
   for (const [name, space, before, last, then] of [
@@ -741,6 +752,19 @@ test("the button of a space that answers as another one than before turns it off
     await spaces.fix(row(it, "acme"));
     assert.deepEqual([spaces.get().questions.acme?.kind, it.sent("service-disconnect-review").length], ["remove", index + 1], JSON.stringify(more));
     spaces.keep("acme");
+  }
+  assert.deepEqual([it.sent("manager-start"), it.sent("setup"), it.sent("service-disconnect")], [[], [], []]);
+});
+
+test("where no account lists such a space on this computer, its agent host says it, and the button does the same", async context => {
+  const it = await open(context), { spaces } = it.app;
+  it.replies["service-disconnect-review"] = { ...review("writer"), space: "mine" };
+  for (const [index, code] of (["account-mismatch", "unsupported-by-space"] as const).entries()) {
+    await it.say(unlisted({ state: "refused", hostingIntent: true, startupFailure: "space-unavailable", lastRefusal: otherSpaceMessage(code) }));
+    assert.deepEqual([row(it, "mine").word, row(it, "mine").fix?.label], ["Needs you", "Turn off"], code);
+    await spaces.fix(row(it, "mine"));
+    assert.deepEqual([spaces.get().questions.mine?.kind, it.sent("service-disconnect-review").length], ["remove", index + 1], code);
+    spaces.keep("mine");
   }
   assert.deepEqual([it.sent("manager-start"), it.sent("setup"), it.sent("service-disconnect")], [[], [], []]);
 });
