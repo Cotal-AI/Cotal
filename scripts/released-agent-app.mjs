@@ -2,7 +2,7 @@ import { spawn, execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, homedir, tmpdir, userInfo } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { promisify } from "node:util";
 import { modelServer } from "./released-agent-model.mjs";
@@ -133,22 +133,31 @@ function configure(home, work, address, env) {
   privateFile(join(work, ".cotal", "codex", `${space}-${name}-${key}`, "config.toml"), config);
 }
 
-async function appProcesses(root) {
+async function appProcesses(root, diagnose = false) {
   const norm = value => String(value ?? "").toLowerCase().replaceAll("\\", "/");
   const match = (exe, args) => {
     const image = norm(exe), command = norm(args);
     const program = { pi: "pi(?:-coding-agent)?(?:/[^ ]*/cli\\.js)?", hermes: "hermes(?:-agent)?", opencode: "opencode(?:-cli)?" }[app] ?? app;
-    return [image, command].some(text => text.includes(norm(root))) && new RegExp(`(?:^|[/ ])${program}(?:\\.exe)?(?:[ "\\0]|$)`).test(`${image} ${command}`);
+    const privateRoot = [image, command].some(text => text.includes(norm(root)));
+    const versionedClaude = app === "claude" && /\/claude\/versions\/[^/]+$/.test(image);
+    return privateRoot && (versionedClaude || new RegExp(`(?:^|[/ ])${program}(?:\\.exe)?(?:[ "\\0]|$)`).test(`${image} ${command}`));
   };
   if (windows) {
     const { stdout } = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ExecutablePath,CommandLine)"], { timeout: 10_000, maxBuffer: 8_000_000, windowsHide: true });
     const rows = JSON.parse(stdout);
     return rows.filter(row => match(row.ExecutablePath, row.CommandLine)).map(row => row.ProcessId);
   }
-  return readdirSync("/proc").filter(pid => /^\d+$/.test(pid)).filter(pid => {
-    try { return match(realpathSync(`/proc/${pid}/exe`), readFileSync(`/proc/${pid}/cmdline`, "utf8")); }
+  const images = new Set();
+  const running = readdirSync("/proc").filter(pid => /^\d+$/.test(pid)).filter(pid => {
+    try {
+      const exe = realpathSync(`/proc/${pid}/exe`), args = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      if (diagnose && (/\/claude\/versions\/[^/]+$/.test(norm(exe)) || norm(exe).startsWith(`${norm(root)}/`))) images.add(`${basename(dirname(exe))}/${basename(exe)}`);
+      return match(exe, args);
+    }
     catch (error) { if (["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) return false; throw error; }
   }).map(Number);
+  if (diagnose) console.log(`info Claude Code process images: ${[...images].filter(value => /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(value)).sort().join(" ") || "none"}`);
+  return running;
 }
 
 async function trial(record, external) {
@@ -211,7 +220,7 @@ async function trial(record, external) {
     if (row) await roundTrip({ run, decode, model, markers, record });
     else record(false, "no running agent to address");
 
-    const running = row ? await appProcesses(root) : [];
+    const running = row ? await appProcesses(root, app === "claude" && !windows) : [];
     const stop = await run(["stop", name, "--space", space, "--json"], 35_000);
     const stopped = running.length && stop.code === 0 && await until(async ms => {
       const read = await rows(Math.min(ms, 10_000));
@@ -234,13 +243,15 @@ async function roundTrip({ run, decode, model, markers, record }) {
   const first = sent?.stored && await until(count, 60_000);
   if (first) await pause(3_000);
   const replies = first ? await count(10_000) : 0;
-  record(replies === 1 && model.seen.filter(item => item.dm).length === 1, "one model delivery and one addressed DM reply were not both confirmed");
+  const deliveries = model.seen.filter(item => item.dm).length;
+  const sawTool = model.seen.some(item => item.tool);
+  record(replies === 1 && deliveries === 1, `model deliveries=${deliveries} addressed replies=${replies ?? "unread"} reply tool seen=${sawTool ? "yes" : "no"}`);
 }
 
 let ok = 0, bad = 0, notOffered = 0;
 function record(passed, reason) {
   const check = checks[ok + bad + notOffered];
-  if (passed) { ok++; console.log(`ok ${check}`); }
+  if (passed) { ok++; console.log(`ok ${check}${check === checks[3] ? `: ${reason}` : ""}`); }
   else { bad++; console.log(`BAD ${check}: ${reason}`); }
 }
 if (spec) {

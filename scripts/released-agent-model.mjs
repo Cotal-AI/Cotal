@@ -25,7 +25,7 @@ function anthropic(model, instruction) {
 function responses(instruction) {
   const id = `resp_${randomUUID()}`;
   const item = instruction.tool
-    ? { type: "function_call", id: `fc_${randomUUID()}`, call_id: `call_${randomUUID()}`, name: instruction.tool, arguments: JSON.stringify(instruction.args), status: "completed" }
+    ? { type: "function_call", id: `fc_${randomUUID()}`, call_id: `call_${randomUUID()}`, name: instruction.tool, ...(instruction.namespace ? { namespace: instruction.namespace } : {}), arguments: JSON.stringify(instruction.args), status: "completed" }
     : { type: "message", id: `msg_${randomUUID()}`, role: "assistant", content: [{ type: "output_text", text: instruction.text, annotations: [] }] };
   return [
     { type: "response.created", response: { id } },
@@ -51,6 +51,7 @@ export async function modelServer(protocol, markers, { app, model }) {
   const seen = [];
   let sender;
   let searched = false;
+  let listed = false;
   const server = createServer((req, res) => {
     let raw = "";
     req.setEncoding("utf8");
@@ -71,17 +72,26 @@ export async function modelServer(protocol, markers, { app, model }) {
       // Replayed history on a tool continuation is not another delivery of the DM.
       const continuation = Array.isArray(input) && (input.at(-1)?.role === "tool" || input.at(-1)?.type === "function_call_output" || input.at(-1)?.content?.some?.(item => item.type === "tool_result"));
       const dm = !continuation && JSON.stringify(last ?? "").includes(markers.dm);
-      const tools = (body.tools ?? []).map(tool => tool.name ?? tool.function?.name).filter(name => typeof name === "string");
-      const tool = tools.find(name => /(?:^|[_\.])cotal_dm$/.test(name));
+      const offered = Array.isArray(body.tools) ? body.tools : [];
+      if (app === "codex" && dm && !listed) {
+        listed = true;
+        const label = value => typeof value === "string" && /^[a-z0-9_.-]{1,120}$/i.test(value) ? value : "?";
+        const describe = ({ type, name, tools, function: fn }) => `${label(type)}:${label(name ?? fn?.name)}${Array.isArray(tools) ? `(${tools.map(inner => label(inner.name ?? inner.function?.name)).join(",")})` : ""}`;
+        console.log(`info Codex tool names: ${offered.map(describe).join(" ") || "none"}`);
+      }
+      const tools = offered.flatMap(item => item.type === "namespace" && Array.isArray(item.tools)
+        ? item.tools.map(inner => ({ name: inner.name ?? inner.function?.name, namespace: item.name }))
+        : [{ name: item.name ?? item.function?.name }]);
+      const tool = tools.find(({ name }) => typeof name === "string" && /(?:^|[_\.])cotal_dm$/.test(name));
       if (tools.length || dm) seen.push({ persona: raw.includes(markers.persona), dm, tool: Boolean(tool) });
       let instruction = { text: "The local model answered." };
       if (app === "hermes" && dm) {
         // Hermes returns its final text to the DM sender through the gateway adapter.
         instruction = { text: markers.reply };
       } else if ((dm || searched && raw.includes(markers.dm)) && tool && sender) {
-        instruction = { tool, args: { to: sender, text: markers.reply } };
+        instruction = { tool: tool.name, namespace: tool.namespace, args: { to: sender, text: markers.reply } };
         searched = false;
-      } else if (dm && !tool && tools.includes("ToolSearch")) {
+      } else if (dm && !tool && tools.some(({ name }) => name === "ToolSearch")) {
         instruction = { tool: "ToolSearch", args: { query: "select:mcp__cotal__cotal_dm", max_results: 3 } };
         searched = true;
       }
