@@ -54,7 +54,7 @@ function need(name: string): string {
 export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenBridgePipe }, opts: { managedProfile?: boolean; adoptedProfile?: boolean; version?: string } = {}): Sidecar {
   const config = configFromEnv();
   config.connector = "hermes"; // advertise the host harness on our AgentCard (meta.connector)
-  // The gateway posts every turn's output, and its own busy notices, back to the channel as a reply
+  // The gateway posts every turn's output back to the channel as a reply
   // to the message that started the turn. A peer's reply is therefore never a new task for us.
   config.channelRepliesPullOnly = true;
   let bridge: BridgeServer | undefined;

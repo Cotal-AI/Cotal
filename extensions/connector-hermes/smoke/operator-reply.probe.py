@@ -183,6 +183,17 @@ def reply(chat_id, text, reply_to=None):
     return step
 
 
+def status(chat_id, text):
+    """A gateway status line, sent the way every supported Hermes sends one (``_send_or_update_status_coro``)."""
+    async def step():
+        sender = getattr(adapter, "send_or_update_status", None)
+        if callable(sender):
+            await sender(chat_id, "lifecycle", text, metadata=None)
+        else:
+            await adapter.send(chat_id, text, metadata=None)
+    return step
+
+
 SCENARIOS = {
     "command": lambda: turn(OPERATOR, [reply("operator", "Session: 3 messages")]),
     "model": lambda: turn(OPERATOR, [model_call("cotal", "operator", "the answer"), reply("operator", "the answer")]),
@@ -203,6 +214,10 @@ SCENARIOS = {
         model_started("operator", "checking"), reply("operator", "terminal: ls"), reply("operator", "API call failed"),
     ]),
     "cancelled": lambda: turn(OPERATOR, [model_started("operator", "checking"), reply("operator", "terminal: ls")], outcome="cancelled"),
+    "peer_status": lambda: turn(PEER, [
+        status("dm:u_peer.ada", "Provider temporarily unavailable, retrying"), status("channel:general", "Context compression deferred"), reply("dm:u_peer.ada", "hello ada"),
+    ]),
+    "operator_status": lambda: turn(OPERATOR, [model_started("operator"), status("operator", "API call failed after 3 retries")]),
     "peer_answered": lambda: turn(OPERATOR, [
         model_started("operator"), model_call("cotal", "u_peer.ada", "peer work"), reply("operator", "API call failed"),
     ]),
