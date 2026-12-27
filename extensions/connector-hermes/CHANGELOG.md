@@ -1,5 +1,12 @@
 # @cotal-ai/connector-hermes
 
+## 0.239.0
+
+### Patch Changes
+
+- 013ec99: Managed Hermes agents can sleep and wake with all their conversations on Linux and macOS. Their private profile survives restarts, and wake refuses if the Manager's recorded profile cannot be reopened.
+- d4bd2aa: `cotal_inbox` of a Pi or Hermes agent that Cotal runs now takes `peek`, as on the other connectors. A peek shows the messages that wait for automatic delivery and clears nothing. The tool's reply told the agent to peek, but these two connectors offered no such argument, so an agent could not read a waiting message during a long turn.
+
 ## 0.238.0
 
 No changes in this release.
