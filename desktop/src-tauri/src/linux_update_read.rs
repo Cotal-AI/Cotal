@@ -74,29 +74,19 @@ fn has_record(state: &Path) -> bool {
     }
 }
 
-/// The run last-installed.json names, which must have ended installed. A pointer that names nothing readable is an error.
+/// A pointer can name a verified install before its ended record is committed. Until then there is no applied receipt.
 fn last_installed(state: &Path) -> Result<Option<Run>, ()> {
-    let attempt = read_pointer(&state.join("last-install.json"));
-    let proof = read_pointer(&state.join("last-installed.json"));
-    if let Some(run) = matching_attempt(state, &attempt, &proof) {
-        return Ok(run.installed().then_some(run));
-    }
-    installed_named_by(state, proof)
-}
-
-fn matching_attempt(state: &Path, attempt: &Pointer, proof: &Pointer) -> Option<Run> {
-    match (attempt, proof) {
-        (Pointer::Names(attempt), Pointer::Names(proof)) if attempt == proof => {
-            read_run(state, proof).ok().filter(|run| run.installed() || run.ended.is_none() && run.at_install())
-        }
-        _ => None,
-    }
+    installed_named_by(state, read_pointer(&state.join("last-installed.json")))
 }
 
 fn installed_named_by(state: &Path, pointer: Pointer) -> Result<Option<Run>, ()> {
     match pointer {
         Pointer::Absent => Ok(None),
-        Pointer::Names(run) => read_run(state, &run).ok().filter(Run::installed).map(Some).ok_or(()),
+        Pointer::Names(run) => match read_run(state, &run) {
+            Ok(run) if run.installed() => Ok(Some(run)),
+            Ok(run) if run.ended.is_none() && run.at_install() => Ok(None),
+            _ => Err(()),
+        },
         Pointer::Invalid | Pointer::Unknown => Err(()),
     }
 }
@@ -143,15 +133,7 @@ fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAns
         view.unresolved = Some(true);
         return view;
     }
-    // Both pointers can name the new install before its ended record commits it.
-    let matched = matching_attempt(state, &last_install, &last_installed);
-    if let Some(run) = matched.as_ref().filter(|run| run.ended.is_none()) {
-        return committing_view(state, current, run, unit);
-    }
-    let proven = match matched {
-        Some(run) => Some(run),
-        None => match installed_named_by(state, last_installed) { Ok(proven) => proven, Err(()) => return unreadable() },
-    };
+    let Ok(proven) = installed_named_by(state, last_installed) else { return unreadable() };
     let pending = match last_install {
         Pointer::Absent => None,
         Pointer::Names(run) if proven.as_ref().is_some_and(|proven| proven.run == run) => None,
@@ -172,7 +154,7 @@ fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAns
     };
     if let Some(run) = pending {
         return paused(match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
-            Some(latest) if stopped.is_none() => active_view(latest, &latest.unit_answer(unit)),
+            Some(latest) if stopped.is_none() => unended_view(state, current, latest, unit, read, true),
             _ => phase_view("unconfirmed", None, None),
         });
     }
@@ -190,25 +172,11 @@ fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAns
                 record_view_from(state, current, unit, read, Some((original, Some(other_can_run))))
             }
             Some((_, other_can_run)) => stopped_view(latest, &runs, other_can_run.unwrap_or(false)),
-            None => unended_view(state, current, latest, unit, read),
+            None => unended_view(state, current, latest, unit, read, false),
         };
     }
     let mut view = latest_view(latest, current);
     view.checked_at = latest.ended;
-    view
-}
-
-fn committing_view(state: &Path, current: &str, run: &Run, unit: &impl Fn(&str) -> UnitAnswer) -> UpdateView {
-    let mut view = active_view(run, &run.unit_answer(unit));
-    if view.phase == "installing" { return view; }
-    if let Ok(fresh) = read_run(state, &run.run) {
-        if fresh.installed() {
-            view = latest_view(&fresh, current);
-            view.checked_at = fresh.ended;
-            return view;
-        }
-    }
-    view.unresolved = Some(true);
     view
 }
 
@@ -220,10 +188,12 @@ fn active_view(run: &Run, answer: &UnitAnswer) -> UpdateView {
     }
 }
 
-fn unended_view(state: &Path, current: &str, run: &Run, unit: &impl Fn(&str) -> UnitAnswer, read: &impl Fn(&Path) -> Pointer) -> UpdateView {
+fn unended_view(state: &Path, current: &str, run: &Run, unit: &impl Fn(&str) -> UnitAnswer, read: &impl Fn(&Path) -> Pointer,
+    pending: bool) -> UpdateView {
     let answer = run.unit_answer(unit);
-    if !answer.stopped_run(&run.run) { return active_view(run, &answer); }
-    // Once the invocation is dead it cannot advance, but its final write may have happened after the first read.
+    let active = active_view(run, &answer);
+    if active.phase == "installing" || !pending && !answer.stopped_run(&run.run) { return active; }
+    // The final write can race the unit read. Reread the full record before interpreting the answer.
     record_view_from(state, current, unit, read, Some((run, None)))
 }
 

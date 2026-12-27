@@ -176,6 +176,43 @@ fn matching_pointers_wait_for_the_ended_install_record() {
     assert_eq!((ended.phase, unresolved(&ended)), ("current", None));
 }
 
+#[test]
+fn administrator_install_can_follow_an_uncommitted_install() {
+    const V: &str = "dddddddddddddddddddddddddddddddd";
+    let state = state();
+    put(&state, &format!("runs/{U}.json"), &running(U, 2000, "install"));
+    let admin = running(V, 3000, "install").replace("\"scheduled\"", "\"admin-install\"");
+    put(&state, &format!("runs/{V}.json"), &admin);
+    put(&state, "last-install.json", &pointer(V));
+    put(&state, "last-installed.json", &pointer(U));
+    let active = read_view(&state.0, WINDOW, || true, || false, |unit| {
+        assert_eq!(unit, "cotal-package-update@admin-install.service");
+        UnitAnswer::Read { active_state: "activating".into(), invocation_id: V.into() }
+    });
+    assert_eq!((active.phase, unresolved(&active)), ("installing", None));
+    let failed = admin.replace("\"running\"", "\"ended\"").replace("\"outcome\":null", "\"outcome\":\"failed\"")
+        .replace("\"code\":null", "\"code\":\"install\"").replace("\"ended\":null", "\"ended\":3001");
+    put(&state, &format!("runs/{V}.json"), &failed);
+    let paused = view(&state);
+    assert_eq!((paused.phase, unresolved(&paused)), ("unconfirmed", Some(true)));
+    assert!(crate::linux_update_read::read_applied(&state.0).unwrap().is_none());
+}
+
+#[test]
+fn finishing_during_the_unit_read_still_checks_the_full_run_set() {
+    let state = state();
+    let file = format!("runs/{U}.json");
+    put(&state, &file, &running(U, 2000, "install"));
+    put(&state, "last-install.json", &pointer(U));
+    put(&state, "last-installed.json", &pointer(U));
+    let view = read_view(&state.0, WINDOW, || true, || false, |_| {
+        put(&state, &file, &proven(U, 2000));
+        put(&state, &format!("runs/{P}.json"), "{");
+        UnitAnswer::Read { active_state: "inactive".into(), invocation_id: U.into() }
+    });
+    assert_eq!((view.phase, view.reason.as_deref()), ("failed", Some("unreadable-result")));
+}
+
 /// The worker pauses when either pointer file does not read as one pointer (a symlink, malformed or not a file), and only the
 /// administrator's install passes, so the window offers it. A pointer that reads but names a missing run is the landed reader
 /// tests' unreadable result and is not touched here. Controls: equal readable pointers, and a pending install still running.
