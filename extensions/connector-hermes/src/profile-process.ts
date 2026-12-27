@@ -54,8 +54,8 @@ export function terminalGroup(group: number): Set<string> {
   const rows = systemRead("/bin/ps", ["-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="]).split("\n").map((line) => line.trim().split(/\s+/));
   if (!rows.every(([pid, parent, pgid, state]) => [pid, parent, pgid].every((value) => /^-?\d+$/.test(value ?? "")) && state))
     throw new Error("Hermes could not read the terminal's process group");
-  return new Set(rows.filter(([, parent, pgid, state]) => Number(pgid) === group && Number(parent) !== process.pid && !state!.startsWith("Z"))
-    .map(([pid]) => `${pid} ${startToken(Number(pid)) ?? ""}`));
+  const members = rows.filter(([, parent, pgid, state]) => Number(pgid) === group && Number(parent) !== process.pid && !state!.startsWith("Z"));
+  return new Set(gatewayChildren(members.map(([pid]) => Number(pid))).map(({ pid, start }) => `${pid} ${start}`));
 }
 
 export function gatewayParentAlive(entry: ProcessPin): boolean {
