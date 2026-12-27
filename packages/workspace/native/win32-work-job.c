@@ -28,6 +28,8 @@ static napi_value windows_error(napi_env env, const char *reason) {
   return error(env, text);
 }
 
+/* The name is global so that a Manager in another session of this user finds the job. Any user may create a
+ * job there: Windows asks for SeCreateGlobalPrivilege only for file mappings and symbolic links. */
 static int job_name(napi_env env, napi_value value, wchar_t name[64]) {
   static const wchar_t prefix[] = L"Global\\CotalWork-";
   size_t length, first = (sizeof(prefix) / sizeof(*prefix)) - 1;

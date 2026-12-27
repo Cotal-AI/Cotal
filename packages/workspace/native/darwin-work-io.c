@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <termios.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -174,6 +175,17 @@ static ssize_t transfer(int fd, void *buffer, size_t size, bool writing) {
   return (ssize_t)completed;
 }
 
+/* 1: a connection waits. 0: none came in time. -1: errno tells why. A signal does not end the wait. */
+static int wait_for_connection(int listener, int timeout_ms) {
+  uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + (uint64_t)timeout_ms * 1000000;
+  struct pollfd ready = {.fd = listener, .events = POLLIN};
+  for (;;) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    int got = poll(&ready, 1, now < end ? (int)((end - now + 999999) / 1000000) : 0);
+    if (got >= 0 || errno != EINTR) return got;
+  }
+}
+
 static napi_value relay(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value args[4];
@@ -182,8 +194,9 @@ static napi_value relay(napi_env env, napi_callback_info info) {
   if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc != 4 ||
       napi_get_value_int32(env, args[0], &listener) != napi_ok || napi_get_value_int32(env, args[1], &pid) != napi_ok ||
       napi_get_value_uint32(env, args[2], &version) != napi_ok || napi_get_value_int32(env, args[3], &terminal) != napi_ok) return NULL;
-  struct pollfd ready = {.fd = listener, .events = POLLIN};
-  if (poll(&ready, 1, 15000) <= 0) { errno = ETIMEDOUT; return failure(env, "the work launcher did not connect"); }
+  int connected = wait_for_connection(listener, 15000);
+  if (connected == 0) errno = ETIMEDOUT;
+  if (connected <= 0) return failure(env, "the work launcher did not connect");
   int peer = accept(listener, NULL, NULL);
   if (peer < 0) return failure(env, "could not accept the work launcher");
   if (!matching_peer(peer, (uint32_t)pid, version)) {

@@ -10,6 +10,7 @@ import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
+import type { FailedReplacement } from "./sleep.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
@@ -56,7 +57,7 @@ export interface SeatCustodyDeps {
   endpoint: () => CotalEndpoint;
   runtimeFor: (kind: string) => ExecutionRuntime;
   requiredRuntime: () => ExecutionRuntime;
-  recoverStoppedLaunch: (record: SeatRecord) => Promise<boolean>;
+  recoverStoppedLaunch: (record: SeatRecord, attempt?: FailedReplacement) => Promise<boolean>;
   keepAdoptedExit: (record: SeatRecord, handle: AgentHandle) => Promise<boolean>;
   watchAdoptedExit: (agent: ManagedAgent, record: SeatRecord) => void;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
@@ -81,7 +82,7 @@ export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
     endpoint: () => m["ep"],
     runtimeFor: (kind) => m["runtimeFor"](kind),
     requiredRuntime: () => m["requiredRuntime"],
-    recoverStoppedLaunch: (record) => m["sleepComponent"].recoverStoppedLaunch(record),
+    recoverStoppedLaunch: (record, attempt) => m["sleepComponent"].recoverStoppedLaunch(record, attempt),
     keepAdoptedExit: (record, handle) => m["sleepComponent"].keepAdoptedExit(record, handle),
     watchAdoptedExit: (agent, record) => m["sleepComponent"].watchAdoptedExit(agent, record),
     withLifecycleExecutor: (pin, fn) => m["withLifecycleExecutor"](pin, fn),
@@ -466,8 +467,16 @@ export class SeatCustody {
   /** Restart a supervised seat whose manager ended without stopping it (#4094), as one restart of
    *  its own policy. It goes through the resume launch, so the seat comes back under the same name,
    *  lifecycle uid, credential, persona and cwd, and a pending turn addressed to it is served to it.
-   *  Returns why it could not, and the caller then retires the lifecycle. */
+   *  A seat that could not be restarted is kept stopped when its conversation can be opened again.
+   *  Returns why neither was possible, and the caller then retires the lifecycle. */
   async restartSupervisedSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {
+    const failed: Pick<SupervisedRestart, "attempt"> = {};
+    const refusal = await this.launchSupervisedRestart(row, record, failed);
+    if (refusal === undefined || !record.launchBoot || custodyStopWasRequested(row.runtime)) return refusal;
+    return await this.deps.recoverStoppedLaunch(record, failed.attempt) ? undefined : refusal;
+  }
+
+  private async launchSupervisedRestart(row: StaticManagedSlotRow, record: SeatRecord, failed: Pick<SupervisedRestart, "attempt">): Promise<string | undefined> {
     const policy = record.supervise;
     if (policy === undefined) return "its spawn carried no restart policy";
     if (custodyStopWasRequested(row.runtime)) return "its former process was stopped on request";
@@ -492,7 +501,9 @@ export class SeatCustody {
     const joinedAfter = this.deps.endpoint().getRoster()
       .filter((p) => p.card.id === principal && p.lifecycleUid === row.lifecycleUid)
       .reduce((max, p) => Math.max(max, p.ts), 0) + 1;
-    const reply = await this.deps.resumeSupervisedAgent(record.agent, { policy, crashes, joinedAfter });
+    const supervised: SupervisedRestart = { policy, crashes, joinedAfter };
+    const reply = await this.deps.resumeSupervisedAgent(record.agent, supervised);
+    failed.attempt = supervised.attempt;
     const live = this.deps.agentFor(row.alias);
     if (reply.ok) {
       console.error(`! ${row.alias}: restarted under the same lifecycle after its manager stopped (${crashes.length}/${policy.restarts})`);

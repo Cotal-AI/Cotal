@@ -82,7 +82,7 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
         force.unref();
         return;
       }
-      if (closeWork && stopActive) return;
+      if (closeWork && (stopVerified || stopActive)) return;
       const close = closeWork ? async () => {
         if (opts?.graceful !== false && exit === undefined) await Promise.race([exited, delay(GRACE_MS)]);
         await closeWork();

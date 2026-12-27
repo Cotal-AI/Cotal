@@ -54,6 +54,10 @@ async function suite() {
   await inspectDarwinCoalitions();
   const support = probe();
   assert.ok(support.supported, support.supported ? undefined : support.reason);
+  const own = darwinProcessBinding().coalitionIdentity(process.pid);
+  assert.ok(own && darwinProcessBinding().signalIdentity(process.pid, own.version, false));
+  for (const [pid, version] of [[process.pid + 2 ** 32, own.version], [process.pid, own.version + 2 ** 32], [process.pid + 0.5, own.version], [-1, own.version]] as const)
+    assert.throws(() => darwinProcessBinding().signalIdentity(pid, version, false), /invalid macOS signal identity/, `${pid} ${version}`);
   const root = mkdtempSync(join(tmpdir(), "darwin-work-closure-"));
   const children: ChildProcess[] = [];
   const fixtures = new Map<number, number>();

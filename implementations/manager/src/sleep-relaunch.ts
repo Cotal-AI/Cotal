@@ -666,7 +666,7 @@ async function spawnWokenProcess(
       ...(pid !== undefined && start !== undefined ? { pid, start } : {}),
       boot, host: processHost(), group: originalProcessGroup(handle), workReference: handle.workReference,
     });
-    else if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, start, workReference: handle.workReference });
+    else if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, host: processHost(), start, workReference: handle.workReference });
   } catch (error) {
     try { handle.stop({ graceful: false }); } catch { /* The durable wake intent remains held. */ }
     return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${wakeEntry.name}'s wake process; custody was kept (${wakeFailureCause(error)})` };

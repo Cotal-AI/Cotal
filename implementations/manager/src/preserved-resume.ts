@@ -1,5 +1,5 @@
 import type { ExecutionConnector } from "./execution-connector.js";
-import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
+import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider, SpawnRefused } from "@cotal-ai/core";
 import type { ControlReply, LaunchOpts, LaunchSpec, Presence, RuntimeReference, UserAuthLaunch } from "@cotal-ai/core";
 import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, prepareSeatSkills, previewSeatSkills, userAuthStateDir, decideLaunchConsent, type SkillChoice } from "@cotal-ai/workspace";
 import { createHash, randomBytes } from "node:crypto";
@@ -1188,12 +1188,14 @@ export class PreservedResume {
       const keep = spec.sessionStatePath !== undefined && reopensStoppedRun(this.config, this.state, connector, runtime);
       if (keep) spec[beforeWorkScopeLaunch] = (reference, pid) => {
         unplaced = supervised === undefined;
+        if (supervised) supervised.attempt = { workReference: reference, unconfirmed: true };
         writeSeatRecord(this.config.workspaceRoot, {
           version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, agent: entry,
           crashes: supervised?.crashes ?? [], supervise: supervised?.policy,
           ...launchEvidence({ pid, workReference: reference }),
         });
       };
+      if (supervised) supervised.attempt = { unconfirmed: true };
       const handle = await this.spawnCustodied(runtime, entry.name, spec, entry.launch.cwd, custody, entry.launch.connector);
       const managed: ManagedAgent = {
         name: entry.name,
@@ -1251,6 +1253,8 @@ export class PreservedResume {
       };
       this.agents.set(entry.name, managed);
       unplaced = false;
+      // From here the seat stays managed until its exit is proved.
+      if (supervised) supervised.attempt = { handle };
       if (handle.workReference) this.refreshSeatRecord(managed);
       this.namesCapacity.placed(entry.name);
       if (this.config.resumeAttemptId) this.resumedAgentNames.add(entry.name);
@@ -1281,6 +1285,7 @@ export class PreservedResume {
         data: { name: managed.name, role: managed.role, agent: managed.agent, id: managed.id, mode: handle.kind, resumed: true },
       };
     } catch (e) {
+      if (supervised && e instanceof SpawnRefused) delete supervised.attempt;
       return { ok: false, error: rejectionText(e) };
     } finally {
       if (unplaced) this.dropSeatRecord({ name: entry.name, lifecycleUid: entry.identity.lifecycleUid });

@@ -7,7 +7,6 @@ import { makeManagerEndpointEvictionEvidence } from "./endpoint-evict.js";
 import { inlineSnapshotPath, removeInlineSnapshot } from "./launch.js";
 import { rejectionText, attemptCleanup, describeCleanupFailures, type CleanupFailure } from "@cotal-ai/core";
 import { type SeatRecord } from "./resume.js";
-import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { recordsBucket, epAuthBucket, ensureAuthorityStores, standaloneConnectOpts, credentialIdOf, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, issuedHorizon, type LifecycleStateTransport, type StaticManagedSlotRow } from "@cotal-ai/core";
@@ -78,7 +77,6 @@ export interface ManagedStaticLifecycleDeps {
   seatRecordFor: (row: StaticManagedSlotRow, recoverLive: boolean) => SeatRecord | "asleep" | "held" | undefined;
   restartSupervisedSeat: (row: StaticManagedSlotRow, record: SeatRecord) => Promise<string | undefined>;
   adoptSeat: (row: StaticManagedSlotRow, record: SeatRecord) => Promise<string | undefined>;
-  recoverStoppedLaunch: (record: SeatRecord) => Promise<boolean>;
   dropSeatRecord: (a: { name: string; lifecycleUid: string }) => void;
 }
 
@@ -109,7 +107,6 @@ export function managedStaticLifecycleDeps(m: Manager): ManagedStaticLifecycleDe
     seatRecordFor: (row, recoverLive) => m["seatRecordFor"](row, recoverLive),
     restartSupervisedSeat: (row, record) => m["restartSupervisedSeat"](row, record),
     adoptSeat: (row, record) => m["adoptSeat"](row, record),
-    recoverStoppedLaunch: (record) => m["sleepComponent"].recoverStoppedLaunch(record),
     dropSeatRecord: (a) => m["dropSeatRecord"](a),
   };
 }
@@ -1008,7 +1005,7 @@ export class ManagedStaticLifecycle {
           if (this.staticReconcileStopping) break;
           // A supervised seat is restarted; any other seat is adopted while it still runs.
           const refusal = record.supervise ? await this.deps.restartSupervisedSeat(row, record) : await this.deps.adoptSeat(row, record);
-          if (refusal === undefined || (record.supervise && record.launchBoot && !custodyStopWasRequested(row.runtime) && await this.deps.recoverStoppedLaunch(record))) {
+          if (refusal === undefined) {
             this.reconcilingAliases.delete(row.alias);
             continue;
           }

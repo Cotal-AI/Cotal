@@ -13,8 +13,9 @@ import { Manager } from "../src/manager.js";
 import { observedCustodyExit } from "../src/runtime/custodial-pty.js";
 import { preValidateWakeAuthority } from "../src/sleep-relaunch.js";
 import { ChangedRetainedAuthority } from "../src/preserved-resume.js";
-import { checkSeatRecordLaunch, readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, seatRecordPath, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
+import { checkSeatRecordLaunch, readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, seatRecordPath, type AsleepSeatRecord, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 import { spawnHeadless } from "../src/runtime/headless.js";
+import type { AsleepSeatEntry } from "../src/sleep.js";
 import { createRuntime } from "../src/runtime/index.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import { processHost } from "../src/runtime/stopped-processes.js";
@@ -90,7 +91,7 @@ if (o.name === "native-terminal") {
   process.stdin.on("data", () => console.log("native-input:" + process.stdout.columns + "x" + process.stdout.rows));
 }
 // The terminal closes with the program that held it. This agent outlives that, so its run has something left to end.
-if (o.name === "native-crash" && process.platform === "darwin") process.on("SIGHUP", () => {});
+if (o.name.startsWith("native-crash") && process.platform === "darwin") process.on("SIGHUP", () => {});
 const ep = new CotalEndpoint({space: o.space, servers: o.servers, creds: readFileSync(o.creds, "utf8"),
   lifecycleUid: o.lifecycleUid, acceptedToken: o.acceptedToken, channels: [], consume: false,
   card: {id: o.id, name: o.name, kind: "agent", meta: {"ai.cotal.manager.instance": process.env.COTAL_MANAGER_INSTANCE}}});
@@ -149,14 +150,17 @@ const noScope: RuntimeProvider = { kind: "runtime", name: unscopedRuntime, avail
   };
 } };
 registry.register(noScope);
+let recordedRuns = 0;
 /** Records each start as a contained run does, on a computer without containers too. */
 const recording: RuntimeProvider = { kind: "runtime", name: recordingRuntime, available: () => true, create: () => {
   const env = { DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(process.env.COTAL_SEAT_ROOT!, "missing-bus")}` };
   const pty = new LegacyPtyRuntime(env, new PtyWorkScopes(env, process.env.COTAL_SEAT_ROOT!, "linux"));
   return {
     kind: recordingRuntime, streamsTerminal: true, sleepPolicy: "stop",
+    reapWork: async () => {},
     spawn(name, spec: LaunchSpec, cwd) {
-      const record = (pid?: number) => (spec as ScopedLaunchSpec)[beforeWorkScopeLaunch]?.({ kind: recordingRuntime, id: `work-${"0".repeat(32)}` }, pid);
+      const id = `work-${String(++recordedRuns).padStart(32, "0")}`;
+      const record = (pid?: number) => (spec as ScopedLaunchSpec)[beforeWorkScopeLaunch]?.({ kind: recordingRuntime, id }, pid);
       record();
       startRecords.set(name, existsSync(recordPath(name)));
       if (failedStarts.delete(name)) throw new Error("the fixture could not start the process");
@@ -812,6 +816,109 @@ async function checkRecoverable(manager: TestManager, root: string, space: strin
   assert.equal(manager.row(name), undefined);
 }
 
+/** Rewrites a kept agent's record as one that an ordinary sleep wrote before its wake was interrupted. */
+function interruptOrdinaryWake(root: string, entry: AsleepSeatEntry, wakeProcess: AsleepSeatRecord["wakeProcess"]): void {
+  const { stopped: _stopped, priorProcesses: _prior, replacementProcesses: _replacements, ...record } = entry.record;
+  entry.record = { ...record, state: "waking", sleep: { ...record.sleep, reopen: false }, wakeProcess };
+  writeAsleepSeatRecord(root, entry.record);
+}
+
+/** Only an earlier boot of the same computer proves that the process of an interrupted wake is gone. */
+async function checkInterruptedOrdinaryWake(manager: TestManager, root: string): Promise<void> {
+  const name = "interrupted-ordinary-wake";
+  const first = await start(manager, root, name);
+  process.kill(first.agentPid, "SIGKILL");
+  await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+  const sleep = manager["sleepComponent"];
+  const entry = sleep.asleepEntry(name);
+  assert.ok(entry);
+  const boot = bootIdentity()!, earlier = differentBoot(boot), host = processHost();
+  assert.ok(host);
+  const starter = { pid: first.pid, start: "1" };
+  const unproved = [{ ...starter, boot: earlier }, { ...starter, boot: earlier, host: "0".repeat(64) },
+    ...(process.platform === "win32" ? [{ ...starter, boot: String(Number(boot) + 1), host }] : [])];
+  for (const wakeProcess of unproved) {
+    interruptOrdinaryWake(root, entry, wakeProcess);
+    assert.equal(sleep["restoreInterruptedWake"](entry), false, JSON.stringify(wakeProcess));
+    assert.equal(entry.record.state, "waking");
+  }
+  interruptOrdinaryWake(root, entry, { ...starter, boot: earlier, host });
+  assert.equal(sleep["restoreInterruptedWake"](entry), true);
+  assert.equal(entry.record.state, "asleep");
+  assert.ok((await manager.despawn(name)).ok);
+}
+
+/** An agent can be kept before the Manager's endpoint is registered. Its presence follows the registration. */
+async function checkKeptBeforeRegistration(manager: TestManager, root: string): Promise<void> {
+  const name = "kept-before-registration";
+  const first = await start(manager, root, name);
+  const sleep = manager["sleepComponent"];
+  sleep["keepersCanStart"] = false;
+  try {
+    process.kill(first.agentPid, "SIGKILL");
+    await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
+    await sleep["seatLocks"].get(name);
+    assert.equal(sleep.asleepEntry(name)?.keeper, undefined, "no keeper asks for a credential yet");
+    await sleep.recoverBootSleepers();
+  } finally { sleep["keepersCanStart"] = true; }
+  assert.ok(sleep.asleepEntry(name)?.keeper);
+  await until(() => manager["ep"].getRoster().some((peer) => peer.lifecycleUid === first.uid && peer.status === "asleep") ? true : undefined);
+  assert.ok((await manager.despawn(name)).ok);
+}
+
+/** A restart that failed after it could start a process is one more run that a later start must prove ended. */
+async function checkFailedSupervisedRestart(manager: TestManager, root: string, space: string): Promise<void> {
+  const name = "failed-restart";
+  const first = await start(manager, root, name, connector, recordingRuntime);
+  const live = readSeatRecord(root, space, name);
+  assert.ok(live?.launchBoot && live.agent.identity.mode === "static");
+  manager.forget(name);
+  process.kill(first.pid, "SIGKILL");
+  await until(() => probeLiveness(first.pid) === "dead" ? true : undefined);
+  const launchWorkReference = { kind: recordingRuntime, id: `work-${"f".repeat(32)}` };
+  const record = { ...live, supervise: { restarts: 3, windowMs: 60_000 }, launchBoot: differentBoot(live.launchBoot), launchWorkReference };
+  const row = { alias: name, actor: live.agent.identity.id, lifecycleUid: first.uid, runtime: { kind: recordingRuntime, id: "seat" } };
+  failedStarts.add(name);
+  assert.equal(await manager["restartSupervisedSeat"](row as never, record), undefined);
+  assert.equal(failedStarts.has(name), false, "the restart reached its launch");
+  const entry = manager["sleepComponent"].asleepEntry(name);
+  assert.ok(entry?.record.stopped);
+  assert.equal(entry.record.priorProcesses?.workReference?.id, launchWorkReference.id);
+  const [attempt] = entry.record.replacementProcesses ?? [];
+  assert.ok(attempt?.workReference && attempt.workReference.id !== launchWorkReference.id);
+  assert.equal(attempt.boot, bootIdentity());
+  assert.equal(attempt.unconfirmed, true);
+  const refused = await manager.wake(name);
+  assert.equal(refused.code, "failed-precondition", JSON.stringify(refused));
+  assert.match(refused.error ?? "", /replacement 1: /);
+  entry.record = { ...entry.record, replacementProcesses: [{ ...attempt, boot: record.launchBoot }] };
+  writeAsleepSeatRecord(root, entry.record);
+  const removed = await manager.despawn(name);
+  assert.ok(removed.ok, JSON.stringify(removed));
+}
+
+/** A second stop must not check a run again that was already verified ended. */
+async function checkRepeatedHeadlessStop(root: string): Promise<void> {
+  let closes = 0, child: number | undefined;
+  const scopes = {
+    closesOnStop: true,
+    prepare: () => ({ reference: { kind: "pty", id: `work-${"0".repeat(32)}` }, record: (pid: number | undefined) => { child = pid; } }),
+    close: async () => {
+      if (++closes > 1) throw new Error("the work record is gone");
+      process.kill(child!, "SIGKILL");
+    },
+  } as unknown as PtyWorkScopes;
+  const spec: LaunchSpec = { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], env: { PATH: process.env.PATH ?? "" }, headless: true };
+  const handle = spawnHeadless("repeated-stop", spec, root, scopes);
+  for (let stop = 0; stop < 2; stop++) {
+    handle.stop({ graceful: false });
+    await handle.waitForExit?.();
+    assert.equal(handle.status(), "exited");
+    await delay(20); // The first stop is over, also inside the handle.
+  }
+  assert.equal(closes, 1);
+}
+
 async function checkInterruptedWakeOnBoot(manager: TestManager, root: string, restart: RestartManager): Promise<void> {
   const name = "interrupted-wake";
   const first = await start(manager, root, name, connector, unscopedRuntime);
@@ -909,6 +1016,9 @@ async function checkEndedWhileAway(manager: TestManager, root: string, space: st
   assert.equal(record.stopped.signal, 9);
   assert.equal(record.priorProcesses.group, first.pid);
   assert.equal(manager.row(name)?.status, "asleep");
+  // The agent was kept before the Manager's endpoint was registered. Others still see that it sleeps.
+  assert.ok(manager["sleepComponent"].asleepEntry(name)?.keeper);
+  await until(() => manager["ep"].getRoster().some((peer) => peer.lifecycleUid === first.uid && peer.status === "asleep") ? true : undefined);
   // A released seat keeps this reference while it is adopted. It names the process that ended.
   writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid: first.uid, kind: "pty", id: reference.id });
   const woke = await manager.wake(name);
@@ -1000,6 +1110,11 @@ async function main(): Promise<void> {
       await cell(checkHeadlessHandover(manager, root, true));
       await cell(checkHeadlessHandover(manager, root, false));
     }
+
+    await cell(checkRepeatedHeadlessStop(root));
+    await cell(checkKeptBeforeRegistration(manager, root));
+    await cell(checkInterruptedOrdinaryWake(manager, root));
+    await cell(checkFailedSupervisedRestart(manager, root, space));
 
     await cell(checkBootWake(manager, root, space, restart));
     if (process.platform !== "win32") {
@@ -1108,8 +1223,14 @@ async function nativeManager(): Promise<void> {
       await manager.start();
       return manager;
     });
+    for (const action of ["wake", "despawn"] as const) manager = await checkNativeInterruptedWake(manager, root, space, action, async () => {
+      await manager.stop();
+      manager = makeManager();
+      await manager.start();
+      return manager;
+    });
     if (process.platform === "darwin") await checkUncontainedHeadlessStop(root);
-    emitSentinel({ passed: process.platform === "darwin" ? 5 : 4, failed: 0 });
+    emitSentinel({ passed: process.platform === "darwin" ? 7 : 6, failed: 0 });
   } finally {
     try { await manager.stop({ withAgents: true }); }
     finally {
@@ -1178,6 +1299,37 @@ async function checkNativeCrash(manager: TestManager, root: string, space: strin
   await until(() => defaultStartToken(survivor) !== token ? true : undefined);
   assert.notEqual(readSeatRecord(root, space, name)?.launchWorkReference?.id, run);
   assert.ok((await manager.despawn(name)).ok);
+  return manager;
+}
+
+/** The Manager ends during a wake. The program that started the agent is gone, and the agent goes on. */
+async function checkNativeInterruptedWake(manager: TestManager, root: string, space: string, action: "wake" | "despawn", restart: RestartManager): Promise<TestManager> {
+  const name = `native-crash-${action}`;
+  const first = await start(manager, root, name);
+  const live = readSeatRecord(root, space, name);
+  const startToken = defaultStartToken(first.pid), token = defaultStartToken(first.agentPid);
+  assert.ok(live?.version === "cotal-seat-record/v2" && live.launchWorkReference && startToken && token && first.pid !== first.agentPid);
+  manager.forget(name);
+  process.kill(first.pid, "SIGKILL");
+  await until(() => defaultStartToken(first.pid) !== startToken ? true : undefined);
+  const { launchBoot, launchHost: host, launchProcess: _process, launchWorkReference: workReference, ...record } = live;
+  assert.ok(launchBoot);
+  writeAsleepSeatRecord(root, {
+    ...record, state: "waking", agent: { ...live.agent, launch: { ...live.agent.launch, sessionId: first.session } },
+    sleep: { at: Date.now(), sessionId: first.session, reopen: false, keepers: [] },
+    wakeProcess: { pid: first.pid, start: startToken, boot: launchBoot, host, workReference },
+  });
+  manager = await restart();
+  assert.equal(manager.row(name)?.status, "waking", "the end of the starting program does not prove the agent's end");
+  assert.equal(defaultStartToken(first.agentPid), token, "the boot ends no agent");
+  const reply = await manager[action](name);
+  assert.ok(reply.ok, JSON.stringify(reply));
+  assert.notEqual(defaultStartToken(first.agentPid), token);
+  if (action === "wake") {
+    assert.equal((reply.data as { sessionId: string }).sessionId, first.session);
+    assert.ok((await manager.despawn(name)).ok);
+  }
+  assert.equal(manager.row(name), undefined);
   return manager;
 }
 

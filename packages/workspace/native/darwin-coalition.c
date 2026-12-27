@@ -167,12 +167,16 @@ static napi_value members(napi_env env, napi_callback_info info) {
 static napi_value signal_identity(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value args[3], result;
-  uint32_t pid, version;
+  /* A conversion to an integer type would wrap a wrong number to another process's identity. */
+  double pid_number, version_number;
   bool terminate;
   if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc != 3 ||
-      napi_get_value_uint32(env, args[0], &pid) != napi_ok || pid == 0 || pid > INT32_MAX ||
-      napi_get_value_uint32(env, args[1], &version) != napi_ok || version == 0 ||
+      napi_get_value_double(env, args[0], &pid_number) != napi_ok || !(pid_number >= 1 && pid_number <= INT32_MAX) ||
+      pid_number != (int32_t)pid_number ||
+      napi_get_value_double(env, args[1], &version_number) != napi_ok || !(version_number >= 1 && version_number <= UINT32_MAX) ||
+      version_number != (uint32_t)version_number ||
       napi_get_value_bool(env, args[2], &terminate) != napi_ok) return error_at(env, "invalid macOS signal identity", EINVAL);
+  uint32_t pid = (uint32_t)pid_number, version = (uint32_t)version_number;
   audit_signal send_signal = (audit_signal)dlsym(RTLD_DEFAULT, "proc_signal_with_audittoken");
   if (!send_signal) return error_at(env, "macOS does not provide PID-version-safe signalling", ENOTSUP);
   // XNU resolves the PID and its version together while holding a process reference.

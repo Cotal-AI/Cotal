@@ -26,7 +26,8 @@ type Terminal = Pick<pty.IPty, "pid" | "write" | "resize" | "kill" | "onData" | 
 function recordTerminal(work: PreparedPtyWork, proc: Terminal): void {
   try { work.record(proc.pid); }
   catch (error) {
-    try { proc.kill("SIGKILL"); } catch { /* launcher already exited */ }
+    // ConPTY takes no signal name.
+    try { proc.kill(process.platform === "win32" ? undefined : "SIGKILL"); } catch { /* launcher already exited */ }
     throw error;
   }
 }
