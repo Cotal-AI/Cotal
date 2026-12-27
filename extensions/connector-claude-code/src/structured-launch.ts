@@ -38,6 +38,17 @@ export interface StructuredLaunchPlan {
   readonly model?: string;
   /** False where Claude runs without the folder's own settings, because nothing verifies that the person accepted this folder in Claude Code. */
   readonly folderSettings?: false;
+  /** The instructions in the agent's own file. They go to Claude with its first request, see {@link structuredSystemText}. */
+  readonly persona?: string;
+}
+
+/** What the agent is told where Claude runs without the folder's own settings. Nothing else shows it that rules are missing. */
+const WITHOUT_FOLDER_SETTINGS = `Cotal couldn't verify that the person accepted this folder in Claude Code. Claude Code started without project and local settings, including their deny and ask rules, and without what else the folder brings: its CLAUDE.md and rules, skills, agents, commands, hooks and MCP servers. If your work depends on one of them, say so. The person can open Claude Code in this folder and accept it there. In a repository Cotal also asks Git which folders belong to it, so Git has to be installed. Both are checked again when you are started again.`;
+
+/** Everything Cotal adds to Claude's system prompt, in one text. Claude keeps only one: the text its first request brings replaces the one
+ *  that its arguments name, so the agent's own instructions can't travel there beside the briefing. */
+export function structuredSystemText(plan: Pick<StructuredLaunchPlan, "persona" | "folderSettings">, briefing: string): string {
+  return [...(plan.persona ? [plan.persona] : []), briefing, ...(plan.folderSettings === false ? [WITHOUT_FOLDER_SETTINGS] : [])].join("\n\n");
 }
 
 /** Whether a seat runs without Claude's terminal when its launch does not say. On Windows Claude draws
@@ -187,14 +198,13 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
     plan.args.push(...pin.args);
     const agentFile = opts.configPath && resolve(opts.configPath);
     const persona = agentFile ? loadAgentFile(agentFile).persona : undefined;
-    if (persona) plan.args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", persona));
     return { command: process.execPath, args: [controller], headless: true, control, artifacts, ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}), env: {
       ...env, ...pin.env, ...aclEnv(opts), ...nameEnv(opts), ...skillsEnv(opts.skills),
       ...materialEnv({ ...opts, control }, artifacts),
       ...seatFileEnv(plan, opts, env, artifacts),
       ...firstCommandEnv(opts.firstCommand, artifacts),
       ...claudeNamingLaunchEnv(opts, plan.prompt),
-      [STRUCTURED_PLAN_ENV]: writeLaunchArtifact(artifacts, "cotal-claude-structured-", "plan.json", JSON.stringify(plan)),
+      [STRUCTURED_PLAN_ENV]: writeLaunchArtifact(artifacts, "cotal-claude-structured-", "plan.json", JSON.stringify({ ...plan, ...(persona ? { persona } : {}) })),
       COTAL_CONTROL_SOCKET: control.path,
       COTAL_SPACE: opts.space,
       ...(opts.role ? { COTAL_ROLE: opts.role } : {}),
