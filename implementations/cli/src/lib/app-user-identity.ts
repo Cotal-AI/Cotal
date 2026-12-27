@@ -103,7 +103,8 @@ function read(dir: string): SavedIdentity {
   if (record.proof && !record.remote) throw new Error("conversation resume proof does not name a signed-in identity");
   if (record.accountKey !== undefined && (typeof record.accountKey !== "string" || !/^[a-f0-9]{64}$/.test(record.accountKey)))
     throw new Error("conversation approval account is invalid; the saved record was retained");
-  if (record.selection !== undefined) checkConversationSelection(record.selection);
+  if (record.selection !== undefined && checkConversationSelection(record.selection).v !== 1)
+    throw new Error("the saved selection is not in version 1; the saved record was retained");
   if (record.suggested !== undefined) checkConversationSuggested(record.suggested);
   if (record.selectionVersions !== undefined && canonicalJson(record.selectionVersions) !== canonicalJson(CONVERSATION_SELECTION_VERSIONS))
     throw new Error("conversation selection versions are invalid; the saved record was retained");
@@ -294,6 +295,8 @@ export async function provisionUserApp(
   target: MeshTarget, name: string, session: string | undefined, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
   baseline = false,
 ): Promise<UserAppResult> {
+  if (selection && selection.v !== 1)
+    throw new Error("a caller's own selection must be version 1; version 2 is used only where the mesh takes it, and no identity was requested");
   if (!session || !/^[A-Za-z0-9_-]{1,128}$/.test(session)) throw new Error(await noNativeSession(target));
   const root = identityRoot();
   mkSecretDir(root);
@@ -417,8 +420,6 @@ async function provisionRequest(
     throw new Error("this mesh requires a real native conversation event source; no identity was requested");
   const provider = resolveAuthProvider();
   if (authority) request(provider);
-  if (selection && selection.v !== 1)
-    throw new Error("a caller's own selection must be version 1; version 2 is used only where the mesh takes it, and no identity was requested");
   if (selection && authority && !authority.selection)
     throw new Error("the selected mesh does not offer selection for conversation identities; no identity was requested");
   const root = identityRoot();

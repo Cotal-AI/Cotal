@@ -18,7 +18,7 @@ const home = mkdtempSync(join(tmpdir(), "cotal-conversation-suggest-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
 process.env.HOME = home;
-const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection, CONVERSATION_BASELINE, CONVERSATION_SUGGESTED, checkConversationSuggested } = await import("@cotal-ai/core");
+const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection, CONVERSATION_BASELINE, CONVERSATION_SUGGESTED, checkConversationSuggested, withArtifactsRead } = await import("@cotal-ai/core");
 const { recordMesh, resolveTargetOrThrow } = await import("@cotal-ai/workspace");
 await import("@cotal-ai/auth");
 const { saveIdpSession } = await import("../../auth/src/login.js");
@@ -52,8 +52,11 @@ const bundle = () => ({ space: SPACE, server: "nats://127.0.0.1:1", tlsRequired:
     conversationIdentitySelection: { version: 1 }, ...(selectionV2 ? { conversationIdentitySelectionV2: { version: 2 } } : {}), conversationResume: { version: 1 },
     ...(suggestions === "absent" ? {} : { conversationIdentitySuggestions: { version: suggestions === "old" ? 2 : 1 } }) } });
 const approve = (requestId: string, approved: Selection) => Object.assign(requests.get(requestId)!, { approved, decidedAt: new Date().toISOString() });
+/** Every request, discovery included. */
+let arrived = 0;
 const server = createServer({ key, cert: ca }, async (req, res) => {
   const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+  arrived++;
   if (req.url === `/s/${SPACE}/.well-known/cotal-mesh`) return send(200, bundle());
   let raw = "";
   for await (const chunk of req) raw += chunk;
@@ -381,13 +384,49 @@ try {
   for (const taken of [false, true])
     await check(`a caller's own selection in version 2 is refused before any request, version 2 ${taken ? "" : "not "}advertised`, async () => {
       selectionV2 = taken;
-      const before = authenticated;
+      const before = arrived;
       const direct = await run({ name: `direct_${taken}`, space: SPACE, session: `session-direct-${taken}`, events: true, selection: JSON.stringify(TEAM_FILES) }).catch((e: Error) => ({ ok: false, error: e.message }));
-      assert.equal(authenticated - before, 0, `the authority got ${authenticated - before} request(s): ${JSON.stringify(posts.at(-1)?.selection)}`);
+      assert.equal(arrived - before, 0, `the command sent ${arrived - before} request(s)`);
       assert.match(String(direct.error), /version 1/);
       await assert.rejects(ask(`inner_${taken}`, `session-inner-${taken}`, TEAM_FILES), /version 1/);
-      assert.equal(authenticated - before, 0);
+      assert.equal(arrived - before, 0, `the function sent ${arrived - before} request(s)`);
+      // Choosing another space gives up this session's undecided request. A refused selection must not.
+      const session = `session-moves-${taken}`;
+      assert("pending" in await ask("moves", session, TEAM));
+      const saved = savedFor(session), waiting = arrived;
+      await assert.rejects(provisionUserApp({ ...target, space: "suggest_other" }, "moves", session, true, TEAM_FILES as never), /version 1/);
+      assert.equal(arrived - waiting, 0, `${arrived - waiting} request(s) for the session's request on this space`);
+      assert.deepEqual(savedFor(session), saved, "the undecided request stays");
     });
+  await check("a saved selection in version 2 is refused and kept, because the saved one is always the caller's", async () => {
+    assert("pending" in await ask("stored", "session-stored", TEAM));
+    const dir = readdirSync(join(home, "app-identities")).map((entry) => join(home, "app-identities", entry)).find((at) => { try { return savedOf(at).session === "session-stored"; } catch { return false; } })!;
+    const good = readFileSync(join(dir, "identity.json"), "utf8"), record = { ...JSON.parse(good), selection: TEAM_FILES };
+    delete record.selectionVersions;
+    writeFileSync(join(dir, "identity.json"), JSON.stringify(record));
+    const before = authenticated;
+    await assert.rejects(ask("stored", "session-stored", TEAM), /saved selection/);
+    assert.equal(authenticated - before, 0);
+    assert.deepEqual(savedOf(dir), record, "the record is kept as it was");
+    writeFileSync(join(dir, "identity.json"), good);
+    assert("pending" in await ask("stored", "session-stored", TEAM), "control: with the caller's own it goes on");
+  });
+  await check("asking for files is added to a well-formed selection only", () => {
+    const base = { channels: [{ channel: "team", access: "read" as const }], role: null, endpoints: [] as [] };
+    for (const bad of [{ ...base, v: 1, capabilities: ["artifacts-read"] }, { ...base, v: 3, capabilities: [] }, { ...base, v: 1, capabilities: ["spawn", "run"] }])
+      assert.throws(() => withArtifactsRead(bad as never), JSON.stringify(bad));
+    assert.deepEqual(withArtifactsRead({ ...base, v: 1, capabilities: ["run", "spawn"] } as never), { ...base, v: 2, capabilities: ["artifacts-read", "run", "spawn"] });
+  });
+  await check("the person can approve more than the request named, and the conversation gets exactly that", async () => {
+    const more = { v: 2 as const, channels: [{ channel: "other", access: "read" }, { channel: "team", access: "read-post" }], role: null, capabilities: ["artifacts", "spawn"], endpoints: [] as [] };
+    const asked = await ask("more", "session-more", TEAM);
+    assert("pending" in asked);
+    approve(asked.pending.requestId, more);
+    const got = await ask("more", "session-more", TEAM);
+    assert(!("pending" in got));
+    const { grant } = savedFor("session-more")[0]!.remote.material;
+    assert.deepEqual(grant, contractGrant(savedFor("session-more")[0]!.remote.material.actor, more));
+  });
   await check("a plain connect reads version 2 also where the authority takes no suggestions, and a later bare request says nothing", async () => {
     suggestions = "absent";
     assert("pending" in await ask("nosugg", "session-nosugg", undefined, true));
@@ -457,7 +496,7 @@ try {
     assert.equal(checked, 2);
   });
   suggestions = "v1";
-  assert.equal(assertions, 37);
+  assert.equal(assertions, 40);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

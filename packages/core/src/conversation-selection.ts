@@ -110,10 +110,11 @@ export function checkConversationSelection(value: unknown): ConversationSelectio
 }
 
 /** `selection` as version 2, asking to open files too: what a client sends an authority that takes version 2. It
- *  asks only beside a channel to read, never beside `artifacts`, which covers it. */
+ *  asks only beside a channel to read, never beside `artifacts`, which covers it. A malformed one is refused. */
 export function withArtifactsRead(selection: ConversationSelection): ConversationSelection {
-  const asks = selection.channels.length > 0 && !selection.capabilities.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY);
-  return checkConversationSelection({ ...selection, v: 2, capabilities: asks ? [...selection.capabilities, ARTIFACTS_READ_CAPABILITY].sort(order) : selection.capabilities });
+  const { channels, role, capabilities, endpoints } = checkConversationSelection(selection);
+  const asks = channels.length > 0 && !capabilities.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY);
+  return { v: 2, channels, role, capabilities: asks ? [...capabilities, ARTIFACTS_READ_CAPABILITY].sort(order) : capabilities, endpoints };
 }
 
 /** Build a canonical selection from a caller's unordered choices: a role adds its own `role:<r>`
