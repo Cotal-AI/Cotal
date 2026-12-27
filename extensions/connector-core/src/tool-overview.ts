@@ -14,7 +14,7 @@ export interface OverviewPresence {
   name: string;
   status: PresenceStatus;
   activity?: string;
-  /** Finds the participant by its instance ID too. It is never shown. */
+  /** Its instance ID. It finds the participant too, and is shown only when several share the name. */
   id?: string;
   /** What the participant is when it is not an agent. */
   kind?: "chat session" | "endpoint";
@@ -44,14 +44,15 @@ function presenceLines(peers: readonly OverviewPresence[], agent?: string, live 
       ...shown.slice(0, MAX_PEERS).map((peer) => peerLine(peer, false))];
   }
   const target = agent.toLowerCase();
-  const matches = (rows: readonly OverviewPresence[]) => {
-    const exact = rows.filter((peer) => peer.id === agent);
-    return exact.length ? exact : rows.filter((peer) => peer.name.trim().toLowerCase() === target);
-  };
-  const found = matches(present);
-  const candidates = found.length ? found : matches(peers);
+  const named = (rows: readonly OverviewPresence[]) => rows.filter((peer) => peer.name.trim().toLowerCase() === target);
+  // An exact instance ID goes first, also of someone who left. Then the name, among those present before the others.
+  const candidates = [peers.filter((peer) => peer.id === agent), named(present), named(peers)].find((rows) => rows.length) ?? [];
   const name = speechLine(agent, 80);
-  if (candidates.length > 1) return [`${lastKnown}More than one participant is named ${name}. cotal_roster shows the instance ID of each.`];
+  if (candidates.length > 1) {
+    if (!candidates.every((peer) => peer.id)) return [`${lastKnown}More than one participant is named ${name}.`];
+    return [`${lastKnown}${candidates.length} participants are named ${name}. Use an instance ID to check one.`,
+      ...candidates.slice(0, MAX_PEERS).map((peer) => `${peerLine(peer, false)} [${speechLine(peer.id!, 200)}]`)];
+  }
   if (!candidates[0]) return [live ? `No agent named ${name} is present.` : `No last-known presence for ${name}.`];
   return [`${lastKnown}${peerLine(candidates[0], true)}`];
 }

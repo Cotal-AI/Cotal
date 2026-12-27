@@ -115,7 +115,7 @@ Summarize who is present and what is waiting in the current inbox, without clear
 
 * **Side-effect:** read-only.
 * **Available:** always with an active connection, or for presence only on a gateway with a host viewer.
-* Shows up to five agents and `cotal chat` sessions and up to three one-line previews, without internal IDs. With `agent` it finds any participant `cotal_roster` lists, and says when one is a chat session or another endpoint. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.
+* Shows up to five agents and `cotal chat` sessions and up to three one-line previews, without internal IDs. With `agent` it finds any participant `cotal_roster` lists, and says when one is a chat session or another endpoint. When several share the name, the reply lists up to five of them with their instance IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.
 
 | Argument | Type   | Required | Meaning                                                                              |
 | -------- | ------ | -------- | ------------------------------------------------------------------------------------ |
