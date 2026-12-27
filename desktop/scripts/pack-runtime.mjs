@@ -2,21 +2,22 @@
  * Puts the modules of the app's runtime into few files. Every request of the app's window starts Node, and most of that time went into
  * finding and reading more than 1,500 modules.
  *
- * Each entry file is replaced in place, and what several entries share stands beside them in `packed-*.js`. Packages stay apart, so each
- * one is still loaded once. The modules behind an entry stay where they are, because some are started or opened by their own address.
+ * A module of Cotal that is opened by its place keeps it: one that its package exports, one that is started as a program or a worker, one
+ * that is loaded later with `import()`, and one that nothing here imports. So a program that is still running while an update replaces
+ * these files finds what it loads later. A module that others only import goes into those files and is removed. One that imports no other
+ * and that no other imports has nothing to gain, so it stays as it is. What several files share stands beside them in
+ * `packed-*.js`. Packages stay apart, so each one is still loaded once. The packages of others keep all their modules.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
+import { build, transform } from 'esbuild';
 
-/** The programs of `cotal-ai` that are started by their address and have many modules. `cotal.js` stays as it is: it only needs Node, and
- *  an update can put it in place by itself. */
-const PROGRAMS = [
-  'cotal-program.js', 'daemon-native.js', 'daemon/manager-runtime-worker.js', 'daemon/manager-custodian-start-win32.js',
-  'daemon/ownership-win32.js', 'daemon/update-lifetime.js',
-];
+/** The app itself and the checks of its build open modules too, and name them in their source. */
+const APP = ['src-tauri/src', 'src-tauri/installers', 'scripts'].map((folder) => join(import.meta.dirname, '..', folder));
+/** It only needs Node, and an update can put it in place by itself, so it stays as it is. */
+const BOOTSTRAP = 'dist/cotal.js';
 /** The packages of others that have many modules, with the entries that Cotal imports: names from `exports`, or files where there are none. */
 const OTHERS = {
   zod: ['.', './v3', './v4', './v4/core', './v4-mini', './mini'],
@@ -39,9 +40,11 @@ const target = (value) => typeof value === 'string' ? value
 const LIST_EXPORTS = `const all = [];
 for (const file of process.argv.slice(1)) all.push(await import(file).then((entry) => Object.keys(entry).sort(), (error) => ['(' + error.message + ')']));
 process.stdout.write(JSON.stringify(all), () => process.exit(0));`;
-const exportsOf = (files) => JSON.parse(execFileSync(process.execPath,
+const exportsOf = (files) => files.length ? JSON.parse(execFileSync(process.execPath,
   ['--input-type=module', '--eval', LIST_EXPORTS, ...files.map((file) => pathToFileURL(file).href)],
-  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
+  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })) : [];
+
+const SETTINGS = { bundle: true, packages: 'external', platform: 'node', target: 'node24', keepNames: true, legalComments: 'none', logLevel: 'error', metafile: true };
 
 const OWN_ADDRESS = `import { fileURLToPath as __packedPath } from "node:url";
 import { dirname as __packedFolder } from "node:path";
@@ -64,51 +67,114 @@ const ownAddress = (folder) => ({
   },
 });
 
-/** Pack the entries of one package. An entry must export the same names afterwards. A program exports none, and starts when it is loaded. */
-async function pack(name, root, folder, entries, { programs = false, commonjs = false } = {}) {
-  const before = programs ? [] : exportsOf(entries);
+/** Pack these entries of one package, and answer which modules went into which files. What the package `exports` must be the same afterwards. */
+async function pack(name, root, folder, entries, exported, { own = false, commonjs = false } = {}) {
+  const before = exportsOf(exported);
   // Node finds the names that a CommonJS file exports by reading it, and a packed one names none.
   const named = [...new Set(before.flat())].filter((item) => /^[A-Za-z_$][\w$]*$/.test(item) && item !== 'default');
   const { metafile } = await build({
-    absWorkingDir: root, entryPoints: entries, outdir: folder, outbase: folder, allowOverwrite: true,
-    bundle: true, packages: 'external', platform: 'node', target: 'node24', keepNames: true, legalComments: 'none', logLevel: 'error', metafile: true,
+    ...SETTINGS, absWorkingDir: root, entryPoints: entries, outdir: folder, outbase: folder, allowOverwrite: true,
     ...(commonjs
       ? { format: 'cjs', footer: { js: `0 && (module.exports = { ${named.join(', ')} });` } }
       : { format: 'esm', splitting: true, chunkNames: 'packed-[hash]' }),
-    ...(name === 'cotal-ai' || name.startsWith('@cotal-ai/') ? { banner: { js: OWN_ADDRESS }, plugins: [ownAddress(folder)] } : {}),
+    ...(own ? { banner: { js: OWN_ADDRESS }, plugins: [ownAddress(folder)] } : {}),
   });
-  if (!programs) for (const [i, after] of exportsOf(entries).entries()) {
+  for (const [i, after] of exportsOf(exported).entries()) {
     const other = [...after.filter((item) => !before[i].includes(item)), ...before[i].filter((item) => !after.includes(item))];
-    if (other.length) throw new Error(`${name}: ${relative(root, entries[i])} exports other names once it is packed: ${other.slice(0, 10).join(', ')}`);
+    if (other.length) throw new Error(`${name}: ${relative(root, exported[i])} exports other names once it is packed: ${other.slice(0, 10).join(', ')}`);
   }
-  return { modules: Object.keys(metafile.inputs).length, files: Object.keys(metafile.outputs).length };
+  return { modules: Object.keys(metafile.inputs), files: Object.keys(metafile.outputs) };
 }
 
-/** Pack the runtime in this folder, which must be complete and not in use. Answers how many modules went into how many files. */
-export async function packRuntime(runtime) {
-  const packages = join(runtime, 'node_modules');
-  const all = { modules: 0, files: 0 };
-  const add = async (...args) => {
-    const { modules, files } = await pack(...args);
-    all.modules += modules;
-    all.files += files;
-  };
-  await add('cotal-ai', runtime, join(runtime, 'dist'), PROGRAMS.map((file) => join(runtime, 'dist', file)), { programs: true });
-  for (const item of readdirSync(join(packages, '@cotal-ai')).sort()) {
-    const root = join(packages, '@cotal-ai', item), folder = join(root, 'dist');
-    const entries = Object.values(readJson(join(root, 'package.json')).exports ?? {}).map(target)
-      .filter((file) => file?.endsWith('.js') && !file.includes('*')).map((file) => join(root, file));
-    if (!entries.length) throw new Error(`@cotal-ai/${item} exports no module to pack.`);
-    if (entries.some((file) => !file.startsWith(folder + sep))) throw new Error(`@cotal-ai/${item} exports a file outside its dist folder.`);
-    await add(`@cotal-ai/${item}`, root, folder, [...new Set(entries)]);
+/** A module without its comments. */
+const codeOf = async (file) => (await transform(readFileSync(file, 'utf8'), { legalComments: 'none' })).code;
+/** Every place of a JavaScript file that a text names, without what leads up to it: `../lib/x.js` is `lib/x.js`. */
+const places = (text) => new Set([...text.matchAll(/(?:[\w@$-][\w@.$-]*\/)*[\w@$-][\w@.$-]*\.js\b/g)].map(([place]) => place));
+/** `place` can lead up to the package too, and `file` starts at the package. */
+const isAt = (file, place) => `/${file}`.endsWith(`/${place}`) || place.endsWith(`/${file}`);
+/** The uses of a module's own address that only need the folder it lies in. */
+const FOLDER_ONLY = /new URL\([^()]*, import\.meta\.url\)|dirname\(fileURLToPath\(import\.meta\.url\)\)|createRequire\(import\.meta\.url\)/g;
+
+/** Find the modules of Cotal's packages that are opened by their place, and which of them stand alone. */
+async function findOpened(packages) {
+  const read = new Set();
+  const open = (item, file) => { if (item.files.has(file) && file !== BOOTSTRAP) item.opened.add(file); };
+  const name = (text) => { for (const place of places(text)) for (const item of packages) for (const file of item.files) if (isAt(file, place)) open(item, file); };
+  for (const item of packages) {
+    const { exports, imports, bin } = readJson(join(item.root, 'package.json'));
+    name(JSON.stringify([exports ?? {}, imports ?? {}, bin ?? {}]));
   }
+  for (const folder of APP) for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) name(readFileSync(join(entry.parentPath, entry.name), 'utf8'));
+  }
+  const all = () => packages.reduce((sum, item) => sum + item.opened.size, 0);
+  for (let known = -1; known !== all();) {
+    known = all();
+    for (const item of packages.filter((each) => each.opened.size !== each.looked)) {
+      item.looked = item.opened.size;
+      const { metafile } = await build({ ...SETTINGS, absWorkingDir: item.root, entryPoints: [...item.opened], outdir: item.folder, outbase: item.folder, format: 'esm', splitting: true, write: false });
+      item.imports = Object.entries(metafile.inputs).flatMap(([file, { imports }]) => imports.filter(({ external }) => !external).map(({ path }) => [file, path]));
+      for (const [file, { imports }] of Object.entries(metafile.inputs)) {
+        for (const { path, kind } of imports) if (kind === 'dynamic-import') open(item, path);
+        if (!file.endsWith('.js') || read.has(`${item.name}/${file}`)) continue;
+        read.add(`${item.name}/${file}`);
+        const code = await codeOf(join(item.root, file));
+        if (/import\.meta\.(?:url|filename)/.test(code.replaceAll('import.meta.url.endsWith(".ts")', 'false').replace(FOLDER_ONLY, ''))) open(item, file);
+        // What it imports is known already.
+        name(code.replace(/\b(?:from|import)\s*\(?\s*"[^"\n]*"/g, ''));
+      }
+    }
+    if (known === all()) for (const item of packages) for (const file of item.files) if (!read.has(`${item.name}/${file}`)) open(item, file);
+  }
+  for (const item of packages) { const bound = new Set(item.imports?.flat()); item.alone = new Set([...item.opened].filter((file) => !bound.has(file))); }
+}
+
+/** The modules of a package, without the ones beside an `index.html`: those are for a browser. */
+function modulesUnder(root, folder) {
+  if (!existsSync(folder) || existsSync(join(folder, 'index.html'))) return [];
+  return readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(folder, entry.name);
+    if (entry.isDirectory()) return modulesUnder(root, path);
+    return entry.isFile() && entry.name.endsWith('.js') ? [relative(root, path).split(sep).join('/')] : [];
+  });
+}
+
+/** Pack the runtime in this folder, which must be complete and not in use. Answers how many modules went into how many files, and how many
+ *  were removed. */
+export async function packRuntime(runtime) {
+  const modules = join(runtime, 'node_modules'), all = { modules: 0, files: 0, removed: 0 };
+  const packages = [{ name: 'cotal-ai', root: runtime }, ...readdirSync(join(modules, '@cotal-ai')).sort().map((item) => ({ name: `@cotal-ai/${item}`, root: join(modules, '@cotal-ai', item) }))]
+    .map((item) => ({ ...item, folder: join(item.root, 'dist'), files: new Set(modulesUnder(item.root, join(item.root, 'dist'))), opened: new Set(), looked: 0 }));
+  await findOpened(packages);
+  const removed = [];
+  for (const { name, root, folder, files, opened, alone } of packages) {
+    const exported = name === 'cotal-ai' ? [] : [...new Set(Object.values(readJson(join(root, 'package.json')).exports ?? {}).map(target))]
+      .filter((file) => file?.endsWith('.js')).map((file) => join(root, file));
+    if (name !== 'cotal-ai' && !exported.length) throw new Error(`${name} exports no module to pack.`);
+    const entries = [...opened].filter((file) => !alone.has(file)).map((file) => join(root, file));
+    if (!entries.length) continue;
+    const packed = await pack(name, root, folder, entries, exported, { own: true });
+    all.modules += packed.modules.length;
+    all.files += packed.files.length;
+    for (const file of packed.modules) if (files.has(file) && file !== BOOTSTRAP && !opened.has(file)) { rmSync(join(root, file)); removed.push(file); }
+  }
+  // Whatever is left must not name one that is gone.
+  const lost = [];
+  for (const { name, root, folder } of packages) for (const file of modulesUnder(root, folder)) {
+    const code = (await codeOf(join(root, file))).replace(/__packedRoot \+ "[^"]*"/g, '');
+    for (const place of places(code)) for (const gone of removed) if (isAt(gone, place)) lost.push(`${name}/${file} names ${place}, and ${gone} was removed.`);
+  }
+  if (lost.length) throw new Error(lost.join('\n'));
+  all.removed = removed.length;
   for (const [name, wanted] of Object.entries(OTHERS)) {
-    const root = join(packages, name), { exports, type } = readJson(join(root, 'package.json'));
+    const root = join(modules, name), { exports, type } = readJson(join(root, 'package.json'));
     const entries = wanted.map((entry) => join(root, exports ? target(exports[entry]) : entry));
     const folder = entries.length > 1 && entries.some((file) => dirname(file) !== dirname(entries[0])) ? root : dirname(entries[0]);
     const nearest = join(folder, 'package.json');
     const kind = folder !== root && existsSync(nearest) ? readJson(nearest).type ?? type : type;
-    await add(name, root, folder, entries, { commonjs: kind !== 'module' });
+    const packed = await pack(name, root, folder, entries, entries, { commonjs: kind !== 'module' });
+    all.modules += packed.modules.length;
+    all.files += packed.files.length;
   }
   return all;
 }

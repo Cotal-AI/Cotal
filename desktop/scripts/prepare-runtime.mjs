@@ -123,7 +123,7 @@ function prune(dir) {
 }
 prune(deploy);
 const packed = await packRuntime(deploy);
-console.log(`Packed ${packed.modules} modules of the runtime into ${packed.files} files.`);
+console.log(`Packed ${packed.modules} modules of the runtime into ${packed.files} files, and removed ${packed.removed} that are only in those now.`);
 
 // The package writers keep each file's mode, and the RPM writer does not normalize it. A build host can hold the npm
 // of its Node world-writable, and a packaged file that another account can write is refused when it runs.

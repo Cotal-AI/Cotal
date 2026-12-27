@@ -181,8 +181,8 @@ try {
   console.log('PASS missing daemon remains unavailable; no service started');
   const daemonStatus = run(['daemon', 'status']); assert.notEqual(daemonStatus.status, 0); assert.match(daemonStatus.stdout + daemonStatus.stderr, /Native code:\s+NOT_RUNNING/);
   console.log('PASS relocated CLI daemon status reports missing endpoint cleanly');
-  const update = run(['update', '--self']); assert.equal(update.status, 2);
-  const updateText = update.stdout + update.stderr;
+  const update = run(['update', '--self']), updateText = update.stdout + update.stderr;
+  assert.equal(update.status, 2, updateText);
   if (process.platform === 'linux') { assert.match(updateText, /Code:\s+UNSUPPORTED/); assert.match(updateText, /Linux app package, which has no updater/); }
   else { assert.match(updateText, /Code:\s+DEPENDENCY_UNAVAILABLE/); assert.match(updateText, /the Cotal app program was not found/); }
   console.log('PASS relocated runtime with no app beside it refuses self-update and starts no npm update');
