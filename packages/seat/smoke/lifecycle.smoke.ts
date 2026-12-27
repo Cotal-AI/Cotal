@@ -759,6 +759,18 @@ try {
     runMarker: seat.runMarker(process.env, P),
   });
 
+  // Linux answers ESRCH for a file that was opened before its process ended, and ENOENT afterwards.
+  const short = cp.spawn(sleepBin, ["300"], { stdio: "ignore", env: { PATH: process.env.PATH ?? "" } });
+  const opened = fs.openSync(\`/proc/\${short.pid}/stat\`, "r");
+  const answer = (read) => { try { read(); return undefined; } catch (error) { return error; } };
+  assert.equal(answer(() => fs.readSync(opened, Buffer.alloc(64))), undefined);
+  await new Promise((resolve) => { short.once("exit", resolve); short.kill("SIGKILL"); });
+  const late = answer(() => fs.readSync(opened, Buffer.alloc(64), 0, 64, 0));
+  const absent = answer(() => fs.readdirSync(\`/proc/\${short.pid}/task\`));
+  fs.closeSync(opened);
+  assert.deepEqual([late?.code, absent?.code], ["ESRCH", "ENOENT"]);
+  assert.deepEqual([late, absent, { code: "EACCES" }, undefined].map(seat.processEnded), [true, true, false, false]);
+
   const before = observe();
   assert.ok(Array.isArray(before.fields) && before.fields.length >= 20);
   assert.equal(before.fields[1], String(process.pid));
