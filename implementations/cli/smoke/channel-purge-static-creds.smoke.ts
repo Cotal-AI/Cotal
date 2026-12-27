@@ -263,7 +263,7 @@ try {
     const file = join(temp, `console-${webCount++}.creds`);
     writeFileSync(file, creds, { mode: 0o600 });
     return run(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "run-console-delete.mts"), server, space, file, channel],
-      { cwd, env, timeout: 60_000 }).then(r => JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { ok: boolean; error?: string; purged?: number });
+      { cwd, env, timeout: 60_000 }).then(r => JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { ok: boolean; error?: string; purged?: number; displayLabels?: string });
   };
 
   await seed();
@@ -272,7 +272,8 @@ try {
   const consolePurged = await consoleDelete(project, await openPurger(false));
   const afterConsole = await state();
   suite.check("the console's channel delete with explicit creds and the signing material here clears the labels, then removes history and metadata", consolePurged.ok === true &&
-    heldConsole > 0 && consolePurged.purged === heldConsole && cleared(labelledConsole, await row()) && afterConsole.retained === 0 && !afterConsole.saved, { consolePurged, labelledConsole, row: await row(), afterConsole });
+    heldConsole > 0 && consolePurged.purged === heldConsole && consolePurged.displayLabels === "cleared" && cleared(labelledConsole, await row()) &&
+    afterConsole.retained === 0 && !afterConsole.saved, { consolePurged, labelledConsole, row: await row(), afterConsole });
 
   await seed();
   const beforeConsoleStore = await state();
