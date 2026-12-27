@@ -31,7 +31,7 @@ const wholeMs = (ms: number): number => Math.max(1, Math.floor(ms));
 /** The reason Node gives for a failed request, as `ETIMEDOUT`. Its message is "fetch failed" for all of them. */
 export function failureCode(e: unknown): string | undefined {
   const code = (e as { cause?: { code?: unknown } } | null | undefined)?.cause?.code;
-  return typeof code === "string" ? code : undefined;
+  return typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? code : undefined;
 }
 
 /** Nobody answered: the attempt ran out of its time, or its connection did, which has a limit of its own. */
