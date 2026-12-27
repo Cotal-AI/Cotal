@@ -127,8 +127,9 @@ export interface GatewayHost {
    *  disconnected connection whose cleanup is unfinished. */
   find(account: string, id: string): Promise<GatewayConnection | undefined>;
   /** Read presence visible to this authenticated account without opening or selecting a connection.
-   *  Return only agent display fields and throw if a live read cannot be made. The name is an
-   *  untrusted filter, never a credential or workspace selector. Inbox data belongs to a connection. */
+   *  Return only the fields of {@link OverviewPresence} for each participant and throw if a live read
+   *  cannot be made. `agent` is a display name or an instance ID. It is an untrusted filter, never a
+   *  credential or workspace selector. Inbox data belongs to a connection. */
   overview?(account: string, agent?: string): Promise<readonly OverviewPresence[]>;
   /** Stop and release one connection `account` owns. False when it owns no such connection. */
   close(account: string, id: string): Promise<boolean>;

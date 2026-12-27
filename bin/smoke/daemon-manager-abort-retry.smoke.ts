@@ -30,6 +30,10 @@
  *     start of a running Manager restarts it, through a prepare of its own; the answer to that prepare is
  *     withheld, so the refresh gives up after its ten second limit. The hold asked for meanwhile is
  *     refused, and once the refresh has ended a start of another space is not refused as pending.
+ * (e) An update begins while an application refresh is waiting for its Manager's inspect reply.
+ *     The update must own both fences and the refresh must decline to prepare.
+ * (f) After the update releases admission, retrying the refresh replaces just its Manager.
+ * (g) The update also takes precedence while a refresh waits for health, prepare, or retirement.
  *
  * "Another space" is a second loopback participant space on the same broker. A cell that expects its
  * start to work asserts that its Manager starts and answers a status read; a cell that expects a
@@ -37,12 +41,17 @@
  *
  * Run: pnpm smoke:daemon-manager-abort-retry   (build first)
  */
+import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { setTimeout as pause } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as pause } from "node:timers/promises";
+import { withIdpSessionDir } from "@cotal-ai/auth";
 import { globalConfigDir } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
+import { resolveControlTarget } from "@cotal-ai/workspace";
+import { askManager } from "@cotal-ai/workspace/control";
 import { createHostedManagers } from "../daemon/manager.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { withInstalledServiceSpaces } from "./fixtures/installed-service-manager.js";
@@ -65,6 +74,132 @@ const switches = managerSwitches(switchDir);
 switches.install();
 const owner = (tag: string) => JSON.stringify(["peer", process.getuid?.() ?? 0, process.pid, `${processBirth(process.pid)}`, tag]);
 const waitFor = async (ok: () => boolean, ms: number) => { const end = performance.now() + ms; while (!ok() && performance.now() < end) await pause(200); return ok(); };
+
+/** Park selected replies at the parent IPC boundary. The stock child still carries out each request. */
+function holdGenerationReplies() {
+  type Reply = { kind: string; op: string; attemptId: string; ok: boolean };
+  const emit = ChildProcess.prototype.emit;
+  const gates = new Map<string, (reply: Reply, deliver: () => void) => void>();
+  const replies: { pid: number; reply: Reply }[] = [];
+  ChildProcess.prototype.emit = function (this: ChildProcess, event: string | symbol, ...args: unknown[]) {
+    const reply = args[0] as Reply | undefined;
+    if (event === "message" && this.pid && reply?.kind === "machine-generation-result") {
+      replies.push({ pid: this.pid, reply });
+      const key = `${this.pid}:${reply.op}`, gate = gates.get(key);
+      if (gate) {
+        gates.delete(key);
+        gate(reply, () => { Reflect.apply(emit, this, [event, ...args]); });
+        return true;
+      }
+    }
+    return Reflect.apply(emit, this, [event, ...args]);
+  };
+  return {
+    replies,
+    hold(pid: number, op: string) {
+      let release!: () => void, delivered!: () => void;
+      const released = new Promise<void>(resolve => { release = resolve; });
+      const finished = new Promise<void>(resolve => { delivered = resolve; });
+      const arrived = new Promise<Reply>(resolve => gates.set(`${pid}:${op}`, (reply, deliver) => {
+        void released.then(() => { deliver(); delivered(); });
+        resolve(reply);
+      }));
+      return { arrived, release, finished };
+    },
+    restore() { ChildProcess.prototype.emit = emit; },
+  };
+}
+
+async function checkRefreshDuringUpdate(managers: ReturnType<typeof createHostedManagers>, space: string, other: string) {
+  const { pid, instanceId } = managers.status(space);
+  const otherPid = managers.status(other).pid;
+  assert(pid && instanceId && otherPid, "both fixture Managers must be running");
+  const target = await withIdpSessionDir(home, () => resolveControlTarget({ space }, "control-caller-privileged", instanceId, { onRefusal: "throw", readOnly: true }));
+  const ipc = holdGenerationReplies();
+  const refreshInspect = ipc.hold(pid, "inspect");
+  const updateInspect = ipc.hold(otherPid, "inspect");
+  const refreshPrepare = ipc.hold(pid, "prepare");
+  const update = owner("update-during-refresh");
+  try {
+    const refresh = managers.start(space).then(view => ({ state: view.state }), (error: { code?: string }) => ({ code: error.code }));
+    assert.equal(await Promise.race([refreshInspect.arrived.then(() => "inspected"), refresh]), "inspected");
+    const preparing = managers.prepareGenerationRestart(update).then(() => "prepared", (error: Error) => error.message);
+    assert.equal(await Promise.race([updateInspect.arrived.then(() => "inspected"), preparing]), "inspected");
+    refreshInspect.release();
+    // If the refresh sent a prepare, let the update take over its attempt before delivering its reply.
+    const refreshPrepared = await Promise.race([refreshPrepare.arrived.then(() => true), refresh.then(() => false)]);
+    if (!refreshPrepared) refreshPrepare.release();
+    updateInspect.release();
+    const prepared = await preparing;
+    refreshPrepare.release();
+    const result = await refresh;
+    const evidence = await managers.preparedGenerationEvidence();
+    const status = await askManager({ versionSkew: text => text, roster: async () => [] }, space, target.server, "managerStatus", undefined, target.auth, "owner", 5000, { instanceId });
+    const frames = ipc.replies.filter(row => row.pid === pid && row.reply.op !== "inspect").map(row => row.reply);
+    const alreadyPending = await refusedAsPending(managers, space);
+    check("(e) the update owns the fence on both Managers, without a prepare or rollback from the refresh",
+      prepared === "prepared" && evidence.prepared && evidence.managers.length === 2 && evidence.managers.every(row => row.fenced)
+      && !status.ok && status.code === "unavailable" && status.error?.includes("manager is in preserving mode; new lifecycle/control work is fenced") === true
+      && frames.length === 1 && frames[0]?.op === "prepare" && frames[0].ok
+      && alreadyPending && "code" in result && result.code === "GENERATION_PENDING",
+      { prepared, managers: evidence.managers, status, frames, result, alreadyPending });
+  } finally {
+    refreshInspect.release();
+    updateInspect.release();
+    refreshPrepare.release();
+    ipc.restore();
+    await managers.abortGenerationRestart(update);
+  }
+  const after = await startsAndAnswers(managers, space);
+  check("(f) the refresh can replace its Manager after the update releases both spaces",
+    after.ok && managers.status(space).pid !== pid && managers.status(other).pid === otherPid, after.detail);
+}
+
+async function checkUpdateDuringRefresh(managers: ReturnType<typeof createHostedManagers>, space: string, other: string, phase: "health" | "prepare" | "stop") {
+  const { pid } = managers.status(space);
+  const otherPid = managers.status(other).pid;
+  assert(pid && otherPid);
+  const ipc = holdGenerationReplies();
+  const health = phase === "health" ? ipc.hold(pid, "inspect") : undefined;
+  const update = owner(`update-during-${phase}`);
+  const gates = [health];
+  try {
+    await health?.arrived;
+    const parked = ipc.hold(pid, phase === "health" ? "inspect" : "prepare");
+    gates.push(parked);
+    const refresh = managers.start(space).then(view => ({ state: view.state }), (error: { code?: string }) => ({ code: error.code }));
+    assert.equal(await Promise.race([parked.arrived.then(() => "held"), refresh]), "held");
+    if (phase === "stop") {
+      const retirement = ipc.hold(pid, "inspect");
+      gates.push(retirement);
+      parked.release();
+      assert.equal(await Promise.race([retirement.arrived.then(() => "held"), refresh]), "held");
+    }
+    if (phase === "health") {
+      parked.release();
+      await parked.finished;
+    }
+    const preparing = managers.prepareGenerationRestart(update).then(() => "prepared", (error: Error) => error.message);
+    // Let the update enter its queued operation while the Manager's reply is still parked.
+    await nextTurn();
+    for (const gate of gates) gate?.release();
+    const [prepared, result] = await Promise.all([preparing, refresh]);
+    const evidence = await managers.preparedGenerationEvidence();
+    const frames = ipc.replies.filter(row => row.pid === pid && row.reply.op !== "inspect").map(row => row.reply);
+    const expected = phase === "prepare" ? ["prepare", "abort", "prepare"] : ["prepare"];
+    const yielded = phase === "stop" ? "state" in result && result.state === "restarting" : "code" in result && result.code === "GENERATION_PENDING";
+    check(`an update beginning during the refresh's ${phase} wait prepares the Managers it will keep`,
+      prepared === "prepared" && evidence.prepared && evidence.managers.every(row => row.fenced)
+      && evidence.managers.length === (phase === "stop" ? 1 : 2) && evidence.managers.some(row => row.space === other)
+      && yielded && frames.every(frame => frame.ok) && frames.map(frame => frame.op).join() === expected.join(),
+      { prepared, result, managers: evidence.managers, frames });
+  } finally {
+    for (const gate of gates) gate?.release();
+    ipc.restore();
+    await managers.abortGenerationRestart(update);
+  }
+  if (!managers.hasLiveChild(space)) await (managers.startWaiting(space) ?? managers.start(space));
+}
 
 try {
   await withInstalledServiceSpaces("abort-retry", home, project, ["supervise", "spawn"], 2, async ([space, other]) => {
@@ -135,6 +270,9 @@ try {
       const refreshed = await refresh;
       const freed = await startsAndAnswers(managers, other!);
       check("(d) once that refresh has ended, another space's Manager starts and answers", freed.ok, { refreshed, freed: freed.detail });
+
+      await checkRefreshDuringUpdate(managers, space!, other!);
+      for (const phase of ["health", "prepare", "stop"] as const) await checkUpdateDuringRefresh(managers, space!, other!, phase);
     } finally { await managers.close(); }
   }, home);
 } catch (error) {

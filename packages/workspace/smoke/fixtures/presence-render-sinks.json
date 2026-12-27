@@ -1,8 +1,8 @@
 {
   "expected": {
-    "total": 1301,
+    "total": 1304,
     "honest-text": 77,
-    "presence-only-glyph/count": 143,
+    "presence-only-glyph/count": 146,
     "command-ack": 26,
     "non-render/control": 1055
   },
@@ -73,16 +73,37 @@
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
-      "anchor": "`${lastKnown}${present.length} ${present.length === 1 ? \"agent\" : \"agents\"} present.`",
+      "anchor": "`${lastKnown}${counted(shown.length - chats, \"agent\")}${chats ? ` and ${counted(chats, \"chat session\")}` : \"\"} present.`",
       "class": "presence-only-glyph/count",
-      "rationale": "Counts present agents and labels a last-known snapshot without making a progress claim."
+      "rationale": "Counts present agents and chat sessions and labels a last-known snapshot without making a progress claim."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
-      "anchor": "matches(present)",
+      "anchor": "` and ${counted(chats, \"chat session\")}`",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present chat sessions without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "counted(chats, \"chat session\")",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present chat sessions without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${lastKnown}${candidates.length} participants are named ${name}. Use an instance ID to check one.`",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts the participants that share a requested name without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "named(present)",
       "class": "non-render/control",
-      "rationale": "Resolves the requested display name among the present agents."
+      "rationale": "Resolves the requested display name among the present participants."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",

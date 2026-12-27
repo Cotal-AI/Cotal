@@ -111,15 +111,15 @@ No arguments.
 
 *short mesh overview*
 
-Summarize who is present and what is waiting in the current inbox, without clearing messages or taking role requests. Use agent to check one agent's presence and activity. In focus mode the summary does not count channel posts.
+Summarize who is present and what is waiting in the current inbox, without clearing messages or taking role requests. Use agent to check one participant's presence and activity. In focus mode the summary does not count channel posts.
 
 * **Side-effect:** read-only.
 * **Available:** always with an active connection, or for presence only on a gateway with a host viewer.
-* Shows up to five agents and up to three one-line previews, without internal IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.
+* Shows up to five agents and `cotal chat` sessions and up to three one-line previews, without internal IDs. With `agent` it finds any participant `cotal_roster` lists, and says when one is a chat session or another endpoint. When several share the name, the reply lists up to five of them with their instance IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.
 
-| Argument | Type   | Required | Meaning                                                         |
-| -------- | ------ | -------- | --------------------------------------------------------------- |
-| `agent`  | string | no       | Display name of the agent to check. Omit to summarize the mesh. |
+| Argument | Type   | Required | Meaning                                                                              |
+| -------- | ------ | -------- | ------------------------------------------------------------------------------------ |
+| `agent`  | string | no       | Display name or instance ID of the participant to check. Omit to summarize the mesh. |
 
 ## `cotal_inbox`
 
