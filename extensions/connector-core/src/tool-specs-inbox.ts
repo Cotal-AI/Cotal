@@ -282,7 +282,7 @@ async function takeForReply(
   const offered = preview.filter((i) => live.has(i.recvKey) && !undecided.has(i.recvKey) && (!chosen.has(i.recvKey) || taken.has(i.recvKey)) && (!showable || showable.has(i.recvKey)));
   const reply = renderInbox({ ...render, warning: warning(), items: [...offered, ...extra], only: shown });
   // What it shows only in part is not in `shown`.
-  if (render.peek && !signal?.aborted) for (const i of reply.shown) i.peeked = true;
+  if (render.peek && !signal?.aborted) agent.notePeeked(reply.shown.map((i) => i.id));
   return {
     reply,
     offered,

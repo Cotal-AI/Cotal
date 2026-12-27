@@ -13,15 +13,16 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MeshAgent, cotalToolSpecs, type AgentConfig, type InboxItem } from "@cotal-ai/connector-core";
-import { CotalEndpoint, isReachable } from "@cotal-ai/core";
+import { connect } from "@nats-io/transport-node";
+import { CotalEndpoint, dmDurable, dmStream, isReachable, parsePrincipalKey } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { CodexSupervisorSurface } from "../src/host-surface.js";
 import { CodexTurnLoop } from "../src/host-turn-loop.js";
 
 const { check, finish } = createSuite();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const until = async (read: () => boolean, ms = 10_000): Promise<boolean> => {
-  for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (read()) return true;
+const until = async (read: () => boolean | Promise<boolean>, ms = 10_000): Promise<boolean> => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (await read()) return true;
   return read();
 };
 const ROLE = "builder", space = "codexrolehold";
@@ -71,6 +72,9 @@ function seat(name: string) {
 const ann = seat("Ann"), ben = seat("Ben");
 const op = new CotalEndpoint({ space, servers, card: { name: "Op", kind: "agent", id: "op" }, channels: [] });
 op.on("error", () => {});
+/** What the sender got back: the id each DM answers. */
+const answers: (string | undefined)[] = [];
+op.on("message", (message, delivery) => { answers.push(message.replyTo); delivery.ack(); });
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
   await op.start();
@@ -112,6 +116,11 @@ try {
   check("a crash of the app-server ends the hold and keeps the message", first.row("SECOND-TURN") !== undefined && !first.held("SECOND-TURN"));
 
   // Five messages wait behind a turn the person started in Codex. The agent peeks at them during that turn.
+  const nc = await connect({ servers });
+  const { owner, actor } = parsePrincipalKey(other.agent.id)!;
+  const lifecycle = op.getRoster().find((p) => p.card.id === other.agent.id)!.lifecycleUid!;
+  /** The broker's own count of the direct messages this agent has not acknowledged. */
+  const unacknowledged = async () => (await nc.request(`$JS.API.CONSUMER.INFO.${dmStream(space)}.${dmDurable(owner, actor, lifecycle)}`, "")).json<{ num_ack_pending: number }>().num_ack_pending;
   const LONG = `LONG-DM ${"x".repeat(60_000)} THE-END`;
   other.state.busy = true;
   for (const text of ["ANSWERED-BY-ID", "ANSWERED-WITHOUT-ID", "ONLY-PEEKED", LONG]) await op.unicast(other.agent.id, text);
@@ -120,10 +129,16 @@ try {
   const peek = await other.tool("cotal_inbox", { peek: true });
   await op.unicast(other.agent.id, "NOT-PEEKED");
   await until(() => other.row("NOT-PEEKED") !== undefined);
+  const before = await unacknowledged();
   check("instrument: the peek shows three of them in full and the long one not at all",
     ["ANSWERED-BY-ID", "ONLY-PEEKED", "ANSWERED-WITHOUT-ID"].every((text) => peek.includes(text)) && !peek.includes("LONG-DM") && !peek.includes("THE-END"), peek.slice(0, 600));
-  for (const text of ["ANSWERED-BY-ID", "LONG-DM", "NOT-PEEKED"]) await other.tool("cotal_dm", { to: "Op", text: "done", replyTo: idOf(text) });
+  const named = ["ANSWERED-BY-ID", "LONG-DM", "NOT-PEEKED"].map(idOf), oldest = idOf("ANSWERED-WITHOUT-ID");
+  for (const replyTo of named) await other.tool("cotal_dm", { to: "Op", text: "done", replyTo });
   const loose = await other.tool("cotal_dm", { to: "Op", text: "done" });
+  check("instrument: the sender gets the three answers that name a message and the one that names none",
+    await until(() => answers.length === 4) && answers.join() === [...named, oldest].join(), { answers, named, oldest, loose });
+  check("the broker has one acknowledgement for them, of the message that was peeked at and answered by its id",
+    before === 5 && await until(async () => await unacknowledged() === 4), { before, now: await unacknowledged() });
   check("the message that was peeked at and answered by its id leaves the inbox, and no other does",
     other.agent.inboxPreview().map((item) => item.text.slice(0, 19)).sort().join() === "ANSWERED-WITHOUT-ID,LONG-DM xxxxxxxxxxx,NOT-PEEKED,ONLY-PEEKED", other.agent.inboxPreview().map((item) => item.text.slice(0, 30)));
   other.received.length = 0;
@@ -131,16 +146,19 @@ try {
   await until(() => other.received.length > 0);
   check("it does not come after the turn", other.received.length === 1 && other.got("ANSWERED-BY-ID") === 0, other.received.map((text) => text.slice(0, 900)));
   check("one that was only peeked at comes", other.got("ONLY-PEEKED") === 1);
-  check("so does one whose answer did not name it", other.got("ANSWERED-WITHOUT-ID") === 1, loose);
+  check("so does one whose answer did not name it", other.got("ANSWERED-WITHOUT-ID") === 1);
   check("and one that was answered before the agent saw it, or saw all of it", other.got("NOT-PEEKED") === 1 && other.got("THE-END") === 1);
   await sleep(ACK_WAIT_MS * 2);
-  check("the broker has the answered message acknowledged and does not deliver it again", other.row("ANSWERED-BY-ID") === undefined && other.got("ANSWERED-BY-ID") === 0);
+  check("nor two ack waits later", other.row("ANSWERED-BY-ID") === undefined && other.got("ANSWERED-BY-ID") === 0);
 
   // The turn that carries the rest fails. The agent had peeked at one of them and answered it in that turn.
-  await other.tool("cotal_inbox", { peek: true });
-  await other.tool("cotal_dm", { to: "Op", text: "on it", replyTo: idOf("ONLY-PEEKED") });
+  const again = await other.tool("cotal_inbox", { peek: true }), carried = idOf("ONLY-PEEKED");
+  await other.tool("cotal_dm", { to: "Op", text: "on it", replyTo: carried });
+  const reached = await until(() => answers.length === 5) && answers[4] === carried;
   other.end("failed");
-  check("a message that a failed turn carried comes again, also when it was answered in that turn", await until(() => other.got("ONLY-PEEKED") === 2), other.received.length);
+  check("a message that a failed turn carried comes again, also when it was answered in that turn",
+    again.includes("ONLY-PEEKED") && reached && await until(() => other.got("ONLY-PEEKED") === 2), { again: again.slice(0, 300), answers });
+  await nc.close();
 } finally {
   await ann.agent.stop().catch(() => {});
   await ben.agent.stop().catch(() => {});

@@ -5,8 +5,10 @@
  * the acknowledgement outcome while crossing the real drain, commit, and overflow paths.
  */
 import assert from "node:assert/strict";
+import type { AnycastTakeOutcome, CotalMessage, Delivery } from "@cotal-ai/core";
 import { MAX_INBOX, MeshAgent, type InboxItem, type ReadCommittedEvent } from "../src/agent.js";
 import { readCommittedEvent } from "../src/read-committed-event.js";
+import { cotalToolSpecs } from "../src/tool-specs.js";
 
 let pass = 0;
 const failures: string[] = [];
@@ -173,6 +175,108 @@ console.log("\n9. throwing and rejecting listeners cannot alter a drain or stop 
   check("a later listener still receives the committed wire id", named(received, "committedIds").join(",") === "listener", received);
   check("a rejecting listener causes no unhandled rejection after two event-loop turns", unhandled.length === 0, unhandled);
   check("a once listener runs once and is then removed", once === 1 && h.agent.listenerCount("read-committed") === 3, { once, listeners: h.agent.listenerCount("read-committed") });
+}
+
+/** An agent whose connection is a stand-in: messages come in as the endpoint emits them, and a DM goes out through
+ *  `cotal_dm`'s own path, which tells the inbox what it answered. */
+function talker(handoff?: unknown) {
+  const agent = new MeshAgent({
+    name: "talker", space: "main", connector: "test", kind: "agent", role: "helper",
+    servers: "nats://127.0.0.1:4222", tls: false, subscribe: [], allowSubscribe: [], allowPublish: [],
+  }, {}, handoff === undefined ? {} : { handoff });
+  agent.on("error", () => {});
+  const peer = { card: { id: "peer", name: "Peer", kind: "agent" }, status: "idle", ts: Date.now() };
+  const inner = agent as unknown as { _connected: boolean; _transportConnected: boolean; ep: Record<string, unknown> & { emit(name: string, ...args: unknown[]): void } };
+  const online = (): void => { inner._connected = true; inner._transportConnected = true; };
+  online();
+  const sent: string[] = [];
+  Object.assign(inner.ep, {
+    getRoster: () => [peer],
+    readPresence: async () => [peer],
+    unicastAttributed: async (to: string, text: string) => { sent.push(text); return { msg: { id: `out-${sent.length}`, ts: 1, space: "main", from: { id: "talker", name: "talker" }, to, parts: [{ kind: "text", text }] }, ack: { seq: 1, duplicate: false } }; },
+    stop: async () => {},
+  });
+  const acked: string[] = [];
+  const push = (id: string, opts: { count?: number; ackWaitMs?: number; take?: () => Promise<AnycastTakeOutcome> } = {}): void => {
+    const role = opts.take !== undefined;
+    const message = { id, ts: Date.now(), space: "main", from: { id: "peer", name: "Peer" }, ...(role ? { toService: "helper" } : { to: agent.id }), parts: [{ kind: "text", text: `text of ${id}` }] } as CotalMessage;
+    const delivery: Delivery = {
+      durable: true, ack: () => { acked.push(id); }, nak: () => {}, ...(opts.take ? { take: opts.take } : {}),
+      redelivery: { deliveryCount: opts.count ?? 1, ackWaitMs: opts.ackWaitMs ?? 60_000, working: () => {} },
+    };
+    inner.ep.emit("message", message, delivery, { historical: false, kind: role ? "anycast" : "dm" });
+  };
+  const peek = async (): Promise<string> => {
+    const spec = cotalToolSpecs(agent.config, "test").find((tool) => tool.name === "cotal_inbox")!;
+    return (await spec.run(agent, agent.config, { peek: true } as never)).text;
+  };
+  const answer = async (id: string): Promise<string> => {
+    try { await agent.dm("Peer", `answer to ${id}`, { replyTo: id }); return "sent"; } catch (e) { return (e as Error).message; }
+  };
+  const waiting = () => agent.inboxPreview().map((item) => item.id);
+  return { agent, sent, acked, push, peek, answer, waiting, online };
+}
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+console.log("\n10. an answer that names a peeked message settles it wherever its copy went");
+{
+  // 200 others push the peeked copy out, so the answer finds nothing buffered.
+  const before = talker();
+  before.push("asked");
+  const shown = await before.peek();
+  for (let i = 0; i < MAX_INBOX; i++) before.push(`fill-${i}`);
+  const evicted = !before.waiting().includes("asked");
+  const sent = await before.answer("asked");
+  before.push("asked", { count: 2 });
+  check("a peeked message that was pushed out and answered is acknowledged when it comes back, and not shown",
+    shown.includes("text of asked") && evicted && sent === "sent" && before.acked.join() === "asked" && !before.waiting().includes("asked"), { evicted, sent, acked: before.acked });
+
+  // It comes back first, on a copy that no peek has shown.
+  const after = talker();
+  after.push("asked");
+  await after.peek();
+  for (let i = 0; i < MAX_INBOX; i++) after.push(`fill-${i}`);
+  after.push("asked", { count: 2 });
+  const back = after.waiting().includes("asked");
+  const late = await after.answer("asked");
+  check("so is one that came back before it was answered", back && late === "sent" && after.acked.join() === "asked" && !after.waiting().includes("asked"), { back, late, acked: after.acked });
+
+  const unseen = talker();
+  unseen.push("asked");
+  const blind = await unseen.answer("asked");
+  check("one that no peek showed stays, answered or not", blind === "sent" && unseen.acked.length === 0 && unseen.waiting().join() === "asked", { blind, acked: unseen.acked });
+}
+{
+  const old = talker();
+  old.push("asked");
+  await old.peek();
+  const next = talker(JSON.parse(JSON.stringify(await old.agent.suspendForHandoff())));
+  next.push("asked", { count: 2 });
+  const back = next.waiting().join() === "asked";
+  const sent = await next.answer("asked");
+  check("a peek before a connector swap counts after it", back && sent === "sent" && next.acked.join() === "asked" && next.waiting().length === 0, { back, sent, acked: next.acked });
+}
+{
+  let takes = 0;
+  const holder = talker();
+  const take = async (): Promise<AnycastTakeOutcome> => { takes++; return { taken: true }; };
+  holder.push("role-task", { take, ackWaitMs: 300 });
+  const shown = await holder.peek();
+  await new Promise<void>((resolve) => setTimeout(resolve, 400));
+  const lapsed = !holder.waiting().includes("role-task");
+  holder.push("role-task", { take, count: 2 });
+  const sent = await holder.answer("role-task");
+  await settle();
+  check("a role request whose take ran out after the peek is settled by the answer, without a second take",
+    shown.includes("text of role-task") && lapsed && sent === "sent" && takes === 1 && holder.acked.join() === "role-task" && !(await holder.peek()).includes("text of role-task"), { lapsed, sent, takes, acked: holder.acked });
+}
+{
+  const asleep = talker();
+  asleep.push("asked");
+  await asleep.peek();
+  asleep.agent.quiesce();
+  const sent = await asleep.answer("asked");
+  check("an answer while the session is closed down acknowledges nothing", sent === "sent" && asleep.acked.length === 0, { sent, acked: asleep.acked });
 }
 
 console.log(`\ninbox read committed: ${pass} cells OK, ${failures.length} failed`);

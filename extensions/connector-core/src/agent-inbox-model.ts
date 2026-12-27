@@ -72,8 +72,6 @@ export interface InboxItem {
   /** The broker's count on the copy this session first handed to its host, 0 for a live copy. Below
    *  {@link deliveryCount}, that handoff was never confirmed and the broker delivered it again. */
   handedOverAt?: number;
-  /** A peek showed this message in full. It stays pending until the agent answers it by its id or a turn carries it. */
-  peeked?: boolean;
   /** Set on a DM from the space's delivery daemon about one of this session's own role requests
    *  (`anycast`, SPEC §8.1) or about a channel post whose mention the daemon could not deliver
    *  (`mention`, SPEC §8): its sender was checked against the delivery lease holder. A notice asks
