@@ -71,6 +71,7 @@ async function run(dir: string): Promise<void> {
     space, dir, secrets: workspaceSecretStore(dir), managerServiceAuthority: issueManagerServiceAuthority,
     maintainRemoteManager: unreachable, validateRetainedAgent: unreachable, enrollManagedAgent: unreachable,
     prepareManagedAgentRetirement: unreachable, scanManagerGoalIndex: unreachable, authorizeManagerAdmin: unreachable,
+    authorizeManagerSkills: unreachable,
     authorizeManagerParticipation: undefined, admitManagerRun: unreachable, submitManagerRun: undefined,
     issueManagerRunAttempt: unreachable, revokeManagerRun: undefined, cancelManagerRun: undefined,
   };

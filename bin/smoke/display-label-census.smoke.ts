@@ -36,13 +36,13 @@ import { mintCensusCells } from "./_mint-census-cells.js";
 import { removalLoginCells } from "./_removal-login-cells.js";
 
 /** The profiles the shared table covers. A profile added to the lifetime table fails the second cell until it is in the table. */
-const EXPECTED_PROFILES = 52;
+const EXPECTED_PROFILES = 53;
 /** One mint per profile, two for remote-manager (supervisor and executor), and the six scoped logins of this stream. */
-const EXPECTED_MINTS = 59;
+const EXPECTED_MINTS = 60;
 /** The one login that writes label rows without an Auth service in front of it (`staticLabelPurgerCreds`). */
 const STATIC_PURGER = "static-label-purger";
 const NON_PROFILE_KINDS = ["membership-observer", "account-census", "connection-evictor"];
-const EXPECTED_CELLS = 36;
+const EXPECTED_CELLS = 37;
 
 const space = SWEEP_SPACE;
 const L = displayLabelStream(space);
@@ -289,6 +289,18 @@ try {
     releaseOpen();
   }
 
+  const readerName = "display-label-history-reader";
+  const reader = rows.find(row => row.name === readerName);
+  const readerPerms = all.find(mint => mint.name === readerName)?.permissions;
+  const expectedReader = {
+    pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${L}`, `$JS.API.STREAM.MSG.GET.${L}`] },
+    sub: { allow: [`_INBOX_${SWEEP_PRINCIPAL.connId}.>`] },
+  };
+  cell("the history reader has only its four exact rows and can read and inspect only the label stream",
+    JSON.stringify(readerPerms) === JSON.stringify(expectedReader) && VERBS.every(verb => {
+      const allowed = verb === "read" || verb === "info";
+      return reader?.object[verb] === allowed && reader.broker?.[verb] === allowed;
+    }) && reader?.disagree.length === 0, { reader, readerPerms });
 } finally {
   await killAndAwaitExit(broker);
   releaseBroker();

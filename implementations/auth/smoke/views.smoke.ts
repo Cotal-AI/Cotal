@@ -222,6 +222,18 @@ type Perms = { sub?: { allow?: string[] }; pub?: { allow?: string[] } };
   const widened = await forManagerView(tok("manager-caller", ["spawn"]), CONN, READER) as Perms;
   check("widening the row after exchange adds no run or admin rows to the bearer",
     !(widened.pub?.allow ?? []).some((s) => s.includes(".run-start.") || s.includes(".purge.")), widened.pub);
+  rowScope = ["agent-skills"];
+  const skillsOnly = await forManagerView(tok("manager-caller", ["agent-skills"]), CONN, READER) as Perms;
+  const requests = (skillsOnly.pub?.allow ?? []).filter((s) => /\.ep\./.test(s));
+  check("a skills-only row carries no person or baseline command", requests.length > 0 && requests.every((s) => s.includes(`.ep.inst.manager.${MANAGER_IID}.describe.`)), requests);
+  for (const view of [undefined, "deployer", "admin", "dm-reader"] as const)
+    await rejects(`a skills-only row refuses the ${view ?? "agent"} sign-in`, async () => forView(tok(view, ["agent-skills"]), CONN, READER), 'whole scope is "agent-skills"');
+  for (const signed of [[], ["spawn"]])
+    await rejects(`a row narrowed to skills refuses a view signed before with ${JSON.stringify(signed)}`,
+      () => forManagerView(tok("manager-caller", signed), CONN, READER), "re-exchange for a fresh bearer");
+  rowScope = ["agent-skills", "spawn"];
+  check("a wider row that also holds agent-skills keeps its ordinary commands",
+    ((await forManagerView(tok("manager-caller", ["agent-skills", "spawn"]), CONN, READER) as Perms).pub?.allow ?? []).some((s) => s.includes(".ps.")));
   rowScope = ["spawn", "admin", "role:default"];
   managerGate = "closed";
   await rejects("manager-caller refuses when the gate is not open at the permission mint",
@@ -232,8 +244,9 @@ type Perms = { sub?: { allow?: string[] }; pub?: { allow?: string[] } };
   managerGate = "open";
 }
 {
+  const before = aclConsulted;
   const agent = forView(tok(undefined, ["spawn"]), CONN, READER) as Perms;
-  check("no view → agent profile (channel ACL resolver consulted)", aclConsulted === 1 && (agent.sub?.allow ?? []).length > 0);
+  check("no view → agent profile (channel ACL resolver consulted)", aclConsulted === before + 1 && (agent.sub?.allow ?? []).length > 0);
 }
 {
   // On a user mesh the token is delegation authority only; the bearer binds its row's own role.

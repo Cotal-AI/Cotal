@@ -555,7 +555,8 @@ export async function readDaemonLogoutReview(opts: Omit<LogoutScope, "normalized
     const tooLarge = reviewTooLarge(outcome.result);
     return tooLarge ? { ok: false, error: tooLarge } : { ok: true, result: outcome.result };
   };
-  return opts.reconciler ? opts.reconciler.serial(read) : read();
+  // An agent host that is starting can't say yet which agents it has.
+  return opts.reconciler ? opts.reconciler.queue.quiet(read) : read();
 }
 
 async function checkRunningAgentsForLogout(

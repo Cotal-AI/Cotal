@@ -108,6 +108,7 @@ async function reconcile(steps: Step[], slug = "alpha", scopeRefused = false): P
       const listed = step.row === "none" ? [] : [row];
       if (step.cached !== true) last = { v: 1, account: sender, spaces: listed };
       await reconciler.apply(sender as never, last as never, step.revision, step.row === "none" ? {} : { [row.id]: step.revision }, !step.cached);
+      await reconciler.settled();
       run.starts.push(starts.length);
       run.logged.push(lines.length);
     }

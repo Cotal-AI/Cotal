@@ -1,5 +1,31 @@
 # @cotal-ai/manager
 
+## 0.240.0
+
+### Patch Changes
+
+- 4978eb8: An agent start that fails after the runtime returned its process ends that process before the agent's credentials are retired, and the Manager's log names the reason and the lifecycle. The process could stay without an agent in the list. A hard stop of a seat with a custodian also ends the helpers in the program's process group and reports the end once they are gone, after three seconds at most. When the broker does not confirm the agent's slot on a static mesh, the start tries once more before it fails.
+- 64069ec: Stopping an agent that runs without a terminal no longer fails now and then on Linux although the agent has ended.
+- 1d96bf3: Waking a sleeping Pi agent after a Manager restart keeps its saved conversation, including in custom Pi session folders. A wake starts a new conversation only when the Manager can confirm the saved file is missing.
+- 4b3c546: Workflow resume now releases the attempt if it times out reading the journal to diagnose a missing run record or to restore pauses or migrated seats. If the broker recorded and acknowledged activation before the Manager's wait ended, the Manager reports that activation even when the attempt's status remains unconfirmed.
+- 8761db6: Stopping an agent on Linux no longer fails now and then because one of its processes ended while Cotal was reading it.
+- Updated dependencies [64ce5bd]
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [6c753c6]
+- Updated dependencies [4978eb8]
+- Updated dependencies [64ca9a9]
+- Updated dependencies [73077bd]
+- Updated dependencies [4b3c546]
+- Updated dependencies [7fe8f42]
+- Updated dependencies [d7fb508]
+- Updated dependencies [8761db6]
+- Updated dependencies [cd77ad0]
+- Updated dependencies [b6dc3b4]
+  - @cotal-ai/workspace@0.240.0
+  - @cotal-ai/core@0.240.0
+  - @cotal-ai/seat@0.240.0
+
 ## 0.239.1
 
 ### Patch Changes

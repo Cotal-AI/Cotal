@@ -29,6 +29,16 @@ Run `cotal agent selection <agent>` on the computer that runs the agent. It show
 
 Use `--json` for either command. Use [persona fields](agent-files.mdx#skill-stacks) to choose the starting selection for a new agent.
 
+## From Cloud
+
+Your signed-in client can read the library and choose skills for your own agents on a computer you
+registered. The client needs the explicit `agent-skills` scope for that computer's Manager. An
+existing sign-in does not gain this scope. On an older Manager, use the commands on the computer.
+
+Run [`cotal host skills deny`](cli-agents-reference.mdx#host-skills) there to block adding and
+changing. Reading and switching off stay possible. A remote change to a sleeping agent takes
+effect at its next start.
+
 ## Running agents
 
 Cotal saves the change for that agent. An application that supports live changes takes it between turns. Cotal waits up to ten seconds for a report and says a skill is gone only when the application confirms it. Personal copies remain available. When the application needs a restart, the old skills remain available until it restarts. A new Operating Model or role starts with the next conversation.

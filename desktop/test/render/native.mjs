@@ -1,7 +1,7 @@
 /**
  * The app around the window, played by the page itself. `scene` says how the computer is:
  * `replies` answers a command or a request to the background service, `refusals` refuses it, `events` are sent before the answer,
- * and what is in `hold` never answers. Everything asked is kept in `window.__asked`.
+ * and what is in `hold` answers only once the scene calls `window.__end` for it. Everything asked is kept in `window.__asked`.
  */
 export function playNative(scene) {
   const callbacks = new Map(), listeners = {};
@@ -11,12 +11,13 @@ export function playNative(scene) {
    *  away. */
   let access = scene.access ?? { choice: "undecided", record: "1".repeat(64) }, question;
   const choose = choice => { access = { choice, record: String(++saves).repeat(64) }; return { ...access, saved: true }; };
-  const asked = window.__asked = [], held = new Set(scene.hold ?? []);
+  const asked = window.__asked = [], held = new Set(scene.hold ?? []), waiting = new Map();
   const never = () => new Promise(() => {});
   window.isTauri = true;
   window.__paints = 0;
   window.__scene = scene;
   window.__hold = name => held.add(name);
+  window.__end = (op, error) => waiting.get(op)({ v: 1, event: "result", ok: false, error });
   window.__question = () => ({ open: question?.ticket, last: `ticket-${tickets}` });
   window.__tell = (event, payload) => callbacks.get(listeners[event])?.({ event, payload });
   Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.__copied = text; } }, configurable: true });
@@ -91,7 +92,7 @@ export function playNative(scene) {
       });
     }
     for (const event of scene.events?.[op] ?? []) send(event);
-    if (held.has(op)) return never();
+    if (held.has(op)) return new Promise(resolve => waiting.set(op, resolve));
     if (refused) return { v: 1, event: "result", ok: false, error: refused };
     const reply = scene.replies?.[op] ?? requests[op]?.(body);
     if (reply === undefined) throw new Error(`The scene has no answer for ${op}.`);

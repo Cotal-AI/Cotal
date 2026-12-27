@@ -457,6 +457,12 @@ try {
     const another = refused();
     running(owner, "reader");
     const actor = refused();
+    const byLifecycle = (lifecycleUid: string) => manager["lifecycleMembershipRefusal"](principalKey(owner, "builder").key, lifecycleUid);
+    check("a question about one lifecycle hears only of that one: the retiring one, not a newer one that sleeps",
+      !!byLifecycle(uid)?.includes(`lifecycle ${uid} `) && byLifecycle(mintLifecycleUid()) === undefined);
+    check("the retiring lifecycle says nothing about another principal, whatever lifecycle is named with it",
+      manager["lifecycleMembershipRefusal"](principalKey(owner, "reader").key, uid) === undefined
+      && manager["lifecycleMembershipRefusal"](principalKey(other, "builder").key, uid) === undefined);
     running(owner, "builder");
     check("the agent that retires may not control the Manager, whoever else has its name", alone && released && another && actor, { alone, released, another, actor });
     check("a newer agent of the same principal that runs here may", manager["lifecycleMembershipRefusal"](principalKey(owner, "builder").key) === undefined);

@@ -1,5 +1,12 @@
 # @cotal-ai/connector-hermes
 
+## 0.240.0
+
+### Patch Changes
+
+- 64ce5bd: A computer that can't reach the npm registry can connect its first space. The connectors that come with Cotal are installed without the registry. Saved Claude chats, the history of structured Claude agents and forks of Claude sessions need one more package. Cotal says when it couldn't get that, and `cotal ext seed --repair` tries again.
+- b890398: A busy Hermes agent keeps every message. When several of them waited behind a turn, Hermes overwrote one after every fourth turn, and it dropped everything after the 32nd waiting message of one peer or channel, although Cotal had already counted them as delivered. Now Hermes gets one waiting message at a time for each peer or channel. The later ones stay in the agent's Cotal inbox until their turn, in order, and a gateway that stops does not take them with it.
+
 ## 0.239.1
 
 ### Patch Changes

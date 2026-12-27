@@ -36,6 +36,7 @@
  * (g) The update also takes precedence while a refresh waits for health, prepare, or retirement.
  * (h) A start that was asked for before the running Manager was launched doesn't restart it: that Manager has
  *     looked for the space's applications since. In (d) and (f) the same Manager is restarted by a later start.
+ * (i) A refresh says when its new start is under way, and the space can be turned off from then on.
  *
  * "Another space" is a second loopback participant space on the same broker. A cell that expects its
  * start to work asserts that its Manager starts and answers a status read; a cell that expects a
@@ -214,7 +215,7 @@ try {
       if (started.state !== "answering") throw new Error(`the fixture Manager did not answer: ${started.state} ${started.reason ?? ""}`);
 
       // (h) A start that waited its turn, asked for before this Manager was launched.
-      const first = managers.status(space!), late = await managers.start(space!, wanted);
+      const first = managers.status(space!), late = await managers.start(space!, undefined, wanted);
       check("(h) a start asked for before the Manager was launched leaves it running", late.state === "answering" && late.pid === first.pid && late.restarts === first.restarts
         && !late.connectors?.some(connector => connector.state === "available"), { first, late });
 
@@ -280,6 +281,14 @@ try {
 
       await checkRefreshDuringUpdate(managers, space!, other!);
       for (const phase of ["health", "prepare", "stop"] as const) await checkUpdateDuringRefresh(managers, space!, other!, phase);
+
+      // (i) The refresh starts the Manager again, and the space is turned off as soon as that start is under way.
+      const running = await startsAndAnswersWithin(managers, space!, 60_000), old = managers.status(space!).pid;
+      let off: Promise<string> | undefined, at: string | undefined;
+      const again = await managers.start(space!, () => { at = managers.status(space!).state; off = managers.disconnect(space!).then(() => "off", (error: Error) => error.message); }).then(view => view.state, (error: Error) => error.message);
+      const removed = await off;
+      check("(i) a refresh says when its new start is under way, and a removal ends that start", running.ok && old !== undefined && at === "starting" && again !== "answering"
+        && removed === "off" && managers.status(space!).state === "stopped" && !managers.hasLiveChild(space!), { running, at, again, removed, status: managers.status(space!) });
     } finally { await managers.close(); }
   }, home);
 } catch (error) {

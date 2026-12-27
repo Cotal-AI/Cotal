@@ -171,8 +171,8 @@ async function checkOlderManager(root: string, space: string, servers: string) {
   const source = readFileSync(contractFile, "utf8");
   const old = source.replace(/^\s*\{ name: "(?:sleep|wake)", capability:.*\n/gm, "");
   assert.equal((source.match(/^\s*\{ name: "(?:sleep|wake)", capability:/gm) ?? []).length, 2);
-  assert.ok(source.includes("buildClusterDocument(MANAGER_CLUSTER_URN, 68, ROWS)"));
-  writeFileSync(contractFile, old.replace("buildClusterDocument(MANAGER_CLUSTER_URN, 68, ROWS)", "buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS)"));
+  assert.ok(source.includes("buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS)"));
+  writeFileSync(contractFile, old.replace("buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS)", "buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS)"));
   const { Manager: OlderManager } = await import(pathToFileURL(join(dist, "manager.js")).href) as { Manager: typeof Manager };
   const manager = new OlderManager({ space, servers, workspaceRoot: root, runtime: "pty" });
   await manager.start();
@@ -182,7 +182,7 @@ async function checkOlderManager(root: string, space: string, servers: string) {
       check(`${command} refuses before submission when an older Manager lacks it`, reply.exit === 2 && /Update that Manager/.test(reply.stdout), reply);
     }
   } finally {
-    await manager.stop();
+    await manager.stop({ withAgents: true });
   }
 }
 

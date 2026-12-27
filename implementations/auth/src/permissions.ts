@@ -6,7 +6,7 @@
  * and resolves the agent's channel ACL server-side, then hands core a `MintPrincipal`.
  */
 import { capabilityRole, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type PluginChannelSpaceSnapshot, type SeeActivation } from "@cotal-ai/core";
-import { VIEW_REQUIRED_SCOPE } from "./token.js";
+import { VIEW_REQUIRED_SCOPE, assertViewServesScope } from "./token.js";
 import type { UserTokenSession, ValidatedUserToken } from "./token.js";
 import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
 
@@ -193,9 +193,9 @@ export function calloutPermissions(
     if (acl.lifecycleUid !== t.act.lifecycleUid)
       throw new Error("callout permissions: the current row's lifecycle is not the bearer's - the alias was re-granted during connect; re-exchange for a fresh bearer");
     const current = new Set(acl.scope);
-    for (const s of caps)
-      if (!current.has(s))
-        throw new Error(`callout permissions: bearer capability "${s}" is no longer in the actor's CURRENT grant - re-exchange for a fresh bearer`);
+    for (const s of caps) if (!current.has(s))
+      throw new Error(`callout permissions: bearer capability "${s}" is no longer in the actor's CURRENT grant - re-exchange for a fresh bearer`);
+    assertViewServesScope(t.act.view, acl.scope, caps);
     if (t.act.view !== undefined) {
       // ELEVATED VIEW: the exchange already ledger-authorized it, the connect gate fresh-read
       // the row, and the containment above re-checked the CURRENT row at the mint. The LAST
