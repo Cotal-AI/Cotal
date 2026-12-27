@@ -24,7 +24,7 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { Kvm } from "@nats-io/kv";
 import {
   aclBucket, confirmAttach, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_READ_CAPABILITY, ARTIFACTS_SHARE_COMMAND,
-  artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EP_UNDECLARED_ARG, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
+  artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EP_UNANSWERED, EP_UNDECLARED_ARG, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, nativeNkeySigner, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
   setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
   giveArtifact,
@@ -54,7 +54,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 109;
+const EXPECTED_CELLS = 111;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -403,6 +403,11 @@ async function run(kind: Kind): Promise<void> {
     const refusedRetry = "failed-precondition not-executed put-begin: this space's store needs a client that uploads directly; nothing was staged";
     cell("and the same when the call itself fails before it sends anything: at once, after a request that ran, on the retry for an older daemon, and after that retry; one that may have run stays unknown",
       atOnce === "permission-denied not-executed stopped here" && later === "permission-denied unknown stopped here" && retried === atOnce && afterRetry === (direct ? refusedRetry : later) && open === "permission-denied unknown stopped here", { atOnce, later, retried, afterRetry, open });
+    // A caller can pass the silence of the daemon on as the lookup of its commands throws it, without an outcome.
+    const silence = () => { throw new EpEnvelopeError("deadline-exceeded", "no describe reply", [{ kind: EP_UNANSWERED, endpoint: ARTIFACTS_ENDPOINT, command: "describe" }]); };
+    const silentAtOnce = await giveWhile({ 1: silence }), silentLater = await giveWhile({ 2: silence }, eve);
+    cell("when no file service answers the lookup of its commands, a file that is given says not-executed at once, and unknown after a request that ran; a direct store's commit is asked for again",
+      silentAtOnce.startsWith("deadline-exceeded not-executed no file service answered") && (direct ? silentLater === "ok" : silentLater.startsWith("deadline-exceeded unknown no file service answered")), { silentAtOnce, silentLater });
     /** A file that cannot be read any more once it was read `times` times. */
     const broken = (times: number, why: unknown = new Error("the disk failed")): ArtifactSource => { let reads = 0; return { size: 60, read: async () => { if (reads++ >= times) throw why; return Buffer.alloc(60, 7); } }; };
     const unreadAtFirst = await giveWhile({}, eve, broken(0)), noError = await giveWhile({}, eve, broken(0, null)), unreadLater = await giveWhile({}, eve, broken(1));

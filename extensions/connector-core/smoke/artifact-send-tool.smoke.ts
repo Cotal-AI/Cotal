@@ -303,6 +303,14 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   check("another agent that holds the digest and the ref cannot fetch it, and a fetch names a channel or a ref",
     elsewhere.isError === true && /nothing is shared with you under that ref/.test(elsewhere.text) && unclear.isError === true && /exactly one of channel and ref/.test(unclear.text), { elsewhere, unclear });
 
+  const seat = join(dir, "started-in");
+  mkdirSync(seat, { recursive: true });
+  writeFileSync(join(seat, "private.bin"), Buffer.from([7, 7]));
+  const fromSeat = await toolFor(sender, { ...env, COTAL_SEAT_CWD: seat }, "cotal_artifact_send")({ path: "private.bin", to: "reader" });
+  const its = fromSeat.structured as { digest: string; ref: string }, seatFile = await fetch({ digest: its.digest, ref: its.ref });
+  check("a path for a peer starts at the folder the agent was started in, as one for a channel does, also when the workspace has a file of that name",
+    !fromSeat.isError && !seatFile.isError && readFileSync((seatFile.structured as { path: string }).path).equals(Buffer.from([7, 7])), { fromSeat, seatFile });
+
   const unicast = sender.ep.unicastAttributed.bind(sender.ep);
   sender.ep.unicastAttributed = () => Promise.reject(new Error("the message was not acknowledged"));
   const unsent = await send({ path: "private.bin", to: "reader" });

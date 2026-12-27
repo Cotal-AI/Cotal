@@ -329,7 +329,7 @@ export async function giveArtifact(ep: ArtifactsCaller, bytes: Uint8Array | Arti
       ran ||= answer.reply.ok || answer.reply.error?.outcome !== "not-executed";
       return answer;
     } catch (e) {
-      ran ||= !didNothing(e);
+      ran ||= !didNothing(describeSilence(e));
       throw e;
     }
   } };
