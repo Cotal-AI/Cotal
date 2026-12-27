@@ -20,8 +20,8 @@ const pins: { pid: number; token: string }[] = [];
 const jobs: { root: string; id: string }[] = [];
 const PASS = (name: string) => console.log(`PASS ${name}`);
 
-async function until<T>(read: () => T | undefined, what: string): Promise<T> {
-  const deadline = Date.now() + 15_000;
+async function until<T>(read: () => T | undefined, what: string, waitMs = 15_000): Promise<T> {
+  const deadline = Date.now() + waitMs;
   do {
     const value = read();
     if (value !== undefined) return value;
@@ -67,6 +67,18 @@ function live(pid: number, token?: string): boolean {
   finally { process.close(); }
 }
 
+/** The process with this creation token has ended. Windows takes an ending process off its job a moment
+ *  before it marks the process itself as exited, so a job at zero is followed by a short wait here. */
+async function ended(pid: number, token: string): Promise<void> {
+  await until(() => !live(pid, token) ? true : undefined, `the end of process ${pid} after its job was empty`, 2_000);
+}
+
+const creationToken = (pid: number): string => {
+  const token = win32ProcessBinding().creationToken(pid);
+  assert.ok(token && live(pid, token), `fixture process ${pid} must be alive before close`);
+  return token;
+};
+
 async function member(dir: string, name: string, launcher?: ReturnType<typeof start>): Promise<number> {
   const path = join(dir, name);
   const pid = await until(() => {
@@ -98,15 +110,11 @@ async function trees(root: string): Promise<void> {
   const middle = await member(firstDir, "middle", first);
   await until(() => !live(middle) ? true : undefined, "middle exit");
   const nearby = await Promise.all(["root", "attached", "detached", "grandchild"].map((name) => member(otherDir, name, other)));
-  const capture = (pid: number) => {
-    const token = win32ProcessBinding().creationToken(pid);
-    assert.ok(token && live(pid, token), `fixture process ${pid} must be alive before close`);
-    return { pid, token };
-  };
+  const capture = (pid: number) => ({ pid, token: creationToken(pid) });
   const firstMembers = [parent, attached, detached, grandchild].map(capture);
   const otherMembers = nearby.map(capture);
   await close(one);
-  assert.deepEqual(firstMembers.filter(({ pid, token }) => live(pid, token)), [], "the closed run still has a live member");
+  for (const { pid, token } of firstMembers) await ended(pid, token);
   assertComplete(one);
   PASS("1: close ends the command, attached child, grandchild and detached member and records zero");
   PASS("2: a detached grandchild is found after the middle process exited");
@@ -129,12 +137,12 @@ async function lostPreparer(root: string): Promise<void> {
   const result = await caller.ended;
   assert.equal(result.code, 0, result.stderr);
   const pid = await member(dir, "root");
-  assert.ok(live(pid));
+  const token = creationToken(pid);
   const closer = start(process.execPath, ["--input-type=module", "-e", `import { close } from ${JSON.stringify(built)}; await close(${JSON.stringify(ref)});`], dir, process.env);
   const closed = await closer.ended;
   assert.equal(closed.code, 0, closed.stderr);
   assertComplete(ref);
-  assert.ok(!live(pid));
+  await ended(pid, token);
   PASS("4: a new process closes a live run after the original preparer exits");
 }
 
@@ -147,9 +155,9 @@ async function lostHolder(root: string, role: "launcher" | "keeper"): Promise<vo
   pin(pid);
   process.kill(pid);
   await until(() => !live(pid) ? true : undefined, `${role} exit`);
-  assert.ok(live(detached), "the detached member must outlive the lost holder");
+  const token = creationToken(detached);
   await close(ref);
-  assert.ok(!live(detached));
+  await ended(detached, token);
   assertComplete(ref);
   PASS(`5: the surviving job holder proves closure after the ${role} is killed`);
 }
