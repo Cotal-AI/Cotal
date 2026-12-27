@@ -124,6 +124,33 @@ test("a Cancel whose space shows up only later says so on its row", async contex
   assert.deepEqual([row(it, "launch").word, spaces.get().attempts, spaces.get().questions, spaces.added], ["Working", {}, {}, undefined]);
 });
 
+test("a Cancel takes nothing from before it for an answer while the service doesn't give one", async context => {
+  const here = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch")] });
+  for (const [when, answer] of [["in time", here], ["later, on", here], ["later, off", working()]] as const) await context.test(when, async each => {
+    const it = await open(each), { spaces, operations } = it.app;
+    it.replies.setup = undefined;
+    it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "launch", agents: [] };
+    void spaces.add(row(it, "launch"));
+    await settle();
+    it.last("setup").tell(CONNECTING);
+    await it.say(here);
+    it.status = silent();
+    operations.end("space:launch");
+    await it.pass(500);
+    assert.deepEqual([it.state("space:launch"), spaces.get().questions, spaces.get().notes, spaces.get().attempts.launch?.cancelled], ["stopping", {}, {}, true], "it goes on looking");
+    if (when === "in time") {
+      it.status = answer;
+      await it.pass(500);
+      assert.deepEqual([it.state("space:launch"), spaces.get().questions.launch?.lead, spaces.get().attempts], [undefined, "Launch week is already on. Turn it off again?", {}]);
+      return;
+    }
+    for (let i = 0; i < 11; i++) await it.pass(500);
+    assert.deepEqual([it.state("space:launch"), spaces.get().questions, spaces.get().notes, spaces.get().attempts.launch?.cancelled], [undefined, {}, {}, true], "and nothing says that turning it off failed");
+    await it.say(answer);
+    assert.deepEqual([row(it, "launch").group, "launch" in spaces.get().notes], when === "later, on" ? ["using", true] : ["review", false]);
+  });
+});
+
 test("a Cancel that comes after setup finished asks the same, also in a space whose host keeps no record of this computer", async context => {
   const it = await started(context, perSpace(), given => { given.replies.spaces = { spaces: [listed("acme"), listed("lab", "The lab", SELF)] }; }), { spaces, operations } = it.app;
   it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "lab", agents: null };

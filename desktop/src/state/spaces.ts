@@ -253,7 +253,8 @@ export class Spaces extends Store<SpacesState> {
    *  was sent. A sign-in that wasn't there yet was part of it. */
   private unseen(kind: Attempt["kind"], { space, label, provider }: Pick<SpaceRow, "space" | "label" | "provider">, target: Target, cancelled = false): void {
     this.attempt(space, { kind, label, target: { ...this.target({ space, provider }), ...target }, ...(cancelled ? { cancelled } : {}) });
-    this.settle(space);
+    // The last status is from before a Cancel, so only a newer one says how that ended.
+    if (!cancelled) this.settle(space);
   }
 
   /** Whether the row offers to take the space off this computer now. One that is on its way out finishes by itself, unless nobody saw how
@@ -333,7 +334,7 @@ export class Spaces extends Store<SpacesState> {
         }
         throw error;
       }
-    }).then(() => late ? this.askRemove(row, true, true) : undefined);
+    }).then(() => late ? this.askRemove(row, false, true) : undefined);
   }
 
   /** Cancel came when the space may have been on its way already, and nobody said that it was taken back. What was sent before it shows
@@ -343,8 +344,7 @@ export class Spaces extends Store<SpacesState> {
     const { space } = row;
     this.unseen("add", row, target, true);
     for (const end = Date.now() + LATE_MS; ;) {
-      const read = await this.service.read();
-      const now = this.now(space);
+      const read = await this.service.read(), now = read ? this.now(space) : undefined;
       if (now?.group === "using" && matches(this.target(now), target)) { this.attempt(space); this.note(space); return true; }
       if (!this.get().attempts[space]) return false;
       if (Date.now() >= end) { if (read && unhosted(this.service.get().status!, space)) this.attempt(space); return false; }
@@ -377,7 +377,7 @@ export class Spaces extends Store<SpacesState> {
   /** Turn a space off here. Where agents stop with it, or nobody can say whether any do, the person is asked first. After one whose end
    *  nobody saw, and after a Cancel that came too late, it looks whether there is still something to turn off, and asks in any case. */
   async askRemove(row: Named, failed = false, late = false): Promise<void> {
-    const { space, label } = row, again = failed || this.get().attempts[space]?.kind === "remove";
+    const { space, label } = row, again = failed || late || this.get().attempts[space]?.kind === "remove";
     let idle: DisconnectReview | undefined;
     await this.app.operations.run(spaceKey(space), { label: REMOVAL_QUESTION.checking, failure: `${label} wasn't turned off`, turns: "off", again: () => void this.askRemove(row, failed, late) }, async ({ signal }) => {
       if (again) { const now = await this.reread(space, signal); if (!now || !this.removable(now)) return; }
