@@ -1141,8 +1141,9 @@ export class ChannelRegistryRemovalFailed extends Error {
   readonly channel: string;
   readonly purged: number;
   constructor(channel: string, purged: number, cause: unknown, readonly labelsCleared?: LabelClearingRan) {
-    super(labelsCleared ? `${LABELS_CLEARED_BEFORE} History: ${purged} retained messages purged. Channel metadata removal was not confirmed.`
-      : `purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(labelsCleared ? `${LABELS_CLEARED_BEFORE} History: ${purged} retained messages purged. Channel metadata removal was not confirmed: ${reason}`
+      : `purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${reason}`, { cause });
     this.channel = channel;
     this.purged = purged;
   }
