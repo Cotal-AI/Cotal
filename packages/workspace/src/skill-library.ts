@@ -235,7 +235,7 @@ export function resolvePackage({ package: name, version }: PackageReference): Lo
   const named = libraryPackages().filter((item) => item.package.name === name);
   if (!named.length) throw new Error(`no package called ${name} is in the library; \`cotal library\` lists the ones that are`);
   const best = semver.maxSatisfying(named.map((item) => item.package.version), version ?? "*", { includePrerelease: version === undefined });
-  if (best === null) throw new Error(`the library has ${name} in ${named.map((item) => item.package.version).join(", ")}, not ${version}`);
+  if (best === null) throw new Error(`the library has ${name} in ${named.map((item) => item.package.version).join(", ")}, not ${version}; leave the version out to use the newest one`);
   const candidates = named.filter((item) => item.package.version === best);
   if (new Set(candidates.map((item) => item.package.checksum)).size > 1) throw new Error(`two different packages are both called ${name}@${best}: ${candidates.map((item) => item.root).join(" and ")}`);
   return candidates[0]!;

@@ -84,6 +84,8 @@ operatingModel:
 
 The role must exist in the package. Put text answers under `values` and named choices under `choices`.
 Changes to a persona apply to new agents. Use `cotal agent selection <agent>` to change an existing agent.
+Name a package without a version to use the newest one in the library. Cotal brings its own packages in their newest version only.
+An exact older one, such as `coding-skills@1.0.0`, starts no new agent once an update has replaced it. Agents that already have it keep their copy.
 A local manifest launch carries the referenced persona's selection. An inline spawn and a manifest sent to a remote Manager have no fields for it.
 
 ## Persona lookup
