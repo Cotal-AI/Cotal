@@ -363,8 +363,8 @@ export class Spaces extends Store<SpacesState> {
    *  stands, so it asks again until one does or until Cancel. `clicked` is what the row meant when they turned it on. */
   private async setUpOnceItAnswers(row: SpaceRow, clicked: Target, handle: Handle, on: { sent: boolean; line?: string }): Promise<void> {
     const { signal } = handle;
-    // A service that was stopped at the click says only now who is signed in.
-    const meant = { ...this.target(row), ...clicked };
+    // A service that was stopped at the click says only now who is signed in. What is asked for and what is checked are the same account.
+    const meant = { ...this.target(row), ...clicked }, { provider = COTAL_CLOUD_IDP } = meant;
     // It goes on only for what the service says now: it answers, nobody is stopping it, it could read the accounts, and the space's own row
     // names the account it belongs to and means the same space of the same person, who is signed in there.
     const stands = async (): Promise<boolean> => {
@@ -373,7 +373,7 @@ export class Spaces extends Store<SpacesState> {
       return now?.provider !== undefined && same(this.target(now), meant) && (this.signIns() ?? []).some(idp => sameProvider(idp, now.provider));
     };
     for (let asked = 0; ; asked++) {
-      try { await this.setUp(row, handle, on); return; }
+      try { await this.setUp(row.space, provider, handle, on); return; }
       catch (error) {
         if (on.sent || signal.aborted || codeOf(error) !== "UNREACHABLE" || !await stands()) throw error;
         on.line = NO_ANSWER;
@@ -384,7 +384,7 @@ export class Spaces extends Store<SpacesState> {
     }
   }
 
-  private async setUp({ space, provider = COTAL_CLOUD_IDP }: SpaceRow, handle: Handle, on: { sent: boolean; /** Says more than the step setup is in. */ line?: string }): Promise<Answer> {
+  private async setUp(space: string, provider: string, handle: Handle, on: { sent: boolean; /** Says more than the step setup is in. */ line?: string }): Promise<Answer> {
     return this.approvals.inTurn(handle, () => this.approvals.during(provider, handle, (signal, show) => this.app.bridge.request({ op: "setup", space, idp: provider }, { signal, onEvent: frame => {
       show(frame);
       if (frame.event !== "setup-progress" || !frame.progress) return;

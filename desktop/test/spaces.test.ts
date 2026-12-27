@@ -472,6 +472,43 @@ test("a space isn't asked a second time where its row doesn't say whose it is, o
   }
 });
 
+test("a space whose account the list names only later is asked for at that account, each time", async context => {
+  const it = await open(context), { spaces, service, operations } = it.app, launch = listed("launch", "Launch week", SELF), { idp: _, ...unnamed } = launch;
+  const ada = account([connected("acme")], { sub: "ada" }), there = account([], { idpUrl: SELF, sub: "ada-there" }), here = working({ account: { ...ada, accounts: [ada, there] } });
+  const lists = async (entry: Record<string, unknown>) => { it.replies.spaces = { spaces: [listed("acme", "Acme Research"), entry] }; await spaces.load(false); };
+  for (const [name, press] of [
+    ["Try again on a row from before", async () => {
+      await spaces.add(row(it, "launch"));
+      assert.deepEqual([it.state("space:launch"), it.last("setup").body], ["failed", { op: "setup", space: "launch", idp: CLOUD }], "nobody named another account yet");
+      await lists(launch);
+      operations.again("space:launch");
+    }],
+    ["one press while the service starts", async () => {
+      it.status = stoppedByYou();
+      await service.read();
+      it.replies.start = undefined;
+      void spaces.add(row(it, "launch"));
+      await settle();
+      // The service answers already, and the start itself isn't done yet.
+      it.status = here;
+      await service.read();
+      await lists(launch);
+      it.last("start").answer({});
+    }],
+  ] as const) {
+    await it.say(here);
+    await lists(unnamed);
+    it.replies.setup = unanswered;
+    await press();
+    await settle();
+    const before = it.sent("setup").length;
+    for (const ms of [2_000, 5_000]) await it.pass(ms);
+    assert.deepEqual([it.state("space:launch"), it.sent("setup").slice(before - 1)], ["running", Array(3).fill({ op: "setup", space: "launch", idp: SELF })], name);
+    operations.end("space:launch");
+    await settle();
+  }
+});
+
 test("a sign-in that gets no answer while a space is turned on ends it, and nothing starts another one", async context => {
   const it = await open(context);
   it.replies.setup = refused("DEPENDENCY_UNAVAILABLE", { message: "The sign-in service did not answer.", native: { code: "SIGN_IN_UNREACHABLE" } });
