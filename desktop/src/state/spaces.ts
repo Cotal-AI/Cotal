@@ -14,7 +14,7 @@ import type { Service } from "./service";
 /** What the person is asked on a space's row before it changes. The yes counts for what the question showed and nothing else. */
 export type SpaceQuestion =
   | { readonly kind: "add"; readonly text: string; readonly lead: string; readonly target: Target }
-  | { readonly kind: "remove"; readonly text: string; readonly lead: string; readonly review: DisconnectReview }
+  | { readonly kind: "remove"; readonly text: string; readonly lead: string; readonly review: DisconnectReview; /** It follows a Cancel that came too late. */ readonly late: boolean }
   | { readonly kind: "move"; readonly text: string; readonly lead: string; readonly custody: NonNullable<SpaceRow["custody"]> };
 
 export interface SpacesState {
@@ -300,6 +300,7 @@ export class Spaces extends Store<SpacesState> {
     const { space, label } = row, target = this.target(row);
     this.note(space);
     this.question(space);
+    let late = false;
     return this.app.operations.run(spaceKey(space), {
       label: "Connecting…", failure: `${label} didn't connect`, turns: "on", again: error => void (uncertain(error) ? this.check(row) : this.add(row)),
     }, async handle => {
@@ -313,7 +314,7 @@ export class Spaces extends Store<SpacesState> {
         const now = this.now(space);
         if (now?.group === "using" && matches(this.target(now), target)) this.used(space); else this.unseen("add", row, target);
       } catch (error) {
-        if (signal.aborted && !leftNothingOn(error) && (on.sent || uncertain(error))) return await this.cancelled(row, target);
+        if (signal.aborted && !leftNothingOn(error) && (on.sent || uncertain(error))) { late = await this.cancelled(row, target); return; }
         const read = await this.service.read();
         if (uncertain(error)) {
           this.unseen("add", row, target);
@@ -332,18 +333,21 @@ export class Spaces extends Store<SpacesState> {
         }
         throw error;
       }
-    });
+    }).then(() => late ? this.askRemove(row, true, true) : undefined);
   }
 
   /** Cancel came when the space may have been on its way already, and nobody said that it was taken back. What was sent before it shows
-   *  within seconds. Only the person takes a space off this computer again: by then somebody may have turned it on in the dashboard. */
-  private async cancelled(row: SpaceRow, target: Target): Promise<void> {
+   *  within seconds, and this answers whether the space is on then. Only the person takes a space off this computer again: by then somebody may
+   *  have turned it on in the dashboard. So they are asked. */
+  private async cancelled(row: SpaceRow, target: Target): Promise<boolean> {
     const { space } = row;
     this.unseen("add", row, target, true);
     for (const end = Date.now() + LATE_MS; ;) {
       const read = await this.service.read();
-      if (!this.get().attempts[space] || this.now(space)?.group === "using") return;
-      if (Date.now() >= end) { if (read && unhosted(this.service.get().status!, space)) this.attempt(space); return; }
+      const now = this.now(space);
+      if (now?.group === "using" && matches(this.target(now), target)) { this.attempt(space); this.note(space); return true; }
+      if (!this.get().attempts[space]) return false;
+      if (Date.now() >= end) { if (read && unhosted(this.service.get().status!, space)) this.attempt(space); return false; }
       await pause(500);
     }
   }
@@ -371,14 +375,14 @@ export class Spaces extends Store<SpacesState> {
   }
 
   /** Turn a space off here. Where agents stop with it, or nobody can say whether any do, the person is asked first. After one whose end
-   *  nobody saw, it looks whether there is still something to turn off, and asks in any case before it is sent once more. */
-  async askRemove(row: Named, failed = false): Promise<void> {
+   *  nobody saw, and after a Cancel that came too late, it looks whether there is still something to turn off, and asks in any case. */
+  async askRemove(row: Named, failed = false, late = false): Promise<void> {
     const { space, label } = row, again = failed || this.get().attempts[space]?.kind === "remove";
     let idle: DisconnectReview | undefined;
-    await this.app.operations.run(spaceKey(space), { label: REMOVAL_QUESTION.checking, failure: `${label} wasn't turned off`, turns: "off", again: () => void this.askRemove(row, failed) }, async ({ signal }) => {
+    await this.app.operations.run(spaceKey(space), { label: REMOVAL_QUESTION.checking, failure: `${label} wasn't turned off`, turns: "off", again: () => void this.askRemove(row, failed, late) }, async ({ signal }) => {
       if (again) { const now = await this.reread(space, signal); if (!now || !this.removable(now)) return; }
       const review = await this.disconnectReview(space, signal);
-      if (!again && review.agents?.length === 0) idle = review; else this.review(row, review);
+      if (!again && review.agents?.length === 0) idle = review; else this.review(row, review, late ? REMOVAL_QUESTION.late(label) : undefined, late);
     });
     if (idle) await this.takeOff(row, idle);
   }
@@ -389,8 +393,8 @@ export class Spaces extends Store<SpacesState> {
     catch (error) { throw unknownToService(error) ? new DaemonRefusal("VERSION_MISMATCH", REMOVAL_QUESTION.older) : error; }
   }
 
-  private review({ space, label }: Named, review: DisconnectReview, lead = REMOVAL_QUESTION.title(label)): void {
-    this.question(space, { kind: "remove", review, lead, text: disconnectAgentsCopy(review) });
+  private review({ space, label }: Named, review: DisconnectReview, lead = REMOVAL_QUESTION.title(label), late = false): void {
+    this.question(space, { kind: "remove", review, late, lead, text: disconnectAgentsCopy(review) });
   }
 
   /** Take a space off this computer, for what the person was shown. With `provider` only while it is still that account's. */
