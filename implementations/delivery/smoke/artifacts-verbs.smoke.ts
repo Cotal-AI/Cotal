@@ -32,7 +32,7 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT,
+  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_READ_CAPABILITY,
   ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND,
   artifactAttachBucket, artifactBucket, composeSpaceAuth, confirmAttach,
   CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable,
@@ -53,7 +53,7 @@ import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 33;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -115,12 +115,14 @@ try {
   await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
 
   const channel = "work.files", other = "work.other";
-  const agentOf = async (actor: string, read: string[], write: string[]) => {
+  const lifecycles = new Map<string, string>();
+  const agentOf = async (actor: string, read: string[], write: string[], capabilities: string[] = [ARTIFACTS_CAPABILITY]) => {
     const uid = mintLifecycleUid();
+    lifecycles.set(actor, uid);
     const principal = { owner: DEV_OWNER, actor };
     await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid: uid }, { subscribe: [], allowSubscribe: read });
     const id = newIdentity();
-    const creds = await mintCreds(auth, id, "agent", { principal, lifecycleUid: uid, allowSubscribe: read, allowPublish: write, capabilities: [ARTIFACTS_CAPABILITY] });
+    const creds = await mintCreds(auth, id, "agent", { principal, lifecycleUid: uid, allowSubscribe: read, allowPublish: write, capabilities });
     const ep = new CotalEndpoint({ space, servers, creds, lifecycleUid: uid, channels: [], allowSubscribe: read, watchChannels: false, watchPresence: false, registerPresence: false,
       card: { id: id.id, owner: DEV_OWNER, actor, name: actor, kind: "agent" } });
     ep.on("error", () => {});
@@ -160,6 +162,22 @@ try {
   check("after confirm-attach the artifact is listed in the channel", listed.rows.length === 1 && listed.rows[0]!.digest === digest, listed);
   const fetched = await fetchArtifact(bob, digest, channel);
   check("a reader of the channel fetches the bytes and the client verifies the digest", sha(fetched.bytes) === digest && fetched.name === "report.bin", { size: fetched.bytes.byteLength });
+
+  // ---- artifacts-read opens a file and does nothing else, and only for as long as its holder can read the channel ----
+  const rita = await agentOf("rita", [channel], [channel], [ARTIFACTS_READ_CAPABILITY]);
+  const opened = await fetchArtifact(rita, digest, channel);
+  check("artifacts-read opens a file attached in a channel its holder reads", sha(opened.bytes) === digest && opened.name === "report.bin", { size: opened.bytes.byteLength });
+  const elsewhere = await refusal(fetchArtifact(rita, digest, other));
+  check("artifacts-read opens nothing through a channel its holder does not read", /not authorized for that channel/.test(elsewhere), elsewhere);
+  const readerPut = await refusal(putArtifact(rita, new Uint8Array([1, 2, 3]), { name: "no.bin", mediaType: "application/octet-stream" }));
+  const readerList = await refusal(listArtifacts(rita, { channel }));
+  check("artifacts-read can neither store nor list: the broker refuses both, not-executed",
+    [readerPut, readerList].every((r) => /"permission-denied"/.test(r) && /"not-executed"/.test(r)), { readerPut, readerList });
+  await provisionAgentDurables(provisionerEp, { owner: DEV_OWNER, actor: "rita", lifecycleUid: lifecycles.get("rita")! }, { subscribe: [], allowSubscribe: ["elsewhere"] });
+  const afterwards = await refusal(fetchArtifact(rita, digest, channel));
+  check("once its holder may not read the channel any more, the same connection opens the file no longer", /not authorized for that channel/.test(afterwards), afterwards);
+  const bobStill = await fetchArtifact(bob, digest, channel);
+  check("another reader of the channel still opens it", sha(bobStill.bytes) === digest);
 
   // ---- E21: each put-chunk is sized inside its own attempt, against that attempt's frame ----
   // The measuring function every attempt runs, on stated budgets over a REAL frame: the actual

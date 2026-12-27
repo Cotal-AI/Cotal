@@ -43,16 +43,17 @@ export interface GrantOverreach {
 
 /** The capability tokens a spawner may hand on, besides `role:<r>`. `artifacts` (A1, draft) is held
  *  and handed on like the others: a spawner passes it to a child only when it holds it itself. */
-export const DELEGABLE_CAPABILITIES = Object.freeze(["spawn", "run", "admin", "artifacts", "tags"] as const);
+export const DELEGABLE_CAPABILITIES = Object.freeze(["spawn", "run", "admin", "artifacts", "artifacts-read", "tags"] as const);
 
 export function isDelegableCapability(token: string): boolean {
   return (DELEGABLE_CAPABILITIES as readonly string[]).includes(token) || capabilityRole(token) !== undefined;
 }
 
 /** The ledger's token rule: a child token is within the parent's scope when the parent holds it, or
- *  when it is `spawn` and the parent holds `run`, which carries the whole spawn set. */
+ *  when the parent holds the token that carries the whole of it: `run` for `spawn`, `artifacts` for `artifacts-read`. */
 export function capabilityWithin(parentScope: readonly string[], token: string): boolean {
-  return parentScope.includes(token) || (token === "spawn" && parentScope.includes("run"));
+  return parentScope.includes(token) || (token === "spawn" && parentScope.includes("run")) ||
+    (token === "artifacts-read" && parentScope.includes("artifacts"));
 }
 
 type MintExtra = Parameters<typeof permissionsFor>[3];

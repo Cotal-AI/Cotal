@@ -108,5 +108,19 @@ console.log("5. the delivery profile reads one chat entry by sequence, and gains
     !del.pub.some((r) => r.startsWith("$O.") || r.includes(OBJ) || INDEX_BUCKETS.some((b) => r.includes(b))), del.pub.filter((r) => r.includes("art")));
 }
 
+console.log("6. artifacts-read adds the two rows that open a file, and artifacts keeps all of them");
+{
+  const agent = (capabilities: string[]) => {
+    const p = permissionsFor("agent", SPACE, pr, { allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: "l".repeat(26), capabilities } as never) as { pub: { allow: string[] }; sub: { allow: string[] } };
+    return { pub: p.pub.allow, sub: p.sub.allow };
+  };
+  const plain = agent([]), read = agent(["artifacts-read"]), full = agent(["artifacts"]), both = agent(["artifacts-read", "artifacts"]);
+  const commands = (a: { pub: string[] }) => a.pub.filter((r) => !plain.pub.includes(r)).map((r) => /(put-begin|put-chunk|put-commit|pin|confirm-attach|fetch-begin|fetch-chunk|list)/.exec(r)?.[1] ?? r);
+  c("an agent without a token holds no request row of the endpoint", !plain.pub.some((r) => /put-|fetch-|confirm-attach/.test(r)), plain.pub.filter((r) => /put-|fetch-|confirm-attach/.test(r)));
+  c("artifacts-read adds fetch-begin and fetch-chunk and nothing else", sameSet([...new Set(commands(read))], ["fetch-begin", "fetch-chunk"]), commands(read));
+  c("artifacts-read subscribes to nothing more than artifacts does", read.sub.every((r) => full.sub.includes(r)), read.sub);
+  c("artifacts keeps all eight commands, with artifacts-read beside it or not", new Set(commands(full)).size === 8 && sameSet(both.pub, full.pub), commands(full));
+}
+
 console.log(`\nartifact-grant-shape: ${ok} passed, ${fail} failed`);
 if (fail) process.exit(1);

@@ -1,8 +1,8 @@
 /**
  * The `artifacts` endpoint's wire contract (artifact plane 5.1; endpoint name a draft). The delivery
  * daemon serves it. Every command is untargeted and ephemeral. An agent may send a request only when it
- * was minted with the `artifacts` capability token (`ARTIFACTS_CAPABILITY` in endpoint-grants.ts); no
- * baseline credential carries these rows. The commands still authorize each call against the caller's
+ * was minted with a capability token for it: `artifacts` for every command, `artifacts-read` for
+ * `fetch-begin` and `fetch-chunk` (both in endpoint-grants.ts). No baseline credential carries these rows. The commands still authorize each call against the caller's
  * live read rule and possession, never against the grant alone.
  *
  * The commands: `put-begin`, `put-chunk`, `put-commit` stage, hash and commit bytes; `fetch-begin` and
