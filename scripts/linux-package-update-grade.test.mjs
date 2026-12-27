@@ -859,6 +859,29 @@ test('the seat records the frame from its own stack, without the path or the mes
   assert.equal(seatCrashFrame(undefined), null);
 });
 
+test('a frame in a packed file is named by the module it came from', async () => {
+  const { seatCrashFrame, seatFaults } = await grade();
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'packed frames '));
+  try {
+    const core = join(root, 'node_modules/@cotal-ai/core/dist'), nats = join(root, 'node_modules/@nats-io/nats-core/lib');
+    mkdirSync(core, { recursive: true }); mkdirSync(nats, { recursive: true });
+    writeFileSync(join(core, 'packed-A1B2.js'), ['import "x";', '// dist/subjects.js', 'one();', '// a note about dist/index.js', 'two();', '// dist/endpoint-presence.js', 'three();'].join('\n'));
+    writeFileSync(join(core, 'index.js'), 'export * from "./endpoint.js";\n// dist/unknown.js\nfour();\n');
+    writeFileSync(join(nats, 'mod.js'), '// ../../../.pnpm/@nats-io+nats-core@3.5.0/node_modules/@nats-io/nats-core/lib/nats.js\nfive();\n// lib/request.js\nsix();\n');
+    const at = (file, line) => seatCrashFrame(`E: secret\n    at x (file://${encodeURI(file)}:${line}:5)`);
+    assert.deepEqual(at(join(core, 'packed-A1B2.js'), 5), { pkg: 'core', file: 'subjects.js', line: 5, packed: true });
+    assert.deepEqual(at(join(core, 'packed-A1B2.js'), 7), { pkg: 'core', file: 'endpoint-presence.js', line: 7, packed: true });
+    assert.deepEqual(seatCrashFrame(`E\n    at ${join(nats, 'mod.js')}:2:1`), { pkg: 'nats-core', file: 'nats.js', line: 2, packed: true });
+    assert.deepEqual(at(join(core, 'packed-A1B2.js'), 1), { pkg: 'core', file: 'packed-A1B2.js', line: 1 }, 'above the first module there is no name');
+    const crash = frame => seatFaults(seatRecord({ crash: { origin: 'uncaughtException', name: 'Error', frame } })).crash;
+    assert.deepEqual([at(join(core, 'packed-A1B2.js'), 7), at(join(core, 'index.js'), 3), at(join(core, 'packed-A1B2.js'), 1)].map(frame => crash(frame).split(' / at ')[1]),
+      ['core endpoint-presence.js:7 of the packed file', 'other', 'other']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('the errors the seat endpoint emitted are counted by closed class, the rest as other', async () => {
   const { seatFaults } = await grade();
   assert.equal(seatFaults(seatRecord({})).emitted, 'none');

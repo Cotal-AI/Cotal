@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { seatCrashFrame, seatFrameFiles } from '../../scripts/linux-package-update-grade.mjs';
 const root = fileURLToPath(new URL('../src-tauri/', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'cd-check-'));
 const staged = join(root, 'runtime'), relocated = join(scratch, 'runtime');
@@ -100,6 +101,21 @@ function checkExtensionInstall() {
   console.log('PASS cotal ext add installs an inert local package offline through the bundled npm, with no npm on PATH');
 }
 
+// The update proof names what crashed by its module. A packed file has that name only in the line above the module.
+function checkCrashNames() {
+  for (const [pkg, folder] of [['core', '@cotal-ai/core/dist'], ['nats-core', '@nats-io/nats-core/lib'], ['jetstream', '@nats-io/jetstream/lib']]) {
+    const root = join(relocated, 'node_modules', folder), named = new Set();
+    for (const name of readdirSync(root).filter((name) => name.endsWith('.js'))) for (const [i, text] of readFileSync(join(root, name), 'utf8').split('\n').entries()) {
+      if (!/^\/\/ \S*\.js$/.test(text)) continue;
+      const frame = seatCrashFrame(`Error\n    at ${join(root, name)}:${i + 2}:1`);
+      assert.ok(frame?.pkg === pkg && frame.packed && seatFrameFiles[pkg].has(frame.file), `${name}:${i + 1} says ${text}, and a crash below it is named ${JSON.stringify(frame)}`);
+      named.add(frame.file);
+    }
+    assert.ok(named.size > seatFrameFiles[pkg].size / 2, `only ${named.size} modules of ${pkg} would be named in a crash`);
+    console.log(`PASS a crash in ${pkg} names its module, ${named.size} of ${seatFrameFiles[pkg].size}`);
+  }
+}
+
 // Every request of the app's window starts Node, and most of that time went into reading one file for each module.
 function checkLoadedFiles(cli) {
   const counter = join(scratch, 'count-files.mjs'), list = join(scratch, 'loaded-files.txt');
@@ -153,6 +169,7 @@ try {
   const about = run(['daemon', 'desktop'], '{"op":"about"}\n'); assert.equal(about.status, 0); assert.equal(JSON.parse(about.stdout).result.version, manifest.version);
   console.log('PASS relocated desktop bridge runs with bundled Node');
   checkLoadedFiles(cli);
+  checkCrashNames();
   if (process.platform === 'win32') {
     // The app passes Tauri's resource path, which carries the extended-length prefix.
     const extended = spawnSync(node, [`\\\\?\\${realpathSync.native(cli)}`, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30000 });
