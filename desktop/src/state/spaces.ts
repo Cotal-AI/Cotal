@@ -310,7 +310,9 @@ export class Spaces extends Store<SpacesState> {
     this.question(space);
     let late = false;
     return this.app.operations.run(spaceKey(space), {
-      label: "Connecting…", failure: `${label} didn't connect`, turns: "on", again: error => void (uncertain(error) ? this.check(row) : this.add(row)),
+      label: "Connecting…", failure: `${label} didn't connect`, turns: "on",
+      // Trying again is about the space that the row shows by then.
+      again: error => void (uncertain(error) ? this.check(row) : this.add(this.rows(this.service.get().status ?? {}).find(now => now.space === space) ?? row)),
     }, async handle => {
       const { signal } = handle, on = { sent: false };
       try {
@@ -362,12 +364,11 @@ export class Spaces extends Store<SpacesState> {
   /** Setup asks the space whether this computer may connect before it switches anything on. Where no answer comes, what the person wanted still
    *  stands, so it asks again until one does or until Cancel. `clicked` is what the row meant when they turned it on. */
   private async setUpOnceItAnswers(row: SpaceRow, clicked: Target, handle: Handle, on: { sent: boolean; line?: string }): Promise<void> {
-    const { signal } = handle;
-    const listed = this.target(row);
+    const { signal } = handle, listed = this.stands(row.space), meant = listed && this.target(listed);
     // While the service started, the list may have given this short name to another space, or somebody else signed in there. Nobody asked for that.
-    if (!matches(listed, clicked)) throw new DaemonRefusal("OPERATION_FAILED", "Your spaces changed while Cotal was getting ready, so nothing was turned on. Look at the list, then try again.");
+    if (!meant || !proves(meant, clicked)) throw new DaemonRefusal("OPERATION_FAILED", "Your spaces changed while Cotal was getting ready, so nothing was turned on. Look at the list, then try again.");
     // A service that was stopped at the click says only now who is signed in. What is asked for and what is checked are the same account.
-    const meant = { ...listed, ...clicked }, { provider = COTAL_CLOUD_IDP } = meant;
+    const { provider = COTAL_CLOUD_IDP } = meant;
     // It goes on only for what the service says now: it answers, nobody is stopping it, it could read the accounts, and the space's own row
     // names the account it belongs to and means the same space of the same person, who is signed in there.
     const stands = async (): Promise<boolean> => {

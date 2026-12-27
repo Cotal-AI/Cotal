@@ -509,31 +509,45 @@ test("a space whose account the list names only later is asked for at that accou
   }
 });
 
-test("a space isn't turned on where its name means another space by the time the service is up", async context => {
-  const it = await open(context), { spaces, service, operations } = it.app, launch = listed("launch", "Launch week", SELF), { idp: _, ...unnamed } = launch;
-  const ada = account([connected("acme")], { sub: "ada" }), there = account([], { idpUrl: SELF, sub: "ada-there" }), here = working({ account: { ...ada, accounts: [ada, there] } });
-  const lists = async (entry: Record<string, unknown>) => { it.replies.spaces = { spaces: [listed("acme", "Acme Research"), entry] }; await spaces.load(false); };
-  for (const [name, clicked, later, asked] of [
-    ["another space of another account", unnamed, { ...launch, catalogId: "catalog-another" }, []],
-    ["another space of the same account", launch, { ...launch, catalogId: "catalog-another" }, []],
-    ["the same one, and its account is named only now", unnamed, launch, [{ op: "setup", space: "launch", idp: SELF }]],
+test("a space isn't turned on where its row means something else by the time the service is up", async context => {
+  const it = await open(context), { spaces, service, operations } = it.app, launch = listed("launch", "Launch week", SELF), { idp: _, ...unnamed } = launch, { catalogId: __, ...unsaid } = launch;
+  const ada = account([connected("acme")], { sub: "ada" }), there = account([], { idpUrl: SELF, sub: "ada-there" }), gone = account([], { idpUrl: SELF, mode: "signed-out", hostSupport: "unknown" });
+  const here = working({ account: { ...ada, accounts: [ada, there] } }), signedOut = working({ account: { ...ada, accounts: [ada, gone] } });
+  const lists = async (...entries: Record<string, unknown>[]) => { it.replies.spaces = { spaces: [listed("acme", "Acme Research"), ...entries] }; await spaces.load(false); };
+  it.replies.setup = unanswered;
+  // One that ended by itself is still known by what it said last, also who was signed in.
+  const ended = refused("NOT_RUNNING", { detail: { installed: true } }), at = (idp: string) => [{ op: "setup", space: "launch", idp }];
+  for (const [name, before, clicked, later, status, asked, again] of [
+    ["the same space number at another account", stoppedByYou(), launch, [listed("launch", "Launch week")], here, [], at(CLOUD)],
+    ["another space of the same account", stoppedByYou(), launch, [{ ...launch, catalogId: "catalog-another" }], here, [], at(SELF)],
+    ["the list doesn't say any more which space it is", stoppedByYou(), launch, [unsaid], here, [], at(SELF)],
+    ["it isn't on the list any more", stoppedByYou(), launch, [], here, [], []],
+    ["nobody is signed in there any more", ended, launch, [launch], signedOut, [], at(SELF)],
+    ["the same one, and its account is named only now", stoppedByYou(), unnamed, [launch], here, at(SELF), undefined],
   ] as const) {
     await it.say(here);
     await lists(clicked);
-    const before = it.sent("setup").length;
-    it.status = stoppedByYou();
+    const sent = it.sent("setup").length;
+    it.status = before;
     await service.read();
     it.replies.start = undefined;
     void spaces.add(row(it, "launch"));
     await settle();
     // The service answers already, and the start itself isn't done yet.
-    it.status = here;
+    it.status = status;
     await service.read();
-    await lists(later);
+    await lists(...later);
     it.last("start").answer({});
     await settle();
-    assert.deepEqual(it.sent("setup").slice(before), asked, name);
-    if (!asked.length) assert.deepEqual([it.state("space:launch"), row(it, "launch").group], ["failed", "other"], name);
+    assert.deepEqual(it.sent("setup").slice(sent), asked, name);
+    if (again) {
+      assert.equal(it.state("space:launch"), "failed", name);
+      operations.again("space:launch");
+      await settle();
+      assert.deepEqual(it.sent("setup").slice(sent), again, `${name}: Try again is about the row as it is now`);
+    }
+    operations.end("space:launch");
+    await settle();
     operations.dismiss("space:launch");
   }
 });
