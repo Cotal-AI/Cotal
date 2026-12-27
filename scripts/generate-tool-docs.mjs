@@ -17,7 +17,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "..", "docs", "mcp-tools.mdx");
 
 // A representative config: open-mode-ish (no creds ⇒ the capability-gated tools are
-// included and marked below), holding `artifacts` because that one tool has no open-mode exception,
+// included and marked below), holding `artifacts` and `tags` for tools with no open-mode exception,
 // subscribed to `general` so channel-defaulted arguments render a concrete example. Channels are NOT a default: an agent whose persona lists none joins none, and
 // its `cotal_send` renders "no default" instead. The preamble below says so.
 const config = {
@@ -28,7 +28,7 @@ const config = {
   allowSubscribe: ["general"],
   allowPublish: ["general"],
   kind: "agent",
-  capabilities: ["artifacts"],
+  capabilities: ["artifacts", "tags"],
 };
 
 /** Side-effect + availability annotations, keyed by tool name. Every spec MUST have one. */
@@ -96,6 +96,11 @@ const ANNOTATIONS = {
       "An unregistered name is reported as not in the channel registry. It is still a real channel if it has traffic. An agent's event channel (`events.<owner>.<actor>`) is described as one, and your own as yours.",
   },
   cotal_channels: { effect: "read-only", availability: "always" },
+  cotal_tags: {
+    effect: "reads or changes channel tags",
+    availability: "requires the `tags` capability and a user-auth mesh that serves channel tags",
+    notes: "Started agents can edit tags when the auth service approves their current grants. For now, only a person's own signed-in session can list tags. If a change is unconfirmed, have an authorized reader check the tags before attempting another change.",
+  },
   cotal_channel_mode: {
     effect: "sets your own per-channel receive preference (quiet / muted / normal)",
     availability: "always",

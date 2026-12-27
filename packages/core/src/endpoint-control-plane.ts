@@ -13,7 +13,7 @@ import { CONNECTION_RECOVERY_MS, withDeadline } from "./deadline.js";
 import type { CotalEndpoint } from "./endpoint.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { discoverService, resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
+import { discoverService, resolveService, invokeCommand, invokeRepairingSplit, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
 import { RegistryDiscoveryError } from "./endpoint-discovery.js";
 import { ProjectedCallRefusal } from "./registry-call-coverage.js";
 import type { GoalResultFact } from "./endpoint-action.js";
@@ -26,10 +26,18 @@ import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, controlServiceSubject, parseSubject } from "./subjects.js";
 import type { ControlReply, ControlRequest, ControlRequestInit, EndpointRef } from "./types.js";
 import { withServiceReplyTracking } from "./endpoint-service-replies.js";
+import { assertDeadline } from "./endpoint-call.js";
+import { prepareDisplayLabelCall, type SessionDisplayLabelCommand, type SessionDisplayLabelReply } from "./display-label-client.js";
 
 /** True for an `unavailable` answer that says the command never ran (nobody was listening). */
 function notExecutedUnavailable(e: unknown): boolean {
   return e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed";
+}
+
+function displayLabelPreflightError(error: unknown): EpEnvelopeError {
+  if (error instanceof EpEnvelopeError)
+    return error.outcome === "not-executed" ? error : new EpEnvelopeError(error.code, error.message, error.details, "not-executed");
+  return new EpEnvelopeError("unavailable", error instanceof Error ? error.message : String(error), undefined, "not-executed");
 }
 
 /** What the control plane reads from its endpoint. State is read when it is used, never copied, and
@@ -412,6 +420,48 @@ export class EndpointControlPlane {
   private listingCoordinates(): { connId: string; exp: number } | undefined {
     const exp = this.cred.presentedExp;
     return exp === undefined ? undefined : { connId: this.identity.connId, exp };
+  }
+
+  displayLabels<Command extends SessionDisplayLabelCommand>(command: Command, args: Record<string, unknown>, opts?: { deadlineMs?: number }): Promise<SessionDisplayLabelReply<Command>>;
+  async displayLabels(command: SessionDisplayLabelCommand, args: Record<string, unknown>, opts: { deadlineMs?: number } = {}): Promise<EpAttributedReply> {
+    const expired = () => new EpEnvelopeError("deadline-exceeded", "The display label request expired before it was sent.", undefined, "not-executed");
+    let release: (() => void) | undefined;
+    try {
+      let budget = assertDeadline(opts.deadlineMs ?? CONNECTION_RECOVERY_MS);
+      const rebuilding = this.lifecycle.rebuildPromise;
+      if (rebuilding) {
+        const deadline = Date.now() + budget;
+        await this.waitServiceRecovery(rebuilding, deadline, undefined, expired);
+        budget = deadline - Date.now();
+        if (budget <= 0) throw expired();
+      }
+      const nc = this.conn.nc;
+      if (!nc) throw new EpEnvelopeError("unavailable", this.notLiveMsg(), undefined, "not-executed");
+      const listing = this.listingCoordinates();
+      if (!listing) throw new EpEnvelopeError("permission-denied", "This session has no listing binding for display labels.", undefined, "not-executed");
+      const assertCurrent = () => {
+        if (nc !== this.conn.nc || this.conn.retiringConnection?.nc === nc)
+          throw new EpEnvelopeError("unavailable", this.notLiveMsg(), undefined, "not-executed");
+      };
+      assertCurrent();
+      release = this.beginServiceInvocation(nc);
+      const { space } = this.identity;
+      const { service, caller, resolve, remaining } = await prepareDisplayLabelCall(nc, space, {
+        caller: this.serviceCaller(), ...listing,
+      }, command, budget);
+      const left = () => { assertCurrent(); return remaining(); };
+      // Only preparation failures reach the catch; an invocation failure may follow a send.
+      return invokeRepairingSplit(nc, space, service, command, args, {
+        caller, get deadlineMs() { return left(); }, noInstanceRepair: true, trackReplies: true,
+      }, async () => {
+        const fresh = await resolve(left());
+        left();
+        return fresh;
+      }).finally(release);
+    } catch (error) {
+      release?.();
+      throw displayLabelPreflightError(error);
+    }
   }
 
   /** One page of the registry's `endpoints` answer (SPEC 13.20) over this connection

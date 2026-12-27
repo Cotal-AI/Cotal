@@ -29,6 +29,7 @@ import { assertCommandToken, type EpCaller } from "./endpoint-subjects.js";
 import { BIND_SPLIT_REISSUES, type ResolvedCommand, type ResolvedService, dec, describeEndpoint as describeDirect, invokeCommand } from "./endpoint-caller.js";
 import { discoverEndpoint, type EndpointDiscovery, type EndpointDiscoveryOptions } from "./endpoint-discovery.js";
 import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_COMMAND } from "./registry-contract.js";
+import { withServiceReplyTracking } from "./endpoint-service-replies.js";
 export { BIND_SPLIT_REISSUES, goalFollowRefusal, invokeCommand } from "./endpoint-caller.js";
 export type { ResolvedCommand, ResolvedService } from "./endpoint-caller.js";
 
@@ -87,6 +88,7 @@ export async function discoverService(
  *
  * A pinned handle is never repaired: it names its instance, so a refusal from it is that instance
  * answering about itself, and re-resolving on the class rail would reach another one.
+ * `trackReplies` keeps each dispatched reply subscribed when the connection retires.
  */
 export async function invokeRepairingSplit(
   nc: NatsConnection,
@@ -94,7 +96,7 @@ export async function invokeRepairingSplit(
   service: ResolvedService,
   command: string,
   args: Record<string, unknown> | undefined,
-  opts: Parameters<typeof invokeCommand>[5],
+  opts: Parameters<typeof invokeCommand>[5] & { trackReplies?: boolean },
   reresolve: () => Promise<ResolvedService> = () =>
     resolveService(nc, space, service.endpoint, service.caller, { deadlineMs: opts.deadlineMs ?? 10_000, commands: [command], ...(opts.signal ? { signal: opts.signal } : {}) }),
 ): Promise<EpAttributedReply> {
@@ -103,7 +105,8 @@ export async function invokeRepairingSplit(
   // which says nothing, so a call that runs out of re-issues surfaces the latest such refusal.
   let unmapped: EpAttributedReply | undefined;
   for (let reissues = 0; ; reissues += 1) {
-    const r = await invokeCommand(nc, space, handle, command, args, opts);
+    const invoke = () => invokeCommand(nc, space, handle, command, args, opts);
+    const r = await (opts.trackReplies ? withServiceReplyTracking(nc, invoke) : invoke());
     if (replyTargetUnmapped(r.reply.error)) unmapped = r;
     else if (r.reply.ok !== false || !replyRefusedBeforeEffect(r.reply.error)) return r;
     if (handle.pinnedInstanceId !== undefined) return r;
