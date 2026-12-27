@@ -27,7 +27,7 @@ import { SPAWN_TIMEOUT_MS } from "../src/agent-supervision.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import { registerCotalTools } from "../src/tools.js";
 import type { AgentConfig } from "../src/config.js";
-import { declaredChannelAccess, describeEndpoint, EpEnvelopeError, EP_UNANSWERED, type ChannelAccess } from "@cotal-ai/core";
+import { compileContract, declaredChannelAccess, describeEndpoint, epCast, EpEnvelopeError, EP_UNANSWERED, EP_UNDECLARED_ARG, VOID_SCHEMA, type ChannelAccess } from "@cotal-ai/core";
 
 let failures = 0, checks = 0;
 function check(label: string, cond: boolean, extra?: unknown): void {
@@ -439,6 +439,38 @@ check(
   JSON.stringify(spawnCall(callsJoin)?.args?.callerAcl) === JSON.stringify({ allowSubscribe: ["general", "review"], allowPublish: ["general"] }),
   spawnCall(callsJoin)?.args?.callerAcl,
 );
+check("an agent without a file permission does not report its capabilities", !("callerCapabilities" in (spawnCall(callsJoin)?.args ?? {})), spawnCall(callsJoin)?.args);
+{
+  const opener: AgentConfig = { ...reader, capabilities: ["spawn", "artifacts-read"] };
+  const agent = new MeshAgent(opener), calls = record(agent);
+  await agent.spawn("helper");
+  check("an agent with one reports its capabilities", JSON.stringify(spawnCall(calls)?.args?.callerCapabilities) === JSON.stringify(["spawn", "artifacts-read"]), spawnCall(calls)?.args);
+  /** A spawn whose requests with the argument `key` meet `refuse`. */
+  const refusing = async (key: string, refuse: (args: Record<string, unknown>) => Promise<unknown>) => {
+    const asking = new MeshAgent(opener), sent = record(asking);
+    const raw = asking as unknown as { invokeEndpointRaw: MeshAgent["invokeEndpoint"] }, answer = raw.invokeEndpointRaw;
+    raw.invokeEndpointRaw = (endpoint, command, args, opts) => {
+      const answered = answer(endpoint, command, args, opts);
+      return command === "spawn" && args !== undefined && key in args ? answered.then(() => refuse(args)) as typeof answered : answered;
+    };
+    const reply = await asking.spawn("helper");
+    return { ok: reply.ok, spawns: sent.filter((c) => c.command === "spawn").map((c) => "callerCapabilities" in (c.args ?? {})), error: reply.error };
+  };
+  /** Core's own check of the args against the contract of a manager that does not know `key`. It throws before it
+   *  touches the connection, which is why there is none here. */
+  const unknownTo = (key: string) => (args: Record<string, unknown>) => epCast(undefined as never, "s", { mode: "one" }, {
+    endpoint: "manager", command: "spawn", caller: { owner: "local", actor: "caller", uid: "a".repeat(26) }, args,
+    contract: { input: compileContract({ root: { type: "object", properties: Object.fromEntries(Object.keys(args).filter((k) => k !== key).map((k) => [k, {}])), additionalProperties: false } }), output: compileContract({ root: VOID_SCHEMA }) },
+  });
+  const words = { code: "bad-request" as const, message: "callerCapabilities is not declared", details: [{ kind: EP_UNDECLARED_ARG, property: "callerCapabilities" }] };
+  const thrown = (outcome: "not-executed" | "unknown") => () => Promise.reject(new EpEnvelopeError(words.code, words.message, words.details, outcome));
+  const returned = () => Promise.resolve({ reply: { ok: false, error: { ...words, outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } });
+  const older = await refusing("callerCapabilities", unknownTo("callerCapabilities"));
+  check("a manager of an earlier release, whose contract does not know the report, is asked once more without it", older.ok && JSON.stringify(older.spawns) === "[true,false]", JSON.stringify(older));
+  const others = { anotherArg: await refusing("name", unknownTo("name")), returned: await refusing("callerCapabilities", returned), thrown: await refusing("callerCapabilities", thrown("not-executed")), unknown: await refusing("callerCapabilities", thrown("unknown")) };
+  check("another refused argument, and the same words returned by the manager or raised after the send, are not asked again",
+    Object.values(others).every((r) => !r.ok && r.spawns.length === 1), JSON.stringify(others));
+}
 const direct = new MeshAgent(reader);
 const callsDirect = record(direct);
 await direct.spawn("helper", undefined, { join: ["general"] });
@@ -579,7 +611,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 89;
+const EXPECTED_CHECKS = 93;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);

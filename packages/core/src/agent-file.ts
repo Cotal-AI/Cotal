@@ -430,7 +430,7 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   if (def.skills?.length) fm.skills = def.skills;
   if (def.operatingModel) fm.operatingModel = def.operatingModel;
   if (def.launchOptions && Object.keys(def.launchOptions).length) fm.launchOptions = def.launchOptions;
-  if (def.capabilities?.length) fm.capabilities = def.capabilities;
+  if (def.capabilities) fm.capabilities = def.capabilities;
   if (def.endpoints?.length)
     fm.endpoints = def.endpoints.map((e) => ({ endpoint: e.endpoint, commands: e.commands, ...(e.instanceId !== undefined ? { instanceId: e.instanceId } : {}) }));
   if (def.owner) fm.owner = def.owner;

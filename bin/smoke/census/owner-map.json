@@ -1883,6 +1883,7 @@
   "ep:manager:spawn.callerAcl": "pending:spawn --join",
   "ep:manager:spawn.callerAcl.allowPublish": "pending:spawn --join",
   "ep:manager:spawn.callerAcl.allowSubscribe": "pending:spawn --join",
+  "ep:manager:spawn.callerCapabilities": "current:endpoint invoke --args",
   "ep:manager:spawn.config": "current:spawn --detach --config",
   "ep:manager:spawn.cwd": "current:spawn --detach --cwd",
   "ep:manager:spawn.defaultAgent": "current:spawn --detach",

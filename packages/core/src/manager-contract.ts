@@ -235,6 +235,9 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         allowPublish: { type: "array", items: { type: "string" } },
       },
     },
+    // The caller's own capabilities. Used only when the persona names no `capabilities`, to give its
+    // helper the caller's file permission; what the caller really holds still bounds the helper.
+    callerCapabilities: { type: "array", items: { type: "string" } },
     shareTools: { type: "array", items: { type: "string" } },
     runtime: nonBlank(),
     supervise: {

@@ -482,5 +482,14 @@ ok("the refusal reads as the rule the file broke",
     JSON.stringify(loadAgentFile(savedPath).stacks) === JSON.stringify(["coding"]));
 }
 
+{
+  const none = join(dir, "none.md");
+  writeFileSync(none, "---\nname: none\nsubscribe: [team]\ncapabilities: []\n---\nBody.\n");
+  ok("an explicit empty capabilities list is still an explicit none after a save", JSON.stringify(reread(none, loadAgentFile(none)).capabilities) === "[]", loadAgentFile(none).capabilities);
+  const unnamed = join(dir, "unnamed.md");
+  writeFileSync(unnamed, "---\nname: unnamed\nsubscribe: [team]\n---\nBody.\n");
+  ok("a persona that never named capabilities still names none after a save", reread(unnamed, loadAgentFile(unnamed)).capabilities === undefined);
+}
+
 console.log(`\nagent-file yaml smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

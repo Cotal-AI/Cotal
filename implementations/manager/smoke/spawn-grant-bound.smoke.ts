@@ -77,6 +77,10 @@ persona("worker", "role: worker\n");
 persona("deputy", "capabilities: [role:worker]\n");
 persona("dispatcher", "capabilities: [spawn, role:worker]\n");
 persona("silent", "allowSubscribe: []\n");
+persona("sender", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn, artifacts]\n");
+persona("opener", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn, artifacts-read]\n");
+persona("closed", "allowSubscribe: [review]\ncapabilities: []\n");
+persona("listed", "allowSubscribe: [review]\ncapabilities: [spawn]\n");
 
 const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot });
 (mgr as unknown as { auth: unknown }).auth = auth;
@@ -271,6 +275,46 @@ try {
     check("control: the retirement completed", !M.retirement.retiring.has("retiree"));
     const after = await spawnAs(gone, "inside");
     check("a retired spawner's evidence does not resolve, so it hands on no grant", refused(after, /holds no issued evidence.*does not resolve/), after);
+  }
+
+  console.log("files, when the persona says nothing about capabilities");
+  {
+    const holds = (reply: ControlReply) => {
+      const d = reply.data as { name?: string; lifecycleUid?: string } | undefined;
+      if (!reply.ok || !d?.name || !d.lifecycleUid) return undefined;
+      const jwt = readFileSync(agentLifecycleSecretFilePaths(workspaceRoot, space, d.name, d.lifecycleUid).creds, "utf8").split("\n").find((l) => l && !l.startsWith("-") && l.split(".").length === 3)!;
+      const rows = (JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).nats?.pub?.allow ?? []) as string[];
+      return { seat: seatOf(d.name).launch.capabilities, commands: ["fetch-begin", "fetch-chunk", "put-begin", "confirm-attach"].filter((c) => rows.some((r) => r.includes(`.artifacts.${c}.`))) };
+    };
+    const opensOnly = (h: ReturnType<typeof holds>) => JSON.stringify(h) === JSON.stringify({ seat: ["artifacts-read"], commands: ["fetch-begin", "fetch-chunk"] });
+    const sendsToo = (h: ReturnType<typeof holds>) => JSON.stringify(h) === JSON.stringify({ seat: ["artifacts"], commands: ["fetch-begin", "fetch-chunk", "put-begin", "confirm-attach"] });
+    const nothing = (h: ReturnType<typeof holds>) => h !== undefined && h.seat === undefined && h.commands.length === 0;
+    for (const [who, own, gets, does] of [["sender", ["spawn", "artifacts"], sendsToo, "sends and opens files"], ["opener", ["spawn", "artifacts-read"], opensOnly, "opens files and does nothing else with them"]] as const) {
+      const up = await spawnAs(undefined, who);
+      check(`control: the composition root spawns the ${who}`, up.ok === true, up);
+      const h = holds(await spawnAs(issuedCallerOf(who), "inside", { callerCapabilities: own }));
+      check(`a helper of the ${who} ${does}, in its credential and its seat`, gets(h), h);
+    }
+    const sender = issuedCallerOf("sender"), own = { callerCapabilities: ["spawn", "artifacts"] };
+    const unreported = holds(await spawnAs(sender, "inside"));
+    check("a spawner that reports nothing hands on nothing", nothing(unreported), unreported);
+    const beyond = holds(await spawnAs(issuedCallerOf("opener"), "inside", own));
+    check("one that can only open files and reports more hands on just that", opensOnly(beyond), beyond);
+    const claimed = holds(await spawnAs(caller, "inside", own));
+    check("a spawner that reports more than its evidence holds hands on nothing, and its helper starts", nothing(claimed), claimed);
+    const bareCaller: EpCaller = { owner: sender.owner, actor: sender.actor, uid: sender.uid };
+    const unproven = holds(await spawnAs(bareCaller, "helper", { ...own, callerAcl: { allowSubscribe: ["review"], allowPublish: [] } }));
+    check("nor does one without issued evidence", nothing(unproven), unproven);
+    const channelless = holds(await spawnAs(sender, "helper", own));
+    check("so does a helper without a channel", sendsToo(channelless), channelless);
+    const scoped = holds(await spawnAs(sender, "helper", { ...own, callerAcl: { allowSubscribe: ["review"], allowPublish: [] } }));
+    check("and one that takes its channels from its spawner", sendsToo(scoped), scoped);
+    const closed = holds(await spawnAs(sender, "closed", own));
+    check("capabilities: [] stays empty", closed !== undefined && JSON.stringify(closed) === JSON.stringify({ seat: [], commands: [] }), closed);
+    const listed = holds(await spawnAs(sender, "listed", own));
+    check("a list that names something else is not added to", listed !== undefined && JSON.stringify(listed) === JSON.stringify({ seat: ["spawn"], commands: [] }), listed);
+    const root = holds(await spawnAs(undefined, "inside"));
+    check("the composition root reports nothing, so its seats get nothing", nothing(root), root);
   }
 
   console.log("exempt");

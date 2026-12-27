@@ -2875,7 +2875,7 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.spawn",
-  "inputDigest": "sha256:5e9e02eceb581747bc7f14825a533baf2d6b177fc6edfacabedb7ee0eb1e03aa",
+  "inputDigest": "sha256:95c2c40c92d283e7b5e9ec43d51a92fdcb083a5e0bf66b1d1895d87722be0756",
   "outputDigest": "sha256:8db6027204c85b301a3fb109d3fd53dac815204b55d433824cff566d8b766154"
 }
 ```
@@ -3133,6 +3133,12 @@ Input schema:
             "type": "string"
           }
         }
+      }
+    },
+    "callerCapabilities": {
+      "type": "array",
+      "items": {
+        "type": "string"
       }
     },
     "shareTools": {

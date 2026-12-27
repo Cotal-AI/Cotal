@@ -8,6 +8,7 @@ import {
   assertLifecycleToken,
   isPublishPermissionDenied,
   EP_UNANSWERED,
+  mayFetchArtifacts,
   type EpAttributedReply,
   type RegistryEndpointsInput,
   type RegistryEndpointsOutput,
@@ -78,6 +79,7 @@ export class AgentSupervision {
    *  widens). The request also carries this agent's own read/post ACL as `callerAcl`; the manager
    *  consults it only for a persona that names no channel field, so such a helper is scoped to its
    *  spawner. The joined set is never copied: without `join`, a channel-less persona starts on none.
+   *  An agent with a file permission also sends its capabilities, for a persona that names none.
    *
    *  `opts.persona` defines the helper inline, with `name` as its name: the manager validates and
    *  bounds it as it does a catalog file. Its `model` is audited like the `opts.model` override. */
@@ -133,7 +135,7 @@ export class AgentSupervision {
         } else return pending;
       } else return pending;
     }
-    const invoking = this.managerInvoke("spawn", args, { deadlineMs: SPAWN_TIMEOUT_MS, follow: true, ...(instance !== undefined ? { instanceId: instance } : {}) });
+    const invoking = this.invokeSpawn(args, { deadlineMs: SPAWN_TIMEOUT_MS, follow: true, ...(instance !== undefined ? { instanceId: instance } : {}) });
     this.pendingSpawns.set(key, invoking);
     const reply = await invoking;
     if (reply.ok || reply.code !== "uncertain" && reply.outcome !== "unknown") {
@@ -188,6 +190,16 @@ export class AgentSupervision {
       ...reply,
       data: { ...(reply.data as Record<string, unknown> | undefined), model: recorded.model },
     };
+  }
+
+  /** Send the spawn, with this agent's own capabilities when it has a file permission. A manager of an earlier
+   *  release does not take them: the call is refused here, with nothing sent, and the same spawn goes without.
+   *  A refusal that the manager returned is never asked again. */
+  private async invokeSpawn(args: Record<string, unknown>, opts: Parameters<MeshAgent["managerInvoke"]>[2]): ReturnType<MeshAgent["managerInvoke"]> {
+    const own = this.config.capabilities;
+    if (!mayFetchArtifacts(own)) return this.managerInvoke("spawn", args, opts);
+    const reply = await this.managerInvoke("spawn", { ...args, callerCapabilities: own }, opts);
+    return reply.unsentArg === "callerCapabilities" ? this.managerInvoke("spawn", args, opts) : reply;
   }
 
   /** The manager's recorded model pin for a managed seat (`inspect.model`). Absence is a real

@@ -9568,12 +9568,16 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 space's request account when the space first serves this endpoint, and ends a bind that no request of the
 space has reached within 60 seconds.
 
-**Callers.** An agent holds request rows for these commands only when minted with a capability token for
-them. `artifacts` adds the rows of all eight commands. `artifacts-read` adds the rows of `fetch-begin`
-and `fetch-chunk`, and no other row of this endpoint. No agent's baseline credential carries any of
-them, and no grant is made implicitly. A request whose row the caller does not hold is refused by the
-broker (`permission-denied`, `not-executed`). Neither token decides which files its holder can open:
-the server checks each fetch against what the caller can read at that moment.
+**Callers.** An agent holds request rows for these commands only when minted with a capability token
+for them. `artifacts` adds the rows of all eight commands. `artifacts-read` adds the rows of
+`fetch-begin` and `fetch-chunk`, and no other row of this endpoint. No agent's baseline credential
+carries any of them. On an agent's direct `spawn` request, a manager adds the caller's own token,
+`artifacts` or `artifacts-read`, when the persona omits `capabilities`, the caller reports that token,
+and the authority that bounds the spawn permits that delegation independently of the report (§13.15).
+An explicit list, an empty one included, stands unchanged. No other grant is made implicitly. A request
+whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
+Neither token decides which files its holder can open: the server checks each fetch against what the
+caller can read at that moment.
 
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
@@ -12413,6 +12417,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-27 | **A helper gets its spawner's file permission by default (§13.23), additive.** On an agent's direct `spawn`, a manager adds `artifacts` or `artifacts-read`, whichever the caller reports, to a helper whose persona omits `capabilities`, when the authority that bounds the spawn permits the delegation. The `spawn` command takes the report as `callerCapabilities`. An explicit list stands unchanged, and no other grant is made implicitly. |
 | 2026-12-27 | **The owner reads and changes the skills of their own agents through a Manager (§13.22), additive.** Manager revision 69 adds `skill-packages`, `add-skill-package`, `agent-skills` and `change-agent-skills`, minted only from an explicit `agent-skills` scope on an interactive row's `manager-caller` view. A row that holds nothing else reaches nothing else. |
 | 2026-12-25 | **A managed agent can sleep and wake (§9, §13.21, Appendix B), additive.** Manager revision 68 adds `sleep` and `wake` with the same authority as `despawn`. Sleep keeps the lifecycle so its owner can start it again. Despawn ends it for good. A forced sleep fails the interrupted turn without replaying it or undoing its effects. The `ps` and `inspect` rows carry `stopped` when the Manager keeps the agent after a forced sleep or unexpected exit. Retained-agent validation can opt in to a checked root-expiry read. |
 | 2026-12-23 | **A capability that only opens files (§13.23), additive, draft name.** The token `artifacts-read` adds the request rows of `fetch-begin` and `fetch-chunk` and no other row of the `artifacts` endpoint. An `artifacts` holder may hand it on (§13.15). The token `artifacts`, the commands and the server's check of each fetch are unchanged. |
