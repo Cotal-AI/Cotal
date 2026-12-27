@@ -1406,7 +1406,7 @@ export class MeshAgent extends EventEmitter {
     requireConnected: (...args) => this.requireConnected(...args),
     settledChannelAccess: () => this.settledChannelAccess(),
     roleHolders: (...args) => this.roleHolders(...args),
-    unanswered: () => this.unanswered,
+    unanswered: () => this.unanswered, repliedTo: (id) => this.inboxState.commitAnswered(id),
   });
   setContextId(contextId: string | undefined): void { return this.messaging.setContextId(contextId); }
   withCorrelation<T>(correlation: Correlation, fn: () => T): T { return this.messaging.withCorrelation(correlation, fn); }

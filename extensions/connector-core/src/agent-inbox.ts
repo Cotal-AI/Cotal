@@ -768,6 +768,13 @@ export class AgentInbox {
     return shown;
   }
 
+  /** The agent answered message `id` by its id. When a peek had shown it in full, it is handled and needs no turn of
+   *  its own. One that a turn carries is left to that turn's end, which can still give it back. */
+  commitAnswered(id: string): void {
+    const p = [...this.inbox, ...this.gated].find((entry) => entry.item.id === id);
+    if (p?.item.peeked && !this.isInFlight(p.item.recvKey)) this.drainInboxDeliveries([p.item.recvKey]);
+  }
+
   /** How many role requests are held because their take is pending or could not be decided, and why. */
   heldTakes(): { count: number; detail?: string } {
     const count = this.gated.filter((p) => p.taking === undefined).length;
