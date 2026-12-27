@@ -363,8 +363,11 @@ export class Spaces extends Store<SpacesState> {
    *  stands, so it asks again until one does or until Cancel. `clicked` is what the row meant when they turned it on. */
   private async setUpOnceItAnswers(row: SpaceRow, clicked: Target, handle: Handle, on: { sent: boolean; line?: string }): Promise<void> {
     const { signal } = handle;
+    const listed = this.target(row);
+    // While the service started, the list may have given this short name to another space, or somebody else signed in there. Nobody asked for that.
+    if (!matches(listed, clicked)) throw new DaemonRefusal("OPERATION_FAILED", "Your spaces changed while Cotal was getting ready, so nothing was turned on. Look at the list, then try again.");
     // A service that was stopped at the click says only now who is signed in. What is asked for and what is checked are the same account.
-    const meant = { ...this.target(row), ...clicked }, { provider = COTAL_CLOUD_IDP } = meant;
+    const meant = { ...listed, ...clicked }, { provider = COTAL_CLOUD_IDP } = meant;
     // It goes on only for what the service says now: it answers, nobody is stopping it, it could read the accounts, and the space's own row
     // names the account it belongs to and means the same space of the same person, who is signed in there.
     const stands = async (): Promise<boolean> => {

@@ -509,6 +509,35 @@ test("a space whose account the list names only later is asked for at that accou
   }
 });
 
+test("a space isn't turned on where its name means another space by the time the service is up", async context => {
+  const it = await open(context), { spaces, service, operations } = it.app, launch = listed("launch", "Launch week", SELF), { idp: _, ...unnamed } = launch;
+  const ada = account([connected("acme")], { sub: "ada" }), there = account([], { idpUrl: SELF, sub: "ada-there" }), here = working({ account: { ...ada, accounts: [ada, there] } });
+  const lists = async (entry: Record<string, unknown>) => { it.replies.spaces = { spaces: [listed("acme", "Acme Research"), entry] }; await spaces.load(false); };
+  for (const [name, clicked, later, asked] of [
+    ["another space of another account", unnamed, { ...launch, catalogId: "catalog-another" }, []],
+    ["another space of the same account", launch, { ...launch, catalogId: "catalog-another" }, []],
+    ["the same one, and its account is named only now", unnamed, launch, [{ op: "setup", space: "launch", idp: SELF }]],
+  ] as const) {
+    await it.say(here);
+    await lists(clicked);
+    const before = it.sent("setup").length;
+    it.status = stoppedByYou();
+    await service.read();
+    it.replies.start = undefined;
+    void spaces.add(row(it, "launch"));
+    await settle();
+    // The service answers already, and the start itself isn't done yet.
+    it.status = here;
+    await service.read();
+    await lists(later);
+    it.last("start").answer({});
+    await settle();
+    assert.deepEqual(it.sent("setup").slice(before), asked, name);
+    if (!asked.length) assert.deepEqual([it.state("space:launch"), row(it, "launch").group], ["failed", "other"], name);
+    operations.dismiss("space:launch");
+  }
+});
+
 test("a sign-in that gets no answer while a space is turned on ends it, and nothing starts another one", async context => {
   const it = await open(context);
   it.replies.setup = refused("DEPENDENCY_UNAVAILABLE", { message: "The sign-in service did not answer.", native: { code: "SIGN_IN_UNREACHABLE" } });
