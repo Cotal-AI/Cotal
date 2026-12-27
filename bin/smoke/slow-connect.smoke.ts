@@ -79,7 +79,8 @@ async function run(args: string[]): Promise<{ code: number | null; out: string; 
   return { code, out: out.trim(), err: err.trim() };
 }
 const evaluate = (source: string, ...flags: string[]) => run([...flags, "--input-type=module", "--eval", source]);
-const dial = `import net from "node:net"; import { dialerFor } from ${JSON.stringify(pathToFileURL(join(repo, "packages/core/dist/index.js")).href)};
+const core = JSON.stringify(pathToFileURL(join(repo, "packages/core/dist/index.js")).href);
+const dial = `import net from "node:net"; import { dialerFor } from ${core};
 const servers = "ws://localhost:${port}";
 const nc = await dialerFor(servers)({ servers, maxReconnectAttempts: 0, timeout: 10_000 }).catch((e) => e);
 console.log(nc instanceof Error ? nc.message : "connected", net.getDefaultAutoSelectFamilyAttemptTimeout()); process.exit(0);`;
@@ -94,8 +95,11 @@ try {
   const connected = await evaluate(dial);
   check("a WebSocket connection to a message server opens there", connected.out === "connected 2500", connected);
 
+  const probed = await evaluate(`import { probeConnect } from ${core}; console.log(JSON.stringify(await probeConnect("ws://localhost:${port}", { timeoutMs: 10_000 }))); process.exit(0);`);
+  check("the question whether the server is reachable is answered there with yes", probed.out === '{"ok":true}', probed);
+
   const own = await evaluate(dial, "--network-family-autoselection-attempt-timeout=300");
-  check("a limit a person has set stays", own.out.startsWith("could not open a websocket to ws://localhost") && own.out.endsWith(" 300"), own);
+  check("another limit that a person has set stays", own.out.startsWith("could not open a websocket to ws://localhost") && own.out.endsWith(" 300"), own);
 } finally {
   for (const server of [messages, exchange]) {
     server.closeAllConnections();

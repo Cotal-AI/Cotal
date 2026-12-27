@@ -10,6 +10,7 @@ import {
   TimeoutError,
   ConnectionError,
 } from "@nats-io/transport-node";
+import { allowSlowConnects } from "./slow-connects.js";
 import { connectWebSocket } from "./websocket-dial.js";
 import { type PushConsumer } from "@nats-io/jetstream";
 import { type KV } from "@nats-io/kv";
@@ -262,6 +263,7 @@ function tcpInfoProbe(server: string, timeoutMs: number): Promise<false | "silen
     };
     let host: string, port: number;
     try { ({ host, port } = hostPort(server)); } catch { return resolve(false); }
+    allowSlowConnects();
     socket = createConnection({ host, port });
     socket.setTimeout(timeoutMs);
     let buf = "";
@@ -311,6 +313,7 @@ function tcpDialable(server: string, timeoutMs: number): Promise<boolean> {
     };
     let host: string, port: number;
     try { ({ host, port } = hostPort(server)); } catch { return resolve(false); }
+    allowSlowConnects();
     socket = createConnection({ host, port });
     socket.setTimeout(timeoutMs);
     socket.on("connect", () => finish(true));
