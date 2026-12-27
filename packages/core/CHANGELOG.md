@@ -1,5 +1,14 @@
 # @cotal-ai/core
 
+## 0.240.0
+
+### Patch Changes
+
+- 9dd6a51: Hosted backends can read who changed channel tags and when. A short-lived, read-only credential is scoped to the label history of one space.
+- 1e19bc4: Agents that hold `tags` can change a channel's tags from their own session, with the new `cotal_tags` tool.
+- 4b3c546: Workflow resume now releases the attempt if it times out reading the journal to diagnose a missing run record or to restore pauses or migrated seats. If the broker recorded and acknowledged activation before the Manager's wait ended, the Manager reports that activation even when the attempt's status remains unconfirmed.
+- cd77ad0: A workflow turn keeps waiting for its agent through a broker restart or a network break. After any restart of the broker it failed with L4000 "stream not found", because the agents' presence is missing until the space is set up again. After about 40 seconds without a connection it failed with L4026. The agent went on working, and its answer was refused. A `sleep`, a `checkpoint` and an `ask` wait out a break the same way. Each still ends at its own deadline.
+
 ## 0.239.1
 
 ### Patch Changes

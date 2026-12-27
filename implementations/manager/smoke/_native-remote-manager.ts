@@ -10,6 +10,7 @@ export async function nativeRemoteManager(args: {
   /** Run as the daemon runs a Manager in a service unit of its own (`ManagerOptions.hostedCustody`). */
   hostedCustody?: boolean;
   ManagerClass?: typeof Manager;
+  skills?: boolean;
   call: (request: any) => Promise<any>;
 }) {
   const state = r.loadOrCreateRemoteManagerIdentity(args.root, args.space);
@@ -44,6 +45,11 @@ export async function nativeRemoteManager(args: {
     },
     authorizeParticipation: async (caller) => { const q = r.remoteManagerParticipationAuthorizationRequest(state, "cli", proof, epoch, caller); return r.remoteManagerParticipationAuthorized(await args.call(q), q, owner); },
     authorizeAdmin: async (caller) => { const q = r.remoteManagerAdminAuthorizationRequest(state, "cli", proof, epoch, caller); return r.remoteManagerAdminAuthorized(await args.call(q), q, owner); },
+    ...(args.skills ? { ...r.remotePresenceKeeperAuthority({ state, owner, call: args.call, maintain: args.call }),
+      authorizeSkills: async (subject: string) => {
+        const q = r.remoteManagerSkillsAuthorizationRequest(state, proof, epoch, subject);
+        return r.remoteManagerSkillsAuthorized(await args.call(q), q, owner);
+      } } : {}),
     scanGoalIndex: async () => { const q = r.remoteManagerGoalIndexScanRequest(state, "cli", proof, epoch); return r.remoteManagerGoalIndexEntries(await args.call(q), q, owner); },
     ...(args.execution === "runtime" ? { runHosting: r.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: standing.accountPublicKey, processEpoch: epoch, requestRunAdmission: args.call, requestRunSubmission: args.call, requestRunAttempt: args.call, requestRunRevoke: args.call, requestRunCancel: args.call, call: args.call }) } : {}),
   };

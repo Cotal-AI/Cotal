@@ -14,6 +14,8 @@ import type {
   Delivery,
   DeliveryClass,
   DeliveryLeaseInfo,
+  SessionDisplayLabelCommand,
+  SessionDisplayLabelReply,
   EpArgsFit,
   EpAttributedReply,
   EpCaller,
@@ -134,6 +136,7 @@ export interface LogicPort {
       args?: Record<string, unknown>,
       opts?: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string; fitArgs?: EpArgsFit },
     ): Promise<EpAttributedReply>;
+    displayLabels<Command extends SessionDisplayLabelCommand>(command: Command, args: Record<string, unknown>): Promise<SessionDisplayLabelReply<Command>>;
     followServiceGoal(
       endpoint: string,
       submit: (signal?: AbortSignal) => Promise<EpAttributedReply>,

@@ -420,10 +420,10 @@ try {
       assert.throws(() => loadActorLedger(versionsDir), /linked\.json: unreadable actor grant/);
     });
   }
-  for (const ver of [3, undefined]) {
+  for (const ver of [4, undefined]) {
     check(`version ${ver ?? "absent"} is refused in lookup and listing`, () => {
       putLinked({ ver });
-      const reason = new RegExp(`unknown actor-grant version ${ver} \\(expected 1 or 2\\)`);
+      const reason = new RegExp(`unknown actor-grant version ${ver} - refusing to guess`);
       assert.throws(() => findManagedActor(versionsDir, owner, "linked"), reason);
       assert.throws(() => loadActorLedger(versionsDir), reason);
     });

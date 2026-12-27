@@ -1220,7 +1220,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
       : code === "UNSUPPORTED_PLATFORM" ? "This platform does not have the required native daemon support."
       : code === "PEER_UID_MISMATCH" || code === "PEER_NOT_LOCK_OWNER" ? "The local daemon identity could not be verified. The requested change was not sent."
       : code === "DAEMON_LOST" ? "The background service stopped before this could finish, so it did not complete. Try again when the service is running."
-      : "The operation could not be completed, and no success is assumed. Settings shows the background service log.";
+      : "Cotal couldn't finish this and can't tell why. The log of the background service, in Settings, may say more.";
     const pathNotes = [omittedRelativePathEntries.length ? `Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.` : undefined, pathNote].filter(Boolean);
     const message = pathNotes.length ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} ${pathNotes.join(" ")}` : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : noService || savedAccount ? { detail: { ...(noService ? { installed: false } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),

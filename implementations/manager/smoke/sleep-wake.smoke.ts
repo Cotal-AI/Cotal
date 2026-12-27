@@ -171,8 +171,8 @@ async function checkOlderManager(root: string, space: string, servers: string) {
   const source = readFileSync(contractFile, "utf8");
   const old = source.replace(/^\s*\{ name: "(?:sleep|wake)", capability:.*\n/gm, "");
   assert.equal((source.match(/^\s*\{ name: "(?:sleep|wake)", capability:/gm) ?? []).length, 2);
-  assert.ok(source.includes("buildClusterDocument(MANAGER_CLUSTER_URN, 68, ROWS)"));
-  writeFileSync(contractFile, old.replace("buildClusterDocument(MANAGER_CLUSTER_URN, 68, ROWS)", "buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS)"));
+  assert.ok(source.includes("buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS)"));
+  writeFileSync(contractFile, old.replace("buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS)", "buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS)"));
   const { Manager: OlderManager } = await import(pathToFileURL(join(dist, "manager.js")).href) as { Manager: typeof Manager };
   const manager = new OlderManager({ space, servers, workspaceRoot: root, runtime: "pty" });
   await manager.start();
@@ -182,7 +182,7 @@ async function checkOlderManager(root: string, space: string, servers: string) {
       check(`${command} refuses before submission when an older Manager lacks it`, reply.exit === 2 && /Update that Manager/.test(reply.stdout), reply);
     }
   } finally {
-    await manager.stop();
+    await manager.stop({ withAgents: true });
   }
 }
 
@@ -672,8 +672,7 @@ async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, 
     if (obstructScanInHome !== undefined) {
       const entry = manager["sleepComponent"].asleep.get(name);
       assert.ok(entry?.record.sleep.sessionDigest && findPiSessionFile(obstructScanInHome, sessionId));
-      // A Manager restarted from this record has the digest but no cached session path.
-      entry.sessionFile = undefined;
+      assert.equal(entry.record.sleep.sessionFile, findPiSessionFile(obstructScanInHome, sessionId));
     }
     assert.ok(await until(() => seatHolders(holders, name) === 0));
     fault = true;
@@ -1253,7 +1252,7 @@ async function checkWakeSessionScanFault(manager: Manager, home: string): Promis
       writeFileSync(path, "not a directory");
       return { ...spec, command: process.execPath, args: ["-e", "process.exit(17)"], confirm: undefined };
     });
-    check("Cell 29b: a failed session scan preserves the proved-exit reply",
+    check("Cell 29b: an unverifiable session path preserves the proved-exit reply",
       !result.reply.ok && result.reply.code === "OPERATION_FAILED" &&
       result.reply.error === `${name} exited on launch; its process has exited and it stays asleep` &&
       result.attempts === 1 && result.children === 1 && result.state === "asleep", result);
@@ -1287,9 +1286,9 @@ async function checkInitialWakeSessionScanFault(manager: Manager, workspace: str
   }
   const state = readSeatRecord(workspace, space, name)?.state;
   const retry = await manager.wake(name);
-  check("Cell 29f: a failed initial session scan after restart leaves the seat asleep and lets it wake again",
+  check("Cell 29f: an unverifiable session path after restart leaves the seat asleep and lets it wake again",
     first?.ok === false && first.code === "DEPENDENCY_UNAVAILABLE" && first.outcome === "not-executed" &&
-    first.error === wakeRefusalSays(name, `ENOTDIR: not a directory, scandir '${path}'`) && state === "asleep" &&
+    first.error === wakeRefusalSays(name, "could not verify whether its saved conversation is still there") && state === "asleep" &&
     retry.ok && (retry.data as { sessionId?: string } | undefined)?.sessionId === sessionId,
     { first, thrown, state, retry });
   await manager["opStop"]({ name }, "operator", true);
@@ -1300,11 +1299,12 @@ async function checkRefusedWakeSkipsSessionScan(manager: Manager, workspace: str
   const saved = `${path}.smoke-saved`;
   const entry = manager["sleepComponent"].asleep.get(name);
   const sessionFile = findPiSessionFile(home, sessionId);
-  assert.ok(entry?.record.sleep.sessionDigest && entry.sessionFile === undefined && sessionFile);
+  assert.ok(entry?.record.sleep.sessionDigest && sessionFile);
+  assert.equal(entry.record.sleep.sessionFile, sessionFile);
   let obstructed = false;
   try {
     const result = await checkWakeRelaunchFault(manager, name, (spec) => {
-      // The initial scan has succeeded. A scan after the refusal would now throw ENOTDIR.
+      // The initial file check succeeded. The path cannot be verified after this refusal.
       renameSync(path, saved);
       obstructed = true;
       writeFileSync(path, "not a directory");
@@ -1314,7 +1314,7 @@ async function checkRefusedWakeSkipsSessionScan(manager: Manager, workspace: str
     const state = readSeatRecord(workspace, space, name)?.state;
     const cause = "startup confirmation prompt is empty after ANSI and whitespace normalization";
     const savedSession = obstructed && existsSync(join(saved, relative(path, sessionFile)));
-    check("Cell 29g: a refusal after restart skips the obstructed session scan",
+    check("Cell 29g: a refusal after restart leaves the conversation and sleeper alone",
       !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
       reply.error === wakeRefusalSays(name, cause) && state === "asleep" && result.state === "asleep" &&
       savedSession && attempts === 1 && children === 0 && !manager["agents"].has(name),
@@ -2994,9 +2994,9 @@ try {
       } finally { userMgr.remote.validateRetainedAgent = baseValidateRetained; }
       const woke = await invokeCommand(callerNc, acc.space, svc, "wake", {}, { target: lifecycleTarget, deadlineMs: 45_000 });
       const wakeReceipt = woke.reply.data as { lifecycleUid?: string; conversation?: string } | undefined;
-      check("the owner wakes the same lifecycle and conversation", woke.reply.ok && wakeReceipt?.lifecycleUid === lifecycleUid &&
-        wakeReceipt.conversation === "same" && !Object.hasOwn(wakeReceipt, "sessionId") &&
-        retainedSession !== undefined && userMgr.manager["agents"].get("user_lifecycle")?.launch.sessionId === retainedSession, woke.reply);
+      check("the owner wakes the same lifecycle into a fresh conversation when Pi never saved one", woke.reply.ok && wakeReceipt?.lifecycleUid === lifecycleUid &&
+        wakeReceipt.conversation === "fresh" && !Object.hasOwn(wakeReceipt, "sessionId") &&
+        userMgr.manager["agents"].get("user_lifecycle")?.launch.sessionId !== retainedSession, woke.reply);
 
       const { createServer: createNetServer } = await import("node:net");
       const unknownUid = await spawnUserSeat("user_unknown_exp");

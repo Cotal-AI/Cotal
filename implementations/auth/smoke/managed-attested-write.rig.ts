@@ -57,7 +57,10 @@ try {
   await createEndpointStreams(jsm, kvm, space);
   const reg = await openLifecycleRegistry(wide.nc, space, makeLedgerScannerOverConnection(wide.nc, space));
   const rig = await buildRig(wide.nc, space, dir, reg, { servers: SERVERS, auth });
-  const cells = [...managedAttestedWriteCells(rig), ...managedAttestedNarrowCells(rig), ...managedAttestedExchangeCells(rig), ...managedAttestedDoorCells(rig)];
+  const all = [...managedAttestedWriteCells(rig), ...managedAttestedNarrowCells(rig), ...managedAttestedExchangeCells(rig), ...managedAttestedDoorCells(rig)];
+  const selected = process.argv.slice(2);
+  if (selected.some(id => !all.some(cell => cell.id === id))) throw new Error("Unknown attested-write cell ID.");
+  const cells = selected.length ? all.filter(cell => selected.includes(cell.id)) : all;
   const { passed, failed, absent, future, unresolved, pending } = await runCells(cells, line => console.log(line));
   const green = cells.filter(c => c.green).length;
   console.log(`\nmanaged attested write rig: ${passed} passed, ${failed} failed (${absent} because the function is absent, ${unresolved} because replay is unresolved: no attempt-bound evidence, ${future} for the exchange requirement not yet implemented in the issuer, ${pending} pending product), ${cells.length} cells, ${green} rig-sanity cells`);

@@ -109,17 +109,15 @@ async function waitForReport(dir: string, revision: number): Promise<SkillReport
 }
 
 function removalState(name: string, revision: number, report?: SkillReport): string {
-  // A report about a newer change says what the application has now.
-  if (!report || report.revision < revision) return "Removing";
-  // Once this change is applied, the state belongs to a newer one and only the list speaks about it.
+  if (!report || report.revision !== revision) return "Removal not confirmed";
   if (report.applied < revision) {
     if (report.state === "needs-restart") return "Still available: this version cannot remove it live";
     if (report.state === "failed") return "Removal failed";
     if (report.state === "waiting") return "Removing";
   }
   const copies = report.skills.filter((skill) => skill.name === name);
-  if (copies.some(({ from }) => from !== "other")) return "Still listed";
-  if (report.state !== "listed") return "Removal not confirmed";
+  if (copies.some(({ from }) => from === "managed")) return "Still listed";
+  if (report.state !== "listed" || report.applied !== revision || copies.some(({ from }) => from === "unknown")) return "Removal not confirmed";
   return copies.length ? "Personal copy still available" : "Skill no longer available";
 }
 

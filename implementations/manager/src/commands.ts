@@ -58,6 +58,7 @@ import { runStopHeld, validateSeatsFlags } from "./seats-stop-held.js";
 import { drainSeats } from "@cotal-ai/seat";
 import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
 import { currentRegistrationProof, loadOrCreateRemoteManagerIdentity, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidationRequest, retainedAgentAuthority, remoteRunHosting } from "./remote-authority.js";
+import { remoteManagerSkillsAuthorizationRequest, remoteManagerSkillsAuthorized } from "./remote-authority.js";
 import { registerRemoteManagerAuthority } from "./remote-register.js";
 import { managerClusterArtifacts } from "./manager-service-contract.js";
 import { ManagerSessionSigner } from "./session-signer.js";
@@ -701,6 +702,11 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           const result = await provider.authorizeRemoteManagerAdmin!({ ...providerCall, request });
           return remoteManagerAdminAuthorized(result, request, material.owner);
         },
+        ...(provider.authorizeRemoteManagerSkills ? { authorizeSkills: async (subject: string) => {
+          const request = remoteManagerSkillsAuthorizationRequest(state, retainedRegistrationProof, registered.processEpoch, subject);
+          const result = await provider.authorizeRemoteManagerSkills!({ ...providerCall, request });
+          return remoteManagerSkillsAuthorized(result, request, material.owner);
+        } } : {}),
       };
     } catch (e) {
       if (service) throw unconfirmedStart(e, "the native manager child did not confirm hosted authority preparation; it was not retried");

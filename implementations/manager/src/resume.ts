@@ -48,6 +48,8 @@ const seatSleep = z.strictObject({
   sessionId: z.string(),
   reopen: z.boolean(),
   sessionDigest: digest.optional(),
+  // Only in this computer's seat record. Null means the file-based seat did not provide a path.
+  sessionFile: z.string().min(1).max(16 * 1024).nullable().optional(),
   wakeBy: z.number().optional(),
   keptUntil: z.number().optional(),
   reason: z.string().optional(),

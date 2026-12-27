@@ -310,6 +310,17 @@ export interface RemoteManagerAdminAuthorizationResult {
   authorized: boolean;
 }
 
+/** Fresh approval for the issued subject of a skills command on a registered computer. */
+export interface RemoteManagerSkillsAuthorizationRequest extends Omit<RemoteManagerAdminAuthorizationRequest, "kind" | "caller"> {
+  kind: "manager-skills-authorization";
+  subject: string;
+}
+
+export interface RemoteManagerSkillsAuthorizationResult extends RemoteManagerSkillsAuthorizationRequest {
+  owner: string;
+  authorized: boolean;
+}
+
 /** Closed pre-run decision for one exact native personal caller lifecycle. */
 export interface RemoteManagerParticipationAuthorizationRequest {
   v: 1;

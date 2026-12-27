@@ -9,6 +9,17 @@ import { Callout } from "fumadocs-ui/components/callout";
 
 `spawn`, `models`, `persona`, `runtimes`, and `seats` describe agent launches and local catalogs.
 
+## host skills [#host-skills]
+
+```bash
+cotal host skills [allow | deny] [--json | --plain]
+```
+
+Reads or changes whether your signed-in client can add and change skills for your own agents on
+this computer. It is on from the start. `deny` blocks adding and changing. You can still read the
+list and switch skills or the Operating Model off. Only a command on this computer changes the
+setting. It survives updates, restarts and registration again. A `deny` in your own Cotal home also
+holds for a Manager that runs with another `COTAL_HOME`.
 
 ## host mcp [#host-mcp]
 

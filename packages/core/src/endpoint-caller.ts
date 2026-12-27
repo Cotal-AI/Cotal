@@ -8,6 +8,7 @@ import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, parseEndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { RegistryForm } from "./registry-contract.js";
+import { MANAGER_SKILL_COMMANDS } from "./endpoint-grants.js";
 import { epCall, isNoRespondersMsg, noRespondersReplyTo, replySubjectFor, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
 import { epRequestSubject, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
 
@@ -279,6 +280,8 @@ export async function invokeCommand(
   },
 ): Promise<EpAttributedReply> {
   const resolved = service.commands.get(command);
+  if (resolved === undefined && service.endpoint === "manager" && !service.projected && (MANAGER_SKILL_COMMANDS as readonly string[]).includes(command))
+    throw new EpEnvelopeError("unimplemented", "Use the skill selection and library commands on this computer.", undefined, "not-executed");
   if (resolved === undefined)
     throw new EpEnvelopeError("not-found", `command "${command}" is not in ${service.endpoint}'s visible surface; describe lists ${[...service.commands.keys()].sort().join(", ") || "(none)"}`);
   if (resolved.targeted && opts.target === undefined)

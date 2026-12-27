@@ -19,7 +19,7 @@
 - **Version checked, and result of the check:**
 - **Open or unknown:**
 - **Next step:**
-- **Next check, with time zone:**
+- **Next check, as a date and time with time zone, and who is reminded:**
 
 ## History
 

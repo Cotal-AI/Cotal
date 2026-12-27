@@ -34,12 +34,12 @@ const SESSION = "session_owner";
 const PNG = "iVBORw0KGgo=";
 
 type Answer = "ack" | "refuse" | "silent";
-interface Sent { content: string; options: RunOptions | undefined; end(): void; finish(): void; fail(code: string, message: string): void }
+interface Sent { content: string; options: RunOptions | undefined; finish(): void; fail(code: string, message: string, ended?: boolean): void }
 
 /** Answers each run() as told: acknowledged then held until ended, refused before any
  *  acknowledgement, or never acknowledged and held until ended. `finish` and `fail` end the turn as
- *  Jcode does, with its frames: a failed turn's error frame, then its turn_done, both delivered to
- *  the listeners before run() rejects. */
+ *  Jcode does, with its frames: a failed turn's error frame, then its turn_done unless `ended` is
+ *  false, delivered to the listeners before run() rejects. */
 class FakeClient extends EventEmitter {
   answer: Answer = "ack";
   readonly sent: Sent[] = [];
@@ -77,15 +77,14 @@ class FakeClient extends EventEmitter {
   run(sessionId: string, content: string, options?: RunOptions): Promise<unknown> {
     const answer = this.answer;
     return new Promise((resolve, reject) => {
-      const end = () => resolve({ text: "", reasoning: "", toolCalls: [] });
       const done = () => this.emit("turn_done", { ev: "turn_done", session_id: sessionId });
-      const finish = () => { done(); end(); };
-      const fail = (code: string, message: string) => {
+      const finish = () => { done(); resolve({ text: "", reasoning: "", toolCalls: [] }); };
+      const fail = (code: string, message: string, ended = true) => {
         this.emit("harness_error", { ev: "error", session_id: sessionId, code, message });
-        done();
+        if (ended) done();
         reject(new HarnessError(code, message));
       };
-      this.sent.push({ content, options, end, finish, fail });
+      this.sent.push({ content, options, finish, fail });
       if (answer === "refuse") reject(new HarnessError("invalid_request", "the model takes no images"));
       else if (answer === "ack") setTimeout(() => this.emit("message_accepted", { ev: "message_accepted", session_id: sessionId }), 5);
     });
@@ -99,6 +98,10 @@ function seat(eventsOn = false) {
   const outcomes: string[] = [];
   const closes: string[] = [];
   const activity: boolean[] = [];
+  /** What a presence write waits for. */
+  const presence: { write?: Promise<void> } = {};
+  /** Whether a turn still may be sent when its send comes up. */
+  const permit = { given: true };
   const jobs: (AgentTurn | AgentCommand)[] = [];
   let inbox: InboxItem[] = [];
   const hostState = {
@@ -135,7 +138,7 @@ function seat(eventsOn = false) {
     holdInFlight: () => true,
     drainInboxDeliveries: (keys: string[]) => { inbox = inbox.filter((item) => !keys.includes(item.recvKey)); },
     releaseInFlight: () => {},
-    claimTurns: () => true,
+    claimTurns: () => permit.given,
     releaseTurns: () => {},
     commitSurfacedTurns: () => {},
     unsurfaceTurns: () => {},
@@ -150,6 +153,11 @@ function seat(eventsOn = false) {
     on.on("message_accepted", listener);
   });
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
+  // As the host keeps it.
+  const relayTurnCondition: HostTurnDeps["relayTurnCondition"] = (condition) => {
+    if (condition) hostState.lastTurnError = condition.message;
+    hostState.turnConditionPublished = condition !== null;
+  };
   const deps = {
     agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
     closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
@@ -157,10 +165,10 @@ function seat(eventsOn = false) {
     withExclusiveDispatch: (operation: () => Promise<unknown>) => operation(), onceAccepted,
     heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: () => {}, reserveForHandover: () => () => {},
     stopPrivateJcode: refuseCall, launchPrivateJcode: refuseCall, shutdown: refuseCall,
-    ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition: () => {}, BRIDGE_RECOVERY_RETRY_MS: 1_000,
+    ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition, BRIDGE_RECOVERY_RETRY_MS: 1_000,
     sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0, scheduleErrorRetry: () => {},
     sessionBusy: () => hostState.driving || hostState.turnActive,
-    publishInboundHealth: () => activity.push(hostState.driving || hostState.turnActive), finishHostIdleTurn: async () => {},
+    publishInboundHealth: async () => { activity.push(hostState.driving || hostState.turnActive); await presence.write; }, finishHostIdleTurn: async () => {},
   } as unknown as HostTurnDeps;
   const turns = createHostTurns(hostState, deps);
   startTurn = turns.runOwnerTurn;
@@ -171,7 +179,7 @@ function seat(eventsOn = false) {
   const dm = (text: string) => inbox.push({ id: text, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, activity, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame };
+  return { client, outcomes, closes, activity, presence, permit, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame };
 }
 
 console.log("Jcode owner's turn");
@@ -187,7 +195,7 @@ console.log("Jcode owner's turn");
   await tick();
   check("the turn starts at Jcode's acknowledgement, while the turn still runs", JSON.stringify(s.outcomes) === '["started"]' && s.hostState.turnActive, s.outcomes);
   check("the turn holds the session until it ends", s.hostState.driving);
-  s.client.sent[0].end();
+  s.client.sent[0].finish();
   await tick();
   check("its end releases the session", !s.hostState.driving && !s.hostState.turnActive);
 
@@ -197,14 +205,14 @@ console.log("Jcode owner's turn");
   check("a later turn carries no briefing, and its images go as Jcode's [media type, base64] attachments",
     s.client.sent[1]?.content === "What colour is this image?" && JSON.stringify(s.client.sent[1]?.options?.images) === JSON.stringify([["image/png", PNG]]),
     s.client.sent[1] && { content: s.client.sent[1].content, images: s.client.sent[1].options?.images });
-  s.client.sent[1].end();
+  s.client.sent[1].finish();
   await tick();
 
   s.queue({ text: "", images: [{ mimeType: "image/jpeg", data: PNG }] });
   await s.drive();
   await tick();
   check("a turn of images alone sends no text", s.client.sent[2]?.content === "" && s.client.sent[2]?.options?.images?.length === 1, s.client.sent[2]?.content);
-  s.client.sent[2].end();
+  s.client.sent[2].finish();
   await tick();
   s.stop();
 }
@@ -215,10 +223,10 @@ console.log("Jcode owner's turn");
   await s.drive();
   await tick();
   check("the owner's turn carries no inbox traffic", s.client.sent.length === 1 && !s.client.sent[0].content.includes("peer says hello"), s.client.sent.map((x) => x.content));
-  s.client.sent[0].end();
+  s.client.sent[0].finish();
   await tick();
   check("the inbox waiting behind it goes in the next turn", s.client.sent.length === 2 && s.client.sent[1].content.includes("peer says hello"), s.client.sent.map((x) => x.content));
-  s.client.sent[1]?.end();
+  s.client.sent[1]?.finish();
   await tick();
   s.stop();
 }
@@ -244,7 +252,7 @@ console.log("Jcode owner's turn");
   check("a send Jcode never acknowledged leaves the outcome unknown, since the turn may still run",
     /^unknown: Jcode did not acknowledge the turn within 10 s, so it may still run$/.test(s.outcomes[0] ?? ""), s.outcomes);
   check("and the unacknowledged turn keeps the session until it ends", s.hostState.driving && s.hostState.turnActive);
-  s.client.sent[0].end();
+  s.client.sent[0].finish();
   await tick();
   check("its end releases the session", !s.hostState.driving && !s.hostState.turnActive);
   s.stop();
@@ -277,6 +285,110 @@ console.log("Jcode owner's turn");
   await s.drive();
   check("the next drive starts the queued owner turn once", s.client.sent.length === 1 &&
     s.client.sent[0]?.content.endsWith("after the terminal") && JSON.stringify(s.outcomes) === '["started"]', s.outcomes);
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+
+{
+  // Jcode 0.99.0's terminal reminds it of open todos right after a turn, before the host has closed that turn's run.
+  const s = seat(true);
+  const phase = () => s.frame("connection_phase", { phase: "sending request" });
+  const held = () => ({ sent: s.client.sent.length, activity: s.activity, turnActive: s.hostState.turnActive, driving: s.hostState.driving });
+  const next = async (text: string) => { s.queue({ text, images: [] }); await s.drive(); await tick(); };
+  /** Whether Jcode's own turn keeps the next message waiting, and the seat shows it. */
+  const waits = async (sent: number) => { await tick(50); await s.drive(); return s.client.sent.length === sent && !s.hostState.driving && s.hostState.turnActive && s.activity.at(-1) === true; };
+  const free = () => !s.hostState.turnActive && s.activity.at(-1) === false;
+  s.hostState.briefed = true;
+  await next("leaves todos open");
+  s.queue({ text: "comes next", images: [] });
+  s.client.sent[0]?.finish();
+  phase();
+  check("a turn that Jcode starts by itself right after the host's run keeps the next message waiting", await waits(1), held());
+  s.frame("turn_done");
+  check("its end frees the seat", free(), held());
+  await s.drive();
+  await tick();
+  s.queue({ text: "comes last", images: [] });
+  s.client.sent[1]?.finish();
+  phase();
+  s.frame("turn_done");
+  await tick(50);
+  check("one that has ended before the run is closed holds nothing up", JSON.stringify(s.client.sent.map((x) => x.content)) ===
+    '["leaves todos open","comes next","comes last"]' && JSON.stringify(s.outcomes) === '["started","started","started"]', { sent: s.client.sent.map((x) => x.content), outcomes: s.outcomes });
+  s.queue({ text: "comes after a status", images: [] });
+  s.client.sent[2]?.finish();
+  s.frame("session_status", { status: "busy" });
+  check("one that shows only a busy status keeps the next message waiting too", await waits(3), held());
+  s.frame("session_status", { status: "idle" });
+  check("and an idle status ends it", free(), held());
+  await s.drive();
+  await tick();
+  check("the message that waited is sent then", s.client.sent[3]?.content === "comes after a status", held());
+
+  const failure = () => ({ published: s.hostState.turnConditionPublished, last: s.hostState.lastTurnError });
+  s.client.sent[3]?.fail("rate_limited", "provider refused");
+  phase();
+  check("one that follows a failed run is shown as work", await waits(4), held());
+  check("and takes the failure back, as every next turn does", failure().published === false && failure().last !== undefined, failure());
+  s.frame("turn_done");
+  check("its end frees the seat, and a clean one leaves no error", free() && failure().last === undefined, { ...held(), ...failure() });
+  s.stop();
+}
+
+{
+  const s = seat(true);
+  s.hostState.briefed = true;
+  s.queue({ text: "fails without an end", images: [] });
+  await s.drive();
+  await tick();
+  s.frame("connection_phase", { phase: "sending request" });
+  s.client.sent[0]?.fail("internal", "provider refused", false);
+  await tick(50);
+  check("a run that fails without a turn_done frees the session", !s.hostState.driving && !s.hostState.turnActive, s.hostState.turnActive);
+  s.permit.given = false;
+  s.queue({ text: "is not sent", images: [] });
+  await s.drive();
+  await tick(50);
+  check("so does one that is not sent any more", s.client.sent.length === 1 && !s.hostState.driving && !s.hostState.turnActive, s.hostState.turnActive);
+  s.permit.given = true;
+  s.hostState.consecutiveFailures = 0;
+  s.queue({ text: "loses its connection", images: [] });
+  await s.drive();
+  await tick();
+  // As the recovery does: another client, whose session is idle.
+  s.hostState.turnActive = false;
+  s.hostState.client = new FakeClient() as unknown as JcodeClient;
+  s.frame("connection_phase", { phase: "sending request" });
+  s.frame("session_status", { status: "busy" });
+  check("a connection that is gone does not make the new one busy", !s.hostState.turnActive);
+  s.hostState.turnActive = true;
+  s.client.sent[1]?.fail("internal", "connection closed", false);
+  await tick(50);
+  check("nor does its run free it", s.hostState.turnActive && !s.hostState.driving, s.hostState.turnActive);
+  s.frame("session_status", { status: "idle" });
+  s.frame("turn_done");
+  check("nor do its later events", s.hostState.turnActive);
+  s.stop();
+}
+
+{
+  // The idle that ends a turn also ends every workflow turn shown before it is written.
+  const s = seat(true);
+  s.hostState.briefed = true;
+  s.frame("connection_phase", { phase: "sending request" });
+  let written = () => {};
+  s.presence.write = new Promise((resolve) => { written = resolve; });
+  s.frame("turn_done");
+  s.queue({ text: "a new goal", images: [] });
+  const driven = s.drive();
+  await tick(50);
+  check("the next message waits until the idle after Jcode's own turn is written", s.client.sent.length === 0 && s.hostState.driving, s.client.sent.length);
+  s.presence.write = undefined;
+  written();
+  await driven;
+  await tick();
+  check("and is sent then", s.client.sent.length === 1, s.client.sent.length);
   s.client.sent[0]?.finish();
   await tick();
   s.stop();
@@ -473,6 +585,7 @@ console.log("a model switch Jcode refuses releases the session");
   const s = seat();
   s.client.setModel = async () => { throw new HarnessError("invalid_request", "unknown model gpt-0"); };
   const refused = await s.dispatcher.setModel!("gpt-0", undefined).then(() => "took", (e) => (e instanceof CommandRefused ? e.code : String(e)));
+  await tick(); // The release drives once, with nothing to send.
   check("Jcode's refusal is the switch's refusal, and the session is free again", refused === "failed-precondition" && !s.hostState.driving, { refused, driving: s.hostState.driving });
   s.dm("peer asks after the refusal");
   void s.drive();

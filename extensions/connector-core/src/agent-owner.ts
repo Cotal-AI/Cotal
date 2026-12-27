@@ -325,6 +325,7 @@ export class AgentOwner {
         joinChannel: (channel) => ep().joinChannel(channel),
         leaveChannel: (channel, legacy) => ep().leaveChannel(channel, legacy),
         invokeService: (endpoint, command, args, opts) => ep().invokeService(endpoint, command, args, opts),
+        displayLabels: (command, args) => ep().displayLabels(command, args),
         followServiceGoal: (endpoint, submit, deadlineMs, opts) => ep().followServiceGoal(endpoint, submit, deadlineMs, opts),
         serviceRailCaller: () => ep().serviceRailCaller(),
         tap: (handler, subject) => ep().tap(handler, { subject }),
@@ -348,5 +349,5 @@ const ASYNC_MEMBERS = new Set([
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
   "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel",
   "call.readPluginMentionHistory", "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
-  "call.listEndpoints", "call.describeService",
+  "call.listEndpoints", "call.describeService", "call.displayLabels",
 ]);

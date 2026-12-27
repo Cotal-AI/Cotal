@@ -289,6 +289,7 @@ export interface ManagerOptions {
     scanGoalIndex: () => Promise<import("@cotal-ai/core").GoalIndexEntry[]>;
     /** Fresh host-owned serve-time admin decision for a broker-authenticated caller tuple. */
     authorizeAdmin: (caller: { owner: string; actor: string; lifecycleUid: string }) => Promise<boolean>;
+    authorizeSkills?: (subject: string) => Promise<boolean>;
     /** Fresh host-owned participation decision for one exact personal caller lifecycle. The host
      * verifies the current foreground grant and `run` scope. The manager still proves live exact
      * presence before it issues its finite local lease. */

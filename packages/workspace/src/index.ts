@@ -65,6 +65,7 @@ export * from "./provenance.js";
 export * from "./mesh-registry.js";
 export * from "./cotal-home.js";
 export * from "./mcp-consent.js";
+export * from "./skills-consent.js";
 export * from "./full-access.js";
 export * from "./prepared-spaces.js";
 export * from "./trusted-projects.js";
@@ -141,7 +142,7 @@ export {
 } from "./protected-records.js";
 export { windowsWriterGap, type WindowsAce, type WindowsSecurity } from "./windows-writer-gap.js";
 export { localWriterGapWin32 } from "./windows-writer-check.js";
-export { keepPrivateDir, lookBeforeHardening } from "./private-dir.js";
+export { keepPrivateDir, keepSecretFile, lookBeforeHardening } from "./private-dir.js";
 export * from "./agent-grants.js";
 export * from "./signer-export.js";
 export * from "./credential-actions.js";

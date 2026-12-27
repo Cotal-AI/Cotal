@@ -9,6 +9,7 @@ import { handleRemoteRunCancel, parseRemoteRunCancelRequest, admitRemoteRun, han
 import { authorizeRemoteManagerGoalIndexScan, completeRemoteManagerGoalIndexScan } from "./manager-goal-index.js";
 import { authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
 import { authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";
+import { authorizeRemoteManagerSkills } from "./manager-skills-authorization.js";
 import { remoteManagerSurface } from "./manager-contract.js";
 import { readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
 import type { RunCancelObservations } from "./run-cancel-observation.js";
@@ -48,7 +49,7 @@ export interface ManagerRunDeps {
 
 /** The plane's manager run operations (goal-index scan, admin and participation authorization, run
  *  submit, admit, cancel and revoke, and run-attempt issuance), over the closure's deps. */
-export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPlane, "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "submitManagerRun" | "admitManagerRun" | "cancelManagerRun" | "revokeManagerRun" | "issueManagerRunAttempt"> {
+export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPlane, "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "submitManagerRun" | "admitManagerRun" | "cancelManagerRun" | "revokeManagerRun" | "issueManagerRunAttempt"> {
   const { server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection } = deps;
   return {
     scanManagerGoalIndex: async (holder) => {
@@ -80,6 +81,13 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         space, request, dir: opts.dir, observeManagerGate: observeLegacyManagerGate,
         readLifecycle: (owner, actor) => readLifecycleHeadForOperation(barrierReg, owner, actor),
       });
+    },
+    authorizeManagerSkills: ({ owner, scope, request }) => {
+      refuseIfFenced();
+      return withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, session => authorizeRemoteManagerSkills({
+        managerOwner: owner, managerScope: scope, proofSecret: dataAccount.signingSeed, space, dir: opts.dir,
+        request, observeManagerGate: observeLegacyManagerGate, issued: session.store, sourceIsLive: composedSourceIsLive(session),
+      }));
     },
     submitManagerRun: async ({ request, ...holder }) => {
       refuseIfFenced();

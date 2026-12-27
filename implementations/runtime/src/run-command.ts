@@ -470,7 +470,7 @@ async function drive(
       space: planes.space, endpoint, runId, caller: runDriverCaller(runId), instanceId: who.instanceId,
       epoch, holder: { id: who.id, lifecycleUid: who.lifecycleUid },
       defaultCheckpointTimeout: values.timeout ?? "1h",
-    }, authority, () => readRunAdmission(mediator.jsm, planes.space, endpoint, runId));
+    }, authority, () => readRunAdmission(mediator.jsm, planes.space, endpoint, runId), undefined, undefined, a.mode === "existing");
     const req = {
       space: planes.space,
       endpoint,

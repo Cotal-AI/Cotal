@@ -149,6 +149,8 @@ export {
   findActorUnified,
   grantActor,
   grantManagedActor,
+  narrowAttestedManagedChild,
+  restoreAttestedManagedChannels,
   StoredGrantChanged,
   ledgerAclResolver,
   ledgerActorSourceIsLive,
@@ -165,6 +167,7 @@ export {
   type ActorKind,
   type ActorRow,
 } from "./ledger.js";
+export type { AttestedGrantRestriction } from "./managed-attested-restriction.js";
 export {
   snapshotManagedGrantSubtree,
   commitManagedGrantSubtreeRevoke,

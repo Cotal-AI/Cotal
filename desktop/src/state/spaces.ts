@@ -2,9 +2,9 @@ import { uncertain, unknownToService, type Answer } from "../lib/bridge";
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { accountSpace, catalogRefreshNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameProvider, type AccountSpace, type ComputerAccount } from "../model";
+import { accountSpace, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, reviewedDisconnect, type DisconnectReview } from "../removal";
-import { accountsOf, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
+import { accountsOf, accountsUnread, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
 import { ADD_QUESTION, MOVE_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
 import type { Approvals } from "./approvals";
 import type { Context } from "./context";
@@ -14,7 +14,7 @@ import type { Service } from "./service";
 /** What the person is asked on a space's row before it changes. The yes counts for what the question showed and nothing else. */
 export type SpaceQuestion =
   | { readonly kind: "add"; readonly text: string; readonly lead: string; readonly target: Target }
-  | { readonly kind: "remove"; readonly text: string; readonly lead: string; readonly review: DisconnectReview }
+  | { readonly kind: "remove"; readonly text: string; readonly lead: string; readonly review: DisconnectReview; /** It follows a Cancel that came too late. */ readonly late: boolean }
   | { readonly kind: "move"; readonly text: string; readonly lead: string; readonly custody: NonNullable<SpaceRow["custody"]> };
 
 export interface SpacesState {
@@ -46,12 +46,24 @@ const ADDED_ANYWAY = "It was turned on before Cancel reached it. Turn it off if 
 const UNREADABLE = "Some of your spaces couldn't be read on this computer, so there may be more than these.";
 /** Whether a row has a button for what is wrong with it, which starting it again or looking again isn't. */
 const helps = ({ fix }: SpaceRow): boolean => fix !== undefined && fix.action !== "start" && fix.action !== "check";
+/** The states of an agent host that setup names when it stopped waiting for the host to answer. */
+const HOST_STATES = ["STARTING", "RESTARTING", "STOPPING", "STOPPED", "REFUSED"];
 /** The service said that a cancelled add left nothing on: it wasn't sent yet, or it was taken back. */
 const leftNothingOn = (error: unknown): boolean => error instanceof DaemonRefusal && error.detail?.turnedOn === false;
 export const spaceKey = (space: string): string => `space:${space}`;
 const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idpUrl, sub]);
-/** What the refresh couldn't do. That the saved entries have gaps is said by the list itself. */
-const refreshNotice = (result: Answer): string => { try { return catalogRefreshNotice({ ...result, unreadable: 0 }); } catch (error) { return (error as Error).message; } };
+/** What a refresh of the accounts left open: whose lists it couldn't read, what is said where it failed as a whole, and which names are taken here. */
+interface LeftOpen { readonly whose: readonly string[]; readonly whole?: string; readonly taken: string }
+const NOTHING_OPEN: LeftOpen = { whose: [], taken: "" };
+/** One text for the different ways to write the same web address: scheme and host in lower case, without the default port and the slash at the end,
+ *  and with the service's default path. An address with a user name, a password, a query or a fragment, or one that is not http or https, stays as
+ *  it is written. */
+const plain = (address: string): string => {
+  try {
+    const { protocol, origin, pathname, username, password, search, hash } = new URL(address);
+    return /^https?:$/.test(protocol) && !(username || password || search || hash) ? origin + (pathname.replace(/\/+$/, "") || "/api/auth") : address;
+  } catch { return address; }
+};
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */
 export class Spaces extends Store<SpacesState> {
@@ -61,6 +73,7 @@ export class Spaces extends Store<SpacesState> {
   private followed = 0;
   /** The accounts were asked for their lists, by the window or by the person. */
   private begun = false;
+  private leftOpen = NOTHING_OPEN;
   /** How it stands with the list of each account that is signed in. A sign-out ends the record, so an answer to what was asked before that counts
    *  for nobody. `owed`: nobody has asked since the account's host was last away. `given`: it gave its list the last time. */
   private readonly lists = new Map<string, { owed: boolean; given: boolean }>();
@@ -87,6 +100,12 @@ export class Spaces extends Store<SpacesState> {
 
   private signedIn(): ComputerAccount[] { return accountsOf(this.service.get().status).filter(holdsSignIn); }
 
+  /** The sign-ins of this computer, where the service can say so now. */
+  private signIns(): string[] | undefined {
+    const { phase, status } = this.service.get();
+    return phase === "ready" && !accountsUnread(status) ? this.signedIn().map(({ idpUrl }) => idpUrl!) : undefined;
+  }
+
   private list(account: ComputerAccount): { owed: boolean; given: boolean } {
     const name = nameOf(account), list = this.lists.get(name) ?? { owed: true, given: false };
     this.lists.set(name, list);
@@ -94,6 +113,16 @@ export class Spaces extends Store<SpacesState> {
   }
 
   private owes(account: ComputerAccount): boolean { return !isAway(account) && this.list(account).owed; }
+
+  /** What the page says about the list. That it has gaps is said by the list itself, so what the refresh couldn't do comes first. */
+  private tell(): void {
+    const here = this.signIns();
+    // What it couldn't do for somebody who signed out is over for good.
+    if (here) this.leftOpen = here.length ? { ...this.leftOpen, whose: this.leftOpen.whose.filter(one => !one || here.some(idp => plain(idp) === plain(one))) } : NOTHING_OPEN;
+    const { whose, whole, taken } = this.leftOpen;
+    const notice = [whose.length ? whole ?? unreadNotice(whose) : "", taken].filter(Boolean).join(" ") || (this.get().partial ? UNREADABLE : "");
+    if (notice !== this.get().notice) this.set({ notice });
+  }
 
   /** Whether the accounts have to be asked: for the first time, or because one owes its list. That is one that somebody signed in to in a
    *  terminal, or one whose host was away, which the service says. What runs for an account here goes first. */
@@ -114,7 +143,7 @@ export class Spaces extends Store<SpacesState> {
   /** Read the saved lists, or with `refresh` ask the accounts for them first. A failure is said on the page and changes nothing. */
   async load(refresh: boolean, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    const n = ++this.asked, lists = refresh ? this.signedIn().map(account => Object.assign(this.list(account), { owed: isAway(account) })) : [];
+    const n = ++this.asked, accounts = refresh ? this.signedIn() : [], whose = refresh ? this.signIns() : undefined, lists = accounts.map(account => Object.assign(this.list(account), { owed: isAway(account) }));
     const answered = (given: boolean) => { for (const list of lists) list.given = given; };
     if (refresh) {
       this.begun = true;
@@ -128,6 +157,10 @@ export class Spaces extends Store<SpacesState> {
       if (refresh) this.refreshed = n;
       this.taken = refresh ? ++this.asked : n;
       const read = savedSpaces(result.spaces), partial = Number(result.unreadable) > 0, before = this.get();
+      if (refresh) {
+        answered(everyAccountAnswered(result));
+        this.leftOpen = { whose: unreadLists(result), taken: collisionNotice(result) };
+      }
       this.set({
         loaded: true,
         unread: false,
@@ -135,13 +168,9 @@ export class Spaces extends Store<SpacesState> {
         // A list with gaps takes nothing away that was known before.
         catalog: partial ? [...read, ...before.catalog.filter(({ space }) => !read.some(item => item.space === space))] : read,
         names: { ...before.names, ...Object.fromEntries(read.filter(({ label }) => label.trim()).map(({ space, label }) => [space, label])) },
-        ...(partial ? { notice: UNREADABLE } : before.partial ? { notice: "" } : {}),
       });
+      this.tell();
       this.closeQuestions();
-      // The list says by itself that it has gaps, so what else the refresh has to say comes first.
-      if (!refresh) return;
-      answered(everyAccountAnswered(result));
-      this.set({ notice: refreshNotice(result) || (partial ? UNREADABLE : "") });
     } catch (error) {
       const unseen = uncertain(error);
       if (signal?.aborted && !unseen) throw error;
@@ -151,7 +180,9 @@ export class Spaces extends Store<SpacesState> {
       this.set({ unread: !this.get().loaded });
       if (!refresh) return;
       answered(false);
-      this.set({ notice: unseen ? "Cotal stopped waiting before the refresh ended. The list may be out of date." : error instanceof DaemonRefusal ? "Your spaces couldn't be refreshed. The list may be out of date." : (error as Error).message });
+      this.leftOpen = { whose: whose?.length ? whose : [""], taken: "",
+        whole: `${unseen ? "Cotal stopped waiting before the refresh ended." : "Your spaces couldn't be refreshed."} The list may be out of date.` };
+      this.tell();
       // It may have saved a newer list before it ended.
       if (unseen) await this.load(false);
     } finally { if (refresh) this.set({ asking: this.get().asking - 1 }); }
@@ -181,10 +212,13 @@ export class Spaces extends Store<SpacesState> {
     const { phase, status, reading } = this.service.get();
     if (phase !== "ready" || !status || reading === this.followed) return;
     this.followed = reading;
+    this.tell();
     const signedIn = this.signedIn(), names = signedIn.map(nameOf);
     for (const name of this.lists.keys()) if (!names.includes(name)) this.lists.delete(name);
     for (const account of signedIn) if (isAway(account)) this.list(account).owed = true;
     for (const space of Object.keys(this.get().attempts)) this.settle(space);
+    // That a space didn't connect is over once it has.
+    for (const { space, joined } of spaceRows(status, this.get().catalog)) if (joined && this.app.operations.of(spaceKey(space))?.turns === "on") this.app.operations.dismiss(spaceKey(space));
     this.closeQuestions();
   }
 
@@ -219,7 +253,8 @@ export class Spaces extends Store<SpacesState> {
    *  was sent. A sign-in that wasn't there yet was part of it. */
   private unseen(kind: Attempt["kind"], { space, label, provider }: Pick<SpaceRow, "space" | "label" | "provider">, target: Target, cancelled = false): void {
     this.attempt(space, { kind, label, target: { ...this.target({ space, provider }), ...target }, ...(cancelled ? { cancelled } : {}) });
-    this.settle(space);
+    // The last status is from before a Cancel, so only a newer one says how that ended.
+    if (!cancelled) this.settle(space);
   }
 
   /** Whether the row offers to take the space off this computer now. One that is on its way out finishes by itself, unless nobody saw how
@@ -266,6 +301,7 @@ export class Spaces extends Store<SpacesState> {
     const { space, label } = row, target = this.target(row);
     this.note(space);
     this.question(space);
+    let late = false;
     return this.app.operations.run(spaceKey(space), {
       label: "Connecting…", failure: `${label} didn't connect`, turns: "on", again: error => void (uncertain(error) ? this.check(row) : this.add(row)),
     }, async handle => {
@@ -279,29 +315,39 @@ export class Spaces extends Store<SpacesState> {
         const now = this.now(space);
         if (now?.group === "using" && matches(this.target(now), target)) this.used(space); else this.unseen("add", row, target);
       } catch (error) {
-        if (signal.aborted && !leftNothingOn(error) && (on.sent || uncertain(error))) return await this.cancelled(row, target);
+        if (signal.aborted && !leftNothingOn(error) && (on.sent || uncertain(error))) { late = await this.cancelled(row, target); return; }
         const read = await this.service.read();
-        if (uncertain(error)) this.unseen("add", row, target);
-        else {
-          // It is on here and can't run yet. Its row says why and has the button for that, so nothing says it a second time. A status from before
-          // proves none of that.
+        if (uncertain(error)) {
+          this.unseen("add", row, target);
+          // The service says already that the space is connected.
+          if (read && !this.get().attempts[space]) return;
+        } else {
+          // It is on here, and its row says that it goes on by itself, or why it can't run and has the button for that. So nothing says it a
+          // second time. A status from before proves none of that.
           const now = read ? this.stands(space) : undefined;
-          if (now?.group === "using" && helps(now) && matches(this.target(now), target)) return;
+          if (now?.group === "using" && matches(this.target(now), target)) {
+            if (now.word !== "Needs you" || helps(now)) return;
+            // Setup words this refusal for a terminal. Its others say themselves what is wrong, and the agent host's reason can be an older one.
+            const { reason } = managerOf(this.service.get().status, space) ?? {};
+            if (error instanceof DaemonRefusal && error.code === "LIFECYCLE_BLOCKED" && HOST_STATES.includes(error.native ?? "") && typeof reason === "string" && reason) throw new DaemonRefusal("OPERATION_FAILED", reason);
+          }
         }
         throw error;
       }
-    });
+    }).then(() => late ? this.askRemove(row, false, true) : undefined);
   }
 
   /** Cancel came when the space may have been on its way already, and nobody said that it was taken back. What was sent before it shows
-   *  within seconds. Only the person takes a space off this computer again: by then somebody may have turned it on in the dashboard. */
-  private async cancelled(row: SpaceRow, target: Target): Promise<void> {
+   *  within seconds, and this answers whether the space is on then. Only the person takes a space off this computer again: by then somebody may
+   *  have turned it on in the dashboard. So they are asked. */
+  private async cancelled(row: SpaceRow, target: Target): Promise<boolean> {
     const { space } = row;
     this.unseen("add", row, target, true);
     for (const end = Date.now() + LATE_MS; ;) {
-      const read = await this.service.read();
-      if (!this.get().attempts[space] || this.now(space)?.group === "using") return;
-      if (Date.now() >= end) { if (read && unhosted(this.service.get().status!, space)) this.attempt(space); return; }
+      const read = await this.service.read(), now = read ? this.now(space) : undefined;
+      if (now?.group === "using" && matches(this.target(now), target)) { this.attempt(space); this.note(space); return true; }
+      if (!this.get().attempts[space]) return false;
+      if (Date.now() >= end) { if (read && unhosted(this.service.get().status!, space)) this.attempt(space); return false; }
       await pause(500);
     }
   }
@@ -329,14 +375,14 @@ export class Spaces extends Store<SpacesState> {
   }
 
   /** Turn a space off here. Where agents stop with it, or nobody can say whether any do, the person is asked first. After one whose end
-   *  nobody saw, it looks whether there is still something to turn off, and asks in any case before it is sent once more. */
-  async askRemove(row: Named, failed = false): Promise<void> {
-    const { space, label } = row, again = failed || this.get().attempts[space]?.kind === "remove";
+   *  nobody saw, and after a Cancel that came too late, it looks whether there is still something to turn off, and asks in any case. */
+  async askRemove(row: Named, failed = false, late = false): Promise<void> {
+    const { space, label } = row, again = failed || late || this.get().attempts[space]?.kind === "remove";
     let idle: DisconnectReview | undefined;
-    await this.app.operations.run(spaceKey(space), { label: REMOVAL_QUESTION.checking, failure: `${label} wasn't turned off`, turns: "off", again: () => void this.askRemove(row, failed) }, async ({ signal }) => {
+    await this.app.operations.run(spaceKey(space), { label: REMOVAL_QUESTION.checking, failure: `${label} wasn't turned off`, turns: "off", again: () => void this.askRemove(row, failed, late) }, async ({ signal }) => {
       if (again) { const now = await this.reread(space, signal); if (!now || !this.removable(now)) return; }
       const review = await this.disconnectReview(space, signal);
-      if (!again && review.agents?.length === 0) idle = review; else this.review(row, review);
+      if (!again && review.agents?.length === 0) idle = review; else this.review(row, review, late ? REMOVAL_QUESTION.late(label) : undefined, late);
     });
     if (idle) await this.takeOff(row, idle);
   }
@@ -347,8 +393,8 @@ export class Spaces extends Store<SpacesState> {
     catch (error) { throw unknownToService(error) ? new DaemonRefusal("VERSION_MISMATCH", REMOVAL_QUESTION.older) : error; }
   }
 
-  private review({ space, label }: Named, review: DisconnectReview, lead = REMOVAL_QUESTION.title(label)): void {
-    this.question(space, { kind: "remove", review, lead, text: disconnectAgentsCopy(review) });
+  private review({ space, label }: Named, review: DisconnectReview, lead = REMOVAL_QUESTION.title(label), late = false): void {
+    this.question(space, { kind: "remove", review, late, lead, text: disconnectAgentsCopy(review) });
   }
 
   /** Take a space off this computer, for what the person was shown. With `provider` only while it is still that account's. */
@@ -441,16 +487,18 @@ export class Spaces extends Store<SpacesState> {
       const { state, reason, startupFailure } = await Promise.race([answer, seen()]);
       const status = await this.service.read() ? this.service.get().status : undefined;
       if (runs({ state })) return;
-      // As the service sees it now, without what runs in this window: it was turned off meanwhile or is on its way out, or the row has a button
-      // of its own, as for most of what can be missing. What an earlier status said doesn't hide why it didn't start.
+      // As the service sees it now, without what runs in this window: it was turned off meanwhile or is on its way out, it is connected or goes on
+      // by itself, or the row has a button of its own, as for most of what can be missing. What an earlier status said doesn't hide why it didn't
+      // start.
       const now = status && this.stands(space);
-      if (status && now?.group !== "using" || now && helps(now)) return;
+      if (status && now?.group !== "using" || now && (now.word !== "Needs you" || helps(now))) return;
       throw startupFailure === "sign-in-required" ? new DaemonRefusal("NOT_SIGNED_IN", "This computer is not signed in.") : new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? reason : "");
     });
   }
 
   /** The button on a row, whatever it is for. */
   fix(row: SpaceRow): Promise<void> {
+    const stands = () => { const fix = this.now(row.space)?.fix; return fix?.action === row.fix?.action && fix?.label === row.fix?.label; };
     switch (row.fix?.action) {
       case "recover": return Promise.resolve(this.askMove(row));
       case "start": return this.start(row);
@@ -458,8 +506,8 @@ export class Spaces extends Store<SpacesState> {
       case "remove": return this.askRemove(row);
       case "restart-service": return Promise.resolve(this.app.ask("restart"));
       // The connections belong to the computer and not to one space, and so does what puts them right.
-      case "connectors": return this.fixes.settle("", row.fix.label, "Setting up agent apps…");
-      case "fix": return this.fixes.settle(row.space, row.fix.label, DOING[row.fix.label] ?? "Finishing…");
+      case "connectors": return this.fixes.settle("", row.fix.label, "Setting up agent apps…", stands);
+      case "fix": return this.fixes.settle(row.space, row.fix.label, DOING[row.fix.label] ?? "Finishing…", stands);
       default: return Promise.resolve();
     }
   }

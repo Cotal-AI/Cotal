@@ -341,6 +341,9 @@ export interface AuthProvider extends Extension {
     dir: string;
     request: RemoteManagerAdminAuthorizationRequest;
   }): Promise<RemoteManagerAdminAuthorizationResult>;
+  authorizeRemoteManagerSkills?(opts: { store: SecretStore; dir: string;
+    request: import("./remote-manager-authority.js").RemoteManagerSkillsAuthorizationRequest;
+  }): Promise<import("./remote-manager-authority.js").RemoteManagerSkillsAuthorizationResult>;
   /** Fresh host decision for one exact active native personal caller lifecycle. */
   authorizeRemoteManagerParticipation?(opts: {
     store: SecretStore;
