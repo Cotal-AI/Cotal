@@ -54,7 +54,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 117;
+const EXPECTED_CELLS = 119;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -568,6 +568,11 @@ async function run(kind: Kind): Promise<void> {
   dataKv.reserve.create = create;
   cell("where that cannot be written, nothing is shared", unheld !== "ok" && await index.readAttachment(sharePlace(bare.ref), bare.digest) === undefined && await refusal(verbs.share(scope)(ctx(ann, bare))) === "ok", unheld);
 
+  // A value that the daemon did not write, where the possession of an upload with the hold's name would be.
+  const odd = await put(ann, randomBytes(54)); await share(ann, op(odd, ben));
+  const oddHold = (await sweepKv.reserve.scan(digestPrincipalFilter(odd))).find((e) => isShareHold(e.key))!.key;
+  await possessions.put(oddHold, "not a row");
+
   // ---- a first sweep that comes late, and one that cannot read ----
   const late = await cutHere(), scan = sweepKv.attach.scan.bind(sweepKv.attach);
   sweepKv.attach.scan = (filter, opts) => filter === digestSharesFilter(late.unused) ? Promise.reject(new Error("the scan broke off")) : scan(filter, opts);
@@ -575,6 +580,8 @@ async function run(kind: Kind): Promise<void> {
   sweepKv.attach.scan = scan;
   await sweep(2 * ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
   cell("the hold goes with the sweep once the share has lapsed (control: it was there)", backHolds.length === 1 && (await holdsOf(back)).length === 0, await holdsOf(back));
+  cell("and is never judged as an upload, also when a value the daemon did not write has its name",
+    (await holdsOf(odd)).length === 0 && !events.some((e) => e.includes(oddHold.slice(oddHold.lastIndexOf(".") + 1))), events.filter((e) => e.includes(odd)));
   cell("a first sweep four weeks late, which also removes what the attachments and shares left, reports the same; one that cannot read them reports nothing and leaves it to the next",
     broke.endsWith("the scan broke off") && reported(late) === ONLY_THE_UNUSED, { broke, reported: reported(late) });
 

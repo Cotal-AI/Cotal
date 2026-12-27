@@ -175,6 +175,14 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const attachments = lapsed.length === 0 ? undefined : await attachmentsByDigest(deps.kv.attach);
   const unsettled = new Set<string>();
   for (const e of lapsed) {
+    if (isShareHold(e.key)) {
+      // No upload stands behind it, so there is nothing to judge. It is written once, so nobody else changes it.
+      try {
+        await deps.kv.reserve.delete(e.key, { guard: () => deps.fence("the delete of a share's hold"), previousSeq: e.revision });
+        report.reservationsDeleted++;
+      } catch (err) { if (!isCasLoss(err)) throw err; }
+      continue;
+    }
     const k = splitPrincipalKey(e.key);
     if (k === undefined) continue;
     let reached = false;
