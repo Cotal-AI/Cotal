@@ -20,7 +20,7 @@ import {
 import type { MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
-import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
+import { channelAccessNotice, outsideChannelAccess, PostRefused } from "./channel-access.js";
 
 /** Client-side floor for a spawn action's submit + follow. The manager acceptance carries the exact
  *  connector-selected readiness budget, and core extends the follow through that budget plus
@@ -414,8 +414,8 @@ export class AgentSupervision {
         def.announce,
       );
     } catch (e) {
-      // WHY the outcome is classified rather than flattened to a string: only a denial ON THE
-      // PUBLISH proves the message did not go out. A chat publish rides JetStream request/PubAck,
+      // WHY the outcome is classified rather than flattened to a string: only a refusal before the
+      // post, or a denial ON THE PUBLISH, proves the message did not go out. A chat publish rides JetStream request/PubAck,
       // so a timeout, a reconnect — or a permission denial on the PubAck INBOX SUBSCRIPTION — all
       // leave the stream possibly holding the message while we never saw the ack. Reporting any of
       // those as "it did not go out, post it yourself" is how a caller posts the announcement a
@@ -429,7 +429,7 @@ export class AgentSupervision {
       return {
         ...reply,
         announceError: (e as Error)?.message ?? String(e),
-        announceOutcome: isPublishPermissionDenied(e) ? "denied" : "unknown",
+        announceOutcome: e instanceof PostRefused || isPublishPermissionDenied(e) ? "denied" : "unknown",
       };
     }
     return reply;

@@ -651,7 +651,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // outcome is how they post it twice.
           if (reply.announceError && reply.announceOutcome === "denied")
             return ok(
-              `Persona \`${name}\` saved — but the announcement to #${announce} was REFUSED and did not go out: ${reply.announceError}. ` +
+              `Persona \`${name}\` saved — but the announcement to #${announce} was REFUSED and did not go out: ${reply.announceError.replace(/\.$/, "")}. ` +
                 `The persona is on disk; do not re-run this call. Check your \`allowPublish\` for #${announce}, then post it yourself if you still want to. ${spawnHint}`,
             );
           if (reply.announceError)
