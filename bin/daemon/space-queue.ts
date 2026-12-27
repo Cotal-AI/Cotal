@@ -16,7 +16,7 @@ export class SpaceQueue {
   };
 
   /** A start that doesn't count now never counts again, also when its space is on again just as before. Every turn ends with this, also one that
-   *  failed. An account that is gone from this computer takes no turn, so that ends with it too. */
+   *  failed. So does taking a space off this computer, which can be on again before its turn ends, and an account that is gone, which takes none. */
   forget(): void { for (const [space, start] of this.listed) if (!start.counts()) this.listed.delete(space); }
 
   /** Whether a start is under way. */

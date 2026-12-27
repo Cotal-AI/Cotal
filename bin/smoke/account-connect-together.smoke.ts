@@ -312,6 +312,25 @@ try {
     for (const start of starts.slice(9)) start.end("answering");
     await spaces.settled();
     ok("a list that failed halfway ended every start of the spaces it didn't have");
+
+    const all = ["returns", "first", "second"];
+    let revision = 50;
+    for (const [space, turn, changed] of [["one-turn", true, false], ["no-turn", false, false], ["one-turn-changed", true, true], ["no-turn-changed", false, true]] as const) {
+      const count = starts.length, offAndOn = () => { spaces.localRemoval(space); spaces.localAddition(space, account.ownerKey); };
+      all.push(space);
+      await apply(spaces, ++revision, ...all);
+      await begun(count + 1);
+      if (turn) await spaces.serial(async () => { offAndOn(); }); else offAndOn();
+      if (changed) changes.set(space, ++revision);
+      await apply(spaces, revision, ...all);
+      await begun(count + 2);
+      starts[count]!.end("stopped");
+      await pause(200);
+      assert.deepEqual([says(space), lines.length], [undefined, 2], space);
+      starts[count + 1]!.end("answering");
+      await spaces.settled();
+    }
+    ok("a space that is taken off and put back at one go gets a new start at once, and the one from before says nothing");
   }
 
   real = createHostedManagers(home);

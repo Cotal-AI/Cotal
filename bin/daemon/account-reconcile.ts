@@ -471,10 +471,12 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   const localRemoval = (space: string, owner?: string) => {
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? [])].filter(item => item !== space)));
     const state = saved.spaces[space];
-    if (state) { removedHere(state); persist(); }
+    if (state) { removedHere(state); queue.forget(); persist(); }
     // Why it didn't connect is over with it, and so is what turned it on.
     refusals.delete(space); switches.switched(space);
   };
+  /** The start from before the removal is forgotten by then. Whatever else puts a space back has to see to that too: at the end of the turn that
+   *  took it away, or right then where no turn did. */
   const localAddition = (space: string, owner?: string) => {
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? []), space]));
     clearCompletedLocalWithdrawal(home, space);
