@@ -28,7 +28,7 @@ import {
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
 } from "./host-support.js";
-import { formatUnheld, heldBySession, noteGiven, promptable, steerable, unserved } from "./held-messages.js";
+import { formatUnheld, heldBySession, noteGiven, promptable, steerable, uncheckedReturn, unserved } from "./held-messages.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { releaseSession, startRun, turnRuns, watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
@@ -213,9 +213,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     }
     await deps.beforeTurn?.();
     // When the session's history cannot be read nothing is sent, so it is read before anything is taken.
-    // A role request is shown only once its take is recorded (SPEC §8.1). This turn carries every
-    // unreserved automatic message, so it takes every held one here, before the session checks
-    // below, which then cover these awaits too.
+    // A role request is shown only once its take is recorded (SPEC §8.1). This turn takes the held
+    // ones it may carry here, before the session checks below, which then cover these awaits too.
     // The kickoff carries no message, so it reads nothing.
     const held = hostState.pendingKickoff === undefined ? await heldBySession(hostState, agent) : new Set<string>();
     if (held && hostState.pendingKickoff === undefined) await agent.takeChosen("automatic", (preview) => promptable(hostState, preview, held));
@@ -244,8 +243,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       const injection = formatUnheld(inbox, held);
       if (!injection && !turnPeek && !mentionWake) {
         hostState.driving = false;
-        // A command queued while this drive held the session found it busy and waits for this.
-        if (agent.queuedCommands > 0) void drive();
+        // A command queued while this drive held the session found it busy and waits for this. So does a message
+        // that came back after the look into the history: the next drive looks for it.
+        if (agent.queuedCommands > 0 || uncheckedReturn(hostState, agent.peekInbox("automatic"), held)) void drive();
         return;
       }
       if (injection) {

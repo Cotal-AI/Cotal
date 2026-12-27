@@ -33,6 +33,11 @@ export function promptable(hostState: Pick<HostTurnState, "givenKeys" | "reserve
   return items.filter((item) => !hostState.reservedIds.has(item.recvKey) && (held.has(item.recvKey) || !given(hostState, item)));
 }
 
+/** Whether one of them came back after {@link heldBySession} looked, so that {@link promptable} left it out. */
+export function uncheckedReturn(hostState: Pick<HostTurnState, "givenKeys" | "reservedIds">, items: readonly InboxItem[], held: ReadonlySet<string>): boolean {
+  return items.some((item) => !hostState.reservedIds.has(item.recvKey) && !held.has(item.recvKey) && given(hostState, item));
+}
+
 /** A turn ends without a commit: note the messages the session was given in it. They stay owed, and the session may
  *  hold them, so no path sends one again before {@link heldBySession} has looked. Call it before the turn's ledger
  *  and reservations are cleared. */

@@ -757,6 +757,30 @@ console.log("a message the session holds is not repeated after a failed turn");
 }
 {
   const s = seat();
+  s.dm("the only one");
+  void s.drive();
+  await tick();
+  s.client.sent[0]!.fail("internal", "provider refused");
+  await tick();
+  // It is away while the next prompt is prepared, and comes back before that prompt would leave.
+  const away = s.items().splice(0, 1);
+  let taken!: () => void;
+  s.takes.wait = new Promise<void>((resolve) => { taken = resolve; });
+  void s.drive();
+  await tick();
+  s.items().push(...away);
+  taken();
+  await tick();
+  const next = s.client.sent[1]?.content ?? "";
+  check("a message that comes back alone does not wait in an idle seat", s.client.sent.length === 2 && s.client.historyReads === 1
+    && next.includes("The message it was about") && !next.includes("the only one"), { reads: s.client.historyReads, sent: s.client.sent.length, driving: s.hostState.driving });
+  s.client.sent[1]?.finish();
+  await tick();
+  check("and is acknowledged by the turn that goes on with it", s.waiting().length === 0 && !s.hostState.driving, s.waiting());
+  s.stop();
+}
+{
+  const s = seat();
   s.client.unread = new HarnessError("timeout", "no reply to get_history");
   s.dm("came without an id", "");
   void s.drive();
