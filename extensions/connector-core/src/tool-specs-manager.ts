@@ -563,7 +563,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       name: "cotal_persona",
       title: "Cotal: define a persona",
       description:
-        "Save a persona that cotal_spawn can start by name. Most jobs need a persona written for them. For one job, pass persona to cotal_spawn instead, and save one here only when it is worth reusing. Reuse one from cotal_personas only when it really fits, such as a general reviewer. Every persona you save stays in the user's workspace after the helper stops. " +
+        "Save a persona that cotal_spawn can start by name. For one job, pass persona to cotal_spawn instead, and save one here only when it is worth reusing. Reuse one from cotal_personas only when it really fits, such as a general reviewer. Every persona you save stays in the user's workspace after the helper stops. " +
         (canInvoke
           ? "No cotal_* tool removes one: remove one you own with cotal_invoke, endpoint `manager`, command `remove-persona`, args `{ name }`; the operator removes any with `cotal persona remove <name>`. "
           : "The operator can remove a saved persona with `cotal persona remove <name>`. ") +
