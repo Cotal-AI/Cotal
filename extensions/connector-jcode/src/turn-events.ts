@@ -12,6 +12,10 @@ export function releaseSession(client: JcodeClient | undefined, hostState: Pick<
   if (!hostState.reconnecting && hostState.client === client) hostState.turnActive = false;
 }
 
+/** Whether a turn runs that can take a message. While the host only prepares its next prompt none does, and that prompt
+ *  carries every waiting message: one handed over beside it would reach the session twice. */
+export const turnRuns = (hostState: Pick<HostTurnState, "hostRun" | "turnActive">): boolean => hostState.hostRun || hostState.turnActive;
+
 /** Send a prompt as the host's run. Its turn_done frees the session, and from then on the events alone say whether Jcode is
  *  busy: it may begin a turn of its own while the host still closes this one. */
 export function startRun(client: JcodeClient, hostState: HostTurnState, text: string, options: RunOptions): Promise<TurnResult> {

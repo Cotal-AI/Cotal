@@ -28,8 +28,9 @@ import {
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
 } from "./host-support.js";
+import { formatUnheld, heldAfterFailure } from "./held-messages.js";
 import { createBridgeRecovery } from "./host-recovery.js";
-import { releaseSession, startRun, watchTurnEvents } from "./turn-events.js";
+import { releaseSession, startRun, turnRuns, watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
@@ -214,11 +215,13 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // below, which then cover this await too.
     if (hostState.pendingKickoff === undefined)
       await agent.takeChosen("automatic", (preview) => preview.filter((item) => !hostState.reservedIds.has(item.recvKey)));
+    const held = await heldAfterFailure(hostState, agent);
     if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId) {
       hostState.driving = false;
       writeJcodeDiagnostic("[cotal-jcode] deferred turn after steering: native session unavailable\n");
       return;
     }
+    if (!held) return endHostTurn(hostState.client);
     closeTurnBoundary();
     // Kickoff excludes the automatic inbox. Preserve that deferred work even when ordinary
     // dnd traffic contributes nothing to pendingWake(). Pull-only traffic stays excluded.
@@ -234,10 +237,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     else {
       // Excludes reserved keys for the same reason the steer and fallback readers do: an item whose
       // handover is in flight is already being delivered, and selecting it here delivers it twice.
-      // This reader was the one that still selected them, which is how the reproduced duplicate got
-      // its second copy even though every other reader was correct.
       const inbox = agent.peekInbox("automatic").filter((item) => !hostState.reservedIds.has(item.recvKey));
-      const injection = formatInjection(inbox);
+      const injection = formatUnheld(inbox, held);
       if (!injection && !turnPeek && !mentionWake) {
         hostState.driving = false;
         // A command queued while this drive held the session found it busy and waits for this.
@@ -496,7 +497,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    *  stays buffered for the next turn. Exact-id accounting makes the accepted set independent of
    *  physical inbox order, and the containing turn's clean completion remains the only commit. */
   const steerPending = async (): Promise<void> => {
-    if (agent.quiesced || hostState.steering || !sessionBusy() || !hostState.client || !hostState.sessionId) return;
+    if (agent.quiesced || hostState.steering || !turnRuns(hostState) || !hostState.client || !hostState.sessionId) return;
     hostState.steering = true;
     try {
       for (;;) {
@@ -588,7 +589,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     reconnecting: hostState.reconnecting,
     initialized: hostState.initialized,
     hasSession: Boolean(hostState.client) && Boolean(hostState.sessionId),
-    sessionBusy: sessionBusy(),
+    sessionBusy: turnRuns(hostState),
     steering: hostState.steering,
     softInterruptFailed: hostState.softInterruptFailed,
     unserved: unservedAutomatic().length,
