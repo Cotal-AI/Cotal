@@ -255,7 +255,7 @@ class BridgeClient:
             if cb:
                 cb(frame)
         elif t in ("interrupt", "usage", "commands", "model", "model_choices", "native", "native_act",
-                   "fork_source", "session_command", "busy_mode", "skills_apply", "skills_list", "sleep_check") or (os.name == "nt" and t == "shutdown"):
+                   "fork_source", "session_command", "busy_mode", "skills_apply", "skills_list", "sleep_check", "room") or (os.name == "nt" and t == "shutdown"):
             cb = self._on_request
             if cb:
                 cb(frame)
@@ -300,11 +300,6 @@ class BridgeClient:
         """Tell the sidecar delivery ``recv_key`` was not taken into a turn: it stays unacked, and
         the sidecar offers it again later while the messages behind it keep flowing."""
         self._send({"t": "deferred", "recvKey": recv_key})
-
-    def waiting(self, recv_key: str) -> None:
-        """Tell the sidecar delivery ``recv_key`` waits in the adapter for its chat: it stays unacked until
-        ``delivered`` follows, and the messages behind it keep flowing."""
-        self._send({"t": "waiting", "recvKey": recv_key})
 
     def turn_taken(self, turn_id: str, error: Optional[str] = None) -> None:
         """Tell the sidecar whether the gateway took turn ``turn_id``."""

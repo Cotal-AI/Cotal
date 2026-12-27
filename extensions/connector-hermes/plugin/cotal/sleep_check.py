@@ -47,7 +47,7 @@ def gateway_idle(adapter: Any) -> dict:
         return refuse("this Hermes gateway does not expose its chat queues and platforms")
     if any(other is not adapter for other in platforms.values()):
         return refuse("the Hermes gateway has another platform that can start turns")
-    if adapter._busy or active or running or pending or adapter._waiting or adapter._session_control.locked():
+    if adapter._busy or active or running or pending or adapter._session_control.locked():
         return refuse("a Hermes chat has a turn running or a message waiting")
     reason = _cron_refusal(Path(os.environ["HERMES_HOME"])) or _background_refusal()
     return refuse(reason) if reason else {"idle": True}

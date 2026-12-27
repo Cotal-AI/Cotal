@@ -6,9 +6,9 @@ during a turn interrupts that turn.
 
 Invoked by `full-queue.smoke.ts`. Only the upstream `gateway` package is stubbed, because it is not
 installed in CI. The probe prints each message a turn starts with, each one that interrupts a turn and
-each one the stand-in drops, and ends the running turn of the chat named on a line of its input. The
-line `!` breaks the connection to the bridge, and `stop` before a chat stops its turn: as in Hermes, the
-message in the slot then starts, and the chat counts as free although that turn runs.
+each one the stand-in drops, and ends the running turn of the chat named on a line of its input. With `!`
+before the chat it breaks the connection to the bridge first. With `stop` it stops the turn: as in Hermes,
+the message in the slot then starts, and the chat counts as free although that turn runs.
 """
 from __future__ import annotations
 
@@ -131,12 +131,13 @@ async def main() -> None:
     say(question=replies.issue(dict(chat_id="channel:eng", chat_name="#eng", chat_type="group", user_id="eve", user_name="eve")))
     loop = asyncio.get_running_loop()
     while line := await loop.run_in_executor(None, sys.stdin.readline):
-        if line.strip() == "!":
+        *how, chat = line.split()
+        if how == ["stop"]:
+            adapter.stop(chat)
+            continue
+        if how == ["!"]:
             adapter._client._sock.shutdown(socket.SHUT_RDWR)
-        elif line.startswith("stop "):
-            adapter.stop(line.split()[1])
-        else:
-            adapter.turns[line.strip()].set()
+        adapter.turns[chat].set()
 
 
 asyncio.run(main())

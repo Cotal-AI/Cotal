@@ -1,8 +1,8 @@
 /**
  * More messages for a busy Hermes agent than its gateway keeps. Hermes keeps 32 for each chat and drops
  * the next one without an error, and after four turns in a row it writes the message it is about to run
- * over the one behind it. The connector gives it one message to wait and keeps the later ones: none is
- * lost, each chat keeps its order, and a busy chat holds no other chat back.
+ * over the one behind it. The connector gives it one message to wait and leaves the later ones in the
+ * agent's inbox: none is lost, each chat keeps its order, and a busy chat holds no other chat back.
  *
  * It runs the real bridge server, and in the probe (full-queue.probe.py) the real bridge client and
  * adapter over a stand-in for the gateway's queue, with room for three.
@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import type { AgentConfig, InboxItem, MeshAgent } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { startBridgeServer } from "../src/bridge.js";
+import { chatRoom } from "../src/chat-room.js";
 import { bridgeKey } from "./bridge-open.js";
 
 if (process.platform === "win32") skipSuite("the Hermes connector is Unix-only");
@@ -30,14 +31,18 @@ const dir = mkdtempSync(join(tmpdir(), "hermes-full-queue-")), socketPath = join
 
 /** The agent's inbox as the bridge uses it. */
 const inbox: InboxItem[] = [];
-const acked: string[] = [];
+const acked: string[] = [], taken: string[] = [];
 const wakes: (() => void)[] = [];
 const agent = {
   inboxPreview: () => [...inbox],
-  takeChosen: async (_scope: string, choose: (preview: InboxItem[]) => InboxItem[]) => choose([...inbox]),
+  takeChosen: async (_scope: string, choose: (preview: InboxItem[]) => InboxItem[]) => {
+    const chosen = choose([...inbox]);
+    taken.push(...chosen.map((i) => i.recvKey));
+    return chosen;
+  },
   drainInboxDeliveries(keys: string[]) {
     acked.push(...keys);
-    for (const key of keys) inbox.splice(inbox.findIndex((i) => i.recvKey === key), 1);
+    inbox.splice(0, inbox.length, ...inbox.filter((i) => !keys.includes(i.recvKey)));
   },
   answersQuestion: (i: InboxItem) => i.contextId !== undefined,
   on: (event: string, wake: () => void) => { if (event === "incoming") wakes.push(wake); },
@@ -85,7 +90,7 @@ try {
   await settled();
   check("the gateway gets the turn it works on and the next message", same(acked, ["r-ada-1", "r-ada-2"]), acked);
   check("the later ones stay in the agent's inbox, not acknowledged", same(inbox.map((i) => i.text), numbered("ada", 8).slice(2)), inbox.map((i) => i.text));
-  check("and the agent does not count as idle", !bridge.idle());
+  check("nor taken, so their sender can still withdraw one", same(taken, acked), taken);
 
   arrive("bob", "bob-1");
   check("another peer's message is handed over at once", await until(() => turns("dm:bob").length === 1), seen);
@@ -121,11 +126,15 @@ try {
 
   for (const text of numbered("cy", 5)) arrive("cy", text);
   await until(() => inbox.length === 3);
-  gateway.stdin.write("!\n");
   await settled();
-  for (let n = 1; n < 5; n++) await endTurn("dm:cy");
+  // The first turn ends while the connection is down.
+  gateway.stdin.write("! dm:cy\n");
+  await until(() => turns("dm:cy").length === 2);
   await settled();
-  check("a connection that breaks and comes back repeats none and loses none", same(turns("dm:cy"), numbered("cy", 5)) && inbox.length === 0, { turns: turns("dm:cy"), left: inbox.length });
+  check("a connection that breaks and comes back hands over nothing early", same(turns("dm:cy"), numbered("cy", 2)) && inbox.length === 3, { turns: turns("dm:cy"), left: inbox.length });
+  for (let n = 2; n < 5; n++) await endTurn("dm:cy");
+  await settled();
+  check("it repeats none and loses none", same(turns("dm:cy"), numbered("cy", 5)) && inbox.length === 0, { turns: turns("dm:cy"), left: inbox.length });
 
   for (const text of numbered("dan", 5)) arrive("dan", text);
   await until(() => inbox.length === 3);
@@ -135,6 +144,17 @@ try {
   check("a new gateway gets the messages that waited", await until(() => turns("dm:dan").includes("dan-3"), 15_000), turns("dm:dan"));
   for (let n = 1; n < 3; n++) await endTurn("dm:dan");
   check("all of them, in order", same(turns("dm:dan"), ["dan-1", "dan-3", "dan-4", "dan-5"]) && inbox.length === 0, { turns: turns("dm:dan"), left: inbox.length });
+
+  // A turn that ends between two questions about its chat.
+  const says = { chat: "dm:gus", turn: true, next: true };
+  let looks = 0;
+  const room = chatRoom(async () => ({ ...says }), () => { looks++; });
+  check("a message finds no room behind the one that waits", !(await room.has("gus-3", {})) && !room.open("gus-3") && room.open("gus-4"));
+  Object.assign(says, { turn: false, next: false });
+  check("nor does a later one before it, when the turn has ended meanwhile", !(await room.has("gus-4", {})) && !room.open("gus-4"));
+  check("at the next look the older one goes first", await until(() => looks === 1) && room.open("gus-3") && await room.has("gus-3", {}));
+  says.turn = true;
+  check("and the later one waits for its turn", !(await room.has("gus-4", {})));
 } finally {
   gateway.kill("SIGKILL");
   await bridge.close();
