@@ -78,6 +78,7 @@ export interface McpRowView {
 const fail = (code: EpErrorCode, reason: McpChangeReason, outcome: McpFailure["outcome"] = "not-executed"): McpFailure => ({ ok: false, code, outcome, reason });
 const RUN_OPS = new Set<string>(["create", "enable"]);
 const STUCK = "An earlier change did not return; restart the agent to change servers again";
+const SLEEPING = "The agent is about to sleep; change servers after it wakes";
 
 /** Whether `evidence` proves a change of this persistence and effect. */
 export function proves(evidence: McpEvidence, persistence: McpPersistence): boolean {
@@ -101,6 +102,7 @@ export class McpLane {
   private sealed: () => boolean = () => false;
   private attached = 0;
   private busy = false;
+  private asleep: () => boolean = () => false;
   private stuck = false;
   private runtime: NativeRuntime | undefined;
 
@@ -114,15 +116,23 @@ export class McpLane {
   }
 
   /** `sealed`: whether the connection authenticates the owner and its live hop is protected now. It is
-   *  read on every request, so a reconnect to an unprotected server stops serving. */
-  attach(dispatcher: McpDispatcher | undefined, sealed: () => boolean): () => void {
+   *  read on every request, so a reconnect to an unprotected server stops serving. While `asleep`
+   *  answers true, no change is taken: the agent agreed to sleep. */
+  attach(dispatcher: McpDispatcher | undefined, sealed: () => boolean, asleep: () => boolean = () => false): () => void {
     this.attached++;
     this.dispatcher = dispatcher;
     this.sealed = sealed;
+    this.asleep = asleep;
     let done = false;
     return () => {
       if (!done) { done = true; this.attached--; }
     };
+  }
+
+  /** A change is with the harness and has not settled. One whose call did not return in time has
+   *  settled as unknown, and only a restart helps then. */
+  get changing(): boolean {
+    return this.busy && !this.stuck;
   }
 
   /** Whether this runtime serves MCP changes now. */
@@ -142,12 +152,12 @@ export class McpLane {
     return { runtime: this.runtime ?? { id: "unbound", startedAt: 0 }, key, state: r.state, ...(r.evidence ? { evidence: r.evidence } : {}) };
   }
 
-  /** The cells as offered now, with the consent and a stuck lock applied, and their revision. */
+  /** The cells as offered now, with the consent and a stuck or sleep lock applied, and their revision. */
   private view(): { consent: McpConsent; templates: McpTemplate[]; changes: McpChangeCell[]; revision: string } {
     const consent = this.consent();
     const cells = this.dispatcher!.cells();
     const lock = (a: McpAvailability, runs: boolean): McpAvailability =>
-      this.stuck ? { locked: STUCK } : runs && consent !== "allowed" ? { locked: MCP_CONSENT_OFF } : a;
+      this.stuck ? { locked: STUCK } : runs && consent !== "allowed" ? { locked: MCP_CONSENT_OFF } : a === "enabled" && this.asleep() ? { locked: SLEEPING } : a;
     const templates = cells.templates.map((t) => ({ ...t, availability: lock(t.availability, true) }));
     const changes = cells.changes.map((c) => ({ ...c, availability: lock(c.availability, c.op === "enable") }));
     const revision = createHmac("sha256", this.salt).update(canonicalJson({ consent, templates, changes })).digest("base64url").slice(0, 32);
@@ -189,6 +199,7 @@ export class McpLane {
 
   /** Every refusal before the hand-over, in the SPEC's order. None binds the key. */
   private admit(input: McpChangeInput, budget: NativeBudget): McpFailure | undefined {
+    if (this.asleep()) return fail("unavailable", "stopping");
     if (this.records.size >= AGENT_MCP_RECORDS_MAX) return fail("resource-exhausted", "records");
     const v = this.view();
     if (input.templates !== v.revision) return fail("failed-precondition", "stale");
@@ -256,7 +267,7 @@ export class McpLane {
     const fence = (o?: { runs?: boolean }): void => {
       if (abandoned) throw new McpRefused("busy");
       if ((RUN_OPS.has(input.op) || o?.runs === true) && this.consent() !== "allowed") throw new McpRefused("consent");
-      if (this.attached === 0) throw new McpRefused("stopping");
+      if (this.attached === 0 || this.asleep()) throw new McpRefused("stopping");
       if (this.remaining(budget) < NATIVE_REPLY_RESERVE_MS) throw new McpRefused("busy");
       if (!written) {
         written = true;

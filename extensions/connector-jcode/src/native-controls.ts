@@ -30,7 +30,7 @@ import type { HostTurnState } from "./host-turns.js";
 import { noteMcpSessionServers, readJcodeMcpPage, recordMcpReadyEvents } from "./native-mcp.js";
 
 type Client = Pick<JcodeClient, "listSessions" | "getHistory" | "renameSession" | "supports" | "request"> & { on?: JcodeClient["on"]; instanceHome?: string };
-type Host = Pick<HostTurnState, "sessionId" | "turnActive" | "driving" | "reconnecting" | "nativeWatch" | "historyPoints" | "jcodeHome" | "cotalMcpTools"> & {
+type Host = Pick<HostTurnState, "sessionId" | "turnActive" | "driving" | "isQuiesced" | "reconnecting" | "nativeWatch" | "historyPoints" | "jcodeHome" | "cotalMcpTools"> & {
   client?: Client;
   instance?: { readonly jcodeHome?: string };
 };
@@ -163,6 +163,7 @@ async function runSessionRename(opts: {
   idle: () => void;
 }): Promise<NativeActResult> {
   const { request, settle, host, ready, owned, idOf, notify, setPending, idle } = opts;
+  if (host.isQuiesced?.()) throw new NativeRefused("this agent is about to sleep");
   const { client, sessionId } = ready();
   if (request.resourceId !== idOf("session", sessionId)) throw new NativeRefused("not the running session");
   if (titleFault(request.args.title)) throw new NativeRefused("not a title", "bad-request");

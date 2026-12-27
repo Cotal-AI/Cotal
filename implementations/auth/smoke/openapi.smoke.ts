@@ -90,6 +90,16 @@ rejects(managerResult, { ...keeperResult, credentials: {} });
 rejects(managerResult, { ...keeperResult, credentials: { presenceKeeper, serve: presenceKeeper } });
 rejects(managerResult, { ...keeperResult, credentials: { presenceKeeper: { jwt: 'signed' } } });
 
+const retained = { v: 1, kind: 'manager-retained-agent-validation', actor: 'caller' };
+for (const includeRootExpiresAt of [undefined, false, true])
+  conforms(managerRequest, JSON.parse(JSON.stringify({ idpToken: 'proof', request: { ...retained, includeRootExpiresAt } })));
+rejects(managerRequest, { idpToken: 'proof', request: { ...retained, includeRootExpiresAt: 'true' } });
+rejects(managerRequest, { idpToken: 'proof', request: { ...keepPresence, includeRootExpiresAt: true } });
+const retainedResult = { v: 1, kind: retained.kind, requestId: 'validation-request', authority: {} };
+conforms(managerResult, retainedResult);
+conforms(managerResult, { ...retainedResult, authority: { rootExpiresAt: 1_800_000_000_000 } });
+rejects(managerResult, { ...retainedResult, authority: { rootExpiresAt: 1.5 } });
+
 const coverage = new Set<string>();
 const success = new Set<string>();
 async function request(base: string, path: string, method: string, status: number, body?: unknown,

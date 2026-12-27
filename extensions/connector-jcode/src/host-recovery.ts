@@ -2,7 +2,7 @@
  * Bridge recovery for a jcode host session: one clean replacement of a lost Harness connection
  * over the same private session. createHostTurns creates it once over the shared `hostState`.
  */
-import { type JcodeClient } from "@1jehuang/jcode-sdk";
+import { HarnessError, type JcodeClient } from "@1jehuang/jcode-sdk";
 import { type InboxItem } from "@cotal-ai/connector-core";
 import { connectSteerClient } from "./steer-replies.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
@@ -15,6 +15,24 @@ export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_R
   unservedAutomatic: () => InboxItem[];
   watchClient: (connected: JcodeClient) => void;
 };
+
+/** Attach the saved session on a replacement connection before the recovery deadline. */
+async function attachWithin(replacement: JcodeClient, sessionId: string, deadline: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const attached = await Promise.race([
+      replacement.attachSession(sessionId),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("jcode connector: recovery attach exceeded its bounded window")), Math.max(1, deadline - Date.now()));
+      }),
+    ]);
+    if (attached.session_id !== sessionId)
+      throw new HarnessError("invalid_request", "the replacement Harness attached a different Jcode session");
+    return attached;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /** Create the bridge recovery of one host session over its shared state. */
 export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecoveryDeps) {
@@ -38,6 +56,12 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
    */
   const recoverBridge = async (lost: JcodeClient, preserveInstance = false): Promise<void> => {
     if (hostState.stopping || lost !== hostState.client || hostState.reconnecting) return;
+    if (agent.quiesced) {
+      // The Manager may already be stopping this tree. Do not start a replacement under its latch.
+      writeJcodeDiagnostic(endingLine("private Harness connection closed while quiesced"));
+      await shutdown(1);
+      return;
+    }
     if (hostState.bridgeRecoveryUsed) {
       if (preserveInstance) {
         hostState.queuedTurnTierStopped = true;
@@ -96,19 +120,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           replacement = preserveInstance
             ? await connectSteerClient(hostState.instance!.socketPath, Math.max(1, deadline - Date.now()))
             : await launchPrivateJcode(deadline);
-          const attachRemaining = Math.max(1, deadline - Date.now());
-          let attachDeadline: ReturnType<typeof setTimeout> | undefined;
-          let attached: Awaited<ReturnType<JcodeClient["attachSession"]>>;
-          try {
-            attached = await Promise.race([
-              replacement.attachSession(hostState.sessionId),
-              new Promise<never>((_, reject) => {
-                attachDeadline = setTimeout(() => reject(new Error("jcode connector: recovery attach exceeded its bounded window")), attachRemaining);
-              }),
-            ]);
-          } finally {
-            if (attachDeadline !== undefined) clearTimeout(attachDeadline);
-          }
+          const attached = await attachWithin(replacement, hostState.sessionId, deadline);
           hostState.client = replacement;
           // A new connection cannot deliver an event for a request made on the old one, so whatever
           // lapsed sends were still outstanding there can no longer emit into this session's
@@ -142,6 +154,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
             `[cotal-jcode] private Harness replacement not ready yet; retrying inside its one recovery window: ${(error as Error).message}\n`,
           );
           await sleep(Math.min(BRIDGE_RECOVERY_RETRY_MS, remaining));
+          if (hostState.stopping) return;
         }
       }
     } catch (error) {

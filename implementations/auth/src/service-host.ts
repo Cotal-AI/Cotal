@@ -813,7 +813,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const host = platformControl?.host;
     // The human route's retained-validation composition, for the platform holder.
     const validateRetainedForHolder = async (holder: Extract<ManagerAuthorityHolder, { holder: "platform" }>, request: RemoteRetainedAgentValidationRequest) =>
-      settleRetainedAgentValidation({ store: secrets, dir, space, readLifecycleHead: plane.readRetainedLifecycleHead, log },
+      settleRetainedAgentValidation({ store: secrets, dir, space, readLifecycleHead: plane.readRetainedLifecycleHead, readRootExpiry: plane.readRetainedRootExpiresAt, log },
         await plane.validateRetainedAgent({ ...holder, request }), holder.owner);
     const refuseUnlessReady = () => {
       if (state !== "ready" || closePromise !== undefined)

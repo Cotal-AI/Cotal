@@ -70,6 +70,7 @@ if (process.argv.includes("--resume")) {
   // mandatory readiness request is running, rather than leaving an operator at a blank terminal.
   log({
     ev: "tui",
+    pid: process.pid,
     argv: process.argv.slice(2),
     companionAutostart: process.env.JCODE_COMPANION_AUTOSTART ?? null,
     jcodeHome: process.env.JCODE_HOME ?? null,
@@ -77,6 +78,8 @@ if (process.argv.includes("--resume")) {
   });
   process.on("SIGTERM", () => process.exit(0));
   setInterval(() => {}, 1_000);
+  const quitFile = process.env.FAKE_JCODE_TUI_QUIT_FILE;
+  if (quitFile) setInterval(() => { if (existsSync(quitFile)) process.exit(0); }, 50).unref();
   if (process.env.FAKE_JCODE_TUI_RESPAWN === "1") {
     // From Jcode 0.99.1 a TUI that loses its server starts a detached new one on the seat's socket.
     // Watch the API socket; when an established connection closes, start the stand-in server.
@@ -217,7 +220,7 @@ const saveSession = (session) => {
   if (sessionStatePath) writeFileSync(sessionStatePath, JSON.stringify(session));
 };
 
-// Real jcode writes the new session to JCODE_HOME/sessions/session_<id>.json. It ACCEPTS
+// Real jcode writes the new session to JCODE_HOME/sessions/<session-id>.json. It ACCEPTS
 // create_session even when that directory is unwritable and fails afterwards, during the first
 // turn, with `SESSION_PERSISTENCE ... error=Permission denied` and then a closed session. The
 // failure is recorded here and raised at that later point, because a fixture that fails at the
@@ -230,7 +233,7 @@ const persistSession = (sessionId, workingDir) => {
   try {
     mkdirSync(dir, { recursive: true });
     writeFileSync(
-      join(dir, `session_${sessionId}.json`),
+      join(dir, `${sessionId}.json`),
       JSON.stringify({ session_id: sessionId, working_dir: workingDir }),
     );
     return true;
@@ -484,6 +487,10 @@ const server = createServer((socket) => {
           break;
         }
         case "attach_session":
+          if (process.env.FAKE_JCODE_ATTACH_RELEASE_FILE && !existsSync(process.env.FAKE_JCODE_ATTACH_RELEASE_FILE)) {
+            reply({ ev: "error", code: "unavailable", message: "synthetic recovery attach gate" });
+            break;
+          }
           if (
             process.env.FAKE_JCODE_REFUSE_ATTACH_CODE &&
             (!process.env.FAKE_JCODE_REFUSE_ATTACH_AFTER_FILE || existsSync(process.env.FAKE_JCODE_REFUSE_ATTACH_AFTER_FILE))
@@ -504,9 +511,10 @@ const server = createServer((socket) => {
           }
           attachedExisting = frame.session_id;
           sessionWorkingDir = frame.working_dir ?? storedSession()?.working_dir;
+          if (process.env.FAKE_JCODE_SESSION_FILES === "1") persistSession(frame.session_id, sessionWorkingDir);
           saveSession({ session_id: frame.session_id, working_dir: sessionWorkingDir, transcript_bytes: 1 });
           writeJournal(frame.session_id);
-          reply({ ev: "attached", session: { session_id: frame.session_id, working_dir: sessionWorkingDir, status: process.env.FAKE_JCODE_REATTACH_BUSY === "1" && turnBusy ? "working" : "idle" } });
+          reply({ ev: "attached", session: { session_id: process.env.FAKE_JCODE_ATTACH_AS ?? frame.session_id, working_dir: sessionWorkingDir, status: process.env.FAKE_JCODE_REATTACH_BUSY === "1" && turnBusy ? "working" : "idle" } });
           emitMcpReady(event, frame.session_id);
           break;
         case "create_session":

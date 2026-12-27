@@ -330,7 +330,7 @@ function skipsSeed(name: string, sub: string | undefined, argv: readonly string[
   if (name === "team" && (sub === "deploy" || sub === "remove")) return true; // existing native manager/channel operations never install local connectors
   // `backup restore` is excluded: it starts the restored stack and resumes its seats through `up
   // --restore`, so it reconciles connectors under the same rules as that startup. Other modes stay offline.
-  if (name === "reset" || name === "down" || name === "doctor" || name === "feedback" || (name === "backup" && sub !== "restore") || name === "mint" || (name === "manager" && sub !== "start" && sub !== "restart") || name === "channel" || name === "stop" || name === "attach" || name === "input" || name === "auth" || name === "endpoint" || name === "service-endpoint" || name === "service" || name === "daemon") return true; // native maintenance and channel policy never install connector packages
+  if (name === "reset" || name === "down" || name === "doctor" || name === "feedback" || (name === "backup" && sub !== "restore") || name === "mint" || (name === "manager" && sub !== "start" && sub !== "restart") || name === "channel" || name === "stop" || name === "sleep" || name === "wake" || name === "attach" || name === "input" || name === "auth" || name === "endpoint" || name === "service-endpoint" || name === "service" || name === "daemon") return true; // native maintenance and channel policy never install connector packages
   if (name === "chat") return true; // a live session on the mesh; it neither installs, launches nor loads a connector
   if (name === "send") return true; // one message to the mesh; it neither installs, launches nor loads a connector
   if (name === "join") return true; // a terminal presence on the mesh; it never launches or attaches a harness
@@ -411,7 +411,7 @@ function isArgError(e: unknown): boolean {
 
 /** The managed verbs whose unpinned manager selection is asked on a terminal: each is refused
  *  before any effect when several of your managers are live. */
-const PICKS_MANAGER: ReadonlySet<string> = new Set(["spawn", "ps", "stop", "attach", "input", "models", "persona", "status"]);
+const PICKS_MANAGER: ReadonlySet<string> = new Set(["spawn", "ps", "stop", "sleep", "wake", "attach", "input", "models", "persona", "status"]);
 
 /** Whether `e` refused the unpinned manager selection of a command in {@link PICKS_MANAGER} and
  *  this terminal then picked a manager, which `parsed` now pins with `--on`. A script, `--json`,

@@ -18,6 +18,7 @@ interface TurnDesk extends Pick<BridgeServer, "submitTurn" | "ask"> {
   connectionClosed(sock: Socket): void;
   /** Turns not yet answered by the gateway. */
   pending(): number;
+  pendingRequests(): number;
 }
 
 /** `adapter` returns the subscribed adapter connection, if any; `onIdle` runs after a turn settles. */
@@ -91,6 +92,48 @@ export function createTurnDesk(
     },
     pending() {
       return turns.size;
+    },
+    pendingRequests: () => requests.size,
+  };
+}
+
+export function bridgeSleep(adapter: () => Socket | undefined, state: () => {
+  busy?: number; awaitingId?: string; desk: TurnDesk; pendingOutbound: number;
+}, resume: () => void) {
+  let held = false;
+  let confirmed = false;
+  const connected = () => {
+    const socket = adapter();
+    return socket !== undefined && !socket.destroyed;
+  };
+  const sleepRefusal = () => {
+    if (!connected()) return "the Hermes bridge is not connected";
+    const { busy, awaitingId, desk, pendingOutbound } = state();
+    if (busy === undefined) return "the Hermes bridge has not reported its turn state";
+    if (busy !== 0) return "a Hermes chat has a turn running or waiting";
+    if (awaitingId || desk.pending()) return "Hermes has a message waiting";
+    if (desk.pendingRequests()) return "a Hermes gateway request is in flight";
+    if (pendingOutbound) return "a Hermes reply or tool call is in flight";
+    return undefined;
+  };
+  return {
+    get held() { return held; },
+    get confirmed() { return confirmed; },
+    bridge: {
+      connected,
+      sleepRefusal,
+      async checkSleep() {
+        const to = adapter();
+        held = true;
+        const result = await state().desk.ask("sleep_check", undefined, AbortSignal.timeout(2_000));
+        if (to !== adapter()) return "the Hermes bridge changed during the sleep check";
+        if (result.idle === true) {
+          confirmed = held;
+          return undefined;
+        }
+        return typeof result.reason === "string" && result.reason ? result.reason : "Hermes did not confirm the gateway is idle";
+      },
+      releaseSleep() { held = confirmed = false; resume(); },
     },
   };
 }

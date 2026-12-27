@@ -96,8 +96,9 @@ syncBuiltinESMExports();
 `);
 writeFileSync(tokenFile, "fixture-actor-secret", { mode: 0o600 });
 mkdirSync(join(root, "home"));
+process.env.COTAL_HOME = join(root, "home", ".cotal");
 const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: join(root, "home"), USERPROFILE: join(root, "home"),
-  COTAL_HOME: join(root, "home", ".cotal"), COTAL_NO_PROMPT: "1", COTAL_SKIP_CONNECTOR_SEED: "1", NODE_EXTRA_CA_CERTS: cert, ...smokeTelemetryOff };
+  COTAL_HOME: process.env.COTAL_HOME, COTAL_NO_PROMPT: "1", COTAL_SKIP_CONNECTOR_SEED: "1", NODE_EXTRA_CA_CERTS: cert, ...smokeTelemetryOff };
 
 async function run(args: string[], lookup = held): Promise<{ code: number | null; out: string; err: string }> {
   const child = spawn(process.execPath, ["--import", "tsx", "--import", pathToFileURL(lookup).href, ...args], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });

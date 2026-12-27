@@ -130,7 +130,7 @@ export async function locateSeat(
   client: ControlClient,
   v: ConnectFlags,
   name: string,
-  opts: { onRefusal?: "exit" | "throw"; freshRelay?: boolean } = {},
+  opts: { onRefusal?: "exit" | "throw"; freshRelay?: boolean; includeAsleep?: boolean } = {},
 ): Promise<SeatLocation> {
   // User control authority selects one manager; it does not grant the registry reads needed
   // to scatter. Carry that selection into the targeted command's fresh credential.
@@ -154,12 +154,17 @@ export async function locateSeat(
       }
     }
     const loc = locateSeatIn(instances, name);
+    if (loc.kind === "pin" && opts.includeAsleep) {
+      const rows = instances.find((instance) => instance.instanceId === loc.instanceId)!.data as { name: string; id: string; lifecycleUid: string }[];
+      const row = rows.find((agent) => agent.name === name)!;
+      return { ...loc, expectedSeat: { name: row.name, id: row.id, lifecycleUid: row.lifecycleUid } };
+    }
     return loc.kind === "several" || loc.kind === "absent" || loc.kind === "unknown" ? { ...loc, ...(space !== undefined ? { space } : {}), managers } : loc;
   }
   if (probe.auth.managerInstanceId !== undefined) return { kind: "pin", instanceId: probe.auth.managerInstanceId };
   if (probe.auth.bearer) return { kind: "unpinned" };
   const roster = await client.roster({ space: probe.space, server: probe.server });
-  try { return { kind: "pin", ...presenceSeat(roster, name, { freshRelay: opts.freshRelay, space: probe.space }) }; }
+  try { return { kind: "pin", ...presenceSeat(roster, name, { freshRelay: opts.freshRelay, includeAsleep: opts.includeAsleep, space: probe.space }) }; }
   catch (error) {
     if (!isCommandFailure(error)) throw error;
     if (error.code === "TARGET_UNAVAILABLE") {

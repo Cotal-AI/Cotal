@@ -43,9 +43,9 @@ try {
     }
     check("failed seed: the retries prepare no space and leave the failed cursor untouched",
       !existsSync(join(HOST_ENV.COTAL_HOME!, "prepared")) && readFileSync(cursor, "utf8") === failedCursor);
-    for (const args of [["attach", "missing"], ["attach", "missing"], ["stop", "missing"], ["input", "missing", "hello"]]) {
+    for (const args of [["attach", "missing"], ["attach", "missing"], ["stop", "missing"], ["sleep", "missing"], ["wake", "missing"], ["input", "missing", "hello"]]) {
       const control = cotal(cfg, args, noNpm);
-      const expectedExit = args[0] === "input" || args[0] === "stop" ? 2 : 1;
+      const expectedExit = args[0] === "attach" ? 1 : 2;
       check(`${args[0]} after failed seed: reaches target resolution without connector repair`,
         control.status === expectedExit && /no space is registered or prepared here/.test(control.stderr) && !/connector seed|Reconciling built-in/.test(control.stderr),
         { status: control.status, stderr: control.stderr });
