@@ -1702,7 +1702,7 @@ Manager keeps its agent processes and mesh connection. An adopted Manager on an 
 to the installed version once it has hosted nothing for 60 seconds, as on Linux and Windows. Stop, Remove and sign-out can also reach the
 owned Manager while the daemon is down. Sign-out applies only to Managers for the selected account.
 
-On Windows it is a scheduled task. Installation waits up to 60 seconds for Task Scheduler to
+On Windows it is a scheduled task. Installation waits up to 30 seconds for Task Scheduler to
 confirm that the task name is unused. It writes the task definition to `service-task.xml` in the
 daemon's state directory and registers it with `schtasks /Create /XML`, then runs it. The stock CLI
 task starts the packaged `daemon-native.js` entry, which marks the native launch before loading
@@ -1745,9 +1745,10 @@ an installation record, `status` and `start` direct you to `cotal daemon install
 quote a path with spaces for PowerShell and Command Prompt. If a path needs PowerShell quoting,
 the remedy names PowerShell.
 Install refuses before preparing a task if its launch entry is missing or is not a file.
-Task lookup asks the Task Scheduler interface for Cotal's own task, so it neither loads the
-ScheduledTasks module nor reads the other tasks on the computer. It imports Microsoft.PowerShell.Utility
-by name, avoiding automatic module discovery.
+A short helper process of Cotal's own asks Task Scheduler for Cotal's task, so a lookup starts no
+PowerShell and doesn't read the other tasks on the computer. Only the answer that there is no such
+task counts as absent. A lookup that fails or takes too long refuses. The task of each space's agent
+host is looked up the same way. That one is turned off before it is deleted, so nothing can start in it.
 The Windows ownership observer loads only the read-only task and recorded-source checks in its
 worker. It reads the current SID, source digest, registered action and principal afresh on each
 observation. It does not load CLI commands or Manager startup code, and its 65-second observation
