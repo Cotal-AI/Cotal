@@ -833,8 +833,8 @@ test('the frame allowlist is built from the files the packages ship', async () =
   const { readdirSync } = await import('node:fs');
   const shipped = dir => readdirSync(new URL(dir, import.meta.url)).filter(name => name.endsWith('.js')).sort();
   assert.deepEqual([...seatFrameFiles.core].sort(), shipped('../packages/core/dist/'));
-  for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node'])
-    assert.deepEqual([...seatFrameFiles[pkg]].sort(), shipped(`../packages/core/node_modules/@nats-io/${pkg}/lib/`), pkg);
+  for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node']) for (const lib of ['lib', 'lib/esm'])
+    assert.deepEqual([...seatFrameFiles[pkg]].sort(), shipped(`../packages/core/node_modules/@nats-io/${pkg}/${lib}/`), `${pkg} ${lib}`);
 });
 
 test('the seat records its caller frame by running the grade module\'s own reader', async () => {
@@ -854,6 +854,13 @@ test('the seat records the frame from its own stack, without the path or the mes
     `    at async Presence.writePresence (file://${core}endpoint-presence.js:444:5)`,
   ].join('\n');
   assert.deepEqual(seatCrashFrame(stack), { pkg: 'nats-core', file: 'request.js', line: 115 });
+  // What core imports is each package's ES module.
+  const { readFileSync } = await import('node:fs');
+  for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node']) {
+    const manifest = new URL(`../packages/core/node_modules/@nats-io/${pkg}/package.json`, import.meta.url);
+    const entry = new URL(JSON.parse(readFileSync(manifest, 'utf8')).exports['.'].import.default, manifest);
+    assert.deepEqual(seatCrashFrame(`E\n    at x (${entry}:3:1)`), { pkg, file: 'mod.js', line: 3 });
+  }
   assert.deepEqual(seatCrashFrame(`E\n    at x (file://${core}endpoint-presence.js:444:5)`), { pkg: 'core', file: 'endpoint-presence.js', line: 444 });
   assert.equal(seatCrashFrame('E\n    at /tmp/seat.mjs:1:1'), null);
   assert.equal(seatCrashFrame(undefined), null);

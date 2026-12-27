@@ -214,9 +214,9 @@ export const seatFrameFiles = {
 };
 
 // Where each package's files sit in a stack: core's dist under packages/core/dist or @cotal-ai/core/dist, and an @nats-io
-// package under node_modules/@nats-io/<name>/lib, by any link or store path.
+// package under node_modules/@nats-io/<name>/lib, or lib/esm where it was imported, by any link or store path.
 const framePlaces = [['core', /[\\/](?:packages[\\/]core|@cotal-ai[\\/]core)[\\/]dist[\\/]([^\\/:]+\.js):(\d+):\d+\)?$/],
-  ...['nats-core', 'jetstream', 'kv', 'transport-node'].map(pkg => [pkg, new RegExp(`[\\\\/]@nats-io[\\\\/]${pkg}[\\\\/]lib[\\\\/]([^\\\\/:]+\\.js):(\\d+):\\d+\\)?$`)])];
+  ...['nats-core', 'jetstream', 'kv', 'transport-node'].map(pkg => [pkg, new RegExp(`[\\\\/]@nats-io[\\\\/]${pkg}[\\\\/]lib[\\\\/](?:esm[\\\\/])?([^\\\\/:]+\\.js):(\\d+):\\d+\\)?$`)])];
 
 /**
  * The first stack frame inside core or an @nats-io package, as { pkg, file, line }, or null. The message line is never read.
