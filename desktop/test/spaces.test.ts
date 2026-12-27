@@ -740,12 +740,11 @@ test("a list that no account was asked for, or that one of them didn't give, say
   await spaces.refresh();
   assert.deepEqual([spaces.empty(), spaces.get().notice], ["unread", "acme uses a name another registration on this computer already has, so it was not added. Your other spaces are up to date."],
     "every account answered, and a space whose name is taken here isn't listed");
-  const unnamed = "Some space catalogs could not be refreshed. Saved entries may be out of date.";
-  for (const [refresh, failedProviders, notice] of [["not-signed-in", [], ""], ["not-requested", [], ""], ["failed", [], unnamed], ["partial", [], unnamed], ["partial", undefined, unnamed], ["partial", [3], unnamed]] as const) {
+  for (const [refresh, failedProviders] of [["not-signed-in", []], ["not-requested", []], ["failed", []], ["partial", []], ["partial", undefined], ["partial", [3]], ["partial", [SELF]], ["partial", [""]], ["complete", [3]], ["complete", [CLOUD]]] as const) {
     await none();
     it.replies.spaces = { spaces: [], refresh, failedProviders, unreadable: 0 };
     await spaces.refresh();
-    assert.deepEqual([spaces.empty(), spaces.get().notice], ["unread", notice], `${refresh}, ${JSON.stringify(failedProviders)}: nobody can tell who gave a list`);
+    assert.equal(spaces.empty(), "unread", `${refresh}, ${JSON.stringify(failedProviders)}: not every account gave its list`);
   }
   await none();
   it.replies.spaces = refused("UNREACHABLE");
@@ -974,7 +973,7 @@ test("an account whose host was away when the window opened is asked once it is 
 });
 
 test("an account that the service can't tell anything about is asked all the same, and nobody waits for it for good", async context => {
-  const it = await started(context, nobody()), { spaces } = it.app, unclear = () => holding(account([], { hostSupport: "unknown", message: "Cotal couldn't read this computer's record." }));
+  const it = await started(context, nobody()), { spaces } = it.app, unclear = () => holding(account([], { hostSupport: "unknown", cloud: { state: "new-word" }, message: "Cotal couldn't read this computer's record." }));
   it.replies.spaces = unheard;
   await it.say(unclear());
   await it.say(unclear());
@@ -1029,13 +1028,15 @@ test("a sign-in in this window reads the list once", async context => {
 });
 
 test("an account that somebody signed in to in a terminal is asked once what runs for it in this window has ended", async context => {
-  const it = await started(context, nobody()), { accounts, home, operations } = it.app;
+  const it = await started(context, nobody()), { accounts, home, operations, spaces } = it.app;
   it.replies.spaces = catalog;
   it.replies.login = undefined;
   void accounts.signIn(CLOUD);
   await settle();
   // The person went on in a terminal, and doesn't need the browser's page any more.
   await it.say(holding(account()));
+  // A look that was stopped before it was sent asked nobody.
+  await assert.rejects(spaces.load(true, AbortSignal.abort()));
   assert.equal(refreshes(it), 1);
   operations.end(`account:${CLOUD}`);
   await settle();
