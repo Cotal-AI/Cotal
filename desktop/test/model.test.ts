@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameAddress, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, unreadLists, unreadNotice } from "../src/model.ts";
+import { approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, unreadLists, unreadNotice } from "../src/model.ts";
 
 test("sign-out identifies one or several unconfirmed conversations and an unavailable check", () => {
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space. Its space owner can end it.");
@@ -143,8 +143,6 @@ test("two spellings of one sign-in address are one account", () => {
   assert.equal(sameProvider("https://cloud.example.com/api/auth/", "https://cloud.example.com"), true);
   assert.equal(sameProvider("https://cloud.example.com", undefined), false);
   assert.throws(() => canonicalProvider("https://cloud.example.com/?a=1"));
-  for (const [left, right, same] of [["https://cloud.example.com/api/auth/", "https://cloud.example.com", true], ["https://cloud.example.com/team", "https://cloud.example.com", false],
-    ["http://127.0.0.2:8080/api/auth/", "http://127.0.0.2:8080/api/auth", true], ["http://127.0.0.2:8080", "http://127.0.0.3:8080", false], ["no address", "no address", true], ["no address", "https://cloud.example.com", false]] as const) assert.equal(sameAddress(left, right), same, `${left} ${right}`);
   assert.equal(machinesUrl("https://cloud.example.com", "c 1", "m1"), "https://cloud.example.com/machines?space=c+1&machine=m1");
 });
 

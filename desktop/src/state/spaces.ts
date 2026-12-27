@@ -2,7 +2,7 @@ import { uncertain, unknownToService, type Answer } from "../lib/bridge";
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { accountSpace, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameAddress, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
+import { accountSpace, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, reviewedDisconnect, type DisconnectReview } from "../removal";
 import { accountsOf, accountsUnread, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
 import { ADD_QUESTION, MOVE_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
@@ -55,6 +55,7 @@ const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idp
 /** What a refresh of the accounts left open: whose lists it couldn't read, what is said where it failed as a whole, and which names are taken here. */
 interface LeftOpen { readonly whose: readonly string[]; readonly whole?: string; readonly taken: string }
 const NOTHING_OPEN: LeftOpen = { whose: [], taken: "" };
+const bare = (address: string): string => address.replace(/\/+$/, "");
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */
 export class Spaces extends Store<SpacesState> {
@@ -109,7 +110,7 @@ export class Spaces extends Store<SpacesState> {
   private tell(): void {
     const here = this.signIns();
     // What it couldn't do for somebody who signed out is over for good.
-    if (here) this.leftOpen = here.length ? { ...this.leftOpen, whose: this.leftOpen.whose.filter(one => !one || here.some(idp => sameAddress(idp, one))) } : NOTHING_OPEN;
+    if (here) this.leftOpen = here.length ? { ...this.leftOpen, whose: this.leftOpen.whose.filter(one => !one || here.some(idp => sameProvider(idp, one) || bare(idp) === bare(one))) } : NOTHING_OPEN;
     const { whose, whole, taken } = this.leftOpen;
     const notice = [whose.length ? whole ?? unreadNotice(whose) : "", taken].filter(Boolean).join(" ") || (this.get().partial ? UNREADABLE : "");
     if (notice !== this.get().notice) this.set({ notice });
