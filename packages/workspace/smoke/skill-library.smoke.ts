@@ -29,7 +29,7 @@ try {
   assert.equal(pinPackage(parsePackageReference("example")).package.checksum, v2.checksum);
   assert.equal(pinPackage(parsePackageReference("example@^1.0.0/write-copy")).package.checksum, v1.checksum);
   assert.throws(() => pinPackage(parsePackageReference("absent")), /no package called absent/);
-  assert.throws(() => pinPackage(parsePackageReference("example@3.0.0")), /not 3\.0\.0/);
+  assert.throws(() => pinPackage(parsePackageReference("example@3.0.0")), /not 3\.0\.0; leave the version out to use the newest one$/);
   for (const ref of ["../escape", "example@bogus", "example@01.2.3", "example/too/much"]) assert.throws(() => parsePackageReference(ref));
   const folder = join(root, "exported");
   assert.deepEqual(exportPackage({ package: "example", version: "1.0.0" }, folder), v1);

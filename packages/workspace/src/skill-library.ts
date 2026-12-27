@@ -213,6 +213,8 @@ export interface PackageReference {
   /** An exact version or a range such as `^1.0.0`. Absent means the newest one in the library. */
   version?: string;
   skill?: string;
+  /** The Operating Model that asks for this package, when no person wrote the version. */
+  neededBy?: string;
 }
 
 /** Parse `name`, `name@version` and either with `/skill`. */
@@ -223,19 +225,22 @@ export function parsePackageReference(reference: string): PackageReference {
 }
 
 /** Find the one package a reference means, put a copy in the store and pin it. */
-export function pinPackage({ package: name, version }: PackageReference): { pin: PackagePin; package: SkillPackage } {
-  const { root, package: expected } = resolvePackage({ package: name, version });
+export function pinPackage(reference: PackageReference): { pin: PackagePin; package: SkillPackage } {
+  const { root, package: expected } = resolvePackage(reference);
   const { package: found, files } = readLocalPackage(root);
-  if (found.checksum !== expected.checksum) throw new Error(`the package ${name}@${expected.version} changed while it was read`);
+  if (found.checksum !== expected.checksum) throw new Error(`the package ${expected.name}@${expected.version} changed while it was read`);
   return { pin: storePackage(files, found), package: found };
 }
 
 /** Resolve a reference without copying a package into the store. */
-export function resolvePackage({ package: name, version }: PackageReference): LocalPackage {
+export function resolvePackage({ package: name, version, neededBy }: PackageReference): LocalPackage {
   const named = libraryPackages().filter((item) => item.package.name === name);
   if (!named.length) throw new Error(`no package called ${name} is in the library; \`cotal library\` lists the ones that are`);
   const best = semver.maxSatisfying(named.map((item) => item.package.version), version ?? "*", { includePrerelease: version === undefined });
-  if (best === null) throw new Error(`the library has ${name} in ${named.map((item) => item.package.version).join(", ")}, not ${version}`);
+  if (best === null) {
+    const held = named.map((item) => item.package.version).join(", ");
+    throw new Error(neededBy ? `${neededBy} needs ${name} ${version}, and the library has ${held}` : `the library has ${name} in ${held}, not ${version}; leave the version out to use the newest one`);
+  }
   const candidates = named.filter((item) => item.package.version === best);
   if (new Set(candidates.map((item) => item.package.checksum)).size > 1) throw new Error(`two different packages are both called ${name}@${best}: ${candidates.map((item) => item.root).join(" and ")}`);
   return candidates[0]!;

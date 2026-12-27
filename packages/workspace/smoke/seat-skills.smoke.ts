@@ -40,6 +40,11 @@ try {
   assert.deepEqual(model("^1.0.0", ["two"]).add, [{ ...pinned("used", "1.2.0"), only: ["one", "two"] }]);
   assert.deepEqual(model("^1.0.0").add, [pinned("used", "1.2.0")]);
   assert.throws(() => model("^2.0.0", ["two"]), /model@1\.0\.0 needs used \^2\.0\.0, and the agent has 1\.2\.0/);
+  // When the library has no such version either, the refusal names the Operating Model: nobody wrote a version to leave out.
+  const uses = [{ package: "general-skills", version: "^99.0.0" }];
+  assert.throws(() => operatingModelChange({ use: "model", role: "writer" }, { ...readSeatSelection(live.dir!)!, skills: [] },
+    (reference) => reference.package === "model" ? { pin: pinned("model", "1.0.0"), package: { operatingModel: { uses } } as unknown as SkillPackage } : pinPackage(reference)),
+  /^Error: model@1\.0\.0 needs general-skills \^99\.0\.0, and the library has [0-9.]+$/);
   const result = changeSeatSkills(live.dir!, live.view.revision, { remove: [{ package: "general-skills" }] });
   assert(result.ok);
   assert.deepEqual(snapshot(sibling.dir!), untouched);
