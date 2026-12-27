@@ -833,10 +833,10 @@ reset and no manual pin deletion.
 
 Multi-space auth, callout, and delivery hosts now admit four lane opens at a time. While the
 remaining spaces wait for admission, a ready line can include `queued <s>, <s>`. The first ready
-line does not prove that the whole manifest is serving, so read per-space health. Each batch reads
-the manifest again, so a queued space that leaves the manifest never starts. The 30-second opening
-deadline starts at admission. An open that is still running after that deadline keeps its slot
-until it settles. No credentials, manifests, or timeout settings need to change.
+line does not prove that the whole manifest is serving, so read per-space health. An open that
+settles gives its slot to the next queued space at once. Every admission reads the manifest again,
+so a queued space that leaves the manifest never starts. The 30-second opening deadline starts at
+admission. An open that is still running after that deadline keeps its slot until it settles. No credentials, manifests, or timeout settings need to change.
 
 ## The pre-1.0 upgrade contract
 
