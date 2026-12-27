@@ -364,12 +364,23 @@ try {
     assert(!("pending" in await ask("without", "session-without", TEAM)));
     assert.deepEqual(savedFor("session-without")[0]!.remote.material.grant.scope, []);
   });
-  await check("a later selection that is neither the saved request nor the approval needs its own approval, also when only `artifacts-read` differs", async () => {
-    const wide: Selection = { ...TEAM, capabilities: ["run", "spawn"] }, narrow: Selection = { ...TEAM, capabilities: ["spawn"] };
+  const wide: Selection = { ...TEAM, capabilities: ["run", "spawn"] }, narrow: Selection = { ...TEAM, capabilities: ["spawn"] };
+  await check("a later connect that names no selection resumes an approval in version 2 with exactly the approved grant", async () => {
     assert("pending" in await ask("other", "session-other", wide));
-    const first = posts.at(-1)!.requestId;
-    approve(first, { ...TEAM, v: 2, capabilities: ["artifacts-read", "spawn"] });
+    approve(posts.at(-1)!.requestId, { ...TEAM, v: 2, capabilities: ["artifacts-read", "spawn"] });
     assert(!("pending" in await ask("other", "session-other", wide)));
+    const sent = posts.length, issued = structuredClone(savedFor("session-other")[0]!.remote.material.grant);
+    assert.deepEqual([issued.scope, issued.allowSubscribe], [["artifacts-read", "spawn"], ["team"]]);
+    for (const suggest of [false, true]) {
+      const again = await ask("other", "session-other", undefined, suggest);
+      assert(!("pending" in again));
+      assert.equal(again.env.COTAL_CAPABILITIES, "artifacts-read,spawn");
+      assert.deepEqual(savedFor("session-other").map((r) => r.remote.material.grant), [issued]);
+    }
+    assert.equal(posts.length, sent, "nothing was asked again");
+  });
+  await check("a later selection that is neither the saved request nor the approval needs its own approval, also when only `artifacts-read` differs", async () => {
+    const first = savedFor("session-other")[0]!.requestId;
     const later = await ask("other", "session-other", narrow);
     assert("pending" in later && later.pending.requestId !== first, "it did not resume an approval that also opens files");
     assert.deepEqual(posts.at(-1)!.selection, narrow);
@@ -516,7 +527,7 @@ try {
     assert.equal(checked, 2);
   });
   suggestions = "v1";
-  assert.equal(assertions, 40);
+  assert.equal(assertions, 43);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));
