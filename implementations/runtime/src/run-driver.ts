@@ -70,7 +70,7 @@ import {
   type RunOptions,
 } from "@cotal-ai/lang";
 import { runOnHostedEngine } from "./engine-host.js";
-import { RunJournalStore, RunJournalUnavailable, replayOwnJournal } from "./journal-store.js";
+import { isJournalReadClose, isJournalReadTimeout, RunJournalStore, RunJournalUnavailable, replayOwnJournal, ResumeJournalReadInterrupted } from "./journal-store.js";
 import type { SeatEnd } from "./mesh-handler-support.js";
 import { releasableSeats } from "./run-scope-authority.js";
 
@@ -189,7 +189,12 @@ class RunRecordMalformed extends Error {
  * including on diagnostic paths.
  */
 async function noRecordToResume(js: JetStreamClient, jsm: JetStreamManager, req: DriveRequest): Promise<Error> {
-  const replay = await replayOwnJournal(js, jsm, req.space, req.runId, req.lease.takeoverId);
+  const replay = await replayOwnJournal(js, jsm, req.space, req.runId, req.lease.takeoverId).catch((error: unknown) => {
+    if (isJournalReadTimeout(error) || req.diagnosticCloseSignal?.aborted && isJournalReadClose(error))
+      return new ResumeJournalReadInterrupted(req.runId, "diagnostic", error);
+    throw error;
+  });
+  if (replay instanceof ResumeJournalReadInterrupted) return replay;
   const journalled = replay.records.length !== 0;
   if (!journalled) return new RunNotResumable(req.runId, wfjSubject(req.space, req.runId));
   return new Error(
@@ -334,6 +339,9 @@ export interface DriveRequest {
   readonly cancellation?: RootCancellationSource;
   /** Shared host observation for classifying a revoked channel effect before root signalling. */
   readonly cancellationObserved?: () => string | undefined;
+  /** Observes the broker acknowledgment of this attempt's journal activation. */
+  readonly onJournalActivated?: () => void;
+  readonly diagnosticCloseSignal?: AbortSignal;
   /**
    * Repair external state bound to the PREVIOUS holder, once this driver holds the run and before
    * the program is resumed.
@@ -639,6 +647,7 @@ async function drive(
     throw e;
   }
 
+  req.onJournalActivated?.();
   const resumed = appender.steps() as readonly JournalEntry[];
   // THE TAIL ANCHOR FOLLOWS EVERY APPEND once the run is noted `running`, so a record appended
   // since this activation is covered before the program acts on it. Unset until then: the spec
@@ -649,28 +658,8 @@ async function drive(
   });
   let flipped: ReadonlySet<string>;
   try {
-    // The explicit callback wins; otherwise a handler that declares `adopted` repairs its own state.
-    // The default is the point: the hook was optional AND unwired, which is indistinguishable at
-    // runtime from a driver that has nothing to repair.
-    const adopt = req.onActivated ?? adoptionOf(req.handler)?.adopted.bind(req.handler);
-    if (adopt !== undefined) await adopt(resumed);
-    // The seats a committed migration kept for this program (`--adopt`), handed to the handler
-    // before the program runs so its next spawn of that persona receives one. Only on a resume: a
-    // fresh run has no migration behind it.
-    if (expect === "existing") {
-      const seats = seatAdoptionOf(req.handler);
-      if (seats !== undefined) {
-        await seats.restoreMigratedSeats(resumed);
-      }
-    }
-
-    // ADOPTION-TIME discharge, the recovery half of the `cancel.issued` stages: a crash between a
-    // scope's cancel record and its discharge leaves the losers' external state live — a seat still
-    // up in its worktree, a pause still armed — for as long as the resumed run keeps running. The
-    // completion sweep alone would wait until the END of a run that may hold the lease for hours,
-    // so recovery re-issues the owed cancellations before the engine performs any new step.
-    // Idempotent by the plane, exactly as the completion sweep is; an empty or fully-issued prefix
-    // is a no-op, so a fresh run pays nothing.
+    await restoreActivatedRun(req, expect, resumed);
+    // Re-issue owed cancellations before the first new step rather than waiting for completion.
     flipped = new Set(await dischargeCancellations(resumed, store, req.handler));
   } catch (e) {
     // The same grading the engine's own failures get below, because these two run on the far side
@@ -679,6 +668,7 @@ async function drive(
     // pause. Both used to escape `drive()` raw, out of a function whose whole contract is that
     // losing a run is an answer; a takeover between the activation and the first note was a crash.
     if (e instanceof JournalAppendRejected || isNotOurs(e)) return { status: "released", reason: e as Error };
+    if (expect === "existing" && e instanceof ResumeJournalReadInterrupted) return { status: "released", reason: e };
     throw e;
   }
   // The prefix the barrier validated and activated on, not a second read of the subject — with
@@ -834,6 +824,21 @@ async function drive(
     await endFailedRunSeats(req.runId, seeded, store.appended(), store, req.handler);
     await noteFinal(req, "failed", appender.journalHigh, specRevision, statusRevision, runFailureOf(e));
     throw e;
+  }
+}
+
+async function restoreActivatedRun(
+  req: DriveRequest,
+  expect: "new" | "existing",
+  resumed: readonly JournalEntry[],
+): Promise<void> {
+  // The explicit callback wins; otherwise a handler that declares `adopted` repairs its own state.
+  const adopt = req.onActivated ?? adoptionOf(req.handler)?.adopted.bind(req.handler);
+  if (adopt !== undefined) await adopt(resumed);
+  // A committed migration can leave seats for the resumed program's next spawn of that persona.
+  if (expect === "existing") {
+    const seats = seatAdoptionOf(req.handler);
+    if (seats !== undefined) await seats.restoreMigratedSeats(resumed);
   }
 }
 

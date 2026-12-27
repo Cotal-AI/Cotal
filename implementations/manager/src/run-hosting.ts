@@ -42,7 +42,7 @@ import { drainAndClose } from "@cotal-ai/core";
  */
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { describeOutcome, journalDamaged, stopRunScanOnAbort, withoutFrame } from "./run-hosting-support.js";
+import { describeOutcome, journalDamaged, stopRunScanOnAbort, waitForActivationStatus, withoutFrame } from "./run-hosting-support.js";
 import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting-gate.js";
 import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery, type InterruptedRunRecoveryRead } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
@@ -53,7 +53,7 @@ import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  COTAL_LANG_RUN_HOST, DEFAULT_SERVER, EpEnvelopeError, LANG_PROBLEM_DETAIL_KIND, RUN_ACTIVATION_WAIT_MS, RUN_HOST_KIND,
+  COTAL_LANG_RUN_HOST, DEFAULT_SERVER, EpEnvelopeError, LANG_PROBLEM_DETAIL_KIND, RUN_HOST_KIND,
   dialerFor, inspectCredHealth, mintCreds, newIdentity, newTakeoverId, admissionBucket, createRunAdmission, issuedSpawnerStanding,
   bindAndAdmitRunSubmission, readRunSubmission, submissionFingerprint, newSubmissionRunId, KEYED_SUBMISSION_MAX_DEADLINE_MS,
   canonicalJson,
@@ -1263,6 +1263,9 @@ export class RunHosting {
     const max = nc.info?.max_payload;
     // The holder this attempt activates as: this process AND this attempt (see the header).
     const attemptHolder = { id: `${this.ctx.holder.id}.${takeoverId}`, lifecycleUid: this.ctx.holder.lifecycleUid };
+    let journalActivated = false;
+    const resumeActivated = () => req.mode === "existing" && journalActivated;
+    const restorationClose = new AbortController();
     let drive: RunHostDrive;
     try {
       drive = host.drive(planes, {
@@ -1277,6 +1280,8 @@ export class RunHosting {
         epoch: req.epoch,
         defaultCheckpointTimeout: req.timeout,
         admission: req.admission,
+        onJournalActivated: () => { journalActivated = true; },
+        restorationCloseSignal: restorationClose.signal,
         cancellationObserved: () => this.runs.get(req.runId) === holder
           ? [...this.cancellations.values()].find(entry => entry.runId === req.runId && entry.observed)?.reason
           : undefined,
@@ -1294,7 +1299,8 @@ export class RunHosting {
     holder.mediatorNc = mediatorNc;
     holder.drive = drive;
     holder.activated = false;
-    const activation = this.activated(mediator.kv, req, drive).then(() => { holder.activated = true; });
+    const activation = waitForActivationStatus(mediator.kv, this.ctx.endpoint, req.runId, req.epoch, drive, resumeActivated)
+      .then(() => { holder.activated = true; });
     void drive.done.then(async ({ brokerInterrupted, ...out }) => {
       holder.outcome = out;
       this.ctx.log(`run ${req.runId}: ${describeOutcome(out)}`);
@@ -1313,42 +1319,16 @@ export class RunHosting {
     try {
       await activation;
     } catch (e) {
-      // An attempt that never activated in time is not left holding a slot and a connection with
-      // nobody's word on it: it is released, and a drive that reaches no boundary within a
-      // moment has its connection closed under it, the same way a stop treats a parked drive.
-      // Its own end then frees the slot.
-      drive.release(`the hosting manager gave up waiting for its activation: ${rejectionText(e)}`);
+      drive.release(`the hosting manager gave up waiting for its ${resumeActivated() ? "status" : "activation"}: ${rejectionText(e)}`);
       const reached = await Promise.race([drive.done.then(() => true), new Promise<false>((r) => setTimeout(() => r(false), 2_000))]);
       if (!reached) {
+        if (req.mode === "existing") restorationClose.abort();
         await nc.close();
         await mediatorNc?.close();
       }
       throw e;
     }
     this.ctx.log(`run ${req.runId}: ${req.mode === "new" ? "started" : "resumed"} on endpoint ${this.ctx.endpoint} (epoch ${req.epoch}, takeover ${takeoverId})`);
-  }
-
-  /** Answer only once this attempt's status is recorded, or the drive has said why it never was:
-   *  a caller handed an id for a run whose activation then failed would find nothing under it. A
-   *  run that completes inside the wait has its record and is answered like any other. */
-  private async activated(kv: KV, req: { runId: string; epoch: number }, drive: RunHostDrive): Promise<void> {
-    const recorded = async (): Promise<boolean> =>
-      (await readRunRecord(kv, this.ctx.endpoint, req.runId))?.status?.value.epoch === req.epoch;
-    const settled = drive.done.then((out) => ({ out }));
-    const deadline = Date.now() + RUN_ACTIVATION_WAIT_MS;
-    for (;;) {
-      if (await recorded()) return;
-      const early = await Promise.race([settled, new Promise<undefined>((r) => setTimeout(() => r(undefined), 50))]);
-      if (early !== undefined) {
-        if (await recorded()) return;
-        throw new EpEnvelopeError(
-          early.out.status === "failed" ? "internal" : "failed-precondition",
-          `run ${req.runId} did not start: ${describeOutcome(early.out)}`,
-        );
-      }
-      if (Date.now() > deadline)
-        throw new EpEnvelopeError("unavailable", `run ${req.runId}: its drive has not activated after ${RUN_ACTIVATION_WAIT_MS / 1000}s and was released; \`cotal run\` shows what it recorded, and a \`cotal run resume ${req.runId}\` tries again`);
-    }
   }
 
   /** Sleep up to `ms`. `stop` ends it early. A rate-limit wait also ends early on an observed cancel. */

@@ -21,7 +21,8 @@
  * throws: the interpreter would carry on driving a run this process no longer speaks for.
  */
 import { journalEntryKeyString, type JournalEntry, type JournalStore } from "@cotal-ai/lang";
-import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
+import { JetStreamError, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { ClosedConnectionError, RequestError, TimeoutError } from "@nats-io/transport-node";
 import {
   RunJournalAppender,
   RunSuperseded,
@@ -37,6 +38,29 @@ import {
  * not wait, so a lost round there is replayed at once with no pause in between.
  */
 export const OWN_REPLAY_ATTEMPTS = 3;
+
+/** JetStream's pull monitor can expire before the journal's own silence timer. */
+export function isJournalReadTimeout(error: unknown): error is TimeoutError | JetStreamError {
+  return error instanceof TimeoutError || error instanceof JetStreamError && error.message === "heartbeats missed";
+}
+
+/** An in-flight API request can report the host's close as a RequestError. */
+export function isJournalReadClose(error: unknown): error is ClosedConnectionError | RequestError {
+  return error instanceof ClosedConnectionError || error instanceof RequestError && error.message === "connection closed";
+}
+
+export class ResumeJournalReadInterrupted extends Error {
+  constructor(runId: string, phase: "diagnostic" | "restoration", cause: TimeoutError | JetStreamError | ClosedConnectionError | RequestError) {
+    const closed = isJournalReadClose(cause);
+    const message = phase === "diagnostic"
+      ? `the journal read to diagnose the missing run record ${closed ? "was closed by the Manager" : "timed out"}; this attempt did not activate`
+      : closed
+        ? "activation was recorded, but the Manager closed the pending restoration journal read; this attempt did not resume the program"
+        : "activation was recorded, but the journal read timed out during restoration; this attempt did not resume the program";
+    super(`run ${runId}: ${message}`, { cause });
+    this.name = "ResumeJournalReadInterrupted";
+  }
+}
 
 /**
  * Replay a run's journal under the drive's own takeover id, replaying again after a lost round.
