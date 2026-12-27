@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [claude, codex]
+        app: [claude, codex, opencode, pi, jcode, hermes]
         os: [windows-2022, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30

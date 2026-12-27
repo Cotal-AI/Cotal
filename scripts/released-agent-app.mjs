@@ -2,7 +2,7 @@ import { spawn, execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, homedir, tmpdir, userInfo } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { promisify } from "node:util";
 import { modelServer } from "./released-agent-model.mjs";
@@ -12,7 +12,24 @@ const space = "release-trial", name = "trial-agent";
 const released = join(process.env.TRIAL_NPM_ROOT ?? "", "cotal-ai");
 const entry = join(released, "dist", "cotal.js");
 const execute = promisify(execFile);
+const apps = {
+  claude: { protocol: "anthropic", model: "claude-sonnet-5-5" },
+  codex: { protocol: "responses", model: "trial" },
+  opencode: { protocol: "chat", model: "trial", selection: "trial/trial", bin: [".opencode", "bin"], windows: "extensions/connector-opencode/src/extension.ts:170-177 (no Windows installer)" },
+  pi: { protocol: "chat", model: "trial", selection: "trial", bin: [".pi", "agent", "bin"] },
+  jcode: { protocol: "chat", model: "gpt-6.2-sol", selection: "gpt-6.2-sol", windows: "extensions/connector-jcode/src/extension.ts:63-69 (no Windows installer or launch)" },
+  hermes: { protocol: "chat", model: "trial", selection: "trial", windows: "extensions/connector-hermes/src/extension.ts:103 (terminal only)" },
+};
+const spec = Object.hasOwn(apps, app) ? apps[app] : undefined;
 const checks = ["Cotal installs the real agent app", "the agent runs in the space", "the first model request includes the agent file", "one DM reaches the model and one reply returns", "Stop leaves no agent app process"];
+
+function releaseApp() {
+  if (!existsSync(entry) || json(readFileSync(join(released, "package.json"), "utf8"))?.version !== "0.240.0") throw new Error("release");
+  const declarations = json(readFileSync(join(released, "dist", "daemon", "seeded-installers.json"), "utf8"));
+  const declared = declarations?.apps?.find(row => row.name === app);
+  if (declarations?.v !== 1 || !declared) throw new Error("installer declaration");
+  return declared;
+}
 
 function cli(args, env, cwd, ms, input) {
   return new Promise(resolve => {
@@ -68,11 +85,45 @@ function environment(root, home, bin) {
   });
 }
 
-function configure(home, work, address) {
+function configure(home, work, address, env) {
   if (app === "claude") {
     privateFile(join(home, ".claude", "settings.json"), JSON.stringify({ env: {
       ANTHROPIC_AUTH_TOKEN: "local-trial-only", ANTHROPIC_BASE_URL: address, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     } }));
+    return;
+  }
+  const url = `${address}/v1`;
+  if (app === "opencode") {
+    const config = { enabled_providers: ["trial"], model: spec.selection, small_model: spec.selection, provider: {
+      trial: { npm: "@ai-sdk/openai-compatible", name: "Trial", options: { baseURL: url, apiKey: "local-trial-only" },
+        models: { trial: { name: "Trial", tool_call: true, limit: { context: 128_000, output: 4096 } } } },
+    } };
+    privateFile(join(home, ".config", "opencode", "opencode.json"), JSON.stringify(config));
+    return;
+  }
+  if (app === "pi") {
+    const agent = join(home, ".pi", "agent");
+    privateFile(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "trial", defaultModel: spec.model, compaction: { enabled: false } }));
+    privateFile(join(agent, "models.json"), JSON.stringify({ providers: { trial: {
+      baseUrl: url, api: "openai-completions", apiKey: "local-trial-only", models: [{ id: spec.model, reasoning: false, input: ["text"] }],
+    } } }));
+    return;
+  }
+  if (app === "jcode") {
+    privateFile(join(home, ".jcode", "config.toml"), [
+      "[provider]", 'default_provider = "trial"', `default_model = "${spec.model}"`, "", "[providers.trial]",
+      'type = "openai-compatible"', `base_url = "${url}"`, 'auth = "none"', `default_model = "${spec.model}"`, "requires_api_key = false", "",
+      "[[providers.trial.models]]", `id = "${spec.model}"`, "",
+    ].join("\n"));
+    return;
+  }
+  if (app === "hermes") {
+    // Managed Hermes generates its profile, so pass private fixture settings through the supported spawn.env allowlist.
+    const settings = { HERMES_INFERENCE_PROVIDER: "custom", CUSTOM_BASE_URL: url, CUSTOM_API_KEY: "local-trial-only" };
+    const file = join(home, ".hermes", "trial-provider.json");
+    privateFile(file, JSON.stringify(settings));
+    Object.assign(env, json(readFileSync(file, "utf8")));
+    privateFile(join(home, ".config", "cotal", "config.json"), JSON.stringify({ spawn: { env: Object.keys(settings) } }));
     return;
   }
   // The host reads the seat's own config.toml. The operator's file is for discovery before launch.
@@ -86,7 +137,8 @@ async function appProcesses(root) {
   const norm = value => String(value ?? "").toLowerCase().replaceAll("\\", "/");
   const match = (exe, args) => {
     const image = norm(exe), command = norm(args);
-    return [image, command].some(text => text.includes(norm(root))) && new RegExp(`(?:^|[/ ])${app}(?:\.exe)?(?:[ "\\0]|$)`).test(`${image} ${command}`);
+    const program = { pi: "pi(?:-coding-agent)?(?:/[^ ]*/cli\\.js)?", hermes: "hermes(?:-agent)?", opencode: "opencode(?:-cli)?" }[app] ?? app;
+    return [image, command].some(text => text.includes(norm(root))) && new RegExp(`(?:^|[/ ])${program}(?:\\.exe)?(?:[ "\\0]|$)`).test(`${image} ${command}`);
   };
   if (windows) {
     const { stdout } = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ExecutablePath,CommandLine)"], { timeout: 10_000, maxBuffer: 8_000_000, windowsHide: true });
@@ -99,15 +151,15 @@ async function appProcesses(root) {
   }).map(Number);
 }
 
-async function trial(record) {
-  if (!existsSync(entry) || json(readFileSync(join(released, "package.json"), "utf8"))?.version !== "0.240.0") throw new Error("release");
+async function trial(record, external) {
   const root = realpathSync.native(mkdtempSync(join(windows ? homedir() : tmpdir(), "ca-")));
   if (windows) {
     await execute("icacls.exe", [root, "/inheritance:r", "/grant:r", `${userInfo().username}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F"], { timeout: 10_000, windowsHide: true });
   }
   const home = join(root, "h"), work = join(root, "w");
   for (const dir of [home, work, join(root, "t"), join(home, "AppData", "Local"), join(home, "AppData", "Roaming")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const bin = windows && app === "codex" ? join(home, "AppData", "Local", "Programs", "OpenAI", "Codex", "bin") : join(home, ".local", "bin");
+  const parts = external ? ["npm"] : windows && app === "codex" ? ["AppData", "Local", "Programs", "OpenAI", "Codex", "bin"] : spec.bin ?? [".local", "bin"];
+  const bin = join(home, ...parts);
   const env = environment(root, home, bin);
   const run = (args, ms = 20_000, input) => cli(args, env, work, ms, input);
   const decode = reply => reply.code === 0 ? json(reply.output)?.result : undefined;
@@ -116,21 +168,32 @@ async function trial(record) {
     return reply.output.trim().split("\n").map(json).findLast(frame => frame?.event === "result");
   };
   const id = randomUUID(), markers = { persona: `The silver bell keeps a small promise ${id}.`, dm: `Direct note ${id}`, reply: `Receipt ${id}` };
-  const model = await modelServer(app === "claude" ? "anthropic" : "responses", markers);
+  const model = await modelServer(spec.protocol, markers, { app, model: spec.model });
   model.sender(`${userInfo().username.trim()}@${hostname().trim()}`);
   const rows = async ms => decode(await run(["ps", "--space", space, "--json"], ms))?.items;
   const listApp = async () => (await desktop({ op: "agent-apps" }, 45_000))?.result?.apps?.find(row => row.name === app);
   let started = false;
   try {
-    configure(home, work, model.address);
+    configure(home, work, model.address, env);
     const seed = await run(["ext", "seed"], 180_000);
-    const before = seed.code === 0 ? await listApp() : undefined;
-    const installed = before?.state === "missing" ? await desktop({ op: "agent-app-install", name: app }, 960_000) : undefined;
-    const after = installed?.ok ? await listApp() : undefined;
-    const refusal = installed?.error?.code;
-    const code = typeof refusal === "string" && /^[A-Z_]{1,60}$/.test(refusal) ? ` (${refusal})` : "";
-    record(Boolean(after && after.state !== "missing"), !before ? "Cotal could not list the app" : before.state !== "missing" ? "app was already present before install" : !installed?.ok ? `Cotal's installer did not succeed${code}` : "installed state not reported");
-    if (!after || after.state === "missing") return;
+    if (external) {
+      try {
+        // The global npm command uses a private prefix for this hosted job's manual installation.
+        const { stdout } = await execute("where.exe", ["npm.cmd"], { env, timeout: 10_000, windowsHide: true });
+        const npm = stdout.trim().split(/\r?\n/).map(path => join(dirname(path), "node_modules", "npm", "bin", "npm-cli.js")).find(existsSync);
+        if (!npm) throw new Error("npm");
+        await execute(process.execPath, [npm, "install", "-g", "--prefix", bin, "opencode-ai@1"], { env, cwd: work, timeout: 180_000, windowsHide: true });
+      } catch { record(false, "manual OpenCode installation or extension seeding failed"); return; }
+      if (seed.code !== 0) { record(false, "Cotal could not seed the connector"); return; }
+    } else {
+      const before = seed.code === 0 ? await listApp() : undefined;
+      const installed = before?.state === "missing" ? await desktop({ op: "agent-app-install", name: app }, 960_000) : undefined;
+      const after = installed?.ok ? await listApp() : undefined;
+      const refusal = installed?.error?.code;
+      const code = typeof refusal === "string" && /^[A-Z_]{1,60}$/.test(refusal) ? ` (${refusal})` : "";
+      record(Boolean(after && after.state !== "missing"), !before ? "Cotal could not list the app" : before.state !== "missing" ? "app was already present before install" : !installed?.ok ? `Cotal's installer did not succeed${code}` : "installed state not reported");
+      if (!after || after.state === "missing") return;
+    }
 
     const setup = await run(["setup", "--destination", "local", "--harness", app, "--project", work, "--space", space, "--no-input"], 120_000);
     const file = join(work, "file.md");
@@ -139,7 +202,7 @@ async function trial(record) {
     started = up?.code === 0;
     if (!started) { record(false, setup.code !== 0 ? "Cotal setup refused" : "Manager did not start"); return; }
 
-    const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : [];
+    const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
     const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 90_000);
     const row = launch.code === 0 && await until(async ms => (await rows(Math.min(ms, 10_000)))?.find(item => item.name === name && item.status === "running"), 60_000);
     record(Boolean(row), "a running Manager row was not confirmed");
@@ -174,18 +237,26 @@ async function roundTrip({ run, decode, model, markers, record }) {
   record(replies === 1 && model.seen.filter(item => item.dm).length === 1, "one model delivery and one addressed DM reply were not both confirmed");
 }
 
-let ok = 0, bad = 0;
+let ok = 0, bad = 0, notOffered = 0;
 function record(passed, reason) {
-  const check = checks[ok + bad];
+  const check = checks[ok + bad + notOffered];
   if (passed) { ok++; console.log(`ok ${check}`); }
   else { bad++; console.log(`BAD ${check}: ${reason}`); }
 }
-if (["claude", "codex"].includes(app)) {
-  try { await trial(record); }
-  catch { if (ok + bad < checks.length) record(false, "trial could not complete this check"); }
-  while (ok + bad < checks.length) record(false, "an earlier check prevented this check");
+if (spec) {
+  try {
+    const declaration = releaseApp(), unmanaged = windows && declaration.unmanagedOn?.win32;
+    const external = windows && app === "opencode" && !declaration.install?.installers?.win32;
+    const omitted = unmanaged ? checks.length : external ? 1 : 0;
+    for (const check of checks.slice(0, omitted)) {
+      console.log(`not offered ${check}: dist/daemon/seeded-installers.json (${app}); ${spec.windows}`);
+      notOffered++;
+    }
+    if (!unmanaged) await trial(record, external);
+  } catch { if (ok + bad + notOffered < checks.length) record(false, "trial could not complete this check"); }
+  while (ok + bad + notOffered < checks.length) record(false, "an earlier check prevented this check");
 } else {
   while (bad < checks.length) record(false, "unknown app");
 }
-console.log(`RESULT ${app} ${system} ok=${ok} bad=${bad} notOffered=0`);
+console.log(`RESULT ${app} ${system} ok=${ok} bad=${bad} notOffered=${notOffered}${app === "hermes" && !windows ? " model=spawn.env" : ""}`);
 process.exitCode = bad ? 1 : 0;

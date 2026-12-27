@@ -36,7 +36,18 @@ function responses(instruction) {
 
 const json = (res, code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
 
-export async function modelServer(protocol, markers) {
+function chat(res, body, instruction) {
+  const base = { id: `chatcmpl_${randomUUID()}`, model: body.model, created: 1 };
+  const tool = instruction.tool && { id: `call_${randomUUID()}`, type: "function", function: { name: instruction.tool, arguments: JSON.stringify(instruction.args) } };
+  const finish_reason = tool ? "tool_calls" : "stop", message = { role: "assistant", content: tool ? null : instruction.text, ...(tool ? { tool_calls: [tool] } : {}) };
+  const tokens = { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 };
+  if (!body.stream) return json(res, 200, { ...base, object: "chat.completion", choices: [{ index: 0, message, finish_reason }], usage: tokens });
+  const frame = (delta, ending) => `data: ${JSON.stringify({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: ending }] })}\n\n`;
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.end(frame({ role: "assistant" }, null) + frame(tool ? { tool_calls: [{ index: 0, ...tool }] } : { content: instruction.text }, null) + frame({}, finish_reason) + "data: [DONE]\n\n");
+}
+
+export async function modelServer(protocol, markers, { app, model }) {
   const seen = [];
   let sender;
   let searched = false;
@@ -50,26 +61,31 @@ export async function modelServer(protocol, markers) {
     req.on("end", () => {
       const path = req.url?.split("?")[0];
       if (path === "/v1/messages/count_tokens") return json(res, 200, { input_tokens: 5 });
-      if (path === "/v1/models") return json(res, 200, { object: "list", data: [{ id: "trial", object: "model", owned_by: "local" }] });
-      if (path !== (protocol === "anthropic" ? "/v1/messages" : "/v1/responses")) return json(res, 404, {});
+      if (path === "/v1/models") return json(res, 200, { object: "list", data: [{ id: model, object: "model", owned_by: "local" }] });
+      const expected = { anthropic: "/v1/messages", responses: "/v1/responses", chat: "/v1/chat/completions" };
+      if (path !== expected[protocol]) return json(res, 404, {});
       let body;
       try { body = JSON.parse(raw); } catch { return json(res, 400, {}); }
-      const input = protocol === "anthropic" ? body.messages : body.input;
+      const input = protocol === "responses" ? body.input : body.messages;
       const last = Array.isArray(input) ? input.filter(item => item.role === "user").at(-1) : input;
       // Replayed history on a tool continuation is not another delivery of the DM.
-      const continuation = Array.isArray(input) && (input.at(-1)?.type === "function_call_output" || input.at(-1)?.content?.some?.(item => item.type === "tool_result"));
+      const continuation = Array.isArray(input) && (input.at(-1)?.role === "tool" || input.at(-1)?.type === "function_call_output" || input.at(-1)?.content?.some?.(item => item.type === "tool_result"));
       const dm = !continuation && JSON.stringify(last ?? "").includes(markers.dm);
       const tools = (body.tools ?? []).map(tool => tool.name ?? tool.function?.name).filter(name => typeof name === "string");
       const tool = tools.find(name => /(?:^|[_\.])cotal_dm$/.test(name));
       if (tools.length || dm) seen.push({ persona: raw.includes(markers.persona), dm, tool: Boolean(tool) });
       let instruction = { text: "The local model answered." };
-      if ((dm || searched && raw.includes(markers.dm)) && tool && sender) {
+      if (app === "hermes" && dm) {
+        // Hermes returns its final text to the DM sender through the gateway adapter.
+        instruction = { text: markers.reply };
+      } else if ((dm || searched && raw.includes(markers.dm)) && tool && sender) {
         instruction = { tool, args: { to: sender, text: markers.reply } };
         searched = false;
       } else if (dm && !tool && tools.includes("ToolSearch")) {
         instruction = { tool: "ToolSearch", args: { query: "select:mcp__cotal__cotal_dm", max_results: 3 } };
         searched = true;
       }
+      if (protocol === "chat") return chat(res, body, instruction);
       const response = protocol === "anthropic" ? anthropic(body.model, instruction) : undefined;
       if (response && !body.stream) return json(res, 200, response.answer);
       res.writeHead(200, { "content-type": "text/event-stream" });
