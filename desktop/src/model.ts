@@ -180,7 +180,7 @@ export function sameProvider(left: string | undefined, right: string | undefined
 /** What a person calls the place they sign in to. */
 export const hostOf = (provider: string): string => isCotalCloudIdp(provider) ? "Cotal Cloud" : new URL(provider).host;
 
-export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; spaces: ComputerSpace[] }
+export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; /** Set while the service tries to reach the account's host again. */ cloud?: unknown; spaces: ComputerSpace[] }
 
 /** The name the settings account line shows beside the host. A missing or whitespace-only label is not
  *  one, so the line uses the subject. Both blank leaves the host by itself. */

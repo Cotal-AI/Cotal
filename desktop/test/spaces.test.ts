@@ -910,6 +910,49 @@ test("spaces that couldn't be read when the window opened are read once the serv
   assert.equal(it.sent("spaces").length, 2, "a short gap asks for nothing again");
 });
 
+test("an account that somebody signed in to in a terminal is asked for its spaces, once its host answers the service", async context => {
+  const none = working({ account: { mode: "signed-out", hostSupport: "unknown", spaces: [] }, managers: [], agents: [] }), it = await started(context, none), { spaces, home } = it.app;
+  const asked = () => it.sent("spaces").filter(({ refresh }) => refresh).length;
+  assert.equal(asked(), 1);
+  it.replies.spaces = catalog;
+  await it.say(working({ account: account([], { hostSupport: "unknown" }), managers: [], agents: [] }));
+  assert.equal(asked(), 1, "its host hasn't answered yet");
+  await it.say(working({ account: account(), managers: [], agents: [] }));
+  assert.deepEqual([asked(), home.get().rows.map(({ label }) => label), spaces.get().heard], [2, ["Acme Research", "Launch week", "The lab"], true]);
+  await it.say(working({ account: account([], { cloud: { state: "retrying" } }), managers: [], agents: [] }));
+  await it.say(working({ account: account(), managers: [], agents: [] }));
+  assert.equal(asked(), 2, "a list that it gave stays good through a short gap");
+  await it.say(working({ account: account([], { sub: "somebody-else" }), managers: [], agents: [] }));
+  assert.equal(asked(), 3, "another account of the same host has its own spaces");
+});
+
+test("a list that an account couldn't give is asked for once more when its host is back", async context => {
+  const away = working({ account: account([connected("acme")], { cloud: { state: "retrying" } }) });
+  const it = await started(context, away, given => { given.replies.spaces = ({ refresh }) => refresh ? { spaces: [], refresh: "failed", failedProviders: [CLOUD] } : { spaces: [] }; }), { spaces, home } = it.app;
+  const asked = () => it.sent("spaces").filter(({ refresh }) => refresh).length;
+  await it.say(away);
+  assert.deepEqual([asked(), spaces.get().heard], [1, false], "nobody asks a host that is away again and again");
+  it.replies.spaces = catalog;
+  await it.say(working());
+  assert.deepEqual([asked(), home.get().rows.length, spaces.get().heard, spaces.get().notice], [2, 3, true, ""]);
+  await it.say(working());
+  assert.equal(asked(), 2);
+});
+
+test("a sign-in in this window reads the list once", async context => {
+  const it = await started(context, working({ account: { mode: "signed-out", hostSupport: "unknown", spaces: [] }, managers: [], agents: [] })), { accounts } = it.app;
+  const asked = () => it.sent("spaces").filter(({ refresh }) => refresh).length;
+  it.replies.spaces = catalog;
+  it.replies.login = undefined;
+  void accounts.signIn(CLOUD);
+  await settle();
+  await it.say(working({ account: account(), managers: [], agents: [] }));
+  assert.equal(asked(), 1, "the service named the account before the sign-in ended");
+  it.last("login").answer({ outcome: "signed-in" });
+  await settle();
+  assert.deepEqual([asked(), it.state(`account:${CLOUD}`)], [2, undefined]);
+});
+
 test("the account stays on the list while the service is stopped, and can be signed out there", async context => {
   const it = await open(context, stoppedByYou()), here = () => accountsHere(it.app.service.get()).map(({ idpUrl, label, mode }) => [idpUrl, label, mode]);
   assert.deepEqual(here(), [[CLOUD, "ada@example.com", "account"]]);
