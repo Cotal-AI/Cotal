@@ -19,9 +19,10 @@ import {
 } from "./resume.js";
 import {
   authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat, wakeDidNotStart,
-  retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, sha256File, type AsleepPsRow,
+  retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
+import { canonicalSleepSessionFile, inspectSleepSessionFile } from "./sleep-session-file.js";
 import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal } from "./runtime/stopped-processes.js";
 import { trackHeadlessGroup, UnverifiedHeadlessGroup } from "./runtime/headless-group-stop.js";
 import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
@@ -47,7 +48,7 @@ export interface AsleepSeatEntry {
   name: string;
   record: AsleepSeatRecord;
   keeper?: PresenceKeeper;
-  sessionFile?: string;
+  recovered?: true;
   stopTrackingGroup?: () => void;
 }
 
@@ -428,7 +429,7 @@ export class ManagerSleep {
         const slot = await this.m["staticLifecycle"].readStaticReconcileSlot(name);
         if (slot?.phase !== "active" || slot.actor !== record.agent.identity.id || slot.lifecycleUid !== record.agent.identity.lifecycleUid) continue;
       }
-      const entry: AsleepSeatEntry = { name, record: record as AsleepSeatRecord };
+      const entry: AsleepSeatEntry = { name, record: record as AsleepSeatRecord, recovered: true };
       this.asleep.set(name, entry);
       if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) continue;
       await this.restoreBootKeeper(entry);
@@ -718,8 +719,15 @@ export class ManagerSleep {
       baseEntry = this.m["resumeEntryOf"](a);
       const referenceError = this.m["inventoryReferenceError"](baseEntry);
       if (referenceError) throw new Error(referenceError);
-      sessionFile = quiesced.sessionFile && existsSync(quiesced.sessionFile) ? quiesced.sessionFile : undefined;
-      sessionDigest = sessionFile ? sha256File(sessionFile) : undefined;
+      if (!quiesced.sessionFile && a.agent === "pi") throw new Error("Pi did not report its conversation file");
+      if (quiesced.sessionFile) {
+        const path = canonicalSleepSessionFile(quiesced.sessionFile);
+        const file = path === undefined ? undefined : inspectSleepSessionFile(path, true);
+        if (!file || file.state === "unknown") throw new Error("its conversation file could not be verified");
+        if (file.state === "present") sessionDigest = file.digest;
+        // A Codex rollout already absent at sleep is left to Codex's own exact reopen.
+        if (file.state === "present" || a.agent !== "codex") sessionFile = path;
+      }
     } catch (error) {
       await callControlUnquiesce(a.control!);
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not record ${a.name}'s conversation: ${privateSessionError(error, quiesced.sessionId)}`, outcome: "not-executed" };
@@ -737,12 +745,13 @@ export class ManagerSleep {
         sessionId: quiesced.sessionId,
         reopen: true,
         ...(sessionDigest ? { sessionDigest } : {}),
+        ...(sessionFile === undefined ? {} : { sessionFile }),
         ...(wakeBy !== undefined ? { wakeBy } : {}),
         keepers: [],
       },
       agent: resumeAgent,
     };
-    const entry: AsleepSeatEntry = { name: a.name, record: currentRecord, sessionFile };
+    const entry: AsleepSeatEntry = { name: a.name, record: currentRecord };
     const deps = this.keeperDeps(entry);
     const keeper = new PresenceKeeper(deps, buildKeeperTarget(this.state.managerInstanceId!, currentRecord), []);
     entry.keeper = keeper;
@@ -915,7 +924,7 @@ export class ManagerSleep {
       { m: this.m, caller, config: this.config, state: this.state, parts: this.parts,
         recordPlacement: (execution) => this.recordWakePlacement(entry, execution) },
       entry.record,
-      entry.sessionFile,
+      entry.recovered === true,
       now,
     );
     if (!relaunched.ok) {
