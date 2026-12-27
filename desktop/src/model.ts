@@ -180,7 +180,7 @@ export function sameProvider(left: string | undefined, right: string | undefined
 /** What a person calls the place they sign in to. */
 export const hostOf = (provider: string): string => isCotalCloudIdp(provider) ? "Cotal Cloud" : new URL(provider).host;
 /** The same for what may be no address, which has none. */
-export const placeOf = (provider: unknown): string => { try { return typeof provider === "string" ? hostOf(provider) : ""; } catch { return ""; } };
+const placeOf = (provider: unknown): string => { try { return typeof provider === "string" ? hostOf(provider) : ""; } catch { return ""; } };
 
 export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string }; spaces: ComputerSpace[] }
 
@@ -363,15 +363,19 @@ export function collisionNotice(result: Record<string, unknown>): string {
  *  computer is left out. */
 export const everyAccountAnswered = (result: Record<string, unknown>): boolean => !(Array.isArray(result.failedProviders) && result.failedProviders.length) && result.refresh === "complete";
 
-/** What a refresh of the accounts couldn't do, in words for the person. It names the places they are signed in to, and with `signedIn`, where that is
- *  known, only those. */
-export function refreshNotice(result: Record<string, unknown>, signedIn?: ReadonlySet<string>): string {
-  const places = (Array.isArray(result.failedProviders) ? result.failedProviders : []).map(placeOf);
-  const failed = new Set(places.filter(place => place && (!signedIn || signedIn.has(place))));
+/** Whose lists a refresh of the accounts couldn't read, by the address of their sign-in. "" stands for somebody that nobody can name. */
+export function unreadLists(result: Record<string, unknown>): string[] {
+  const failed = (Array.isArray(result.failedProviders) ? result.failedProviders : []).map(provider => placeOf(provider) ? provider as string : "");
   // Something wasn't refreshed and nobody can say whose. A space whose name is taken here makes a refresh partial as well, and has its own sentence.
-  const unnamed = places.includes("") || !places.length && (result.refresh === "failed" || result.refresh === "partial" && !(Number(result.collisions) > 0));
-  const whose = failed.size ? `Your spaces from ${new Intl.ListFormat("en", { type: "conjunction" }).format(failed)}` : "Some of your spaces";
-  return [failed.size || unnamed ? `${whose} couldn't be refreshed. The list may be out of date.` : "", collisionNotice(result)].filter(Boolean).join(" ");
+  const unnamed = !failed.length && (result.refresh === "failed" || result.refresh === "partial" && !(Number(result.collisions) > 0));
+  return unnamed ? [""] : failed;
+}
+
+/** What is said about those lists. It names the places that the person signed in to. */
+export function unreadNotice(whose: readonly string[]): string {
+  const places = new Set(whose.map(placeOf).filter(Boolean));
+  const spaces = places.size ? `Your spaces from ${new Intl.ListFormat("en", { type: "conjunction" }).format(places)}` : "Some of your spaces";
+  return whose.length ? `${spaces} couldn't be refreshed. The list may be out of date.` : "";
 }
 
 /** Report files left after a successful account switch without exposing local file details. */

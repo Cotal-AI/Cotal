@@ -1333,10 +1333,54 @@ test("nor is it said on after a sign-out that this window didn't see in a list",
   assert.equal(said(), "");
   it.replies.spaces = { spaces: [], refresh: "partial", failedProviders: [CLOUD] };
   await spaces.refresh();
-  await read(stoppedByYou());
-  assert.equal(said(), NOT_READ, "a stopped service still says who is signed in");
-  await read(nothingSetUp());
+  for (const status of [stoppedByYou(), nothingSetUp(), silent()]) {
+    await read(status);
+    assert.equal(said(), NOT_READ, "only a service that answers says who is signed in");
+  }
+  const { account: before } = one();
+  await read(working({ account: { ...before as object, mode: "signed-out", unread: "It can't be read." }, managers: [], agents: [] }));
+  assert.equal(said(), NOT_READ, "nor can one that can't read the accounts saved here");
+  await read(nobody());
   assert.equal(said(), "", "they signed out while the service was stopped");
+});
+
+test("what is over for an account that signed out doesn't come back by itself", async context => {
+  const one = () => holding(account()), both = () => holding(account(), account([], { idpUrl: SELF })), it = await open(context, one()), { spaces, service } = it.app, said = () => spaces.get().notice;
+  const read = async (status: Stage["status"]) => { it.status = status; await service.read(); };
+  for (const [failed, words] of [[unheard, NOT_READ], [refused("UNREACHABLE"), NOT_REFRESHED], [{ spaces: [], refresh: "failed", failedProviders: [3] }, "Some of your spaces couldn't be refreshed. The list may be out of date."],
+    [{ spaces: [], refresh: "partial", collisions: 1, collisionSpaces: ["acme"] }, "acme uses a name another registration on this computer already has, so it was not added. Your other spaces are up to date."]] as const) {
+    it.replies.spaces = failed;
+    await spaces.refresh();
+    assert.equal(said(), words);
+    it.replies.spaces = undefined;
+    await read(nobody());
+    assert.equal(said(), "", "nobody is signed in");
+    await read(silent());
+    assert.equal(said(), "", "the service stops answering");
+    await read(one());
+    assert.equal(said(), "", "the same person signs in again and is asked once more");
+  }
+  it.replies.spaces = refused("UNREACHABLE");
+  await spaces.refresh();
+  it.replies.spaces = undefined;
+  await read(holding(account([], { idpUrl: SELF })));
+  assert.equal(said(), "", "somebody else is signed in now");
+  await read(both());
+  assert.equal(said(), "");
+});
+
+test("whose list it was is told by the address of the sign-in, not by the place alone", async context => {
+  const at = (...paths: string[]) => holding(...paths.map(path => account([], { idpUrl: `https://cloud.example.com/${path}` }))), theirs = "Your spaces from cloud.example.com couldn't be refreshed. The list may be out of date.";
+  const it = await open(context, at("api/auth", "team")), { spaces, service } = it.app, said = () => spaces.get().notice;
+  const read = async (status: Stage["status"]) => { it.status = status; await service.read(); };
+  it.replies.spaces = { spaces: [], refresh: "partial", failedProviders: ["https://cloud.example.com/team/"] };
+  await spaces.refresh();
+  assert.equal(said(), theirs, "the same address in another spelling");
+  await read(at("team"));
+  assert.equal(said(), theirs);
+  it.replies.spaces = undefined;
+  await read(at("api/auth"));
+  assert.equal(said(), "", "the other sign-in at that place gave its list");
 });
 
 test("a refresh that the app itself gave up on says that the list may be old", async context => {
