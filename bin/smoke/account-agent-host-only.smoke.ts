@@ -286,9 +286,10 @@ try {
   assert.deepEqual([later.reconciler.spacesForOwner(account.ownerKey).includes("fresh"), records("fresh")], [false, {}], "the next try finishes it");
   ok("a removal that left a file here stays open and is tried again");
 
-  // The same where an older registration of the agent host had to go first. The account finds that out itself, or a person asks for it again.
+  // The same where an older registration of the agent host had to go first. The account finds that out itself, or a person asks for it again,
+  // also after the registration went and the rest of the removal didn't.
   const older = daemonIdentityFile("older", home);
-  for (const [who, ...outcomes] of [["the account", "removed"], ["a person", "still-answers", "removed"]] as const) {
+  for (const [who, ...outcomes] of [["the account", "removed"], ["a person", "still-answers", "removed"], ["a person, once only the rest is open", "removed-unfinished"]] as const) {
     await apply(start().reconciler, "waits", "older");
     assert.equal((await connectCheck("older", home)).outcome, "ready-to-register");
     writeManagerCleanup(home, { version: 1, space: "older", provider: "cotal", root: home, storeIdentity: workspaceSecretStore(home).identity as never, instanceId: "a".repeat(31), phase: "hosted" });
@@ -299,14 +300,14 @@ try {
       disconnect: async (space: string) => { if (readManagerCleanup(home, space)?.instanceId !== instanceId) throw new Error(STALE_MANAGER_CLEANUP); return {}; },
       repairCleanup: async (space: string) => {
         const state = left.shift();
-        if (state === "removed") rebindRemovedManagerCleanup(home, readManagerCleanup(home, space)!, instanceId);
+        if (state !== "still-answers") rebindRemovedManagerCleanup(home, readManagerCleanup(home, space)!, instanceId);
         return { ...stands(space), repair: { state, message: "" } };
       } } as never);
     replaced((path: unknown, ...rest: unknown[]) => { if (String(path) === older) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return Reflect.apply(remove, fs, [path, ...rest]); }, "rmSync");
     try {
       await apply(cleaning, "waits");
-      const again = who === "a person" ? (await cleaning.repairRemoval("older", true)).repair : undefined;
-      assert.deepEqual([again?.state, left.length], [who === "a person" ? "removed-unfinished" : undefined, 0], who);
+      const again = who === "the account" ? undefined : (await cleaning.repairRemoval("older", true)).repair;
+      assert.deepEqual([again?.state, left.length], [who === "the account" ? undefined : "removed-unfinished", 0], who);
       assert.deepEqual([cleaning.spacesForOwner(account.ownerKey).includes("older"), existsSync(older), seen(cleaning, "older")[0]], [true, true, "local-state-error"], who);
     } finally { replaced(remove, "rmSync"); }
     const last = createAccountReconciler(home, start().services, { ...hosts, disconnect: async () => ({}) } as never);

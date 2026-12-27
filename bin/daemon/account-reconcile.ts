@@ -393,14 +393,16 @@ function listedAsRemoved(home: string, space: string, prior: ManagedSpace | unde
   catch { return prior !== undefined && (prior.removedAt !== undefined || withdrawn(home, space, prior.owner, prior.id, prior.revision, null)); }
 }
 
-async function disconnectAccountSpace(services: ServiceConnections, managers: Managers, space: string): Promise<void> {
+const RECORDS_LEFT = "local service records were not fully removed";
+
+/** Take this computer out of the space. False where only its own records of the space are left. */
+async function disconnectAccountSpace(services: ServiceConnections, managers: Managers, space: string): Promise<boolean> {
   await managers.refresh(space);
+  let gone: boolean;
   try { await managers.disconnect(space, { account: true }); }
-  finally {
-    // Also where nothing was asked of the space: what this computer knew of it would refuse the space when it is turned on again.
-    const { state } = await services.disconnect(space);
-    if (state === "local-state-error") throw new Error("local service records were not fully removed");
-  }
+  // Also where nothing was asked of the space: what this computer knew of it would refuse the space when it is turned on again.
+  finally { gone = (await services.disconnect(space)).state !== "local-state-error"; }
+  return gone;
 }
 
 /** The old registration of the space's agent host is gone, and the removal is finished once this computer's own records of the space are
@@ -408,6 +410,12 @@ async function disconnectAccountSpace(services: ServiceConnections, managers: Ma
 async function ownRecordsGone(services: ServiceConnections, space: string, state: ManagedSpace): Promise<boolean> {
   delete state.removalAttempt;
   return (await services.disconnect(space)).state !== "local-state-error";
+}
+
+/** What a repair answers then. */
+function recordsLeft(space: string, state: ManagedSpace, persist: () => void): StaleCleanupOutcome {
+  delete state.removalAttempt; persist();
+  return afterRemovalUnfinished(space, "disconnect", RECORDS_LEFT);
 }
 
 /** Reconcile through the same checked service and Manager operations as local setup. */
@@ -454,7 +462,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   const health = new Map<string, number>();
   let signedIn = new Set<string>();
   const connectedHere = (space: string) => services.status(space).state === "connected" || managers.status(space).state === "answering";
-  const disconnect = (space: string) => disconnectAccountSpace(services, managers, space);
+  const disconnect = async (space: string) => { if (!await disconnectAccountSpace(services, managers, space)) throw new Error(RECORDS_LEFT); };
   let queue = Promise.resolve();
   const serial = <T>(run: () => Promise<T>): Promise<T> => {
     const next = queue.then(run);
@@ -544,15 +552,14 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     if (withdrawnOnly && !withdrawn) throw new Error(hosting ? "This computer is set to host the space again."
       : WITHDRAWAL_NEEDED);
     if (state?.removalAttempt && withdrawn && finishableRemoval(home, space, state.removalAttempt)) {
-      await disconnect(space);
+      if (!await disconnectAccountSpace(services, managers, space)) return { ...managers.status(space), repair: recordsLeft(space, state, persist) };
       finishRemoval(space, state);
       return { ...managers.status(space), repair: { state: "removed" as const, message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
     }
     const result = await managers.repairCleanup(space, { withdrawnOnly });
     if (result.repair.state !== "removed" || !state || wanted(space) || result.hostingIntent !== false) return result;
     if (await ownRecordsGone(services, space, state)) { finishRemoval(space, state); return result; }
-    persist();
-    return { ...result, repair: afterRemovalUnfinished(space, "disconnect", "local service records were not fully removed") };
+    return { ...result, repair: recordsLeft(space, state, persist) };
   });
   const recoverable = (owner: string) => !signedIn.has(owner) || (health.get(owner) ?? 0) >= 3;
   const recoveryFor = (space: string) => {
