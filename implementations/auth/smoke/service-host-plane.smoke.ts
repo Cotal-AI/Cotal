@@ -84,6 +84,13 @@ const wide = await openAuthorityClient({ server: SERVERS, space, dataAccount, la
 await ensureAuthorityStores(await jetstreamManager(wide.nc), new Kvm(wide.nc), space);
 await createEndpointStreams(await jetstreamManager(wide.nc), new Kvm(wide.nc), space);
 const wideKv = await new Kvm(wide.nc).open(epAuthBucket(space));
+// The connections that have asked the broker for the state of the authority stream, which is how a cleanup
+// pass starts, in the order of their questions. A connection is known by its private reply subject.
+const STATE_ASKED = `$JS.API.STREAM.INFO.KV_${epAuthBucket(space)}`;
+const askers: string[] = [];
+const counter = await openAuthorityClient({ server: SERVERS, space, dataAccount, label: `counter:${space}`, grants: (id) => ({ publish: [], subscribe: [`_INBOX_${id}.>`, STATE_ASKED] }), log: quiet });
+counter.nc.subscribe(STATE_ASKED, { callback: (_error, m) => { askers.push(m.reply!.split(".")[0]!); } });
+await counter.nc.flush();
 const dec = new TextDecoder();
 const value = async (key: string) => { const e = await wideKv.get(key); return e && e.operation === "PUT" ? JSON.parse(dec.decode(e.value)) as Record<string, unknown> : null; };
 const revision = async (key: string) => (await wideKv.get(key))?.revision ?? 0;
@@ -438,12 +445,19 @@ try {
   }
   {
     // Z4: a cleanup pass is on its way to a malformed issuance row (simulation) when close begins. The
-    // pass fires within 4 s of the open; the owned broker is paused from 2.5 s, so that pass is still
-    // in flight when close begins at 4.3 s. Close stops the pass, so the row is never judged.
+    // pass fires about 4 s after the open and starts by asking the broker for the stream's state. The
+    // owned broker is paused from 2.5 s, so that question is still unanswered when close begins at 5 s.
+    // It reaches the broker after the pause, where a second connection sees it. The passes at the open came
+    // over the same connection, and the host's own regular question does not, so one question from a
+    // connection of the open proves the pass had started; Z3 sees none for a close alone. Close stops the
+    // pass before it reads the row.
     const g = gate();
     let armed = false, paused = false;
+    const beforeOpen = askers.length;
     const o = await openPlane({ ...enabled, nativeIssuancePruneMs: 4000 }, { effect: async () => { if (armed) { armed = false; paused = true; await g.p; } } });
     const t0 = Date.now();
+    await counter.nc.flush();
+    const ofTheOpen = new Set(askers.slice(beforeOpen));
     const host = o.plane.serviceEndpointHost!;
     await wideKv.create("natkey.not-a-user-key", new TextEncoder().encode("{}"));
     const p = await registered(host);
@@ -454,14 +468,16 @@ try {
     for (let i = 0; i < 50 && !paused; i++) await wait(20);
     await wait(Math.max(0, t0 + 2500 - Date.now()));
     const fencedBefore = await within(o.plane.fenced, 1);
+    const beforePause = askers.length;
     srv.kill("SIGSTOP");
     let closing: Promise<void>;
     try {
-      await wait(Math.max(0, t0 + 4300 - Date.now()));
+      await wait(Math.max(0, t0 + 5000 - Date.now()));
       closing = o.plane.close();
     } finally { srv.kill("SIGCONT"); }
     await wait(800);
-    c.check("Z4 setup: the cleanup pass had not run before close began", paused && fencedBefore === undefined, { paused, fencedBefore });
+    const asked = askers.slice(beforePause).filter((from) => ofTheOpen.has(from)).length;
+    c.check("Z4 setup: the cleanup pass had started and not finished when close began", paused && fencedBefore === undefined && asked === 1, { paused, fencedBefore, asked });
     g.open();
     const r = await inflight;
     c.check("Z4 close stops the cleanup pass, so the decide it drains is applied", r.state === "approved" && r.outcome === "applied", r);
@@ -472,12 +488,19 @@ try {
     await wideKv.delete("natkey.not-a-user-key");
   }
   {
+    const beforeOpen = askers.length;
     const o = await openPlane(enabled);
+    await counter.nc.flush();
+    const ofTheOpen = new Set(askers.slice(beforeOpen));
+    await wait(500);
+    const beforeClose = askers.length;
     await o.plane.close();
     c.check("Z3 an ordinary close stays clean: no fatal, no scanner-death copy, the claim released",
       (await within(o.plane.fenced, 300)) === undefined && !o.logs.some((l) => l.includes("STOPPED scanning")) && (await claimState()) === "released");
+    c.check("Z3 a close alone asks for the stream's state over no connection of the open", ofTheOpen.size > 0 && !askers.slice(beforeClose).some((from) => ofTheOpen.has(from)), { connections: ofTheOpen.size });
   }
 } finally {
+  await counter.close().catch(() => {});
   await wide.close().catch(() => {});
   srv.kill("SIGCONT");
   srv.kill("SIGTERM");
