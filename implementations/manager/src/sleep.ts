@@ -411,6 +411,8 @@ export class ManagerSleep {
         else console.error(`! ${name}: sleeping seat record could not be read: ${rejectionText(error)}`);
         continue;
       }
+      // An ended agent keeps its record until its retirement is written down or confirmed.
+      if (record && this.m["retirement"].pending.has(record.agent.identity.lifecycleUid)) continue;
       if (record?.state === "live" && this.state.userMode && !this.m["resumeRequired"] && record.agent.identity.mode === "user") {
         try {
           const released = readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name);
@@ -422,8 +424,6 @@ export class ManagerSleep {
       }
       if (!record || record.version !== "cotal-seat-record/v2" || (record.state !== "asleep" && record.state !== "waking") || !record.sleep) continue;
       if (record.instanceId !== this.state.managerInstanceId) continue;
-      // An ended agent keeps this record until its retirement is written down or confirmed.
-      if (this.m["retirement"].pending.has(record.agent.identity.lifecycleUid)) continue;
       if (record.agent.identity.mode === "static") {
         const slot = await this.m["staticLifecycle"].readStaticReconcileSlot(name);
         if (slot?.phase !== "active" || slot.actor !== record.agent.identity.id || slot.lifecycleUid !== record.agent.identity.lifecycleUid) continue;

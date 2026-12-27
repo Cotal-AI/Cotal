@@ -16,7 +16,7 @@ import { cotalAuthProvider } from "../../auth/src/provider.js";
 import { ensureCalloutAuth } from "../../auth/src/store.js";
 import { Manager, type ManagedAgent, type ManagerOptions } from "../src/manager.js";
 import { preservationOf } from "../src/preservation.js";
-import { readSeatRecord, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord, type AsleepSeatRecord } from "../src/resume.js";
+import { readSeatRecord, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord, type AsleepSeatRecord, type SeatRecord } from "../src/resume.js";
 import { retireFencedSleepingSeat } from "../src/sleep-relaunch.js";
 
 const { check, finish } = createSuite();
@@ -377,6 +377,7 @@ try {
   }
   for (const [title, newerOwner] of [["a newer agent of the same name", owner], ["another account's agent with the same name", `u_${"b".repeat(26)}`]] as const) {
     const computer = new Computer(), uid = computer.leave("builder"), newer = await computer.seed("builder", undefined, newerOwner);
+    computer.release("builder", newer);
     const manager = computer.manager().loadPending(), held = manager["retirement"].hasHold("builder");
     manager.startPending();
     await pass(5);
@@ -393,23 +394,41 @@ try {
       && computer.pending(uid) !== undefined && manager["retirement"].held("builder")?.target.lifecycleUid === uid, computer.files());
     manager["retirement"].pending.stop();
   }
-  for (const [title, state] of [["an agent that sleeps", "asleep"], ["the record of an agent that ended", "ended"], ["a damaged seat record", undefined], ["a damaged reference to a released seat", "reference"]] as const) {
+  {
     // Beside the pending retirement lies something of another agent with the name.
-    const computer = new Computer(), other = await computer.seed("builder"), uid = computer.leave("builder"), path = join(computer.records, "builder.json");
-    const live = JSON.parse(readFileSync(path, "utf8")) as object, free = state === "asleep";
-    if (state === "asleep" || state === "ended")
-      writeFileSync(path, JSON.stringify({ ...live, version: "cotal-seat-record/v2", state, ...(free ? { sleep: { at: Date.now(), sessionId: "session", reopen: true } } : {}) }), { mode: 0o600 });
-    else if (state === undefined) writeFileSync(path, "{", { mode: 0o600 });
-    else { rmSync(path); writeFileSync(join(computer.records, "builder.runtime-ref"), "{", { mode: 0o600 }); }
-    const staged = state === "asleep" || state === "ended" ? readSeatRecord(computer.root, space, "builder")?.state === state && readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === other : true;
-    const { retirement } = computer.manager().loadPending() as unknown as { retirement: StartedManager["retirement"] };
-    const now = { held: retirement.hasHold("builder"), count: retirement.pendingCount };
-    check(`${title} ${free ? "frees" : "does not free"} the name of an earlier one whose retirement is pending`, staged && now.held === !free && now.count === 1, { staged, uid, ...now });
+    const sleeps = { state: "asleep", sleep: { at: Date.now(), sessionId: "session", reopen: true } };
+    const cases: [title: string, frees: boolean, record: object | "{", reference?: "its own" | "another" | "{"][] = [
+      ["an agent that sleeps", true, sleeps], ["a released seat", true, {}, "its own"],
+      ["the record of an agent that ended", false, { state: "ended" }], ["a damaged seat record", false, "{", "its own"],
+      ["the start record of an agent that was not released", false, {}], ["a released seat with a damaged reference", false, {}, "{"],
+      ["a seat record beside the reference of another agent", false, {}, "another"], ["a released seat with an agent ID that nothing here can check", false, { state: "live", agentUid: `ag_${"b".repeat(26)}` }, "its own"]];
+    for (const [title, frees, change, reference] of cases) {
+      const computer = new Computer(), other = await computer.seed("builder"), uid = computer.leave("builder"), path = join(computer.records, "builder.json");
+      const live = JSON.parse(readFileSync(path, "utf8")) as object;
+      if (change === "{") writeFileSync(path, change, { mode: 0o600 });
+      else if ("state" in change) writeFileSync(path, JSON.stringify({ ...live, version: "cotal-seat-record/v2", ...change }), { mode: 0o600 });
+      if (reference === "{") writeFileSync(join(computer.records, "builder.runtime-ref"), reference, { mode: 0o600 });
+      else if (reference) computer.release("builder", reference === "another" ? mintLifecycleUid() : other);
+      const staged = change === "{" || readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === other;
+      const retirement = computer.manager().loadPending()["retirement"], now = { held: retirement.hasHold("builder"), count: retirement.pendingCount };
+      check(`${title} ${frees ? "frees" : "does not free"} the name of an earlier one whose retirement is pending`, staged && now.held === !frees && now.count === 1, { staged, uid, ...now });
+    }
+  }
+  for (const pending of [false, true]) {
+    // The run of an agent that a stop did not release: its Manager ended with it.
+    const computer = new Computer(), uid = await computer.seed("builder"), recovered: string[] = [];
+    if (pending) computer.leave("builder", uid, false);
+    const manager = computer.manager().loadPending(), sleep = manager["sleepComponent"];
+    const recovery = mock.method(sleep, "recoverStoppedLaunch", async (record: SeatRecord) => { recovered.push(record.agent.identity.lifecycleUid); return true; });
+    await sleep.recoverBootSleepers();
+    recovery.mock.restore();
+    check(pending ? "an interrupted run whose retirement is pending is not kept for another start" : "an interrupted run is looked at for another start", recovered.join() === (pending ? "" : uid), recovered);
+    manager["retirement"].pending.stop();
   }
   {
     // Each seat record is readable and has one thing for which this Manager would not take the agent back.
     const computer = new Computer(), path = join(computer.records, "builder.json"), held: string[] = [];
-    await computer.seed("builder");
+    computer.release("builder", await computer.seed("builder"));
     computer.leave("builder");
     type Stored = { instanceId: string; agent: { space: string; name: string; identity: Record<string, unknown> } };
     const text = readFileSync(path, "utf8"), holds = () => computer.manager().loadPending()["retirement"].hasHold("builder"), free = !holds();
@@ -432,7 +451,7 @@ try {
     const refused = () => !!manager["lifecycleMembershipRefusal"](principalKey(owner, "builder").key)?.includes(`lifecycle ${uid} (name "builder") is retiring`);
     const running = (runningOwner: string, actor: string) => manager.listed().set("builder", { name: "builder", id: principalKey(runningOwner, actor).key, lifecycleUid: mintLifecycleUid(), userOwner: runningOwner } as ManagedAgent);
     const alone = refused();
-    await computer.seed("builder", undefined, other);
+    computer.release("builder", await computer.seed("builder", undefined, other));
     const released = refused();
     running(other, "builder");
     const another = refused();

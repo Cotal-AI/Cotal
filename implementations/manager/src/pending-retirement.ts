@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay } from "./released-adoption-retry.js";
-import { readOwnedPrivateFile, readSeatRecord, seatRecordPath } from "./resume.js";
+import { checkV2SeatRecordLaunch, readOwnedPrivateFile, readReleasedSeatReference, readSeatRecord, seatRecordPath } from "./resume.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
 import { exitProof } from "./runtime/index.js";
 
@@ -195,19 +195,23 @@ export class PendingRetirements {
     console.error(`• ${name}: the retirement of an agent stopped earlier (lifecycle ${lifecycleUid}) goes on${record.exited ? "" : "; its process was not proved to have ended"}`);
   }
 
-  /** Whether another agent has the name on this computer: one that runs, or one whose record says that a stop released it
-   *  or that it sleeps, where this Manager could take it back from that record. Nothing else frees the name, an ended or
-   *  unreadable record included. This decides who uses the name, and never that the earlier agent is retired. */
+  /** Whether another agent has the name on this computer: one that runs, one that sleeps, or one that a stop released and
+   *  whose reference this Manager can take it back by. Nothing else frees the name: a start record alone is what a Manager
+   *  that ended leaves. This decides who uses the name, and never that the earlier agent is retired. */
   private succeeded(name: string): boolean {
     const running = this.deps.running(name);
     if (running) return !this.entries.has(running.lifecycleUid);
     try {
       const { workspaceRoot, space } = this.config;
-      if (readOwnedPrivateFile(seatRecordPath(workspaceRoot, space, name)) === undefined) return false;
+      const path = seatRecordPath(workspaceRoot, space, name);
+      if (readOwnedPrivateFile(path) === undefined) return false;
       const record = readSeatRecord(workspaceRoot, space, name);
       if (!record || record.state === "ended" || record.instanceId !== this.state.managerInstanceId) return false;
-      const { agent } = record;
-      return agent.identity.mode === "user" && agent.space === space && agent.name === name && !this.entries.has(agent.identity.lifecycleUid);
+      const { agent } = record, { mode, lifecycleUid } = agent.identity;
+      if (mode !== "user" || agent.space !== space || agent.name !== name || this.entries.has(lifecycleUid)) return false;
+      if (record.state !== "live") return true;
+      if (record.version === "cotal-seat-record/v2") checkV2SeatRecordLaunch(path, record, lifecycleUid);
+      return readReleasedSeatReference(workspaceRoot, space, name)?.lifecycleUid === lifecycleUid;
     } catch {
       return false;
     }
