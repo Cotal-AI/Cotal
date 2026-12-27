@@ -269,7 +269,7 @@ try {
   );
   await waitFor("the initial turn reports a failure", () => peerCondition === "failed" ? true : undefined);
   await waitFor("the retry reaches the Harness", () =>
-    turnRequests().find((entry) => String(entry.frame?.content).includes("your last turn stopped on an error")));
+    turnRequests().find((entry) => String(entry.frame?.content).includes("an earlier turn stopped on an error")));
   check("the retry does not repeat the message the session already holds", initialRequests().length === 1, initialRequests().length);
   const retryActivity = await waitFor("working retry with prior failure and no current condition", () =>
     peerStatus === "working" && !peerCondition && peerActivity.includes("previous Cotal turn failed") ? peerActivity : undefined);

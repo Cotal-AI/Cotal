@@ -28,7 +28,7 @@ import {
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
 } from "./host-support.js";
-import { formatUnheld, heldAfterFailure } from "./held-messages.js";
+import { formatUnheld, heldBySession, noteGiven, steerable, unserved } from "./held-messages.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { releaseSession, startRun, turnRuns, watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
@@ -61,6 +61,8 @@ export interface HostTurnState {
   wakeQueued: boolean;
   pendingMentionWake: { hint: string } | undefined;
   surfacedIds: string[];
+  /** The deliveries a failed turn was given. They are still owed, and the session may hold them already. */
+  givenKeys: Set<string>;
   plainSends: number;
   nativeTreePreserved: boolean;
   unsettledLapsedDispatches: number;
@@ -210,12 +212,13 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       if (ownerTurnsStarted !== started) return;
     }
     await deps.beforeTurn?.();
+    // When the session's history cannot be read nothing is sent, so it is read before anything is taken.
     // A role request is shown only once its take is recorded (SPEC §8.1). This turn carries every
     // unreserved automatic message, so it takes every held one here, before the session checks
-    // below, which then cover this await too.
-    if (hostState.pendingKickoff === undefined)
+    // below, which then cover these awaits too.
+    const held = await heldBySession(hostState, agent);
+    if (held && hostState.pendingKickoff === undefined)
       await agent.takeChosen("automatic", (preview) => preview.filter((item) => !hostState.reservedIds.has(item.recvKey)));
-    const held = await heldAfterFailure(hostState, agent);
     if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId) {
       hostState.driving = false;
       writeJcodeDiagnostic("[cotal-jcode] deferred turn after steering: native session unavailable\n");
@@ -389,6 +392,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.surfacedIds = [];
       if (committed.length) agent.drainInboxDeliveries(committed);
       agent.releaseInFlight(committed);
+      for (const key of committed) hostState.givenKeys.delete(key);
       // A turn that SUCCEEDS clears the backoff: the next failure starts from the short delay again
       // rather than inheriting a penalty the seat has already recovered from.
       hostState.errorRetryMs = ERROR_RETRY_INITIAL_MS;
@@ -406,6 +410,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // on a `done` for work nobody did, or wait out their deadline (#5918).
       if (isJcodeBusyRefusal(error) && ownSend === hostState.plainSends) agent.unsurfaceTurns(turnIds);
       if (!hostState.nativeTreePreserved || (!hostState.reconnecting && hostState.client === turnClient)) {
+        noteGiven(hostState);
         agent.releaseInFlight(hostState.surfacedIds);
         hostState.surfacedIds = [];
       }
@@ -483,14 +488,6 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     }
   };
 
-  /** The automatic deliveries among `items` the live session has not accepted yet. `surfacedIds` is
-   *  the accepted ledger, so subtracting it is what makes "unserved" mean unserved rather than
-   *  merely queued. */
-  const unserved = (items: readonly InboxItem[]): InboxItem[] => {
-    const surfaced = new Set(hostState.surfacedIds);
-    return items.filter((item) => !surfaced.has(item.recvKey) && !hostState.reservedIds.has(item.recvKey));
-  };
-
   /** Queue directed automatic traffic in Jcode's live session while a turn owns the provider. Jcode
    *  incorporates soft interrupts at its documented safe points (after provider streaming / tools),
    *  including a persisted fallback across a private bridge replacement. Ambient channel chatter
@@ -501,9 +498,10 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     hostState.steering = true;
     try {
       for (;;) {
-        const items = await agent.takeChosen("automatic", (preview) =>
-          unserved(preview).filter((item) => item.kind !== "channel" || item.mentionsMe));
-        if (!items.length || !sessionBusy()) return;
+        // Asked again after the wait: the turn may have ended in it, and the next prompt have taken the same messages.
+        const items = steerable(hostState, await agent.takeChosen("automatic", (preview) =>
+          steerable(hostState, preview).filter((item) => item.kind !== "channel" || item.mentionsMe)));
+        if (!items.length || !turnRuns(hostState)) return;
         const injection = formatInjection(items);
         if (!injection) return;
         const current: JcodeClient = hostState.client;
@@ -544,7 +542,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
           // A request timeout drops only the SDK waiter. The same native session can apply the
           // interrupt later, so do not hand these keys over again during this busy turn.
           // A boundary or connection replacement releases the hold without claiming acceptance.
-          if (hostState.client === current && sessionBusy()
+          if (hostState.client === current && turnRuns(hostState)
             && error instanceof HarnessError && error.code === "timeout") {
             unansweredSteers.add(release);
           } else release();
@@ -555,7 +553,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         hostState.softInterruptFailed = false;
         // If the turn closed or the client was replaced while acceptance was in flight, retain the
         // inbox copy. Jcode may also have queued it, so this deliberately chooses at-least-once.
-        if (!sessionBusy() || hostState.client !== current) {
+        if (!turnRuns(hostState) || hostState.client !== current) {
           release();
           return;
         }
@@ -581,7 +579,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   };
 
   /** What is still owed, counting the held role requests that may be taken now. */
-  const unservedAutomatic = (): InboxItem[] => unserved(agent.inboxPreview("automatic"));
+  const unservedAutomatic = (): InboxItem[] => unserved(hostState, agent.inboxPreview("automatic"));
 
   const fallbackState = (): FallbackState => ({
     stopping: hostState.stopping,
@@ -612,7 +610,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    * and the delivery is attempted again.
    */
   const queueTurnFallback = async (): Promise<void> => {
-    const owed = unservedAutomatic();
+    const owed = steerable(hostState, agent.inboxPreview("automatic"));
     if (!owed.length) return;
     // A LAPSED SEND HAS POISONED ACCEPTANCE ON THIS CONNECTION, and the two obvious responses are
     // both unsafe.
@@ -742,7 +740,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     } else { hostState.deferralStartedAt = undefined; hostState.deferralAnnounced = false; }
     // A role request is shown only once its take is recorded (SPEC §8.1), so the batch is taken here,
     // past every reason above to send nothing.
-    const items = await agent.takeChosen("automatic", unserved);
+    const items = steerable(hostState, await agent.takeChosen("automatic", (preview) => steerable(hostState, preview)));
     const injection = formatInjection(items);
     if (!injection) return;
     const current = hostState.client;

@@ -3,6 +3,7 @@
  * of a turn the TUI owns, and the end of every turn.
  */
 import { HarnessError, type AnyApiEvent, type ApiEvent, type JcodeClient, type RunOptions, type TurnResult } from "@1jehuang/jcode-sdk";
+import { noteGiven } from "./held-messages.js";
 import { jcodeTurnCondition } from "./host-support.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
@@ -83,6 +84,7 @@ export function watchTurnEvents(
         ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
       tuiTurnError = { sessionId: hostState.sessionId, error };
     if (hostState.driving) return;
+    noteGiven(hostState);
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
     const condition = jcodeTurnCondition(error);
