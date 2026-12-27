@@ -1,8 +1,8 @@
 {
   "expected": {
-    "total": 1299,
+    "total": 1301,
     "honest-text": 77,
-    "presence-only-glyph/count": 143,
+    "presence-only-glyph/count": 145,
     "command-ack": 26,
     "non-render/control": 1053
   },
@@ -73,16 +73,30 @@
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
-      "anchor": "`${lastKnown}${present.length} ${present.length === 1 ? \"agent\" : \"agents\"} present.`",
+      "anchor": "`${lastKnown}${counted(shown.length - chats, \"agent\")}${chats ? ` and ${counted(chats, \"chat session\")}` : \"\"} present.`",
       "class": "presence-only-glyph/count",
-      "rationale": "Counts present agents and labels a last-known snapshot without making a progress claim."
+      "rationale": "Counts present agents and chat sessions and labels a last-known snapshot without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "` and ${counted(chats, \"chat session\")}`",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present chat sessions without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "counted(chats, \"chat session\")",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present chat sessions without making a progress claim."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
       "anchor": "matches(present)",
       "class": "non-render/control",
-      "rationale": "Resolves the requested display name among the present agents."
+      "rationale": "Resolves the requested display name or instance ID among the present participants."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",

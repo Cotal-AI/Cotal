@@ -615,4 +615,26 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   );
 }
 
+// The overview finds every participant the roster lists, by name and by id, and says what one is that is no agent.
+{
+  const row = (id: string, name: string, kind: string, status = "idle", meta?: object) => ({ card: { id, name, kind, ...(meta ? { meta } : {}) }, status });
+  const chat = { sessionKind: "chat" };
+  const roster = [row("local.b1", "builder", "agent", "working"), row("local.c1", "sam", "endpoint", "idle", chat), row("local.m1", "manager", "endpoint"),
+    row("local.t1", "twin", "agent"), row("local.t2", "Twin", "endpoint", "waiting", chat), row("local.g1", "gone", "endpoint", "offline", chat)];
+  const agent = Object.assign(agentStub({ roster }), { overviewInbox: () => ({ items: [], heldRoles: 0 }) });
+  const overview = async (target?: string, over = agent) => (await cotalToolSpecs(cfg()).find((s) => s.name === "cotal_overview")!.run(over, cfg(), target === undefined ? {} : { agent: target })).text;
+  const only = (...ids: string[]) => Object.assign(agentStub({ roster: roster.filter((p) => ids.includes(p.card.id)) }), { overviewInbox: () => ({ items: [], heldRoles: 0 }) });
+  assert.deepEqual(
+    { agent: await overview("Builder"), chat: await overview("sam"), endpoint: await overview("manager"), id: await overview("local.c1"), away: await overview("gone"), unknown: await overview("nobody") },
+    { agent: "builder: working, progress unknown", chat: "sam (chat session): idle", endpoint: "manager (endpoint): idle", id: "sam (chat session): idle", away: "gone (chat session): offline", unknown: "No agent named nobody is present." },
+  );
+  assert.equal(await overview("twin"), "More than one participant is named twin. cotal_roster shows the instance ID of each.");
+  assert.deepEqual([await overview("local.t1"), await overview("local.t2")], ["twin: idle", "Twin (chat session): waiting"]);
+  const summary = (await overview()).split("\n");
+  assert.equal(summary[0], "2 agents and 2 chat sessions present.");
+  assert.ok(summary.includes("sam (chat session): idle") && !summary.some((line) => line.startsWith("manager") || line.startsWith("gone")), summary.join("\n"));
+  assert.equal((await overview(undefined, only("local.b1", "local.c1"))).split("\n")[0], "1 agent and 1 chat session present.");
+  assert.equal((await overview(undefined, only("local.b1", "local.m1"))).split("\n")[0], "1 agent present.", "without a chat session the first line is as before");
+}
+
 console.log("✓ orientation smoke passed");
