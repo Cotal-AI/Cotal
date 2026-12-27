@@ -479,6 +479,14 @@ try {
     await serve({ COTAL_ALLOW_CHECKOUT_SEED: "1" });
     let planned: Ack | undefined;
     for (let i = 0; i < 6 && planned?.steps?.find(item => item.step === "connectors")?.outcome !== "fix"; i++) planned = await ask("a", { request: "plan" });
+    for (let i = 0; i < 30; i++) {
+      const now = await queryDaemon({ paths });
+      console.log(`  D ${i} ${JSON.stringify(planned)} || ${JSON.stringify(now.ok ? now.result.managers : now)}`);
+      if (planned?.steps?.find(item => item.step === "connectors")?.outcome === "fix") break;
+      await sleep(1000);
+      planned = await ask("a", { request: "plan" });
+    }
+    console.log(readdirSync(join(config, "cotal", "seed")).join(" "));
     assert.equal(planned!.steps?.find(item => item.step === "connectors")?.outcome, "fix", "A is offered the connector repair");
     assert.match(recordOf("team"), /a previous connector seed was interrupted/, "the service recorded the real connector failure");
     const ran = applies(), refusals = refusedOps("connectors-repair");
