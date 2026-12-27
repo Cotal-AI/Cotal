@@ -2185,8 +2185,8 @@ export class Manager {
     return this.seatCustody.refreshSeatRecord(a);
   }
 
-  protected dropSeatRecord(a: { name: string; lifecycleUid: string }): void {
-    return this.seatCustody.dropSeatRecord(a);
+  protected dropSeatRecord(a: { name: string; lifecycleUid: string }, asleep?: boolean): void {
+    return this.seatCustody.dropSeatRecord(a, asleep);
   }
 
   /** True when a default stop wrote a runtime reference for this exact lifecycle and it is still

@@ -130,7 +130,7 @@ export interface PreservationDeps {
   deprovision: (...args: Parameters<Manager["deprovision"]>) => ReturnType<Manager["deprovision"]>;
   dropInlineSnapshot: (...args: Parameters<Manager["dropInlineSnapshot"]>) => ReturnType<Manager["dropInlineSnapshot"]>;
   dropSeatRecord: (...args: Parameters<Manager["dropSeatRecord"]>) => ReturnType<Manager["dropSeatRecord"]>;
-  recordPendingRetirement: (target: TeardownTarget, exited: boolean) => boolean;
+  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle) => boolean;
   seatExited: (a: { name: string; lifecycleUid: string }) => void;
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   fileDigest: (...args: Parameters<Manager["fileDigest"]>) => ReturnType<Manager["fileDigest"]>;
@@ -662,7 +662,7 @@ export class Preservation {
       // has left the process group keeps running after `cotal down`. The runtime still escalates to
       // SIGKILL after its grace.
       this.recordContinuityAtStop(a, "shutdown");
-      if (a.suppressCleanup || this.deps.recordPendingRetirement(this.parts.seatStop.teardownTarget(a), false)) mayGo.add(a);
+      if (a.suppressCleanup || this.deps.recordPendingRetirement(this.parts.seatStop.teardownTarget(a), false, a.handle)) mayGo.add(a);
       if ((process.platform !== "win32" || a.handle.kind !== "pty") && !recordsItsStop(a.handle)) {
         this.agents.delete(a.name);
         if (mayGo.has(a)) this.dropSeatRecord(a);

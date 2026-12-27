@@ -836,13 +836,18 @@ export const cotalAuthProvider: AuthProvider = {
     return { actorToken, sentinelCreds: callout.sentinelCreds };
   },
 
-  async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody }) {
-    if (expectCustody !== undefined && lifecycleUid === undefined)
-      throw new Error("revokeAgent: expectCustody pins an exact lifecycle, so lifecycleUid is required with it");
+  async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody, heldBy }) {
+    if ((expectCustody !== undefined || heldBy !== undefined) && lifecycleUid === undefined)
+      throw new Error("revokeAgent: a custody pins an exact lifecycle, so lifecycleUid is required with it");
     // The token check and the removal are one transaction: the row compared is the row removed.
     return withManagedGrantTransaction(dir, (tx) => {
       if (actorToken !== undefined && tx.read(owner, actor)?.tokenHash !== hashActorToken(actorToken)) return false;
       if (expectCustody !== undefined) return tx.revokeManagedIf(owner, actor, { lifecycleUid: lifecycleUid!, custody: expectCustody }) === "revoked";
+      if (heldBy !== undefined && tx.read(owner, actor)?.custody !== undefined) {
+        const result = tx.revokeManagedIf(owner, actor, { lifecycleUid: lifecycleUid!, custody: heldBy });
+        if (result === "custody-mismatch") throw new Error(`the grant of "${actor}" at lifecycle ${lifecycleUid} is held by another Manager or by a foreground start, so it was left`);
+        return result === "revoked";
+      }
       return lifecycleUid === undefined ? tx.revokeManaged(owner, actor) : tx.revokeManagedAt(owner, actor, lifecycleUid);
     });
   },

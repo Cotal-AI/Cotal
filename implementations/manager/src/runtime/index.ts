@@ -346,13 +346,15 @@ export function pollProvedExit(handle: AgentHandle, onExit: () => void, watching
  *  runs, while `status()` throws, or when the handle has no `waitForExit`. */
 export function exitProof(handle: AgentHandle): Promise<void> | undefined {
   const wait = handle.waitForExit?.bind(handle);
-  if (!wait) return undefined;
-  let exited: boolean;
-  try {
-    exited = handle.status() === "exited";
-  } catch {
-    return undefined;
-  }
   // Called from a continuation so a wait that throws becomes a rejection.
-  return exited ? Promise.resolve().then(wait) : undefined;
+  return wait && saysExited(handle) ? Promise.resolve().then(wait) : undefined;
+}
+
+/** Whether `handle`'s `status()` says that its child exited. A status that throws says nothing. */
+export function saysExited(handle: AgentHandle): boolean {
+  try {
+    return handle.status() === "exited";
+  } catch {
+    return false;
+  }
 }

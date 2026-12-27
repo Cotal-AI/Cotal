@@ -3,6 +3,7 @@ import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rej
 import { SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace";
 import type { ManagedAgent, FreeSlotCause, StartAgentOpts } from "./manager.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
+import { saysExited, type AgentHandle } from "./runtime/index.js";
 import type { AttachEndReason } from "./session/index.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -61,7 +62,7 @@ export interface NamesCapacityDeps {
   endSessionsForTarget(name: string, lifecycleUid: string, reason: AttachEndReason): void;
   logSeatReaped: (agent: ManagedAgent, cause: FreeSlotCause) => void;
   recordContinuityAtStop: (agent: ManagedAgent, boundary: string) => void;
-  recordPendingRetirement: (target: TeardownTarget, exited: boolean) => boolean;
+  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle) => boolean;
   releasedSeatPending: (agent: ManagedAgent) => boolean;
   dropSeatRecord: (agent: ManagedAgent) => void;
   failSeatTurns: (name: string, lifecycleUid: string) => void;
@@ -221,7 +222,7 @@ export class NamesCapacity {
     // The retirement is written down before the seat's record goes. A released seat's record is the
     // next manager's only pointer to it, so it stays until the retirement is confirmed. Dropping it
     // here let a refused retirement leave the lifecycle active with nothing left for that manager to adopt.
-    const mayGo = !tearsDown || this.deps.recordPendingRetirement(target, a.handle?.status() === "exited");
+    const mayGo = !tearsDown || this.deps.recordPendingRetirement(target, saysExited(a.handle), a.handle);
     if (mayGo && !this.deps.releasedSeatPending(a)) this.deps.dropSeatRecord(a);
     if (a.seatHome) {
       try {

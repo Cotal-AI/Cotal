@@ -64,13 +64,14 @@ export interface RetirementDeps {
   driveStaticRetirement(a: TeardownTarget): Promise<void>;
   awaitHandleExit(handle: AgentHandle): Promise<void>;
   shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }): Promise<void>;
+  /** Remove the record of this exact lifecycle, whether the agent ran or was asleep. */
   dropSeatRecord(a: { name: string; lifecycleUid: string }): void;
   fenceRetiringAcl(a: { id: string; lifecycleUid: string }): Promise<string | undefined>;
   lifecycleMembershipInventory(a: { id: string; lifecycleUid: string }): Promise<{ complete: boolean; channels: string[]; reason?: string }>;
   brokerTeardown<T>(task: Promise<T>, message: string): Promise<T>;
   trackLifecycle(): () => void;
   beginLifecycle(): (() => void) | undefined;
-  running(name: string): { id: string; lifecycleUid: string } | undefined;
+  running(name: string): { lifecycleUid: string } | undefined;
 }
 
 /** Builds the {@link RetirementDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -84,7 +85,7 @@ export function retirementDeps(m: Manager): RetirementDeps {
     driveStaticRetirement: (a) => m["driveStaticRetirement"](a),
     awaitHandleExit: (handle) => m["awaitHandleExit"](handle),
     shredUserSecrets: (failures, family) => m["shredUserSecrets"](failures, family),
-    dropSeatRecord: (a) => m["dropSeatRecord"](a),
+    dropSeatRecord: (a) => m["dropSeatRecord"](a, true),
     fenceRetiringAcl: (a) => m["fenceRetiringAcl"](a),
     lifecycleMembershipInventory: (a) => m["lifecycleMembershipInventory"](a),
     brokerTeardown: (task, message) => withTimeout(task, DEPROVISION_TIMEOUT_MS, message),
@@ -139,9 +140,8 @@ export class Retirement {
       beginLifecycle: () => deps.beginLifecycle(),
       running: (name) => deps.running(name),
       retire: (target) => this.deprovision(target),
-      hold: (name, hold) => this.hold(name, hold),
-      held: (name) => this.held(name),
-      release: (name) => { this.retiring.delete(name); },
+      exited: (target) => this.seatExited(target),
+      replaced: (target) => this.confirmRetirement(target, true),
     }, state);
   }
 
@@ -160,10 +160,16 @@ export class Retirement {
   private lifecycleMembershipInventory(a: { id: string; lifecycleUid: string }) { return this.deps.lifecycleMembershipInventory(a); }
 
   hold(name: string, hold: RetirementHold): void { this.retiring.set(name, hold); }
-  held(name: string): RetirementHold | undefined { return this.retiring.get(name); }
-  hasHold(name: string): boolean { return this.retiring.has(name); }
+  /** The hold on a name: the one its last despawn set, else that of a retirement still written down. */
+  held(name: string): RetirementHold | undefined { return this.retiring.get(name) ?? [...this.pending.holds()].find(({ target }) => target.name === name); }
+  hasHold(name: string): boolean { return this.held(name) !== undefined; }
+  /** The hold that tracks exactly this lifecycle. */
+  private holdOf(a: { name: string; lifecycleUid: string }): RetirementHold | undefined {
+    const held = this.retiring.get(a.name);
+    return held?.target.lifecycleUid === a.lifecycleUid ? held : this.pending.holdOf(a.lifecycleUid);
+  }
   predecessor(name: string): { principal: string; lifecycleUid: string } | undefined { return this.confirmedRetiredPredecessors.get(name); }
-  get pendingCount(): number { return this.retiring.size; }
+  get pendingCount(): number { return this.pending.count(this.retiring); }
   get inFlightCount(): number { return this.deprovisioningFlight.size; }
   rememberRetired(principal: string): void { this.retiredPrincipals.add(principal); }
 
@@ -178,10 +184,10 @@ export class Retirement {
   }
 
   membershipRefusal(caller: string): string | undefined {
-    for (const [name, hold] of this.retiring) {
-      const held = hold.target.userOwner ? hold.target.id : principalKey(DEV_OWNER, hold.target.id).key;
+    for (const { target } of [...this.retiring.values(), ...this.pending.holds()]) {
+      const held = target.userOwner ? target.id : principalKey(DEV_OWNER, target.id).key;
       if (held === caller)
-        return `the caller's lifecycle ${hold.target.lifecycleUid} (name "${name}") is retiring; a retiring incarnation's credential holds no control authority`;
+        return `the caller's lifecycle ${target.lifecycleUid} (name "${target.name}") is retiring; a retiring incarnation's credential holds no control authority`;
     }
     if (this.retiredPrincipals.has(caller))
       return "the caller's lifecycle is retired; a retired incarnation's credential holds no control authority";
@@ -210,8 +216,8 @@ export class Retirement {
     const flight = this.withRetirementSlot(() => this.driveDeprovision(a)).catch((e) => {
       // The next refusal quotes this attempt, also when it failed before the terminal rail. A static
       // teardown has already recorded its own copy.
-      const held = this.retiring.get(a.name);
-      if (held?.target.lifecycleUid === a.lifecycleUid && (this.remoteAuthority || this.userMode || a.userOwner))
+      const held = this.holdOf(a);
+      if (held && (this.remoteAuthority || this.userMode || a.userOwner))
         held.lastError = rejectionText(e);
       throw e;
     }).finally(() => {
@@ -234,8 +240,8 @@ export class Retirement {
       if (a.delegated) {
         // The agent is its user's: only that user's retirement intent retires it, so the name stays
         // held until retireDelegatedAgent confirms the host retired this UID.
-        const held = this.retiring.get(a.name);
-        if (held?.target.lifecycleUid === a.lifecycleUid)
+        const held = this.holdOf(a);
+        if (held)
           held.lastError = `"${a.name}" was launched under a delegated user intent and retires only through its user's retirement intent`;
         return;
       }
@@ -310,35 +316,36 @@ export class Retirement {
       // name says "this lifecycle is fully gone" - false while the mint authority stands), and carry a
       // legible operator copy. A retry re-drives this whole teardown (the same-name-spawn nudge routes
       // through deprovision, not the rail alone), so the revoke is re-attempted, not stranded.
-      const holdRevoke = this.retiring.get(a.name);
-      if (holdRevoke && holdRevoke.target.lifecycleUid === a.lifecycleUid) holdRevoke.standingAuthorityLive = true;
+      const hold = this.holdOf(a);
+      if (hold) hold.standingAuthorityLive = true;
       this.unrevoked.add(a.lifecycleUid);
       try {
         await resolveAuthProvider().revokeAgent({
           dir: userAuthStateDir(this.config.workspaceRoot, this.config.space),
           owner: a.userOwner,
           actor: a.name,
-          // Only this lifecycle's grant: a repeated teardown must not reach a newer agent of that name.
+          // Only this lifecycle's grant, and only while this Manager holds it: a repeated teardown must not reach a
+          // newer agent of that name, and a grant another Manager holds is not revoked and does not count as gone.
           lifecycleUid: a.lifecycleUid,
+          heldBy: { kind: "local-manager", instanceId: this.managerInstanceId },
         });
         this.unrevoked.delete(a.lifecycleUid);
-        const done = this.retiring.get(a.name);
-        if (done && done.target.lifecycleUid === a.lifecycleUid) done.standingAuthorityLive = false;
+        if (hold) hold.standingAuthorityLive = false;
       } catch (e) {
-        const h = this.retiring.get(a.name);
-        if (h && h.target.lifecycleUid === a.lifecycleUid)
-          h.lastError = `the agent's standing mint authority could not be revoked (${rejectionText(e)}); the name stays held so a copied actor token cannot mint fresh credentials. NEXT: a same-name spawn re-drives the full teardown (including the revoke), or recover the auth state.`;
-        console.error(`revoke agent grant ${a.name}: ${rejectionText(e)}`);
+        if (hold)
+          hold.lastError = `the agent's standing mint authority could not be revoked (${rejectionText(e)}); the name stays held so a copied actor token cannot mint fresh credentials. NEXT: a same-name spawn re-drives the full teardown (including the revoke), or recover the auth state.`;
+        const failure = `revoke agent grant ${a.name}: ${rejectionText(e)}`;
+        if (this.pending.isNew(a.lifecycleUid, failure)) console.error(failure);
       }
     }
     const shredFailure = unshredded.length ? `could not shred "${a.name}": ${describeCleanupFailures(unshredded)}` : undefined;
     try {
       const res = await this.deprovisionBroker(a);
-      const h = this.retiring.get(a.name);
-      if (h && h.target.lifecycleUid === a.lifecycleUid) h.lastResources = res;
+      const h = this.holdOf(a);
+      if (h) h.lastResources = res;
     } catch (e) {
-      const h = this.retiring.get(a.name);
-      if (h && h.target.lifecycleUid === a.lifecycleUid) {
+      const h = this.holdOf(a);
+      if (h) {
         h.lastError = rejectionText(e);
         if (e instanceof DeprovisionError) h.lastResources = e.accounting;
       }
@@ -383,7 +390,7 @@ export class Retirement {
   /** The rail round-trip for one retirement (wrapped by {@link requestRetirement}'s single-flight). */
   async driveRetirement(a: { id: string; name: string; lifecycleUid: string }): Promise<void> {
     if (!this.auth && !this.remoteAuthority) return;
-    const held = this.retiring.get(a.name);
+    const held = this.holdOf(a);
     const target = parsePrincipalKey(a.id);
     if (!target) {
       if (held) held.lastError = "the target principal could not be derived; the retirement was not requested";
@@ -404,8 +411,7 @@ export class Retirement {
     const reportFailure = (why: string, unconfirmed = false): void => {
       // An orphan rollback owns no name hold. Re-read after the rail awaits so a successor's
       // hold never receives the predecessor's error or supplies its despawn/retry claims.
-      const current = this.retiring.get(a.name);
-      const held = current?.target.lifecycleUid === a.lifecycleUid ? current : undefined;
+      const held = this.holdOf(a);
       const copy = !unconfirmed ? why : held
         ? `the despawn stopped "${a.name}", but the retirement's completion could NOT be confirmed (${why}). The name stays held - not failed, not done - and a same-name spawn re-drives the same teardown; the auth service also finishes any started retirement on its next boot. NEXT: if the auth rail stays unreachable, recover the stack (\`cotal supervise\`), then re-attempt the same-name spawn.`
         : `the retirement's completion could NOT be confirmed (${why}). No hold reserves the name for this lifecycle.`;
@@ -486,29 +492,32 @@ export class Retirement {
     }
   }
 
-  /** Apply one terminal retirement answer. The predecessor coordinate is recorded only when the
-   *  answer clears this exact lifecycle's hold, never for an ABA-late answer or an incomplete hosted
-   *  teardown whose standing authority still lives. */
-  confirmRetirement(a: { id: string; name: string; lifecycleUid: string }): void {
+  /** Apply one terminal retirement answer. Everything this lifecycle left stays while its standing authority still lives or
+   *  its exit is not proved, and the predecessor coordinate is recorded only when the answer clears this exact lifecycle's
+   *  hold. `replaced` marks an answer the service gave for a later lifecycle of the same principal. */
+  confirmRetirement(a: { id: string; name: string; lifecycleUid: string }, replaced = false): void {
+    if (!replaced) this.pending.confirmedLater(a);
+    const hold = this.holdOf(a);
+    // INT-2: the auth-plane lifecycle retired, but the manager-side STANDING mint authority is not yet revoked. A copied
+    // token could still mint, so neither free the alias nor classify its presence as a completed predecessor.
+    const unfinished = this.unrevoked.has(a.lifecycleUid)
+      ? `the auth-plane lifecycle retired, but the standing mint authority is not yet revoked; the name stays held. ${hold?.lastError ?? ""}`
+      : this.pending.confirm(a);
+    if (unfinished !== undefined) {
+      if (hold && !this.unrevoked.has(a.lifecycleUid)) hold.lastError = unfinished;
+      if (this.pending.isNew(a.lifecycleUid, unfinished)) console.error(`despawn ${a.name}: ${unfinished}`);
+      return;
+    }
     // CAS the hold clear (audit #1 ABA): free the alias ONLY if the current hold is still THIS
     // lifecycle's. A late reply for a retired predecessor must never clear a successor's newer hold.
-    const cur = this.retiring.get(a.name);
-    // The record names this incarnation only, so a confirmed retirement removes it and a successor's
-    // record stays. A mint authority that is still live keeps the record: the seat is gone, and the
-    // next manager has to be able to re-drive the revoke.
-    if (!(cur?.target.lifecycleUid === a.lifecycleUid && cur.standingAuthorityLive)) this.dropSeatRecord(a);
-    if (!this.unrevoked.has(a.lifecycleUid)) this.pending.settle(a.lifecycleUid);
+    const cur = this.held(a.name);
+    // The record names this incarnation only, so a confirmed retirement removes it and a successor's record stays.
+    this.dropSeatRecord(a);
+    this.pending.settle(a.lifecycleUid);
     if (cur && cur.target.lifecycleUid === a.lifecycleUid) {
-      if (cur.standingAuthorityLive) {
-        // INT-2: the auth-plane lifecycle retired, but the manager-side STANDING mint authority is
-        // not yet revoked. A copied token could still mint, so neither free the alias nor classify
-        // its presence as a completed predecessor.
-        console.error(`despawn ${a.name}: the auth-plane lifecycle retired, but the standing mint authority is not yet revoked; the name stays held. ${cur.lastError ?? ""}`);
-      } else {
-        this.confirmedRetiredPredecessors.set(a.name, { principal: a.id, lifecycleUid: a.lifecycleUid });
-        this.retiring.delete(a.name);
-        console.error(`despawn ${a.name}: the agent's retirement completed; the name is free for reuse`);
-      }
+      this.confirmedRetiredPredecessors.set(a.name, { principal: a.id, lifecycleUid: a.lifecycleUid });
+      this.retiring.delete(a.name);
+      console.error(`despawn ${a.name}: the agent's retirement completed; ${this.hasHold(a.name) ? "another earlier agent still holds the name" : "the name is free for reuse"}`);
     } else if (cur) {
       console.error(`despawn ${a.name}: retirement confirmed for a prior lifecycle of "${a.name}"; the current hold is left intact`);
     } else {
@@ -570,9 +579,11 @@ export class Retirement {
   }
 
   /** The process of a stopped agent ended after its slot was freed: its seat record goes when its pending
-   *  retirement is on disk. */
+   *  retirement is on disk, and the rest when the service had confirmed the retirement already. */
   seatExited(a: { name: string; lifecycleUid: string }): void {
-    if (this.pending.exitProved(a.lifecycleUid)) this.dropSeatRecord(a);
+    const proved = this.pending.exitProved(a.lifecycleUid);
+    if (proved?.confirmed) this.confirmRetirement(proved.target);
+    else if (proved?.written) this.dropSeatRecord(a);
   }
 
   /** A cleanup spawned by accepted active-mode work is part of that work for maintenance draining,

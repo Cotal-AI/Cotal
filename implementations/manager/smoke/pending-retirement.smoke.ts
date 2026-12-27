@@ -42,11 +42,19 @@ class StartedManager extends Manager {
   loadPending(): this { this["bootComponent"]["resumeStopped"](); return this; }
   startPending(): this { this["retirement"].pending.start(); return this; }
   listed(): Map<string, ManagedAgent> { return this.agents; }
+  /** Free the slot of a running agent whose process ended. */
+  trackStoppedForTest(uid: string, owner: string): void {
+    const agent = { name: "builder", agent: "pi", id: principalKey(owner, "builder").key, lifecycleUid: uid, userOwner: owner, spawner: "operator", startedAt: Date.now(),
+      handle: { name: "builder", kind: "tmux", status: () => "exited", stop: () => {}, waitForExit: async () => {} }, launch: { source: { kind: "persona", ref: "builder" }, allowSubscribe: [] } } as unknown as ManagedAgent;
+    this.agents.set("builder", agent);
+    this["stopAndTrack"](agent, { kind: "stopped-shutdown" });
+  }
 }
 
 const secret = "pending-retirement-fixture", hour = 3_600_000;
-/** `refused` turns down the first of the service's two steps. `replaced` accepts it, and then finds a newer agent. */
-type Answer = "away" | "refused" | "replaced" | "retired";
+/** `refused` turns down the first of the service's two steps. `unconfirmed` accepts it and answers the second without
+ *  confirming, as for a registration that ended, a refusal or a newer agent. */
+type Answer = "away" | "refused" | "unconfirmed" | "retired";
 
 /** A hosted space with one computer. Its Managers share a workspace, an instance ID and the service. */
 class Computer {
@@ -55,18 +63,21 @@ class Computer {
   readonly store = workspaceSecretStore(this.root);
   readonly records = join(this.root, ".cotal", "seat-records", space);
   answer: Answer = "away";
+  /** What the service answers for one lifecycle, where it differs. */
+  readonly answers = new Map<string, Answer>();
   /** The lifecycles the service was asked to retire, with the time. */
   readonly asked: { uid: string; at: number }[] = [];
 
   manager(account = owner, instanceId = this.instanceId): StartedManager {
     const remoteAuthority = { space, instanceId, owner: account, prepareAgentRetirement: async ({ target }: { target: { lifecycleUid: string } }) => {
       this.asked.push({ uid: target.lifecycleUid, at: Date.now() });
-      if (this.answer === "away") throw Object.assign(new Error("the service is away"), { status: 503 });
-      if (this.answer === "refused") throw Object.assign(new Error("the service refused"), { status: 409 });
+      const answer = this.answers.get(target.lifecycleUid) ?? this.answer;
+      if (answer === "away") throw Object.assign(new Error("the service is away"), { status: 503 });
+      if (answer === "refused") throw Object.assign(new Error("the service refused"), { status: 409 });
     } } as unknown as NonNullable<ManagerOptions["remoteAuthority"]>;
     const manager = new StartedManager({ space, servers: "nats://127.0.0.1:1", runtime: "pty", workspaceRoot: this.root, remoteAuthority }).signedIn(instanceId);
     const retirement = manager["retirement"];
-    retirement.driveRetirement = async (a) => this.answer === "replaced" ? retirement.pending.answered(a) : retirement.confirmRetirement(a);
+    retirement.driveRetirement = async (a) => (this.answers.get(a.lifecycleUid) ?? this.answer) === "unconfirmed" ? retirement.pending.answered(a) : retirement.confirmRetirement(a);
     return manager;
   }
 
@@ -87,13 +98,14 @@ class Computer {
     return uid;
   }
 
-  /** An agent `manager` runs. Its process ends when it is stopped, or with `lingers` only when `end` is called. */
-  async run(manager: StartedManager, name: string, lingers = false): Promise<{ agent: ManagedAgent; uid: string; end: () => void }> {
+  /** An agent `manager` runs. Its process ends when it is stopped, or with `lingers` only when `end` is called. With
+   *  `givesUp` a wait for the exit fails while the process runs, as a runtime's wait does after its limit. */
+  async run(manager: StartedManager, name: string, lingers = false, givesUp = false): Promise<{ agent: ManagedAgent; uid: string; end: () => void }> {
     const uid = await this.seed(name);
     let running = true, end!: () => void;
     const ended = new Promise<void>((done) => { end = () => { running = false; done(); }; });
     const handle: AgentHandle = { name, kind: "tmux", status: () => running ? "running" : "exited", stop: () => { if (!lingers) end(); },
-      waitForExit: () => ended, interrupt: () => {}, attach: () => { throw new Error("not attachable"); } };
+      waitForExit: () => givesUp && running ? Promise.reject(new Error("the process did not exit in time")) : ended, interrupt: () => {}, attach: () => { throw new Error("not attachable"); } };
     const agent = { name, agent: "pi", id: principalKey(owner, name).key, lifecycleUid: uid, userOwner: owner, spawner: "operator", startedAt: Date.now(), handle,
       launch: { source: { kind: "persona", ref: name }, allowSubscribe: [] } } as unknown as ManagedAgent;
     manager.listed().set(name, agent);
@@ -105,6 +117,13 @@ class Computer {
   }
 
   files(): string[] { return existsSync(this.records) ? readdirSync(this.records).sort() : []; }
+  /** The file an earlier Manager left for a stopped agent. */
+  leave(name: string, uid = mintLifecycleUid(), exited = true, actorOwner = owner): string {
+    mkdirSync(this.records, { recursive: true, mode: 0o700 });
+    writeFileSync(join(this.records, `${uid}.retirement`), JSON.stringify({ version: "cotal-pending-retirement/v1", space, instanceId: this.instanceId, account: owner,
+      name, owner: actorOwner, actor: name, lifecycleUid: uid, exited }), { mode: 0o600 });
+    return uid;
+  }
   pending(uid: string): Record<string, unknown> | undefined {
     const path = join(this.records, `${uid}.retirement`);
     return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> : undefined;
@@ -136,6 +155,26 @@ try {
   check("ending an earlier agent leaves the grant of a newer agent with its name", findManagedActor(dir, owner, "builder")?.lifecycleUid === newer);
   await retirement.deprovision(target(newer));
   check("ending an agent revokes its own grant", findManagedActor(dir, owner, "builder") === undefined);
+
+  // The grant names the Manager that holds it.
+  const grantFile = join(dir, "managed-actors", `${owner}.builder.json`), foreign = mintLifecycleUid(), legacy = mintLifecycleUid();
+  await cotalAuthProvider.grantAgent({ store, dir, space, owner, actor: "builder", lifecycleUid: foreign, scope: [], allowSubscribe: [], allowPublish: [],
+    custody: { kind: "local-manager", instanceId: mintLifecycleUid() } });
+  retirement.hold("builder", { opId: "foreign", owner, actor: "builder", target: target(foreign), startedAt: Date.now() });
+  await retirement.deprovision(target(foreign));
+  retirement.confirmRetirement(target(foreign));
+  check("a grant that another Manager holds is left, and the retirement does not count as done", findManagedActor(dir, owner, "builder")?.lifecycleUid === foreign
+    && retirement.hasHold("builder") && !!retirement.held("builder")?.lastError?.includes("another Manager"), retirement.held("builder"));
+  const undone = await manager["provisionUserAgent"]("builder", { lifecycleUid: foreign, specOwner: owner, spawner: `${owner}.nobody`, subscribe: [], allowSubscribe: [],
+    allowPublish: [], capabilities: [], channelMode: { enabled: false } } as unknown as Parameters<StartedManager["provisionUserAgent"]>[1]);
+  check("so is it after a refused start, which says so", findManagedActor(dir, owner, "builder")?.lifecycleUid === foreign && "error" in undone && undone.error.includes("another Manager"), undone);
+  retirement["retiring"].delete("builder");
+  rmSync(grantFile, { force: true });
+  await grant("builder", legacy);
+  const { custody: _custody, ...untagged } = JSON.parse(readFileSync(grantFile, "utf8")) as Record<string, unknown>;
+  writeFileSync(grantFile, JSON.stringify(untagged), { mode: 0o600 });
+  await retirement.deprovision(target(legacy));
+  check("a grant from before grants named their holder is revoked", findManagedActor(dir, owner, "builder") === undefined);
 
   // This start is refused before it writes a grant of its own.
   await grant("builder", newer);
@@ -193,6 +232,30 @@ try {
     check("it goes once the exit is proved", computer.files().join() === `${uid}.retirement` && computer.pending(uid)?.exited === true, computer.files());
     manager["retirement"].pending.stop();
   }
+  for (const givesUp of [false, true]) {
+    // The service confirms while the process still runs.
+    const computer = new Computer(), manager = computer.manager().startPending(), kept = (uid: string) => [`builder.json`, `${uid}.retirement`].sort().join();
+    const { agent, uid, end } = await computer.run(manager, "builder", true, givesUp);
+    computer.answer = "retired";
+    computer.stop(manager, agent);
+    await pass(5);
+    const before = computer.files().join() === kept(uid) && manager["retirement"].hasHold("builder"), asked = computer.asked.length;
+    end();
+    await pass(givesUp ? 10 : 1);
+    const title = givesUp ? "also when the wait for the exit had given up" : "a confirmed retirement keeps the seat record, its file and the name until the exit is proved";
+    check(title, before && asked === 1 && computer.files().length === 0 && !manager["retirement"].hasHold("builder") && computer.asked.length === 1, { before, files: computer.files(), asked: computer.asked });
+    manager["retirement"].pending.stop();
+  }
+  {
+    // The Manager ended before it could prove the exit.
+    const computer = new Computer(), uid = computer.leave("builder", await computer.seed("builder"), false);
+    computer.answer = "retired";
+    const manager = computer.manager().loadPending().startPending(), said = logs.length;
+    await pass(3_600);
+    check("the next Manager keeps all three as well, and says once what is missing", computer.files().join() === [`builder.json`, `${uid}.retirement`].sort().join() && manager["retirement"].hasHold("builder")
+      && computer.asked.length === 1 && logs.slice(said).filter((line) => line.includes("not proved to have ended")).length === 1 && !!manager["retirement"].held("builder")?.lastError?.includes("not proved"), logs.slice(said));
+    manager["retirement"].pending.stop();
+  }
   {
     const computer = new Computer(), manager = computer.manager().startPending();
     const { agent, uid } = await computer.run(manager, "builder");
@@ -212,6 +275,31 @@ try {
     check("a sleeping agent that is ended leaves its retirement on disk too", computer.files().join() === `${uid}.retirement` && computer.asked.length === 1, computer.files());
     manager["retirement"].pending.stop();
   }
+  for (const crashed of [false, true]) {
+    // Its own record stays: the file could not be written, or the Manager ended between the two writes.
+    const computer = new Computer(), uid = await computer.seed("sleeper");
+    const live = readSeatRecord(computer.root, space, "sleeper")!;
+    const asleep = { ...live, version: "cotal-seat-record/v2", state: "asleep", sleep: { at: Date.now(), sessionId: "session", reopen: true } } as AsleepSeatRecord;
+    writeAsleepSeatRecord(computer.root, asleep);
+    let manager = computer.manager().startPending(), recovered = false;
+    if (crashed) {
+      computer.leave("sleeper", uid);
+      manager = computer.manager().loadPending().startPending();
+      await manager["sleepComponent"].recoverBootSleepers();
+      recovered = manager["sleepComponent"]["asleep"].has("sleeper");
+    } else {
+      mkdirSync(join(computer.records, `${uid}.retirement`, "taken"), { recursive: true });
+      await retireFencedSleepingSeat(manager, manager["config"], manager["startState"], "sleeper", asleep);
+    }
+    await pass(1);
+    const left = readSeatRecord(computer.root, space, "sleeper")?.state;
+    if (!crashed) rmSync(join(computer.records, `${uid}.retirement`), { recursive: true });
+    computer.answer = "retired";
+    await pass(60);
+    check(crashed ? "a sleeping agent whose retirement is pending is not taken up again, and its record goes with the retirement" : "the record of a sleeping agent goes with its retirement, also when that could not be written down",
+      left === "asleep" && !recovered && readSeatRecord(computer.root, space, "sleeper") === undefined && !manager["retirement"].hasHold("sleeper"), { left, recovered, files: computer.files() });
+    manager["retirement"].pending.stop();
+  }
   {
     const computer = new Computer(), first = computer.manager();
     const agents = [await computer.run(first, "one"), await computer.run(first, "two")];
@@ -222,37 +310,45 @@ try {
     await pass(1);
     check("the next Manager finishes them", computer.asked.length === 4 && computer.files().length === 0 && !second["retirement"].hasHold("one") && !second["retirement"].hasHold("two"), computer.files());
   }
-  for (const [title, newerOwner, ends] of [["an agent that replaced the earlier one", owner, true], ["another account's agent with the same name", `u_${"b".repeat(26)}`, false]] as const) {
-    const computer = new Computer(), first = computer.manager();
-    const { agent, uid } = await computer.run(first, "builder");
-    computer.stop(first, agent);
-    await pass(1);
-    const newer = await computer.seed("builder", undefined, newerOwner);
-    const second = computer.manager().loadPending();
-    const held = second["retirement"].hasHold("builder");
-    second.startPending();
-    await pass(1);
-    const whileAway = computer.pending(uid) !== undefined;
-    computer.answer = "replaced";
+  for (const [title, newerOwner, ends] of [["a newer agent of the same name", owner, true], ["another account's agent with the same name", `u_${"b".repeat(26)}`, false]] as const) {
+    const computer = new Computer(), uid = computer.leave("builder"), newer = await computer.seed("builder", undefined, newerOwner);
+    const manager = computer.manager().loadPending(), held = manager["retirement"].hasHold("builder");
+    manager.startPending();
+    await pass(5);
+    computer.answer = "unconfirmed";
     await pass(30);
-    check(`${title} is not held and keeps its record and secrets`, !held && readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === newer
+    check(`${title} is not held and keeps its record and secrets`, !held && !manager["retirement"].hasHold("builder") && readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === newer
       && computer.secrets("builder", newer).every((path) => existsSync(path)) && computer.asked.every((asked) => asked.uid === uid));
-    check(`${ends ? "the earlier retirement ends then, on the service's answer" : "it does not end the earlier retirement"}`, whileAway && (computer.pending(uid) === undefined) === ends);
-    second["retirement"].pending.stop();
+    check("its presence and an answer without a confirmation do not end the earlier retirement", computer.pending(uid) !== undefined && computer.asked.length > 1, computer.files());
+    // The newer agent is stopped, and the service confirms that one.
+    computer.answers.set(newer, "retired");
+    manager["trackStoppedForTest"](newer, newerOwner);
+    await pass(5);
+    check(ends ? "the service's confirmation for the newer one ends it, since one name has one current agent there" : "the service's confirmation for another account's agent does not",
+      computer.secrets("builder", newer).every((path) => !existsSync(path)) && (computer.pending(uid) === undefined) === ends && manager["retirement"].hasHold("builder") === !ends, computer.files());
+    manager["retirement"].pending.stop();
+  }
+  for (const answer of ["refused", "unconfirmed"] as const) {
+    const computer = new Computer(), uid = computer.leave("builder");
+    computer.answer = answer;
+    const manager = computer.manager().loadPending(), waits = manager["retirement"].pendingCount;
+    manager.startPending();
+    await pass(1 + hour / 1_000);
+    check(`a name stays taken while the service does not confirm (${answer}), and is asked for with longer pauses`, manager["retirement"].hasHold("builder") && computer.pending(uid) !== undefined
+      && computer.asked.map(({ at }, i, all) => i && (at - all[i - 1]!.at) / 1_000).join() === "0,300,900,1800", computer.asked);
+    check("it does not keep the Manager from stopping once the service has answered", waits === 1 && manager["retirement"].pendingCount === 0, waits);
+    manager["retirement"].pending.stop();
   }
   {
-    const computer = new Computer(), first = computer.manager();
-    const { agent, uid } = await computer.run(first, "builder");
-    computer.stop(first, agent);
-    await pass(1);
-    computer.answer = "refused";
-    const second = computer.manager().loadPending(), held = second["retirement"].hasHold("builder"), before = computer.asked.length;
-    second.startPending();
-    await pass(1);
-    check("a refusal gives a name held since the start back to the service", held && !second["retirement"].hasHold("builder") && computer.pending(uid) !== undefined);
-    await pass(hour / 1_000);
-    check("and is asked again with longer pauses", computer.asked.slice(before).map(({ at }, i, all) => i && (at - all[i - 1]!.at) / 1_000).join() === "0,300,900,1800", computer.asked.slice(before));
-    second["retirement"].pending.stop();
+    const computer = new Computer(), [one, two] = [computer.leave("builder"), computer.leave("builder", undefined, true, `u_${"b".repeat(26)}`)];
+    computer.answers.set(one, "retired");
+    const manager = computer.manager().loadPending().startPending();
+    await pass(2);
+    const held = manager["retirement"].held("builder")?.target.lifecycleUid;
+    computer.answers.set(two, "retired");
+    await pass(10);
+    check("two earlier agents of one name hold it until both are retired", held === two && computer.files().length === 0 && !manager["retirement"].hasHold("builder"), { one, two, held });
+    manager["retirement"].pending.stop();
   }
   {
     // Each file is a valid one with one thing wrong.
@@ -298,6 +394,26 @@ try {
     await pass(5);
     check("a confirmed retirement stays on disk until the agent's grant is removed", kept && !existsSync(file) && findManagedActor(dir, owner, "keeper") === undefined, { kept });
     manager["retirement"].pending.stop();
+
+    // The next Manager finds the retirement of another agent, and still cannot remove its grant.
+    const next = mintLifecycleUid(), nextFile = join(root, ".cotal", "seat-records", space, `${next}.retirement`);
+    await grant("keeper", next);
+    writeFileSync(nextFile, JSON.stringify({ version: "cotal-pending-retirement/v1", space, instanceId, account: "local", name: "keeper", owner, actor: "keeper", lifecycleUid: next, exited: true }), { mode: 0o600 });
+    const later = new StartedManager({ space, servers: "nats://127.0.0.1:1", runtime: "pty", workspaceRoot: root }).signedIn(instanceId, auth), { pending } = later["retirement"];
+    later["retirement"].deprovisionBroker = async () => ({}) as Awaited<ReturnType<typeof retirement.deprovisionBroker>>;
+    later["retirement"].requestRetirement = async (a) => pending.answered(a);
+    const stillFailing = mock.method(cotalAuthProvider, "revokeAgent", () => { throw new Error("the grants cannot be written"); }), said = logs.length;
+    later.loadPending().startPending();
+    await pass(1);
+    const afterAnswer = later["retirement"].hasHold("keeper") && existsSync(nextFile);
+    later["retirement"].requestRetirement = async (a) => later["retirement"].confirmRetirement(a);
+    await pass(2_000);
+    check("an answer does not free the name while the grant stands", afterAnswer && later["retirement"].hasHold("keeper") && existsSync(nextFile), logs.slice(said));
+    check("a revoke that keeps failing is said once", ["revoke agent grant", "is not yet revoked"].every((text) => logs.slice(said).filter((line) => line.includes(text)).length === 1), logs.slice(said));
+    stillFailing.mock.restore();
+    await pass(hour / 1_000);
+    check("and both go with the grant", !later["retirement"].hasHold("keeper") && !existsSync(nextFile) && findManagedActor(dir, owner, "keeper") === undefined);
+    later["retirement"].pending.stop();
   }
   mock.timers.reset();
   quiet.mock.restore();

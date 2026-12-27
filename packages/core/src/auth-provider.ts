@@ -514,8 +514,10 @@ export interface AuthProvider extends Extension {
    *  connects die immediately (both boundaries read the ledger fresh); an already-live
    *  connection dies at its bearer-bound JWT expiry (live eviction is a separate lever).
    *  `expectCustody` revokes only while the row still names both `lifecycleUid` (then required)
-   *  and exactly that custody, read under the same lock as the removal. */
-  revokeAgent(opts: { dir: string; owner: string; actor: string; lifecycleUid?: string; actorToken?: string; expectCustody?: ManagedGrantCustody }): Promise<boolean>;
+   *  and exactly that custody, read under the same lock as the removal. `heldBy` is for the holder's own
+   *  cleanup, also pinned to `lifecycleUid`: a row from before rows recorded their custody counts as held,
+   *  and a row that another custody holds is left and throws, so that it never reads as gone. */
+  revokeAgent(opts: { dir: string; owner: string; actor: string; lifecycleUid?: string; actorToken?: string; expectCustody?: ManagedGrantCustody; heldBy?: ManagedGrantCustody }): Promise<boolean>;
   /**
    * Read-only FRESH capability-scope read for one granted principal — `undefined` when the
    * principal holds no grant (for an authorization read, unknowable is "no grant": fail-closed).

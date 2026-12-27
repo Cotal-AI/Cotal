@@ -232,7 +232,8 @@ export class UserProvision {
       // and revokes the grant, but only logs a failed revoke, so the revoke is attempted here first.
       // Each failure joins the refusal, so the caller learns what this spawn left behind.
       const failed: CleanupFailure[] = [];
-      await attemptCleanup(failed, "revoke agent grant", () => provider.revokeAgent({ dir, owner, actor: name, lifecycleUid: opts.lifecycleUid }));
+      await attemptCleanup(failed, "revoke agent grant", () => provider.revokeAgent({ dir, owner, actor: name, lifecycleUid: opts.lifecycleUid,
+        heldBy: { kind: "local-manager", instanceId: this.managerInstanceId } }));
       await attemptCleanup(failed, "deprovision", () =>
         this.deps.deprovision({ id: principalKey(owner, name).key, name, lifecycleUid: opts.lifecycleUid, userOwner: owner, secretPaths: files }));
       const leftover = failed.length ? `; cleanup failed: ${describeCleanupFailures(failed)}` : "";

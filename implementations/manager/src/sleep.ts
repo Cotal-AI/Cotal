@@ -154,6 +154,8 @@ export class ManagerSleep {
       }
       if (!record || record.version !== "cotal-seat-record/v2" || (record.state !== "asleep" && record.state !== "waking") || !record.sleep) continue;
       if (record.instanceId !== this.state.managerInstanceId) continue;
+      // An ended agent keeps this record until its retirement is written down or confirmed.
+      if (this.m["retirement"].pending.has(record.agent.identity.lifecycleUid)) continue;
       if (record.agent.identity.mode === "static") {
         const slot = await this.m["staticLifecycle"].readStaticReconcileSlot(name);
         if (slot?.phase !== "active" || slot.actor !== record.agent.identity.id || slot.lifecycleUid !== record.agent.identity.lifecycleUid) continue;
