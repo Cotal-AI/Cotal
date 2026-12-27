@@ -813,6 +813,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return child ? singleFlight(l, child, selected, () => probeOnce(l, selected)) : probeOnce(l, selected);
   };
   const refresh = async (space: string): Promise<HostedManager> => {
+    if (attachingUnits && !live.get(space)?.child) await attachingUnits; // An agent host that ran before this service is known only then.
     const l = live.get(space);
     if (handoffPending && l?.child) return { ...status(space), state: "starting", reason: "an installed generation transition is pending", next: command(`wait for activation or read \`cotal daemon status --space ${space}\``) };
     if (!l?.child || !l.view.instanceId || l.stopping || l.starting || recordError(space)) return status(space);

@@ -731,7 +731,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       refresh: async space => await managerViaDaemon(opts, { op: "manager-status", space }) as HostedManager,
       start: async space => await managerViaDaemon(opts, { op: "manager-start", space }) as HostedManager,
     }));
-    const inspectedExisting = ran.state === "answering" && manager.state === "answering";
+    const inspectedExisting = ran.pid !== undefined && manager.state === "answering" && manager.pid === ran.pid;
     let refreshed = false;
     const newlyResolvable = hasNewApplications(manager);
     if (newlyResolvable) refreshed = await refreshApplications(effectiveOpts, steps);

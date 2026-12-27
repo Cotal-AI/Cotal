@@ -21,6 +21,8 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const cliEntry = join(repo, "bin/dist/cotal.js");
 const version = (JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")) as { version: string }).version;
 const root = mkdtempSync(join(tmpdir(), "dspr-"));
+/** The process of the agent host that answers. */
+const HOST_PID = 4242;
 
 const idpServer = createHttpServer((_req, res) => { res.writeHead(404).end("{}"); });
 await new Promise<void>(resolve => idpServer.listen(0, "127.0.0.1", resolve));
@@ -136,6 +138,8 @@ async function runCell(opts: CellOptions): Promise<void> {
   let catalogRefresh: "ok" | "failed" = "ok";
   /** What the space answers, and whether its agent host runs before setup asks for a start. */
   let spaceAnswer: Record<string, unknown> = { outcome: "ready-to-host" }, hostRuns = true;
+  /** How the agent host stands when it is asked for the first time, where that differs from later. */
+  let stoodBefore: Record<string, unknown> | undefined;
   /** The service started before an update, so it doesn't know the question about an agent host, though its worker is of this version. */
   let olderOwner = false;
 
@@ -171,10 +175,12 @@ async function runCell(opts: CellOptions): Promise<void> {
         const connectors = opts.refreshWanted && !restarted
           ? [{ agent: "claude", state: "unavailable", reason: "claude harness needs claude on PATH" }]
           : [{ agent: "claude", state: "available" }];
-        const managers = [{ space: "alpha", state: "answering", instanceId: "mgr_1", connectors }];
+        const managers = [{ space: "alpha", state: "answering", pid: HOST_PID, instanceId: "mgr_1", connectors }];
         if (req.op === "manager-start") hostRuns = true;
+        const stood = req.op === "manager-status" ? stoodBefore : undefined;
+        if (stood) stoodBefore = undefined;
         const spaceResult = req.op === "connect-check" ? { space: "alpha", ...spaceAnswer }
-          : req.op === "manager-status" || req.op === "manager-start" ? hostRuns ? managers[0] : { space: "alpha", state: "stopped" }
+          : req.op === "manager-status" || req.op === "manager-start" ? stood ?? (hostRuns ? managers[0] : { space: "alpha", state: "stopped" })
           : undefined;
         const account = {
           idpUrl: idp,
@@ -314,6 +320,21 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
         console.log(`  ✓ ${service}: a space that isn't the one this computer knew, or that can't be told, is neither turned on nor started`);
       }
       olderOwner = false;
+      // The agent host answers once the space is on. Only one that ran before is asked to look for its agent apps again.
+      for (const [stood, before] of [
+        [{ state: "answering", pid: HOST_PID }, true],
+        [{ state: "starting", pid: HOST_PID }, true],
+        [{ state: "stopped" }, false],
+        [{ state: "starting", pid: HOST_PID + 1 }, false],
+      ] as const) {
+        spaceAnswer = { outcome: "ready-to-host" };
+        stoodBefore = { space: "alpha", ...stood };
+        const from = ops.length, done = await setupCli(dir, env, "--space", "alpha", "--json");
+        assert.deepEqual([done.code, JSON.parse(done.stdout).result?.state], [0, "connected"], done.stdout);
+        assert.deepEqual(ops.slice(from).filter(op => op === "space-intent" || op.startsWith("manager")),
+          ["manager-status", "space-intent", "manager-status", ...(before ? ["manager-start"] : [])], `the host was ${JSON.stringify(stood)} before`);
+      }
+      console.log("  ✓ an agent host that ran before is asked to look again, whatever it was doing, and one that setup started isn't");
       const discoveryAt = ops.length;
       const missingSetup = await setupCli(dir, env, "--space", "absent", "--json");
       const missing = JSON.parse(missingSetup.stdout).error;

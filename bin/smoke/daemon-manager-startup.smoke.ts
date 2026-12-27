@@ -267,7 +267,7 @@ async function preProcessStartRows(home: string, idp: string): Promise<void> {
   const hosted = createHostedManagers(home, undefined, undefined, undefined, { failed: diskFull.observe, wrote: diskFull.wrote }, paths);
   const native = { prepareLaunch: platformManagerHost.prepareLaunch, launch: platformManagerHost.launch, inactive: platformManagerHost.inactive, reap: platformManagerHost.reap };
   let preparations = 0, rechecks = 0;
-  let inactive = false;
+  let inactive = false, looked: Promise<void> | undefined;
   const full = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
   try {
     platformManagerHost.prepareLaunch = async where => {
@@ -276,6 +276,7 @@ async function preProcessStartRows(home: string, idp: string): Promise<void> {
     platformManagerHost.launch = async () => { throw new ManagerUnitIdentityTimeout(); };
     platformManagerHost.inactive = async () => {
       rechecks++;
+      await looked;
       if (inactive) return true;
       throw new Error("fixture: native unit identity is still unconfirmed");
     };
@@ -305,7 +306,17 @@ async function preProcessStartRows(home: string, idp: string): Promise<void> {
     assert.ok(first.state === "starting" && !first.pid);
     // The unit later reports inactive. Adoption frees the retained unit, then starts again.
     inactive = true;
-    await hosted.attachUnits();
+    // Until then it isn't known whether an agent host runs, so a status read waits for that.
+    let found = () => {}, read = false;
+    looked = new Promise(resolve => { found = resolve; });
+    const lookedBefore = rechecks, attaching = hosted.attachUnits();
+    const asked = hosted.refresh(identitySpace).then(() => { read = true; });
+    for (const end = Date.now() + 15_000; rechecks === lookedBefore && Date.now() < end;) await pause(25);
+    assert.ok(rechecks > lookedBefore, "the running agent hosts are being looked for");
+    await pause(100);
+    assert.equal(read, false, "it waits for the adoption");
+    found();
+    await Promise.all([attaching, asked]);
     await hosted.disconnect(identitySpace, { local: true });
     assert.equal(hosted.status(identitySpace).state, "stopped");
     assert.equal(hosted.status(identitySpace).unitUnconfirmedSince, undefined);
