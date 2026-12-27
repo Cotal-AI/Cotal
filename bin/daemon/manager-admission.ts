@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
-import { tryServiceAdmission } from "./agent-app-admission.js";
+import { serviceRestarting, tryServiceAdmission } from "./agent-app-admission.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { GenerationRefusalError, HostedWorkflowsActive, type hostedManagerChildren } from "./manager-children.js";
@@ -77,10 +77,31 @@ export async function releaseRetainedSeats(_live: Map<string, Live>, attempts: M
   }));
 }
 
+/** The admission this process holds for its starts, by the service's state folder. */
+const held = new Map<string, { starts: number; readonly release: () => void }>();
+
+/** Admit one start. The admission keeps a change of the service and the starts apart. It doesn't keep the starts apart from each other:
+ *  those that run at the same time hold it together, and the last one gives it back. */
 export function acquireManagerAdmission(home: string, daemonHome?: string): (() => void) | undefined {
-  return tryServiceAdmission(daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome));
+  const paths = daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome), own = held.get(paths.state);
+  if (own && serviceRestarting(paths)) return undefined;
+  const release = own?.release ?? tryServiceAdmission(paths);
+  if (!release) return undefined;
+  const hold = own ?? { starts: 0, release };
+  hold.starts++;
+  held.set(paths.state, hold);
+  let over = false;
+  return () => {
+    // A start gives back only its own share, however often it says that it is over.
+    if (over) return;
+    over = true;
+    if (--hold.starts) return;
+    held.delete(paths.state);
+    release();
+  };
 }
 
+/** Whether a start would be admitted now, also beside the starts of this process that run. It is not free while a change of the service holds it. */
 export function managerAdmissionFree(home: string, daemonHome?: string): boolean {
   const release = acquireManagerAdmission(home, daemonHome);
   release?.();

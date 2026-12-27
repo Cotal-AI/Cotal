@@ -78,7 +78,7 @@ export async function takeBackSpace(space: string, request: string, { home, mana
  *  held for as long as another space takes to connect. Where what turned the space on was cancelled since, or the request that this start belongs
  *  to, it starts nothing and says how the space stands. Where the Cancel leaves the space on, the account's next list starts it. */
 export function startInTurn<T>({ space, id }: { readonly space: string; readonly id: string }, admitted: (start: () => HostedManager | Promise<HostedManager>) => Promise<T>, { home, managers, reconciler }: Pick<Dependencies, "home" | "managers" | "reconciler">): Promise<T> {
-  const asked = reconciler.switches.signal(space, id);
+  const asked = reconciler.switches.signal(space, id), at = performance.now();
   const unlessCancelled = (start: () => Promise<HostedManager>) => admitted(async () => {
     const cancelled = asked?.aborted ? asked : reconciler.switches.signal(space, id);
     if (cancelled?.aborted) return managers.status(space);
@@ -87,7 +87,7 @@ export function startInTurn<T>({ space, id }: { readonly space: string; readonly
   });
   // The space can be turned off before this one is admitted. Then it starts nothing either.
   if (managers.status(space).nextTryAt !== undefined) return unlessCancelled(async () => await managers.startWaiting(space) ?? managers.status(space));
-  return reconciler.serial(() => unlessCancelled(() => { clearCompletedLocalWithdrawal(home, space); return managers.start(space); }));
+  return reconciler.serial(() => unlessCancelled(() => { clearCompletedLocalWithdrawal(home, space); return managers.start(space, at); }));
 }
 
 export async function serviceRequest(request: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {
