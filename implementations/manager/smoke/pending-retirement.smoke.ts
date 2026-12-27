@@ -367,9 +367,6 @@ try {
     await pass(5);
     computer.answer = "unconfirmed";
     await pass(30);
-    const refusal = manager["retirement"].membershipRefusal(principalKey(owner, "builder").key);
-    check(newerOwner === owner ? "a newer agent of the same account may control the Manager" : "the earlier agent may not control the Manager while only another account's agent has its name",
-      newerOwner === owner ? refusal === undefined : !!refusal?.includes(`lifecycle ${uid}`), refusal);
     check(`${title} is not held and keeps its record and secrets`, !held && !manager["retirement"].hasHold("builder") && readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === newer
       && computer.secrets("builder", newer).every((path) => existsSync(path)) && computer.asked.every((asked) => asked.uid === uid));
     check("its presence and an answer without a confirmation do not end the earlier retirement", computer.pending(uid) !== undefined && computer.asked.length > 1, computer.files());
@@ -391,8 +388,24 @@ try {
     else { rmSync(path); writeFileSync(join(computer.records, "builder.runtime-ref"), "{", { mode: 0o600 }); }
     const staged = state === "asleep" || state === "ended" ? readSeatRecord(computer.root, space, "builder")?.state === state && readSeatRecord(computer.root, space, "builder")?.agent.identity.lifecycleUid === other : true;
     const { retirement } = computer.manager().loadPending() as unknown as { retirement: StartedManager["retirement"] };
-    const now = { held: retirement.hasHold("builder"), count: retirement.pendingCount, refusal: retirement.membershipRefusal(principalKey(owner, "builder").key) };
-    check(`${title} ${free ? "frees" : "does not free"} the name of an earlier one whose retirement is pending`, staged && now.held === !free && now.count === 1 && (now.refusal === undefined) === free, { staged, uid, ...now });
+    const now = { held: retirement.hasHold("builder"), count: retirement.pendingCount };
+    check(`${title} ${free ? "frees" : "does not free"} the name of an earlier one whose retirement is pending`, staged && now.held === !free && now.count === 1, { staged, uid, ...now });
+  }
+  {
+    // Who may control the Manager while the retirement of an agent is pending.
+    const computer = new Computer(), uid = computer.leave("builder"), manager = computer.manager().loadPending(), other = `u_${"b".repeat(26)}`;
+    const refused = () => !!manager["lifecycleMembershipRefusal"](principalKey(owner, "builder").key)?.includes(`lifecycle ${uid} (name "builder") is retiring`);
+    const running = (runningOwner: string, actor: string) => manager.listed().set("builder", { name: "builder", id: principalKey(runningOwner, actor).key, lifecycleUid: mintLifecycleUid(), userOwner: runningOwner } as ManagedAgent);
+    const alone = refused();
+    await computer.seed("builder", undefined, other);
+    const released = refused();
+    running(other, "builder");
+    const another = refused();
+    running(owner, "reader");
+    const actor = refused();
+    running(owner, "builder");
+    check("the agent that retires may not control the Manager, whoever else has its name", alone && released && another && actor, { alone, released, another, actor });
+    check("a newer agent of the same principal that runs here may", manager["lifecycleMembershipRefusal"](principalKey(owner, "builder").key) === undefined);
   }
   for (const answer of ["refused", "unconfirmed"] as const) {
     const computer = new Computer(), uid = computer.leave("builder");

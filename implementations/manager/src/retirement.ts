@@ -71,7 +71,7 @@ export interface RetirementDeps {
   brokerTeardown<T>(task: Promise<T>, message: string): Promise<T>;
   trackLifecycle(): () => void;
   beginLifecycle(): (() => void) | undefined;
-  running(name: string): { id: string; lifecycleUid: string } | undefined;
+  running(name: string): { lifecycleUid: string } | undefined;
 }
 
 /** Builds the {@link RetirementDeps} for a Manager. It reads Manager members by name at each use, so a

@@ -54,7 +54,7 @@ export interface PendingRetirementsDeps {
   /** Counts one attempt as lifecycle work, or undefined while the Manager admits none. */
   beginLifecycle(): (() => void) | undefined;
   /** The agent this Manager runs under the name. */
-  running(name: string): { id: string; lifecycleUid: string } | undefined;
+  running(name: string): { lifecycleUid: string } | undefined;
   retire(target: TeardownTarget): Promise<void>;
   /** The process of the agent ended. */
   exited(target: TeardownTarget): void;
@@ -105,12 +105,12 @@ export class PendingRetirements {
 
   /** The hold on a name, unless another agent has that name on this computer. */
   held(name: string): RetirementHold | undefined {
-    if (this.successor(name) !== undefined) return undefined;
+    if (this.succeeded(name)) return undefined;
     return [...this.entries.values()].find(({ target }) => target.name === name)?.hold;
   }
-  /** The hold of a principal that retires, unless a newer agent of the same principal has the name on this computer. */
+  /** The hold of a principal, whoever has the name now. */
   heldPrincipal(principal: string): RetirementHold | undefined {
-    return [...this.entries.values()].find(({ target }) => target.id === principal && this.successor(target.name) !== principal)?.hold;
+    return [...this.entries.values()].find(({ target }) => target.id === principal)?.hold;
   }
 
   /** How many retirements keep the Manager from stopping: those of `retiring`, and each other one until the service has
@@ -194,18 +194,17 @@ export class PendingRetirements {
     console.error(`• ${name}: the retirement of an agent stopped earlier (lifecycle ${lifecycleUid}) goes on${record.exited ? "" : "; its process was not proved to have ended"}`);
   }
 
-  /** The principal of another agent that has the name on this computer: one that runs, or one whose record says that a
-   *  stop released it or that it sleeps. Nothing else frees the name, an ended or unreadable record included. This decides
-   *  who uses the name, and never that the earlier agent is retired. */
-  private successor(name: string): string | undefined {
+  /** Whether another agent has the name on this computer: one that runs, or one whose record says that a stop released it
+   *  or that it sleeps. Nothing else frees the name, an ended or unreadable record included. This decides who uses the
+   *  name, and never that the earlier agent is retired. */
+  private succeeded(name: string): boolean {
     const running = this.deps.running(name);
-    if (running) return this.entries.has(running.lifecycleUid) ? undefined : running.id;
+    if (running) return !this.entries.has(running.lifecycleUid);
     try {
-      const record = readSeatRecord(this.config.workspaceRoot, this.config.space, name), identity = record?.agent.identity;
-      if (!record || identity?.mode !== "user" || this.entries.has(identity.lifecycleUid)) return undefined;
-      return record.state === "ended" ? undefined : principalKey(identity.owner, identity.actor).key;
+      const record = readSeatRecord(this.config.workspaceRoot, this.config.space, name);
+      return record !== undefined && record.state !== "ended" && !this.entries.has(record.agent.identity.lifecycleUid);
     } catch {
-      return undefined;
+      return false;
     }
   }
 
