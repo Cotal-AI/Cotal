@@ -1406,9 +1406,12 @@ connectors in its own environment, allowing up to ten minutes for a cold home be
 separate Manager readiness wait. On a computer that has no Manager yet, the daemon begins this as soon as a
 sign-in starts, and the first start joins it. If preparation fails, the start's refusal names the exit code or signal
 on one line. A timeout also names the reconciliation bound. The hosted Manager gets
-the stock default persona in its own catalog, without replacing an existing file, so
-`cotal spawn --on <instance> --space <space>` can launch it. Setup succeeds when that registered
-instance answers `status`. The computer is connected whether or not an agent app is installed. With none,
+the stock default persona in its own catalog. A hosted Manager can use the current grant from
+its owner's sign-in for that owner's interactive launches. If that sign-in has expired, the
+launch asks you to sign in again. If the exchange is rate limited or unavailable, the launch
+tells you how to retry. If the Manager cannot establish the starter's channel grant, use a
+persona with explicit channel lists.
+Setup succeeds when the registered instance answers `status`. The computer is connected whether or not an agent app is installed. With none,
 JSON reports `launchReady: false`, and setup and `cotal daemon status` name the apps to install. Connector
 availability is read from the daemon-hosted Manager. Install one of those apps. If its directory is already
 on the service's PATH, the Manager discovers it on the next launch, model catalog or status read

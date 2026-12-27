@@ -5,7 +5,7 @@ import { isAbsolute, join, sep } from "node:path";
 import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
 import { decideFullAccess, type LaunchCaller } from "./full-access.js";
 import type { ChannelMode } from "./plugin-channel-mode.js";
-import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
+import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, migrateDefaultPersonaFile, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
 import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
@@ -17,6 +17,7 @@ import type { RunHosting } from "./run-hosting.js";
 import type { ExecutionRuntime } from "./runtime/index.js";
 import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import { SeatStart } from "./seat-start.js";
+import { launchCredentialRefusal } from "./starter-channel-access.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { onceTurnNote, turnHoldToken } from "./turn-relay.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -448,6 +449,7 @@ export class SeatLaunch {
     opts: Pick<StartAgentOpts, "name" | "config" | "identity" | "agent" | "defaultAgent" | "resolved" | "persona">,
     spawner: string | undefined,
     authenticatedCaller: EpCaller | undefined,
+    migrateShippedDefault = false,
   ): Promise<
     | { ref: string; configPath: string; def: AgentDef | undefined; agent: string; inline?: undefined }
     | { ref: string; configPath?: undefined; def: AgentDef; agent: string; inline: { save: boolean } }
@@ -537,6 +539,7 @@ export class SeatLaunch {
       if (refusal) return { error: refusal };
     } else {
       try {
+        if (migrateShippedDefault && !opts.config && ref === "default") migrateDefaultPersonaFile(configPath, { keepExistingOnWriteFailure: true });
         const checked = loadTrustCheckedPersona(configPath, "launch");
         if (checked.refusal) return { error: checked.refusal };
         def = checked.def;
@@ -550,7 +553,7 @@ export class SeatLaunch {
         const acting = authenticatedCaller === undefined ? undefined
           : this.deps.runHosting()?.admittedCaller(authenticatedCaller) ?? authenticatedCaller;
         const personaCaller = acting === undefined ? spawner ?? "" : principalKey(acting.owner, acting.actor).key;
-        const admin = authenticatedCaller !== undefined && await this.deps.epAdminReach(authenticatedCaller);
+        const admin = authenticatedCaller !== undefined && await this.deps.epAdminReach(authenticatedCaller).catch((error: unknown) => { throw launchCredentialRefusal(error); });
         if (!this.deps.canReadPersona(def.owner, personaCaller, admin))
           return { error: `no persona "${ref}"` };
       }

@@ -536,6 +536,7 @@ try {
         lifecycleUid: "l".repeat(26),
         actorToken: "actor-token-material",
         sentinelCreds: "sentinel-creds-material",
+        ...(actor === "starter_remote" ? { subscribe: [], allowSubscribe: ["general"], allowPublish: ["general"] } : {}),
       };
     },
     async revokeAgent() { revokeCalls++; return true; },
@@ -570,6 +571,13 @@ try {
     // authority). This pins the SENTENCE to the BEHAVIOR rather than to a string.
     check("the remote arm revoked nothing on this machine (its cleanup is local-file shred only)", revokeCalls === 0, `revokeAgent called ${revokeCalls} times`);
   }
+  {
+    const marked = join(root, "starter-remote.md");
+    writeFileSync(marked, "---\nname: starter_remote\nsubscribe: []\nchannelAccess: starter\n---\n");
+    const r = await run(["spawn", "--foreground", "--file", marked, "--server", server, "--space", "fgremote", "--agent", "fg-probe-live"]);
+    check("a hosted foreground starter uses the host's channel lists", r.opts?.userAuth?.actor === "starter_remote"
+      && JSON.stringify([r.opts?.subscribe, r.opts?.allowSubscribe, r.opts?.allowPublish]) === '[[],["general"],["general"]]', r.stderr.slice(0, 400));
+  }
   registry.unregister("auth-provider", cotalAuthProvider.name);
   registry.register(cotalAuthProvider); // restore: later cells (if any) see the real provider
   {
@@ -594,7 +602,7 @@ try {
   rmSync(store, { recursive: true, force: true });
 }
 
-const EXPECTED = process.platform === "win32" ? 42 : process.platform === "linux" ? 54 : 52;
+const EXPECTED = process.platform === "win32" ? 43 : process.platform === "linux" ? 55 : 53;
 check(`every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`SUITE COMPLETE: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

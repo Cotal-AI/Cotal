@@ -1,4 +1,4 @@
-/** Every persona this repo SHIPS declares the channels it reads and posts to.
+/** Every persona this repo SHIPS declares how it reads and posts to channels.
  *
  *  The writer refuses a definition with no read set, which binds every caller that builds an
  *  AgentDef and saves it. Setup does not: it writes its persona files as literal template strings,
@@ -11,11 +11,16 @@
  *  listed deliberately, which is the point.
  */
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
-import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, defaultPersonaFix, reconcileDefaultAgent } from "../src/lib/default-persona.js";
+import { loadAgentFile, parseAgentFileSource, saveAgentFile } from "@cotal-ai/core";
+import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT } from "@cotal-ai/workspace";
+import { defaultPersonaFix, reconcileDefaultAgent } from "../src/lib/default-persona.js";
 
 let pass = 0;
 let fail = 0;
@@ -32,7 +37,7 @@ const ok = (name: string, cond: boolean, extra?: unknown) => {
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 // The default's template lives with the writer every seeding command shares, and the guided team's
 // stay in setup. Each file is matched on its own, so a fence in one never pairs with one in the other.
-const templateSources = ["../src/commands/setup.ts", "../src/lib/default-persona.ts"].map((file) => readFileSync(fileURLToPath(new URL(file, import.meta.url)), "utf8"));
+const templateSources = [readFileSync(fileURLToPath(new URL("../src/commands/setup.ts", import.meta.url)), "utf8"), DEFAULT_AGENT];
 
 // Every frontmatter block in setup's template literals. Anchored on the fences and on a `name:`
 // line ANYWHERE inside, not on the block starting with one: the managed-marker comment precedes
@@ -62,22 +67,29 @@ for (const raw of blocks) {
   const name = String(fm.name ?? "(unnamed)");
   frontmatter.set(name, fm);
   ok(`${name} declares the channels it reads`, Array.isArray(fm.subscribe), fm.subscribe);
-  ok(`${name} explicitly declares a non-empty post ACL`, Array.isArray(fm.allowPublish) && fm.allowPublish.length > 0, fm.allowPublish);
+  if (name !== "default_agent") ok(`${name} explicitly declares a non-empty post ACL`, Array.isArray(fm.allowPublish) && fm.allowPublish.length > 0, fm.allowPublish);
 }
 
 const defaultAgent = frontmatter.get("default_agent");
 ok(
-  "default-channel-creation: default stays unsubscribed with wildcard read and post ACLs",
+  "default starts unsubscribed and requests starter channel access",
   Array.isArray(defaultAgent?.subscribe) &&
     defaultAgent.subscribe.length === 0 &&
-    Array.isArray(defaultAgent.allowSubscribe) &&
-    defaultAgent.allowSubscribe.length === 1 &&
-    defaultAgent.allowSubscribe[0] === ">" &&
-    Array.isArray(defaultAgent.allowPublish) &&
-    defaultAgent.allowPublish.length === 1 &&
-    defaultAgent.allowPublish[0] === ">",
+    defaultAgent.channelAccess === "starter" &&
+    defaultAgent.allowSubscribe === undefined && defaultAgent.allowPublish === undefined,
   defaultAgent,
 );
+
+for (const [label, invalid, expected] of [
+  ["unknown value", DEFAULT_AGENT.replace("channelAccess: starter", "channelAccess: all"), '"channelAccess" must be "starter"'],
+  ["written read list", DEFAULT_AGENT.replace("channelAccess: starter", "channelAccess: starter\nallowSubscribe: []"), "cannot be combined"],
+  ["written post list", DEFAULT_AGENT.replace("channelAccess: starter", "channelAccess: starter\nallowPublish: []"), "cannot be combined"],
+]) {
+  let reason = "";
+  try { parseAgentFileSource(invalid!, "default.md"); }
+  catch (error) { reason = (error as Error).message; }
+  ok(`starter channel access refuses a ${label}`, reason.includes(expected!), reason);
+}
 
 ok(
   "default-workflow-capability: the default declares spawn and run",
@@ -101,10 +113,50 @@ try {
   const legacyResult = reconcileDefaultAgent(legacyPath);
   const upgradedLegacy = readFileSync(legacyPath, "utf8");
   ok(
-    "legacy-default-upgrade: the byte-exact legacy template gains wildcard post permission",
-    legacyResult === "migrated" && upgradedLegacy === DEFAULT_AGENT && /allowPublish: \[\">\"\]/.test(upgradedLegacy),
+    "legacy-default-upgrade: the byte-exact legacy template gains starter channel access",
+    legacyResult === "migrated" && upgradedLegacy === DEFAULT_AGENT,
     legacyResult,
   );
+  writeFileSync(legacyPath, LEGACY_WILDCARD_DEFAULT_AGENT);
+  const handles = new Set<number>();
+  const open = fs.openSync, close = fs.closeSync, rename = fs.renameSync;
+  let replacementDenied = false;
+  const openMock = mock.method(fs, "openSync", (path: fs.PathLike, flags: string | number, mode?: fs.Mode) => {
+    const fd = open(path, flags, mode);
+    if (path === legacyPath) handles.add(fd);
+    return fd;
+  });
+  const closeMock = mock.method(fs, "closeSync", (fd: number) => { close(fd); handles.delete(fd); });
+  const renameMock = mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === legacyPath && (handles.size || replacementDenied))
+      throw Object.assign(new Error("the destination cannot be replaced"), { code: "EPERM" });
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    ok("the wildcard template upgrades with its destination handles closed before rename",
+      reconcileDefaultAgent(legacyPath) === "migrated" && readFileSync(legacyPath, "utf8") === DEFAULT_AGENT);
+  } catch (error) {
+    ok("the wildcard template upgrades with its destination handles closed before rename", false, String(error));
+  }
+  try {
+    writeFileSync(legacyPath, LEGACY_WILDCARD_DEFAULT_AGENT);
+    replacementDenied = true;
+    ok("launch migration preserves the readable legacy file when replacement is denied",
+      reconcileDefaultAgent(legacyPath, { existingOnly: true }) === "unchanged"
+      && readFileSync(legacyPath, "utf8") === LEGACY_WILDCARD_DEFAULT_AGENT
+      && readdirSync(join(fixtureRoot, "legacy")).length === 1);
+  } catch (error) {
+    ok("launch migration preserves the readable legacy file when replacement is denied", false, String(error));
+  } finally {
+    renameMock.mock.restore(); closeMock.mock.restore(); openMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  writeFileSync(legacyPath, DEFAULT_AGENT);
+  const editedStarter = loadAgentFile(legacyPath);
+  editedStarter.persona = "A different purpose.";
+  saveAgentFile(legacyPath, editedStarter);
+  ok("editing the new persona's purpose keeps its starter access", loadAgentFile(legacyPath).channelAccess === "starter" && reconcileDefaultAgent(legacyPath) === "unchanged");
 
   const spawnOnlyPath = join(fixtureRoot, "spawn-only.md");
   const spawnOnly = DEFAULT_AGENT.replace("capabilities: [spawn, run]", "capabilities: [spawn]");
@@ -144,6 +196,7 @@ const KNOWN_WRITERS = [
   "packages/core/src/agent-file.ts", // saveAgentFile — guards itself
   "implementations/cli/src/commands/setup.ts", // the guided team's literal templates — asserted above
   "implementations/cli/src/lib/default-persona.ts", // the default's literal template — asserted above
+  "packages/workspace/src/default-persona.ts", // migrates the same literal template
 ];
 const searched = ["packages/core/src", "packages/workspace/src", "implementations", "extensions", "bin"];
 const found = new Set<string>();
@@ -170,13 +223,13 @@ const walk = (dir: string) => {
     const lines = src.split("\n");
     for (let i = 0; i < lines.length; i++) {
       const window = lines.slice(i, i + 3).join("\n");
-      const isWrite = /\b(?:writeFileSync|writePrivateRecord|createPrivateRecord)\(/.test(window);
+      const isWrite = /\b(?:writeFileSync|writePrivateRecord|createPrivateRecord|createPrivateFileParts)\(/.test(window);
       if (!isWrite) continue;
       // Shared writers write the path they were HANDED, so the call site names no directory. Match
       // them by what they are rather than failing to see the files the guard rests on.
       const target =
         /["'`]agents["'`]|\.cotal\/agents|agentFilePath\(|cotalPath\("agents"/.test(window) ||
-        /export function (?:saveAgentFile|reconcileDefaultAgent)|function writeDemoAgent\(/.test(src);
+        /export function (?:saveAgentFile|reconcileDefaultAgent|migrateDefaultPersonaFile)|function writeDemoAgent\(/.test(src);
       if (target) found.add(rel);
     }
   }

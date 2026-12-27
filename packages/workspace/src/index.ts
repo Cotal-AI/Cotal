@@ -16,6 +16,7 @@ export * from "./display-label-seal-owed.js";
 export * from "./cotal-config.js";
 export * from "./control-target.js";
 export * from "./default-agent.js";
+export * from "./default-persona.js";
 export * from "./official-connectors.js";
 export * from "./official-runtimes.js";
 export * from "./extensions.js";

@@ -11,6 +11,7 @@ On a fresh machine, run `cotal login` to sign in to Cotal Cloud. When no space i
 `cotal use`, `cotal space`, a spawn refusal and the status next steps point to sign-in.
 Login does not install connectors. The first launch prepares the connectors it needs.
 When a selected space has no default persona, `cotal spawn` creates the shipped default.
+On a mesh with sign-in, the shipped default uses the starter's channel grant when the launcher can read it. It joins no channels at startup.
 Status warns about a different folder's personas only when that folder contains personas.
 You can still run `cotal up` in a project or pass `--server` for a local or custom broker.
 

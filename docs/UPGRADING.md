@@ -1,5 +1,11 @@
 # Upgrading a running deployment
 
+## The default persona's channel access
+
+Setup, local `up`, and a default launch update an untouched copy of either older shipped template. Edited files stay as written. The new file uses `channelAccess: starter` and starts with `subscribe: []`.
+If a launcher cannot replace a readable old file, it uses that file's explicit lists, so a starter with limited channels can still be refused by the old wildcard grant check.
+Upgrade the Manager before using the new file there. An older Manager ignores the key and grants no ordinary channel access to the shipped file. A hosted launcher that cannot establish the starter's channel grant refuses the start.
+
 ## Restarting sign-in
 
 Where `--callout-only` is supported, start the new replica and wait for it to answer broker connects before stopping the old one; a connect already assigned to the old replica may need to retry.

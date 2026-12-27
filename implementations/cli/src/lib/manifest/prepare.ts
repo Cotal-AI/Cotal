@@ -101,6 +101,8 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
   // lists them is refused by name rather than started without them, whatever personaPermissions says.
   if (persona?.endpoints !== undefined)
     issues.push({ message: `persona "${agent.persona}" lists \`endpoints\`, which a manifest launch does not hand on; start this agent with \`cotal spawn --detach\` instead`, path: at });
+  if (agent.personaPermissions === "include" && persona?.channelAccess === "starter")
+    issues.push({ message: `persona "${agent.persona}" uses channelAccess: starter; declare its channel permissions in the manifest without including persona permissions, or start it with cotal spawn`, path: at });
 
   // Access. Start from the manifest-inverted policy (all its channels are declared by construction).
   const policy: AgentPolicy = {

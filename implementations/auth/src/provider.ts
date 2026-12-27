@@ -539,7 +539,10 @@ export const cotalAuthProvider: AuthProvider = {
       return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager admin authorization", undefined, controller.signal) as RemoteManagerAdminAuthorizationResult;
     } catch (error) {
       if (controller.signal.aborted)
-        throw new EpEnvelopeError("unavailable", "manager admin authorization exceeded its 5000ms dependency budget; no operation was executed", undefined, "not-executed");
+        throw new EpEnvelopeError("unavailable", "manager admin authorization exceeded its 5000ms dependency budget; check the space's auth service, then retry", undefined, "not-executed");
+      if (error instanceof ManagerAuthorityTransportError || error instanceof IdpTokenServerError ||
+        (error instanceof ManagerAuthorityRefusal && error.status >= 500))
+        throw credentialFailure("unavailable", error.message, "check the space's auth service and identity provider, then retry");
       throw error;
     } finally {
       clearTimeout(timer);
@@ -1144,6 +1147,7 @@ async function postManagerAuthority(
       const retryAfter = retryAfterSeconds(response.headers.get("retry-after"));
       throw Object.assign(new Error(message), { status: response.status, ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}) });
     }
+    if (response.status >= 400 && response.status < 500) throw Object.assign(new Error(message), { status: response.status });
     throw new Error(message);
   });
   signal?.throwIfAborted();
@@ -1301,7 +1305,8 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
   const session = requireIdpSession(idpSessionDir(), remote.idp.url);
   const { res, body } = await postRemoteExchange(request, exchangeUrl, remote.idp.url, session.token);
   if (!res.ok) {
-    const refusal = body as { error?: string };
+    const refusal = (body ?? {}) as { error?: string };
+    const reason = typeof refusal.error === "string" ? refusal.error : "";
     const limited = exchangeRateLimit(res.status, refusal, actor);
     if (limited) throw rateLimitedFailure(limited);
     // A refused exchange is an authenticated denial with the reason; surface it verbatim - the
@@ -1313,14 +1318,16 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
     const actorLabel = `actor "${actor}"${view ? ` (view "${view}")` : ""}`;
     // This machine holds no ledger for the space, so the operator's grant command that follows a
     // not-granted reason is not a step this user can take. The spaces the account discovered are.
-    if (refusal.error?.startsWith(notGrantedReason(actor)))
+    if (res.status !== 429 && reason.startsWith(notGrantedReason(actor)))
       throw credentialFailure("refused", `signed in, but space "${space}" has not granted ${actorLabel} to this account, and only that space's operator can grant it`, discoveredSpacesRemedy(space, remote.idp.url));
-    throw credentialFailure(
+    const refused = credentialFailure(
       "refused",
-      refusal.error
-        ? `signed in, but the exchange for ${actorLabel} was refused: ${refusal.error}`
+      reason
+        ? `signed in, but the exchange for ${actorLabel} was refused: ${reason}`
         : `signed in, but the exchange for ${actorLabel} was refused, and the exchange face withheld the reason (HTTP ${res.status})`,
     );
+    // Without the typed shape a 429 stays a refusal. A launch reads the status and the wait.
+    throw res.status === 429 ? Object.assign(refused, { status: 429, retryAfterSeconds: retryAfterSeconds(res.headers.get("retry-after")) }) : refused;
   }
   const out = body as { token?: string; owner?: unknown; grant?: unknown };
   if (typeof out.token !== "string" || !out.token)

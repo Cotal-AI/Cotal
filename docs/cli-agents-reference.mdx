@@ -760,6 +760,7 @@ Restore the target or move the broken link aside. A catalog path that is absent 
 Show and edit accept a definition whose `name` is not its catalog name. The seeded `default`
 persona is one: its file is `default.md` and its agents launch as `default_agent`. That name is
 reserved, so a create under it is refused with `USAGE_INVALID`.
+The shipped file starts with no subscriptions. On a mesh with sign-in, its launcher needs the starter's channel grant. See [channel permissions](channels-and-permissions.mdx).
 If a definition's frontmatter `name` cannot be used to launch the agent, `persona show` and the
 successful `persona edit` receipt suggest a launch with `--name`. If `persona show` cannot read an owned
 regular file that lacks owner read permission, it gives the same `chmod` guidance as foreground spawn.
