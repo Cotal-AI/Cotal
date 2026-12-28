@@ -1,6 +1,7 @@
 /** Participant-side construction and result-binding cells for remote retained validation. */
 import assert from "node:assert/strict";
-import { mintLifecycleUid, newIdentity, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
+import { EpEnvelopeError, mintLifecycleUid, newIdentity, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
+import { retainedRetry } from "../src/released-adoption-retry.js";
 import {
   currentRegistrationProof,
   remoteRetainedAgentValidationRequest,
@@ -139,7 +140,14 @@ await rejects("typed refusal rejects a different request id", () => retainedAgen
 await rejects("typed refusal rejects a foreign owner", () => retainedAgentValidationAnswer({ ...refusalBase, owner: `u_${"b".repeat(26)}` }, request), /different lifecycle or target/);
 await rejects("typed refusal rejects unknown fields", () => retainedAgentValidationAnswer({ ...refusalBase, actorToken: "leak" } as never, request), /non-closed result/);
 
-const expected = 30;
+await cell("confirmed expiry uses the refusal retry schedule", () => {
+  for (const [outcome, answer] of [["not-executed", "refused"], ["unknown", "retry"]] as const) {
+    const cause = new EpEnvelopeError("expired", "the retained grant expired", undefined, outcome);
+    assert.equal(retainedRetry(new Error("retained validation failed", { cause }), state.space), answer);
+  }
+});
+
+const expected = 31;
 if (pass !== expected || fail !== 0) {
   console.error(`remote retained authority smoke failed: ${pass}/${expected} passed, ${fail} failed`);
   process.exit(1);
