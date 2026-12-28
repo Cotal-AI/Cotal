@@ -273,7 +273,7 @@
     {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "status-token",
-      "anchor": "one.\n      if (prev === \"working\" && status === \"idle\") t",
+      "anchor": "one.\n      if (prev === \"working\" && (status === \"idle\" |",
       "class": "non-render/control"
     },
     {

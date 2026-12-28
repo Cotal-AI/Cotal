@@ -573,7 +573,7 @@ export interface MintOpts {
    *  (endpoint, instanceId) — none is a caller literal — so the manager drives the gate CAS + serve
    *  mint through THIS scoped executor and nothing else (the standing seed connection never writes
    *  the epgate or the epcred family). Ignored by every other profile. */
-  endpointServeExecutor?: { endpoint: string; instanceId: string };
+  endpointServeExecutor?: { endpoint: string; instanceId: string; changeArtifactsDeadline?: true };
   /** `goal-writer` profile only (spawn-as-action): the endpoint whose action goals this
    *  standing connection may bind + commit ({@link goalWriterGrants}). REQUIRED for that profile;
    *  ignored by every other. */

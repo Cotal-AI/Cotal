@@ -13,12 +13,23 @@ import type { FolderWriterCheck, LaunchOpts } from "@cotal-ai/core";
 import { assertRetainedForkKept } from "./retained-picker-fork.js";
 import { checkClaudeProject, claudeLocalStore, exactClaudeTranscriptLines, isClaudeSessionId, launchFolderRule } from "./saved-session-record.js";
 import { ClaudeTranscriptSizeError, claudeTranscriptLines } from "./transcript-file.js";
+import { runClaudeTranscriptChild } from "./saved-copy-child.js";
 
 /** The argv that reopens `opts.reopenSession` or continues `opts.continueSession`, or nothing when
  *  the launch does neither. It writes nothing, so a validate-only launch runs it too: a batch is
  *  then refused before any of its seats starts. A session that is a retained fork of this seat is
  *  first held to its retained copy. */
 export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): string[] {
+  return prepareReopen(opts, env, false);
+}
+
+export async function managedReopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): Promise<string[]> {
+  return prepareReopen(opts, env, true);
+}
+
+function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: false): string[];
+function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: true): string[] | Promise<string[]>;
+function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: boolean): string[] | Promise<string[]> {
   const continuing = opts.continueSession !== undefined;
   const id = opts.reopenSession ?? opts.continueSession;
   if (id === undefined) return [];
@@ -34,18 +45,23 @@ export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): string[] {
   const store = claudeLocalStore(cwd, env);
   if (!store?.initialized) return refuse(`Claude Code keeps no project folder for ${cwd} that this connector can pin`);
   const path = join(store.project, `${id}.jsonl`);
-  const checked = (check: () => void): void => {
-    try { check(); }
-    catch (e) {
-      if ((e as Error).message.startsWith("claude connector:")) throw e;
-      if (e instanceof ClaudeTranscriptSizeError) refuse(e.message);
-      refuse(`${path} cannot be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
-    }
+  const failure = (e: unknown): never => {
+    if ((e as Error).message.startsWith("claude connector:")) throw e;
+    if (e instanceof ClaudeTranscriptSizeError) return refuse(e.message);
+    return refuse(`${path} cannot be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
   };
-  checked(() => assertOwnProject(store.project, cwd, path, launchFolderRule(opts.folderWriterGap), refuse));
+  const assertProject = () => assertOwnProject(store.project, cwd, path, launchFolderRule(opts.folderWriterGap), refuse);
+  try { assertProject(); } catch (error) { return failure(error); }
   assertRetainedForkKept(opts, env, id);
-  checked(() => assertOwnTranscript(path, cwd, id, refuse));
-  return ["--resume", path];
+  const args = ["--resume", path];
+  try {
+    const checked = assertOwnTranscript(path, cwd, id, refuse, inChild);
+    return checked instanceof Promise ? checked.then(() => {
+      assertProject();
+      assertRetainedForkKept(opts, env, id);
+      return args;
+    }).catch(failure) : args;
+  } catch (error) { return failure(error); }
 }
 
 /** The folder of the transcript to resume, checked under the account's trust as the module comment says. */
@@ -59,36 +75,47 @@ function assertOwnProject(project: string, cwd: string, path: string, folderWrit
 }
 
 /** The transcript itself, checked the same way. */
-function assertOwnTranscript(path: string, cwd: string, id: string, refuse: (why: string) => never): void {
+function assertOwnTranscript(path: string, cwd: string, id: string, refuse: (why: string) => never, inChild: boolean): void | Promise<void> {
   const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (!entry) return refuse(`no transcript at ${path}`);
   if (!entry.isFile() || entry.nlink !== 1n) return refuse(`${path} is not a plain file`);
   if (entry.size === 0n) return refuse(`${path} is empty`);
-  if (!exactFile(path, entry, cwd, id)) return refuse(`${path} is not a conversation of this session in ${cwd}`);
+  const valid = exactFile(path, entry, cwd, id, inChild);
+  const assertValid = (ok: boolean) => { if (!ok) refuse(`${path} is not a conversation of this session in ${cwd}`); };
+  return valid instanceof Promise ? valid.then(assertValid) : assertValid(valid);
 }
 
 /** The whole file through one descriptor that refuses a link swapped in after the check, read only
  *  when the opened object is a regular file with one link, owned by this user and not writable by its
  *  group or others. */
-function exactFile(path: string, entry: BigIntStats, cwd: string, id: string): boolean {
+function exactFile(path: string, entry: BigIntStats, cwd: string, id: string, inChild: boolean): boolean | Promise<boolean> {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  let pending = false;
   try {
     const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || opened.nlink !== 1n) throw new Error("the transcript is not a plain file");
     if (process.getuid && opened.uid !== BigInt(process.getuid())) throw new Error("the transcript is not this user's");
     if ((opened.mode & 0o022n) !== 0n) throw new Error("the transcript is writable by others");
     if (!sameFile(entry, opened)) throw new Error("the transcript changed while it was read");
+    const finish = (valid: boolean) => {
+      if (!sameFile(opened, fstatSync(fd, { bigint: true })) || !sameFile(opened, lstatSync(path, { bigint: true })))
+        throw new Error("the transcript changed while it was read");
+      return valid;
+    };
+    if (inChild) {
+      const read = runClaudeTranscriptChild(fd, opened.size, cwd, id);
+      pending = true;
+      return read.then(() => finish(true)).finally(() => closeSync(fd));
+    }
     let valid: boolean;
-    try { valid = exactClaudeTranscriptLines(claudeTranscriptLines(fd, opened.size), cwd, id); }
+    try { valid = exactClaudeTranscriptLines(claudeTranscriptLines(fd, opened.size, undefined, null), cwd, id); }
     catch (error) {
       if (error instanceof SyntaxError) return false;
       throw error;
     }
-    if (!sameFile(opened, fstatSync(fd, { bigint: true })) || !sameFile(opened, lstatSync(path, { bigint: true })))
-      throw new Error("the transcript changed while it was read");
-    return valid;
+    return finish(valid);
   } finally {
-    closeSync(fd);
+    if (!pending) closeSync(fd);
   }
 }
 

@@ -173,8 +173,6 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (!folderSettings) args.push("--setting-sources", "user");
   args.push(...skillPluginArgs(opts.skills));
   if (opts.resume !== undefined) args.push("--resume", opts.resume, "--fork-session");
-  // It also refuses a launch that names a second session or a first turn beside the one it reopens.
-  args.push(...reopenArgs(opts, nativeEnv));
   const sessionId = opts.reopenSession ?? opts.continueSession;
   return { bin, args, permissionMode, ...(permissionFallback ? { permissionFallback } : {}), sharedServers: opts.mcpServers ?? {}, childEnvAllow: opts.envAllow ?? [],
     ...(sessionId ? { sessionId } : {}), ...(prompt ? { prompt } : {}), ...(opts.model ? { model: opts.model } : {}), ...(folderSettings ? {} : { folderSettings }) };
@@ -198,9 +196,22 @@ export function structuredChildEnv(plan: Pick<StructuredLaunchPlan, "childEnvAll
   return env;
 }
 
-export function buildStructuredLaunch(opts: LaunchOpts, controller: string): LaunchSpec {
+export function buildStructuredLaunch(opts: LaunchOpts, controller: string): LaunchSpec;
+export function buildStructuredLaunch(opts: LaunchOpts, controller: string, verifyReopen: (opts: LaunchOpts, env: NodeJS.ProcessEnv) => Promise<string[]>): Promise<LaunchSpec>;
+export function buildStructuredLaunch(opts: LaunchOpts, controller: string,
+  verifyReopen: (opts: LaunchOpts, env: NodeJS.ProcessEnv) => string[] | Promise<string[]> = reopenArgs): LaunchSpec | Promise<LaunchSpec> {
   const env = structuredChildEnv({ childEnvAllow: opts.envAllow ?? [], sharedServers: opts.mcpServers ?? {} });
   const plan = structuredPlan(opts, env);
+  // Verification refuses both a second session and a first turn beside the session it reopens.
+  const reopen = verifyReopen(opts, env);
+  const finish = (args: string[]) => {
+    plan.args.push(...args);
+    return materializeStructuredLaunch(opts, controller, env, plan);
+  };
+  return reopen instanceof Promise ? reopen.then(finish) : finish(reopen);
+}
+
+function materializeStructuredLaunch(opts: LaunchOpts, controller: string, env: Record<string, string>, plan: StructuredLaunchPlan): LaunchSpec {
   if (launchArmsEvents(opts) && !opts.workspaceRoot) throw new Error("Structured Claude Code needs a workspace root when session events are enabled.");
   if (opts.validateOnly) return { command: "", args: [], headless: true };
   const artifacts: string[] = [];

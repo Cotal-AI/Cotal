@@ -1,4 +1,4 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, intersectReadLists, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider, SpawnRefused } from "@cotal-ai/core";
 import type { ControlReply, LaunchOpts, LaunchSpec, Presence, RuntimeReference } from "@cotal-ai/core";
 import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, prepareSeatSkills, previewSeatSkills, userAuthStateDir, decideLaunchConsent, type SkillChoice } from "@cotal-ai/workspace";
@@ -90,6 +90,7 @@ export interface PreservedResumeDeps {
   awaitHandleExit: (...args: Parameters<Manager["awaitHandleExit"]>) => ReturnType<Manager["awaitHandleExit"]>;
   awaitReadiness: (...args: Parameters<Manager["awaitReadiness"]>) => ReturnType<Manager["awaitReadiness"]>;
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
+  assertPlacementAllowed: (name: string, spec: LaunchSpec) => void;
   capabilityRefusal: (...args: Parameters<Manager["capabilityRefusal"]>) => ReturnType<Manager["capabilityRefusal"]>;
   commitPreservation: (...args: Parameters<Manager["commitPreservation"]>) => ReturnType<Manager["commitPreservation"]>;
   eventsRefusal: (...args: Parameters<Manager["eventsRefusal"]>) => ReturnType<Manager["eventsRefusal"]>;
@@ -143,6 +144,7 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     awaitHandleExit: (...args) => m["awaitHandleExit"](...args),
     awaitReadiness: (...args) => m["awaitReadiness"](...args),
     beginLifecycle: (...args) => m["beginLifecycle"](...args),
+    assertPlacementAllowed: (name, spec) => m["seatCustody"].assertPlacementAllowed({ name, spec }),
     capabilityRefusal: (...args) => m["capabilityRefusal"](...args),
     commitPreservation: (...args) => m["commitPreservation"](...args),
     eventsRefusal: (...args) => m["eventsRefusal"](...args),
@@ -984,7 +986,8 @@ export class PreservedResume {
     prepared.launchOpts.skills = prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid, agent: entry.name, space: entry.space, choice: prepared.skillChoice });
     const opts: LaunchOpts = preservedExit ? { ...prepared.launchOpts, preservedExit: true } : prepared.launchOpts;
     const consent = decideLaunchConsent(opts, otherPerson(this.remoteAuthority));
-    const spec = await connector.buildLaunch(consent.opts);
+    const spec = await buildManagedLaunch(connector, consent.opts);
+    this.deps.assertPlacementAllowed(entry.name, spec);
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, prepared.launchOpts.role), ...consent.env };
     return Object.assign(prepared, { spec });
   }
@@ -1106,8 +1109,9 @@ export class PreservedResume {
           launchOpts.skills = previewSeatSkills(entry.name, skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid });
           launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, true);
           if (connector.supportsLaunchValidation) {
-            const preflightSpec = await connector.buildLaunch({ ...launchOpts, validateOnly: true });
+            const preflightSpec = await buildManagedLaunch(connector, { ...launchOpts, validateOnly: true });
             discardLaunchArtifacts(preflightSpec.artifacts);
+            this.deps.assertPlacementAllowed(entry.name, preflightSpec);
           }
           // A deferred lookup needs the post-exit pass. Caching now would launch a fresh chat.
           if (!session.deferred) prepared?.set(entry.name, value);
