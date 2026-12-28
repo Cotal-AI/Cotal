@@ -199,6 +199,8 @@ function seat(eventsOn = false, replacement?: FakeClient) {
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
   const conditions: unknown[] = [];
   const statuses: unknown[][] = [];
+  /** What the host did with the seat's terminal. */
+  const terminal: string[] = [];
   // As the host keeps it.
   const relayTurnCondition: HostTurnDeps["relayTurnCondition"] = (condition, error) => {
     if (condition) hostState.lastTurnError = error;
@@ -213,6 +215,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
     heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: () => {},
     reserveForHandover: (keys: string[]) => { handovers.push(keys.join()); return () => {}; },
     stopPrivateJcode: replacement ? async () => {} : refuseCall, launchPrivateJcode: replacement ? async () => replacement : refuseCall, shutdown: refuseCall,
+    stopTui: async () => { terminal.push("stopped"); }, launchTui: () => { terminal.push("started"); },
     ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition, BRIDGE_RECOVERY_RETRY_MS: 1_000,
     sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0, scheduleErrorRetry: () => { retries.push(hostState.consecutiveFailures); },
     sessionBusy: () => hostState.driving || hostState.turnActive,
@@ -227,7 +230,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
   const dm = (text: string, id = text) => inbox.push({ id, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, conditions, statuses, activity, presence, permit, takes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => [...inbox, ...gated].map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
+  return { client, outcomes, closes, conditions, statuses, terminal, activity, presence, permit, takes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => [...inbox, ...gated].map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
 }
 
 console.log("Jcode owner's turn");
@@ -963,6 +966,21 @@ for (const started of [false, true]) {
   s.stop();
   s.client.sent[0]!.finish();
   await tick();
+}
+
+for (const has of [true, false]) {
+  // A terminal that is left running finds the new server and takes the session from the connector.
+  const replacement = new FakeClient();
+  const s = seat(false, replacement);
+  if (has) s.hostState.tui = {} as HostTurnState["tui"];
+  let attached: string | undefined;
+  const attach = replacement.attachSession;
+  replacement.attachSession = (session) => { attached = s.terminal.join(); return attach.call(replacement, session); };
+  s.client.lose();
+  await tick(50);
+  check(has ? "a recovery stops the terminal before it attaches the session, and starts it again after" : "and a seat without a terminal gets none",
+    attached === (has ? "stopped" : "") && s.terminal.join() === (has ? "stopped,started" : ""), { attached, terminal: s.terminal });
+  s.stop();
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);
