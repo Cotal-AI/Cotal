@@ -3,7 +3,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  agentIdentityKey, canonicalJson, contractDigest, createEndpointStreams, epAuthBucket, EpEnvelopeError, mintAgentUid, mintLifecycleUid,
+  agentIdentityKey, canonicalJson, contractDigest, createEndpointStreams, epAuthBucket, EpEnvelopeError, eventChannel, mintAgentUid, mintLifecycleUid,
   parseAgentIdentityRecord,
 } from "@cotal-ai/core";
 import { linkCustody } from "../src/agent-link-rows.js";
@@ -78,7 +78,7 @@ export async function checkAgentLinkAdmission(
   };
 
   /** A lifecycle whose exact link journal is reserved and bound, as an admission producer leaves it. */
-  const bound = async (actor: string, agentUid: string, expectedIdentityRevision: number, linkSeq: number, at: LifecycleRegistry = reg) => {
+  const bound = async (actor: string, agentUid: string, expectedIdentityRevision: number, linkSeq: number, at: LifecycleRegistry = reg, extra?: { allowSubscribe: string[] }) => {
     const { mapping: { lifecycleUid } } = await activateLifecycle(at, { owner, actor, managerInstance });
     const operationId = randomBytes(16).toString("hex");
     const target = { space: at.space, agentUid, operationId, owner, actor, lifecycleUid };
@@ -88,7 +88,7 @@ export async function checkAgentLinkAdmission(
     };
     const custody = { incarnation: mintLifecycleUid(), custodianId: "fixture-custodian", managerInstance,
       originalDelegation: { kind: "independent" as const } };
-    await linkAuthority.reserveAgentLinkJournal(at, { ...target, authorization, custody, expectedIdentityRevision, linkSeq });
+    await linkAuthority.reserveAgentLinkJournal(at, { ...target, authorization, custody, expectedIdentityRevision, linkSeq, ...extra });
     await linkAuthority.bindAgentLinkIncarnation(at, target, authorization.proofDigest, custody);
     return { target, run: { owner, actor, lifecycleUid } };
   };
@@ -136,6 +136,18 @@ export async function checkAgentLinkAdmission(
       id.record.current.lifecycleUid === run.lifecycleUid && id.record.current.actor === run.actor &&
       winner?.value.operationId === target.operationId && journal?.row.stage === "release-prepared",
       { linkSeq: id?.record.linkSeq, state: id?.record.state, winner: winner !== undefined, stage: journal?.row.stage });
+  });
+
+  await cell("an owner link records identity without creating a managed channel grant", async () => {
+    const channel = eventChannel({ owner: `u_${"z".repeat(26)}`, actor: "speaker" });
+    const { target, run } = await bound("linkevent", mintAgentUid(), 0, 1, reg, { allowSubscribe: [channel] });
+    await stamped(run);
+    await commit(reg, run, now());
+    const journal = await linkAuthority.readAgentLinkJournal(reg, target);
+    const committed = await identity(target.agentUid);
+    check("an owner link records identity without carrying requested channel reads",
+      committed?.record.current.actor === run.actor && journal !== undefined &&
+      !Object.hasOwn(journal.row, "allowSubscribe") && !Object.hasOwn(committed.record, "allowSubscribe"));
   });
 
   // 2. A crash after the head stamp cannot let the fast path return the credential unlinked.

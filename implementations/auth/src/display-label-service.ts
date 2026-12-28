@@ -17,7 +17,7 @@ import { claimAuthInstanceIdentity } from "./store.js";
 
 type Wiring = Omit<DisplayLabelAuthorityDeps, "records"> & Pick<AuthorityClientOpts, "server" | "dataAccount" | "log" | "onConnection">;
 
-function grants(space: string, connId: string) {
+export function displayLabelStoreGrants(space: string, connId: string) {
   const bucket = displayLabelBucket(space), stream = displayLabelStream(space);
   return { publish: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.${stream}`, `$JS.API.STREAM.INFO.${stream}`,
     `$JS.API.STREAM.MSG.GET.${stream}`, `$KV.${bucket}.${DISPLAY_LABEL_KEY_PREFIX}>`,
@@ -76,7 +76,7 @@ function labelRefusal(reason: string, outcome: "executed" | "not-executed" | "un
 }
 
 export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsConnection) => void) {
-  const client = await openAuthorityClient({ ...wiring, label: `cotal:display-labels:${wiring.space}`, grants: (id) => grants(wiring.space, id) });
+  const client = await openAuthorityClient({ ...wiring, label: `cotal:display-labels:${wiring.space}`, grants: (id) => displayLabelStoreGrants(wiring.space, id) });
   try {
     const records = await jetstreamManager(client.nc);
     const labels = await openDisplayLabels(client.nc, wiring.space);
