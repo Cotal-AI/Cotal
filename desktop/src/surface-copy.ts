@@ -72,7 +72,7 @@ export const SURFACE_COPY: Record<SurfaceCause, { word: SurfaceWord; title: stri
   "sign-in": { word: "Needs you", title: "Sign in to keep this computer connected", description: "Approve this computer in your browser to keep managing its spaces.", mark: "Sign in" },
   "computer-removed": { word: "Needs you", title: "Sign in to keep this computer connected", description: "This computer was removed from your account. Sign in to add it back.", mark: "Sign in" },
   stopped: { word: "Needs you", title: "The background service is stopped", description: "Start it to manage agents on this computer.", mark: "stopped" },
-  "not-set-up": { word: "Needs you", title: "Connect this computer", description: "Sign in, and your spaces can run agents on this computer." },
+  "not-set-up": { word: "Needs you", title: "Connect this computer", description: "Sign in, and agents such as Claude Code and Codex can work on this computer for your spaces. A space is where you and your team work with agents." },
   "signed-out": { word: "Needs you", title: "You signed out", description: "Sign in to use this computer from your spaces again." },
   "spaces-need-you": { word: "Needs you", title: "Can't connect to your spaces", description: "Each space below shows what happened." },
   "needs-fix": { word: "Needs you", title: "The background service needs you", description: "It can't run your agents until this is settled.", mark: "needs you" },
