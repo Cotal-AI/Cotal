@@ -201,6 +201,7 @@ Ending or restarting the plugin process keeps an approved signed-in identity and
 Reconnecting without a new approval requires a saved resume proof. If a conversation without a proof is gone for good, revoke its identity at the space to free its name.
 When Codex exits, it ends the plugin's server without letting it retire, so the next connection on this computer retires what that server held on an open or static mesh.
 The conversation's own activity is published from the moment it connects; nothing recorded before then is published.
+With it, the roster shows the conversation as `working` during a turn and `idle` afterwards. A turn that Codex reports as failed adds the kind of failure, such as `billing` for a used-up quota, until the next turn starts.
 
 A connected conversation's owner can read its native controls: the conversation's own session and the saved and archived sessions of its folder, a listed session's history, the account, rate limits and settings.
 The plugin's server reaches Codex through a second `codex app-server` on your Codex home, which reads Codex's store but has not loaded the conversation.
