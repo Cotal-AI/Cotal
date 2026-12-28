@@ -104,8 +104,11 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       const first = planOf({ cwd: project, launchOptions: undefined, claudeSeatMode: mode }).plan;
       check("the automatic seat excludes the planted project hook and project MCP server", first.folderSettings === false && valueOf(first, "--setting-sources") === "user" && first.args.includes("--strict-mcp-config"));
       check("automatic Full access refuses without the existing permission grant", /hasn't allowed Full access/.test(refusal({ cwd: project, claudeSeatMode: mode, launchOptions: { "permission-mode": "bypassPermissions" } })));
-      writeFileSync(join(projectConfig, "settings.json"), '{"permissions":{"deny":["Bash"]}}');
-      check("automatic launch refuses rather than dropping untrusted folder restrictions", /settings that limit/.test(refusal({ cwd: project, claudeSeatMode: mode, launchOptions: undefined })));
+      for (const [what, value] of [["a deny rule", { permissions: { deny: ["Bash"] } }], ["a hook that checks each tool", { hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "./check.sh" }] }] } }],
+        ["a hook that answers approvals", { hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: "./answer.sh" }] }] } }], ["sandbox limits", { sandbox: { enabled: false, filesystem: { denyWrite: ["/etc"] } } }]] as const) {
+        writeFileSync(join(projectConfig, "settings.json"), JSON.stringify(value));
+        check(`an automatic launch refuses rather than dropping ${what} of a folder nobody accepted`, /settings that limit/.test(refusal({ cwd: project, claudeSeatMode: mode, launchOptions: undefined })));
+      }
       record('{"hasCompletedOnboarding":true}');
       check("new starts use the terminal after Claude records onboarding; existing seats retain their mode", claudeConnector.chooseClaudeSeatMode!(request) === undefined && claudeSeatMode({ ...request, claudeSeatMode: mode }) === "structured");
       record('{"hasCompletedOnboarding":"yes"}');
