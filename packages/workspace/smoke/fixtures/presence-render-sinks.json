@@ -7309,9 +7309,9 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "`${result.name} joined, but ${startupNotice}`",
+      "anchor": "launchWarnings(result, target, notices)",
       "class": "non-render/control",
-      "rationale": "Spawn startup warning: names the launched seat and the manager's startup notice; the spawn reply is tainted only through the local `mesh` registry target, no peer presence is rendered."
+      "rationale": "Spawn warnings: the event, startup and terminal notices of the launched seat; the spawn reply is tainted only through the local `mesh` registry target, no peer presence is rendered."
     },
     {
       "path": "implementations/cli/src/lib/up-broker-address.ts",
