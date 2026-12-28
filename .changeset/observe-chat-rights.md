@@ -2,4 +2,4 @@
 "@cotal-ai/auth": patch
 ---
 
-Add a read-only `readChatRights` for trusted embedding hosts. It reports whether one chat holds a capability and can read a channel, without exposing names or accepting holder proof.
+Add a read-only `readChatRights` for trusted embedding hosts. It reports whether one chat holds a capability, can read a channel, and whether its observed broker read list is covered by its current grant, without exposing names or accepting holder proof.

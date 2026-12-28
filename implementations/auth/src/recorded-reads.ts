@@ -4,7 +4,7 @@ import { Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
   aclBucket, assertAuthorityStreamShape, assertLifecycleToken, assertValidChannel, canonicalJson, classifyChannel, epAuthBucket, isAccountNkey, isUserNkey,
-  lifecycleSubjectKey, observeBrokerConnectionIdentity, patternInAllow, presenceBucket, readPluginChannelSpaceState, recordsBucket,
+  intersectReadLists, lifecycleSubjectKey, observeBrokerConnectionIdentity, patternInAllow, presenceBucket, readPluginChannelSpaceState, recordsBucket,
 } from "@cotal-ai/core";
 import { chatConnectChecks, projectChatAcl } from "./chat-session-authority.js";
 import { CHAT_PARENT_ACTOR } from "./chat-parent-pin.js";
@@ -46,12 +46,15 @@ export type ReadChatRightsOptions = Pick<CheckRecordedReadsOptions, "dir" | "spa
   owner: string;
   actor: string;
   lifecycleUid: string;
+  /** The live broker ACL already read for this exact lifecycle, in broker order. */
+  observedRead: readonly string[];
 };
 
 type RightPresence = "yes" | "no" | "unknown";
 export interface ChatRightsObservation {
   capability: RightPresence;
   readableChannel: RightPresence;
+  covered: RightPresence;
 }
 
 const unknown = (reason: string): Decision => ({ status: "unknown", reason });
@@ -127,33 +130,43 @@ async function confirmChatRetirement(ctx: Pick<LifecycleObservation, "registry" 
   return unknown("chat-retirement-unverified");
 }
 
-async function observeChatRights(ctx: LifecycleObservation & { dir: string; space: string }, target: RecordedCandidate) {
+async function observeChatRights(ctx: LifecycleObservation & { dir: string; space: string }, target: RecordedCandidate, observedRead: readonly string[]) {
   const { dir, space, registry, chat } = ctx;
   const { owner, actor, lifecycleUid } = target;
   findActorUnified(dir, owner, actor); // Refuse an alias also present in an actor-grant row space.
   const rec = readChatSessionRow(dir, owner, actor);
   if (!rec || rec.row.lifecycleUid !== lifecycleUid || rec.row.state === "pending") return;
+  const { jsm } = registryStores(registry);
+  const [acl, route] = await Promise.all([readStoredAcl(jsm, space, target.key), readPluginChannelSpaceState(jsm, space)]);
+  const enabled = route.state.enabled;
+  const live = acl && !acl.marker ? readList(acl.value.allowSubscribe, enabled) : [];
+  if (!isDeepStrictEqual(observedRead, live)) return;
   const evidence: Evidence = [rec];
+  evidence.push(acl, route);
   if (rec.row.state === "retired") {
     const retirement = await confirmChatRetirement(ctx, target, rec.row, evidence);
-    if (retirement.status === "retired") return { result: { capability: "no", readableChannel: "no" } as const, evidence };
+    const result: ChatRightsObservation = { capability: "no", readableChannel: "no", covered: live.length ? "no" : "yes" };
+    if (retirement.status === "retired") return { result, evidence, expiresAt: undefined };
     return;
   }
   if (rec.form !== "row" || rec.row.expiresAt <= Date.now() || await currentLifecycle(ctx, target, evidence)) return;
-  const { jsm } = registryStores(registry);
-  const [session, acl, route] = await Promise.all([
-    chat.observeReads(owner, actor, lifecycleUid, true),
-    readStoredAcl(jsm, space, target.key),
-    readPluginChannelSpaceState(jsm, space),
-  ]);
-  if (session.pinProblem || session.enabled !== route.state.enabled || !isDeepStrictEqual(rec.row, session.row) || !acl || acl.marker) return;
+  if (!acl || acl.marker) return;
+  const session = await chat.observeReads(owner, actor, lifecycleUid, true);
+  if (session.enabled !== enabled || !isDeepStrictEqual(rec.row, session.row)) return;
   const grant = projectChatAcl(session.row);
-  const enabled = route.state.enabled;
   const issued = readList(acl.value.issuedAllowSubscribe, enabled);
-  const live = readList(acl.value.allowSubscribe, enabled);
-  if (!isDeepStrictEqual(issued, grant.allowSubscribe) || live.some(entry => !patternInAllow(issued, entry, enabled))) return;
-  const result: ChatRightsObservation = { capability: grant.scope.length ? "yes" : "no", readableChannel: live.length ? "yes" : "no" };
-  evidence.push(session, acl, route);
+  if (!isDeepStrictEqual(issued, grant.allowSubscribe) || !isDeepStrictEqual(issued, session.index.value.ceiling.read)) return;
+  evidence.push(session);
+  const parent = await observeChatParent(ctx.reader, session, enabled, evidence);
+  if (!parent.verified) return;
+  const withinParent = live.every(entry => patternInAllow(parent.read, entry, enabled));
+  const withinIssued = live.every(entry => patternInAllow(issued, entry, enabled));
+  const covered = !withinParent || (!session.pinProblem && !withinIssued) ? "no" : session.pinProblem ? "unknown" : "yes";
+  const result: ChatRightsObservation = {
+    capability: grant.scope.length ? "yes" : "no",
+    readableChannel: intersectReadLists(live, issued, enabled).length ? "yes" : "no",
+    covered,
+  };
   return { result, evidence, expiresAt: rec.row.expiresAt };
 }
 
@@ -163,12 +176,15 @@ async function observeChatRights(ctx: LifecycleObservation & { dir: string; spac
  *  committing retirement (or fenced an admission that never activated). This read does not
  *  independently inventory current connections and is not a fence for later operations.
  *  `dir` must be the embedding's trusted provider state directory for the named space/account;
- *  `nc` is its existing tenant reader connection, and the public user pin names that reader. */
+ *  `nc` is its existing tenant reader connection, and the public user pin names that reader.
+ *  `covered` compares the exact observed broker list against today's stock read grant. */
 export async function readChatRights(options: ReadChatRightsOptions): Promise<ChatRightsObservation> {
   const { dir, space, nc, accountPublicKey, userPublicKey, owner, actor, lifecycleUid } = options;
-  const unverified = { capability: "unknown", readableChannel: "unknown" } as const;
+  const unverified = { capability: "unknown", readableChannel: "unknown", covered: "unknown" } as const;
   const identity = () => observeBrokerConnectionIdentity(nc, { account: accountPublicKey, user: userPublicKey });
   try {
+    if (!Array.isArray(options.observedRead) || options.observedRead.length > 1024) return unverified;
+    const observedRead = [...readList(options.observedRead, false)];
     const start = await identity();
     if (start.state !== "matched") return unverified;
     const target = { owner, actor, lifecycleUid, key: lifecycleSubjectKey(owner, actor, lifecycleUid) };
@@ -184,9 +200,9 @@ export async function readChatRights(options: ReadChatRightsOptions): Promise<Ch
       return { created, config };
     }));
     const before = await stores();
-    const first = await observeChatRights(context, target);
+    const first = await observeChatRights(context, target, observedRead);
     if (!first) return unverified;
-    const second = await observeChatRights(context, target);
+    const second = await observeChatRights(context, target, observedRead);
     const after = await stores();
     const end = await identity();
     if (!second || end.state !== "matched" || end.serverId !== start.serverId ||
@@ -218,25 +234,35 @@ async function decideActor(ctx: Observation, local: ActorRow & { kind: ActorKind
   return compareLists(recorded, enabled, [live, grant.allowSubscribe]);
 }
 
+async function observeChatParent(reader: Observation["reader"], session: Awaited<ReturnType<Observation["chat"]["observeReads"]>>,
+  enabled: boolean, evidence: Evidence) {
+  const { parent, head, pinProblem } = session;
+  const credid = head?.mapping.currentCredentialId;
+  if ((pinProblem && !pinProblem.sameParent) || !parent || !head || !credid)
+    return { verified: false, reason: "chat-parent-unverified" } as const;
+  assertGrantRowAsRead(parent);
+  if (enabled) [...parent.allowSubscribe, ...parent.allowPublish].forEach(classifyChannel);
+  const uid = session.row.parentPin.lifecycleUid;
+  const credential = await authorizeNativeCredential(reader, { owner: session.row.owner, actor: CHAT_PARENT_ACTOR, uid, credid }, Date.now, true);
+  evidence.push(credential);
+  if (head.revision !== credential.headRevision) return { verified: false, reason: "chat-parent-head-changed" } as const;
+  return { verified: true, read: parent.allowSubscribe } as const;
+}
+
 async function decideChat(ctx: Observation, identity: RecordedCandidate, recorded: string[], live: string[], enabled: boolean, evidence: Evidence): Promise<Decision> {
   const { owner, actor, lifecycleUid } = identity;
   const session = await ctx.chat.observeReads(owner, actor, lifecycleUid, true);
   evidence.push(session);
   if (session.enabled !== enabled) return unknown("channel-mode-changed");
-  if (session.pinProblem && !session.pinProblem.sameParent) return unknown("chat-parent-unverified");
-  if (!session.parent || !session.head?.mapping.currentCredentialId) return unknown("chat-parent-unverified");
+  if ((session.pinProblem && !session.pinProblem.sameParent) || !session.parent || !session.head?.mapping.currentCredentialId)
+    return unknown("chat-parent-unverified");
   if (JSON.stringify(recorded) !== JSON.stringify(session.index.value.ceiling.read))
     return unknown("recorded-reads-conflict-with-chat-issuance");
-  assertGrantRowAsRead(session.parent);
-  if (enabled) [...session.parent.allowSubscribe, ...session.parent.allowPublish].forEach(classifyChannel);
-  if (session.pinProblem && recorded.every(entry => patternInAllow(session.parent!.allowSubscribe, entry, enabled)))
+  const parent = await observeChatParent(ctx.reader, session, enabled, evidence);
+  if (!parent.verified) return unknown(parent.reason);
+  if (session.pinProblem && recorded.every(entry => patternInAllow(parent.read, entry, enabled)))
     return unknown("chat-parent-pin-changed");
-  const credid = session.head.mapping.currentCredentialId;
-  const uid = session.row.parentPin.lifecycleUid;
-  const credential = await authorizeNativeCredential(ctx.reader, { owner, actor: CHAT_PARENT_ACTOR, uid, credid }, Date.now, true);
-  evidence.push(credential);
-  if (session.head.revision !== credential.headRevision) return unknown("chat-parent-head-changed");
-  return compareLists(recorded, enabled, [live, session.parent.allowSubscribe]);
+  return compareLists(recorded, enabled, [live, parent.read]);
 }
 
 async function decide(ctx: Observation, identity: RecordedCandidate, evidence: Evidence): Promise<{ kind: ReadKind; decision: Decision }> {

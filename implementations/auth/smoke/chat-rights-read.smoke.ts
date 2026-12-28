@@ -21,8 +21,8 @@ const fixture = await startHostedAuthFixture("chat-rights", 2);
 const { space, stateDir: dir, auth, accountPublicKey } = fixture.accounts[0];
 const owner = authApi.deriveOwnerToken("s".repeat(32), "test|owner");
 const dataAccount = { pub: accountPublicKey, signingSeed: auth.account.signingSeed };
-const none = { capability: "no", readableChannel: "no" };
-const unknown = { capability: "unknown", readableChannel: "unknown" };
+const none = { capability: "no", readableChannel: "no", covered: "yes" };
+const unknown = { capability: "unknown", readableChannel: "unknown", covered: "unknown" };
 let passed = 0;
 
 try {
@@ -41,20 +41,25 @@ try {
     const registry = await openLifecycleRegistry(writer.nc, space);
     const parentUid = mintLifecycleUid();
     const channel = "review.private";
-    authApi.grantActor(dir, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid,
-      scope: ["spawn"], allowSubscribe: [channel], allowPublish: [channel] });
+    const putParent = (allowSubscribe: string[]) => authApi.grantActor(dir, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid,
+      scope: ["spawn"], allowSubscribe, allowPublish: [channel] });
+    putParent([channel]);
     await ensureRootCredential(registry, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid, managerInstance: "fixture" });
     const admit = (holderProof: string, read: string[], ttlSec = 600) =>
       plane.openChatSession({ owner, holderHash: chatHolderHash(holderProof), read, post: [channel], ttlSec });
-    const observe = (target: { actor: string; lifecycleUid: string }, account = accountPublicKey) =>
-      authApi.readChatRights({ ...target, owner, space, dir, nc: observer.nc, accountPublicKey: account, userPublicKey });
+    const observe = (target: { actor: string; lifecycleUid: string }, observedRead = [channel], account = accountPublicKey) =>
+      authApi.readChatRights({ ...target, owner, space, dir, nc: observer.nc, accountPublicKey: account, userPublicKey, observedRead });
     const holderProof = randomUUID();
     const active = await admit(holderProof, [channel]);
-    assert.deepEqual(await observe(active), { capability: "no", readableChannel: "yes" }, "active chat uses the capability-free callout projection"); passed++;
+    assert.deepEqual(await observe(active), { capability: "no", readableChannel: "yes", covered: "yes" }, "active chat uses the capability-free callout projection and its ACL is covered"); passed++;
+    putParent([]);
+    assert.deepEqual(await observe(active), { capability: "no", readableChannel: "yes", covered: "no" }, "narrowing the same parent makes the same broker list wider"); passed++;
+    putParent([channel]);
+    assert.deepEqual(await observe(active, []), unknown, "a caller-supplied subset does not match the live broker list"); passed++;
     const postOnly = await admit(randomUUID(), []);
-    assert.deepEqual(await observe(postOnly), none, "posting does not count as a readable channel or capability"); passed++;
+    assert.deepEqual(await observe(postOnly, []), none, "posting does not count as a readable channel or capability"); passed++;
     assert.deepEqual(await observe({ ...active, lifecycleUid: mintLifecycleUid() }), unknown, "a different lifecycle is unknown"); passed++;
-    assert.deepEqual(await observe(active, fixture.accounts[1].accountPublicKey), unknown, "a different account is unknown"); passed++;
+    assert.deepEqual(await observe(active, [channel], fixture.accounts[1].accountPublicKey), unknown, "a different account is unknown"); passed++;
     assert.deepEqual(await observe({ actor: `chat_${"a".repeat(26)}`, lifecycleUid: mintLifecycleUid() }), unknown, "a missing row is unknown"); passed++;
     const partial = await admit(randomUUID(), [channel]);
     writeFileSync(join(dir, "chat-sessions", `${owner}.${partial.actor}.json`), '{"ver":1,');
@@ -67,9 +72,9 @@ try {
       { state: "retired", retiredAt: Date.now(), retireOutcome: "retired" });
     assert.deepEqual(await observe(split), unknown, "local retirement with no terminal broker proof is unknown"); passed++;
     assert.equal((await plane.retireChatSession({ owner, actor: active.actor, lifecycleUid: active.lifecycleUid, holderProof })).outcome, "retired");
-    assert.deepEqual(await observe(active), none, "completed stock retirement is no/no"); passed++;
+    assert.deepEqual(await observe(active, []), none, "completed stock retirement is no/no and covers the empty list"); passed++;
     compactChatSessionRow(dir, { owner, actor: active.actor, lifecycleUid: active.lifecycleUid });
-    assert.deepEqual(await observe(active), none, "the exact lifecycle tombstone keeps the retirement answer"); passed++;
+    assert.deepEqual(await observe(active, []), none, "the exact lifecycle tombstone keeps the retirement answer"); passed++;
   } finally { await plane.close(); await observer.close(); await writer.close(); }
 } finally { await fixture.close(); }
 emitSentinel({ passed, failed: 0 });
