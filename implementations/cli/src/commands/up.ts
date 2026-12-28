@@ -1542,10 +1542,11 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running manager cannot change its session limit");
         }
       }
-      // A running delivery daemon keeps the endpoints it was launched with, so it cannot stop serving here.
-      if (serve?.length === 0 && serveFor(held.space)?.length && deliveryUp(held.space)) {
-        console.error(c.red(`✗ mesh "${held.space}" is already running at ${server} - a running delivery daemon can't change --serve (it is fixed at start); \`cotal down\` it first, then \`cotal up --serve none\``));
-        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running delivery daemon cannot stop serving an endpoint");
+      // A running delivery daemon keeps the endpoints it was launched with, so it can neither add nor drop one here.
+      const served = serveFor(held.space) ?? [];
+      if (serve && (serve.length !== served.length || serve.some((name) => !served.includes(name))) && deliveryUp(held.space)) {
+        console.error(c.red(`✗ mesh "${held.space}" is already running at ${server} - a running delivery daemon can't change --serve (it is fixed at start); \`cotal down\` it first, then \`cotal up --serve ${serve.join(",") || "none"}\``));
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running delivery daemon cannot change the endpoints it serves");
       }
       // `--no-manager` on a refresh whose manager is LIVE is the same class of refusal: this branch
       // starts nothing, so the flag cannot apply, and silently keeping the manager would answer a

@@ -72,7 +72,7 @@ import { loadChannelsFile } from "../lib/channel-seed.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { seedDefaultPersona } from "../lib/default-persona.js";
 import { noManagerCredentialWarning } from "../lib/daemon-credential-warning.js";
-import { filesOff } from "../lib/delivery-proc.js";
+import { servedOrWithout } from "../lib/delivery-proc.js";
 import { definitionListeners, exposedPlaintext, listenerRow, type StackListener } from "../lib/stack-listeners.js";
 import { controlsRecordedAdapter } from "../lib/service-adapters.js";
 import { definitionRootMatch, serviceDefinitionStore, validateServiceDefinition, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
@@ -1309,15 +1309,8 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       await start("delivery", delivery);
       // The asked-for endpoints, registered from this root's signer and bound before up goes on; a
       // failure fails the delivery member, never a served-looking stack.
-      if (serve?.length) {
-        failedRole = "delivery";
-        try { await native.bootstrapServedEndpoints({ root, space, server, serve, tls: resolveNativeServiceTarget(root, space, server).tlsRequired }); }
-        catch (e) {
-          if (!servesByDefault) throw e;
-          console.error(filesOff(space, (e as Error).message));
-        }
-        failedRole = undefined;
-      }
+      const served = serve?.length ? { root, space, server, serve, tls: resolveNativeServiceTarget(root, space, server).tlsRequired } : undefined;
+      if (served) { failedRole = "delivery"; await servedOrWithout(space, servesByDefault, () => native.bootstrapServedEndpoints(served)); failedRole = undefined; }
     }
     if (mode === "user") {
       // The callout's deadline is the timeout this broker configuration rendered, never a second setting.

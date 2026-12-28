@@ -59,6 +59,18 @@ type Opts = { space?: string; server?: string; tls?: boolean; open?: boolean; sp
 /** Said when nobody chose to serve files and this start does not. */
 export const filesOff = (space: string, why: string): string => `! space "${space}" runs without files: ${why}. Messages and agents work as before.`;
 
+/** Run `bind`, which registers what this start serves. When nobody chose that and it fails, say so and go on without. */
+export async function servedOrWithout(space: string, byDefault: boolean, bind: () => Promise<void>): Promise<void> {
+  try { await bind(); }
+  catch (e) {
+    if (!byDefault) throw e;
+    // Not a choice that a later start has to keep: the next one tries again.
+    const mesh = findMesh(space);
+    if (mesh) recordMesh({ ...mesh, serve: undefined });
+    console.error(filesOff(space, (e as Error).message));
+  }
+}
+
 /** The recorded daemon, attributed by {@link readProcessRecord} to a `cotal deliver` process.
  *  Same order as {@link managerRecordState}: the space and root, then the test seams. */
 function deliveryRecordState(
@@ -400,14 +412,8 @@ export async function ensureDelivery(
   // The endpoints asked for (plan section 2, E1): the daemon is up and answers delivery-admin, so the
   // registration barrier has its eviction oracle.
   if (o.serve?.length) {
-    try { await bootstrapServedEndpoints(o.serve, ready, { auth, server, space, tls: o.tls === true }); }
-    catch (e) {
-      if (!o.servesByDefault) throw e;
-      // Not a choice that a later start has to keep: the next one tries again.
-      const mesh = findMesh(space);
-      if (mesh) recordMesh({ ...mesh, serve: undefined });
-      console.error(filesOff(space, (e as Error).message));
-    }
+    const serve = o.serve;
+    await servedOrWithout(space, o.servesByDefault === true, () => bootstrapServedEndpoints(serve, ready, { auth, server, space, tls: o.tls === true }));
   }
   // The caller hears WHICH of the two states it got. `running` still means "a daemon process is
   // there" (unchanged for every existing caller), but a caller that needs the responder — anything

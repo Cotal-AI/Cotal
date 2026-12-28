@@ -11,8 +11,7 @@
  * the rotation, and leaves the rest of the mesh up; after that rotation it is served again. On a prepared root the controller-owned stack takes the same flag:
  * its delivery member's saved definition carries it, and up returns only after the endpoint bound.
  *
- * On a mesh that is already up without it, the flag fails and names the one restart that the broker needs to
- * learn of the account the requests come through (SPEC 13.2).
+ * On a mesh that is already up, another set than the running daemon serves is refused, with the restart named.
  *
  * Also refused before anything starts: an unknown endpoint name, `--serve` with `--open`, and `--serve`
  * with `-f`.
@@ -115,10 +114,10 @@ try {
   const plain = await cli("plain", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "none"], 180_000);
   started = true;
   check("--serve none starts the space without files, says nothing about them, and its record keeps that",
-    plain.code === 0 && (await serveState()).bound !== true && !/--serve/.test(daemonArgv(daemonPid()!)) && !/without files/.test(plain.err) && JSON.stringify(findMesh(space)?.serve) === "[]", { err: plain.err, mesh: findMesh(space) });
+    plain.code === 0 && (await serveState()).bound !== true && !/--serve /.test(daemonArgv(daemonPid()!)) && !/without files/.test(plain.err) && JSON.stringify(findMesh(space)?.serve) === "[]", { err: plain.err, mesh: findMesh(space) });
   const late = await cli("late", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "artifacts"], 180_000);
-  check("--serve artifacts on a running mesh whose broker does not know the request account fails and names the restart; the broker keeps running",
-    late.code !== 0 && /does not know the request account of space "up-serve"/.test(late.err) && /`cotal down`, then `cotal up`/.test(late.err) && await isReachable(server), { late: late.err, code: late.code });
+  check("--serve artifacts on a running mesh that serves none is refused and names the restart; the mesh keeps running without files",
+    late.code !== 0 && /can't change --serve/.test(late.err) && /cotal up --serve artifacts/.test(late.err) && await isReachable(server) && (await serveState()).bound !== true && JSON.stringify(findMesh(space)?.serve) === "[]", { late: late.err, code: late.code });
   await down("downOff");
   const stillOff = await cli("stillOff", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
   started = true;
