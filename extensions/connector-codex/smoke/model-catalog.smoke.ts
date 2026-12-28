@@ -30,7 +30,7 @@ const FAST_BY_DEFAULT = ["gpt-6-sol", "gpt-6-luna"];
 
 const dir = mkdtempSync(join(tmpdir(), "cotal-codex-models-"));
 const bin = join(dir, "codex");
-writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${fileURLToPath(new URL("./model-list-app-server.mjs", import.meta.url))}" "$@"\n`);
+writeFileSync(bin, `#!/bin/sh\nprintf '%s' "$*" > "${join(dir, "args")}"\nexec "${process.execPath}" "${fileURLToPath(new URL("./model-list-app-server.mjs", import.meta.url))}" "$@"\n`);
 chmodSync(bin, 0o700);
 process.env.COTAL_CODEX_BIN = bin;
 const ids = (rows: ModelInfo[]) => rows.map((m) => m.id).sort();
@@ -39,6 +39,9 @@ const same = (a: string[], b: string[]) => JSON.stringify([...a].sort()) === JSO
 try {
   const { models } = await readModelCatalog(codexConnector, {});
   check("every model Codex lists is a catalog row (11)", models.length === 11 && same(ids(models), recorded.data.map((m) => m.id)), ids(models));
+
+  const args = readFileSync(join(dir, "args"), "utf8");
+  check("the server that lists them runs with plugins off, so it updates none on the person's Codex home", args === "app-server -c features.plugins=false", args);
 
   const defaults = models.filter((m) => m.isDefault === true);
   check("exactly one default model, gpt-6.2-sol", defaults.length === 1 && defaults[0]!.id === "gpt-6.2-sol", ids(defaults));

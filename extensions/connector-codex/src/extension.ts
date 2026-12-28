@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
 import { skillsEnv, aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
-import { askAppServer } from "./app-server-once.js";
+import { askAppServer, LEAVE_PLUGINS } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
 import { codexProgram } from "./codex-program.js";
 import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV } from "./fork-bundle.js";
@@ -84,7 +84,7 @@ function codexBin(resolved: Readonly<Record<string, string>> | undefined, env: N
  *  `codex models` subcommand). Times out rather than hanging the manager's selector UI. */
 async function listCodexModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
   const env = discoveryEnv(opts.resolvedPath);
-  const result = ((await askAppServer({ bin: codexBin(opts.resolvedBinaries, env), env, method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
+  const result = ((await askAppServer({ bin: codexBin(opts.resolvedBinaries, env), env, method: "model/list", params: {}, boundMs: 10_000, configOverrides: LEAVE_PLUGINS })) ?? {}) as { data?: CodexModelEntry[] };
   const models = (result.data ?? []).filter((m) => !m.hidden && (m.model || m.id)).map(codexModelInfo);
   return { source: "codex app-server model/list", models };
 }

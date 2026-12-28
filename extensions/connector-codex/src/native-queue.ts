@@ -21,6 +21,7 @@ import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path
 import { createInterface } from "node:readline";
 import type { CodexThreadFacts } from "@cotal-ai/connector-core";
 import { findRollout } from "./agui-rollout.js";
+import { appServerArgs, LEAVE_PLUGINS } from "./app-server-once.js";
 
 const RPC_MS = 15_000;
 const LIST_PAGE = 100;
@@ -124,7 +125,7 @@ export class CodexController {
     if (this.ready) return this.ready;
     const env: NodeJS.ProcessEnv = { ...this.o.env, CODEX_HOME: this.o.codexHome };
     for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-    const child = spawn(this.o.bin, ["app-server"], { cwd: this.o.codexHome, env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const child = spawn(this.o.bin, appServerArgs(LEAVE_PLUGINS), { cwd: this.o.codexHome, env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     this.child = child;
     const fail = (error: Error) => {
       if (this.child !== child) return;

@@ -40,12 +40,13 @@
  * config; `mcpServerStatus/list` starts connections only for a thread, mcp_processor.rs; hooks run
  * in a session). At startup it opens Codex's SQLite state, migrating it and waiting for its rollout
  * backfill (state runtime.rs `init`, rollout state_db.rs `try_init`; app-server lib.rs moves a
- * damaged database aside), and with plugins on (the default) it starts the plugin startup tasks:
- * curated plugin repo sync, configured marketplace auto-upgrade, remote installed-plugin cache refresh
- * (core-plugins manager.rs `maybe_start_plugin_startup_tasks_for_config`), and a model catalog
- * refresh every 4.5 min (models_refresh_worker.rs). The controller has done this at every connect
- * since the queue path shipped (native-queue.ts on main); the native controls add no new start and
- * no read that writes.
+ * damaged database aside), and it refreshes the model catalog every 4.5 min
+ * (models_refresh_worker.rs). The controller starts it with plugins off (`LEAVE_PLUGINS`). With
+ * plugins on, Codex's default, it would run the plugin startup tasks: curated plugin repo sync,
+ * configured marketplace auto-upgrade, remote installed-plugin cache refresh (core-plugins
+ * manager.rs `maybe_start_plugin_startup_tasks_for_config`). Such an upgrade removes the folder of
+ * the version the person's own Codex has loaded (measured with 0.145.0, 0.173.0 and 0.180.0). The
+ * native controls add no new start and no read that writes.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { NativeRefused, type NativeActRequest, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
