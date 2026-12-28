@@ -1,0 +1,18 @@
+name: dnf4 facts
+on: { push: { branches: [lane/probe-dnf4-facts] } }
+permissions: { contents: read }
+jobs:
+  facts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['docker.io/library/almalinux:9', 'docker.io/library/almalinux:10', 'docker.io/library/almalinux:8', 'docker.io/library/rockylinux:9', 'quay.io/centos/centos:stream9', 'quay.io/centos/centos:stream10', 'docker.io/library/fedora:40', 'public.ecr.aws/amazonlinux/amazonlinux:2023', 'docker.io/openeuler/openeuler:24.03-lts']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - run: |
+          mkdir packages && cd packages
+          curl -fsSLO --retry 3 https://github.com/Cotal-AI/Cotal/releases/download/v0.243.1/Cotal-0.243.1-1.x86_64.signed.rpm
+          echo '1c14bd2cdaef1b53b000348d9cd60e4dd4b97fd9220c45a483fab79f28e69a6e  Cotal-0.243.1-1.x86_64.signed.rpm' | sha256sum -c -
+          docker run --rm -e DO_NOT_TRACK=1 -v "$PWD:/packages:ro" -v "$GITHUB_WORKSPACE/probe/facts.sh:/facts.sh:ro" '${{ matrix.image }}' bash /facts.sh

@@ -1,9 +1,0 @@
-#!/bin/sh
-# Run by apt as DPkg::Pre-Invoke just before it starts dpkg, as root, with the run's id as $1. dpkg runs only after
-# last-install.json names this run; a hook that cannot make it so exits non-zero, and apt then starts no dpkg.
-set -e
-state=/var/lib/cotal-package-update
-case $1 in *[!0-9a-f]* | "") exit 1 ;; esac
-[ ${#1} -eq 32 ]
-if [ -e "$state/last-install.new" ]; then mv -fT -- "$state/last-install.new" "$state/last-install.json"; fi
-[ "$(cat -- "$state/last-install.json")" = "{\"kind\":\"cotal-linux-package-update-pointer\",\"schema\":1,\"run\":\"$1\"}" ]

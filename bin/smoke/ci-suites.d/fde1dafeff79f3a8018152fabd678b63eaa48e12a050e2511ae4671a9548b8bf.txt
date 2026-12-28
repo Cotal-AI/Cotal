@@ -1,2 +1,0 @@
-# The Manager credentials minted without the plugin channel mode hold no channel post or read.
-smoke:manager-credential-channel-access

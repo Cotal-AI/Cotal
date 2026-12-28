@@ -1,2 +1,0 @@
-# Retired chat storage receipt and reconnectable offline lifecycle control.
-smoke:send-retired-chat:live

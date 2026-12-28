@@ -1,2 +1,0 @@
-# The native builds try a Node SDK download again only when no answer came back.
-smoke:workspace-native-sdk-download

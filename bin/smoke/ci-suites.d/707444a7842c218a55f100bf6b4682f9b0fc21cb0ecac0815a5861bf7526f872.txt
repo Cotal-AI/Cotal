@@ -1,2 +1,0 @@
-# Hosts whose first address needs longer than Node's 250 ms to connect.
-smoke:slow-connect

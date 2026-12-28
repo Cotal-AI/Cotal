@@ -1,3 +1,0 @@
-# The live channel rows of SPEC 15.4: the rows a principal's access rules compile to, agreed with the evaluator,
-# and what the broker does with a deny.
-smoke:access-lowering

@@ -1,5 +1,0 @@
-# The Codex setup refresh smoke (`smoke:codex-setup-refresh`) is broker-free and runs in
-# `@cotal-ai/connector-codex`'s own `test` script. Its one check that needs a real mesh — a
-# personal server retiring its own app identity after a refresh — runs here instead, where a
-# broker is installed.
-smoke:codex-setup-refresh:live

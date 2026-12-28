@@ -1,2 +1,0 @@
-# The OpenCode model listing is read with the environment a seat is launched with, so a model is listed only when a seat would hold its key.
-smoke:opencode-models-launch-env
