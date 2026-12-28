@@ -1016,14 +1016,16 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
       };
       try {
         const advertisementFresh = typeof state.advertisementCheckedAt === "string" && Date.now() - Date.parse(state.advertisementCheckedAt) < CATALOG_FRESH_MS;
-        if (!state.advertised || (!state.catalogUrl && (opts.force || !advertisementFresh))) {
+        const ask = !state.advertised || (!state.catalogUrl && (opts.force || !advertisementFresh));
+        if (ask) {
           state = await discoverAdvertisement(state, session);
           file.accounts[key] = state;
           changed = true;
         }
         const catalogUrl = state.catalogUrl;
         if (!catalogUrl) {
-          if (state.failing) {
+          // Only an answer ends an outage. A command that didn't ask leaves the mark, so the next one stays quiet.
+          if (ask && state.failing) {
             state = { ...state, failing: undefined };
             file.accounts[key] = state;
             changed = true;

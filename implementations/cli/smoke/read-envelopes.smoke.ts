@@ -215,6 +215,26 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
   check(`${state}: there is no space selected and no catalog warning`, selection.status === 0 && selection.envelope?.target === null && selection.stderr === "", shown(selection));
 }
 
+// ── one outage of an account that lists no catalog is warned about once ──────────────────────────
+{
+  const run = sandbox(), store = join(run.home, ".cotal");
+  mkdirSync(store, { recursive: true });
+  const issuer = `http://127.0.0.1:${await freePort()}`, idpUrl = `${issuer}/api/auth`, sub = "smoke-account";
+  const ownerKey = createHash("sha256").update(`${issuer}\0${sub}`).digest("hex");
+  writeFileSync(join(store, "idp-sessions.json"), JSON.stringify({
+    ver: 1, sessions: { [idpUrl]: { sub, token: "smoke-session", expiresAt: Date.now() + 3_600_000 } },
+  }), { mode: 0o600 });
+  // Asked a moment ago (dated ahead, so a slow start can't age it): only a command that names a space asks again.
+  writeFileSync(join(store, "space-catalogs.json"), JSON.stringify({
+    ver: 1, accounts: { [ownerKey]: { ownerKey, idpUrl, issuer, sub, advertised: true, advertisementCheckedAt: new Date(Date.now() + 3_600_000).toISOString() } },
+  }), { mode: 0o600 });
+  const named = ["ps", "--space", "nope", "--json"];
+  const first = run(named), between = run(["ps", "--json"]), again = run(named);
+  check("a command that asks warns about the outage and promises not to repeat it", /failed: .*; this warning is not repeated while it keeps failing\s*$/.test(first.stderr), shown(first));
+  check("a command that doesn't ask says nothing", between.stderr === "", shown(between));
+  check("and the next one that asks keeps the promise", again.status === first.status && again.stderr === "", shown(again));
+}
+
 // ── ps and models: a home reached through a symlink is still no project ──────────────────────────
 {
   const run = sandbox(undefined, true);
