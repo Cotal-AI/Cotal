@@ -14,7 +14,7 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { lstatSync, unlinkSync, type Stats } from "node:fs";
 import { assertControlEndpoint, assertControlSocketDir, serverExchange, type ControlEndpoint, type SealedReply } from "@cotal-ai/core/control-exchange";
 import type { MeshAgent, InboxItem } from "./agent.js";
-import { fmtDeliveryItem, fmtItem } from "./framing.js";
+import { fmtDeliveryItem, fmtItem, injectedItem } from "./framing.js";
 import { connectorVersion } from "./connector-version.js";
 
 /** One lifecycle event, as the agent runtime delivers it on stdin. */
@@ -136,8 +136,7 @@ export function formatInjection(items: InboxItem[], options: { metadata?: boolea
   // it carries the same sender and message ids an inbox reader needs to answer one of them. The
   // field is connector-authored metadata, not a new reply route.
   const render = options.metadata === false ? fmtItem : fmtDeliveryItem;
-  // A peek clears nothing, so its message comes again by design.
-  const format = (item: InboxItem): string => render(item.peeked ? { ...item, text: `(cotal_inbox has shown you this one already) ${item.text}` } : item);
+  const format = (item: InboxItem): string => render(injectedItem(item));
   const blocks: string[] = [];
   if (live.length) {
     const head = `📨 Cotal — ${live.length} new message${live.length === 1 ? "" : "s"} from peers:`;

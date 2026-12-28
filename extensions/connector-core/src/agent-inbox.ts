@@ -777,6 +777,9 @@ export class AgentInbox {
 
   /** A peek showed these messages in full. The ones shown last are kept longest. */
   notePeeked(ids: readonly string[]): void {
+    // The copy waiting here can be a later one than the peek showed: it came while the peek waited for a take.
+    const shown = new Set(ids);
+    for (const { item } of [...this.inbox, ...this.gated]) if (item.id !== "" && shown.has(item.id)) item.peeked = true;
     for (const id of ids) if (id !== "") { this.peekedIds.delete(id); this.peekedIds.add(id); }
     while (this.peekedIds.size > MAX_CORRELATIONS) this.peekedIds.delete(this.peekedIds.keys().next().value!);
   }

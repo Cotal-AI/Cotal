@@ -321,6 +321,20 @@ console.log("\n11. a peek is no delivery to the agent's own turn");
   const second = await hand();
   check("after a handover that nothing confirmed, both are said", second.includes(`delivery 4: ${UNCONFIRMED}) ${SHOWN}text of dm`), second);
 
+  // The peek waits for a take. Meanwhile others push out the message it is about to show, and the broker repeats that one.
+  const replaced = talker();
+  replaced.push("dm");
+  replaced.push("role-task", { take: async () => {
+    for (let i = 0; i < MAX_INBOX; i++) replaced.push(`fill-${i}`);
+    replaced.agent.drainInboxDeliveries(["fill-0", "fill-1"]);
+    replaced.push("dm", { count: 2 });
+    return { taken: true };
+  } });
+  const seen = await replaced.peek();
+  const copy = formatInjection(replaced.agent.inboxPreview().filter((item) => item.id === "dm")) ?? "";
+  check("a copy that took the place of the shown one during the peek says so as well",
+    seen.includes("text of role-task") && seen.includes("] text of dm") && copy.includes(`${SHOWN}text of dm`), { seen: seen.slice(0, 400), copy });
+
   // The connector is swapped, so its successor gets a copy of its own.
   const next = talker(JSON.parse(JSON.stringify(await host.agent.suspendForHandoff())));
   next.push("dm", { count: 5 });
