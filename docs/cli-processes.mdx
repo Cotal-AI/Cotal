@@ -1630,6 +1630,8 @@ the setup command with the pinned provider. This applies to both Manager and `--
 An expired or revoked session rejected by the provider needs a new device sign-in, even when a
 cached session remains on disk. A provider outage or unusable response stops setup with
 `DEPENDENCY_UNAVAILABLE`, without asking for a new sign-in or reporting the session as valid.
+In a space's setup, `UNREACHABLE` as the native code means that the check whether this computer may
+connect got no answer. A new device sign-in that got none has `SIGN_IN_UNREACHABLE`.
 If setup needs the machine daemon and it is already answering without an installed unit on record,
 setup refuses `CONFLICT` (`RUNNING_WITHOUT_UNIT`). The lifetime lock refuses a second daemon, and
 the running one is not a persistent service. Stop it and run setup again. For a user-auth

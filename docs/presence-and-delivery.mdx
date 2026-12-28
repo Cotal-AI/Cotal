@@ -137,6 +137,10 @@ An inbox can still exist after the recipient disappears from presence. A sender 
 Connectors acknowledge a durable copy at their handoff boundary, which varies by integration.
 A queued DM evicted from a full local inbox stays unacknowledged so that the broker can offer it again.
 A connector that holds a message through a turn can renew its acknowledgement wait while that turn runs.
+Reading a queued message with `cotal_inbox` and `peek` acknowledges nothing, so the connector still delivers it.
+A direct message or role request that a peek showed in full is acknowledged when the agent answers it with `cotal_dm` and its `message_id` in `replyTo`.
+A message that a running turn already carries is acknowledged by the end of that turn instead, so a turn that fails brings it again.
+An answer without `replyTo` leaves the message queued, because the agent may mean another one.
 The [acknowledgement reference](connector-runtime-reference.mdx#acknowledgement-and-redelivery) links the connector-specific contracts.
 
 At-least-once delivery permits repeated work.

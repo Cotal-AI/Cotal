@@ -280,8 +280,11 @@ async function takeForReply(
   // chosen again from what needs no take offers only that, so a request never asked is not named.
   const live = new Set(agent.inboxKeys(scope));
   const offered = preview.filter((i) => live.has(i.recvKey) && !undecided.has(i.recvKey) && (!chosen.has(i.recvKey) || taken.has(i.recvKey)) && (!showable || showable.has(i.recvKey)));
+  const reply = renderInbox({ ...render, warning: warning(), items: [...offered, ...extra], only: shown });
+  // What it shows only in part is not in `shown`. An answer can name a direct message or a role request.
+  if (render.peek && !signal?.aborted) agent.notePeeked(reply.shown.filter((i) => i.kind !== "channel").map((i) => i.id));
   return {
-    reply: renderInbox({ ...render, warning: warning(), items: [...offered, ...extra], only: shown }),
+    reply,
     offered,
     buffered: agent.peekInbox(scope),
     part: part && taken.has(part.recvKey) ? part : undefined,
@@ -599,7 +602,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         const inboxScope = pulls ? scope : "all";
         const focused = agent.attention === "focus";
         const readTakes = scope ? `pull-only messages${focused ? " and the channel posts held since you entered focus" : ""}` : undefined;
-        const stillDelivered = readTakes ? "; connector-managed messages are still delivered to you" : "";
+        const stillDelivered = readTakes ? "; connector-managed messages are still delivered to you, except one you answer with cotal_dm and its message_id as replyTo" : "";
         // Asked at each clear, not once: the caller can go while this read waits for the one before
         // it or for focus recall, and what it never receives must stay for the next read.
         const keeps = () => peek === true || call?.signal?.aborted === true;
