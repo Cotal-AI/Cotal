@@ -255,6 +255,24 @@ async function overlayOpenCode(run, trialRoot) {
   console.log("info using the built OpenCode connector in the released seeded prefix");
 }
 
+function claudeOnboarding(home) {
+  try {
+    const config = JSON.parse(readFileSync(join(home, ".claude.json"), "utf8"));
+    return config.hasCompletedOnboarding === true ? "completed" : "unset";
+  } catch (error) { return error.code === "ENOENT" ? "absent" : "unreadable"; }
+}
+
+async function probeClaudePrint(root, bin, work, env, model) {
+  const home = join(root, "print-home"), before = claudeOnboarding(home);
+  mkdirSync(home, { mode: 0o700 });
+  const requests = model.requests(), seen = model.seen.length;
+  const reply = await execute(join(bin, "claude"), ["-p", "--setting-sources", "user", "Say hello."], {
+    cwd: work, env: { ...env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config") }, timeout: 60_000, maxBuffer: 1_000_000,
+  }).then(value => value.stdout.includes("The local model answered."), () => false);
+  console.log(`info Claude first print: onboardingBefore=${before} onboardingAfter=${claudeOnboarding(home)} modelRequest=${model.requests() > requests ? "yes" : "no"} reply=${reply ? "yes" : "no"}`);
+  model.seen.length = seen;
+}
+
 async function trial(record, external) {
   const root = realpathSync.native(mkdtempSync(join(windows ? homedir() : tmpdir(), "ca-")));
   if (windows) {
@@ -284,8 +302,10 @@ async function trial(record, external) {
   const rows = async ms => decode(await run(["ps", "--space", space, "--json"], ms))?.items;
   const listApp = async () => (await desktop({ op: "agent-apps" }, 45_000))?.result?.apps?.find(row => row.name === app);
   let started = false;
+  const claudeProbe = !windows && app === "claude" && process.env.TRIAL_CLAUDE_FIRST_RUN === "true";
   try {
-    configure(home, work, model.address, env);
+    if (claudeProbe) Object.assign(env, { ANTHROPIC_AUTH_TOKEN: "local-trial-only", ANTHROPIC_BASE_URL: model.address, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+    else configure(home, work, model.address, env);
     const seed = await run(["ext", "seed"], 180_000);
     if (external && seed.code === 0 && process.env.TRIAL_PATCHED_OPENCODE === "true") await overlayOpenCode(run, root);
     if (external) {
@@ -309,6 +329,7 @@ async function trial(record, external) {
       if (!after || after.state === "missing") return;
     }
 
+    if (claudeProbe) await probeClaudePrint(root, bin, work, env, model);
     const setup = await run(["setup", "--destination", "local", "--harness", app, "--project", work, "--space", space, "--no-input", "--json"], 120_000);
     const setupAnswer = json(setup.output);
     const pluginPartial = external && setupAnswer?.error?.code === "OPERATION_PARTIAL" && setupAnswer.result?.harness?.failed?.title === "Install the OpenCode plugin";
@@ -320,6 +341,7 @@ async function trial(record, external) {
     if (!started) { record(false, up ? refusalOf("up", up) : refusalOf("setup", setup)); return; }
 
     const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
+    const onboardingBefore = claudeProbe ? claudeOnboarding(home) : undefined;
     const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 90_000);
     let lastRow, readPs = false;
     const row = launch.code === 0 && await until(async ms => {
@@ -332,6 +354,7 @@ async function trial(record, external) {
     record(Boolean(row), row ? "" : launchDiagnostic(launch, lastRow, readPs));
     if (!row && app === "jcode") reportJcodeStart(work);
     const first = row && await until(() => model.seen[0], 60_000);
+    if (claudeProbe) console.log(`info Claude first structured: onboardingBefore=${onboardingBefore} onboardingAfter=${claudeOnboarding(home)} modelRequest=${first ? "yes" : "no"} running=${row ? "yes" : "no"}`);
     record(first?.persona === true, first ? "the first request lacked the agent-file marker" : "no agent model request answered");
     if (row) await roundTrip({ run, decode, model, markers, record });
     else record(false, "no running agent to address");

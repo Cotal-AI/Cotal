@@ -6,6 +6,10 @@ on:
         description: Use the built OpenCode connector in the Windows release trial
         type: boolean
         default: false
+      claude_first_run:
+        description: Probe Claude print and structured launch on a fresh Ubuntu profile
+        type: boolean
+        default: false
   push:
     branches: ['lane/probe-released-agent-apps*']
 permissions:
@@ -62,5 +66,6 @@ jobs:
         if: '!cancelled()'
         env:
           TRIAL_PATCHED_OPENCODE: ${{ inputs.patched_opencode && matrix.app == 'opencode' && runner.os == 'Windows' }}
+          TRIAL_CLAUDE_FIRST_RUN: ${{ inputs.claude_first_run && matrix.app == 'claude' && runner.os == 'Linux' }}
         shell: bash
         run: umask 077; node scripts/released-agent-app.mjs '${{ matrix.app }}'

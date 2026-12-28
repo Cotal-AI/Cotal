@@ -49,6 +49,7 @@ function chat(res, body, instruction) {
 
 export async function modelServer(protocol, markers, { app, model }) {
   const seen = [];
+  let requests = 0;
   let sender;
   let searched = false;
   let listed = false;
@@ -67,6 +68,7 @@ export async function modelServer(protocol, markers, { app, model }) {
       if (path !== expected[protocol]) return json(res, 404, {});
       let body;
       try { body = JSON.parse(raw); } catch { return json(res, 400, {}); }
+      requests++;
       const input = protocol === "responses" ? body.input : body.messages;
       const last = Array.isArray(input) ? input.filter(item => item.role === "user").at(-1) : input;
       // Replayed history on a tool continuation is not another delivery of the DM.
@@ -124,5 +126,5 @@ export async function modelServer(protocol, markers, { app, model }) {
   server.requestTimeout = 30_000;
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  return { address: `http://127.0.0.1:${server.address().port}`, seen, sender: value => { sender = value; }, close: () => { server.close(); server.closeAllConnections(); } };
+  return { address: `http://127.0.0.1:${server.address().port}`, seen, requests: () => requests, sender: value => { sender = value; }, close: () => { server.close(); server.closeAllConnections(); } };
 }
