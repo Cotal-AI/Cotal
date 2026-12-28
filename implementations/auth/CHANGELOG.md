@@ -1,5 +1,24 @@
 # @cotal-ai/auth
 
+## 0.246.0
+
+### Patch Changes
+
+- 9162bc7: Add a read-only `readChatRights` for trusted embedding hosts. It reports whether one chat holds a capability, can read a channel, and whether its observed broker read list is covered by its current grant, without exposing names or accepting holder proof.
+- ec7fff4: A host can give a channel back to a running agent, up to what the agent was started with (`restoreGrantedReads`).
+  
+  When a Manager or the auth service ends an agent, its read record is marked, and as long as that record exists no write opens it again. A start that is repeated in that time and asks for channels is refused: wait until the agent has ended, then start it again.
+- Updated dependencies [1a3fa14]
+- Updated dependencies [becdc6d]
+- Updated dependencies [26e111f]
+- Updated dependencies [e7600b2]
+- Updated dependencies [da0babf]
+- Updated dependencies [ec7fff4]
+- Updated dependencies [e7600b2]
+  - @cotal-ai/core@0.246.0
+  - @cotal-ai/workspace@0.246.0
+  - @cotal-ai/lang@0.246.0
+
 ## 0.245.0
 
 ### Minor Changes
