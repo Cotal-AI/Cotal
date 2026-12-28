@@ -533,7 +533,7 @@ try {
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
   cell("old clients: only prepare-preservation, run-status, spawn and define-persona inputs and status, ps, inspect, run-status, show-persona and list-personas outputs change; new commands are additive",
-    drifted.length === 0 && added.join(",") === "add-skill-package,agent-apps,agent-skills,change-agent-skills,harness-sessions,set-limits,skill-packages,sleep,wake", { drifted, added });
+    drifted.length === 0 && added.join(",") === "add-skill-package,agent-apps,agent-skills,change-agent-skills,chat-receive,chat-send,harness-sessions,set-limits,skill-packages,sleep,wake", { drifted, added });
   const shippedR67 = {
     ps: "sha256:a21067b1c73eeb5993406580b6c63dfdaec322cec194f673dfc6ed32e3454fe1",
     inspect: "sha256:c8b1d108756dd6072ded85a86cfa3a77758bf828ceef65b63e8d27cbf90aa153",
