@@ -135,7 +135,7 @@ try {
   await import("@cotal-ai/auth"); // register the real provider used by enrollUserAgent
   const hostState = manager as unknown as {
     userMode: boolean;
-    config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(request: { target: { capabilities?: string[]; tokenHash: string }; requestId?: string }): Promise<never> } | undefined };
+    config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(request: { target: { allowSubscribe?: string[]; capabilities?: string[]; tokenHash: string }; requestId?: string }): Promise<never> } | undefined };
     userProvision: { delegatedMeshRecord(): unknown };
   };
   const savedMode = hostState.userMode;
