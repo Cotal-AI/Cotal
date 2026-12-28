@@ -175,7 +175,7 @@ An empty manifest list therefore does not suppress persona capabilities under `i
 An agent for which neither the manifest nor its persona names `capabilities` gets your own [file permission](agent-files.mdx#files-by-default) when you start the team.
 With `include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the manifest lists `capabilities` for it. With `reject`, that key does nothing.
 On a static mesh that is sending and opening files. On a signed-in mesh it is what your own grant, the one named `cli`, holds when you start the team, and nothing when it cannot be read. An open mesh has no file permission.
-The team keeps what it got then, also when its service restarts. If your own permission is taken away later, that does not reach these agents. To change it, stop the team with `cotal down` and start it again with `cotal up -f`.
+The team keeps what it got then, also when its service restarts. If your own permission is taken away later, that does not reach these agents.
 Write `capabilities: []` for an agent, in the manifest or in its persona, to start it without. Agents that already run keep what they have.
 `cotal topology view -f` displays the resolved graph and inherited grants, including capabilities outside channel scopes.
 It runs without a broker and leaves connector installations unchanged, even if an installation was interrupted.
