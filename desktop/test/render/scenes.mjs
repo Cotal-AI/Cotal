@@ -39,6 +39,9 @@ const folderBesideService = { ...working, platform: "linux", replies: { "repair-
 
 const signOutApp = { ...apps[0], signOut: true, signIn: true };
 const signOutHome = { ...working, apps: [signOutApp, ...apps.slice(1)] };
+const maintained = { ...apps[1], signOut: true, update: true, remove: true };
+const maintenance = { ...working, status: { ...working.status, agents: [] }, apps: [signOutApp, maintained, ...missing] };
+const removalWithAgents = { ...maintenance, status: { ...working.status, agents } };
 const appSignedOut = { app: { ...signOutApp, state: "signed-out" }, signOut: { remaining: [], running: [], inventoryUnknown: false } };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
@@ -67,6 +70,8 @@ const press = (role, name) => page => page.getByRole(role, { name }).first().cli
 const turn = label => press("switch", `Use ${label} on this computer`);
 const steps = (...all) => async page => { for (const step of all) { await step(page); await page.waitForTimeout(60); } };
 const apps_ = press("button", /^Agent apps/), settings = press("button", /^Settings/);
+const moreClaude = press("button", "More: Claude Code"), moreCodex = press("button", "More: Codex");
+const removeCodex = press("button", "Remove: Codex"), updateCodex = press("button", "Update: Codex");
 /** The person stopped the service somewhere else, while the window was open. */
 const stopped = page => page.evaluate(() => window.__lose({ code: "NOT_RUNNING", message: "The background service did not answer.", detail: { installed: true, stopped: "by-you" } }));
 /** On the page itself: what is said to a screen reader only stands outside it. */
@@ -165,18 +170,57 @@ export const scenes = [
   { name: "fix-changed-asks", native: { ...working, status: { ...working.status, managers: [{ space: "acme", state: "refused", hostingIntent: true, startupFailure: "manager-cleanup-repair-required" }] }, replies: plan(newRegistration("acme")) }, act: press("button", /^Remove old registration/), expect: waitForText("this is what it would do now:"), waits: true },
   // Agent apps
   { name: "apps", native: working, act: apps_, expect: waitForText("Signed in, version 2.1.332") },
-  { name: "app-can-sign-out", native: signOutHome, act: apps_, expect: page => page.getByRole("button", { name: "Sign out: Claude Code" }).waitFor() },
-  { name: "app-sign-out-asks", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ ...agents[0], agents: [...agents[0].agents, agent("writer", { terminal: false })] }] } }, act: steps(apps_, press("button", "Sign out: Claude Code")), expect: page => page.getByRole("button", { name: "Stop the agents and sign out" }).waitFor(), waits: true },
-  { name: "app-sign-out-running", native: { ...signOutHome, hold: ["agent-app-sign-out"], events: { "agent-app-sign-out": [{ event: "agent-app-progress", line: "Checking and stopping the affected agents…" }] } }, act: steps(apps_, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText(/Checking and stopping/) },
-  { name: "app-signed-out", native: { ...signOutHome, replies: { "agent-app-sign-out": appSignedOut } }, act: steps(apps_, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText("Signed out here.") },
-  { name: "app-sign-out-incomplete", native: { ...signOutHome, replies: { "agent-app-sign-out": { ...appSignedOut, signOut: { ...appSignedOut.signOut, remaining: ["Claude Code sign-in from the environment, which Cotal can't remove"], running: [{ space: "acme", lifecycleUid: "uid-reviewer" }] } } } }, act: steps(apps_, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText("Sign-out is incomplete.") },
-  { name: "app-sign-out-unreadable", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ space: "acme", state: "unreadable" }] } }, act: steps(apps_, press("button", "Sign out: Claude Code")), expect: async page => {
+  { name: "app-more", native: maintenance, act: steps(apps_, moreCodex), expect: async page => {
+    const actions = page.getByRole("group", { name: "Codex actions" });
+    for (const name of ["Update: Codex", "Sign out: Codex", "Remove: Codex", "Close"]) await actions.getByRole("button", { name }).waitFor();
+  }, waits: true },
+  { name: "app-more-closed", native: maintenance, act: steps(apps_, moreCodex, press("button", /^Close$/)), expect: async page => {
+    await page.getByRole("button", { name: "More: Codex", expanded: false }).waitFor();
+    if (await page.getByRole("group", { name: "Codex actions" }).count()) throw new Error("Close left the actions open");
+  }, waits: true },
+  { name: "app-older-service-actions", native: working, act: apps_, expect: async page => {
+    await waitForText("Signed in, version 0.174.0")(page);
+    if (await page.getByRole("button", { name: "More: Codex" }).count()) throw new Error("An older list offered maintenance");
+  } },
+  { name: "app-remove-after-update", native: { ...maintenance, apps: [signOutApp, { ...apps[1], signOut: true, update: true, removeAfterUpdate: true }, ...missing] }, act: steps(apps_, moreCodex), expect: async page => {
+    await waitForText("Codex changed since Cotal installed it. After an update here, you can also remove it.")(page);
+    if (await page.getByRole("button", { name: "Remove: Codex" }).count()) throw new Error("Remove is offered for a copy that changed");
+  }, waits: true },
+  { name: "app-remove-asks", native: maintenance, act: steps(apps_, moreCodex, removeCodex), expect: waitForText("If Codex is open in a terminal, close it first. Your sign-in, settings and chats stay."), waits: true },
+  { name: "app-remove-blocked", native: removalWithAgents, act: steps(apps_, moreCodex, removeCodex), expect: async page => {
+    await waitForText("Stop release-notes first, then remove Codex.")(page);
+    if (await page.getByRole("button", { name: /^Remove/ }).count()) throw new Error("Remove is available with a running agent");
+  }, waits: true },
+  { name: "app-remove-unreadable", native: { ...maintenance, status: { ...working.status, agents: [{ space: "acme", state: "unreadable" }] } },
+    act: steps(apps_, moreCodex, removeCodex), expect: waitForText("Cotal can't confirm which agents are running, so it can't remove Codex yet."), waits: true },
+  { name: "app-remove-reviewed-after-check", native: { ...maintenance, status: { ...working.status, agents: [{ space: "acme", state: "unreadable" }] } },
+    act: steps(apps_, moreCodex, removeCodex, page => page.evaluate(() => { window.__scene.status.agents = []; }),
+      page => page.locator('[data-row="Codex"]').getByRole("button", { name: "Check again" }).click()),
+    expect: waitForText("Remove Codex from this computer?"), waits: true },
+  { name: "app-removed", native: { ...maintenance, replies: { "agent-app-remove": { app: none[1] } } },
+    act: steps(apps_, moreCodex, removeCodex, press("button", /^Remove$/)), expect: waitForText("Codex was removed from this computer.") },
+  { name: "app-remove-still-open", native: { ...maintenance, refusals: { "agent-app-remove": { code: "OPERATION_FAILED", message: "Codex is still open. Close it, then try again. Nothing was removed." } } },
+    act: steps(apps_, moreCodex, removeCodex, press("button", /^Remove$/)), expect: waitForText("Codex is still open. Close it, then try again. Nothing was removed.") },
+  { name: "app-updated", native: { ...maintenance, replies: { "agent-app-update": { app: { ...maintained, version: "0.175.0" } } } },
+    act: steps(apps_, moreCodex, updateCodex), expect: waitForText("Codex is now at version 0.175.0.") },
+  { name: "app-up-to-date", native: { ...maintenance, replies: { "agent-app-update": { app: maintained } } },
+    act: steps(apps_, moreCodex, updateCodex), expect: waitForText("Codex is now at version 0.174.0.") },
+  { name: "app-update-running", native: { ...maintenance, hold: ["agent-app-update"] }, act: steps(apps_, moreCodex, updateCodex, moreClaude), expect: async page => {
+    await page.locator('[data-row="Codex"]').getByRole("button", { name: "Cancel" }).waitFor();
+    await page.getByRole("button", { name: "Sign out: Claude Code" }).waitFor();
+  } },
+  { name: "app-can-sign-out", native: signOutHome, act: steps(apps_, moreClaude), expect: page => page.getByRole("button", { name: "Sign out: Claude Code" }).waitFor() },
+  { name: "app-sign-out-asks", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ ...agents[0], agents: [...agents[0].agents, agent("writer", { terminal: false })] }] } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code")), expect: page => page.getByRole("button", { name: "Stop the agents and sign out" }).waitFor(), waits: true },
+  { name: "app-sign-out-running", native: { ...signOutHome, hold: ["agent-app-sign-out"], events: { "agent-app-sign-out": [{ event: "agent-app-progress", line: "Checking and stopping the affected agents…" }] } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText(/Checking and stopping/) },
+  { name: "app-signed-out", native: { ...signOutHome, replies: { "agent-app-sign-out": appSignedOut } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText("Signed out here.") },
+  { name: "app-sign-out-incomplete", native: { ...signOutHome, replies: { "agent-app-sign-out": { ...appSignedOut, signOut: { ...appSignedOut.signOut, remaining: ["Claude Code sign-in from the environment, which Cotal can't remove"], running: [{ space: "acme", lifecycleUid: "uid-reviewer" }] } } } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText("Sign-out is incomplete.") },
+  { name: "app-sign-out-unreadable", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ space: "acme", state: "unreadable" }] } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code")), expect: async page => {
     const row = page.locator('[data-row="Claude Code"]');
     await row.getByRole("button", { name: "Check again" }).waitFor();
     await row.getByRole("button", { name: "Close" }).waitFor();
   }, waits: true },
-  { name: "app-sign-out-space-leaving", native: { ...signOutHome, status: { ...signOutHome.status, account: account([{ ...connected, desired: false, removal: { state: "running" } }]) } }, act: steps(apps_, press("button", "Sign out: Claude Code")), expect: waitForText("Cotal can't confirm which agents are running, so it can't sign out yet."), waits: true },
-  { name: "app-sign-out-reviewed-after-check", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ space: "acme", state: "unreadable" }] } }, act: steps(apps_, press("button", "Sign out: Claude Code"),
+  { name: "app-sign-out-space-leaving", native: { ...signOutHome, status: { ...signOutHome.status, account: account([{ ...connected, desired: false, removal: { state: "running" } }]) } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code")), expect: waitForText("Cotal can't confirm which agents are running, so it can't sign out yet."), waits: true },
+  { name: "app-sign-out-reviewed-after-check", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ space: "acme", state: "unreadable" }] } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code"),
     page => page.evaluate(fresh => { window.__scene.status.agents = fresh; }, agents), page => page.locator('[data-row="Claude Code"]').getByRole("button", { name: "Check again" }).click()),
     expect: waitForText(/To use another account, sign in again afterwards/), waits: true },
   { name: "apps-three-at-once", native: { ...working, apps: none, hold: ["agent-app-install"], events: { "agent-app-install": [{ event: "agent-app-progress", line: "Downloading the installer from its maker" }] } }, act: steps(apps_, press("button", "Install: Claude Code"), press("button", "Install: Codex"), press("button", "Install: pi")) },

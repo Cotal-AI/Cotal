@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
-import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, SIGN_IN_TIMED_OUT, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
+import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, SIGN_IN_TIMED_OUT, type AgentApp, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
 import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, queryDaemon, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemon, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence } from "./install.js";
@@ -12,7 +12,7 @@ import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
 import { APP_CHANGE_RUNNING, AppChangeRunning, appChangeRunning, withAppChange, withAppRequest, withServiceChange } from "./agent-app-admission.js";
 import { cancelled, isCancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
-import { runningAgentCount } from "./agent-app-maintenance.js";
+import { compareVersions } from "./repair.js";
 
 type Target = Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly home?: string; readonly version: string };
 type BlockedManagement = Exclude<AppManagement, "service" | "local">;
@@ -119,6 +119,7 @@ function replyFailure(code: string, message?: string, outcome?: string, appMutat
   if (code === "UNSUPPORTED") return new CommandFailure("refused", "UNSUPPORTED", message ?? "This agent app operation is not supported on this computer.");
   if (code === "DEPENDENCY_UNAVAILABLE") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message ?? "Cotal could not verify this agent app. Nothing was changed.");
   if (code === "OPERATION_UNKNOWN" || outcome === "unknown") return new CommandFailure("unknown", "OPERATION_UNKNOWN", message ?? "The agent app changed, but Cotal could not confirm its current state. Check again before trying another change.");
+  if (appMutation && code === "OPERATION_FAILED" && message) return new CommandFailure("failed", "OPERATION_FAILED", message);
   return new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
 }
 
@@ -211,9 +212,17 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
 
 type Progress = (line: string, attempt?: string, approval?: AgentAppApproval) => void;
 
-function publicResult(result: ServiceAppResult): AgentAppResult {
-  if ("apps" in result) return { apps: result.apps, management: result.management };
-  return { app: result.app, ...(result.pathAdded ? { pathAdded: result.pathAdded } : {}), ...(result.signOut ? { signOut: result.signOut } : {}) };
+/** A service of another version removes by its own list, which may name more than this version says goes. */
+const otherVersion = (target: Target, service: ServiceRoute): boolean => service.protocolVersion !== target.version;
+
+function publicResult(result: ServiceAppResult, other = false): AgentAppResult {
+  const shown = (app: AgentApp): AgentApp => {
+    if (!other) return app;
+    const { remove: _remove, removeAfterUpdate: _afterUpdate, ...kept } = app;
+    return kept;
+  };
+  if ("apps" in result) return { apps: result.apps.map(shown), management: result.management };
+  return { app: shown(result.app), ...(result.pathAdded ? { pathAdded: result.pathAdded } : {}), ...(result.signOut ? { signOut: result.signOut } : {}) };
 }
 
 function assertGeneration(target: Target, generation: Generation): void {
@@ -259,9 +268,9 @@ async function pickup(target: Target, inventory: Awaited<ReturnType<typeof servi
 async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "agent-apps" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   const current = await route(target);
   if (current.management !== "service") return { apps: await unlessStopped(agentApps(), signal), management: current.management, ...(current.serviceOwner ? { serviceOwner: current.serviceOwner } : {}) };
-  const result = await exchange(target, current, req, progress, signal);
-  if (!req.refresh) return publicResult(result);
-  if (result.serviceRefreshNeeded !== true) return { ...publicResult(result), serviceRefresh: { state: "refreshed" } };
+  const result = await exchange(target, current, req, progress, signal), shown = publicResult(result, otherVersion(target, current));
+  if (!req.refresh) return shown;
+  if (result.serviceRefreshNeeded !== true) return { ...shown, serviceRefresh: { state: "refreshed" } };
   // Take the lock only if a verified daemon actually reports a pickup is needed, and never make a check wait for another change.
   let picked: Pick<AgentAppResult, "serviceRefresh">;
   try { picked = await withServiceChange(target.paths, () => pickUpApps(target, progress, current.generation, signal), { signal, waitMs: 0 }); }
@@ -270,7 +279,7 @@ async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "age
     if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
     picked = { serviceRefresh: { state: "pending", reason: "unconfirmed" } };
   }
-  return { ...publicResult(result), serviceRefresh: picked.serviceRefresh ?? { state: "refreshed" } };
+  return { ...shown, serviceRefresh: picked.serviceRefresh ?? { state: "refreshed" } };
 }
 
 /** Let the service find new apps, under the service-change lock. The service has to restart for that, which would end another
@@ -305,16 +314,7 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
 
 /** Change one app in this process. */
 async function changeHere(target: Target, req: Exclude<AgentAppRequest, { op: "agent-apps" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
-  return await withAppChange(target.paths, req.name, async () => publicResult(await agentAppRequest(req, "local", progress, {
-    paths: target.paths, signal,
-    runningAgents: async () => {
-      const reply = await queryDaemon({ paths: target.paths, peerUid: target.peerUid, peerPid: target.peerPid, timeoutMs: 20_000 })
-        .catch((error: unknown) => error instanceof EndpointRefusal && error.code === "NOT_RUNNING" ? "stopped" as const : undefined);
-      if (reply === "stopped") return 0;
-      const inventory = reply?.ok ? reply.result.agents : undefined;
-      return inventory ? runningAgentCount(inventory, req.name) : undefined;
-    },
-  })), signal);
+  return await withAppChange(target.paths, req.name, async () => publicResult(await agentAppRequest(req, "local", progress, { paths: target.paths, signal })), signal);
 }
 
 /** `signal` stops the request. The answer is a refusal with native code CANCELLED once its installer or sign-in has ended, the
@@ -339,14 +339,17 @@ async function changeApp(target: Target, req: Exclude<AgentAppRequest, { op: "ag
   // A service that did not take the request changed nothing, and in every other state of the service there is none to ask.
   if (selected.management === "service") {
     try {
+      if (req.op === "agent-app-remove" && otherVersion(target, selected))
+        throw new AppOwnerRefusal((compareVersions(selected.protocolVersion, target.version) ?? 0) < 0 ? "older-service" : "version-conflict");
       if (req.op === "agent-app-update" || req.op === "agent-app-remove") assertGeneration(target, selected.generation);
       else await serviceInventory(target, false, selected.generation, signal);
-      return publicResult(await exchange(target, selected, req, progress, signal));
+      return publicResult(await exchange(target, selected, req, progress, signal), otherVersion(target, selected));
     } catch (error) {
-      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-out" || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
+      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-out" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
     } finally { selected.socket.destroy(); }
   }
-  if (req.op === "agent-app-sign-out") {
+  // Agents can go on without the service, and only the service can say which ones use the app.
+  if (req.op === "agent-app-sign-out" || req.op === "agent-app-remove") {
     if (selected.management !== "service" && selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
     throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Start the background service so Cotal can check the affected agents.");
   }

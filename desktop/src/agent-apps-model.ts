@@ -18,6 +18,10 @@ export interface AgentApp {
   obstacle?: { reason: string; setting?: "windows-developer-mode" };
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   signOut?: true;
+  update?: true;
+  remove?: true;
+  /** This copy changed since Cotal installed it. An update here brings Remove back. */
+  removeAfterUpdate?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
   /** The connector's own setup provider: its words and status rows. Absent when the connector declares none. */
@@ -165,7 +169,8 @@ export function pickupOf(value: unknown): { readonly wait?: PickupWait } | undef
 
 /** What a change to an app ended with. What the row says about it is worked out anew from what is known now. */
 export interface Done {
-  readonly did: "installed" | "updated" | "signed in" | "chats";
+  readonly did: "installed" | "updated" | "signed in" | "chats" | "maintenance-update" | "removed";
+  readonly version?: string;
   /** The file that its folder was added to PATH in. */
   readonly pathAdded?: string;
   /** The space that the person's chats were set up for. */
@@ -175,8 +180,10 @@ export interface Done {
 }
 
 /** What a row says for as long as the app stays what it was when the change ended. */
-export function finishedMessage(app: AgentApp, { did, pathAdded, space, found }: Done, { management, owner, wait }: { management?: AppManagement; owner?: ServiceOwner; wait?: PickupWait } = {}): string {
+export function finishedMessage(app: AgentApp, { did, pathAdded, space, found, version }: Done, { management, owner, wait }: { management?: AppManagement; owner?: ServiceOwner; wait?: PickupWait } = {}): string {
   const { title } = app, uv = usesUv(app);
+  if (did === "maintenance-update") return `${title} is now at version ${version}.`;
+  if (did === "removed") return `${title} was removed from this computer.`;
   // The setup's own rows say that it is there. Whether the space lets those chats in shows only in one of them.
   if (did === "chats") return `${title} is set up for your chats.${space ? ` Open a new chat to see whether it reaches ${space}.` : ""}`;
   if (did !== "signed in" && management === "other-copy" && owner) return otherCopyMessage(owner, { title, uv });

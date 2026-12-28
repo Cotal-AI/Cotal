@@ -17,6 +17,35 @@ const lists = (it: Stage, from = 0) => it.sent("agent-apps").slice(from).map(bod
 const states = (it: Stage) => Object.fromEntries((it.app.apps.get().apps ?? []).map(item => [item.name, item.state]));
 const installing = (it: Stage, name: string) => it.asked.find(item => item.body.op === "agent-app-install" && item.body.name === name && !item.answered)!;
 
+test("maintenance reports the verified version and cancellation leaves another row alone", async context => {
+  const installed = { ...codex, state: "signed-in", update: true, remove: true, version: "1.0.0" } as const;
+  const it = await open(context, claude, installed), { apps, operations } = it.app;
+  it.replies["agent-app-install"] = it.replies["agent-app-update"] = undefined;
+  void apps.install(claude);
+  const update = apps.maintain(installed, "update");
+  await settle();
+  const asked = it.last("agent-app-update");
+  operations.end("app:codex");
+  await update;
+  assert.equal(asked.stopped, true);
+  assert.equal(it.state("app:claude"), "running");
+  assert.equal(said(it, "codex"), undefined);
+
+  it.replies["agent-app-update"] = { app: installed };
+  await apps.maintain(installed, "update");
+  assert.equal(said(it, "codex"), "Codex is now at version 1.0.0.");
+  const updated = { ...installed, version: "1.1.0" };
+  it.replies["agent-app-update"] = { app: updated };
+  it.replies["agent-apps"] = list(claude, updated);
+  await apps.maintain(installed, "update");
+  assert.equal(said(it, "codex"), "Codex is now at version 1.1.0.");
+  it.replies["agent-app-remove"] = { app: codex };
+  it.replies["agent-apps"] = list(claude, codex);
+  await apps.maintain(updated, "remove");
+  assert.deepEqual(it.sent("agent-app-remove"), [{ op: "agent-app-remove", name: "codex" }]);
+  assert.equal(said(it, "codex"), "Codex was removed from this computer.");
+});
+
 test("three apps install at once, each on its own row, and one that is cancelled leaves the others alone", async context => {
   const it = await open(context, claude, codex, pi), { apps, operations } = it.app;
   it.replies["agent-app-install"] = undefined;
