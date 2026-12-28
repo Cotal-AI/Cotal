@@ -850,14 +850,14 @@ export class MeshAgent extends EventEmitter {
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
    *  about to see the request, which ends its sender's chance to cancel it, so call this just before
    *  showing and choose only what will be shown. A request whose take is refused or not yet decided
-   *  is left out. Never throws. */
+   *  is left out. A `peek` shows without handing over. Never throws. */
   async takeChosen(
     scope: InboxScope,
     choose: (preview: InboxItem[]) => readonly InboxItem[],
-    waitMs?: number,
+    waitMs?: number, peek?: boolean,
   ): Promise<InboxItem[]> {
     if (this.quiesced) return [];
-    return this.inboxState.takeChosen(scope, choose, waitMs);
+    return this.inboxState.takeChosen(scope, choose, waitMs, peek);
   }
 
   /** How many role requests are held because their take is pending or could not be decided, and why. */
