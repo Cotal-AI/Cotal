@@ -53,10 +53,11 @@ export async function readArtifactsServeDeadline(kv: KV): Promise<ArtifactsServe
   return { revision: entry.revision, serveUntil: parseArtifactsServeDeadline(entry.value) };
 }
 
-/** First registration records an explicit choice without replacing any existing policy. */
-export async function initializeArtifactsServeDeadline(kv: KV): Promise<ArtifactsServeDeadlineState> {
+/** First registration records what the host gave it, a deadline or "none", without replacing any existing policy. It is recorded
+ *  before anything is registered, so a registration that was given a deadline and breaks off leaves that deadline. */
+export async function initializeArtifactsServeDeadline(kv: KV, serveUntil: ArtifactsServeDeadline): Promise<ArtifactsServeDeadlineState> {
   try {
-    await kv.put(ARTIFACTS_SERVE_DEADLINE_KEY, deadlineBytes("none"), { previousSeq: 0 });
+    await kv.put(ARTIFACTS_SERVE_DEADLINE_KEY, deadlineBytes(serveUntil), { previousSeq: 0 });
   } catch (error) {
     if (!isRawCasLoss(error)) throw error;
   }

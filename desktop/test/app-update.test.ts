@@ -522,10 +522,7 @@ test("Linux boundary accepts the closed result contract, policy word, and each r
   assert.deepEqual(parse({ phase: "unconfigured", reason: "This Linux build cannot update itself." }, "linux"), { phase: "unconfigured", reason: "This Linux build cannot update itself." });
 });
 
-// An earlier install whose result was never confirmed pauses automatic installs: the worker refuses `unresolved`. The reader
-// marks exactly that state `unresolved: true` (the gate's own predicate, display only); the phase stays 'unconfirmed'. Only
-// then does the window say the updates are paused, in every setting, and offer "Install as administrator", which
-// starts the administrator unit. An 'unconfirmed' without the field (a run stopped before the install command) is not paused.
+// The worker's pause answer controls the pause sentence and administrator action independently of the run phase.
 const PAUSED = resultWords.pausedSentences.on!;
 async function resolveAction(): Promise<(state: AppUpdate) => { label: string; mode: string } | undefined> {
   const module = await appUpdateModule();
@@ -534,8 +531,8 @@ async function resolveAction(): Promise<(state: AppUpdate) => { label: string; m
 }
 test("Linux says automatic updates are paused, and offers Install as administrator, only when the result is unresolved", async () => {
   const parse = await linuxBoundary();
-  const pending = parse({ phase: "unconfirmed", unresolved: true, policy: "on" }, "linux");
-  assert.ok(pending, "the boundary accepts unconfirmed with unresolved true");
+  const pending = parse({ phase: "unconfirmed", installPause: "paused", policy: "on" }, "linux");
+  assert.ok(pending, "the boundary accepts the worker pause answer");
   assert.deepEqual(renderLinux(pending), { text: PAUSED, state: "unconfirmed" });
   assert.deepEqual((await resolveAction())(pending!), { label: "Install as administrator", mode: "admin-install" });
 });
@@ -544,7 +541,7 @@ test("Linux says updates are paused, with the same administrator install, when a
   const parse = await linuxBoundary();
   const resolve = await resolveAction();
   for (const policy of ["off", "unknown"]) {
-    const pending = parse({ phase: "unconfirmed", unresolved: true, policy }, "linux");
+    const pending = parse({ phase: "unconfirmed", installPause: "paused", policy }, "linux");
     assert.ok(pending, policy);
     const view = renderLinux(pending);
     assert.deepEqual(view, { text: resultWords.pausedSentences[policy], state: "unconfirmed" }, policy);
@@ -562,7 +559,7 @@ test("control: an unconfirmed result that is not unresolved offers no administra
   assert.ok(plain);
   assert.equal(resolve(plain!), undefined);
   assert.notEqual(renderLinux(plain).text, PAUSED);
-  assert.equal(parse({ phase: "unconfirmed", unresolved: "yes", policy: "on" }, "linux"), undefined, "unresolved is a boolean or absent");
+  assert.equal(parse({ phase: "unconfirmed", installPause: "yes", policy: "on" }, "linux"), undefined, "pause answer is a closed word or absent");
   for (const phase of ["available", "current", "idle", "failed", "installing", "ready"] as const)
     assert.equal(resolve({ phase, version: "0.207.0", reason: "network" } as AppUpdate), undefined, phase);
 });

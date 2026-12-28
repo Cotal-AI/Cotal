@@ -13,6 +13,10 @@ export const TAKE_BACK_PROTOCOL = 7;
 
 export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "daemon-retain-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" | "daemon-handoff" | "ack" }>;
 
+/** A sign-in and a look at a sign-out end with the request that asked for them. A sign-out that stops agents is told to its end. */
+export const endsWithItsRequest = (request: { readonly op: string }): boolean =>
+  request.op === "agent-app-sign-in" || request.op === "agent-app-sign-out" && "check" in request;
+
 export interface WorkerConnection {
   readonly write: (frame: DaemonResponse) => Promise<void>;
   readonly replyTask: (task: Promise<unknown>) => void;
@@ -73,6 +77,7 @@ export function negotiateDaemonWorkerProtocol(owner: readonly number[], worker: 
 export const workerSocketPath = (socket: string) => join(dirname(socket), "worker.sock");
 
 export function workerRequestMutates(request: WorkerRequest): boolean {
+  if (request.op === "agent-app-sign-out" && "check" in request) return false;
   switch (request.op) {
     case "agent-app-versions":
     case "agent-apps":

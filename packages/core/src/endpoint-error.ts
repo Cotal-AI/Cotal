@@ -24,6 +24,9 @@ export interface EpErrorDetail {
   [key: string]: unknown;
 }
 
+/** A launch was refused because a dependency on its execution host could not start. */
+export const EP_LAUNCH_DEPENDENCY = "ai.cotal.launch-dependency";
+
 /**
  * `details[].kind` for a refusal raised because a responder ANSWERED but was not the incarnation
  * this handle resolved against (§13.2): `failed-precondition` for a DIFFERENT instance, `expired`

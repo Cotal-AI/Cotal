@@ -661,7 +661,8 @@ automatic updates.
 
 `cotal daemon status` includes an Updates section in human output and an optional `update`
 object in JSON and desktop status replies. Its fields are `current`, `latest`, `lastCheck`,
-`lastResult`, `nextAttempt`, `automatic`, `notify`, `failures` and `channel`. The channel is `npm` for
+`lastResult`, `nextAttempt`, `automatic`, `notify`, `failures` and `channel`. On Windows, `windowsPause`
+is there while an interrupted update pauses automatic updates, with that update's `version`. The channel is `npm` for
 standalone installations and `desktop` for the app's bundled runtime. Desktop runtimes keep registry
 checks, report `automatic` as false and say in `lastResult` that Cotal Desktop updates the service.
 During native service verification, status reports enabled automatic updates as on and names the
@@ -708,7 +709,8 @@ partial progress. With `finishHere: true`, which the desktop app sends, the serv
 conversations for at most 15 seconds, then the provider for at most 5, and finishes on this computer whatever they
 answer. The result says `serverRevoked: false` where the provider didn't confirm, and `unconfirmedSpaces` names the
 spaces that may still list this computer's Manager. A Manager that can't be confirmed stopped still
-keeps the sign-in. A service from before this field refuses it with `UNKNOWN_FIELD` and changes nothing, and
+keeps the sign-in. If a Manager of this sign-in may run in a space the review didn't list, and the provider didn't confirm
+either, the sign-in is cleared and the answer is `OPERATION_PARTIAL`. A service from before this field refuses it with `UNKNOWN_FIELD` and changes nothing, and
 the app asks once more without it. The desktop's separate disconnect action uses `service-disconnect` for each
 named space and reports incomplete outcomes per space without signing out. **Turn off spaces** beside an
 account sends one such request after another with that account's `provider` and the reviewed `custody`. A space
@@ -974,7 +976,7 @@ asks first and lists them. Its bridge requests are `repair-plan` and `repair-app
 `repair-apply` sends `repair-progress {line}` events while it runs.
 On Linux, **Fix folder permissions** can remove unsafe group or other write access from one folder you own when it blocks agent app startup. This button is separate from other repairs. Cotal shows which folder and who loses access, asks first, and tells you how to restore the old permissions. Other folder problems still need to be fixed outside the app.
 
-On Windows, **Fix folder permissions** can limit access to Cotal's own home folder and items that inherit its permissions. Other accounts lose read and write access there, except where a file has its own entry. Cotal asks first, saves the old access list locally, and shows the PowerShell command to restore it. It does not check the folder's contents.
+On Windows, **Fix folder permissions** can limit access to Cotal's own home folder and items that inherit its permissions. Other accounts lose read and write access there, except where a file or folder has its own entry. Cotal asks first, saves the old access list locally, and shows the PowerShell command to restore it. It does not check the folder's contents.
 The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
 result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
 installation's owner is identified only as `app` or `cli`.

@@ -636,7 +636,7 @@ export interface HarnessInstall {
   };
   /** The maker's documented update for each operating system. */
   readonly update?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessUpdate>>>;
-  /** The maker's documented removal for each operating system. */
+  /** The maker's documented removal or paths created by its installer, by operating system. */
   readonly remove?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessRemove>>>;
 }
 
@@ -712,6 +712,9 @@ export interface Connector extends Extension {
   /** Optional nonblocking builder for a Manager. It receives the same trusted input and honors
    *  `validateOnly`; direct launchers still use {@link buildLaunch}. */
   buildManagedLaunch?(opts: LaunchOpts): LaunchSpec | Promise<LaunchSpec>;
+  /** Check a dependency on the execution host before a real launch builds, reserves or accepts anything. It leaves nothing behind, and a
+   *  refusal is an {@link EpEnvelopeError} that says `not-executed`. Never used for previews. */
+  preflightLaunch?(opts: LaunchOpts, cwd: string): Promise<void>;
   /** Whether this launch starts in a mode where the harness asks for nothing, and has no terminal to
    *  show its own warning about that in. The Manager then decides whether it may, and `buildLaunch`
    *  must refuse such a launch without {@link LaunchOpts.fullAccess}. Absent: no launch does. */

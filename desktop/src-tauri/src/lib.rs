@@ -12,6 +12,11 @@ mod native_presence;
 pub mod updater;
 #[cfg(any(test, feature = "desktop"))]
 mod full_access;
+
+#[cfg(any(test, feature = "desktop"))]
+fn in_agent_session(value: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["COTAL_LIFECYCLE_UID", "COTAL_MANAGER_INSTANCE"].iter().any(|key| value(key).is_some_and(|value| !value.is_empty()))
+}
 #[cfg(any(test, feature = "desktop"))]
 mod read_limit;
 #[cfg(any(test, feature = "desktop"))]
@@ -48,8 +53,12 @@ pub mod update_receipt;
 pub mod presence;
 pub mod first_paint;
 pub mod setup_state;
+#[cfg(any(test, windows))]
+pub mod started_by;
 #[cfg(all(windows, feature = "desktop"))]
 mod setup_finish;
+#[cfg(any(test, all(windows, feature = "desktop", cotal_updater)))]
+mod setup_start;
 
 /// The bundled Node executable name, without the platform extension.
 pub const NODE_SIDECAR: &str = if cfg!(windows) { "node" } else { "cotal-node" };
@@ -209,6 +218,14 @@ pub enum DesktopRequest {
     AgentAppRemove { name: String },
     #[serde(rename = "agent-app-sign-in")]
     AgentAppSignIn { name: String },
+    #[serde(rename = "agent-app-sign-out")]
+    AgentAppSignOut {
+        name: String,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        check: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        stop: Option<Vec<AppSignOutTarget>>,
+    },
     /// Cancels a waiting service sign-in by the attempt the service named on its first progress frame.
     #[serde(rename = "agent-app-sign-in-cancel")]
     AgentAppSignInCancel { attempt: String },
@@ -251,6 +268,13 @@ pub enum DesktopRequest {
 pub struct Handover {
     pub target: String,
     pub until: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppSignOutTarget {
+    space: String,
+    lifecycle_uid: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -441,6 +465,7 @@ impl DesktopRequest {
             Self::AgentAppUpdate { .. } => "agent-app-update",
             Self::AgentAppRemove { .. } => "agent-app-remove",
             Self::AgentAppSignIn { .. } => "agent-app-sign-in",
+            Self::AgentAppSignOut { .. } => "agent-app-sign-out",
             Self::AgentAppSignInCancel { .. } => "agent-app-sign-in-cancel",
             Self::AgentAppSetup { .. } => "agent-app-setup",
             Self::RepairPlan { .. } => "repair-plan",
@@ -522,6 +547,9 @@ impl DesktopRequest {
         if let Self::Setup { space, .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
+        if let Self::AgentStop { lifecycle_uid, .. } | Self::AgentTerminal { lifecycle_uid, .. } = self {
+            validate_reviewed_agents(std::slice::from_ref(lifecycle_uid))?;
+        }
         if let Self::Disconnect { reviewed: Some(reviewed), .. } = self {
             if serde_json::to_vec(self).map_err(|_| "The removal request could not be encoded.")?.len() >= 64 * 1024 {
                 return Err("The removal request is too large.".into());
@@ -567,6 +595,22 @@ impl DesktopRequest {
         if let Self::AgentAppSetup { space: Some(space), .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
+        if let Self::AgentAppSignOut { name, check, stop } = self {
+            if !matches!(name.as_str(), "claude" | "codex") || !matches!((check, stop), (Some(true), None) | (None, Some(_))) {
+                return Err("Invalid application sign-out.".into());
+            }
+            if serde_json::to_vec(self).map_err(|_| "The sign-out request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("The sign-out request is too large.".into());
+            }
+            if let Some(targets) = stop {
+                let mut seen = std::collections::HashSet::new();
+                if targets.len() > 256 { return Err("Too many agents in the sign-out review.".into()); }
+                for target in targets {
+                    Self::AgentStop { space: target.space.clone(), lifecycle_uid: target.lifecycle_uid.clone() }.validate()?;
+                    if !seen.insert((&target.space, &target.lifecycle_uid)) { return Err("Duplicate agent in the sign-out review.".into()); }
+                }
+            }
+        }
         // Only the attempt form the service mints: 22 characters of A-Z, a-z, 0-9, `_` or `-`.
         if let Self::AgentAppSignInCancel { attempt } = self {
             if attempt.len() != 22 || !attempt.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
@@ -595,6 +639,15 @@ impl DesktopRequest {
     }
 
     #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn check_window(&self, label: &str, value: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<(), String> {
+        if matches!(self, Self::AgentAppSignOut { .. }) {
+            if in_agent_session(value) { return Err("Cotal was opened from an agent's session. Quit Cotal and open it yourself to sign out.".into()); }
+            if label != "main" { return Err("Use Agent apps in Cotal's main window.".into()); }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn is_ownership_observation(&self) -> bool {
         matches!(self, Self::About { ownership: Some(true) })
     }
@@ -605,7 +658,7 @@ impl DesktopRequest {
     pub(crate) fn is_read(&self) -> bool {
         matches!(self, Self::UpdatePolicy { .. } | Self::UpdateRelease { .. } | Self::UpdateLatest {} | Self::UpdateSettings { .. } | Self::About { .. }
             | Self::CommandLine {} | Self::Status {} | Self::StatusWatch {} | Self::Log { .. } | Self::Service {} | Self::Name { .. } | Self::Spaces { .. }
-            | Self::FullAccess { choice: None, .. } | Self::LogoutReview { .. } | Self::ConnectCheck { .. } | Self::DisconnectReview { .. } | Self::ServiceStatus { .. } | Self::AgentApps { .. } | Self::RepairPlan { .. })
+            | Self::FullAccess { choice: None, .. } | Self::LogoutReview { .. } | Self::ConnectCheck { .. } | Self::DisconnectReview { .. } | Self::ServiceStatus { .. } | Self::AgentApps { .. } | Self::AgentAppSignOut { check: Some(true), .. } | Self::RepairPlan { .. })
     }
 
     /// Reads that leave everything as it was, so one that is given up is as good as never sent.
@@ -625,12 +678,12 @@ impl DesktopRequest {
     #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn stops_itself(&self) -> bool {
         matches!(self, Self::Install { .. } | Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. }
-            | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::AgentApps { refresh: Some(true) })
+            | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSignOut { stop: Some(_), .. } | Self::AgentAppSetup { .. } | Self::AgentApps { refresh: Some(true) })
     }
 
     pub fn timeout_seconds(&self) -> u64 {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
-        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. } | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
+        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. } | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSignOut { .. } | Self::AgentAppSetup { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
         } else if matches!(self, Self::Stop { .. }) {
             300
@@ -698,6 +751,41 @@ pub fn daemon_env_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_app_sign_out_refuses_either_agent_session_marker() {
+        let req = DesktopRequest::AgentAppSignOut { name: "claude".into(), check: None, stop: Some(vec![]) };
+        for marker in ["COTAL_LIFECYCLE_UID", "COTAL_MANAGER_INSTANCE"] {
+            assert!(req.check_window("main", |key| (key == marker).then(|| "fixture".into())).unwrap_err().contains("agent's session"), "{marker}");
+        }
+        assert!(req.check_window("main", |_| None).is_ok());
+        assert!(req.check_window("other", |_| None).is_err());
+    }
+
+    #[test]
+    fn agent_app_sign_out_takes_only_a_look_or_a_named_confirmation() {
+        for input in [
+            r#"{"op":"agent-app-sign-out","name":"claude","check":true}"#,
+            r#"{"op":"agent-app-sign-out","name":"codex","stop":[]}"#,
+            r#"{"op":"agent-app-sign-out","name":"codex","stop":[{"space":"team","lifecycleUid":"uid-writer"}]}"#,
+        ] {
+            let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
+            assert!(request.validate().is_ok(), "{input}");
+            assert_eq!(serde_json::to_value(request).unwrap(), serde_json::from_str::<serde_json::Value>(input).unwrap());
+        }
+        let stop = |uid: &str| format!(r#"{{"op":"agent-app-sign-out","name":"codex","stop":[{{"space":"team","lifecycleUid":"{uid}"}}]}}"#);
+        assert!(serde_json::from_str::<DesktopRequest>(&stop(&"a".repeat(128))).unwrap().validate().is_ok());
+        let plain = |op: &str, uid: &str| format!(r#"{{"op":"{op}","space":"team","lifecycleUid":"{uid}"}}"#);
+        for input in [
+            r#"{"op":"agent-app-sign-out","name":"claude"}"#.to_string(),
+            r#"{"op":"agent-app-sign-out","name":"claude","check":true,"stop":null}"#.to_string(),
+            r#"{"op":"agent-app-sign-out","name":"claude","stop":null}"#.to_string(),
+            stop(""), stop("a/b"), stop("a b"), stop(&"a".repeat(129)),
+            plain("agent-stop", ""), plain("agent-stop", "a/b"), plain("agent-terminal", &"a".repeat(129)),
+        ] {
+            assert!(serde_json::from_str::<DesktopRequest>(&input).map_or(true, |request| request.validate().is_err()), "{input}");
+        }
+    }
 
     #[test]
     fn native_app_version_uses_the_package_info_without_the_bridge() {
@@ -779,6 +867,12 @@ mod tests {
             request.validate().unwrap_or_else(|error| panic!("{body}: {error}"));
             assert_eq!((request.changes_nothing(), request.stops_itself()), (listed("reads", &body), listed("stopsItself", &body)), "{body}");
             assert_eq!(serde_json::to_value(request).unwrap(), body);
+        }
+        for op in ["agent-app-update", "agent-app-remove"] {
+            let extra = serde_json::json!({"op": op, "name": "codex", "path": "elsewhere"});
+            assert!(serde_json::from_value::<DesktopRequest>(extra).is_err());
+            let bad_name = serde_json::json!({"op": op, "name": "../codex"});
+            assert!(serde_json::from_value::<DesktopRequest>(bad_name).unwrap().validate().is_err());
         }
         let record = "a".repeat(64);
         for allows in [r#"{"op":"full-access","choice":"allowed"}"#.to_string(), format!(r#"{{"op":"full-access","choice":"allowed","record":"{record}"}}"#), r#"{"op":"full-access","choice":"undecided"}"#.into(), format!(r#"{{"op":"full-access","choice":"never","record":"{record}"}}"#), format!(r#"{{"op":"full-access","record":"{record}"}}"#)] {

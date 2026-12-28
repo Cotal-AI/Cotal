@@ -13,7 +13,9 @@ export type AccessTarget = { path: string; kind: "file" | "folder"; from: string
 export type ReviewedDisconnect = { agents: readonly string[] | null; custody?: string };
 /** The run of the service that a yes is for, or "none" where none had answered. The service itself compares it before anything stops. */
 export type AskedRun = { readonly version: string; readonly pid: number; readonly startedAt: string } | "none";
-export type Request = { op: string; acceptsPending?: true; replace?: true; candidate?: string; holder?: string; space?: string; idp?: string; provider?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; run?: AskedRun; choice?: "never" | "undecided"; record?: string; handover?: { target: string; until: number } };
+export type Request = { op: string; acceptsPending?: true; replace?: true; candidate?: string; holder?: string; space?: string; idp?: string; provider?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; run?: AskedRun; choice?: "never" | "undecided"; record?: string; handover?: { target: string; until: number }; check?: true; stop?: readonly { space: string; lifecycleUid: string }[] };
+/** An installed app is changed by name; the window never supplies a path or command. */
+export type AppMaintenanceRequest = Request & { op: "agent-app-update" | "agent-app-remove"; name: string };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
  *  path both name the same place and the same fix, the one Move to Applications command. */
@@ -212,7 +214,7 @@ export const hostOf = (provider: string): string => isCotalCloudIdp(provider) ? 
 /** The same for what may be no address, which has none. */
 const placeOf = (provider: unknown): string => { try { return typeof provider === "string" ? hostOf(provider) : ""; } catch { return ""; } };
 
-export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string }; spaces: ComputerSpace[] }
+export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string }; desiredRevision?: number; spaces: ComputerSpace[] }
 
 /** The service tries to reach the account's host again. */
 export const isAway = ({ cloud }: Pick<ComputerAccount, "cloud">): boolean => cloud?.state === "retrying";
@@ -247,14 +249,15 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
 }
 
 /** What a sign-out left open: where the account's server or a space didn't confirm it, and conversations nobody saw the end of. */
-export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string): string {
-  const unconfirmed = result.serverRevoked === false && provider
-    ? `You're signed out on this computer. ${provider} didn't confirm it, so this sign-in may stay valid there until it expires.${Array.isArray(result.disconnectedSpaces) && result.disconnectedSpaces.length ? " Your spaces may still list this computer." : ""}`
-    : Array.isArray(result.unconfirmedSpaces) && result.unconfirmedSpaces.length
-    ? result.unconfirmedSpaces.length === 1
-      ? `You're signed out. The space ${String(result.unconfirmedSpaces[0])} didn't confirm it, so it may still list this computer.`
-      : `You're signed out. ${result.unconfirmedSpaces.length} spaces didn't confirm it, so they may still list this computer.`
+export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string, label: (space: string) => string = space => space): string {
+  const away = result.serverRevoked === false && provider !== undefined;
+  const names = Array.isArray(result.unconfirmedSpaces) ? result.unconfirmedSpaces.map(space => label(String(space))) : [];
+  const spaces = names.length
+    ? ` The space${names.length === 1 ? "" : "s"} ${new Intl.ListFormat("en", { type: "conjunction" }).format(names)} didn't confirm it${away ? " either" : ""}, so ${names.length === 1 ? "it" : "they"} may still list this computer.`
     : "";
+  const unconfirmed = away
+    ? `You're signed out on this computer. ${provider} didn't confirm it, so this sign-in may stay valid there until it expires.${spaces}`
+    : spaces && `You're signed out.${spaces}`;
   const count = result.unconfirmedConversationCount;
   const ownersCanHelp = result.unconfirmedConversationsAllMemberSpaces === true;
   const knownCount = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
