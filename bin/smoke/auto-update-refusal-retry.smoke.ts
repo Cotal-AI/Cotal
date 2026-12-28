@@ -463,7 +463,8 @@ try {
     process.env.HOME = wfHome;
     process.env.XDG_CONFIG_HOME = wfXdg;
     seedCheck(wfCotal, "99.0.0");
-    writeAttempt(wfCotal, { version: "99.0.0", failures: 0, result: "due", next: 0 });
+    writeAttempt(wfCotal, { version: "99.0.0", failures: 0, result: "config folder protection refused: repair it", next: 0,
+      checkRefusal: "config folder protection stopped the update; see update-attempt.log" });
     const waitReason = workflowUpdateWait("alpha", "run-1");
     try {
       const wf = await runDetachedTick(wfCotal, BIN, {
@@ -478,6 +479,7 @@ try {
         check(
           LABELS.workflowWait,
           isWorkflowUpdateWait(wf.attempt.result)
+            && wf.attempt.checkRefusal === undefined
             && wf.attempt.failures === 0
             && delta >= 30_000
             && delta <= 90_000,

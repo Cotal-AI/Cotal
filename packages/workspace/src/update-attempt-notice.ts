@@ -23,6 +23,7 @@ export type AutomaticUpdateNotice = { readonly state: "unreadable" } | {
 };
 
 const network = new Set(["waiting for registry access", "waiting for registry availability", "registry latest unavailable", "registry check unavailable"]);
+const currentVersionDeferrals = new Set(["waiting for npm availability", "waiting for npm offline mode to be disabled", "waiting for registry availability"]);
 const knownChecks = {
   "waiting for npm availability": "npm was not available",
   "waiting for npm offline mode to be disabled": "npm is in offline mode",
@@ -42,33 +43,28 @@ function describe(result: string, failures: number): AttemptReason | undefined {
   if (result.startsWith("waiting for idle Managers:")) return { state: "check", check: "the running Manager check" };
   if (/^(?:Windows|launchd|systemd) automatic update handoff refused:/.test(result)) return { state: "check", check: "updater handoff" };
   const stopped = /^(.+?) stopped the update(?: \(([A-Z][A-Z0-9_]{0,63})\))?; see update-attempt\.log$/.exec(result);
-  const step = stopped?.[1] ?? result.split(/:| refused$/u, 1)[0]!;
+  const step = stopped?.[1] ?? result.split(":", 1)[0]!.replace(/ refused$/u, "");
   if (Object.hasOwn(reasons, step)) return { state: "check", check: step as keyof typeof reasons, ...(stopped?.[2] ? { code: stopped[2] } : {}) };
   if (failures > 0 && /^(?:Automatic updater ended before completing$|updater ended with |version \S+ failed twice; |global install failed:|update failed; restored and reconciled )/.test(result))
     return { state: "unknown" };
-}
-
-/** The daemon's legacy status rows can repeat the attempt or show it for an older release. */
-export function isAutomaticUpdateFailureResult(result: string, failures: number): boolean {
-  return describe(result, failures) !== undefined;
 }
 
 /** Read the matching attempt without presenting free text from an error or modifying updater state. */
 export function readAutomaticUpdateNotice(current: string, latest: string | undefined, enabled: boolean, home = homeCotalDir(), canRetry = enabled): AutomaticUpdateNotice | undefined {
   if (!enabled) return;
   try {
-    const source = readLocalRecordSource(join(home, "update-attempt.json"), 128 * 1024);
+    const source = readLocalRecordSource(join(home, "update-attempt.json"), 128 * 1024, true);
     if (!source) return;
     const { version, result, failures, next, checkRefusal } = JSON.parse(source.toString("utf8"));
     if ((version !== undefined && (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version))) ||
-        typeof result !== "string" || !Number.isSafeInteger(failures) || failures < 0 || !Number.isSafeInteger(next) || next < 0) return { state: "unreadable" };
-    if (!latest || version !== latest || !newerUpdate(latest, current)) return;
+        typeof result !== "string" || !Number.isSafeInteger(failures) || failures < 0 || !Number.isFinite(next) || next < 0) return { state: "unreadable" };
+    if (!latest || !newerUpdate(latest, current) || version !== latest && !(version === current && currentVersionDeferrals.has(result))) return;
     const recordedCheck = typeof checkRefusal === "string" ? describe(checkRefusal, 0) : undefined;
     const reason = /^(?:up to date$|updated to |repaired and updated to |updating to |waiting for release hold$|waiting for update preflight$)/.test(result)
       ? undefined : recordedCheck ?? describe(result, failures);
     if (!reason) return;
     const nextAttempt = reason.state !== "unknown" && canRetry && failures < 2 && next > 0 && next <= 8_640_000_000_000_000 ? new Date(next).toISOString() : null;
-    return { version, ...reason, nextAttempt };
+    return { version: latest, ...reason, nextAttempt };
   } catch { return { state: "unreadable" }; }
 }
 

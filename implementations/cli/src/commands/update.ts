@@ -21,7 +21,7 @@ import {
   clearUpdateRecovery,
   writeUpdateRecovery,
   readUpdateChoices,
-  readUpdateSettings, automaticUpdateNoticeLine, readAutomaticUpdateNotice, readUpdateCheck,
+  readUpdateSettings, automaticUpdateNoticeLine, readUpdateCheck,
   observeUpdateVersion,
   UPDATE_HOUR_MS,
   recordOperationContext,
@@ -51,7 +51,7 @@ import {
   observeUnownedRecovery,
   UnreadableConnectorSelection,
 } from "@cotal-ai/workspace";
-import { reportEarlierFallback } from "./update-fallback-notice.js";
+import { reportEarlierFallback, updateCheckAttemptNotice } from "./update-fallback-notice.js";
 import { desktopRuntimeRoot, desktopUpdateHost, updateDesktopApp, type DesktopUpdateHost } from "./update-desktop-app.js";
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
 import { keepRestorePending } from "../lib/update-restore-pending.js";
@@ -741,7 +741,7 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
   }
   if (reconciliation.kind === "seed") warnings.push({ code: "OPERATION_PARTIAL", target: null, message: reconciliation.instruction });
   const nextHidden = reconciliation.kind === "unreadable" && reconciliation.source !== "seed";
-  const automaticUpdate = readAutomaticUpdateNotice(current, latest.ok ? latest.version : readUpdateCheck()?.latest, readUpdateSettings().auto && rt.env.COTAL_NO_UPDATE_CHECK !== "1");
+  const automaticUpdate = updateCheckAttemptNotice(current, latest.ok ? latest.version : readUpdateCheck()?.latest, existsSync(join(cliPackageRoot(), "desktop-runtime.json")), rt.env);
   const result = { kind: "update-check", reconciliation, current, latest: latest.ok ? latest.version : null, updateAvailable: comparison === null ? null : comparison > 0, ...(automaticUpdate ? { automaticUpdate } : {}), extensions, scope: "registry version and recorded installation versions", installationChanged: false, processesRestarted: false };
   writeResult(presentationOf(args.values), {
     command: "update", target: null, result, warnings,

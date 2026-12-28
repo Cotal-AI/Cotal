@@ -14,6 +14,7 @@ import { readWindowsActivation, saveWindowsActivation } from "./update-windows-r
 import { installedGenerationVersion } from "./generation.js";
 import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 import { handoffDeadline, handoffExpired, UPDATE_HANDOFF_INTERRUPTED, UPDATE_HANDOFF_LIMIT_MS, UPDATE_HANDOFF_TIMEOUT, UPDATE_RETRY_SUFFIX, validHandoffLimit, WINDOWS_TASK_NO_LIMIT, windowsTaskLimit } from "./update-handoff-limit.js";
+import { handoffAttemptResult } from "./update-handoff-attempt.js";
 
 interface WindowsUpdateReceipt {
   v: 1; nonce: string; name: string; source: string; sha256: string; argv: string[]; bootId: number; failures: number;
@@ -121,7 +122,7 @@ export function cleanWindowsUpdate(): "absent" | "pending" | "paused" | "failed"
         if (!raw) throw new Error("Windows update attempt record is missing");
         const attempt = JSON.parse(raw.toString("utf8"));
         if (!Number.isSafeInteger(attempt.failures) || attempt.failures < 0) throw new Error("invalid Windows update failure count");
-        writeSecretFileAtomic(path, `${JSON.stringify({ ...attempt, failures: Math.max(attempt.failures, current.failures + 1), result: UPDATE_HANDOFF_INTERRUPTED, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+        writeSecretFileAtomic(path, `${JSON.stringify({ ...attempt, checkRefusal: undefined, failures: Math.max(attempt.failures, current.failures + 1), result: UPDATE_HANDOFF_INTERRUPTED, next: Date.now() + UPDATE_HOUR_MS })}\n`);
         save({ ...current, revoked: true, timeoutCounted: true });
       } else save({ ...current, revoked: true });
       return "paused";
@@ -148,7 +149,7 @@ export function cleanWindowsUpdate(): "absent" | "pending" | "paused" | "failed"
         : attempt.failures > current.failures && typeof attempt.result === "string" && (attempt.result.startsWith("Windows automatic update refused:") || attempt.result === UPDATE_HANDOFF_TIMEOUT)
           ? attempt.result
           : `Windows automatic updater was interrupted${UPDATE_RETRY_SUFFIX}`;
-      writeSecretFileAtomic(path, `${JSON.stringify({ ...attempt, failures: Math.max(attempt.failures, current.failures + 1), result, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+      writeSecretFileAtomic(path, `${JSON.stringify({ ...handoffAttemptResult(attempt, result, !expired && result !== UPDATE_HANDOFF_TIMEOUT), failures: Math.max(attempt.failures, current.failures + 1), next: Date.now() + UPDATE_HOUR_MS })}\n`);
     }
     writeSecretFileAtomic(pausePath(), "null\n");
     rmSync(receiptPath()); rmSync(current.source);

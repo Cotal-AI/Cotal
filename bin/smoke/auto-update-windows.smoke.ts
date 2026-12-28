@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
-import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE } from "@cotal-ai/workspace";
+import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE, readAutomaticUpdateNotice } from "@cotal-ai/workspace";
+import { handoffAttemptResult, windowsUpdaterExitResult } from "../daemon/update-handoff-attempt.js";
 import { renderAutomaticUpdateTask, renderWindowsUpdateTask, windowsAutomaticPrefix } from "../daemon/update-windows.js";
 import { WINDOWS_TASK_NO_LIMIT } from "../daemon/update-handoff-limit.js";
 import { daemonServeArgv } from "../daemon/install.js";
@@ -87,6 +88,17 @@ function writeRegistryNpm(root: string, version: string) {
 }
 
 try {
+  const refusalHome = mkdtempSync(join(home, "runner-refusal-"));
+  const refusal = { version: "2.0.0", failures: 1, next: Date.now() + 60_000,
+    checkRefusal: "config folder protection stopped the update (PERMISSION_DENIED); see update-attempt.log" };
+  const attemptFile = join(refusalHome, "update-attempt.json");
+  writeFileSync(attemptFile, JSON.stringify(windowsUpdaterExitResult(refusal, 1)), { mode: 0o600 });
+  const notice = readAutomaticUpdateNotice("1.0.0", "2.0.0", true, refusalHome);
+  assert.ok(notice?.state === "check");
+  assert.equal(notice.check, "config folder protection");
+  assert.equal(notice.code, "PERMISSION_DENIED");
+  writeFileSync(attemptFile, JSON.stringify(handoffAttemptResult(refusal, "automatic updates disabled before Windows handoff", false)), { mode: 0o600 });
+  assert.equal(readAutomaticUpdateNotice("1.0.0", "2.0.0", true, refusalHome), undefined);
   assert.equal(windowsBootDisposition(8, 8), "same");
   assert.equal(windowsBootDisposition(8, 9), "later");
   for (const pair of [[9, 8], [-1, 1], [1, 0x100000000], [1, NaN]]) assert.throws(() => windowsBootDisposition(pair[0]!, pair[1]!));

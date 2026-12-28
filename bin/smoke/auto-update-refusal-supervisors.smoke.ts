@@ -26,6 +26,7 @@ type Launchd = typeof import("../daemon/update-launchd.js");
 let LaunchUpdateBudgetRefusal: Launchd["LaunchUpdateBudgetRefusal"];
 let UPDATE_HOUR_MS = 0;
 let updaterEndedBeforeCompleting = "";
+let readAutomaticUpdateNotice: typeof import("@cotal-ai/workspace").readAutomaticUpdateNotice;
 let createSystemdSource: typeof import("@cotal-ai/cli/service-systemd-files").createSystemdSource;
 let cleanLinuxUpdate: Linux["cleanLinuxUpdate"], linuxUpdateReceipt: Linux["linuxUpdateReceipt"], startLinuxUpdate: Linux["startLinuxUpdate"];
 let cleanLaunchUpdate: Launchd["cleanLaunchUpdate"], readLaunchUpdateResult: Launchd["readLaunchUpdateResult"], renderUpdateLaunchAgent: Launchd["renderUpdateLaunchAgent"];
@@ -58,6 +59,7 @@ const LABELS = {
   linuxKilledTwice: "linux: an updater that ends itself by a signal before it writes anything, twice for one release, is not counted and the next attempt is an hour out",
   launchdCount: "launchd: an updater that stopped on a refusal is counted as a failed attempt",
   launchdText: "launchd: the recorded result does not tell a person to run the update again",
+  launchdCheck: "launchd: exit 1 preserves the child’s config protection notice",
   launchdSignal: "launchd: an updater ended by a signal is not counted and waits an hour",
   launchdSecond: "launchd: the second counted refusal waits a day and keeps the updater's own result",
   launchdSignalSecond: "launchd: a second updater ended by a signal keeps the earlier count and waits an hour",
@@ -260,7 +262,7 @@ async function plantedRecordCells(): Promise<void> {
 }
 
 async function launchdCells(): Promise<void> {
-  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdSignal, LABELS.launchdSecond, LABELS.launchdSignalSecond, LABELS.launchdUnsafeCount, LABELS.launchdBadResult, LABELS.launchdBadNext, LABELS.launchdTimeoutUnsafe];
+  const all = [LABELS.launchdCount, LABELS.launchdText, LABELS.launchdCheck, LABELS.launchdSignal, LABELS.launchdSecond, LABELS.launchdSignalSecond, LABELS.launchdUnsafeCount, LABELS.launchdBadResult, LABELS.launchdBadNext, LABELS.launchdTimeoutUnsafe];
   if (process.platform !== "darwin") return skipArm("launchd");
   if (!existsSync(BIN) || !existsSync(RUNNER)) return all.forEach(label => notReached(label, "bin/dist is not built"));
 
@@ -273,6 +275,17 @@ async function launchdCells(): Promise<void> {
   } else {
     check(LABELS.launchdCount, refused.record.failures >= 1 && refused.record.next >= refused.before + UPDATE_HOUR_MS - 5_000, facts(refused.record, refused.before));
     check(LABELS.launchdText, !/cotal update --self/.test(refused.record.result), facts(refused.record, refused.before));
+  }
+
+  const checkHome = fixture("launchd-config-refusal");
+  const configRefusal = { version: "99.0.0", failures: 0, result: "config folder protection refused: repair it", next: Date.now() + UPDATE_HOUR_MS,
+    checkRefusal: "config folder protection stopped the update (PERMISSION_DENIED); see update-attempt.log" };
+  const stoppedCheck = await launchdRun(checkHome, plantingUpdater("config-refusal", JSON.stringify(configRefusal)));
+  if (typeof stoppedCheck === "string") notReached(LABELS.launchdCheck, stoppedCheck);
+  else {
+    const notice = readAutomaticUpdateNotice("0.0.1", "99.0.0", true, checkHome);
+    check(LABELS.launchdCheck, stoppedCheck.settled === "failed" && notice?.state === "check"
+      && notice.check === "config folder protection" && notice.code === "PERMISSION_DENIED", facts(stoppedCheck.record, stoppedCheck.before));
   }
 
   const second = await launchdRun(fixture("launchd-second"), BIN, 1);
@@ -314,7 +327,7 @@ try {
   process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
   step = "imports";
   ({ createSystemdSource } = await import("@cotal-ai/cli/service-systemd-files"));
-  ({ UPDATE_HOUR_MS, updaterEndedBeforeCompleting } = await import("@cotal-ai/workspace"));
+  ({ UPDATE_HOUR_MS, updaterEndedBeforeCompleting, readAutomaticUpdateNotice } = await import("@cotal-ai/workspace"));
   ({ cleanLinuxUpdate, linuxUpdateReceipt, startLinuxUpdate } = await import("../daemon/update-linux.js"));
   ({ cleanLaunchUpdate, readLaunchUpdateResult, renderUpdateLaunchAgent, LaunchUpdateBudgetRefusal } = await import("../daemon/update-launchd.js"));
   step = "scratch";

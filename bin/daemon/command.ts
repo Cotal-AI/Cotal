@@ -29,7 +29,7 @@ import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-a
 import { systemdUserUnitDirectory } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, inputDisabledByFlag, keptCatalogCredentials, jsonFlag, oneLine, plainFlag, presentationOf, recordOperationContext, renderReport, untilInputEnds, writeResult, type Report } from "@cotal-ai/workspace";
 import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin, SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
-import { automaticUpdateNoticeLine, isAutomaticUpdateFailureResult, readAutomaticUpdateNotice, type AutomaticUpdateNotice } from "@cotal-ai/workspace";
+import { automaticUpdateNoticeLine, readAutomaticUpdateNotice, type AutomaticUpdateNotice } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, linuxDaemonRuntimeChoice, type DaemonPaths } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
@@ -179,8 +179,8 @@ export function agentAppRows(manager: NonNullable<DaemonStatus["managers"]>[numb
 }
 function statusView(s: DaemonStatus & { heldAgents: HeldAgents; automaticUpdate?: AutomaticUpdateNotice }, home: string | undefined): Report {
   const held = runningHeldSentence(s.heldAgents);
-  const legacyOutcome = s.update && (s.automaticUpdate?.state === "check" && s.update.lastResult.includes(": ") ||
-    !s.automaticUpdate && (!isAutomaticUpdateFailureResult(s.update.lastResult, s.update.failures) || s.update.lastResult.includes(": ")));
+  const legacyOutcome = !s.automaticUpdate || s.automaticUpdate.state === "unreadable"
+    || s.automaticUpdate.state === "check" && s.update?.lastResult.includes(": ");
   return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`], ...(s.diskFull ? [["Disk", "full. Free up space on this computer. Cotal continues by itself once there is room."]] as [string, string][] : [])] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [generationSummary(s.generation)] }] : [])] },
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),

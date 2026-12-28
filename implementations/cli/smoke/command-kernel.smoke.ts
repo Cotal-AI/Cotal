@@ -2474,6 +2474,31 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
     assert.match(await report(false), /To update now, run `cotal update --self`\./);
     writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: "waiting for agents to stop", next: Date.now() - 1000, failures: 0 }), { mode: 0o600 });
     assert.match(await report(false), /It looks again at its next check\./);
+    writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: reason, next, failures: 1 }), { mode: 0o600 });
+    const recovery = join(home, "update-recovery.json");
+    const paused = { v: 1, previous: "0.13.1", target: "0.13.2", installed: "unknown", phase: "paused", snapshot: join(home, "snapshot"),
+      owner: { pid: 2147483647, start: "dead-start", nonce: "old-owner" }, reason: "interrupted update", recordedAt: new Date().toISOString() };
+    for (const record of [JSON.stringify(paused), "{"]) {
+      writeFileSync(recovery, record, { mode: 0o600 });
+      assert.equal(JSON.parse(await report(true)).result.automaticUpdate.nextAttempt, null, "paused or damaged recovery cannot promise a retry");
+    }
+    rmSync(recovery);
+    if (process.platform === "win32") {
+      const windowsPause = join(home, "update-windows-paused.json");
+      writeFileSync(windowsPause, JSON.stringify({ v: 1, nonce: "a".repeat(32), bootId: 1 }), { mode: 0o600 });
+      assert.equal(JSON.parse(await report(true)).result.automaticUpdate.nextAttempt, null, "a Windows pause cannot promise a retry");
+      rmSync(windowsPause);
+    }
+    const entry = process.argv[1];
+    try {
+      const desktop = join(home, "desktop-runtime");
+      mkdirSync(desktop);
+      writeFileSync(join(desktop, "package.json"), '{"name":"cotal-ai","version":"0.13.1"}');
+      writeFileSync(join(desktop, "desktop-runtime.json"), "{}");
+      process.argv[1] = join(desktop, "cotal.js");
+      writeFileSync(process.argv[1], "");
+      assert.equal(JSON.parse(await report(true)).result.automaticUpdate, undefined, "desktop runtime checks do not read the CLI attempt record");
+    } finally { process.argv[1] = entry!; }
     writeFileSync(attempt, "unreadable PRIVATE", { mode: 0o600 });
     assert.deepEqual(JSON.parse(await report(true)).result.automaticUpdate, { state: "unreadable" });
     assert.doesNotMatch(await report(false), /PRIVATE/);

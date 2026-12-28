@@ -4,4 +4,4 @@
 "@cotal-ai/workspace": patch
 ---
 
-See why an automatic update did not finish and when it will retry in `cotal update --check` and `cotal daemon status`.
+See why a standalone CLI automatic update did not finish and whether a retry is scheduled in `cotal update --check` and `cotal daemon status`.

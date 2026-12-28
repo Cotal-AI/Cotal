@@ -31,7 +31,7 @@ function reconciliationPending(version: string): boolean | "unreadable" {
 interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; checkRefusal?: string; linuxInterrupted?: boolean; fallback?: UpdateFallback; lastAttemptTiming?: unknown; }
 function idleAttempt(state: Attempt, error: unknown): Attempt {
   const reason = error instanceof Error ? error.message : String(error);
-  return { ...state, result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 };
+  return { ...state, checkRefusal: undefined, result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 };
 }
 async function refreshWorkflowAttempt(state: Attempt, file: string, read?: () => Promise<string | undefined>): Promise<Attempt> {
   if (!read || !isWorkflowUpdateWait(state.result)) return state;
@@ -39,7 +39,7 @@ async function refreshWorkflowAttempt(state: Attempt, file: string, read?: () =>
   if (reason === state.result) return state;
   try {
     const recorded = JSON.parse(readFileSync(file, "utf8"));
-    if (recorded.version === state.version && recorded.result === state.result && recorded.next === state.next) return { ...state, result: reason ?? "Hosted workflow finished. Waiting for the next update attempt." };
+    if (recorded.version === state.version && recorded.result === state.result && recorded.next === state.next) return { ...state, checkRefusal: undefined, result: reason ?? "Hosted workflow finished. Waiting for the next update attempt." };
   } catch { /* Leave an unreadable or removed attempt untouched. */ }
   return state;
 }
@@ -147,7 +147,7 @@ function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore:
     const detail = (error as { stderr?: string }).stderr?.trim().split("\n").at(-1) ?? (error instanceof Error ? error.message : "unknown native error");
     const result = `systemd automatic update handoff refused: ${detail}`;
     host.report(result);
-    return { pending, unresolved: pending ? linuxUpdateUnresolved : undefined, state: pending ? undefined : { ...state, result, next: Date.now() + UPDATE_HOUR_MS } };
+    return { pending, unresolved: pending ? linuxUpdateUnresolved : undefined, state: pending ? undefined : { ...state, checkRefusal: undefined, result, next: Date.now() + UPDATE_HOUR_MS } };
   }
 }
 
@@ -196,13 +196,13 @@ function recoverAttempt(file: string, state: Attempt, report: (line: string) => 
 }
 
 /** The attempt to keep when a macOS or Windows hand-off's cleanup fails: the record on disk, which may
- *  hold a count cleanup, the runner or the helper wrote, with only its result and next check set. The
+ *  hold a count cleanup, the runner or the helper wrote, with the result, refusal and next check updated. The
  *  in-memory attempt may be a restarted daemon's initial one, so it is never what is written.
  *  Undefined when the record cannot be read: it is then left as it is, never overwritten. */
 function unresolvedAttempt(file: string, result: string): Attempt | undefined {
   let recorded: Attempt;
   try { recorded = readAttempt(file); } catch { return undefined; }
-  return { ...recorded, result, next: Date.now() + UPDATE_HOUR_MS };
+  return { ...recorded, checkRefusal: undefined, result, next: Date.now() + UPDATE_HOUR_MS };
 }
 
 /** Whether the update recovery record cannot be verified. The automatic updater waits while it cannot: it settles nothing, repairs no attempt record
@@ -279,16 +279,16 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         if (custody === "pending") return false;
         windowsPending = false;
         // A paused hand-off keeps the attempt cleanup wrote under its gate, read back rather than this
-        // possibly older in-memory copy; only its result is set, never its count or next check.
+        // possibly older in-memory copy; the interruption replaces any prior refusal and preserves its count and next check.
         if (custody === "paused") {
           state = readAttempt(file);
-          if (state.result !== UPDATE_HANDOFF_INTERRUPTED) { state = { ...state, result: UPDATE_HANDOFF_INTERRUPTED }; persist(); }
+          if (state.result !== UPDATE_HANDOFF_INTERRUPTED) { state = { ...state, checkRefusal: undefined, result: UPDATE_HANDOFF_INTERRUPTED }; persist(); }
           return false;
         }
         const recorded = custody === "absent" ? observeWrite(observe, home, () => recoverAttempt(file, state, host.report)) : readAttempt(file);
         // A pause written by an earlier release records the shared sentence; a counted interruption records its own.
         const cleared = recorded.result === UPDATE_HANDOFF_INTERRUPTED || recorded.result === WINDOWS_INTERRUPTED_UPDATE;
-        state = cleared ? { ...recorded, next: 0, result: "Windows automatic update interruption cleared" } : recorded;
+        state = cleared ? { ...recorded, checkRefusal: undefined, next: 0, result: "Windows automatic update interruption cleared" } : recorded;
         if (cleared || custody !== "absent") persist();
       } catch (error) {
         unresolvedCustody(`Windows automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}`);
@@ -319,13 +319,13 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (host.eligible() !== true || !status().automatic) return;
     if (closed) return;
     const latest = restoring ? recovery!.target : cached?.latest;
-    if (!latest || !restoring && cached?.error) { state = { ...state, result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }; persist(); return; }
+    if (!latest || !restoring && cached?.error) { state = { ...state, checkRefusal: undefined, result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }; persist(); return; }
     if (!restoring) {
       const inventory = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version), reconciling = inventory === true;
       if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}), lastAttemptTiming: state.lastAttemptTiming };
       if (state.failures >= 2) { state = { ...state, result: keptWhenCapped(state.result) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
-      if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, result: inventory === "unreadable" ? unreadableInventory : "up to date", next: Date.now() + (inventory === "unreadable" ? UPDATE_HOUR_MS : UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS) }; persist(); return; }
-      if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
+      if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, checkRefusal: undefined, result: inventory === "unreadable" ? unreadableInventory : "up to date", next: Date.now() + (inventory === "unreadable" ? UPDATE_HOUR_MS : UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS) }; persist(); return; }
+      if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, checkRefusal: undefined, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
     }
     try { await host.prepare(); }
     catch (error) { state = idleAttempt(state, error); persist(); return; }
@@ -336,13 +336,13 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       persist();
       if (process.platform === "win32") {
         try { windowsPending = true; observeWrite(observe, home, () => startWindowsUpdate(state.failures)); }
-        catch (error) { state = { ...state, result: updateHandoffRefusal("Windows", error), next: Date.now() + UPDATE_HOUR_MS }; persist(); host.report(state.result); }
+        catch (error) { state = { ...state, checkRefusal: undefined, result: updateHandoffRefusal("Windows", error), next: Date.now() + UPDATE_HOUR_MS }; persist(); host.report(state.result); }
         return;
       }
       if (process.platform === "darwin") {
         try { launchdPending = true; observeWrite(observe, home, () => startLaunchUpdate(state.failures)); }
         catch (error) {
-          state = { ...state, result: updateHandoffRefusal("launchd", error), next: Date.now() + UPDATE_HOUR_MS };
+          state = { ...state, checkRefusal: undefined, result: updateHandoffRefusal("launchd", error), next: Date.now() + UPDATE_HOUR_MS };
           persist(); host.report(state.result);
         }
         return;
