@@ -27,7 +27,7 @@ import { SPAWN_TIMEOUT_MS } from "../src/agent-supervision.js";
 import { cotalToolSpecs, parseToolArgs } from "../src/tool-specs.js";
 import { registerCotalTools } from "../src/tools.js";
 import type { AgentConfig } from "../src/config.js";
-import { declaredChannelAccess, describeEndpoint, EpEnvelopeError, EP_UNANSWERED, type ChannelAccess } from "@cotal-ai/core";
+import { compileContract, declaredChannelAccess, describeEndpoint, epCast, EpEnvelopeError, EP_UNANSWERED, EP_UNDECLARED_ARG, VOID_SCHEMA, type ChannelAccess } from "@cotal-ai/core";
 
 let failures = 0, checks = 0;
 function check(label: string, cond: boolean, extra?: unknown): void {
@@ -439,6 +439,89 @@ check(
   JSON.stringify(spawnCall(callsJoin)?.args?.callerAcl) === JSON.stringify({ allowSubscribe: ["general", "review"], allowPublish: ["general"] }),
   spawnCall(callsJoin)?.args?.callerAcl,
 );
+check("an agent without a file permission does not report its capabilities", !("callerCapabilities" in (spawnCall(callsJoin)?.args ?? {})), spawnCall(callsJoin)?.args);
+{
+  const opener: AgentConfig = { ...reader, capabilities: ["spawn", "artifacts-read"] };
+  const agent = new MeshAgent(opener), calls = record(agent);
+  await agent.spawn("helper");
+  check("an agent with one reports its capabilities", JSON.stringify(spawnCall(calls)?.args?.callerCapabilities) === JSON.stringify(["spawn", "artifacts-read"]), spawnCall(calls)?.args);
+  /** A spawn by `who` whose requests with the argument `key` meet `refuse`. */
+  const refusing = async (key: string, refuse: (args: Record<string, unknown>) => Promise<unknown>, who = opener) => {
+    const asking = new MeshAgent(who), sent = record(asking);
+    meeting(asking, key, refuse);
+    const reply = await asking.spawn("helper");
+    const args = sent.filter((c) => c.command === "spawn").map((c) => c.args ?? {});
+    return { ok: reply.ok, spawns: args.map((a) => "callerCapabilities" in a), args, error: reply.error, notice: reply.fileNotice, told: async () => (await spawnTool!.run(asking, who, { name: "helper" })).text };
+  };
+  /** Let the spawns of `asking` that carry the argument `key` meet `refuse`. */
+  const meeting = (asking: MeshAgent, key: string, refuse: (args: Record<string, unknown>) => Promise<unknown>) => {
+    const raw = asking as unknown as { invokeEndpointRaw: MeshAgent["invokeEndpoint"] }, answer = raw.invokeEndpointRaw;
+    raw.invokeEndpointRaw = (endpoint, command, args, opts) => {
+      const answered = answer(endpoint, command, args, opts);
+      return command === "spawn" && args !== undefined && key in args ? answered.then(async (reply) => await refuse(args) ?? reply) as typeof answered : answered;
+    };
+    return asking;
+  };
+  /** Core's own check of the args against the contract of a manager that does not know `key`. It throws before it
+   *  touches the connection, which is why there is none here. */
+  const unknownTo = (key: string) => (args: Record<string, unknown>) => epCast(undefined as never, "s", { mode: "one" }, {
+    endpoint: "manager", command: "spawn", caller: { owner: "local", actor: "caller", uid: "a".repeat(26) }, args,
+    contract: { input: compileContract({ root: { type: "object", properties: Object.fromEntries(Object.keys(args).filter((k) => k !== key).map((k) => [k, {}])), additionalProperties: false } }), output: compileContract({ root: VOID_SCHEMA }) },
+  });
+  const words = { code: "bad-request" as const, message: "callerCapabilities is not declared", details: [{ kind: EP_UNDECLARED_ARG, property: "callerCapabilities" }] };
+  const thrown = (outcome: "not-executed" | "unknown") => () => Promise.reject(new EpEnvelopeError(words.code, words.message, words.details, outcome));
+  const returned = () => Promise.resolve({ reply: { ok: false, error: { ...words, outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } });
+  const older = await refusing("callerCapabilities", unknownTo("callerCapabilities"));
+  check("a manager of an earlier release, whose contract does not know the report, is asked once more without it", older.ok && JSON.stringify(older.spawns) === "[true,false]", JSON.stringify(older));
+  const denied = (outcome: "not-executed" | "unknown") => () => Promise.resolve({ reply: { ok: false, error: { code: "permission-denied", message: "agent \"helper\" would exceed its spawner's grant - delegation only narrows: scope [artifacts-read] beyond [spawn]", outcome } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } });
+  const withdrawn = await refusing("callerCapabilities", denied("not-executed"));
+  check("an agent whose file permission was withdrawn after its launch still starts the helper, without the report", withdrawn.ok && JSON.stringify(withdrawn.spawns) === "[true,false]", JSON.stringify(withdrawn));
+  const { callerCapabilities: _report, ...firstAsk } = withdrawn.args[0]!;
+  check("and the second request is the first one without the report, with nothing added", JSON.stringify(withdrawn.args[1]) === JSON.stringify(firstAsk) && Object.keys(firstAsk).length > 0, withdrawn.args);
+  // A host that compares the report with what the spawner holds now, as the shipped one does.
+  const sender: AgentConfig = { ...reader, capabilities: ["spawn", "artifacts"] };
+  const hostWhere = (...held: string[]) => async (args: Record<string, unknown>) =>
+    ["artifacts", "artifacts-read"].some((c) => (args.callerCapabilities as string[]).includes(c) && !held.includes(c)) ? denied("not-executed")() : undefined;
+  const reports = (r: Awaited<ReturnType<typeof refusing>>) => JSON.stringify([r.ok, r.args.map((a) => a.callerCapabilities ?? null)]);
+  const still = await refusing("callerCapabilities", hostWhere("artifacts"), sender);
+  check("control: an agent that still may send files is asked about once", reports(still) === JSON.stringify([true, [["spawn", "artifacts"]]]), reports(still));
+  const narrowed = await refusing("callerCapabilities", hostWhere("artifacts-read"), sender);
+  check("an agent that may only open files since its launch hands on just that", reports(narrowed) === JSON.stringify([true, [["spawn", "artifacts"], ["artifacts-read"]]]), reports(narrowed));
+  const lost = await refusing("callerCapabilities", hostWhere(), sender);
+  check("one that lost both starts its helper without files", reports(lost) === JSON.stringify([true, [["spawn", "artifacts"], ["artifacts-read"], null]]), reports(lost));
+  check("the spawner is told what its helper did not get and why, and nothing when it got everything",
+    still.notice === undefined && /^Your permission to send files was not handed on: the mesh refused it \(.*exceed its spawner's grant.*\)\. .*it can only open files\.$/.test(narrowed.notice ?? "") &&
+    /^Your file permission was not handed on: the mesh refused it \(/.test(lost.notice ?? "") && /older Cotal/.test(older.notice ?? ""), { still: still.notice, narrowed: narrowed.notice, lost: lost.notice, older: older.notice });
+  const told = { still: await still.told(), narrowed: await narrowed.told() };
+  check("and cotal_spawn's answer carries it", !told.still.includes("handed on") && told.narrowed.includes(narrowed.notice ?? "missing"), told);
+  // The same narrowed agent, where the pin of its helper cannot be read or the helper is still starting.
+  const narrower = (spawned?: Record<string, unknown>) => meeting(auditFails(new MeshAgent(sender), new Error("timeout"), spawned), "callerCapabilities", hostWhere("artifacts-read"));
+  const stillStarting = { id: "g", ok: false, error: { code: "uncertain", message: "rev did not join within its readiness window" }, data: accepted };
+  const sayings = await Promise.all([[undefined, PIN], [stillStarting, PIN], [stillStarting, undefined]].map(async ([spawned, model]) => await spawnTool!.run(narrower(spawned as Record<string, unknown> | undefined), sender, { name: "rev", ...(model ? { model } : {}) }) as Result));
+  check("so do the answers for a helper whose pin was not read and for one that is still starting, in the text and in the structured message",
+    JSON.stringify(sayings.map((s) => s.structured?.status)) === JSON.stringify(["partial", "partial", "starting"]) && sayings.every((s) => s.text.endsWith(narrowed.notice ?? "missing") && s.structured?.message === s.text), sayings);
+  // And where the outcome of the narrowed spawn stays open: accepted without a result in time, or never answered.
+  const open = narrower({ ...stillStarting, error: { code: "deadline-exceeded", message: "no result in time", outcome: "unknown" } });
+  const ending = (error: EpEnvelopeError) => {
+    const unanswered = new MeshAgent(sender);
+    record(unanswered);
+    return meeting(unanswered, "callerCapabilities", async (args) => await hostWhere("artifacts-read")(args) ?? Promise.reject(error));
+  };
+  const silent = ending(new EpEnvelopeError("deadline-exceeded", "no reply", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "spawn", requestId: "r1" }], "unknown"));
+  for (const [what, asking] of [["a helper that was accepted and gave no result in time", open], ["a spawn that nobody answered", silent]] as const) {
+    const answer = await spawnTool!.run(asking, sender, { name: "rev" }) as Result;
+    check(`so does the answer for ${what}`, answer.structured?.status === "unknown" && answer.text.endsWith(narrowed.notice ?? "missing") && answer.structured.message === answer.text, answer);
+  }
+  const cut = await spawnTool!.run(ending(new EpEnvelopeError("unavailable", "the connection closed", undefined, "unknown")), sender, { name: "rev" }) as Result;
+  check("so does the answer for a spawn whose outcome is unknown and that names no goal", cut.isError === true && /the connection closed/.test(cut.text) && cut.text.endsWith(narrowed.notice ?? "missing"), cut);
+  // The helper that was not started carries no notice, whichever request was refused for another reason.
+  const failing = (at: number) => { let asked = 0; return async (args: Record<string, unknown>) => ++asked === at ? { reply: { ok: false, error: { code: "unavailable", message: "no seat is free", outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } } : "callerCapabilities" in args ? denied("not-executed")() : undefined; };
+  const unstarted = [await refusing("name", failing(2), sender), await refusing("name", failing(3), sender)];
+  check("a spawn that failed after the file permission was refused carries no notice", unstarted.every((r) => !r.ok && r.error === "no seat is free" && r.notice === undefined) && JSON.stringify(unstarted.map((r) => r.spawns.length)) === "[2,3]", unstarted);
+  const others = { roleOfThatName: await refusing("callerCapabilities", () => Promise.resolve({ reply: { ok: false, error: { code: "permission-denied", message: "agent \"helper\" would exceed its spawner's grant - delegation only narrows: scope [role:artifacts] beyond [spawn, artifacts]", outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } }), sender), notAboutFiles: await refusing("callerCapabilities", () => Promise.resolve({ reply: { ok: false, error: { code: "permission-denied", message: "the bearer expired", outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } })), maybeStarted: await refusing("callerCapabilities", denied("unknown")), anotherArg: await refusing("name", unknownTo("name")), returned: await refusing("callerCapabilities", returned), thrown: await refusing("callerCapabilities", thrown("not-executed")), unknown: await refusing("callerCapabilities", thrown("unknown")) };
+  check("a refusal that does not name the file permission or after which the helper may run, another refused argument, and the same words returned by the manager or raised after the send, are not asked again",
+    Object.values(others).every((r) => !r.ok && r.spawns.length === 1), JSON.stringify(others));
+}
 const direct = new MeshAgent(reader);
 const callsDirect = record(direct);
 await direct.spawn("helper", undefined, { join: ["general"] });
@@ -621,7 +704,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 92;
+const EXPECTED_CHECKS = 108;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);

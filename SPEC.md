@@ -1450,7 +1450,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 70. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 71. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1514,6 +1514,9 @@ Revision 65 adds the optional `agents` field to a `run-status` step row: the han
 once its handler has bound it, and a `notify` names every agent it told. The field is read from
 what the run already records, so a step recorded before its handler bound an agent has none. It
 changes no other command or grant, and no one who may read a run.
+Revision 71 adds the optional `callerCapabilities`, an array of capability tokens, to the closed
+`spawn` input, and an earlier revision rejects it. It is what the calling agent says it holds, for the
+file permission of a helper whose persona omits `capabilities` (§13.23). It grants nothing by itself.
 
 Revision 68 adds `sleep` and `wake`. Both are targeted ephemeral commands with capability
 `manager.lifecycle` in `owner` and `any` modes. They use the same authorization as `despawn`.
@@ -4948,8 +4951,10 @@ when the lifecycle retires. A static manager whose removal fails keeps the name 
 with the retirement; an open or user-auth manager logs the failure and leaves the file. A spawn
 that names a snapshot as its persona file MUST be refused. With
 `save: true` the manager also writes a create-only catalog copy under the requested name. The copy
-holds the grant that was checked (every channel field named, `[]` included, the capabilities and the
-endpoint commands), never the helper's own event channel, plus role, model, variant, description, tags and body. Its owner is
+holds the grant that was checked (every channel field named, `[]` included, and the endpoint
+commands), never the helper's own event channel, plus role, model, variant, description, tags and body. It
+holds the capabilities the record names. When the record omits them, so does the copy, and each later
+spawn takes the default from its own caller (§13.23). Its owner is
 the one `define-persona` would record for the spawner, and for a run's spawn the run's starter, whose
 catalog reads then find it. A name the catalog already holds is refused before anything starts, and a
 refused grant leaves neither file. A copy that loses a create race after that check fails the spawn,
@@ -9616,12 +9621,20 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 space's request account when the space first serves this endpoint, and ends a bind that no request of the
 space has reached within 60 seconds.
 
-**Callers.** An agent holds request rows for these commands only when minted with a capability token for
-them. `artifacts` adds the rows of all ten commands. `artifacts-read` adds the rows of `fetch-begin`
-and `fetch-chunk`, and no other row of this endpoint. No agent's baseline credential carries any of
-them, and no grant is made implicitly. A request whose row the caller does not hold is refused by the
-broker (`permission-denied`, `not-executed`). Neither token decides which files its holder can open:
-the server checks each fetch against what the caller can read at that moment.
+**Callers.** An agent holds request rows for these commands only when minted with a capability token
+for them. `artifacts` adds the rows of all ten commands. `artifacts-read` adds the rows of
+`fetch-begin` and `fetch-chunk`, and no other row of this endpoint. No agent's baseline credential
+carries any of them. On an agent's direct `spawn` request, a manager adds the caller's own token,
+`artifacts` or `artifacts-read`, when the persona omits `capabilities`, the caller reports that token,
+and the authority that bounds the spawn permits that delegation independently of the report (§13.15).
+Where a remote host is that authority, it decides the whole spawn: one that asks for a token the caller no
+longer holds is refused (`permission-denied`, `not-executed`), and the caller may ask again with less.
+One name is the exception: where an earlier enrollment under it went unanswered, the manager MAY keep that
+request as it was sent, and it then refuses a request for the same name that asks for anything else.
+An explicit list, an empty one included, stands unchanged. No other grant is made implicitly. A request
+whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
+Neither token decides which files its holder can open: the server checks each fetch against what the
+caller can read at that moment.
 
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
@@ -13240,6 +13253,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | Date | Revision |
 | --- | --- |
 | 2026-12-27 | **Cutting an agent and reading access (§10, §13.9, §13.15, §13.24, §15, §15.1, §15.2, §15.3, §15.5, §15.7, §15.8, §15.9, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `cut-agent`, which writes a cut on one agent and runs the §15.5 boundary, with a receipt, replay and a fixed refusal table; it answers `unimplemented` for `see`, `call` and `manage`. A cut's ordinary writers are a space owner and T's owner, each acting as a person. T's owner reads every cut on T. An agent's chain is kept in a create-only chain record. The policy boundary gains a durable issuance intent, enforcement records that recovery resumes, and an in-force rule over every record open at the commit. Fenced exchanges and chat session routes answer 503 with `Retry-After`. Ending a membership runs the boundary, revokes the person's, its agents' and its chat sessions' credentials, and admits none of them until readmission; step 1 of enablement does the same for owners without an active membership. `ai.cotal.auth` Revision 6 also adds `access-outgoing` and `access-incoming`. They report effective access (§15.3) at one committed policy revision and write nothing. In this revision, only an active member acting as a person from their own signed-in session may call these commands. A space owner acting as a person may read any recorded person or agent, any channel name and any endpoint whose ID owner is a person key. Any other member may read only themselves, an agent whose identity record names them as owner, and a bound endpoint whose ID names them as owner, and never a channel. A reply MUST NOT carry the ID, selectors, author, effect or count of any rule or grant the caller may not read, any token that identifies one across rows or pages, or any count of withheld rows. If the committed revision or store at release differs from the one the page read or the cursor names, the read is refused. |
+| 2026-12-27 | **A helper gets its spawner's file permission by default (§13.23), additive.** On an agent's direct `spawn`, a manager adds `artifacts` or `artifacts-read`, whichever the caller reports, to a helper whose persona omits `capabilities`, when the authority that bounds the spawn permits the delegation. Manager revision 71 adds `callerCapabilities`, the report, to the closed `spawn` input. An explicit list stands unchanged, and no other grant is made implicitly. |
 | 2026-12-27 | **Persona tags can be set and read over the mesh (§6, §13.7), additive.** Manager revision 70 adds `tags` to `define-persona`, the inline `spawn` persona, and the authorized persona catalog replies. Persona tags are a claim by their author and give no access. |
 | 2026-12-27 | **A Manager-started agent can list channel display labels (§13.24), additive.** The same issued-spawn chain that authorizes edits authorizes `label-list` and `label-list-many`. A batch omits names outside any link's channel read grant and refuses the whole call if the chain fails or a link lacks `tags`. No subject, schema, digest or service revision changes. |
 | 2026-12-27 | **The owner reads and changes the skills of their own agents through a Manager (§13.22), additive.** Manager revision 69 adds `skill-packages`, `add-skill-package`, `agent-skills` and `change-agent-skills`, minted only from an explicit `agent-skills` scope on an interactive row's `manager-caller` view. A row that holds nothing else reaches nothing else. |

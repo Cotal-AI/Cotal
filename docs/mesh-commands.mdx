@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 70. 55 commands.
+Cluster `ai.cotal.manager`, revision 71. 55 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -2875,7 +2875,7 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.spawn",
-  "inputDigest": "sha256:d5b54ac4a5d5702efb84691794a911e76d3edc7f5f719b5c113cbfccde380315",
+  "inputDigest": "sha256:6f4398d716a0a158689df461b4643f8fcc558115305e46076d4f566645d57781",
   "outputDigest": "sha256:8db6027204c85b301a3fb109d3fd53dac815204b55d433824cff566d8b766154"
 }
 ```
@@ -3152,6 +3152,12 @@ Input schema:
             "type": "string"
           }
         }
+      }
+    },
+    "callerCapabilities": {
+      "type": "array",
+      "items": {
+        "type": "string"
       }
     },
     "shareTools": {

@@ -99,6 +99,11 @@ export interface StartAgentOpts {
    *  ignored. The spawner's event channel is never inherited (the seat mints its own below).
    *  Imperative-only, rejected with `resolved`. */
   callerAcl?: { allowSubscribe: string[]; allowPublish: string[] };
+  /** The capabilities the spawner says it holds. Read only when the persona names no `capabilities` at all:
+   *  the helper then takes the file permission named here, `artifacts` or `artifacts-read`, as far as the
+   *  spawner's own authority covers it. A list the persona names, `[]` included, stands and this is ignored.
+   *  Imperative-only, rejected with `resolved`. */
+  callerCapabilities?: string[];
   /** The request subject the served `spawn` door answered. A hosted enrollment forwards it, and the
    *  issuing host makes the caller it saw publish that subject the helper's parent (SPEC 13.6).
    *  Set by the served door only. */
