@@ -43,6 +43,8 @@ export interface UpdatesState {
   /** What opening the installer led to. */
   readonly opened?: string;
   readonly dismissed?: string;
+  /** How the last update ended, in the words that the person put away. */
+  readonly read?: string;
   /** What a restart ends, asked before it goes ahead. */
   readonly asking?: readonly Ending[];
 }
@@ -173,9 +175,9 @@ export class Updates extends Store<UpdatesState> {
 
   private async present({ attempt, result }: Outcome): Promise<void> {
     if (attempt !== undefined) { this.shown = attempt; save("sessionStorage", SHOWN, attempt); }
-    if (result && "unreadable" in result) return this.set({ result: "unreadable", receipt: undefined });
+    if (result && "unreadable" in result) return this.set({ result: "unreadable", receipt: undefined, read: undefined });
     const receipt = withServiceRecord(result ?? undefined, await this.app.native.invoke<ServiceRecord | null>("app_update_service_record").catch(() => null));
-    this.set({ receipt, result: undefined, finished: false, slow: false, ...(updateStoppedPartway(receipt) ? { stopped: receipt } : {}) });
+    this.set({ receipt, read: undefined, result: undefined, finished: false, slow: false, ...(updateStoppedPartway(receipt) ? { stopped: receipt } : {}) });
     if (receipt?.phase === "failed") this.nextApply = Date.now() + APPLY_MS;
     this.settle();
   }
@@ -468,7 +470,7 @@ export class Updates extends Store<UpdatesState> {
   keep(): void { this.set({ asking: undefined }); }
 
   private async apply(handle: Handle): Promise<void> {
-    this.set({ receipt: undefined, failed: undefined });
+    this.set({ receipt: undefined, failed: undefined, read: undefined });
     this.applying = true;
     this.agentWait = undefined;
     const release = this.app.facts.get().platform === "win32" ? await this.app.bridge.quiet() : undefined;
@@ -495,7 +497,7 @@ export class Updates extends Store<UpdatesState> {
 
   private installLinux(): Promise<void> {
     const { app, policy, auto } = this.get();
-    this.set({ tried: true });
+    this.set({ tried: true, read: undefined });
     if ((app?.policy ?? policy) === "unknown" || !(app?.policy ?? policy) && auto === "unreadable") {
       this.set({ unconfirmed: linuxRequestMessage("request-unconfirmed", "switch") });
       return Promise.resolve();
@@ -507,7 +509,7 @@ export class Updates extends Store<UpdatesState> {
   resolve(): Promise<void> {
     const { app } = this.get();
     if (!app || !linuxResolveAction(app)) return Promise.resolve();
-    this.set({ tried: true });
+    this.set({ tried: true, read: undefined });
     return this.app.operations.run(KEY, { label: "Waiting for an administrator…", failure: "Cotal wasn't updated", way: "leave" }, () => this.ofSystem("install", () => this.askSystem("app_update_resolve")));
   }
 
@@ -542,6 +544,9 @@ export class Updates extends Store<UpdatesState> {
       this.set({ opened });
     });
   }
+
+  /** Put away how the last update ended. A new outcome is shown again, also in the same words. */
+  putAway(text: string): void { this.set({ read: text }); }
 
   dismiss(): void {
     const version = this.offered();
