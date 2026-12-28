@@ -20,6 +20,8 @@ import { heldAgentsForDisplay } from "./held-display.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemonLogoutReview, repairStoppedLogoutAccess, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
+import { INCOMPATIBLE_SIGN_IN, SIGN_IN_FILE_KEPT, signInFileIssue, signInFileRefusal } from "./logout-session-cache.js";
+import { validSignInDeletion } from "./protocol.js";
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { redactConsoleLinks } from "./manager-unit-log.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, isReviewedLogout, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type AgentRowRequest, type DaemonGenerationState, type DaemonResponse, type LogoutReview, type ReviewedLogout } from "./protocol.js";
@@ -60,7 +62,7 @@ export type DesktopRequest =
   | { readonly op: "login"; readonly idp: string }
   | { readonly op: "logout-review"; readonly idp: string; readonly localOnly?: boolean }
   | { readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
-  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly reviewed?: ReviewedLogout }
+  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly reviewed?: ReviewedLogout; readonly deleteDamagedSession?: string }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-status" | "manager-start"; readonly space: string }
   | { readonly op: "service-disconnect-review"; readonly space: string }
@@ -84,6 +86,10 @@ function parseHandover(value: unknown): { handover?: RepairHandover } {
 export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request must be an object");
   const o = value as Record<string, unknown>;
+  if (o.op === "logout" && o.deleteDamagedSession !== undefined) {
+    if (typeof o.idp !== "string" || o.idp.length > 2048 || !validSignInDeletion(o.deleteDamagedSession) || Object.keys(o).some(key => !["op", "idp", "deleteDamagedSession"].includes(key))) throw new Error("invalid damaged sign-in deletion request");
+    return { op: "logout", idp: normalizeIdpUrl(o.idp), deleteDamagedSession: o.deleteDamagedSession };
+  }
   if (o.op === "service-disconnect" || o.op === "service-disconnect-review") {
     if (!isDaemonSpaceName(o.space) || Object.keys(o).some(key => key !== "op" && key !== "space" && !(o.op === "service-disconnect" && (key === "reviewed" || key === "provider")))) throw new Error("invalid space removal request");
     if (o.op === "service-disconnect-review") return { op: o.op, space: o.space };
@@ -481,6 +487,7 @@ function stripDesktopSensitiveText(text: string): string {
 export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: ReadonlySet<string>): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { kind: "logout" };
   const r = raw as Record<string, unknown>;
+  if (r.damagedSession === "deleted" || r.damagedSession === "readable") return { kind: "logout", damagedSession: r.damagedSession, serverRevoked: false };
   const disconnectedSpaces = Array.isArray(r.disconnectedSpaces)
     ? r.disconnectedSpaces.filter((s): s is string => typeof s === "string")
     : undefined;
@@ -533,6 +540,15 @@ export function sanitizeDesktopLogoutError(
     ...(err.review?.kind === "logout-review" ? { review: desktopLogoutReviewResult(err.review) } : {}),
   };
   const detailRaw = "detail" in err && err.detail && typeof err.detail === "object" ? err.detail as Record<string, unknown> : undefined;
+  if (detailRaw?.damagedSessionKept === true) return { code: err.code, outcome: "refused", message: SIGN_IN_FILE_KEPT, detail: { damagedSessionKept: true } };
+  if (detailRaw?.file === "session" && detailRaw.signInFile && typeof detailRaw.signInFile === "object") {
+    const issue = detailRaw.signInFile as Record<string, unknown>;
+    if (issue.kind === "incompatible") return { code: err.code, outcome: "refused", message: INCOMPATIBLE_SIGN_IN, detail: { signInFile: { kind: "incompatible" } } };
+    if (issue.kind === "damaged" && validSignInDeletion(issue.digest)) {
+      const names = Array.isArray(issue.names) ? issue.names.filter((name): name is string => typeof name === "string" && /^[\p{L}\p{M}\p{N} .@_'’+-]{1,96}$/u.test(name)).slice(0, 20) : [];
+      return { code: err.code, outcome: "refused", message: "Cotal can't sign you out, because your saved sign-in is damaged.", detail: { signInFile: { kind: "damaged", digest: issue.digest, names } } };
+    }
+  }
   if (detailRaw?.stateChanged === true && !("fix" in detailRaw) && !("fixFailed" in detailRaw) && !("localOnlyFailed" in detailRaw)) {
     const optFile = detailRaw.file;
     if (optFile !== undefined && optFile !== "account-spaces" && optFile !== "meshes" && optFile !== "daemon" && optFile !== "session") {
@@ -665,13 +681,14 @@ async function desktopLogout(
 ): Promise<unknown> {
   const missing = logoutConsentRefusal(req);
   if (missing) return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(missing) };
-  const memberSpaces = home === undefined || home === homeCotalDir() ? logoutMemberSpaces(homeCotalDir(), req.idp) : undefined;
+  const memberSpaces = req.deleteDamagedSession === undefined && (home === undefined || home === homeCotalDir()) ? logoutMemberSpaces(homeCotalDir(), req.idp) : undefined;
   let status: Awaited<ReturnType<typeof queryDaemon>>;
   try {
     status = await queryDaemon(client);
   } catch (rawError) {
     const mapped = otherRuntimeRefusal(rawError, client.paths, home);
     if (mapped === rawError && rawError instanceof EndpointRefusal && rawError.code === "NOT_RUNNING") {
+      if (req.deleteDamagedSession !== undefined) throw rawError;
       const outcome = await runStoppedDaemonLogout({
         paths: client.paths,
         home: home ?? homeCotalDir(),
@@ -694,9 +711,9 @@ async function desktopLogout(
   if (!desktopProtocolMatches(status.result, version)) {
     return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
   }
-  const reply = await exchangeDesktopRequest(client, req, status.result.logoutCleanupProgress ? onConversationCleanup : undefined);
+  const reply = await exchangeDesktopRequest(client, req, status.result.logoutCleanupProgress && req.deleteDamagedSession === undefined ? onConversationCleanup : undefined);
   if (!reply.ok) {
-    if ((req.reviewed && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.error.code)) || unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
+    if (((req.reviewed || req.deleteDamagedSession !== undefined) && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.error.code)) || unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
   }
   return "result" in reply
@@ -779,9 +796,10 @@ function desktopDisconnectReply({ op, space }: { op: "service-disconnect" | "ser
   return desktopReply(reply, version);
 }
 
-function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string) {
+function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string, home?: string) {
   const { generation: _rawGeneration, ...rest } = status;
-  return { ...rest, ...desktopActivation(status, version) };
+  const issue = status.account?.unread && signInFileIssue(home ?? homeCotalDir());
+  return { ...rest, ...desktopActivation(status, version), ...(issue ? { signInFile: issue } : {}) };
 }
 
 const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
@@ -865,7 +883,7 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
   return assets;
 }
 
-async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, version: string, emit: (frame: unknown) => void, check = WATCH_CHECK): Promise<void> {
+async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, version: string, emit: (frame: unknown) => void, check = WATCH_CHECK, home?: string): Promise<void> {
   const sock = await openVerified({ ...client, timeoutMs: 5000 });
   type WatchOutcome =
     | { readonly kind: "closed" }
@@ -935,7 +953,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
             finish(undefined, { kind: "version-mismatch", status: frame.result });
             return;
           }
-          emit({ v: 1, event: "status", ok: true, watchMode: "push", result: desktopStatus(frame.result, version) });
+          emit({ v: 1, event: "status", ok: true, watchMode: "push", result: desktopStatus(frame.result, version, home) });
         }
       });
       sock.once("end", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
@@ -1140,13 +1158,13 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
         await pause(250, signal);
       }
     }, { signal }); }
-    if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit, opts.watchCheck); return; }
+    if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit, opts.watchCheck, home); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version, () => emit({ v: 1, event: "logout-cleanup" }))); return; }
     if (req.op === "logout-review") { emit(await desktopLogoutReview(req, client, home, opts.version)); return; }
     if (req.op === "logout-repair") { emit(await desktopLogoutRepair(req, client, home)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
-    if (req.op === "status") { emit({ ...status, event: "result", result: desktopStatus(status.result, opts.version) }); return; }
+    if (req.op === "status") { emit({ ...status, event: "result", result: desktopStatus(status.result, opts.version, home) }); return; }
     if (req.op === "spaces" && !req.refresh && status.result.protocol === DAEMON_PROTOCOL_VERSION) {
       emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version)); return;
     }
@@ -1158,6 +1176,8 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
       emit({ v: 1, event: "result", ok: true, result: desktopStatus(await updateViaDaemon(client, req), opts.version) }); return;
     }
     if (req.op === "login") {
+      const error = signInFileRefusal(home ?? homeCotalDir());
+      if (error) { emit({ v: 1, event: "result", ok: false, error }); return; }
       const result = await loginViaDaemon({ ...client, idp: req.idp, signal, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
       // Before the daemon named the attempt there was no page to approve, and closing the connection ended it.
       if (signal.aborted && (result.ok ? result.result.outcome === "cancelled" : result.code === "ABANDONED")) throw cancelled("You stopped the sign-in.");

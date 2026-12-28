@@ -1,8 +1,9 @@
-import { codeOf, uncertain } from "../lib/bridge";
+import { codeOf, uncertain, unknownToService } from "../lib/bridge";
 import { Store } from "../lib/store";
 import { accessChanged, accessFailureCopy, accessMore, accessResultCopy, accessRestored, accessTargets, ACCESS_QUESTION, accessTargetCopy, changedLogoutAccount, logoutOutcome, logoutRequest, logoutReviewCopy, logoutReviewRequest, reviewedLogout, reviewFor, reviewRequired, type LogoutReview } from "../logout-review";
 import { canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, type DisconnectReview } from "../removal";
+import { signInFile, type DamagedSignIn, type SignInFileIssue } from "../sign-in-file";
 import type { SpaceRow } from "../space-rows";
 import { ACCOUNT_SPACES_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
 import type { Approvals } from "./approvals";
@@ -27,9 +28,15 @@ export interface AccountOutcome { readonly text: string; readonly detail?: strin
 export interface AccountsState {
   readonly questions: Readonly<Record<string, AccountQuestion>>;
   readonly outcomes: Readonly<Record<string, AccountOutcome>>;
+  readonly repair?: { readonly issue: SignInFileIssue; readonly provider: string; readonly intent: "sign-in" | "sign-out" };
+  readonly confirming?: boolean;
+  readonly deleting?: boolean;
+  readonly deleteFailed?: boolean;
+  readonly repairReading?: number;
 }
 
 export const accountKey = (provider: string): string => `account:${canonicalProvider(provider)}`;
+export const SIGN_IN_FILE_OPERATION = "sign-in-file";
 const SIGNED_OUT_UNFINISHED = "You're signed out on this computer. Cotal still has to clean up after some of your spaces.";
 const without = <T>(all: Readonly<Record<string, T>>, provider: string): Readonly<Record<string, T>> => { const { [canonicalProvider(provider)]: _, ...rest } = all; return rest; };
 
@@ -49,7 +56,11 @@ export class Accounts extends Store<AccountsState> {
       const result = await this.approvals.inTurn(handle, () => {
         update({ line: "Opening your browser…" });
         return this.approvals.during(provider, handle, (signal, show) => this.app.bridge.request({ op: "login", idp: provider }, { signal, onEvent: show }));
+      }).catch(error => {
+        if (handle.live() && this.offerRepair(error, provider, "sign-in")) return undefined;
+        throw error;
       });
+      if (!result) return false;
       if (result.outcome !== "signed-in") {
         const reason = String(result.reason ?? "refused");
         throw new DaemonRefusal(reason === "unreachable" ? "SIGN_IN_UNREACHABLE" : reason.toUpperCase().replaceAll("-", "_"), String(result.message ?? "Sign-in was not completed."));
@@ -62,6 +73,56 @@ export class Accounts extends Store<AccountsState> {
       if (kept) this.app.tell(kept);
       return true;
     });
+  }
+
+  askRepair(issue: DamagedSignIn, provider: string, intent: "sign-in" | "sign-out"): void {
+    if (!this.get().deleting) this.set({ repair: { issue, provider, intent }, confirming: true, deleteFailed: false });
+  }
+
+  cancelRepair(): void { this.set({ repair: undefined, confirming: false, deleteFailed: false, repairReading: undefined }); }
+
+  async confirmRepair(): Promise<void> {
+    const { repair, confirming, deleting } = this.get();
+    if (deleting || !confirming || repair?.issue.kind !== "damaged") return;
+    const digest = repair.issue.digest;
+    await this.app.operations.run(SIGN_IN_FILE_OPERATION, { label: "Checking the saved sign-in file…", failure: "Cotal couldn't check the file", way: "leave" }, async () => {
+      this.set({ confirming: false, deleting: true });
+      let reopen = false;
+      try {
+        const result = await this.app.bridge.request({ op: "logout", idp: repair.provider, deleteDamagedSession: digest });
+        reopen = result.damagedSession === "deleted" && repair.intent === "sign-in";
+        this.cancelRepair();
+      } catch (error) {
+        this.repairRefused(error, repair);
+      } finally {
+        await this.service.read();
+        this.set({ deleting: false });
+      }
+      if (reopen) void this.signIn(repair.provider);
+    });
+  }
+
+  private repairRefused(error: unknown, { provider, intent }: NonNullable<AccountsState["repair"]>): void {
+    if (this.offerRepair(error, provider, intent)) return;
+    if (error instanceof DaemonRefusal && error.detail?.damagedSessionKept === true) {
+      this.set({ deleteFailed: true });
+      return;
+    }
+    this.cancelRepair();
+    if (unknownToService(error)) this.refused(provider, error, undefined, true);
+  }
+
+  private offerRepair(error: unknown, provider: string, intent: "sign-in" | "sign-out"): boolean {
+    const issue = error instanceof DaemonRefusal && signInFile(error.detail?.signInFile);
+    if (!issue) return false;
+    this.set({ repair: { issue, provider, intent }, confirming: false, deleteFailed: false, repairReading: this.service.get().reading });
+    return true;
+  }
+
+  /** A fresh status without the damage clears a refusal for an earlier file. */
+  readSignInFile(value: unknown, reading: number): void {
+    const { repairReading, confirming, deleting } = this.get();
+    if (repairReading !== undefined && reading > repairReading && !confirming && !deleting && !signInFile(value)) this.cancelRepair();
   }
 
   /** Look whether the computer is signed in by now. The row says it. */
@@ -169,6 +230,7 @@ export class Accounts extends Store<AccountsState> {
   }
 
   private refused(provider: string, error: unknown, file: LogoutFile | undefined, reading: boolean, lead?: string): void {
+    if (this.offerRepair(error, provider, "sign-out")) return;
     const outcome = logoutOutcome(error, this.spaces.label, reading, file !== undefined);
     const targets = accessTargets(error, this.app.facts.get().platform);
     if (targets && outcome.action.kind === "local-only") return this.askAccess(provider, targets, outcome.action.file, lead);

@@ -153,6 +153,8 @@ pub enum DesktopRequest {
     #[serde(rename = "logout", rename_all = "camelCase")]
     Logout {
         idp: String,
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        delete_damaged_session: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_agents: Option<bool>,
         #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
@@ -537,6 +539,12 @@ impl DesktopRequest {
             let url = browser_url(provider)?;
             if provider.len() > 2048 || url.query().is_some() || url.fragment().is_some() {
                 return Err("Invalid provider in space removal request.".into());
+            }
+        }
+        if let Self::Logout { delete_damaged_session: Some(digest), stop_agents, reviewed, local_only, .. } = self {
+            if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                || stop_agents.is_some() || reviewed.is_some() || local_only.is_some() {
+                return Err("Invalid damaged sign-in deletion request.".into());
             }
         }
         if let Self::Logout { reviewed: Some(reviewed), .. } = self {
