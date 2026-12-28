@@ -126,11 +126,46 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
             run(B, "admin-install", 1001, "refused", Some("unresolved"), "check", None),
             pointer("last-install.json", A), pointer("last-installed.json", A)])));
     for (setting, off) in [("off", true), ("on", false)] {
-        let view = paused(off);
+        let mut view = paused(off);
+        view.install_pause = Some("paused");
         assert_eq!(serde_json::to_value(&view).unwrap()["policy"], json!(setting), "the paused view carries the setting");
         cases.push((format!("refused run, unresolved, behind an unproven install, reads as paused, automatic installs {setting}"),
-            json!({ "phase": "unconfirmed", "reason": null, "unresolved": true }), true, view));
+            json!({ "phase": "unconfirmed", "reason": null, "installPause": "paused" }), true, view));
     }
+    for (name, success, output, answer) in [
+        ("clear", true, &b"clear\n"[..], "clear"),
+        ("running", true, &b"running\n"[..], "running"),
+        ("paused", true, &b"paused\n"[..], "paused"),
+        ("timeout", false, &b""[..], "unknown"),
+        ("worker without paused mode", false, &b""[..], "unknown"),
+        ("unrecognized output", true, &b"other\n"[..], "unknown"),
+    ] {
+        for control in [false, true] {
+            let mut view = paused(false);
+            let (success, output, answer) = if !control { (success, output, answer) }
+                else if answer == "clear" { (true, &b"paused\n"[..], "paused") }
+                else { (true, &b"clear\n"[..], "clear") };
+            view.install_pause = Some(crate::linux_update_decide::pause_word(success, output));
+            cases.push((format!("worker pause answer: {name}, control={control}"),
+                json!({ "phase": "unconfirmed", "reason": null, "installPause": answer }), answer == "paused", view));
+        }
+    }
+    for answer in ["running", "clear"] {
+        let mut view = paused(false);
+        view.phase = "installing";
+        view.install_pause = Some(answer);
+        cases.push((format!("installing with worker answer {answer}"),
+            json!({ "phase": "installing", "reason": null, "installPause": answer }), false, view));
+    }
+    let unknown = crate::linux_update_decide::pause_word(false, b"");
+    let mut available = read(&[ended("newer-available", None, "check", None)]);
+    available.install_pause = Some(unknown);
+    cases.push(("unanswered pause query with an available update".into(),
+        json!({ "phase": "available", "reason": null, "installPause": "unknown", "action": "update", "text": "Cotal 0.207.0 is available." }), false, available));
+    let mut unreadable = read(&[("receipt.json".into(), "{".into())]);
+    unreadable.install_pause = Some(unknown);
+    cases.push(("unanswered pause query with an unreadable run result".into(),
+        json!({ "phase": "failed", "reason": "unreadable-result", "installPause": "unknown" }), true, unreadable));
     cases.push(("interrupted run".into(), accepted("failed", Some("interrupted")), false, read(&[ended("interrupted", None, "install", Some(B))])));
     cases.push(("legacy receipt left installing with no job".into(), accepted("failed", Some("interrupted")), false, read(&[legacy("installing", None)])));
     for (word, format, absent, present) in [("image-based", Some("deb"), "", &["/run/ostree-booted"][..]), ("no-systemd", Some("deb"), "/run/systemd/system", &[][..]),
@@ -175,7 +210,7 @@ fn shared_run_results(fixture: &Value) -> Vec<(String, Value, bool, UpdateView)>
         }
         let asked = std::cell::RefCell::new(Vec::new());
         let own_mode = input["mode"].as_str().unwrap();
-        let view = read_view(&state.0, WINDOW, || true, || false, |unit| {
+        let mut view = read_view(&state.0, WINDOW, || true, || false, |unit| {
             let mode = unit.strip_prefix("cotal-package-update@").unwrap().strip_suffix(".service").unwrap();
             asked.borrow_mut().push(mode.to_owned());
             if mode == own_mode && !input["afterUnitFiles"].is_null() {
@@ -189,8 +224,9 @@ fn shared_run_results(fixture: &Value) -> Vec<(String, Value, bool, UpdateView)>
             }
         });
         let expected = &case["expect"]["window"];
-        let actual = json!({ "phase": view.phase, "reason": view.reason, "unresolved": view.unresolved });
-        assert_eq!(&actual, expected, "{name}");
+        assert_eq!(json!(view.phase), expected["phase"], "{name}");
+        assert_eq!(json!(view.reason), expected["reason"], "{name}");
+        assert_eq!(view.install_pause, None, "the file view does not decide the pause: {name}");
         let asked = asked.into_inner();
         let waiting = input["files"].as_array().unwrap().iter().any(|file| file["mode"] == own_mode && file["state"] == "waiting");
         // A pending install may take the one query, to distinguish a pause from an installer still finishing.
@@ -199,9 +235,11 @@ fn shared_run_results(fixture: &Value) -> Vec<(String, Value, bool, UpdateView)>
             assert!(expected["unresolved"] == true || asked.iter().all(|mode| mode == own_mode), "{name}: {asked:?}");
         }
         assert!(input["afterUnitFiles"].is_null() || !asked.is_empty(), "{name}: no unit asked");
-        let paused = expected["unresolved"] == true;
-        let action = paused || expected["reason"] == "unreadable-result";
-        let expected = if paused { expected.clone() } else { accepted(view.phase, view.reason.as_deref()) };
+        let pause = if name == "probe 4 (rpm): lock waiter killed with an active installer" { "running" }
+            else if expected["unresolved"] == true { "paused" } else { "clear" };
+        view.install_pause = Some(pause);
+        let action = pause == "paused" || pause == "unknown" && expected["reason"] == "unreadable-result";
+        let expected = json!({ "phase": view.phase, "reason": view.reason, "installPause": pause });
         cases.push((name.into(), expected, action, view));
     }
     println!("{} shared run results graded by the window reader", cases.len());
@@ -217,7 +255,7 @@ fn views_for_the_window() {
         .collect();
     for (phase, words) in [("failed", "failureReasons"), ("unsupported", "unsupportedReasons")] {
         for word in fixture[words].as_array().expect("a word list") {
-            assert!(cases.iter().any(|case| case["expect"] == json!({ "phase": phase, "reason": word })), "no case expects {phase} {word}");
+            assert!(cases.iter().any(|case| case["expect"]["phase"] == phase && case["expect"]["reason"] == *word), "no case expects {phase} {word}");
         }
     }
     println!("{} Linux update views for the window", cases.len());

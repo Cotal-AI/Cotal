@@ -47,11 +47,6 @@ fn running(id: &str, started: u64, stage: &str) -> String {
 
 fn view(state: &State) -> UpdateView { read_view(&state.0, WINDOW, || true, || false, |_| UnitAnswer::Read { active_state: "inactive".into(), invocation_id: String::new() }) }
 
-/// The field as it crosses to the window: present and true, or absent (never false, so an older reader's JSON is unchanged).
-fn unresolved(view: &UpdateView) -> Option<bool> {
-    serde_json::to_value(view).unwrap().get("unresolved").map(|value| value.as_bool().expect("unresolved is a boolean"))
-}
-
 #[test]
 fn a_run_stopped_before_the_install_command_is_unconfirmed_but_not_unresolved() {
     let state = state();
@@ -60,7 +55,7 @@ fn a_run_stopped_before_the_install_command_is_unconfirmed_but_not_unresolved() 
     put(&state, "last-install.json", &pointer(P));
     put(&state, "last-installed.json", &pointer(P));
     let view = view(&state);
-    assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", None), "the gate lets the next install through here");
+    assert_eq!((view.phase, view.install_pause), ("unconfirmed", None), "the gate lets the next install through here");
 }
 
 #[test]
@@ -71,7 +66,7 @@ fn an_install_the_last_install_pointer_names_and_no_pointer_proves_is_unresolved
     put(&state, "last-install.json", &pointer(U));
     put(&state, "last-installed.json", &pointer(P));
     let view = view(&state);
-    assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", Some(true)), "the gate refuses here");
+    assert_eq!((view.phase, view.install_pause), ("unconfirmed", None), "the gate refuses here");
 }
 
 #[test]
@@ -82,7 +77,7 @@ fn an_install_that_ended_installed_with_a_lagging_last_installed_pointer_is_unre
     put(&state, "last-install.json", &pointer(U));
     put(&state, "last-installed.json", &pointer(P));
     let view = view(&state);
-    assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", Some(true)), "only a pointer proves an install");
+    assert_eq!((view.phase, view.install_pause), ("unconfirmed", None), "only a pointer proves an install");
 }
 
 /// Between the worker's two writes after a verified install: last-install names U, U's run ended installed, and last-installed
@@ -98,14 +93,14 @@ fn an_installed_run_whose_unit_is_still_running_reads_installing_until_its_point
     let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
     let rows = [
         ("activating with U", answer("activating", U), ("installing", Some(WINDOW), None)),
-        ("inactive", answer("inactive", ""), ("unconfirmed", None, Some(true))),
-        ("activating with another run", answer("activating", P), ("unconfirmed", None, Some(true))),
-        ("a failed read", UnitAnswer::Failed, ("unconfirmed", None, Some(true))),
+        ("inactive", answer("inactive", ""), ("unconfirmed", None, None)),
+        ("activating with another run", answer("activating", P), ("unconfirmed", None, None)),
+        ("a failed read", UnitAnswer::Failed, ("unconfirmed", None, None)),
     ];
     for (name, given, expected) in &rows {
         let asked = std::cell::RefCell::new(Vec::new());
         let view = read_view(&state.0, WINDOW, || true, || false, |unit| { asked.borrow_mut().push(unit.to_owned()); given.clone() });
-        assert_eq!((view.phase, view.version.as_deref(), unresolved(&view)), *expected, "{name}");
+        assert_eq!((view.phase, view.version.as_deref(), view.install_pause), *expected, "{name}");
         assert_eq!(asked.into_inner(), ["cotal-package-update@scheduled.service"], "{name}: the unit is asked once, about U's mode");
     }
     println!("{} rows read", rows.len());
@@ -124,9 +119,9 @@ fn an_installed_run_is_found_by_its_pointer_when_another_run_shares_its_start() 
 \"candidate\":\"{WINDOW}\",\"installedAfter\":null,\"resolvedBy\":null,\"ended\":2001}}");
     let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
     let unit = ["cotal-package-update@scheduled.service"];
-    let rows: [(&str, &str, UnitAnswer, (&str, Option<&str>, Option<bool>, Option<&str>), &[&str]); 3] = [
+    let rows: [(&str, &str, UnitAnswer, (&str, Option<&str>, Option<&str>, Option<&str>), &[&str]); 3] = [
         ("T1", U, answer("activating", U), ("installing", Some(WINDOW), None, None), &unit),
-        ("T2", U, answer("inactive", ""), ("unconfirmed", None, Some(true), None), &unit),
+        ("T2", U, answer("inactive", ""), ("unconfirmed", None, None, None), &unit),
         ("T3", V, answer("activating", V), ("failed", None, None, Some("unreadable-result")), &[]),
     ];
     for (name, pending, given, expected, asked_about) in &rows {
@@ -138,7 +133,7 @@ fn an_installed_run_is_found_by_its_pointer_when_another_run_shares_its_start() 
         put(&state, "last-installed.json", &pointer(P));
         let asked = std::cell::RefCell::new(Vec::new());
         let view = read_view(&state.0, WINDOW, || true, || false, |unit| { asked.borrow_mut().push(unit.to_owned()); given.clone() });
-        assert_eq!((view.phase, view.version.as_deref(), unresolved(&view), view.reason.as_deref()), *expected, "{name}");
+        assert_eq!((view.phase, view.version.as_deref(), view.install_pause, view.reason.as_deref()), *expected, "{name}");
         assert_eq!(asked.into_inner(), *asked_about, "{name}: the units asked");
     }
     println!("{} rows read", rows.len());
@@ -153,7 +148,7 @@ fn control_a_proven_install_is_not_unresolved() {
     put(&state, "last-installed.json", &pointer(P));
     let view = view(&state);
     assert_ne!(view.phase, "unconfirmed");
-    assert_eq!(unresolved(&view), None);
+    assert_eq!(view.install_pause, None);
 }
 
 #[test]
@@ -165,15 +160,15 @@ fn matching_pointers_wait_for_the_ended_install_record() {
     put(&state, "last-install.json", &pointer(U));
     put(&state, "last-installed.json", &pointer(U));
     let active = read_view(&state.0, WINDOW, || true, || false, |_| answer("activating", U));
-    assert_eq!((active.phase, unresolved(&active)), ("installing", None));
+    assert_eq!((active.phase, active.install_pause), ("installing", None));
     assert!(crate::linux_update_read::read_applied(&state.0).unwrap().is_none());
     let stopped = view(&state);
-    assert_eq!((stopped.phase, unresolved(&stopped)), ("unconfirmed", Some(true)));
+    assert_eq!((stopped.phase, stopped.install_pause), ("unconfirmed", None));
     let ended = read_view(&state.0, WINDOW, || true, || false, |_| {
         put(&state, &file, &proven(U, 2000));
         answer("inactive", U)
     });
-    assert_eq!((ended.phase, unresolved(&ended)), ("current", None));
+    assert_eq!((ended.phase, ended.install_pause), ("current", None));
 }
 
 #[test]
@@ -189,12 +184,12 @@ fn administrator_install_can_follow_an_uncommitted_install() {
         assert_eq!(unit, "cotal-package-update@admin-install.service");
         UnitAnswer::Read { active_state: "activating".into(), invocation_id: V.into() }
     });
-    assert_eq!((active.phase, unresolved(&active)), ("installing", None));
+    assert_eq!((active.phase, active.install_pause), ("installing", None));
     let failed = admin.replace("\"running\"", "\"ended\"").replace("\"outcome\":null", "\"outcome\":\"failed\"")
         .replace("\"code\":null", "\"code\":\"install\"").replace("\"ended\":null", "\"ended\":3001");
     put(&state, &format!("runs/{V}.json"), &failed);
     let paused = view(&state);
-    assert_eq!((paused.phase, unresolved(&paused)), ("unconfirmed", Some(true)));
+    assert_eq!((paused.phase, paused.install_pause), ("unconfirmed", None));
     assert!(crate::linux_update_read::read_applied(&state.0).unwrap().is_none());
 }
 
@@ -220,13 +215,13 @@ fn finishing_during_the_unit_query_does_not_add_a_pause_to_a_newer_run() {
     put(&state, &file, &running(U, 2000, "install"));
     put(&state, "last-install.json", &pointer(U));
     put(&state, "last-installed.json", &pointer(U));
-    assert_eq!(unresolved(&view(&state)), Some(true), "the worker still has a pending install");
+    assert_eq!(view(&state).install_pause, None, "the worker still has a pending install");
     let after = read_view(&state.0, WINDOW, || true, || false, |_| {
         put(&state, &file, &proven(U, 2000));
         put(&state, &format!("runs/{P}.json"), &running(P, 3000, "download"));
         UnitAnswer::Read { active_state: "inactive".into(), invocation_id: U.into() }
     });
-    assert_eq!((after.phase, unresolved(&after)), ("unconfirmed", None));
+    assert_eq!((after.phase, after.install_pause), ("unconfirmed", None));
 }
 
 #[test]
@@ -254,7 +249,7 @@ fn an_uncommitted_proof_without_an_attempt_pointer_is_unreadable() {
     assert_eq!((damaged.phase, damaged.reason.as_deref()), ("failed", Some("unreadable-result")));
     assert!(crate::linux_update_read::read_applied(&state.0).is_err());
     put(&state, "last-install.json", &pointer(U));
-    assert_eq!(unresolved(&view(&state)), Some(true));
+    assert_eq!(view(&state).install_pause, None);
     assert!(crate::linux_update_read::read_applied(&state.0).unwrap().is_none());
 }
 
@@ -272,7 +267,7 @@ fn an_uncommitted_install_is_visible_beside_a_newer_or_tied_check() {
         let waiter = running(P, started, "check").replace("\"scheduled\"", "\"check\"");
         put(&state, &format!("runs/{P}.json"), &waiter);
         let active = shown();
-        assert_eq!((active.phase, unresolved(&active)), ("installing", None), "check start {started}");
+        assert_eq!((active.phase, active.install_pause), ("installing", None), "check start {started}");
     }
 }
 
@@ -299,7 +294,7 @@ fn a_pointer_file_that_does_not_read_is_unresolved_whichever_pointer_it_is() {
             fs::remove_file(state.0.join(name)).unwrap();
             seed(&state, name);
             let view = view(&state);
-            assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", Some(true)), "{name} as {form}");
+            assert_eq!((view.phase, view.install_pause), ("unconfirmed", None), "{name} as {form}");
         }
     }
     let state = state();
@@ -307,27 +302,26 @@ fn a_pointer_file_that_does_not_read_is_unresolved_whichever_pointer_it_is() {
     put(&state, "last-install.json", &pointer(P));
     put(&state, "last-installed.json", &pointer(P));
     let equal = view(&state);
-    assert_eq!(unresolved(&equal), None, "control: equal readable pointers");
+    assert_eq!(equal.install_pause, None, "control: equal readable pointers");
     put(&state, &format!("runs/{U}.json"), &running(U, 2000, "install"));
     put(&state, "last-install.json", &pointer(U));
     let live = read_view(&state.0, WINDOW, || true, || false,
         |_| UnitAnswer::Read { active_state: "activating".into(), invocation_id: U.into() });
-    assert_eq!((live.phase, unresolved(&live)), ("installing", None), "control: a pending install whose unit is running");
+    assert_eq!((live.phase, live.install_pause), ("installing", None), "control: a pending install whose unit is running");
 }
 
-/// Install as administrator starts the administrator install while the updater's own view says installs are paused, and while
-/// the app cannot read the updater's record; nothing else starts it.
+/// A confirmed pause and an unreadable result without a definite answer can ask the worker for administrator recovery.
 #[test]
-fn the_resolve_command_starts_the_administrator_install_only_while_paused_or_unreadable() {
-    let view = |phase: &'static str, reason: Option<&str>, unresolved: Option<bool>| {
+fn the_resolve_command_starts_the_administrator_install_only_when_the_worker_says_paused() {
+    let view = |phase: &'static str, reason: Option<&str>, pause: Option<&'static str>| {
         let mut view = UpdateView::disabled();
         view.phase = phase;
         view.reason = reason.map(Into::into);
-        view.unresolved = unresolved;
+        view.install_pause = pause;
         view
     };
-    assert!(crate::linux_update_decide::resolve_starts(&view("unconfirmed", None, Some(true))), "control: paused");
-    assert!(crate::linux_update_decide::resolve_starts(&view("failed", Some("unreadable-result"), None)), "unreadable result");
+    assert!(crate::linux_update_decide::resolve_starts(&view("unconfirmed", None, Some("paused"))), "control: paused");
+    assert!(crate::linux_update_decide::resolve_starts(&view("failed", Some("unreadable-result"), Some("unknown"))), "unreadable result");
     for phase in ["idle", "current", "available", "installing", "failed", "unconfirmed", "unconfigured"] {
         assert!(!crate::linux_update_decide::resolve_starts(&view(phase, None, None)), "{phase} starts nothing");
     }
@@ -336,10 +330,7 @@ fn the_resolve_command_starts_the_administrator_install_only_while_paused_or_unr
     }
 }
 
-/// From a pointer the app cannot read it can say neither paused nor not paused, so the view claims nothing (the unreadable result,
-/// not unresolved) and leaves the administrator path open: the worker reads the record as root and decides. A pointer the app
-/// reads as Invalid is the worker's own reason to pause, whatever the other one is. The reads are injected, so this holds as
-/// root too. Control: the real reads of the same files.
+/// A pointer read error makes the run result unreadable; an invalid pointer makes it unconfirmed. Neither authorizes an install.
 #[test]
 fn a_pointer_the_app_cannot_read_claims_nothing_and_leaves_the_administrator_path() {
     use crate::linux_update_decide::resolve_starts;
@@ -354,22 +345,22 @@ fn a_pointer_the_app_cannot_read_claims_nothing_and_leaves_the_administrator_pat
     let is = |path: &Path, name: &str| path.file_name() == Some(std::ffi::OsStr::new(name));
     for name in ["last-install.json", "last-installed.json"] {
         let unknown = record_view_with(&state.0, WINDOW, unit, |path: &Path| if is(path, name) { Pointer::Unknown } else { read_pointer(path) });
-        assert_eq!((unknown.phase, unknown.reason.as_deref(), unresolved(&unknown)), ("failed", Some("unreadable-result"), None), "{name} unknown");
-        assert!(resolve_starts(&unknown), "{name} unknown leaves the administrator path");
+        assert_eq!((unknown.phase, unknown.reason.as_deref(), unknown.install_pause), ("failed", Some("unreadable-result"), None), "{name} unknown");
+        assert!(resolve_starts(&unknown), "{name} unknown leaves the administrator path to the worker");
     }
     for (unknown, invalid) in [("last-install.json", "last-installed.json"), ("last-installed.json", "last-install.json")] {
         let view = record_view_with(&state.0, WINDOW, unit,
             |path: &Path| if is(path, unknown) { Pointer::Unknown } else if is(path, invalid) { Pointer::Invalid } else { read_pointer(path) });
-        assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", Some(true)), "{unknown} unknown, {invalid} invalid: paused");
+        assert_eq!((view.phase, view.install_pause), ("unconfirmed", None), "{unknown} unknown, {invalid} invalid: paused");
     }
     let control = record_view_with(&state.0, WINDOW, unit, read_pointer);
     assert_ne!(control.phase, "failed", "control: the real reads");
-    assert_eq!(unresolved(&control), None, "control: the real reads");
+    assert_eq!(control.install_pause, None, "control: the real reads");
     assert!(!resolve_starts(&control), "control: the real reads start nothing");
 }
 
 /// A legacy result file the app cannot read is the updater's record it cannot read, as a pointer is: the closed unreadable
-/// reason, the policy kept, and the administrator path open. Malformed bytes, never file modes, so it asserts as root too.
+/// reason and the policy kept. Malformed bytes, never file modes, so it asserts as root too.
 /// Control: a valid legacy result in the same folder is current and starts nothing.
 #[test]
 fn a_legacy_result_the_app_cannot_read_is_the_unreadable_record_with_the_administrator_path() {
@@ -379,13 +370,13 @@ fn a_legacy_result_the_app_cannot_read_is_the_unreadable_record_with_the_adminis
     put(&state, "receipt.json", "{");
     assert!(crate::update_receipt::read(&state.0.join("receipt.json")).is_err(), "premise: the legacy result does not read");
     let unreadable = view(&state);
-    assert_eq!((unreadable.phase, unreadable.reason.as_deref(), unresolved(&unreadable)), ("failed", Some("unreadable-result"), None));
+    assert_eq!((unreadable.phase, unreadable.reason.as_deref(), unreadable.install_pause), ("failed", Some("unreadable-result"), None));
     assert_eq!(unreadable.policy, Some("on"), "the policy is kept");
-    assert!(resolve_starts(&unreadable), "the administrator path is open");
+    assert!(resolve_starts(&unreadable), "the administrator path is left to the worker");
     put(&state, "receipt.json", &format!("{{\"schema\":1,\"from\":\"0.205.0\",\"target\":\"{WINDOW}\",\"phase\":\"installed\",\"reopen\":false,\"reason\":null}}"));
     assert!(matches!(crate::update_receipt::read(&state.0.join("receipt.json")), Ok(Some(_))), "control premise: it reads");
     let valid = view(&state);
-    assert_eq!((valid.phase, valid.reason.as_deref(), unresolved(&valid)), ("current", None, None), "control: a readable legacy result decides to current");
+    assert_eq!((valid.phase, valid.reason.as_deref(), valid.install_pause), ("current", None, None), "control: a readable legacy result decides to current");
     assert!(!resolve_starts(&valid), "control: starts nothing");
 }
 

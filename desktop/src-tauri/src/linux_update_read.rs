@@ -110,12 +110,6 @@ fn proven(run: &Run) -> Receipt {
 
 fn unreadable() -> UpdateView { phase_view("failed", None, Some(UNREADABLE)) }
 
-fn paused() -> UpdateView {
-    let mut view = phase_view("unconfirmed", None, None);
-    view.unresolved = Some(true);
-    view
-}
-
 fn phase_view(phase: &'static str, version: Option<String>, reason: Option<&str>) -> UpdateView {
     let mut view = UpdateView::disabled();
     view.phase = phase;
@@ -140,12 +134,10 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl Fn(&str) 
 /// A stopped unit answer only applies to the run and mode it named. A lock waiter gets one more pass after checking the other units.
 fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAnswer, read: &impl Fn(&Path) -> Pointer,
     reread: Option<(&Run, bool, Option<bool>)>) -> UpdateView {
-    // The window shows the pause only when it can see the worker's own reason itself: a pointer file present and not one exact
-    // pointer. A pointer the app could not read is unknown and shows the unreadable result below, never a pause; so does a
-    // pointer that reads but names a run that does not.
+    // Pointers are evidence of the run's result. The worker separately reports whether installs are paused.
     let (last_installed, last_install) = install_pointers(state, read);
     if matches!(last_install, Pointer::Invalid) || matches!(last_installed, Pointer::Invalid) {
-        return paused();
+        return phase_view("unconfirmed", None, None);
     }
     let matching_pointers = matches!((&last_install, &last_installed), (Pointer::Names(attempt), Pointer::Names(proof)) if attempt == proof);
     let Ok(proven) = installed_named_by(state, last_installed, &last_install) else { return unreadable() };
@@ -162,11 +154,11 @@ fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAns
             // Only a matching uncommitted proof identifies the commit window independent of a later waiter.
             if run.ended.is_none() && !matching_pointers {
                 let Ok(newest) = latest(&runs) else { return unreadable() };
-                if newest.is_some_and(|newest| newest.run != id) { return paused(); }
+                if newest.is_some_and(|newest| newest.run != id) { return phase_view("unconfirmed", None, None); }
             }
             if reread.is_none() { return unended_view(state, current, run, unit, read, true); }
         }
-        return paused();
+        return phase_view("unconfirmed", None, None);
     }
     let Ok(latest) = latest(&runs) else {
         return if matches!(reread, Some((_, true, _))) { phase_view("unconfirmed", None, None) } else { unreadable() };
@@ -656,8 +648,8 @@ mod tests {
             put(&state, "last-install.json", &pointer(B));
             put(&state, "last-installed.json", &pointer(A));
             let (view, _) = read(&state);
-            assert_eq!((view.phase, view.unresolved), ("unconfirmed", Some(true)), "{code}");
-            assert!(crate::linux_update_decide::resolve_starts(&view), "{code}: the administrator install is offered");
+            assert_eq!((view.phase, view.install_pause), ("unconfirmed", None), "{code}");
+            assert!(!crate::linux_update_decide::resolve_starts(&view), "{code}: requires the worker answer");
         }
         println!("{} rows read", rows.len());
         assert_eq!(rows.len(), 2);
@@ -700,7 +692,7 @@ mod tests {
             let view = super::record_view_with(&state.0, WINDOW, |_| UnitAnswer::Read {
                 active_state: "activating".into(), invocation_id: B.into(),
             }, read);
-            assert_eq!((view.phase, view.unresolved), (if write { "installing" } else { "idle" }, None));
+            assert_eq!((view.phase, view.install_pause), (if write { "installing" } else { "idle" }, None));
 
             let state = self::state();
             // A waiting record opts into the run reader before either pointer exists.
@@ -720,7 +712,7 @@ mod tests {
                 asked.borrow_mut().push(unit.to_owned());
                 UnitAnswer::Read { active_state: "activating".into(), invocation_id: B.into() }
             }, read);
-            assert_eq!((view.phase, view.unresolved), (if write { "installing" } else { "current" }, None));
+            assert_eq!((view.phase, view.install_pause), (if write { "installing" } else { "current" }, None));
             assert_eq!(asked.into_inner(), if write { vec!["cotal-package-update@admin-install.service"] } else { vec![] });
 
             let state = self::state();
@@ -738,7 +730,7 @@ mod tests {
         let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
         let inactive = || answer("inactive", "");
         let ended = |mode: &str, stage: &str, code: &str| run(B, mode, 2000, stage, "failed", Some(code), "no", WINDOW, "0.207.0", None);
-        type Row = (&'static str, String, UnitAnswer, bool, (&'static str, Option<&'static str>, Option<bool>, bool), usize);
+        type Row = (&'static str, String, UnitAnswer, bool, (&'static str, Option<&'static str>, Option<&'static str>, bool), usize);
         let rows: Vec<Row> = vec![
             ("1 install ended lock-wait", ended("install", "lock", "lock-wait"), inactive(), false, ("failed", Some("lock-wait"), None, false), 0),
             ("2 install ended stopped at download", ended("install", "download", "stopped"), inactive(), false, ("failed", Some("stopped"), None, false), 0),
@@ -750,7 +742,7 @@ mod tests {
             ("7 control: install waiting, its unit running it", unended(B, "install", 2000, "waiting", "lock"), answer("activating", B), false,
                 ("installing", None, None, false), 1),
             ("8 control: paused, last-install names B, ended stopped at verify", ended("install", "verify", "stopped"), inactive(), true,
-                ("unconfirmed", None, Some(true), true), 0),
+                ("unconfirmed", None, None, false), 0),
             ("9 control: install ended failed network", ended("install", "download", "network"), inactive(), false, ("failed", Some("network"), None, false), 0),
         ];
         for (name, b, given, paused, expected, asks) in &rows {
@@ -762,7 +754,7 @@ mod tests {
             let asked = std::cell::RefCell::new(Vec::new());
             let view = read_view(&state.0, WINDOW, || true, || false, |unit| { asked.borrow_mut().push(unit.to_owned()); given.clone() });
             let starts = crate::linux_update_decide::resolve_starts(&view);
-            assert_eq!((view.phase, view.reason.as_deref(), view.unresolved, starts), *expected, "{name}");
+            assert_eq!((view.phase, view.reason.as_deref(), view.install_pause, starts), *expected, "{name}");
             assert_eq!(asked.into_inner().len(), *asks, "{name}: units asked");
         }
         println!("{} rows read", rows.len());

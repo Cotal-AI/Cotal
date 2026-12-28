@@ -26,7 +26,23 @@ fn snapshot_view(current: &str) -> UpdateView {
     if let Some(view) = setup_view(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir(), dnf_status) {
         return view;
     }
-    read_view(Path::new(STATE), current, packaged, job_running, unit_answer)
+    std::thread::scope(|scope| {
+        let pause = scope.spawn(install_pause);
+        let mut view = read_view(Path::new(STATE), current, packaged, job_running, unit_answer);
+        view.install_pause = Some(pause.join().unwrap_or("unknown"));
+        view
+    })
+}
+
+fn install_pause() -> &'static str {
+    use std::io::Read;
+    let child = Command::new("/usr/bin/timeout").args(["--signal=KILL", "20", "/bin/bash", WORKER, "paused"])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let Ok(mut child) = child else { return "unknown"; };
+    let mut output = Vec::new();
+    let read = child.stdout.take().map(|stdout| stdout.take(9).read_to_end(&mut output));
+    let status = child.wait();
+    super::linux_update_decide::pause_word(read.is_some_and(|read| read.is_ok()) && status.is_ok_and(|status| status.success()), &output)
 }
 
 pub fn receipt_revision() -> ReceiptRevision {

@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { parseAppUpdate, type AppUpdate } from "../src/app-update";
 import { updateView, type UpdateView } from "../src/updates-view";
 
-interface ViewCase { case: string; expect: "rejected" | { phase: string; reason: string | null; unresolved?: true }; action: boolean; view: unknown }
+interface ViewCase { case: string; expect: "rejected" | { phase: string; reason: string | null; installPause?: AppUpdate["installPause"]; action?: string; text?: string }; action: boolean; view: unknown }
 interface Contract { sentences: Record<string, string>; failureSentences: Record<string, string | null>; unsupportedSentences: Record<string, string>; pausedSentences: Record<string, string> }
 
 const out = process.env.COTAL_LINUX_VIEWS_OUT;
@@ -64,11 +64,14 @@ for (const { case: name, expect, action, view } of doc.cases) {
     assert.ok(parsed, `the window accepts ${JSON.stringify(view)}`);
     assert.equal(parsed.phase, expect.phase);
     assert.equal(parsed.reason, expect.reason ?? undefined);
-    assert.equal(parsed.unresolved, expect.unresolved);
     const shown = row(parsed);
     assert.equal(shown.state, expect.phase, "the row shows the phase it was given");
-    compare(shown.summary, expectedSentence(expect.phase, expect.reason, expect.unresolved === true ? parsed.policy ?? "unknown" : undefined));
+    assert.equal(parsed.installPause, expect.installPause);
+    const paused = expect.installPause === "paused";
+    const expectedText = expect.text ?? expectedSentence(expect.phase, expect.reason, paused ? parsed.policy ?? "unknown" : undefined);
+    compare(shown.summary, expect.installPause === "unknown" ? `${expectedText} Cotal couldn’t read whether installs are paused.` : expectedText);
     assert.equal(shown.action?.step === "resolve", action, action ? "the window offers the administrator install" : "the window offers no administrator install");
+    if (expect.action) assert.equal(shown.action?.step, expect.action);
   });
 }
 

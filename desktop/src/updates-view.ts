@@ -83,7 +83,7 @@ function moveButton(failure: Failure | undefined): UpdateButton | undefined {
 
 function installButton(app: AppUpdate, receipt: AppUpdateReceipt | undefined, linux: boolean, version: string | undefined): UpdateButton | undefined {
   if (!app.version) return undefined;
-  if (linux) return app.phase === "available" ? { step: "update", label: "Update" } : undefined;
+  if (linux) return app.phase === "available" && app.installPause !== "paused" && app.installPause !== "running" ? { step: "update", label: "Update" } : undefined;
   // The release isn't ready for the updater yet. The version found before still has its installer.
   if (app.phase === "preparing") return newerVersion(app.version, version ?? "") ? INSTALLER : undefined;
   if (!["available", "ready", "failed", "download-failed"].includes(app.phase)) return undefined;

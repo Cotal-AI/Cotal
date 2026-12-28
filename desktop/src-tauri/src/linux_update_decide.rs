@@ -139,8 +139,19 @@ pub fn apply_request(phase: &str, policy: Policy) -> Option<&'static str> {
 /// available update, so without this nothing could install from that state. Otherwise the command answers the view and starts
 /// nothing.
 pub fn resolve_starts(view: &UpdateView) -> bool {
-    (view.phase == "unconfirmed" && view.unresolved == Some(true))
-        || (view.phase == "failed" && view.reason.as_deref() == Some("unreadable-result"))
+    view.install_pause == Some("paused")
+        || matches!(view.install_pause, None | Some("unknown"))
+            && view.phase == "failed" && view.reason.as_deref() == Some("unreadable-result")
+}
+
+pub(crate) fn pause_word(success: bool, output: &[u8]) -> &'static str {
+    if !success { return "unknown"; }
+    match output.strip_suffix(b"\n").unwrap_or(output) {
+        b"clear" => "clear",
+        b"running" => "running",
+        b"paused" => "paused",
+        _ => "unknown",
+    }
 }
 
 /// Why a request to the system updater did not succeed, closed. The window reads only the word it maps to.
