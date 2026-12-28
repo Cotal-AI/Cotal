@@ -128,8 +128,8 @@ mesh too. The workflow language's `once` scope is a different thing.
 The task ends in one of these ways:
 
 - The helper ends its turn or calls `cotal_yield`. The task succeeds and the helper is stopped. A
-  Claude Code, Codex or OpenCode turn that ended on an error, such as a model the provider does
-  not serve, yields `blocked` with a fixed sentence for the failure in its note.
+  Claude Code or OpenCode turn that ended on an error, such as a model the provider does not
+  serve, yields `blocked` with a fixed sentence for the failure in its note.
 - The deadline passes. It is one hour unless the spawn passes `deadline`, and `-1` sets none. The
   task fails with `turn-deadline` and the helper is stopped.
 - The helper answers in time, but the manager cannot save the answer. Five minutes after the deadline
