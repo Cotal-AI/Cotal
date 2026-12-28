@@ -24,6 +24,8 @@ export type PiInstall = { readonly entry: string | undefined; readonly stamp: st
 const realOf = (path: string): string | undefined => {
   try { return realpathSync(path); } catch { return undefined; }
 };
+/** PATHEXT may make Windows find `pi.cmd` as `pi.CMD`, which names the same file. */
+const sameFile = (a: string | undefined, b: string): boolean => a === b || (process.platform === "win32" && a?.toLowerCase() === b.toLowerCase());
 const inside = (root: string, path: string): boolean => path.startsWith(root + sep);
 
 function manifest(dir: string, name: string): Record<string, unknown> | undefined {
@@ -85,7 +87,7 @@ function markerHolds(install: string, launcher: string): boolean {
     const marker = JSON.parse(readFileSync(join(install, "managed-install.json"), "utf8")) as Record<string, unknown>;
     const entry = marker.entrypoint as { type?: unknown; path?: unknown } | undefined;
     if (marker.kind !== "pi-managed-install" || marker.schemaVersion !== 1 || marker.layout !== "releases-v1") return false;
-    if ((entry?.type !== "script" && entry?.type !== "symlink") || typeof entry.path !== "string" || realOf(entry.path) !== launcher) return false;
+    if ((entry?.type !== "script" && entry?.type !== "symlink") || typeof entry.path !== "string" || !sameFile(realOf(entry.path), launcher)) return false;
     return entry.type === "script" || lstatSync(entry.path).isSymbolicLink();
   } catch { return false; }
 }
@@ -115,7 +117,7 @@ function releaseLink(release: string): { real: string } | "absent" | "broken" {
  *  link, which has to lead to that same file. A `.cmd` launcher runs the package's bin file itself, and npm leaves wrapper files in `.bin` that
  *  it never runs, so the `.bin/pi.cmd` file is the layout's evidence and is neither read nor run, and no wrapper is compared with the bin file.
  *  The paths stay as the release lays them out, since a release may link its packages from elsewhere. */
-function releasePackage(install: string, version: string, launcher: string): { pkg: string; release: string } | undefined {
+function releasePackage(install: string, version: string, launcher: string): { pkg: string; release: string; program: string } | undefined {
   const release = join(install, "releases", version);
   const releases = realOf(join(install, "releases"));
   const realRelease = realOf(release);
@@ -127,10 +129,24 @@ function releasePackage(install: string, version: string, launcher: string): { p
   const realPkg = realOf(pkg);
   const file = typeof target === "string" ? realOf(join(pkg, target)) : undefined;
   if (found?.version !== version || !realPkg || !file || !inside(realPkg, file) || !isFile(file)) return undefined;
-  if (launcher.toLowerCase().endsWith(".cmd")) return isFile(join(release, "node_modules", ".bin", "pi.cmd")) ? { pkg, release } : undefined;
+  if (launcher.toLowerCase().endsWith(".cmd")) return isFile(join(release, "node_modules", ".bin", "pi.cmd")) ? { pkg, release, program: file } : undefined;
   const link = releaseLink(release);
   if (typeof link !== "object" || link.real !== file) return undefined;
-  return { pkg, release };
+  return { pkg, release, program: file };
+}
+
+/** Resolve the official Windows launcher without running its intermediate Node process. */
+export function managedWindowsPi(bin: string, platform = process.platform): { install: string; program: string } | undefined {
+  if (platform !== "win32" || !bin.toLowerCase().endsWith(".cmd")) return undefined;
+  const launcher = realOf(bin);
+  const folder = dirname(launcher ?? bin);
+  const install = claimedInstall(launcher ?? bin) ?? (basename(folder) === "bin" && isFile(join(folder, "pi-launcher.js"))
+    ? join(dirname(folder), "install") : undefined);
+  if (!install) return undefined;
+  const release = launcher && verifiedRelease(launcher, install);
+  if (!release || !/\.[cm]?js$/i.test(release.program))
+    throw new Error("Cotal couldn't verify the managed Pi installation. Repair or reinstall Pi with its official Windows installer, then start the agent again.");
+  return { install, program: release.program };
 }
 
 /** The library the release's package resolves: its own `node_modules` or the release's, and no folder above the release. */
@@ -138,12 +154,17 @@ function releaseLibrary(pkg: string, release: string): string | undefined {
   return [join(pkg, "node_modules", PI_AI), join(release, "node_modules", PI_AI)].find(candidate => manifest(candidate, PI_AI));
 }
 
-function selectManaged(launcher: string, install: string): PiInstall {
+function verifiedRelease(launcher: string, install: string) {
   const version = markerHolds(install, launcher) ? selectedVersion(install) : undefined;
   const release = version === undefined ? undefined : releasePackage(install, version, launcher);
+  return version && release ? { ...release, version } : undefined;
+}
+
+function selectManaged(launcher: string, install: string): PiInstall {
+  const release = verifiedRelease(launcher, install);
   const library = release && releaseLibrary(release.pkg, release.release);
-  if (!version || !release || !library) return { why: UNCONFIRMED };
-  return { entry: importEntry(library), stamp: `${launcher}\n${version}\n${release.pkg}` };
+  if (!release || !library) return { why: UNCONFIRMED };
+  return { entry: importEntry(library), stamp: `${launcher}\n${release.version}\n${release.pkg}` };
 }
 
 /** The installation `bin` belongs to, read once. A launcher's answer is a snapshot: the launcher can select another release later, so a

@@ -10,8 +10,21 @@ export function setupProviderAvailable(provider: Pick<ConnectorSetupProvider, "r
   return (provider.requires ?? []).every(command => !!resolveOnPath(command === "codex" ? preferredWindowsCodex() ?? command : command, env));
 }
 
-export function setupHarnessRemedy(candidate: SetupConnectorCandidate): string {
+function setupHarnessRemedy(candidate: SetupConnectorCandidate): string {
   if (candidate.value === "codex" && candidate.unavailable && (process.platform === "darwin" || process.platform === "linux"))
     return "install the Codex CLI and put `codex` on PATH, or install the ChatGPT desktop app, then run the same setup again";
   return `install or repair ${candidate.missing.join(", ")}, then run the same setup again`;
+}
+
+export function setupHarnessProblem(candidate: SetupConnectorCandidate): { message: string; remedy: string } {
+  if (candidate.value === "pi" && candidate.unavailable && process.platform === "win32") {
+    return {
+      message: "Personal Pi chats aren't supported on Windows yet. Agents started by Cotal work without personal Pi setup",
+      remedy: "start Pi agents from Cotal",
+    };
+  }
+  const message = candidate.unavailable
+    ? `${candidate.value} is unavailable, so its own setup did not run`
+    : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`;
+  return { message, remedy: setupHarnessRemedy(candidate) };
 }

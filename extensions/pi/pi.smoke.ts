@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, type PresenceCondition } from "@cotal-ai/core";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -23,6 +25,51 @@ const ok = (condition: unknown, message: string): void => {
   assert.ok(condition, message);
   checks++;
 };
+
+if (process.platform === "win32") {
+  const root = mkdtempSync(join(tmpdir(), "cotal-pi-managed-launch-"));
+  try {
+    const install = join(root, "agent", "install"), current = join(install, "current-version");
+    const shim = join(root, "agent", "bin", "pi.cmd");
+    mkdirSync(dirname(shim), { recursive: true });
+    writeFileSync(shim, "@exit /b 99\r\n");
+    for (const version of ["1.12.0", "1.12.1"]) {
+      const modules = join(install, "releases", version, "node_modules");
+      const pkg = join(modules, "@earendil-works", "pi-coding-agent");
+      mkdirSync(pkg, { recursive: true });
+      mkdirSync(join(modules, ".bin"));
+      writeFileSync(join(modules, ".bin", "pi.cmd"), "@exit /b 99\r\n");
+      writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version, bin: { pi: "cli.mjs" } }));
+      writeFileSync(join(pkg, "cli.mjs"), `console.log(JSON.stringify({version:${JSON.stringify(version)}, options: process.env.NODE_OPTIONS ?? null, install: process.env.PI_MANAGED_INSTALL_ROOT}));`);
+    }
+    writeFileSync(join(install, "managed-install.json"), JSON.stringify({ kind: "pi-managed-install", schemaVersion: 1, layout: "releases-v1", entrypoint: { type: "script", path: shim } }));
+    const opts = { space: "smoke", name: "pi-windows", events: false, resolvedBinaries: { pi: shim } };
+    for (const version of ["1.12.0", "1.12.1"]) {
+      writeFileSync(current, `${version}\r\n`);
+      let nodeSelected = false;
+      const launch = piConnector.buildLaunch({ ...opts, ...(version === "1.12.1" ? { reopenSession: "session-from-sleep", seatNode: () => { nodeSelected = true; return process.execPath; } } : {}) });
+      try {
+        ok(launch.command === process.execPath, "the managed Windows launch uses Cotal's Node");
+        const preload = pathToFileURL(realpathSync(join(import.meta.dirname, "dist", "spawn-discovery.js"))).href;
+        ok(Object.values(launch.env ?? {}).some(value => value.startsWith(`--import=${preload}`)), "the package CLI receives the discovery preload");
+        const result = spawnSync(launch.command, launch.args, { env: launch.env, encoding: "utf8", timeout: 5000 });
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), { version, options: null, install });
+        if (version === "1.12.1") ok(nodeSelected && launch.args.includes("session-from-sleep"), "reopen selects the host Node and the new Pi release while keeping the saved session");
+      } finally { for (const path of launch.artifacts ?? []) rmSync(path, { recursive: true, force: true }); }
+    }
+    const upper = piConnector.buildLaunch({ ...opts, resolvedBinaries: { pi: join(dirname(shim), "pi.CMD") } });
+    try { ok(upper.command === process.execPath && upper.args[0]?.endsWith("cli.mjs"), "Windows managed Pi accepts the pi.CMD spelling from PATHEXT"); }
+    finally { for (const path of upper.artifacts ?? []) rmSync(path, { recursive: true, force: true }); }
+
+    writeFileSync(current, "missing-release\r\n");
+    assert.throws(() => piConnector.buildLaunch(opts), /reinstall Pi with its official Windows installer/);
+    const npm = join(root, "npm", "pi.cmd");
+    const launch = piConnector.buildLaunch({ ...opts, resolvedBinaries: { pi: npm } });
+    try { ok(launch.command === npm && launch.args[0] === "--extension", "ordinary npm Pi keeps its launch path"); }
+    finally { for (const path of launch.artifacts ?? []) rmSync(path, { recursive: true, force: true }); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+} else console.log("  · skipped: managed Pi launcher lookup as pi.CMD (Windows only)");
 
 // Regression: this exact Cotal inbox line killed a real Pi seat on a live host.
 // JS sees 120 characters; the two check marks occupy two terminal cells each, so
