@@ -28,9 +28,10 @@
  *     takes bytes directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *  5. An upload the store took block by block (`ArtifactStoreSpace.uploads`) that this daemon does not hold, and
  *     that is not the one its digest's commit record names, loses its blocks once the passes have found it so for an
- *     hour: until its own serving ends, another daemon may still commit it. Without a commit record a stored
- *     reservation keeps them, because a commit may be between the two. A record the store can't vouch for keeps them too, until the
- *     digest itself is reclaimed.
+ *     hour under one unbroken hold of the lease ({@link UnheldUploads}). Another daemon commits only while it holds
+ *     the lease, so none has been able to since. Without a commit record a stored reservation keeps the blocks, for a
+ *     commit that was cut between the two. A record the store can't vouch for keeps them too, until the digest itself
+ *     is reclaimed.
  *
  * A refused value (`artifact-index-rows.ts`) on an attachment or a reservation keeps bytes, because the
  * row it stands in for may have held them. The sweep deletes only rows of the service's own, so it keeps
@@ -175,8 +176,23 @@ async function reclaim(deps: SweepDeps, report: SweepReport): Promise<void> {
   }
 }
 
-/** One sweep, every pass. `unheld` says since when the passes find each upload that this daemon does not hold. The
- *  caller keeps it from one pass to the next. Without it no upload is old enough to go. */
+/** Since when the passes find each upload that this daemon does not hold, for one unbroken hold of the lease. When the
+ *  lease was away, another daemon may have served and be committing one of them, so the time begins again. */
+export class UnheldUploads {
+  private incarnation: number | undefined;
+  private since = new Map<string, number>();
+
+  under(incarnation: number): Map<string, number> {
+    if (this.incarnation !== incarnation) {
+      this.incarnation = incarnation;
+      this.since = new Map();
+    }
+    return this.since;
+  }
+}
+
+/** One sweep, every pass. `unheld` is what {@link UnheldUploads} keeps from one pass to the next. Without it no upload
+ *  is old enough to go. */
 export async function sweepOnce(deps: SweepDeps, unheld = new Map<string, number>()): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
   const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0, uploadsRemoved: 0 };
@@ -285,7 +301,7 @@ export async function sweepOnce(deps: SweepDeps, unheld = new Map<string, number
     if (now - since < UNHELD_UPLOAD_MS) continue;
     await deps.locks.run(digest, async () => {
       if (holdsUpload(uploadId)) return;
-      // The reservation first: it goes only after the commit's record is there, so one of the two is seen.
+      // Nothing commits it any more, so the two reads can't miss a commit that is under way.
       const committing = await reserved(deps, digest), record = await uploads.record(digest);
       if (record === "unknown" || (record !== "absent" && record.uploadId === uploadId)) return;
       if (record === "absent" && committing) return;
@@ -306,32 +322,29 @@ export async function expireOldMarkers(deps: Pick<SweepDeps, "kv" | "fence" | "n
 }
 
 /** Run {@link sweepOnce} every `intervalMs` while `current()` names an installed set and a bound
- *  generation, one sweep at a time. A pass that fails part way is finished by the next one. After the first
- *  one over a set, and every `tidyMs` from then on, {@link expireOldMarkers} runs. Returns the
- *  function that stops it, with `settled()`: the pass running now (on whichever set it began with),
- *  finished. */
+ *  generation, one sweep at a time, with the ages of the uploads it found under that hold of the lease. A
+ *  pass that fails part way is finished by the next one. After the first one over a set, and every `tidyMs`
+ *  from then on, {@link expireOldMarkers} runs. Returns the function that stops it, with `settled()`: the
+ *  pass running now (on whichever set it began with), finished. */
 export function startSweeps(opts: {
   intervalMs: number;
   tidyMs?: number;
-  current: () => (Omit<SweepDeps, "emit" | "now"> & { emit: SweepDeps["emit"] }) | undefined;
+  current: () => (Omit<SweepDeps, "emit" | "now"> & { emit: SweepDeps["emit"]; unheld?: Map<string, number> }) | undefined;
   log: (line: string) => void;
 }): (() => void) & { settled: () => Promise<void> } {
   let pass: Promise<void> | undefined;
-  const unheld = new Map<string, number>();
   const tidied = new WeakMap<IndexSet, number>(), tidyMs = opts.tidyMs ?? ARTIFACT_INDEX_MARKER_TTL_MS;
   const timer = setInterval(() => {
     const deps = opts.current();
-    if (deps === undefined) unheld.clear();
     if (pass !== undefined || deps === undefined) return;
-    pass = sweepOnce(deps, unheld)
+    pass = sweepOnce(deps, deps.unheld)
       .then(async () => {
         const last = tidied.get(deps.kv), now = performance.now();
         if (last !== undefined && now - last < tidyMs) return;
         await expireOldMarkers(deps);
         tidied.set(deps.kv, now);
       })
-      // It may have stopped because another daemon serves now, so what was seen before counts no longer.
-      .catch((e: unknown) => { unheld.clear(); opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`); })
+      .catch((e: unknown) => opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`))
       .finally(() => { pass = undefined; });
   }, opts.intervalMs);
   timer.unref?.();

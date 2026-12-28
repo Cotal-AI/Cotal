@@ -45,7 +45,7 @@ import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject,
 import { attachmentIndexKey, attachmentKey, digestPrincipalFilter, principalDigestKey } from "../src/artifact-keys.js";
 import { type IndexRows } from "../src/artifact-index-rows.js";
 import { STREAM_WINDOW_BYTES } from "../src/artifact-staging.js";
-import { sweepOnce } from "../src/artifact-sweep.js";
+import { sweepOnce, UnheldUploads } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
 import { DaemonEndpointBinder, type ServeScope } from "../src/endpoint-bind.js";
@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 54;
+const EXPECTED_CELLS = 55;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -141,7 +141,7 @@ try {
     endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster: artifactsClusterArtifacts(), defs: () => [] }, log: () => {} });
   const live = (binder as unknown as { live: Set<number> }).live;
   let generation = 0;
-  const scope = (): ServeScope => { binder.leaseRegained(); live.add(++generation); return { generation, fence: binder.fence }; };
+  const scope = (): ServeScope => { binder.leaseRegained(); live.add(++generation); return { generation, incarnation: (binder as unknown as { incarnation: number }).incarnation, fence: binder.fence }; };
   let s = scope();
   const ctx = (c: Caller, args: Record<string, unknown>) => ({
     identity: {}, subject: { caller: c }, request: { args },
@@ -589,6 +589,25 @@ try {
     check("uploads of two agents that do not fit in memory together: the second goes to the store as it arrives, both open, and the next one is held again",
       inMemory.streamed === undefined && spilled.streamed !== undefined && together === 60_000 && opened.every(Boolean) && again && large.staging.heldBytes() === 0, { together, opened, again });
 
+    // The age of an upload that this daemon never held counts under one hold of the lease only.
+    const awayBytes = bytesOf(150_000, 80), awayDigest = sha(awayBytes), minutes = (n: number) => n * 60_000, ages = new UnheldUploads();
+    const blocksOfAnother = async () => {
+      const id = randomUUID().replaceAll("-", "");
+      for (let i = 0; i < 3; i++) await objects.uploads.putBlock(awayDigest, id, i, awayBytes.subarray(i * ARTIFACT_STORE_CHUNK_BYTES, (i + 1) * ARTIFACT_STORE_CHUNK_BYTES), () => {});
+      return id;
+    };
+    const passAt = async (at: number) => (await sweepLarge(minutes(at), ages.under(s.incarnation))).uploadsRemoved;
+    const onTheOther = await blocksOfAnother();
+    const seenFirst = await passAt(0);
+    await binder.quiesce("the lease goes to another daemon");
+    const whileAway = await passAt(30);
+    s = scope();
+    const backAgain = [await passAt(61), await passAt(100)], keptAway = await stored(awayDigest, onTheOther);
+    s = scope();
+    const oneHourOn = await passAt(122);
+    check("an upload of another daemon keeps its blocks until this one has held the lease for an hour without a break, also when it was seen before that; a new bind under the same hold does not start the hour again",
+      seenFirst === 0 && whileAway === 0 && backAgain.every((n) => n === 0) && keptAway === 3 && oneHourOn === 1 && (await stored(awayDigest, onTheOther)) === 0, { seenFirst, whileAway, backAgain, keptAway, oneHourOn });
+
     // A commit cut between its reservation and its record, by a daemon that is gone.
     const cutBytes = bytesOf(150_000, 64), cutDigest = sha(cutBytes), gone = randomUUID().replaceAll("-", "");
     for (let i = 0; i < 3; i++) await objects.uploads.putBlock(cutDigest, gone, i, cutBytes.subarray(i * ARTIFACT_STORE_CHUNK_BYTES, (i + 1) * ARTIFACT_STORE_CHUNK_BYTES), () => {});
@@ -716,11 +735,15 @@ try {
 
     let go = (): void => {};
     const going = new Promise<void>((r) => { go = r; });
-    objects.uploads.putBlock = async (digest, id, index, block, guard) => { if (index === 0) await going; return putBlock(digest, id, index, block, guard); };
+    let onItsWay = (): void => {};
+    const firstOnItsWay = new Promise<void>((r) => { onItsWay = r; });
+    objects.uploads.putBlock = async (digest, id, index, block, guard) => { if (index === 0) { onItsWay(); await going; } return putBlock(digest, id, index, block, guard); };
     const stale = bytesOf(250_000, 79), staleUpload = await beginLarge(dave, stale.byteLength, sha(stale)), before = s;
     const firstPiece = refusal(sendPiece(dave, staleUpload, stale, 0));
+    await firstOnItsWay;
     await binder.quiesce("the lease ends while block 0 is on its way");
-    const refusedAtOnce = await refusal(sendPiece(dave, staleUpload, stale, 1, before)), window = large.staging.own(staleUpload, dave)?.streamed?.waiting;
+    // Block 0 lands only after `go`, so an answer that waited for it would never come.
+    const refusedAtOnce = await Promise.race([refusal(sendPiece(dave, staleUpload, stale, 1, before)), new Promise<string>((r) => setTimeout(r, 5_000, "it waited for block 0"))]), window = large.staging.own(staleUpload, dave)?.streamed?.waiting;
     go();
     await firstPiece;
     objects.uploads.putBlock = putBlock;

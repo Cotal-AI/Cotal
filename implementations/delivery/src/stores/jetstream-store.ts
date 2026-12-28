@@ -289,7 +289,10 @@ export class ArtifactObjects implements ArtifactStoreSpace {
       const jsm = await this.sweeperManager(), stream = objectStoreStream(artifactBucket(this.space));
       const stored = async (filter: string) => Object.keys((await jsm.streams.info(stream, { subjects_filter: filter })).state.subjects ?? {});
       let last = -1;
-      for (const s of await stored(uploadChunkFilter(this.space, digest, uploadId, "*").slice(0, -1) + "0")) last = Math.max(last, Number(s.split(".").at(-2)));
+      for (const s of await stored(uploadChunkFilter(this.space, digest, uploadId, "*").slice(0, -1) + "0")) {
+        const group = Number(s.split(".").at(-2));
+        if (Number.isSafeInteger(group)) last = Math.max(last, group);
+      }
       // Groups whose first chunk never landed can follow that one. Fewer blocks than a group has are on their way at
       // once, so each group before the last one holds some, and the first empty one ends the upload.
       while ((await stored(uploadChunkFilter(this.space, digest, uploadId, last + 1))).length > 0) last++;
