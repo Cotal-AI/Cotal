@@ -1,0 +1,2 @@
+# Take-away-only managed grant edits.
+smoke:managed-pure-cut

@@ -149,6 +149,7 @@ export {
   findActorUnified,
   grantActor,
   grantManagedActor,
+  narrowManagedActor,
   narrowAttestedManagedChild,
   restoreAttestedManagedChannels,
   StoredGrantChanged,
@@ -168,6 +169,7 @@ export {
   type ActorRow,
 } from "./ledger.js";
 export type { AttestedGrantRestriction } from "./managed-attested-restriction.js";
+export { unsupportedEventReads } from "./managed-event-reads.js";
 export {
   snapshotManagedGrantSubtree,
   commitManagedGrantSubtreeRevoke,
