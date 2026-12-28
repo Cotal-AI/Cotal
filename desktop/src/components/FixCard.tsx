@@ -1,4 +1,4 @@
-import { cardOnHome, findings, stopsAgents, type PlanButton } from "../fixes-model";
+import { cardOnHome, findings, folderStep, stopsAgents, type PlanButton } from "../fixes-model";
 import type { HomeSurface } from "../home-surface";
 import { useStore } from "../lib/react";
 import { useApp } from "../lib/use-app";
@@ -9,6 +9,8 @@ import { Ask } from "./Ask";
 
 export function FixQuestion({ fix, space }: { fix: Fix; space?: string }) {
   const app = useApp();
+  const folder = fix.askingFolder ? folderStep(fix.plan) : undefined;
+  if (folder?.change) return <Ask lead={folder.change} confirm="Remove write access" harmless onConfirm={() => void app.fixes.chooseFolder(fix)} onCancel={() => app.fixes.dismiss()} />;
   if (!fix.asking || !fix.question || !fix.button) return null;
   return <Ask parts={fix.question} confirm={fix.button.confirm ?? fix.button.label} harmless={!stopsAgents(fix.plan)} onConfirm={() => void app.fixes.choose(space, fix)} onCancel={() => app.fixes.dismiss(space)} />;
 }
@@ -34,6 +36,7 @@ export function FixCard({ trouble }: { trouble?: boolean }) {
   const buttons = [...fix.button ? [fix.button] : [], ...fix.others].filter(({ act, provider }) => act !== "sign-in" || !above || !sameProvider(provider ?? COTAL_CLOUD_IDP, above));
   const press = ({ act, provider }: PlanButton) => {
     if (act === "apply") void app.fixes.choose("", fix);
+    else if (act === "folder") void app.fixes.chooseFolder(fix);
     else if (act === "sign-in") app.signIn(provider);
     else if (act === "update") { app.open("settings"); void app.updates.check(); }
     else if (act === "reinstall") void app.updates.openInstaller();

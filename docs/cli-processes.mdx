@@ -967,7 +967,7 @@ needs it, and asking changes nothing. It shows what was found and one button tha
 **Use this app**, **Start background service** or **Register again**. Where agents stop or file access changes, the button
 asks first and lists them. Its bridge requests are `repair-plan` and `repair-apply {digest, consent}`, and
 `repair-apply` sends `repair-progress {line}` events while it runs.
-On Linux, **Fix folder permissions** can remove unsafe group or other write access from one folder you own when it blocks agent app startup. Cotal shows which folder and who loses access, asks first, and tells you how to restore the old permissions. Other folder problems still need to be fixed outside the app.
+On Linux, **Fix folder permissions** can remove unsafe group or other write access from one folder you own when it blocks agent app startup. This button is separate from other repairs. Cotal shows which folder and who loses access, asks first, and tells you how to restore the old permissions. Other folder problems still need to be fixed outside the app.
 The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
 result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
 installation's owner is identified only as `app` or `cli`.

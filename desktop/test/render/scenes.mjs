@@ -31,6 +31,11 @@ const LINK_REFUSED = "Codex agents can't run on this computer yet. Windows doesn
 const installed = [apps[0], ...none.slice(1)];
 
 const working = { status: { state: "ready", pid: 4242, startedAt: "2026-12-25T08:00:00.000Z", account: account([connected]), managers: [host("acme")], agents, agentTerminal: true }, spaces: catalog, apps };
+const folderFound = "People in the group staff can change files in /home/ada/.config. That isn't a Cotal folder.";
+const folderBesideService = { ...working, platform: "linux", replies: { "repair-plan": { digest: "a".repeat(64), steps: [
+  { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is stopped." },
+  { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: folderFound, change: `${folderFound} Remove their write access?` },
+] } } };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
 /** An account that needed a sign-in before that, with the words the service has for it. */
@@ -219,6 +224,8 @@ export const scenes = [
   { name: "update-result-unreadable", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { unreadable: true } } }, expect: waitForText("read the update result") },
   { name: "older-service", native: { ...working, status: { ...working.status, version: "0.229.0" } }, act: settings, expect: waitForText("still runs Cotal 0.229.0") },
   { name: "linux-settings", native: { ...working, platform: "linux" }, act: settings },
+  { name: "folder-repair-beside-service", native: folderBesideService, act: settings, expect: waitForText("Fix folder permissions"), waits: true },
+  { name: "folder-question-beside-service", native: folderBesideService, act: steps(settings, press("button", "Fix folder permissions")), expect: waitForText("Remove their write access?"), waits: true },
 ];
 
 /** The scenes to draw: all of them, or the ones named in CASES. */

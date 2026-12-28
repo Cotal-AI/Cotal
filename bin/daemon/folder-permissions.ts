@@ -104,8 +104,8 @@ export async function desktopFolderPermissions(req: FolderRequest, signal: Abort
       const step = { step: STEP, outcome: "fix", consent: CONSENT, found, change: `${found} Remove their write access?` };
       if (!apply) {
         const digest = issued?.key === checked.key ? issued.digest : hash([checked.key, randomBytes(32).toString("hex")]);
-        if (digest !== issued?.digest) writeSecretFileAtomic(file, JSON.stringify({ digest, key: checked.key, until: Date.now() + REVIEW_MS }));
-        return { digest, steps: [step] };
+        writeSecretFileAtomic(file, JSON.stringify({ digest, key: checked.key, until: Date.now() + REVIEW_MS }));
+        return { digest, steps: [step] } as const;
       }
       if (checked.key !== issued!.key) throw stale();
       return finishFolder(checked, file, step);
@@ -138,7 +138,7 @@ function finishFolder(checked: NonNullable<ReturnType<typeof checkedFolder>>, re
       if (!sameFolderChain(fresh)) throw new Error();
       return { steps: [{ ...step, changed }], repaired: true };
     } catch {
-      return { steps: [{ ...step, failed: "Cotal couldn't confirm the folder's permissions. Check again." }], repaired: false, remaining: [] };
+      return { steps: [{ ...step, changed, failed: "Cotal couldn't confirm the folder's permissions. Check again." }], repaired: false };
     }
   } finally { fresh.close(); }
 }

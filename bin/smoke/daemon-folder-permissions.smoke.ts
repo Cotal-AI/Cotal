@@ -36,6 +36,7 @@ try {
   const stopMarker = join(home, ".cotal", "daemon", "service-stopped-by-you");
   dir(join(home, ".cotal", "daemon"));
   writeFileSync(stopMarker, "stopped\n", { mode: 0o600 });
+  chownSync(config, process.geteuid!(), process.getegid!());
   chmodSync(config, 0o2777);
   check("the ordinary protection refusal and chmod remain in place", (() => {
     try { protectedResolvedDirectory(config, "the connector config folder"); return false; }
@@ -44,28 +45,34 @@ try {
   const review = plan();
   assert.ok(folder(review), `expected a folder review on filesystem type ${statfsSync(home).type.toString(16)}`);
   const stored = readFileSync(join(runtime, "cotal-folder-permissions.json"), "utf8");
-  check("the local review stores the digest and identity hash without the path", !stored.includes(home) && JSON.parse(stored).digest === review.digest);
+  check("the local review stores the digest and identity hash without the path", !stored.includes(home) && JSON.parse(stored).digest === folder(review).digest);
   check("the stopped-service bridge checks one real folder without chmod", mode(config) === 0o2777 && folder(review).found.includes(config));
   const refusedByRepair = "this computer changed since it was checked; nothing was changed";
   const unissued = apply("a".repeat(64));
   check("the ordinary repair rejects an unissued digest while the service is stopped", unissued.error?.native?.code === "PLAN_CHANGED" && unissued.error.message === refusedByRepair && mode(config) === 0o2777);
   const file = join(runtime, "cotal-folder-permissions.json");
+  check("ordinary findings and their digest remain beside the folder review", review.digest !== folder(review).digest && review.steps.some((step: { step: string }) => step.step === "service-owner"));
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(stored), until: Date.now() + 30_000 }));
+  const renewed = plan();
+  check("checking again renews the expiry without changing the reviewed digest", folder(renewed).digest === folder(review).digest && JSON.parse(readFileSync(file, "utf8")).until > Date.now() + 500_000);
   writeFileSync(file, JSON.stringify({ ...JSON.parse(stored), until: Date.now() - 1 }));
-  const expired = apply(review.digest);
+  const expired = apply(folder(review).digest);
   check("the ordinary repair rejects an expired digest without writing", expired.error?.native?.code === "PLAN_CHANGED" && expired.error.message === refusedByRepair && mode(config) === 0o2777);
   const current = plan();
-  const declined = apply(current.digest, []);
+  const declined = apply(folder(current).digest, []);
   check("missing consent is refused before chmod", declined.error?.native?.code === "CONSENT_REQUIRED" && mode(config) === 0o2777);
-  const injected = raw({ op: "repair-apply", digest: review.digest, consent: ["fix-file-access"], path: home, mode: 0o777 });
+  const injected = raw({ op: "repair-apply", digest: folder(review).digest, consent: ["fix-file-access"], path: home, mode: 0o777 });
   check("the bridge refuses a caller's path and mode", injected.error?.code === "BAD_REQUEST" && mode(config) === 0o2777);
-  const scoped = raw({ op: "repair-apply", digest: current.digest, consent: ["fix-file-access"], space: "fixture" });
+  const scoped = raw({ op: "repair-apply", digest: folder(current).digest, consent: ["fix-file-access"], space: "fixture" });
   check("scoped repair cannot consume the review", scoped.error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o2777);
-  const success = apply(current.digest);
-  check("only group and other write are cleared, preserving setgid", success.result?.repaired === true && mode(config) === 0o2755 && mode(child) === 0o700);
+  const effectiveGroup = join(root, "effective-group.cjs");
+  writeFileSync(effectiveGroup, "process.getgroups = () => [];\n");
+  const success = raw({ op: "repair-apply", digest: folder(current).digest, consent: ["fix-file-access"] }, { NODE_OPTIONS: `--require=${effectiveGroup}` });
+  check("only group and other write are cleared, preserving setgid", success.result?.repaired === false && Array.isArray(success.result?.remaining) && mode(config) === 0o2755 && mode(child) === 0o700);
   check("the local result gives the previous mode and the original guard now passes", success.result?.steps?.[0]?.changed?.includes("chmod 2777") === true
     && protectedResolvedDirectory(config) === config);
   check("settings and the person's stop stay byte for byte", readFileSync(settings, "utf8") === '{"fixture":true}\n' && readFileSync(stopMarker, "utf8") === "stopped\n");
-  check("the same approval cannot be replayed", apply(current.digest).error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o2755);
+  check("the same approval cannot be replayed", apply(folder(current).digest).error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o2755);
 
   chmodSync(parent, 0o757);
   const ancestor = plan();
@@ -76,13 +83,13 @@ try {
   const replace = plan();
   renameSync(config, `${config}-old`);
   symlinkSync(`${config}-old`, config);
-  check("replacement with a link does not chmod either object", apply(replace.digest).error?.native?.code === "PLAN_CHANGED" && mode(`${config}-old`) === 0o777 && !folder(plan()));
+  check("replacement with a link does not chmod either object", apply(folder(replace).digest).error?.native?.code === "PLAN_CHANGED" && mode(`${config}-old`) === 0o777 && !folder(plan()));
   rmSync(config); renameSync(`${config}-old`, config);
   const oldParent = `${parent}-old`;
   const parentReview = plan();
   renameSync(parent, oldParent);
   symlinkSync(oldParent, parent);
-  check("an ancestor link cannot authorize the original inode", apply(parentReview.digest).error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o777);
+  check("an ancestor link cannot authorize the original inode", apply(folder(parentReview).digest).error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o777);
   rmSync(parent); renameSync(oldParent, parent);
   check("confined app offers no action", !folder(plan({ SNAP: "/snap/cotal" })) && mode(config) === 0o777);
   chmodSync(config, 0o757);
@@ -99,7 +106,7 @@ fs.openSync = (...args) => { const fd = open(...args); if (args[0] === ${JSON.st
 require('node:module').syncBuiltinESMExports();\n`);
     const bridge = spawn(process.execPath, [cli, "daemon", "desktop"], { env: { ...env, NODE_OPTIONS: `--require=${hook}` }, stdio: ["pipe", "ignore", "inherit"], timeout: 15_000 });
     const closed = once(bridge, "close");
-    bridge.stdin.end(`${JSON.stringify({ op: "repair-apply", digest: privateGroup.digest, consent: ["fix-file-access"] })}\n`);
+    bridge.stdin.end(`${JSON.stringify({ op: "repair-apply", digest: folder(privateGroup).digest, consent: ["fix-file-access"] })}\n`);
     try {
       const { existsSync } = await import("node:fs");
       for (const deadline = Date.now() + 10_000; !existsSync(marker);) {
@@ -137,9 +144,9 @@ fs.fchmodSync = (fd, mode) => {
   }
 };
 require('node:module').syncBuiltinESMExports();\n`);
-  const changedAgain = raw({ op: "repair-apply", digest: recheck.digest, consent: ["fix-file-access"] }, { NODE_OPTIONS: `--require=${preload}` });
+  const changedAgain = raw({ op: "repair-apply", digest: folder(recheck).digest, consent: ["fix-file-access"] }, { NODE_OPTIONS: `--require=${preload}` });
   check("a concurrent permission change asks to check again, without another write", mode(config) === 0o757 &&
-    changedAgain.result?.steps?.[0]?.failed?.endsWith("Check again.") && readFileSync(writes, "utf8") === "write\n");
-  check("a check-again result still consumes the approval", apply(recheck.digest).error?.native?.code === "PLAN_CHANGED");
+    changedAgain.result?.remaining === undefined && changedAgain.result?.repaired === false && changedAgain.result?.steps?.[0]?.changed?.includes("chmod 0777") && readFileSync(writes, "utf8") === "write\n");
+  check("a check-again result still consumes the approval", apply(folder(recheck).digest).error?.native?.code === "PLAN_CHANGED");
 } finally { rmSync(root, { recursive: true, force: true }); }
 finish();

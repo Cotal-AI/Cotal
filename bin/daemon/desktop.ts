@@ -1028,10 +1028,18 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<bool
 
 async function desktopRepair(req: Extract<DesktopRequest, { op: "repair-plan" | "repair-apply" }>, opts: DesktopBridgeOptions,
   { paths, home }: ReturnType<DesktopBridgeOptions["resolveTarget"]>, emit: (frame: unknown) => void, signal: AbortSignal) {
-  const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
-  if (folder) return folder;
   const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
-  return req.op === "repair-plan" ? planRepair(repair) : applyRepair({ ...repair, digest: req.digest, consent: req.consent });
+  if (req.op === "repair-plan") {
+    const plan = await planRepair(repair);
+    const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
+    return folder && "digest" in folder ? { ...plan, steps: [...plan.steps, { ...folder.steps[0], digest: folder.digest }] } : plan;
+  }
+  const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
+  if (!folder || !("repaired" in folder)) return applyRepair({ ...repair, digest: req.digest, consent: req.consent });
+  if (!folder.repaired) return folder;
+  const current = await planRepair(repair).catch(() => undefined);
+  const remaining = current?.steps.filter(step => step.outcome !== "ok");
+  return { ...folder, repaired: remaining?.length === 0, ...(remaining ? { remaining } : {}) };
 }
 
 async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOptions, emit: (frame: unknown) => void, signal: AbortSignal): Promise<void> {

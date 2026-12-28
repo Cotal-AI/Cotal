@@ -517,7 +517,7 @@ export function directoryWriteRepair(path: string, descriptors: ReadonlyMap<stri
   const fd = descriptors.get(gap.path)!;
   if (!gap.owned || gap.reason.includes(PROOF_UNAVAILABLE) || !["o-w", "g-w", "go-w"].includes(gap.fix) || systemAcl({ fd }) !== "") return;
   const { gid, mode } = fstatSync(fd);
-  if (mode & 0o5000 || ((mode & 0o2000) && !process.getgroups?.().includes(gid))) return;
+  if (mode & 0o5000 || ((mode & 0o2000) && gid !== process.getegid?.() && !process.getgroups?.().includes(gid))) return;
   if (gap.fix !== "g-w") return { path: gap.path, remove: gap.fix === "go-w" ? 0o022 : 0o002 };
   const row = systemAccounts.group(gid);
   groupMembers(row, gid); // Require exactly one entry that names the checked gid.

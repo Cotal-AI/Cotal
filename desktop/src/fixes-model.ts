@@ -7,7 +7,7 @@ import type { Part } from "./question.js";
 
 const CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration", "fix-file-access"] as const;
 type Consent = (typeof CONSENTS)[number];
-export interface PlanStep { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; /** The old registration is gone, and this didn't finish after it. */ afterRemoval?: "start" | "disconnect"; detail?: string; consent?: Consent; access?: AccessTarget; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; keepsAgents?: true; resumesMove?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
+export interface PlanStep { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; digest?: string; change?: string; changed?: string; failed?: string; failureReason?: string; /** The old registration is gone, and this didn't finish after it. */ afterRemoval?: "start" | "disconnect"; detail?: string; consent?: Consent; access?: AccessTarget; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; keepsAgents?: true; resumesMove?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
 export interface Plan { digest: string; steps: PlanStep[] }
 export type Handover = { target: string; until: number };
 
@@ -19,7 +19,7 @@ export function readPlan(value: Record<string, unknown>, platform?: string): Pla
 
 const isText = (value: unknown): boolean => typeof value === "string", isYes = (value: unknown): boolean => value === true, among = (...known: string[]) => (value: unknown): boolean => known.includes(value as string);
 /** What the window reads of a step, and what each of it looks like. What is left out is fine. */
-const FIELDS: { readonly [K in Exclude<keyof PlanStep, "step" | "outcome" | "found" | "access">]-?: (value: unknown) => boolean } = {
+const FIELDS: { readonly [K in Exclude<keyof PlanStep, "step" | "outcome" | "found" | "access" | "digest">]-?: (value: unknown) => boolean } = {
   change: isText, changed: isText, failed: isText, failureReason: isText, detail: isText, space: isText,
   afterRemoval: among("start", "disconnect"), consent: among(...CONSENTS), action: among("update", "reinstall", "move"),
   spaces: value => Array.isArray(value) && value.every(isText),
@@ -37,7 +37,7 @@ export function readSteps(value: readonly unknown[], platform?: string): PlanSte
   return value.map(raw => {
     if (!readable(raw)) throw new Error("The background service returned an unsupported check.");
     if (raw.step === "folder-permissions") {
-      if (platform !== "linux" || raw.outcome !== "fix" || raw.consent !== "fix-file-access" || raw.access !== undefined || !raw.change)
+      if (platform !== "linux" || raw.outcome !== "fix" || raw.consent !== "fix-file-access" || raw.access !== undefined || !raw.change || typeof raw.digest !== "string" || !/^[0-9a-f]{64}$/.test(raw.digest))
         throw new Error("The background service returned an unsupported folder permissions step.");
       return raw;
     }
@@ -55,7 +55,8 @@ const CLOSED_FILE = "Cotal can’t open an item it needs to finish cleaning up a
 export const planRequest = (space?: string, handover?: Handover): Request => ({ op: "repair-plan", ...(space ? { space } : {}), ...(handover ? { handover } : {}) });
 export const applyRequest = (plan: Plan, space?: string, handover?: Handover): Request => ({ op: "repair-apply", digest: plan.digest, consent: consents(plan), ...(space ? { space } : {}), ...(handover ? { handover } : {}) });
 
-const fixes = (plan: Plan) => plan.steps.filter(step => step.outcome === "fix");
+export const folderStep = (plan: Plan): PlanStep | undefined => plan.steps.find(step => step.step === "folder-permissions");
+const fixes = (plan: Plan) => plan.steps.filter(step => step.outcome === "fix" && step.step !== "folder-permissions");
 export const consents = (plan: Plan): Consent[] => [...new Set(fixes(plan).flatMap(step => step.consent ? [step.consent] : []))];
 
 type Name = (space: string) => string;
@@ -73,7 +74,10 @@ export function findings(steps: readonly PlanStep[], name = asIs): string[] {
 }
 
 /** Something else changes the service now, so nothing could be checked. The check says what it waits for, and nothing is wrong yet. */
-export function waitsFor({ steps }: Plan): string | undefined { return steps.length === 1 && steps[0]!.outcome === "unchecked" ? steps[0]!.found : undefined; }
+export function waitsFor({ steps }: Plan): string | undefined {
+  const checks = steps.filter(step => step.step !== "folder-permissions");
+  return checks.length === 1 && checks[0]!.outcome === "unchecked" ? checks[0]!.found : undefined;
+}
 
 /** Whether Home says all of this in its place already, each with a button of its own: a space's row, the sign-in, the connectors and a
  *  service that doesn't run at the top, the row of an older service. Another copy of Cotal that runs a service which works is the person's
@@ -84,10 +88,10 @@ const saidOnHome = ({ steps }: Plan, { working, connectors }: { working: boolean
 
 /** Whether what was found has its card on Home, or the page says it already. A question that is open always has it. */
 export const cardOnHome = (found: { readonly plan: Plan; readonly asking: boolean; readonly waits?: true }, at: { working: boolean; connectors: boolean }): boolean =>
-  found.asking || !(found.waits ? at.working : saidOnHome(found.plan, at));
+  found.asking || !(found.waits ? at.working && !folderStep(found.plan) : saidOnHome(found.plan, at));
 
 /** `doing` is what the row says while the change runs, and `confirm` is what the question's own button says where it is another word. */
-export interface PlanButton { label: string; doing: string; act: "apply" | "sign-in" | "update" | "reinstall" | "move"; confirm?: string; provider?: string }
+export interface PlanButton { label: string; doing: string; act: "folder" | "apply" | "sign-in" | "update" | "reinstall" | "move"; confirm?: string; provider?: string }
 
 /** What one change is called. */
 function called(step: PlanStep): { label: string; doing: string; confirm?: string } {
@@ -130,11 +134,13 @@ function accountsToSignIn(plan: Plan): string[] {
  *  more than one kind. What only the person can do has one for each account and each way out. */
 export function planButtons(plan: Plan): PlanButton[] {
   const [first, ...others] = fixes(plan).map(called), accounts = accountsToSignIn(plan);
+  const folder = folderStep(plan);
   const ways = new Set(plan.steps.flatMap(step => step.outcome === "cannot" && step.action ? [step.action] : []));
   return [
     ...first ? [others.every(other => other.label === first.label) ? { act: "apply" as const, ...first } : { act: "apply" as const, label: "Review changes", doing: "Making the changes…", confirm: "Make these changes" }] : [],
     ...accounts.map(provider => ({ act: "sign-in" as const, label: accounts.length > 1 ? `Sign in to ${hostOf(provider)}` : "Sign in", doing: "", provider })),
     ...[...ways].map(act => ({ act, label: OTHERWISE[act], doing: "" })),
+    ...(folder ? [{ act: "folder" as const, ...called(folder) }] : []),
   ];
 }
 export const planButton = (plan: Plan): PlanButton | undefined => planButtons(plan)[0];
@@ -159,7 +165,7 @@ export function planQuestion(plan: Plan, { name = asIs, pressed }: { name?: Name
   const items = changes.map(step => changeOf(step, name));
   if (changes.length > 1) parts.push({ text: `This makes ${changes.length} changes:`, items });
   else if (pressed !== undefined && pressed !== called(changes[0]!).label) parts.push({ text: "Cotal checked again, and this is what it would do now:", items });
-  else if (saysMore(changes[0]!) || changes[0]!.step === "folder-permissions") parts.push({ text: items[0]! });
+  else if (saysMore(changes[0]!)) parts.push({ text: items[0]! });
   if (takeover) {
     const copy = takeover.owner?.kind === "app" ? "another copy of the Cotal app" : "a command-line install of Cotal", agents = takeover.agents ?? [];
     const stop = takeover.agentsUnknown ? `Cotal could not list the agents it runs, so any it runs stop and don't start again by themselves.${agents.length ? " These are known to stop:" : ""}`
