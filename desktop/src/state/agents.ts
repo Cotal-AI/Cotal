@@ -42,7 +42,9 @@ export class Agents {
     const stays = (space: string) => !leaving.has(space), agents = phase === "ready" ? read.agents.filter(agent => stays(agent.space)) : [], listed = new Set(agents.map(agentKey)), { all } = this.app.operations.get();
     const before = [...this.known].filter(([space]) => stays(space) && (phase !== "ready" || !read.available || read.unreadable.includes(space))).flatMap(([, list]) => list), kept = new Map([...this.acted].filter(([key]) => all[key] && !listed.has(key)));
     for (const agent of before) kept.set(agentKey(agent), agent);
-    return { ...read, agents, unreadable: read.unreadable.filter(stays), starting: read.starting.filter(stays), kept: [...kept.values()] };
+    const liveNames = new Set(agents.filter(agent => agent.state === "running" && !read.unreadable.includes(agent.space)).map(spaceAndName));
+    const supersededFailure = (agent: LocalAgent) => all[agentKey(agent)]?.state === "failed" && liveNames.has(spaceAndName(agent));
+    return { ...read, agents: agents.filter(agent => agent.state !== "exited" || !supersededFailure(agent)), unreadable: read.unreadable.filter(stays), starting: read.starting.filter(stays), kept: [...kept.values()].filter(agent => !supersededFailure(agent)) };
   }
 
   /** Whether the service's own list has the agent running, or nothing where the list of its space can't be read. */
@@ -89,3 +91,5 @@ export class Agents {
     });
   }
 }
+
+const spaceAndName = ({ space, name }: LocalAgent): string => JSON.stringify([space, name]);

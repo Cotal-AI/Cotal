@@ -1,8 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failureOf } from "../src/failures.ts";
+import { agentKey } from "../src/state/agents.ts";
 import { ROW_COPY, sidebarWord, surfaceOf } from "../src/surface-copy.ts";
-import { account, CLOUD, connected, host, listed, nothingSetUp, programRemoved, refused, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, connected, host, listed, nothingSetUp, programRemoved, refused, seats, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
+
+test("Home hides a failed action only when a readable list has a running same-space successor", async context => {
+  const it = await started(context, working({ agents: [seats("acme", agent("writer"))] }));
+  const original = it.app.agents.inventory()!.agents[0]!;
+  const successor = agent("writer", { lifecycleUid: "writer-new" });
+  it.replies["agent-terminal"] = refused("OPERATION_FAILED", { message: "The terminal did not open." });
+  await it.app.agents.terminal(original);
+  assert.equal(it.state(agentKey(original)), "failed");
+  for (const [label, rows, expected] of [
+    ["readable with same-space successor", [seats("acme", successor)], ["writer-new"]],
+    ["readable with explicitly ended predecessor", [seats("acme", agent("writer", { state: "exited" }), successor)], ["writer-new"]],
+    ["readable without successor", [seats("acme")], ["uid-writer"]],
+    ["same name in another space", [seats("acme"), seats("other", successor)], ["writer-new", "uid-writer"]],
+    ["unreadable", [{ space: "acme", state: "unreadable" }], ["uid-writer"]],
+  ] as const) {
+    it.status = working({ agents: rows });
+    await it.app.service.read();
+    const { agents, kept } = it.app.agents.inventory()!;
+    assert.deepEqual([...agents, ...kept].map(row => row.lifecycleUid), expected, label);
+  }
+});
 
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const row = (space: string, lastRefusal: string, observed = "not-requested") => connected(space, { observed, lastRefusal });
