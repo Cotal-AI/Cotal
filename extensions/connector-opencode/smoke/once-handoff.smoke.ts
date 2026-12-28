@@ -355,8 +355,12 @@ try {
   offer("Una", onceRow("g14", "refused by the provider"));
   await until(() => stateOf(uid, "g14") === "confirmed");
   await busy1();
-  await fire({ type: "session.error", properties: { sessionID: SID, error: { name: "ProviderAuthError", data: { message: "made-up-words" } } } });
-  await idle1();
+  // OpenCode sends these one after the other and waits for none.
+  await Promise.all([
+    fire({ type: "session.error", properties: { sessionID: SID, error: { name: "ProviderAuthError", data: { message: "made-up-words" } } } }),
+    fire({ type: "session.status", properties: { sessionID: SID, status: { type: "idle" } } }),
+    idle1(),
+  ]);
   await until(() => yieldsOf("g14") > 0);
   check("1.x: a turn the provider refused yields its task blocked, with the reason and none of the provider's words",
     yielded("g14") === "blocked: The model provider refused the sign-in." && yielded("g9") === "done", yields);
