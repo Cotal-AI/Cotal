@@ -310,7 +310,11 @@ export class SeatLaunch {
       managedStaticInstanceReads: (...args) => this.managedStaticInstanceReads(...args),
       defaultCapabilities: (...args) => this.defaultCapabilities(...args),
       runFileCapability: (...args) => this.runFileCapability(...args),
-      teamCapabilities: (...args) => this.teamCapabilities(...args),
+      teamCapabilities: async (agent, owner) => {
+        const { capabilities, lost } = await this.teamCapabilities(agent, owner);
+        if (lost !== undefined) console.error(`! ${agent.name}: ${lost}`);
+        return capabilities;
+      },
     }, state);
   }
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }

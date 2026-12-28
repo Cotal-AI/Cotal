@@ -115,7 +115,7 @@ export interface SeatStartLaunch {
   managedStaticInstanceReads: (...args: Parameters<SeatLaunch["managedStaticInstanceReads"]>) => ReturnType<SeatLaunch["managedStaticInstanceReads"]>;
   defaultCapabilities: (...args: Parameters<SeatLaunch["defaultCapabilities"]>) => ReturnType<SeatLaunch["defaultCapabilities"]>;
   runFileCapability: (...args: Parameters<SeatLaunch["runFileCapability"]>) => ReturnType<SeatLaunch["runFileCapability"]>;
-  teamCapabilities: (...args: Parameters<SeatLaunch["teamCapabilities"]>) => ReturnType<SeatLaunch["teamCapabilities"]>;
+  teamCapabilities: (...args: Parameters<SeatLaunch["teamCapabilities"]>) => Promise<string[] | undefined>;
 }
 
 /** The agent-start path: admission, grant, launch, readiness and the rollback of a failed start. */
@@ -1476,11 +1476,7 @@ export class SeatStart {
   ): Promise<string[] | undefined> {
     // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
     if (opts.files === false) return (capabilities ?? []).filter((c) => !mayFetchArtifacts([c]));
-    if (opts.resolved) {
-      const team = await this.launch.teamCapabilities(opts.resolved, opts.owner);
-      if (team.lost !== undefined) console.error(`! ${opts.resolved.name}: ${team.lost}`);
-      return team.capabilities;
-    }
+    if (opts.resolved) return await this.launch.teamCapabilities(opts.resolved, opts.owner);
     if (def === undefined || !takesStarterFiles(def)) return capabilities;
     const [asked, bound, , channelMode] = starter;
     const files = run === undefined ? await this.launch.defaultCapabilities(...starter)
