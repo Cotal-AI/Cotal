@@ -300,8 +300,13 @@ await cell("W10: a row that was not checked says so and is not shown as fine", (
     assert.equal(row.outcome, "unchecked", name);
     assert.doesNotMatch(row.found, /^Checked/, name);
   }
-  const older = planFrom({ status: status({ version: "2.5.0" }), statusUnknown: false, service: { kind: "this" } }, VERSION).steps.find(item => item.step === "service-running")!;
+  const older = planFrom({ status: status({ version: "2.3.0" }), statusUnknown: false, service: { kind: "this" } }, VERSION).steps.find(item => item.step === "service-running")!;
   assert.equal(older.found, "The background service runs a different version than this app.");
+  assert.equal(older.outcome, "fix");
+  const newer = step({ status: status({ version: "999.0.0" }), statusUnknown: false, service: { kind: "this" } }, "service-running");
+  assert.equal(newer.outcome, "ok");
+  assert.equal(newer.change, undefined);
+  assert.equal(step({ status: status({ version: "nightly-7" }), statusUnknown: false, service: { kind: "this" } }, "service-running").outcome, "fix");
 });
 
 await cell("W7: every step that changes the service runs inside the admission gate; the agent-apps pickup takes it itself", async () => {
