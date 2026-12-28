@@ -234,6 +234,15 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
 }
 {
   let asked = 0;
+  const { claude, held } = inboxRig(["x".repeat(60_000), "small"], () => asked++ ? "a run turn that comes while the messages are chosen" : undefined);
+  await flush();
+  const first = { sent: claude.users().map((t) => t.slice(0, 60)), held: held.length };
+  for (let turns = 0; turns < 3; turns++) { claude.replay(); claude.result(); await flush(); }
+  check("a run turn that comes while a large message is chosen goes first, and the message after it",
+    first.sent.join() === "a run turn that comes while the messages are chosen" && first.held === 0 && held.map((keys) => keys.join()).join(" ") === "dm-1 dm-2", { first, held });
+}
+{
+  let asked = 0;
   const { claude, held } = inboxRig(["x".repeat(60_000)], () => asked++ ? undefined : "a run turn that ends while the messages are chosen");
   await flush();
   check("a large message that waited for a run turn goes when that turn is gone", held.join() === "dm-1" && claude.users().length === 1, { held, asked });

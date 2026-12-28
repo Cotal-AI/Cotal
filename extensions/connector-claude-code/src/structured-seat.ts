@@ -367,14 +367,16 @@ export class StructuredSeat implements CommandDispatcher {
       }
       return fitting;
     });
-    const messages = formatInjection(items) ?? "";
-    // Read once nothing is waited for any more: a run turn can end or pass its deadline during the wait above.
-    const turns = messages.length > INBOX_MAX_CHARS ? undefined : this.agent.peekPendingTurns();
+    // Read once nothing is waited for any more: a run turn can come, end or pass its deadline during the wait above.
+    const turns = this.agent.peekPendingTurns();
+    // One that came goes first here too. The large message stays queued and is chosen again.
+    const shown = turns && (formatInjection(items)?.length ?? 0) > INBOX_MAX_CHARS ? [] : items;
+    const messages = formatInjection(shown) ?? "";
     const hint = this.pullHint ? "A Cotal mention is waiting. Read it with cotal_inbox." : "";
     const text = [turns?.text, messages, hint].filter(Boolean).join("\n\n");
     // What a large message waited for can be gone by now. Nothing else would ask for it again.
     if (!text || this.turnState || this.dead) return behind;
-    const keys = items.map((item) => item.recvKey);
+    const keys = shown.map((item) => item.recvKey);
     if (!this.agent.holdInFlight(keys)) return false;
     // A once task is handed over at most once, so its permit is taken right before the send.
     if (turns && !this.agent.claimTurns(turns.goalIds)) { this.agent.releaseInFlight(keys); return false; }
