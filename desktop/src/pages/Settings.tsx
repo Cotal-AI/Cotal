@@ -152,14 +152,14 @@ function AppUpdates() {
     <Group title="Updates">
       <Row name="Updates" title={<span id="settings-update-summary" role="status" data-update-state={state}>{summary}</span>} operation={operation} said={state === "downloading"}
         actions={!asking && <>
-          {action && <Button id="restart-update" size="sm" onClick={() => app.updateStep(action.step)}>{action.label}</Button>}
-          {fallback && <Button size="sm" variant="outline" onClick={() => app.updateStep(fallback.step)}>{fallback.label}</Button>}
+          {action && <Button key={action.intent ?? action.step} id="restart-update" size="sm" onClick={() => app.updateStep(action.step)}>{action.label}</Button>}
+          {fallback && <Button key={fallback.step} size="sm" variant="outline" onClick={() => app.updateStep(fallback.step)}>{fallback.label}</Button>}
           {check && <Button id="check-updates" size="sm" variant="outline" onClick={() => void app.updates.check()}>{check}</Button>}
         </>}
         below={asking ? <RestartQuestion /> : detail && quiet ? <Details id="update-result-text">{detail}</Details> : undefined}>
         {before && <span className="block">{before}</span>}<span id="settings-last-check">{lastCheck || "Not checked yet"}</span>
       </Row>
-      {older && !progress && <Row name="Background service" title={older.text} actions={older.action && !changing && <Button size="sm" variant="outline" onClick={() => app.updateStep(older.action!.step)}>{older.action.label}</Button>} />}
+      {older && !progress && <Row name="Background service" title={older.text} actions={older.action && !changing && <Button key={older.action.step} size="sm" variant="outline" onClick={() => app.updateStep(older.action!.step)}>{older.action.label}</Button>} />}
       <Row name="Automatic updates" title={policy.label} operation={saving}
         actions={policy.lost ? <Button id="update-preference-on" size="sm" variant="outline" onClick={() => void app.updates.setPolicy(true)}>Turn on automatic updates</Button>
           : policy.known && <Switch id="update-preference" label={policy.label} on={policy.on} onChange={on => void app.updates.setPolicy(on)} />}>

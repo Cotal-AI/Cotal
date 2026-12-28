@@ -12,11 +12,13 @@ import { Icon, Spinner } from "./Icon";
 /** A titled list of rows. */
 export function Group({ title, label, id, action, note, children }: { title?: string; /** Its name where no title is drawn. */ label?: string; id?: string; action?: ReactNode; note?: ReactNode; children?: ReactNode }) {
   const heading = useId();
+  const ref = useRef<HTMLElement>(null), titleRef = useRef<HTMLHeadingElement>(null);
+  useKeptFocus(ref, titleRef, true);
   return (
-    <section aria-labelledby={title ? heading : undefined} aria-label={label} id={id} className="mt-7">
+    <section ref={ref} tabIndex={title ? undefined : -1} aria-labelledby={title ? heading : undefined} aria-label={label} id={id} className="mt-7">
       {(title || action) && (
         <div className="mb-2 flex min-h-7 items-center justify-between gap-3">
-          {title && <h2 id={heading} tabIndex={-1} className="font-semibold">{title}</h2>}
+          {title && <h2 ref={titleRef} id={heading} tabIndex={-1} className="font-semibold">{title}</h2>}
           {action}
         </div>
       )}

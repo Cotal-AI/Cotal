@@ -1,5 +1,5 @@
 /** What the window says about the app's own updates, and the one thing the person can do next. No window needed. */
-import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, stoppedPartwayRecovery, updateStillClosing, updateStoppedPartway, type AppUpdate, type AppUpdateReceipt } from "./app-update";
+import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, stoppedPartwayRecovery, updateNeedsDownload, updateStillClosing, updateStoppedPartway, type AppUpdate, type AppUpdateReceipt } from "./app-update";
 import type { Failure } from "./failures";
 import type { Facts } from "./state/context";
 import { anotherVersion, type ServiceState } from "./state/service";
@@ -7,7 +7,7 @@ import type { UpdatesState } from "./state/updates";
 import { lastChecked, newerVersion, newestKnown, releaseUpdateRow, serviceInstall, serviceUpdates, serviceUpdateSummary, type UpdateStatus } from "./updates";
 
 export type UpdateStep = "update" | "reinstall" | "resolve" | "installer" | "release" | "move" | "open" | "restart-service" | "start-service" | "take-over" | "connectors" | "finish-setup" | "result" | "check";
-export interface UpdateButton { readonly step: UpdateStep; readonly label: string }
+export interface UpdateButton { readonly step: UpdateStep; readonly label: string; readonly intent?: "download" | "restart" }
 
 export interface UpdateView {
   readonly summary: string;
@@ -89,7 +89,8 @@ function installButton(app: AppUpdate, receipt: AppUpdateReceipt | undefined, li
   if (!["available", "ready", "failed", "download-failed"].includes(app.phase)) return undefined;
   const label = app.phase === "download-failed" ? "Retry download" : updateStillClosing(receipt) || app.phase === "failed" ? "Try again"
     : updateStoppedPartway(receipt) ? "Install again" : app.phase === "ready" ? "Restart to update" : "Download update";
-  return { step: "update", label };
+  const intent = updateNeedsDownload(app, receipt) ? "download" : "restart";
+  return { step: "update", label, intent };
 }
 
 function policyView({ updates, facts }: UpdateInput, managed: boolean, known: UpdateStatus | undefined): UpdateView["policy"] {

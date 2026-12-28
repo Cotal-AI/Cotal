@@ -1,4 +1,4 @@
-import { appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, hasReadableEmptyInventory, linuxRequestMessage, linuxResolveAction, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, updateStillClosing, updateStoppedPartway, withServiceRecord, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "../app-update";
+import { appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, hasReadableEmptyInventory, linuxRequestMessage, linuxResolveAction, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, updateNeedsDownload, updateStoppedPartway, withServiceRecord, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "../app-update";
 import type { Handover } from "../fixes-model";
 import type { Handle, Operation } from "../lib/operations";
 import { pause } from "../lib/pause";
@@ -400,7 +400,7 @@ export class Updates extends Store<UpdatesState> {
     const { app, receipt } = this.get();
     if (!app?.version || app.moveRequired) return Promise.resolve();
     if (this.linux) return app.phase === "available" ? this.installLinux() : Promise.resolve();
-    if (app.phase === "download-failed" || app.phase === "available" && !updateStillClosing(receipt) && !updateStoppedPartway(receipt)) return this.download(app.version);
+    if (updateNeedsDownload(app, receipt)) return this.download(app.version);
     return this.restart();
   }
 
