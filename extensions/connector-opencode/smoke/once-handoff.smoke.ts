@@ -80,6 +80,10 @@ const yieldsOf = (goalId: string) => yields.filter((y) => y.goalId === goalId).l
 /** What the turn that ended reported for the task. */
 const yielded = (goalId: string) => yields.filter((y) => y.goalId === goalId).map((y) => [y.status, y.note].filter(Boolean).join(": ")).join();
 const reportsOf = (goalId: string) => reports.filter((r) => r.goalId === goalId).length;
+const blockedByProvider = (goalId: string) => {
+  const answers = yields.filter((y) => y.goalId === goalId);
+  return answers.length === 1 && answers[0]?.status === "blocked" && typeof answers[0].note === "string" && answers[0].note.length > 0 && reportsOf(goalId) === 0;
+};
 
 const registry = () => (globalThis as Record<symbol, { handoffs: Map<string, { state: string }>; exit?: () => void }>)[Symbol.for("cotal.once-handoff")];
 const stateOf = (uid: string, goalId: string) => registry()?.handoffs.get(`${uid}:${goalId}`)?.state ?? "pending";
@@ -341,7 +345,22 @@ try {
   await landed(uid, "g8");
   check("1.x: an end before the send, or another session's end, does not seal the task", stateOf(uid, "g8") === "confirmed" && reportsOf("g8") === 0, { state: stateOf(uid, "g8"), reports });
   await laterTurn1();
-  check("1.x: ...and its own turn's end yields it", yieldsOf("g8") === 1, yields);
+  check("1.x: its own successful turn yields done", yieldsOf("g8") === 1 && yields.find((y) => y.goalId === "g8")?.status === "done", yields);
+
+  for (const [goalId, idleFirst] of [["g-provider-error", false], ["g-provider-idle-first", true]] as const) {
+    offer("Una", onceRow(goalId, "hit the provider concurrency limit"));
+    await until(() => stateOf(uid, goalId) === "confirmed");
+    await busy1();
+    const working = agents.get("Una")?.status === "working";
+    const idleStatus = () => fire({ type: "session.status", properties: { sessionID: SID, status: { type: "idle" } } });
+    if (idleFirst) await idleStatus();
+    await fire({ type: "session.error", properties: { sessionID: SID, error: { name: "APIError", data: { statusCode: 429, message: "credential concurrency limit reached" } } } });
+    await idleStatus();
+    await idle1();
+    await until(() => yieldsOf(goalId) > 0);
+    check(`1.x: a confirmed provider failure yields blocked once (idle status ${idleFirst ? "first" : "last"})`,
+      working && stateOf(uid, goalId) === "confirmed" && blockedByProvider(goalId), { working, handoff: stateOf(uid, goalId), yields: yields.filter((y) => y.goalId === goalId) });
+  }
 
   open1 = holdAnswer();
   offer("Una", onceRow("g9", "answered with no end"));
@@ -482,10 +501,16 @@ try {
     exec2("session.execution.started");
     deliver();
     await landed(uid2, g);
-    exec2(`session.execution.${end}`);
+    await until(() => agents.get("Duo")?.status === "working");
+    const working = agents.get("Duo")?.status === "working";
+    if (end === "failed") {
+      ctx.feed({ type: "session.execution.failed", data: { sessionID: SID2, error: { type: "provider.rate-limit", status: 429, message: "credential concurrency limit reached" } }, durable: { aggregateID: SID2, seq: ++seq } });
+    } else exec2(`session.execution.${end}`);
     await sleep(300);
     check(`2.x: a delivery before its own turn ends ${end} confirms the task, which that turn settles once, never sealed`,
       stateOf(uid2, g) === "confirmed" && reportsOf(g) === 0 && yieldsOf(g) === 1, { state: stateOf(uid2, g), reports, yields });
+    if (end === "failed") check("2.x: a confirmed provider failure yields blocked once", working && blockedByProvider(g), { working, yields: yields.filter((y) => y.goalId === g) });
+    if (end === "succeeded") check("2.x: its own successful turn yields done", yields.find((y) => y.goalId === g)?.status === "done", yields);
   }
 
   check("2.x: a failed turn yields its task blocked with the reason, and any other end yields it done",
