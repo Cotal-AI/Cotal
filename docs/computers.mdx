@@ -101,6 +101,7 @@ For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
 
 - Closing the Desktop window hides it in the menu bar or system tray. **Quit app (computer stays connected)** exits the app but leaves the background service running.
 - A sleeping computer can't answer launch requests. After it wakes or the network returns, Cotal reconnects on its own when the space is reachable again.
+- When the Manager on that computer is connected again, its agents try again right away. Their sessions, and a turn that is under way, go on as before.
 - **Stop background service** is different from quitting the app. It stops the service and the agents it runs, and turns off its automatic start until you start it again. It works even when Cotal can't read which agents are running.
 - The folder picker browses the agent's computer, not the one with your browser open.
 - **Installed** in **Agent apps** doesn't confirm an app is signed in or has a model configured.

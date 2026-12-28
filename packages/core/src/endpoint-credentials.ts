@@ -67,6 +67,40 @@ export class EndpointCredentials {
   private static readonly BEARER_QUICK_RETRY_CAP_MS = 10_000;
   private static readonly BEARER_QUICK_RETRY_WINDOW_MS = 300_000;
   private static readonly MISSING_SPAWNER_RETRY_MS = 240_000;
+  private unansweredRenewal?: () => void;
+
+  /** A managed-seat hint may advance one sleep without overriding a credential refusal. */
+  retryAfterManagerRecovery(retryNow: () => void): boolean {
+    if (!this.canRetryAfterManagerRecovery()) return false;
+    if (this.identity.userMode && this.cred.bearerRenewalFailures > 0) return this.retryUnansweredRenewalNow();
+    if (!this.lifecycle.reestablishing || !this.parts.reconnection.claimRetryHint()) return false;
+    retryNow();
+    return true;
+  }
+
+  private canRetryAfterManagerRecovery(): boolean {
+    const bearer = this.cred.currentBearer, now = Date.now();
+    try {
+      if (this.identity.userMode) {
+        if (this.cred.bearerRenewalRefusal) return false;
+        if (this.cred.bearerRenewalFailures > 0) return true;
+        return !!bearer && bearerExpiryMs(bearer) > now && bearerRenewalDeadlineMs(bearer, this.cred.bearerAdoptedAtMs) > now;
+      }
+      const creds = this.cred.currentCreds;
+      if (creds === undefined) return !this.identity.credsSource;
+      const { exp } = credsClaims(creds);
+      return typeof exp !== "number" || (exp * 1000 > now && credsRenewalDelayMs(creds) > 0);
+    } catch {
+      return false; // A malformed cached credential cannot justify an advisory retry.
+    }
+  }
+
+  private retryUnansweredRenewalNow(): boolean {
+    const retry = this.unansweredRenewal;
+    if (!retry || (this.conn.nc && !this.conn.nc.isClosed()) || !this.parts.reconnection.claimRetryHint(true)) return false;
+    retry();
+    return true;
+  }
 
   /** Fetch a fresh bearer from the source, pin its principal to ours, arm the next renewal. On a
    *  fetch/principal failure: THROWS when `initial` (start() must fail loud before first connect);
@@ -74,6 +108,7 @@ export class EndpointCredentials {
    *  the live connection keeps working until its current JWT expiry, so a dead auth service is
    *  loud without instantly dropping the mesh, and without a line per attempt. */
   async refreshBearer(initial = false): Promise<void> {
+    this.unansweredRenewal = undefined;
     try {
       const bearer = await this.identity.bearerSource!();
       const claims = decodeBearerPrincipal(bearer);
@@ -144,9 +179,16 @@ export class EndpointCredentials {
       const slow = EndpointCredentials.MISSING_SPAWNER_RETRY_MS;
       const delay = this.missingSpawner ? Math.max(named, jitteredBackoffMs(0, slow, slow)) : this.bearerRetryDelay(named);
       this.cred.bearerRenewalFailures++;
-      const timer = setTimeout(() => void this.renewBearerOnTimer(), delay);
+      const retry = () => {
+        this.unansweredRenewal = undefined;
+        clearTimeout(timer);
+        if (!this.lifecycle.stopped) void this.renewBearerOnTimer();
+      };
+      const timer = setTimeout(retry, delay);
       timer.unref?.();
-      this.armBearerTimer(() => clearTimeout(timer));
+      this.armBearerTimer(() => { clearTimeout(timer); this.unansweredRenewal = undefined; });
+      if (!this.lifecycle.stopped && named === 0 && !this.missingSpawner && (e as { exchangeUnanswered?: unknown })?.exchangeUnanswered === true)
+        this.unansweredRenewal = retry;
     }
   }
 
