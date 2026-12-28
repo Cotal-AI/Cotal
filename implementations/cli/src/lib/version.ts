@@ -96,6 +96,16 @@ export const partialVersionInventory = {
   outcome: "partial", code: "OPERATION_PARTIAL", diagnostic: "the installed extensions could not be listed",
 } as const;
 
+const LINUX_APP = "/usr/lib/Cotal";
+
+/** Which copy answered, on a Linux computer that has the Cotal app: the app itself, or the npm copy beside it. It is said on the error stream and only to a
+ *  terminal, so what a script reads from `cotal --version` is the same as before. */
+export function answeringCopy(root = cliPackageRoot(), appRoot = LINUX_APP, platform: string = process.platform): string | undefined {
+  if (platform !== "linux") return undefined;
+  if (existsSync(join(root, "desktop-runtime.json"))) return "Runs from the Cotal app.";
+  return existsSync(join(appRoot, "runtime", "desktop-runtime.json")) ? "Runs from another copy of Cotal, not the Cotal app." : undefined;
+}
+
 /** Print the same metadata for the version command and the standalone flags. */
 export function printVersion(exts?: ExtensionVersion[]): void {
   const { current, versions, unreadable, unreadableSelection, followUp, reconciliation: pending } = readVersionState(exts);
@@ -108,6 +118,8 @@ export function printVersion(exts?: ExtensionVersion[]): void {
     for (const e of versions) lines.push(`  ${e.label.padEnd(pad)}  ${e.version}`);
   }
   console.log(lines.join("\n"));
+  const copy = process.stderr.isTTY === true ? answeringCopy() : undefined;
+  if (copy !== undefined) stderrLine("  ", copy, c.dim);
   if (unreadable !== undefined && !unreadableSelection) {
     stderrLine("✗ ", unreadable, c.red);
     if (followUp) stderrLine("  ", followUp, c.dim);

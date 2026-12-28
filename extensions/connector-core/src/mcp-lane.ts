@@ -89,6 +89,8 @@ export function proves(evidence: McpEvidence, persistence: McpPersistence): bool
 export interface McpLaneOptions {
   /** Whether the computer's user allows MCP servers from Cloud for this launch. Absent: off. */
   readonly consent?: () => McpConsent;
+  /** Whether the computer's user has switched them off since the launch. Absent: they have not. */
+  readonly denied?: () => boolean;
   readonly now?: () => number;
   readonly warn?: (message: string) => void;
 }
@@ -97,6 +99,7 @@ export class McpLane {
   private readonly salt = randomBytes(32);
   private readonly records = new Map<string, McpRecord>();
   private readonly consent: () => McpConsent;
+  private readonly denied: () => boolean;
   private readonly now: () => number;
   private dispatcher: McpDispatcher | undefined;
   private sealed: () => boolean = () => false;
@@ -108,6 +111,7 @@ export class McpLane {
 
   constructor(private readonly rows: McpRowView, private readonly opts: McpLaneOptions = {}) {
     this.consent = opts.consent ?? (() => "off");
+    this.denied = opts.denied ?? (() => false);
     this.now = opts.now ?? (() => performance.now());
   }
 
@@ -152,9 +156,14 @@ export class McpLane {
     return { runtime: this.runtime ?? { id: "unbound", startedAt: 0 }, key, state: r.state, ...(r.evidence ? { evidence: r.evidence } : {}) };
   }
 
+  /** Whether a server may be added or enabled now. */
+  private mayAdd(): boolean {
+    return this.consent() === "allowed" && !this.denied();
+  }
+
   /** The cells as offered now, with the consent and a stuck or sleep lock applied, and their revision. */
   private view(): { consent: McpConsent; templates: McpTemplate[]; changes: McpChangeCell[]; revision: string } {
-    const consent = this.consent();
+    const consent = this.mayAdd() ? "allowed" : "off";
     const cells = this.dispatcher!.cells();
     const lock = (a: McpAvailability, runs: boolean): McpAvailability =>
       this.stuck ? { locked: STUCK } : runs && consent !== "allowed" ? { locked: MCP_CONSENT_OFF } : a === "enabled" && this.asleep() ? { locked: SLEEPING } : a;
@@ -266,7 +275,9 @@ export class McpLane {
     let stuck = arm();
     const fence = (o?: { runs?: boolean }): void => {
       if (abandoned) throw new McpRefused("busy");
-      if ((RUN_OPS.has(input.op) || o?.runs === true) && this.consent() !== "allowed") throw new McpRefused("consent");
+      // A removal that restarts the servers beside it goes by the launch alone: they were allowed there,
+      // and a later deny must not stand in the way of removing one.
+      if (RUN_OPS.has(input.op) ? !this.mayAdd() : o?.runs === true && this.consent() !== "allowed") throw new McpRefused("consent");
       if (this.attached === 0 || this.asleep()) throw new McpRefused("stopping");
       if (this.remaining(budget) < NATIVE_REPLY_RESERVE_MS) throw new McpRefused("busy");
       if (!written) {

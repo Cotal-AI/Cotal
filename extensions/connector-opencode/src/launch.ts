@@ -31,7 +31,7 @@ import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV
 import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
-import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
+import { MODEL_REFUSALS, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { requirePrivateSeat } from './shared-store.js';
@@ -47,9 +47,11 @@ import { sessionStatePathFromEnv, sessionWasQuiesced } from "./session-continuat
  *  (`<bindir>/node_modules/opencode-ai/bin/opencode.exe`) isn't itself on PATH — resolve and spawn
  *  it directly, so there's no `cmd.exe` wrapper to orphan the server on kill. */
 function resolveOpencodeBin(): string {
-  const override = process.env.COTAL_OPENCODE_BIN?.trim() || process.env.COTAL_OPENCODE_RESOLVED_BIN?.trim();
-  if (process.platform !== "win32") return located(override || "opencode");
-  if (override) return override;
+  const pinned = process.env.COTAL_OPENCODE_BIN?.trim(), found = process.env.COTAL_OPENCODE_RESOLVED_BIN?.trim();
+  if (process.platform !== "win32") return located(pinned || found || "opencode");
+  if (pinned) return pinned;
+  // A bare name is no file: Windows would look for it in the project folder first, so only a path ends the search here.
+  if (found && /[\\/]/.test(found)) return found;
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     for (const exe of [join(dir, "opencode.exe"), join(dir, "node_modules", "opencode-ai", "bin", "opencode.exe")]) {
@@ -332,7 +334,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   });
   if (process.platform === "win32") writeFileSync(pidFile, String(serve.pid));
   serve.on("exit", () => rmSync(pidFile, { force: true }));
-  // A graceful stop can arrive anywhere in the two-minute boot below,
+  // A graceful stop can arrive anywhere in the boot below,
   // so its teardown is installed with the serve. The exit handlers below end this process.
   let tui: ChildProcess | undefined;
   let stopping = false;
@@ -350,9 +352,10 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // until the handshake; after it, nothing of it is kept or shown, in headless mode too. No line of it
   // is repeated in a startup error: the native process writes both pipes, so any line could be its.
   let sessionId: string | undefined;
+  let refusedModel: ((model: string) => string) | undefined;
   let attached = false;
   let onSession: ((id: string) => void) | undefined;
-  const scanner = (): ((d: Buffer) => void) => {
+  const scanner = (stderr = false): ((d: Buffer) => void) => {
     const decoder = new StringDecoder("utf8");
     let partial = "";
     return (d) => {
@@ -361,6 +364,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       const lines = (partial + decoder.write(d)).split("\n");
       partial = lines.pop() ?? "";
       for (const line of lines) {
+        if (stderr) refusedModel ??= MODEL_REFUSALS.get(line.trimEnd());
         const session = /\[cotal-session\] (\S+)/.exec(line);
         if (session) {
           sessionId = session[1];
@@ -371,7 +375,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     };
   };
   serve.stdout?.on("data", scanner());
-  serve.stderr?.on("data", scanner());
+  serve.stderr?.on("data", scanner(true));
   // Set once the boot has failed, so the serve's own clean exit on our SIGTERM cannot turn that
   // failure into exit 0: this handler runs before the abort's own `process.exit(1)` (#3878). A serve
   // that ends on its own before the handshake is a failed launch too, even when it exits 0.
@@ -400,6 +404,11 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       });
       return;
     }
+    const model = process.env.COTAL_MODEL?.trim();
+    if (line === 1 && refusedModel && model && !stopping) {
+      bootOutput(`${refusedModel(model)}\n`);
+      process.exit(1);
+    }
     if (!bootFailed && !stopping) bootOutput(
       `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${code ?? signal}); boot log: ${bootLog}. ` +
         "Read the boot log for the server's output.\n",
@@ -415,11 +424,37 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // the loop on it forever (undici queues later requests behind it on the pooled connection).
   const auth = `Basic ${Buffer.from(`${USERNAME}:${SECRET}`).toString("base64")}`;
   const pokePath = line === 2 ? "/api/config" : "/session";
-  const bootDeadline = Date.now() + OPENCODE_BOOT_TIMEOUT_MS;
-  void (async () => {
-    while (Date.now() < bootDeadline && !sessionId && !bootFailed && !stopping) {
+  const bootTimeoutMs = opencodeBootTimeoutMs(line);
+  const startedAt = Date.now();
+  const bootDeadline = startedAt + bootTimeoutMs;
+  const normalDeadline = startedAt + opencodeBootTimeoutMs(2);
+  let healthyAt = 0;
+  const healthFreshMs = 10_000;
+  const probing = new AbortController();
+  const active = () => !sessionId && !bootFailed && !stopping && !probing.signal.aborted;
+  if (line === 1) void (async () => {
+    while (active()) {
       try {
-        await fetch(`${url}${pokePath}`, { headers: { authorization: auth }, signal: AbortSignal.timeout(1500) });
+        const reply = await fetch(`${url}/global/health`, {
+          headers: { authorization: auth }, redirect: "error",
+          signal: AbortSignal.any([probing.signal, AbortSignal.timeout(1500)]),
+        });
+        if (reply.ok) healthyAt = Date.now();
+        await reply.body?.cancel();
+      } catch { /* No recent health reply means no extension to the boot window. */ }
+      if (active()) await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  })();
+  if (line === 1) setTimeout(() => {
+    if (!sessionId && !bootFailed && !stopping) bootOutput(`${OPENCODE_SLOW_START_NOTICE}\n`);
+  }, 30_000).unref();
+  void (async () => {
+    while (Date.now() < bootDeadline && active()) {
+      try {
+        const reply = await fetch(`${url}${pokePath}`, {
+          headers: { authorization: auth }, signal: AbortSignal.any([probing.signal, AbortSignal.timeout(1500)]),
+        });
+        await reply.body?.cancel();
       } catch {
         /* not up yet (or a hung early request, aborted) — retry on a fresh connection */
       }
@@ -430,13 +465,22 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // Wait for the agent's session, then attach a foreground TUI to it.
   const id = await new Promise<string | undefined>((resolve) => {
     if (sessionId) return resolve(sessionId);
-    const timer = setTimeout(() => resolve(sessionId), Math.max(0, bootDeadline - Date.now()));
+    let timer: ReturnType<typeof setTimeout>;
+    const check = () => {
+      const now = Date.now();
+      const deadline = line === 1 && now >= normalDeadline ? Math.min(bootDeadline, Math.max(normalDeadline, healthyAt + healthFreshMs)) : normalDeadline;
+      const remaining = deadline - now;
+      if (remaining <= 0) { resolve(sessionId); return; }
+      timer = setTimeout(check, remaining);
+    };
+    check();
     onSession = (id) => { clearTimeout(timer); resolve(id); };
   });
+  probing.abort();
   if (!id) {
     bootFailed = true;
     bootOutput(
-      `[cotal-connector] OpenCode session not ready after ${OPENCODE_BOOT_TIMEOUT_MS / 1000}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
+      `[cotal-connector] OpenCode session not ready after ${Math.round((Date.now() - startedAt) / 1000)}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
     );
     await terminate(serve);
     return; // close drains both output pipes and exits with the recorded boot failure

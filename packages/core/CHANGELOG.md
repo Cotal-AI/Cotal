@@ -1,5 +1,29 @@
 # @cotal-ai/core
 
+## 0.244.0
+
+### Minor Changes
+
+- 7e9e256: Starting an agent in this terminal on another person's event channel now says when it gets only the activity.
+  A Manager still refuses starts that name another person's event channel.
+
+### Patch Changes
+
+- a497b36: On Windows, Pi agents that you start from the app, the dashboard or with `cotal spawn --detach` work when Pi was installed with its official installer, and Cotal can list that Pi's models and commands. Setup explains that they need no connection of your personal Pi chats, which is not supported on Windows yet.
+
+## 0.243.1
+
+### Patch Changes
+
+- f317653: A page that imports `@cotal-ai/core/browser-control` bundles again with a tool that refuses Node modules, such as esbuild. Since 0.241.0 that entry also pulled in the Node transport.
+
+## 0.243.0
+
+### Patch Changes
+
+- 19a1a48: The host prepares a remote Manager's transfer store before issuing its transfer login.
+- ffbe916: Starting an agent over a slow line to the broker no longer ends with a timeout while the agent comes up. `cotal spawn` and `cotal_spawn` now start their wait again when the start reports its registration and when it reports its launch. Before, every start failed this way at about 0.8 seconds of round trip.
+
 ## 0.242.0
 
 ### Minor Changes

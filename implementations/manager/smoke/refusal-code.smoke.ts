@@ -224,6 +224,18 @@ try {
       } finally { hostState.config.remoteAuthority = host; }
     });
 
+    await cell("files: false names a list to the host, which would fill in its own defaults for a missing one", async () => {
+      const seen: (string[] | undefined)[] = [], host = hostState.config.remoteAuthority;
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { capabilities?: string[] } }) => {
+        seen.push(request.target.capabilities);
+        throw new EpEnvelopeError("permission-denied", "refused by the stand-in host", undefined, "not-executed");
+      } };
+      try {
+        for (const files of [undefined, false]) await manager.startAgent({ name: freshEnrollmentPersona(), agent: "refusal-code", events: false, ...(files === false ? { files } : {}) });
+        assert.deepEqual(seen, [undefined, []]);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
+
     await cell("control: the channels that a helper takes from its starter hold the name in the same way", async () => {
       const name = freshEnrollmentPersona(), seen: string[] = [];
       const host = hostState.config.remoteAuthority, answers = [new Error("no answer"), new EpEnvelopeError("permission-denied", "allowSubscribe [b] beyond [a]", undefined, "not-executed")];

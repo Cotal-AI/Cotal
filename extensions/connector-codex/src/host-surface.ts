@@ -14,6 +14,8 @@ export interface CodexHandoffState {
     readonly boundaryGen: number;
     readonly errorRetryMs: number;
     readonly failedTurns: Array<[string, number]>;
+    /** Absent from a worker that did not keep it. */
+    readonly given?: string[];
   };
   readonly events: {
     readonly eventsThread: string | undefined;

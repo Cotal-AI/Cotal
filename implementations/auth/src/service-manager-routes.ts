@@ -488,7 +488,14 @@ export async function handleManagerServiceAuthority(req: IncomingMessage, res: S
     return send(res, 200, await dispatchManagerAuthorityRequest(ctx, owner, { request: body.request }));
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
-    const kind = (body.request as { kind?: unknown } | null)?.kind;
+    const request = body.request as { kind?: unknown; operation?: unknown } | null;
+    const kind = request?.kind;
+    if (request?.kind === "manager-service-authority" && request.operation === "transferReader" && e instanceof EpEnvelopeError) {
+      if (e.code === "unavailable") return send(res, 503, { error: reason, code: e.code, outcome: "not-executed" });
+      if (e.code === "failed-precondition" && e.outcome === "not-executed")
+        return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, 409,
+          { error: reason, code: e.code, outcome: e.outcome });
+    }
     if (e instanceof EpEnvelopeError && e.code === "unavailable") {
       if (kind === "manager-run-attempt") return send(res, 503, { error: reason });
       if (kind === "manager-retained-agent-validation")

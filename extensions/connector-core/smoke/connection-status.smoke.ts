@@ -76,15 +76,24 @@
  *
  * Run: pnpm smoke:connection-status
  */
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { mock } from "node:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { Part } from "@cotal-ai/core";
+import { memorySubjectFrontier } from "@cotal-ai/smoke-kit";
 import { MeshAgent, AUTOMATIC_QUEUE_STALL_MS, type InboxItem } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { registerCotalTools } from "../src/tools.js";
 import { DOCS_VERSION } from "../src/docs.js";
-import type { AguiEmitter } from "../src/agui-emitter.js";
+import { parseAguiFrame, runFinished, runStarted, textMessageContent, textMessageEnd, textMessageStart, type AguiEvent } from "../src/agui.js";
+import { AguiEmitter, AguiEmitterHalted } from "../src/agui-emitter.js";
 import { AguiEmitterHolder } from "../src/agui-holder.js";
+import { JsonlFileSource } from "../src/durable-source.js";
+import { EventWal } from "../src/event-wal.js";
 
 let pass = 0;
 let fail = 0;
@@ -240,6 +249,136 @@ check(
   await channel.close();
 }
 
+async function checkRecordOutage(): Promise<void> {
+  type Record = "start" | "first" | "second" | "ignored";
+  const root = mkdtempSync(join(tmpdir(), "event-record-outage-"));
+  const path = join(root, "transcript.jsonl");
+  const walPath = join(root, "wal.json");
+  const privateText = "synthetic private conversation text";
+  const source = new JsonlFileSource<Record>(path);
+  writeFileSync(path, "");
+  const delays: number[] = [];
+  const errors: string[] = [];
+  const published: AguiEvent[] = [];
+  let seq = 0;
+  const endpoint = {
+    principal: { owner: "local", actor: "status" }, actorIsEphemeral: false, maxPayload: 16_384,
+    assertExpectationSemantics: async () => {},
+    encodedSize: (value: unknown) => Buffer.byteLength(JSON.stringify(value)),
+    multicastExpecting: async ({ parts }: { parts: Part[] }) => {
+      published.push(...parts.flatMap((part) => parseAguiFrame(part).events));
+      return { ack: { seq: ++seq, duplicate: false } };
+    },
+  };
+  const threadId = "record-outage";
+  const walOptions = { space: "connection-status", threadId, principal: "local.status", subjectMayExist: false };
+  const subjectFrontier = memorySubjectFrontier();
+  let starts = 0;
+  let failAt: Record | undefined = "first";
+  let failWithStart = false;
+  const holder = new AguiEmitterHolder<Record>(async () => {
+    // The failed batch is rebuilt with a new run ID on each attempt, as in Claude Code.
+    const runId = `run-${++starts}`;
+    const messageId = `${privateText}-${runId}`;
+    const run = { threadId, runId, timestamp: 1 };
+    const message = { messageId, timestamp: 1 };
+    const map = (row: Record) => {
+      if (row === "ignored") return null;
+      const content = textMessageContent({ ...message, delta: row });
+      const events = row === "start" ? [runStarted(run), textMessageStart(message)]
+        : row === failAt ? [failWithStart ? runStarted(run) : runFinished(run)]
+        : row === "second" ? [content, textMessageEnd(message), runFinished(run)] : [content];
+      return { runId, events };
+    };
+    const wal = await EventWal.open(walPath, walOptions);
+    return AguiEmitter.start({ endpoint, source, wal, subjectFrontier, map });
+  }, {
+    sourceEnd: () => source.end(),
+    retryMs: 80_000,
+    onError: (error, delay) => { errors.push(error.message); delays.push(delay ?? -1); },
+  });
+  const append = (...records: Record[]) => appendFileSync(path, records.map((row) => JSON.stringify(row) + "\n").join(""));
+  const retry = async () => {
+    mock.timers.tick(delays.at(-1) ?? 0);
+    await holder.settled();
+  };
+  const issueOf = (state: Awaited<ReturnType<typeof status>>) => state.eventChannelIssue as { since: string; reason: string } | undefined;
+  agent.eventHolder = holder;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    holder.flush(path);
+    await holder.settled();
+    const before = (await EventWal.open(walPath, walOptions)).frontier.sourceCursor;
+    append("start", "first");
+    const failedAfter = Date.now();
+    holder.flush(path);
+    await holder.settled();
+    const failedBy = Date.now();
+    const down = await status();
+    const issue = issueOf(down);
+    const since = Date.parse(issue?.since ?? "");
+    check("a refused event record is visible while the mesh stays ready",
+      down.state === "ready" && since >= failedAfter && since <= failedBy && !!issue?.reason, down);
+    check("the event issue describes the refusal without copying message text from its diagnostic",
+      errors[0]?.includes(privateText) && !!issue?.reason && !JSON.stringify(down).includes(privateText), { issue, errors });
+
+    await retry();
+    // The failing record is the last event unit, so this ignored line advances that unit's commit cursor.
+    append("ignored");
+    await retry();
+    await retry();
+    check("retries of the same record grow to the five-minute ceiling, even with new transcript lines",
+      delays.join(",") === "80000,160000,300000,300000", { delays, errors });
+    const unchanged = await EventWal.open(walPath, walOptions);
+    check("the refused batch publishes nothing and leaves the durable cursor in place",
+      published.length === 0 && unchanged.pending === null && unchanged.frontier.sourceCursor === before && before !== undefined);
+
+    failWithStart = true;
+    await retry();
+    const changed = issueOf(await status());
+    check("a different cause at the same record restarts the plain wait and updates the reason",
+      delays.at(-1) === 80_000 && changed?.since === issue?.since && changed?.reason !== issue?.reason, { delays, issue, changed });
+    await retry();
+    append("second");
+    failAt = "second";
+    await retry();
+    check("the same cause at a different record restarts the plain wait before any cursor can commit",
+      delays.slice(-2).join(",") === "160000,80000" && issueOf(await status())?.since === issue?.since, { delays });
+
+    failAt = undefined;
+    await retry();
+    const restored = await status();
+    check("replaying the retained records successfully clears the issue",
+      restored.state === "ready" && !("eventChannelIssue" in restored) &&
+      published.flatMap((event) => event.type === "TEXT_MESSAGE_CONTENT" ? [event.delta] : []).join(",") === "first,second" &&
+      published.at(-1)?.type === "RUN_FINISHED", { restored, published });
+  } finally {
+    await holder.close();
+    mock.timers.reset();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+await checkRecordOutage();
+
+{
+  const privateText = "synthetic private event field name";
+  const holder = new AguiEmitterHolder<never>(async () => {
+    throw new AguiEmitterHalted("egress-extra-property", `unknown event field: ${privateText}`);
+  }, { sourceEnd: async () => "0", onError: () => {} });
+  agent.eventHolder = holder;
+  try {
+    holder.adopt("/transcript");
+    await holder.settled();
+    const snapshot = await status();
+    const issue = snapshot.eventChannelIssue as { reason: string } | undefined;
+    check("a frozen event frame refusal describes the egress problem without including the field name",
+      snapshot.state === "ready" && !!issue?.reason.includes("unexpected field") && !JSON.stringify(snapshot).includes(privateText), snapshot);
+  } finally {
+    await holder.close();
+  }
+}
+
 check("a bound session with a live transport reports ready", (await status()).state === "ready", await status());
 check("a ready empty inbox can explain the prior hook handoff", (await text("cotal_inbox")) === "owned hook delivery receipt" && emptyReceiptCalls === 1);
 
@@ -392,7 +531,7 @@ check(
 
 await Promise.all([client.close(), server.close()]);
 
-const EXPECTED_CELLS = 32;
+const EXPECTED_CELLS = 40;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

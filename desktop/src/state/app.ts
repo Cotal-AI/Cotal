@@ -16,6 +16,7 @@ import { Apps } from "./apps";
 import type { Context, Facts } from "./context";
 import { Fixes } from "./fixes";
 import { FullAccess } from "./full-access";
+import { Hidden, type Keeper } from "./hidden";
 import { Home } from "./home";
 import { Logs } from "./logs";
 import { Presence } from "./presence";
@@ -23,7 +24,7 @@ import { askedRun, instanceOf, listing, notRunning, programRemoved, Service } fr
 import { Spaces } from "./spaces";
 import { Updates } from "./updates";
 
-export interface Notice { readonly id: number; readonly text: string; readonly problem: boolean }
+export interface Notice { readonly id: number; readonly text: string; readonly problem: boolean; /** What the person can run, to copy. */ readonly command?: string }
 export interface WindowState {
   readonly page: Page;
   /** The page was opened by the app and not by a click in the sidebar, so the focus goes to it. */
@@ -62,6 +63,7 @@ export class App implements Context {
   readonly logs: Logs;
   readonly updates: Updates;
   readonly home: Home;
+  readonly hidden: Hidden;
   private ticker: ReturnType<typeof setTimeout> | undefined;
   /** How long the next tick was set to take. There is none while a tick runs, because it sets the next one itself. */
   private pace: number | undefined;
@@ -80,7 +82,7 @@ export class App implements Context {
   /** The app was told whether its window is on the screen. */
   private placed = false;
 
-  constructor(readonly native: Native) {
+  constructor(readonly native: Native, keeper?: Keeper) {
     this.bridge = new Bridge(native);
     this.service = new Service(this);
     this.approvals = new Approvals(this);
@@ -94,6 +96,8 @@ export class App implements Context {
     this.logs = new Logs(this);
     this.updates = new Updates(this, this.service);
     this.home = new Home(this, this.service, this.spaces, () => this.update());
+    this.hidden = new Hidden(this, keeper);
+    this.home.subscribe(() => this.hidden.used(this.home.get().rows));
     this.fixes.handover = () => this.updates.handover();
     this.fixes.label = space => this.spaces.label(space);
     this.fixes.applied = () => void this.apps.load().catch(() => undefined);
@@ -137,9 +141,9 @@ export class App implements Context {
     return row !== undefined && sameProvider(row.provider ?? COTAL_CLOUD_IDP, link!.provider) && (row.catalogId ?? row.space) === link!.space;
   }
 
-  tell(text: string, problem = false): void {
+  tell(text: string, problem = false, command?: string): void {
     const others = this.window.get().notices.filter(notice => notice.text !== text).slice(-2);
-    this.window.set({ notices: [...others, { id: ++this.notices, text, problem }] });
+    this.window.set({ notices: [...others, { id: ++this.notices, text, problem, ...(command ? { command } : {}) }] });
   }
   untell(id: number): void { this.window.set({ notices: this.window.get().notices.filter(notice => notice.id !== id) }); }
 

@@ -183,6 +183,7 @@ let sessionSeq = 0;
 let sessionID = "";
 const prompts: { session: string; text: string }[] = [];
 let serverModels: Record<string, unknown> = { "catalog-only": {} };
+let connected: string[] | undefined = ["or1stub"];
 let providerReads = 0;
 let sessionGate: Promise<void> | undefined;
 let forcedSessionId: string | undefined;
@@ -197,7 +198,7 @@ const oc = createHttpServer((req, res) => {
   req.on("end", () => {
     if (req.method === "GET" && req.url === "/provider") {
       providerReads++;
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ all: [{ id: "or1stub", models: serverModels }], connected: ["or1stub"], default: {} }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ all: [{ id: "or1stub", models: serverModels }], connected, default: {} }));
       return;
     }
     if (req.method === "POST" && req.url === "/session") {
@@ -284,7 +285,15 @@ try {
   process.env.COTAL_NAME = "ModelReadiness";
   process.env.COTAL_ID = "model_readiness";
   process.env.COTAL_MODEL = catalog.models[0].id;
-  serverModels = { "served-only": {} };
+  // A provider without a sign-in stands in the same listing, with its models.
+  for (const [cell, models, signedIn, said] of [
+    ["catalog/server model mismatch refuses before mesh join", { "served-only": {} }, ["or1stub"], [catalog.source, "server /provider"]],
+    ["a listed model of a provider without a sign-in refuses before mesh join", { "catalog-only": {} }, ["another"], ["OpenCode isn't signed in to or1stub"]],
+    ["a listing that doesn't say which providers are connected refuses before mesh join", { "catalog-only": {} }, undefined, ["did not return a model catalog"]],
+  ] as const) {
+  serverModels = models;
+  connected = signedIn && [...signedIn];
+  const readsBefore = providerReads;
   let modelRefusal = "";
   let exitCode: number | undefined;
   const originalExit = process.exit;
@@ -292,7 +301,7 @@ try {
   process.exit = ((code?: number) => { exitCode = code; }) as typeof process.exit;
   process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
     const line = String(chunk);
-    if (line.includes("or1stub/catalog-only")) modelRefusal = line;
+    if (line.includes("or1stub/catalog-only") || line.includes("did not return a model catalog")) modelRefusal = line;
     return originalStderrWrite.call(process.stderr, chunk, ...(args as [BufferEncoding, (error?: Error | null) => void]));
   }) as typeof process.stderr.write;
   clearPluginGuard();
@@ -300,14 +309,15 @@ try {
   for (let i = 0; i < 30 && exitCode === undefined; i++) await sleep(100);
   process.exit = originalExit;
   process.stderr.write = originalStderrWrite;
-  check("catalog/server model mismatch refuses before mesh join",
-    exitCode === 1 && providerReads === 1 && sessionSeq === beforeSession &&
+  check(cell,
+    exitCode === 1 && providerReads === readsBefore + 1 && sessionSeq === beforeSession &&
     !watcher.getRoster().some((p) => p.card.name === "ModelReadiness") &&
-    modelRefusal.includes("or1stub/catalog-only") &&
-    modelRefusal.includes(catalog.source) && modelRefusal.includes("server /provider"),
-    { exitCode, providerReads, sessionSeq, beforeSession, modelRefusal });
+    (signedIn === undefined || modelRefusal.includes("or1stub/catalog-only")) && said.every((part) => modelRefusal.includes(part)),
+    { exitCode, providerReads, readsBefore, sessionSeq, beforeSession, modelRefusal });
+  }
   delete process.env.COTAL_MODEL;
   serverModels = { "catalog-only": {} };
+  connected = ["or1stub"];
 
   // ARM A — booted WITH a prompt. Exactly one turn, carrying that text.
   process.env.COTAL_NAME = "Booty";
@@ -317,7 +327,7 @@ try {
   clearPluginGuard();
   armA = await bootPlugin();
   await waitForPrompts(1);
-  check("a model served by the running server boots normally", providerReads === 2, providerReads);
+  check("a model served by the running server boots normally", providerReads === 4, providerReads);
   delete process.env.COTAL_MODEL;
   check("a boot prompt drives a turn without any peer traffic", prompts.length === 1, prompts);
   check("the boot turn carries the operator's prompt text", prompts[0]?.text.includes(BOOT_TEXT) === true, prompts[0]);
@@ -466,6 +476,12 @@ try {
   const releaseBroker2 = teardownOnSignal(nats2, dir2);
   const auth2 = `Basic ${Buffer.from("opencode:test-secret-3").toString("base64")}`;
   const prompts2: { session: string; text: string; system?: string }[] = [];
+  /** The user messages the session holds. */
+  const said2: string[] = [];
+  const deliver2 = (body: Parameters<typeof deliverPrompt>[1]): void => {
+    said2.push((body as { text?: string }).text ?? "");
+    deliverPrompt(SID2, body);
+  };
   const instructions2 = `/api/experimental/session/${SID2}/instructions/entries`;
   let instructionValue: string | undefined;
   let instructionsHeld: Promise<void> | undefined;
@@ -590,6 +606,11 @@ try {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data }));
         return;
       }
+      if (req.method === "GET" && req.url === `/api/session/${SID2}/message?limit=200&order=desc`) {
+        const data = said2.map((text, i) => ({ id: `msg_${i}`, type: "user", text, time: { created: i } })).reverse();
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data, cursor: { next: null } }));
+        return;
+      }
       if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
         const body = raw ? (JSON.parse(raw) as { text?: string; system?: string }) : {};
         prompts2.push({ session: SID2, text: body.text ?? "", system: body.system });
@@ -609,12 +630,12 @@ try {
         }
         if (deliveredThenFails) {
           deliveredThenFails = false;
-          deliverPrompt(SID2, body);
+          deliver2(body);
           res.writeHead(500).end();
           return;
         }
         res.writeHead(204).end();
-        deliverPrompt(SID2, body);
+        deliver2(body);
         return;
       }
       res.writeHead(404).end();
@@ -937,7 +958,7 @@ try {
       const held = heldNudge;
       heldNudge = undefined;
       if (!held) return false;
-      deliverPrompt(SID2, held.body);
+      deliver2(held.body);
       await sleep(300);
       held.res.writeHead(204).end();
       await sleep(300);

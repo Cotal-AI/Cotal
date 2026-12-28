@@ -339,7 +339,7 @@ try {
       managerProc!.stdin!.write(`PROBE ${runId}\n`);
     });
 
-  const witnessOp = (op: "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUME_RENEWALS" | "PREPARE_RECOVERY", runId: string) =>
+  const witnessOp = (op: "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUME_RENEWALS" | "PREPARE_RECOVERY" | "RELEASE", runId: string) =>
     new Promise<any>((resolve, reject) => {
       const t = setTimeout(() => reject(new Error("witness timed out")), 10_000);
       witnessWaiters.push((r) => { clearTimeout(t); resolve(r); });
@@ -706,8 +706,8 @@ try {
       completedView = await journalView();
       console.log(`    evidence: no manual resume needed; the original attempt completed at epoch ${completed?.epoch}`);
     } else {
-      // Reconnect can keep the original attempt alive; only a genuinely released attempt needs a
-      // manual takeover. Do not send resume while an expired but reconnecting driver owns the slot.
+      // Reconnect keeps the original attempt alive. Do not send resume while an expired but
+      // reconnecting driver owns the slot.
       const available = await until(async () => {
         const status = await runStatus();
         const held = await probeHeld(activeRunId);
@@ -715,6 +715,11 @@ try {
           || (held.held && held.dialRefused === false && held.driver?.exp > Math.floor(Date.now() / 1000));
       }, 20_000);
       assert.ok(available, "the run must reconnect, release its slot, or durably complete after issuance recovers");
+      // Where the question is still open, let go of the run: a released one needs a manual takeover.
+      if (REFUSE_SCOPE === "all" && !answeredWhileExpired) {
+        assert.equal((await witnessOp("RELEASE", activeRunId)).released, true, "the Manager must still hold the parked run");
+        assert.ok(await until(async () => !(await probeHeld(activeRunId)).held, 15_000), "a released run must free its slot");
+      }
       const before = await runStatus();
       if (before?.state !== "completed" && !(await probeHeld(activeRunId)).held) {
         const r = await runRecoveredCli(["resume", activeRunId]);
