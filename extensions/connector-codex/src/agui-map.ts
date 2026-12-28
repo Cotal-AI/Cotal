@@ -36,7 +36,7 @@ import {
   type Merged,
   type StreamSeed,
 } from "@cotal-ai/connector-core";
-import type { PresenceCondition, PresenceConditionCode } from "@cotal-ai/core";
+import { reportedCondition, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
 import { createCodeMode, type NestedCall, type StartedCall } from "./agui-nested.js";
 import { codexToolView } from "./tool-views.js";
 
@@ -80,7 +80,6 @@ const CODEX_ERROR_CONDITIONS: Record<string, PresenceConditionCode> = {
   internalServerError: "server",
   unauthorized: "auth",
   badRequest: "request",
-  httpConnectionFailed: "server",
   cyberPolicy: "request",
   misalignmentPolicyViolation: "request",
   threadRollbackFailed: "failed",
@@ -88,19 +87,33 @@ const CODEX_ERROR_CONDITIONS: Record<string, PresenceConditionCode> = {
   other: "failed",
 };
 
-/** Map the failed-turn record Codex emits, preserving its native codexErrorInfo verbatim. */
+/** Codex names an error's kind as a string, or as an object whose one key is the kind and whose value
+ *  may hold the HTTP status: `{ httpConnectionFailed: { httpStatusCode: 401 } }`. */
+function codexErrorKind(info: unknown): { source?: string; status?: unknown } {
+  const source = asString(info);
+  if (source !== undefined) return { source };
+  const [kind, detail] = Object.entries(asRecord(info) ?? {})[0] ?? [];
+  const fields = asRecord(detail);
+  return kind === undefined ? {} : { source: kind, status: fields?.httpStatusCode ?? fields?.http_status_code };
+}
+
+/** The code an HTTP status stands for. It decides before the error's kind: Codex reports a refused
+ *  sign-in as `httpConnectionFailed` with 401. */
+function statusCondition(status: unknown): PresenceConditionCode | undefined {
+  if (typeof status !== "number" || status < 400 || status > 599) return undefined;
+  if (status === 401) return "auth";
+  if (status === 429) return "rate_limit";
+  return status >= 500 ? "server" : "request";
+}
+
+/** Map the failed-turn record Codex emits: its native codexErrorInfo names the source. */
 export function codexCondition(error: unknown, since = Date.now()): PresenceCondition | undefined {
   if (error === null || error === undefined) return undefined;
   const record = asRecord(error);
-  const source = asString(record?.codexErrorInfo) ?? asString(record?.codex_error_info);
-  const message = asString(record?.message) ?? asString(error);
+  const { source, status } = codexErrorKind(record?.codexErrorInfo ?? record?.codex_error_info);
   const willRetry = record?.willRetry === true || record?.will_retry === true;
-  return {
-    code: willRetry ? "retrying" : source === undefined ? "failed" : (CODEX_ERROR_CONDITIONS[source] ?? "failed"),
-    ...(source ? { source } : {}),
-    ...(message ? { message } : {}),
-    since,
-  };
+  const code = statusCondition(status) ?? (source === undefined ? undefined : CODEX_ERROR_CONDITIONS[source]) ?? "failed";
+  return reportedCondition(willRetry ? "retrying" : code, { source, status, since });
 }
 
 /** A record's clock. Rollout timestamps are ISO strings; a record without a parseable one falls

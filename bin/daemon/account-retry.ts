@@ -3,6 +3,7 @@
 import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { fetchIdpJwt, IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, requestAccountMachine } from "@cotal-ai/auth";
 import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
+import { isCotalCloudIdp } from "@cotal-ai/workspace";
 import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
@@ -69,22 +70,28 @@ export function accountRetryDelayMs(failures: number, retryAfterMs?: number, ela
   return base + Math.floor((Math.random() - 0.5) * base);
 }
 
+/** The account a retry is for: its sign-in address, and whether agents can be running in its spaces on this computer. */
+export interface RetriedAccount { idpUrl?: string; agentsRunning: boolean }
+
+const serverName = (idpUrl: string | undefined): string => !idpUrl || isCotalCloudIdp(idpUrl) ? "Cotal Cloud" : new URL(idpUrl).host;
+
 /** The one sentence for this retry, once the quiet minute has passed. Absent before that. */
-export function accountCloudNotice(cloud: AccountCloud | undefined, now: number, agentsRunning: boolean): string | undefined {
+export function accountCloudNotice(cloud: AccountCloud | undefined, now: number, { idpUrl, agentsRunning }: RetriedAccount): string | undefined {
   if (cloud?.state !== "retrying" || !cloud.since) return undefined;
   const since = Date.parse(cloud.since);
   if (!Number.isFinite(since) || now - since < ACCOUNT_CLOUD_QUIET_MS) return undefined;
-  const reach = cloud.reason === "unreachable" ? "Can't reach Cotal Cloud." : cloud.reason === "rate-limited" ? "Cotal Cloud asked this computer to wait." : "Cotal Cloud refused this computer.";
+  const server = serverName(idpUrl);
+  const reach = cloud.reason === "unreachable" ? `Can't reach ${server}.` : cloud.reason === "rate-limited" ? `${server} asked this computer to wait.` : `${server} answered with an error.`;
   const running = agentsRunning ? " Running agents keep running." : "";
   return `${reach}${running} Cotal asks again by itself.`;
 }
 
 /** Remember that a read is being asked again. The first failure waits a random time up to 5 seconds. */
-export function noteAccountRetry(cloud: AccountCloud | undefined, failures: number, now: number, reason: AccountCloudReason, agentsRunning: boolean, retryAfterMs?: number, failure?: AccountReadFailure): { cloud: AccountCloud; failures: number; retryAt: number; logged: string } {
+export function noteAccountRetry(cloud: AccountCloud | undefined, failures: number, now: number, reason: AccountCloudReason, account: RetriedAccount, retryAfterMs?: number, failure?: AccountReadFailure): { cloud: AccountCloud; failures: number; retryAt: number; logged: string } {
   const since = cloud?.state === "retrying" && cloud.since ? cloud.since : new Date(now).toISOString();
   const count = failures + 1;
   const next: AccountCloud = { state: "retrying", since, reason };
-  next.notice = accountCloudNotice(next, now, agentsRunning);
+  next.notice = accountCloudNotice(next, now, account);
   const elapsed = Math.max(0, now - Date.parse(since));
   return { cloud: next, failures: count, retryAt: now + accountRetryDelayMs(count, retryAfterMs, elapsed), logged: `read is retrying (${reason})${failure ? ` ${failure.method} ${ACCOUNT_ROUTES[failure.method]} ${"status" in failure ? failure.status : failure.error}` : ""}` };
 }

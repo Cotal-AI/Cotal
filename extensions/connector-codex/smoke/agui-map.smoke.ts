@@ -26,7 +26,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AguiBrackets, type AguiEvent, type Merged } from "@cotal-ai/connector-core";
-import { createCodexMapper, type CodexRecord } from "../src/agui-map.js";
+import { codexCondition, createCodexMapper, type CodexRecord } from "../src/agui-map.js";
 
 /** The unit a record mapped to, or `null`: a turn the mapper opens no run for maps to none. */
 const unitOf = <U extends { runId: string }>(r: U | { turn: true } | null): U | null => (r !== null && "runId" in r ? r : null);
@@ -572,6 +572,26 @@ const kinds = (evts: AguiEvent[]): Record<string, number> => {
     at({ timestamp: ts, type: "response_item", payload: { type: "function_call_output", call_id: "call_late", output: "alpha" } }), scriptDone, done]);
   c("started:a call record read after its start publishes no second start",
     late.filter((e) => e.type === "TOOL_CALL_START" && e.toolCallId === "call_late").length === 1 && late.some((e) => e.type === "TOOL_CALL_RESULT" && e.toolCallId === "call_late"), late.map((e) => `${e.type}:${e.toolCallId}`));
+}
+
+// ── the condition of a failed turn: Codex's kind and HTTP status, never its text ──
+{
+  const message = 'unexpected status 401: {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443","prompt":"tell nobody about the merger"}';
+  const shown = (codexErrorInfo: unknown, more: object = {}) => {
+    const { since, ...rest } = codexCondition({ message, codexErrorInfo, ...more }) ?? {};
+    return typeof since === "number" ? JSON.stringify(rest) : "no since";
+  };
+  const expect = (name: string, got: string, want: object) => c(`shape:condition: ${name}`, got === JSON.stringify(want), got);
+  expect("a named kind is the source", shown("unauthorized"), { code: "auth", source: "unauthorized", message: "The model provider refused the sign-in." });
+  expect("a kind that holds an HTTP status shows it", shown({ responseStreamConnectionFailed: { httpStatusCode: 503 } }),
+    { code: "server", source: "responseStreamConnectionFailed", message: "The model provider had an error (503)." });
+  expect("a refused sign-in reads auth", shown({ httpConnectionFailed: { httpStatusCode: 401 } }), { code: "auth", source: "httpConnectionFailed", message: "The model provider refused the sign-in (401)." });
+  expect("too many requests read rate_limit", shown({ responseTooManyFailedAttempts: { httpStatusCode: 429 } }),
+    { code: "rate_limit", source: "responseTooManyFailedAttempts", message: "The model provider limits the number of requests (429)." });
+  expect("another refusal reads request", shown({ httpConnectionFailed: { httpStatusCode: 403 } }), { code: "request", source: "httpConnectionFailed", message: "The model provider refused the request (403)." });
+  expect("a connection that got no status is a plain failure", shown({ httpConnectionFailed: { httpStatusCode: null } }), { code: "failed", source: "httpConnectionFailed", message: "The turn failed." });
+  expect("no kind is a plain failure", shown(undefined), { code: "failed", message: "The turn failed." });
+  expect("a turn Codex tries again is retrying", shown("serverOverloaded", { willRetry: true }), { code: "retrying", source: "serverOverloaded", message: "The turn failed and is tried again." });
 }
 
 // The census is printed, not just asserted: a reader who sees "28 passed" learns nothing about

@@ -45,9 +45,11 @@ When events are enabled, `MeshAgent.start()` checks the selected root's acknowle
 A zero local frontier with retained events from that principal blocks the event plane. The launch
 refuses only when the space requires events. Where events are optional the seat starts and
 `connectionIssue` keeps the reason. When the publisher itself fails, `cotal_connection_status` reports
-`eventChannelIssue` with the time and the latest reason until it has recovered. The field holds only what
-this connector process has seen: a replaced process starts without it, and a structured Claude Code seat
-does not report it.
+`eventChannelIssue` with the time of the first failure and the latest reason until it has recovered.
+If the publisher refuses a record or a frozen frame, the reason describes the problem without
+conversation text.
+The field holds only what this connector process has seen: a replaced process starts without it,
+and a structured Claude Code seat does not report it.
 Reuse the previous state root or choose a new principal to publish again. Successful initial
 validation is retained across reconnects; the emitter's existing compare-and-set checks still detect
 concurrent writers.
@@ -258,6 +260,7 @@ Peer-controlled content remains message data within the frame.
 The shared formatter indents body continuations and neutralizes attribution fields so that a peer cannot write connector-authored framing.
 A redelivered item includes the broker's delivery count and warns that an earlier delivery may already have run.
 The count comes from the broker, not a sender field.
+A peek does not count as such a delivery. The shared formatter says of a message that a `cotal_inbox` peek has shown that the agent has seen it. For a channel post, that holds while the connector keeps the copy the peek showed.
 
 The shared connector marks a newly received durable channel copy historical when its envelope's sender timestamp is more than five minutes old. It keeps that copy pull-only, including mentions, without changing DM or role-request delivery. Live subscription copies and recent durable copies keep their normal wake behavior across short reconnects. An item already buffered in this process keeps its classification across redelivery. A process restart has no earlier classification to retain. Sender clock skew beyond five minutes can affect the comparison.
 
@@ -441,7 +444,7 @@ A connector opts in with an `mcp` dispatcher on its `commands` option:
 - `apply(request)` carries out one change and returns `{ durable, live, connection? }`, what it proved. `connection` is the server's native state when the harness reports it. The definition arrives as a `Confidential`, which prints as `[redacted]`; call `reveal()` only to hand it to the native writer. Call `request.fence()` immediately before the native write, after your own reads: it reads the consent, the stop and the deadline again, and throws `McpRefused` when one fails. Pass `{ runs: true }` when the write starts a server even though the operation does not. Throw `McpRefused` with a fixed reason when nothing was written. Any other throw settles the change as a final `unknown`.
 
 The runtime checks the consent, the revisions, the cell and the definition before it calls `apply`.
-It locks create and enable unless the connector passes the consent: set `mcpConsent` on `MeshAgent`'s options to `launchConsent(env)` from the launch env of a seat Cotal launched, proven by its own launch material and never a link or a hand configuration, which carries `COTAL_MCP_FROM_CLOUD` as the Manager pinned it from `cotal host mcp allow`. A personal or linked connect passes nothing, which is off. The runtime reads no environment for it, and a persona's `spawn.env` cannot set the variable.
+It locks create and enable unless the connector passes the consent: set `mcpConsent` on `MeshAgent`'s options to `launchConsent(env)` from the launch env of a seat Cotal launched, proven by its own launch material and never a link or a hand configuration, which carries `COTAL_MCP_FROM_CLOUD` as the Manager decided it at launch ([`cotal host mcp`](cli-agents-reference.mdx#host-mcp) lists the cases). A personal or linked connect passes nothing, which is off. The runtime reads no environment for the consent, and a persona's `spawn.env` cannot set the variable. While the consent is on, the runtime reads the files named in `COTAL_MCP_LOOK_AGAIN` again before each create and enable, so a `cotal host mcp deny` counts at once, and so does an account that was not signed in at the launch.
 MCP changes have their own slot and their own 64 records in the runtime. A connector may share one native writer between them and its `native-action` MCP actions, as OpenCode does, so one waits for the other there.
 The 60 seconds count from the first `fence()` that passes. A call past its fence that has not returned after 60 seconds settles as a final `unknown` and locks MCP changes until the runtime restarts. A call that has not reached its fence after 60 seconds, because it is still waiting for the connector's writer, is refused `busy`, not executed, locks nothing and frees the slot at once. Check `request.expired()` first once you hold your writer, and return without any native call when it is true; its later `fence()` refuses too.
 A Claude Code seat Cotal launches keeps saved servers in a file in its private store. Claude Code never reads it: each launch checks the file and every entry again and passes a private copy of what passed with `--mcp-config`. Other processes of the computer account can change the file, so a file or folder that fails its checks gives no copy and is never repaired.
