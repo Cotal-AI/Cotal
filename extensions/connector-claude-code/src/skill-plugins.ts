@@ -4,7 +4,7 @@
  * of plugins is given at launch, and a package chosen later is one more plugin in it.
  */
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { join, sep } from "node:path";
+import { join, posix, resolve, sep, win32 } from "node:path";
 import { linkSkills, SkillsBusy } from "@cotal-ai/connector-core";
 import { rejectionText, type LaunchSkills } from "@cotal-ai/core";
 import type { SkillView, SkillViewEntry } from "@cotal-ai/core/agent-selection";
@@ -35,23 +35,27 @@ function writeSkillPlugins(root: string, view: SkillView): void {
 /** The launch arguments that give Claude Code the agent's folder of plugins and let it read what is in there. */
 export function skillPluginArgs(skills: LaunchSkills | undefined): string[] {
   if (skills?.dir === undefined) return [];
-  const { root, commit } = stagePlugins(skills.dir, skills.view);
-  commit();
-  const { skills: chosen, store } = skills.view;
+  const dir = resolve(skills.dir), root = skillPluginsDir(dir), { skills: chosen, store } = skills.view;
   // Claude Code allows a file behind a link only when both the path it was asked for and the file itself
   // have a rule. The second one names the chosen skill's own folder, so the rest of the store stays closed.
   const inStore = (folder: string) => folder.startsWith(realpathSync(store) + sep);
   const rules = chosen.length ? readRules([root, ...chosen.map((skill) => realpathSync(skill.path)).filter(inStore)]) : [];
+  stagePlugins(dir, skills.view).commit();
   return ["--plugin-dir", root, ...rules.flatMap((rule) => ["--allowedTools", rule])];
 }
 
 /** One rule per folder that lets Claude Code read its files without asking. A rule is a gitignore pattern
- *  with an absolute path behind `//`, and `C:\Users` is written `//c/Users`. A path with `*`, `?` or a
- *  backslash of its own can't be written as itself, and Claude Code reads what follows a `)` and a space
- *  or a comma as another rule, so a folder with such a sign, a parenthesis or a line break gets none. */
+ *  with an absolute path behind `//`, and `C:\Users` is written `//c/Users`. Only a folder below `/` or
+ *  below a Windows drive gets one: a relative path would name another folder, and the top of a disk is
+ *  every file on it. A path with `*`, `?` or a backslash of its own can't be written as itself, and Claude
+ *  Code reads what follows a `)` and a space or a comma as another rule, so a folder with such a sign, a
+ *  parenthesis or a line break gets none. */
 export function readRules(folders: readonly string[], platform: NodeJS.Platform = process.platform): string[] {
+  const windows = platform === "win32", { normalize, parse } = windows ? win32 : posix;
   return folders
-    .map((folder) => platform === "win32" ? folder.replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`).replaceAll("\\", "/") : folder)
+    .map((folder) => normalize(folder).replace(windows ? /\\$/ : /\/$/, ""))
+    .filter((folder) => (windows ? /^[A-Za-z]:\\/ : /^\//).test(folder) && parse(folder).base !== "")
+    .map((folder) => windows ? folder.replace(/^[A-Za-z]:/, (drive) => `/${drive[0]!.toLowerCase()}`).replaceAll("\\", "/") : folder)
     .filter((path) => !/[*?\\(),\r\n]/.test(path))
     .map((path) => `Read(/${path.replace(/[[\]]/g, "\\$&")}/**)`);
 }

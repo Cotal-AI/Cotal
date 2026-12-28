@@ -319,13 +319,20 @@ if (process.platform !== "win32") {
   check("a folder whose name could end its rule and begin another gets none", ["/home/x) Bash Read(y", "/home/x),Bash,Read(y", "/home/x (1)", "/home/a, b", "/home/a\nb"].every((folder) => said(folder).length === 0));
   check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\Alice Smith\\.cotal", "win32")[0] === "Read(//c/Users/Alice Smith/.cotal/**)", said("C:\\Users\\Alice Smith\\.cotal", "win32"));
 
+  const open = [["", "linux"], ["/", "linux"], ["//", "linux"], ["/home/..", "linux"], ["relative/dir", "linux"], ["C:\\", "win32"], ["C:relative", "win32"], ["\\dir", "win32"], ["\\\\server\\share\\dir", "win32"], ["", "win32"]] as const;
+  check("only a folder below the root or below a Windows drive gets a rule", open.every(([folder, platform]) => said(folder, platform).length === 0), open.map(([folder, platform]) => said(folder, platform)));
+
   const base = mkdtempSync(join(managedRoot, "skills-"));
   const [store, dir, elsewhere] = ["store", "seat", "elsewhere"].map((name) => join(base, name)) as [string, string, string];
   for (const folder of [join(store, "inside"), dir, elsewhere]) mkdirSync(folder, { recursive: true });
   symlinkSync(elsewhere, join(store, "leaves"), "junction");
   const skills = ["inside", "leaves"].map((name) => ({ package: "probe", version: "1.0.0", name, path: join(store, name) }));
   const args = skillPluginArgs({ dir, view: { store, skills } } as never).filter((arg) => arg.startsWith("Read("));
-  check("a skill folder that leads out of the store gets no rule", JSON.stringify(args) === JSON.stringify(readRules([join(dir, "plugins"), realpathSync(join(store, "inside"))])), args);
+  check("a skill folder that leads out of the store gets no rule", args.length === 2 && JSON.stringify(args) === JSON.stringify(readRules([join(dir, "plugins"), realpathSync(join(store, "inside"))])), args);
+  const before = readdirSync(join(dir, "plugins")), gone = [{ ...skills[0]!, package: "other", path: join(store, "gone") }];
+  let refused = false;
+  try { skillPluginArgs({ dir, view: { store, skills: gone } } as never); } catch { refused = true; }
+  check("a launch whose skill folder is gone leaves the agent's folder of plugins as it was", refused && before.length === 1 && JSON.stringify(readdirSync(join(dir, "plugins"))) === JSON.stringify(before), { refused, before, after: readdirSync(join(dir, "plugins")) });
 }
 
 // A step after the mint that throws (here the carried transcript is gone when it is placed) leaves

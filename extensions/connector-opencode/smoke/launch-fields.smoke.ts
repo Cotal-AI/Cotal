@@ -12,7 +12,7 @@
  *
  * Run: pnpm smoke:opencode-launch-fields
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LAUNCH_MATERIAL_ENV, discardLaunchMaterial, readLaunchMaterial } from "@cotal-ai/core";
@@ -71,6 +71,13 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     check("ask:an asking launch opens the folder of the agent's chosen skills and still asks for every other folder outside the project",
       JSON.stringify(Object.entries(asking.external_directory ?? {})) === JSON.stringify([["*", "ask"], [join(dir, "links", "*"), "allow"]]) && Object.keys(asking)[0] === "*", asking);
     check("control:chosen skills change nothing for a launch that allows every tool", config({ skills }).permission === "allow");
+    if (process.platform !== "win32") {
+      const wide = config({ askPermissions: true, skills: { ...skills, dir: join(dir, "seat*") } }).permission as Record<string, unknown>;
+      check("ask:a folder of links whose path would match other folders as a pattern is not opened", typeof wide === "object" && wide.external_directory === undefined, wide);
+    }
+    const seat = join(dir, "refused");
+    check("refuse:a launch refused for its permission option writes no folder of links",
+      refusalFor({ askPermissions: true, launchOptions: { permission: "allow" }, skills: { ...skills, dir: seat } })?.includes("askPermissions") === true && !existsSync(seat));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 {
@@ -117,7 +124,7 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     { config: bare.config, model: bare.env.COTAL_MODEL });
 }
 
-const EXPECTED = 20;
+const EXPECTED = process.platform === "win32" ? 21 : 22;
 check(`meta:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`opencode-launch-fields smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

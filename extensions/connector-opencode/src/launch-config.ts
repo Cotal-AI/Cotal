@@ -25,23 +25,29 @@ export const ASKING_PERMISSION = {
   "cotal_*": "allow",
 };
 
-/** The permission rules a launch runs under. An `askPermissions` launch may not also set `permission`.
- *  OpenCode asks before a tool uses a file outside the project, and an agent's chosen skills lie outside
- *  it. Their folder of links holds nothing else, so an asking launch opens that one folder. */
-function launchPermission(opts: LaunchOpts, skills: string | undefined): unknown {
+/** The permission rules a launch runs under. An `askPermissions` launch may not also set `permission`. */
+function launchPermission(opts: LaunchOpts): unknown {
   if (!opts.askPermissions) return "allow";
   if (connectorLaunchOptions("opencode", opts.launchOptions).some(([k]) => k === "permission"))
     throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
-  return skills === undefined ? ASKING_PERMISSION : { ...ASKING_PERMISSION, external_directory: { "*": "ask", [join(skills, "*")]: "allow" } };
+  return ASKING_PERMISSION;
+}
+
+/** The asking rules of an agent with a folder of skill links. OpenCode asks before a tool uses a file
+ *  outside the project, and the links lie outside it. That folder holds nothing else, so it is opened. A
+ *  rule's path is a pattern, and one whose own `*` or `?` would match other folders is left out. */
+function askingWithSkills(skills: string): object {
+  return /[*?]/.test(skills) ? ASKING_PERMISSION : { ...ASKING_PERMISSION, external_directory: { "*": "ask", [join(skills, "*")]: "allow" } };
 }
 
 /** Write the inline OpenCode config and the model env onto `env`. Returns nothing. The plugin
  *  reads the config from the env, and the attached TUI inherits the same model. */
 export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpts, pluginDir: string): void {
+  const permission = launchPermission(opts);
   const skills = launchSkillLinks("opencode", opts.skills);
   const config: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
-    permission: launchPermission(opts, skills),
+    permission: opts.askPermissions && skills !== undefined ? askingWithSkills(skills) : permission,
     plugin: [pluginDir],
     command: { [RECONNECT_COMMAND.name]: { description: RECONNECT_COMMAND.description, template: RECONNECT_COMMAND.template } },
   };
