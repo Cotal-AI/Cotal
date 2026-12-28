@@ -704,7 +704,7 @@ try {
         "the original attempt must complete without a second activation");
       assert.ok(await until(async () => !(await probeHeld(activeRunId)).held, 5_000), "a completed run must free its slot");
       completedView = await journalView();
-      console.log(`    evidence: original workflow completed at epoch ${completed?.epoch} before the held-slot probe`);
+      console.log(`    evidence: no manual resume needed; the original attempt completed at epoch ${completed?.epoch}`);
     } else {
       // Reconnect can keep the original attempt alive; only a genuinely released attempt needs a
       // manual takeover. Do not send resume while an expired but reconnecting driver owns the slot.
@@ -743,6 +743,7 @@ try {
       else assert.equal(res.code, 0, `run-answer failed: ${res.stderr}`);
     } else console.log("    evidence: answer was recorded while expired; recovered drive consumes it");
     assert.ok(await until(async () => (await runStatus())?.state === "completed", 15_000), "workflow did not complete after checkpoint answer");
+    let resumeRefusal: string | undefined;
     if (completeBeforeProbe) {
       assert.ok(completedView);
       const refusal = await runRecoveredCli(["resume", activeRunId, "--json"]);
@@ -750,6 +751,7 @@ try {
       const { error } = JSON.parse(refusal.stdout || refusal.stderr) as { error: { code: string; message: string } };
       assert.equal(error.code, "LIFECYCLE_BLOCKED");
       assert.match(error.message, /is already completed/);
+      resumeRefusal = error.message;
     }
     const view = await journalView();
     assert.ok(view.journal.some(row => row.kind === "step" && row.effect === "sleep"), "recovery must keep the original timer journal");
@@ -760,6 +762,7 @@ try {
     if (completedView) {
       assert.deepEqual(view.status, completedView.status, "refused resume must leave the completed status unchanged");
       assert.deepEqual(view.journal, completedView.journal, "refused resume must not append a second activation");
+      console.log(`    evidence: manual resume after completion was refused without changing the journal: ${resumeRefusal?.replace(/\s+/g, " ")}`);
     }
   });
   // The stock authority route enrolls the managed agent itself. 8b keeps the fixture host's
