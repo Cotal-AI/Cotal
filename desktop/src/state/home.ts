@@ -44,8 +44,10 @@ export class Home extends Store<HomeState> {
       return { ...row, ...surface, ...(surface.word === word ? {} : { fix: undefined }) };
     });
     this.rows = held;
-    const connects = this.app.operations.running().some(item => item.key.startsWith("space:") && item.state === "running" && item.turns === "on");
-    const next = homeSurface({ service, turns, connects, rows: read, accounts: accountsOf(service.status), update: this.update() });
+    const operations = Object.values(this.app.operations.get().all);
+    const connects = operations.some(item => item.key.startsWith("space:") && item.state === "running" && item.turns === "on");
+    const appRetries = new Map(operations.filter(item => item.retriesApps).map(item => [item.key.slice("space:".length), item.state]));
+    const next = homeSurface({ service, turns, connects, appRetries, rows: read, accounts: accountsOf(service.status), update: this.update() });
     // Where no space was in use, one that comes is no connection that was lost.
     const first = next.cause === "starting" && ["no-space", "account-only"].includes(String(this.surface?.shown.cause));
     const { surface, memory } = holdSurface(this.surface, next, at, now || turns !== undefined || first);

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { appStatus, type AgentApp } from "../src/agent-apps-model.ts";
 import { failureOf } from "../src/failures.ts";
 import { DaemonRefusal } from "../src/model.ts";
-import { agent, refused, seats, settle, started, working, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, refused, seats, settle, started, working, type Stage } from "./stage.ts";
 
 const app = (name: string, title: string, state: AgentApp["state"], more: Partial<AgentApp> = {}): AgentApp => ({ name, title, state, install: { source: `${name}.example` }, ...more });
 const claude = app("claude", "Claude Code", "missing"), codex = app("codex", "Codex", "missing"), pi = app("pi", "pi", "missing");
@@ -339,6 +339,49 @@ test("a sign-in that ends without one is a failure", async context => {
   it.replies["agent-apps"] = { ...list({ ...out, state: "signed-in" }), management: "local" };
   await it.app.apps.signIn(out);
   assert.equal(said(it, "claude"), "Claude Code is ready.", "without a service there is nobody to find it");
+});
+
+test("an agent app's sign-in notice belongs to the Cotal sign-in that started it", async context => {
+  const out = { ...claude, state: "signed-out" as const }, signedIn = { ...out, state: "signed-in" as const };
+  const it = await open(context, out), { apps } = it.app;
+  const person = (sub: string) => working({ account: account([], { sub }), managers: [], agents: [] });
+  await it.say(person("ada"));
+  it.replies["agent-app-sign-in"] = { app: signedIn };
+  it.replies["agent-apps"] = list(signedIn);
+  await apps.signIn(out);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await it.say(person("ada"));
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await it.say(person("bea"));
+  assert.equal(said(it, "claude"), undefined);
+  await it.say(person("ada"));
+  assert.equal(said(it, "claude"), undefined, "the former notice doesn't come back with the account");
+});
+
+test("an agent app's sign-in notice survives an account missing from one reading", async context => {
+  const out = { ...claude, state: "signed-out" as const }, signedIn = { ...out, state: "signed-in" as const };
+  const it = await open(context, out), { apps } = it.app;
+  const machineId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const other = account([], { idpUrl: "https://example.test/api/auth", sub: "guest", machineId });
+  const ada = account([], { sub: "ada", machineId });
+  const guestSession = { idpUrl: other.idpUrl, sub: "guest", mode: "account" };
+  const session = (sub: string) => ({ idpUrl: CLOUD, sub, mode: "account" });
+  const say = async (accounts: Record<string, unknown>[], sessions?: Record<string, unknown>[]) => {
+    await it.say(working({ account: { ...other, accounts, ...(sessions ? { sessions } : {}) }, managers: [], agents: [] }));
+  };
+  await say([other, { ...ada, machineId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" }]);
+  it.replies["agent-app-sign-in"] = { app: signedIn };
+  it.replies["agent-apps"] = list(signedIn);
+  await apps.signIn(out);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await say([other], [guestSession, session("ada")]);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await say([other]);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.", "an older service may not list sessions");
+  await say([other], [guestSession, session("ada")]);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await say([other], [guestSession, session("bea")]);
+  assert.equal(said(it, "claude"), undefined, "the sessions can name a different person even when the computer list omits their provider");
 });
 
 test("a sign-in right after an install says that the app is ready where the service found it", async context => {

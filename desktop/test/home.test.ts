@@ -79,6 +79,30 @@ test("the headline calls the spaces connected only where all of them are", async
   assert.deepEqual([fix?.action, fix?.label], ["start", "Try again"], "the space's agent host sets its apps up when it starts");
 });
 
+test("Home mentions unreadable saved spaces alongside an account whose refresh failed", async context => {
+  const it = await started(context, working(), given => {
+    given.replies.spaces = { spaces: [listed("acme")], refresh: "failed", failedProviders: [CLOUD], unreadable: 1 };
+  });
+  assert.equal(it.app.spaces.get().notice, "Your spaces from Cotal Cloud couldn't be refreshed. The list may be out of date. Some of your spaces couldn't be read on this computer, so there may be more than these.");
+});
+
+test("Home explains the agent app retry while it runs and when the apps still aren't ready", async context => {
+  const broken = host("acme", { connectors: [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }] });
+  const it = await started(context, working({ managers: [broken] }));
+  const { home, spaces, operations } = it.app;
+  const row = () => home.get().rows.find(row => row.space === "acme")!;
+  assert.equal(row().fix?.label, "Try again");
+  it.replies["manager-start"] = undefined;
+  const retry = spaces.fix(row());
+  await settle();
+  const during = [home.get().surface.title, operations.of("space:acme")?.label, home.get().surface.openRow];
+  it.last("manager-start").answer(broken);
+  await retry;
+  assert.deepEqual([during, home.get().surface.title], [["Trying to get your agent apps ready", "Setting up agent apps…", "acme"], "Your agent apps still aren't ready"]);
+  await it.say(working());
+  assert.deepEqual([home.get().surface.title, it.state("space:acme")], ["This computer is connected", undefined]);
+});
+
 test("a computer that was used before is told that only its service is missing", async context => {
   const it = await started(context, serviceRemoved());
   assert.deepEqual(top(it), ["Needs you", "The background service isn't set up", "set-up", "Set up background service"]);

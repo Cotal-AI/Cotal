@@ -2,8 +2,10 @@ import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DO
 import { uncertain, type Answer } from "../lib/bridge";
 import type { Handle, Operation, Start } from "../lib/operations";
 import { Store } from "../lib/store";
-import { DaemonRefusal, type Request } from "../model";
+import { DaemonRefusal, holdsSignIn, sameProvider, type ComputerAccount, type Request } from "../model";
+import { accountsOf, accountsUnread } from "../space-rows";
 import type { Context } from "./context";
+import type { Service } from "./service";
 
 export interface AppsState {
   /** Nothing until the first answer. */
@@ -30,6 +32,7 @@ export interface ChatSpace { readonly space: string; readonly label: string }
 export interface ChatSpaces { readonly list: readonly ChatSpace[]; readonly matters: boolean }
 
 type Change = "install" | "replace" | "sign-in" | "chats";
+type SignIn = Pick<ComputerAccount, "idpUrl" | "sub" | "mode">;
 /** A question or another change to the same app follows at once, and closes this one too. */
 const GOES_ON = "goes on";
 
@@ -67,7 +70,33 @@ export class Apps extends Store<AppsState> {
   /** How many agents run here, while the service says so. */
   private agents: number | undefined;
   private opening: Promise<void> | undefined;
-  constructor(private readonly app: Context) { super({ done: {}, pages: {}, replace: {}, choose: {} }); }
+  /** The last person the service could identify at each provider. */
+  private readonly people: SignIn[] = [];
+  private signInGeneration = 0;
+  constructor(private readonly app: Context, service: Service) {
+    super({ done: {}, pages: {}, replace: {}, choose: {} });
+    service.subscribe(() => {
+      const { phase, status } = service.get();
+      const account = status?.account as { sessions?: SignIn[] } | undefined;
+      if (phase === "ready" && account && !accountsUnread(status)) this.observeSignIns(Array.isArray(account.sessions) ? account.sessions : accountsOf(status));
+    });
+  }
+
+  /** Only a named replacement ends the notice. A provider absent from a reading may still have the same sign-in. */
+  private observeSignIns(people: readonly SignIn[]): void {
+    let changed = false;
+    for (const { idpUrl, sub, mode } of people) {
+      if (!idpUrl || !sub || !holdsSignIn({ mode })) continue;
+      const before = this.people.find(person => sameProvider(person.idpUrl, idpUrl));
+      if (before && before.sub !== sub) changed = true;
+      if (before) before.sub = sub;
+      else this.people.push({ idpUrl, sub, mode });
+    }
+    if (!changed) return;
+    this.signInGeneration++;
+    const { done } = this.get(), keep = Object.entries(done).filter(([, result]) => result.did !== "signed in");
+    if (keep.length !== Object.keys(done).length) this.set({ done: Object.fromEntries(keep) });
+  }
 
   /** Read the list quietly, for the page and after each change. `pickUp` lets the service find new apps too, and it may restart for that.
    *  While the list says that it is checking, it is read again by itself. */
@@ -248,6 +277,7 @@ export class Apps extends Store<AppsState> {
     this.clear(name);
     this.tried.set(name, { change, pending: this.of(name)?.pendingCodexUpdate ?? "" });
     this.pickedUpAt = -Infinity;
+    const signInGeneration = this.signInGeneration;
     let over = false, goesOn = false;
     const again = (error: unknown) => looksOnly(error) ? void this.recheck(app) : redo(this.of(name) ?? app);
     await operations.run(appKey(name), { ...start, again }, async handle => {
@@ -264,6 +294,7 @@ export class Apps extends Store<AppsState> {
       if (chats === "unknown") throw new DaemonRefusal("OPERATION_UNKNOWN", `The setup ran, but Cotal can't tell whether ${title} is set up for your chats now.`);
       // Only what the list says of the very thing that was done is said. Another copy of Codex says nothing about the update.
       if (!row || row.state === "missing" || done.did === "updated" && row.selectedByUpdate !== true || done.did === "signed in" && row.state !== "signed-in" || done.did === "chats" && chatsState(row) !== "set-up") return;
+      if (done.did === "signed in" && signInGeneration !== this.signInGeneration) return;
       this.set({ done: { ...this.get().done, [name]: { ...done, standing: standing(row) } } });
       operations.say(this.finished(row)!);
     });
