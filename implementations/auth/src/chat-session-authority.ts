@@ -77,7 +77,7 @@ import {
   type LifecycleRegistry,
 } from "./lifecycle-registry.js";
 import type { UserTokenIssuer } from "./issuer.js";
-import type { AclResolver } from "./permissions.js";
+import type { AclResolver, ResolvedAcl } from "./permissions.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { serializedFor } from "./serialized.js";
 import { MAX_TOKEN_TTL_SEC, type ValidatedUserToken } from "./token.js";
@@ -1060,6 +1060,10 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
   };
 }
 
+export function projectChatAcl(row: ChatSessionRow): ResolvedAcl {
+  return { allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish], lifecycleUid: row.lifecycleUid, scope: [] };
+}
+
 /**
  * The callout's ACL resolver, chat-aware. A chat principal resolves from its closed row only: the
  * session's read and post lists, its UID, and an empty capability set, so core mints exactly the
@@ -1075,6 +1079,6 @@ export function chatAwareAclResolver(dir: string, base: AclResolver): AclResolve
       throw new Error(`callout permissions: chat session "${t.owner}.${t.act.actor}" is not active`);
     if (t.act.lifecycleUid !== rec.row.lifecycleUid)
       throw new Error("callout permissions: the bearer's lifecycle is not the chat session's");
-    return { allowSubscribe: [...rec.row.allowSubscribe], allowPublish: [...rec.row.allowPublish], lifecycleUid: rec.row.lifecycleUid, scope: [] };
+    return projectChatAcl(rec.row);
   };
 }

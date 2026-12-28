@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
-  aclBucket, assertLifecycleToken, assertValidChannel, canonicalJson, classifyChannel, epAuthBucket, isAccountNkey, isUserNkey,
-  observeBrokerConnectionIdentity, patternInAllow, presenceBucket, readPluginChannelSpaceState, recordsBucket,
+  aclBucket, assertAuthorityStreamShape, assertLifecycleToken, assertValidChannel, canonicalJson, classifyChannel, epAuthBucket, isAccountNkey, isUserNkey,
+  lifecycleSubjectKey, observeBrokerConnectionIdentity, patternInAllow, presenceBucket, readPluginChannelSpaceState, recordsBucket,
 } from "@cotal-ai/core";
-import { chatConnectChecks } from "./chat-session-authority.js";
+import { chatConnectChecks, projectChatAcl } from "./chat-session-authority.js";
 import { CHAT_PARENT_ACTOR } from "./chat-parent-pin.js";
 import { chatSessionAliasPresent, readChatSessionRow } from "./chat-session-row.js";
 import { registryLinkReader } from "./agent-link-reader.js";
@@ -41,6 +42,18 @@ export interface RecordedReadsPage {
   reason?: string;
 }
 
+export type ReadChatRightsOptions = Pick<CheckRecordedReadsOptions, "dir" | "space" | "nc" | "accountPublicKey" | "userPublicKey"> & {
+  owner: string;
+  actor: string;
+  lifecycleUid: string;
+};
+
+type RightPresence = "yes" | "no" | "unknown";
+export interface ChatRightsObservation {
+  capability: RightPresence;
+  readableChannel: RightPresence;
+}
+
 const unknown = (reason: string): Decision => ({ status: "unknown", reason });
 const retired: Decision = { status: "retired", reason: "retirement-recorded" };
 const unreadable = { status: "unknown", reason: "authority-unreadable" } as const;
@@ -69,9 +82,10 @@ async function openObservation(options: CheckRecordedReadsOptions) {
 }
 
 type Observation = Awaited<ReturnType<typeof openObservation>>;
+type LifecycleObservation = Pick<Observation, "registry" | "reader" | "chat">;
 type Evidence = unknown[];
 
-async function readLifecycleProof(ctx: Observation, row: RecordedCandidate, evidence: Evidence) {
+async function readLifecycleProof(ctx: Pick<LifecycleObservation, "registry">, row: RecordedCandidate, evidence: Evidence) {
   const { owner, actor, lifecycleUid } = row;
   const [reservation, head, gate] = await Promise.all([
     readUidReservation(ctx.registry, lifecycleUid), readLifecycleHeadForOperation(ctx.registry, owner, actor), observeGate(ctx.registry, lifecycleUid),
@@ -84,7 +98,7 @@ async function readLifecycleProof(ctx: Observation, row: RecordedCandidate, evid
   return { bound, head, gate, current, terminal };
 }
 
-async function currentLifecycle(ctx: Observation, row: RecordedCandidate, evidence: Evidence): Promise<Decision | undefined> {
+async function currentLifecycle(ctx: Pick<LifecycleObservation, "registry" | "reader">, row: RecordedCandidate, evidence: Evidence): Promise<Decision | undefined> {
   const { owner, actor, lifecycleUid } = row;
   const { bound, head, gate, current, terminal } = await readLifecycleProof(ctx, row, evidence);
   if (!bound) return unknown("lifecycle-not-bound");
@@ -97,7 +111,7 @@ async function currentLifecycle(ctx: Observation, row: RecordedCandidate, eviden
   if (head.revision !== credential.headRevision) return unknown("lifecycle-head-changed");
 }
 
-async function confirmChatRetirement(ctx: Observation, identity: RecordedCandidate,
+async function confirmChatRetirement(ctx: Pick<LifecycleObservation, "registry" | "chat">, identity: RecordedCandidate,
   row: { holderHash: string; expiresAt: number }, evidence: Evidence): Promise<Decision> {
   const { owner, actor, lifecycleUid } = identity;
   const [{ bound, terminal, head, gate }, holder] = await Promise.all([
@@ -111,6 +125,75 @@ async function confirmChatRetirement(ctx: Observation, identity: RecordedCandida
   if ((terminal || neverActivated) && holder?.value.state === "retired" && holder.value.actor === actor &&
       holder.value.lifecycleUid === lifecycleUid && holder.value.expiresAt === row.expiresAt) return retired;
   return unknown("chat-retirement-unverified");
+}
+
+async function observeChatRights(ctx: LifecycleObservation & { dir: string; space: string }, target: RecordedCandidate) {
+  const { dir, space, registry, chat } = ctx;
+  const { owner, actor, lifecycleUid } = target;
+  findActorUnified(dir, owner, actor); // Refuse an alias also present in an actor-grant row space.
+  const rec = readChatSessionRow(dir, owner, actor);
+  if (!rec || rec.row.lifecycleUid !== lifecycleUid || rec.row.state === "pending") return;
+  const evidence: Evidence = [rec];
+  if (rec.row.state === "retired") {
+    const retirement = await confirmChatRetirement(ctx, target, rec.row, evidence);
+    if (retirement.status === "retired") return { result: { capability: "no", readableChannel: "no" } as const, evidence };
+    return;
+  }
+  if (rec.form !== "row" || rec.row.expiresAt <= Date.now() || await currentLifecycle(ctx, target, evidence)) return;
+  const { jsm } = registryStores(registry);
+  const [session, acl, route] = await Promise.all([
+    chat.observeReads(owner, actor, lifecycleUid, true),
+    readStoredAcl(jsm, space, target.key),
+    readPluginChannelSpaceState(jsm, space),
+  ]);
+  if (session.pinProblem || session.enabled !== route.state.enabled || !isDeepStrictEqual(rec.row, session.row) || !acl || acl.marker) return;
+  const grant = projectChatAcl(session.row);
+  const enabled = route.state.enabled;
+  const issued = readList(acl.value.issuedAllowSubscribe, enabled);
+  const live = readList(acl.value.allowSubscribe, enabled);
+  if (!isDeepStrictEqual(issued, grant.allowSubscribe) || live.some(entry => !patternInAllow(issued, entry, enabled))) return;
+  const result: ChatRightsObservation = { capability: grant.scope.length ? "yes" : "no", readableChannel: live.length ? "yes" : "no" };
+  evidence.push(session, acl, route);
+  return { result, evidence, expiresAt: rec.row.expiresAt };
+}
+
+/** Observe whether one chat holds a capability and can read a channel. Posting is not reported.
+ *  Active chat projection currently grants no capabilities. Expiry without settled retirement
+ *  is unknown. A retired result reads back stock's barrier, which verified live eviction before
+ *  committing retirement (or fenced an admission that never activated). This read does not
+ *  independently inventory current connections and is not a fence for later operations.
+ *  `dir` must be the embedding's trusted provider state directory for the named space/account;
+ *  `nc` is its existing tenant reader connection, and the public user pin names that reader. */
+export async function readChatRights(options: ReadChatRightsOptions): Promise<ChatRightsObservation> {
+  const { dir, space, nc, accountPublicKey, userPublicKey, owner, actor, lifecycleUid } = options;
+  const unverified = { capability: "unknown", readableChannel: "unknown" } as const;
+  const identity = () => observeBrokerConnectionIdentity(nc, { account: accountPublicKey, user: userPublicKey });
+  try {
+    const start = await identity();
+    if (start.state !== "matched") return unverified;
+    const target = { owner, actor, lifecycleUid, key: lifecycleSubjectKey(owner, actor, lifecycleUid) };
+    const [registry, reader] = await Promise.all([openLifecycleRegistry(nc, space), openConnectReader(nc, space)]);
+    const { jsm } = registryStores(registry);
+    const chat = chatConnectChecks({ dir, space, registry, now: Date.now });
+    const context = { dir, space, registry, reader, chat };
+    const stores = () => Promise.all([aclBucket(space), recordsBucket(space), epAuthBucket(space)].map(async bucket => {
+      const info = await jsm.streams.info(`KV_${bucket}`);
+      const { created, config } = info;
+      if (bucket === aclBucket(space)) aclStreamStamp(bucket, info);
+      else assertAuthorityStreamShape(config, bucket);
+      return { created, config };
+    }));
+    const before = await stores();
+    const first = await observeChatRights(context, target);
+    if (!first) return unverified;
+    const second = await observeChatRights(context, target);
+    const after = await stores();
+    const end = await identity();
+    if (!second || end.state !== "matched" || end.serverId !== start.serverId ||
+        !isDeepStrictEqual(before, after) || !isDeepStrictEqual(first, second) ||
+        (second.expiresAt !== undefined && second.expiresAt <= Date.now())) return unverified;
+    return second.result;
+  } catch { return unverified; }
 }
 
 async function decideActor(ctx: Observation, local: ActorRow & { kind: ActorKind }, lifecycleUid: string,
