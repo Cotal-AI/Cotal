@@ -1,5 +1,11 @@
 # @cotal-ai/core
 
+## 0.243.1
+
+### Patch Changes
+
+- f317653: A page that imports `@cotal-ai/core/browser-control` bundles again with a tool that refuses Node modules, such as esbuild. Since 0.241.0 that entry also pulled in the Node transport.
+
 ## 0.243.0
 
 ### Patch Changes
