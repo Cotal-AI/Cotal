@@ -167,6 +167,18 @@ export function undeclaredArg(e: unknown): string | undefined {
   return (e.details?.find((d) => d.kind === EP_UNDECLARED_ARG) as EpUndeclaredArgDetail | undefined)?.property;
 }
 
+const unsent = new WeakSet<EpEnvelopeError>();
+
+/** Record that this process raised `e` over a call's args, before it published anything. */
+export function markUnsent(e: EpEnvelopeError): EpEnvelopeError {
+  unsent.add(e);
+  return e;
+}
+
+/** Whether `e` was refused here, over the call's args, with nothing published. It rests on the error object
+ *  itself: a refusal that a responder returned is never one, whatever its outcome and details say. */
+export const refusedUnsent = (e: unknown): boolean => e instanceof EpEnvelopeError && unsent.has(e);
+
 /** The bound instance a caller-side {@link EP_UNDECLARED_ARG} refusal names, or `undefined` when the
  *  request bound none. A surface naming the version skew asks this instance for its version. */
 export function undeclaredArgInstance(e: unknown): string | undefined {
