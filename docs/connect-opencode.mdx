@@ -162,5 +162,5 @@ not edited. See [Skill stacks](agent-files.mdx#skill-stacks).
 - Cotal doesn't rewrite your OpenCode configuration. The launched agent inherits your configured MCP servers, so check which tools those servers make available before launch.
 - OpenCode runs tools without asking by default. In **Ask** mode, most tools prompt, including reads of `.env` files other than `.env.example`. You can answer in Cotal or the OpenCode terminal. The first reply wins.
 - **Allow always** lasts for the session on 1.x. On 2.x it saves a rule for the project, so use **Allow once** if you don't want that rule to persist.
-- OpenCode can take up to two minutes to start. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
+- OpenCode can take minutes to start. Cotal waits two minutes for it, and on 1.x up to 400 seconds as long as its server answers. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
 - On 1.x, `/new` resets the context and keeps the Cotal identity. On 2.x, Cotal stays with the session it launched rather than following `/new`. Launch another agent if you want a separate Cotal conversation.

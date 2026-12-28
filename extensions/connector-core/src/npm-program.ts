@@ -15,12 +15,13 @@ export function npmProgram(named: string, env: NodeJS.ProcessEnv, executable = (
   };
   if (/[\\/]/.test(named)) return behind(named) ?? named;
   const path = env[Object.keys(env).find(key => key.toLowerCase() === "path") ?? "PATH"] ?? "";
+  const files = /\.(?:exe|cmd)$/i.test(named) ? [named] : [`${named}.exe`, `${named}.cmd`];
   for (const folder of path.split(";").filter(Boolean)) {
-    // A relative folder on PATH is relative to this process, so it is made absolute here and not left for the child's own folder to decide.
-    const native = resolve(folder, `${named}.exe`);
-    if (isFile(native)) return native;
-    const shim = resolve(folder, `${named}.cmd`);
-    if (isFile(shim)) return behind(shim) ?? shim;
+    for (const name of files) {
+      // A relative folder on PATH is relative to this process, so it is made absolute here and not left for the child's own folder to decide.
+      const file = resolve(folder, name);
+      if (isFile(file)) return behind(file) ?? file;
+    }
   }
   return named;
 }

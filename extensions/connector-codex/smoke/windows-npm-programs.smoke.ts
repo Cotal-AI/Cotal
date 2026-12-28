@@ -8,7 +8,7 @@
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { npmProgram } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { codexProgram } from "../src/codex-program.js";
@@ -69,7 +69,13 @@ try {
   check("a command file with nothing behind it is the answer, and a file further down is not started in its place", claude("claude", broken, npm) === join(broken, "claude.cmd") && codex("codex", broken, npm) === join(broken, "codex.cmd"));
   check("a path in a comment or an echo is not the program", claude("claude", commented) === join(commented, "claude.cmd") && claude(join(commented, "claude.cmd")) === join(commented, "claude.cmd"));
   check("a comment before the line that starts the program does not hide that line", claude("claude", later) === join(later, claudeExe));
-  check("a relative folder on PATH gives an absolute path, never one the child's own folder would complete", claude("claude", ".") === "claude" && claude("claude", relative(process.cwd(), native)) === join(native, "claude.exe"));
+  check("a name with its ending is that one file on PATH", claude("claude.exe", npm, native) === join(native, "claude.exe") && claude("claude.cmd", native, npm) === join(npm, claudeExe) && claude("claude.exe", npm) === "claude.exe");
+  const here = process.cwd();
+  process.chdir(root);
+  try {
+    const found = claude("claude", "empty", "native");
+    check("a relative folder on PATH gives an absolute path, never one the child's own folder would complete", isAbsolute(found) && found === join(process.cwd(), "native", "claude.exe") && claude("claude", ".") === "claude", found);
+  } finally { process.chdir(here); }
   check("nothing on PATH leaves the name as it is", claude("claude", empty) === "claude" && npmProgram("claude", {}, undefined, "win32") === "claude");
   check("other systems keep the name", npmProgram(join(npm, "claude.cmd"), env(npm), undefined, "linux") === join(npm, "claude.cmd") && codexProgram("codex", env(npm), "darwin") === "codex");
   const runs = [claude("claude", npm), codex("codex", npm)].map(program => spawnSync(program, ["--version"], { encoding: "utf8", timeout: 30_000 }));

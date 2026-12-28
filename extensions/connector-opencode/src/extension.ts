@@ -23,7 +23,7 @@ import { applyOpenCodeConfig } from "./launch-config.js";
 import { withoutSeatOwnEnv } from "./seat-own-env.js";
 import { opencodeLine } from "./opencode-line.js";
 import { assertContinuationLaunch, mintSessionStatePath } from "./session-continuation.js";
-import { OPENCODE_READINESS_TIMEOUT_MS } from "./startup.js";
+import { OPENCODE_READINESS_TIMEOUT_MS, opencodePinMissing } from "./startup.js";
 
 /** The bundled in-process plugin (esbuild → `dist/plugin/index.js`). A DIRECTORY target, not a
  *  file: OpenCode 2.x drops a file plugin path (`configured plugin path must be a directory`)
@@ -352,6 +352,16 @@ export async function withSharedOpenCode<T>(options: SharedOpenCodeOptions, run:
   }
 }
 
+/** Put the operator's pin into the seat's environment as the program itself, under one name: Windows keeps the letter case the person used. */
+function pinProgram(pinned: string, env: Record<string, string>): void {
+  const program = npmProgram(pinned, env);
+  if (process.platform === "win32") {
+    if (!/[\\/]/.test(program)) throw new Error(opencodePinMissing(pinned));
+    for (const key of Object.keys(env)) if (key.toUpperCase() === "COTAL_OPENCODE_BIN") delete env[key];
+  }
+  env.COTAL_OPENCODE_BIN = program;
+}
+
 export function buildLaunch(opts: LaunchOpts): LaunchSpec {
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.
@@ -380,7 +390,7 @@ export function buildLaunch(opts: LaunchOpts): LaunchSpec {
       ...nameEnv(opts), ...skillsEnv(opts.skills),
     };
     const pinned = process.env.COTAL_OPENCODE_BIN?.trim();
-    if (pinned) env.COTAL_OPENCODE_BIN = npmProgram(pinned, env);
+    if (pinned) pinProgram(pinned, env);
     const found = opts.resolvedBinaries?.opencode || (!pinned && process.platform === "win32" ? "opencode" : undefined);
     if (found) env.COTAL_OPENCODE_RESOLVED_BIN = npmProgram(found, env);
     // The AG-UI event plane. Supporting connectors arm by default; `events: false` is the explicit

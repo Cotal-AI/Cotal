@@ -436,7 +436,8 @@ subagent in the background stays open after the agent's own turn.
 ## Startup diagnostics
 
 The launcher waits 120 seconds for the plugin's session handshake and keeps poking the server throughout that window.
-The manager waits 125 seconds so a timed-out launcher can stop its server and report the failure.
+On 1.x it waits longer while the server answers its health check: until 10 seconds after the last answer, and at most 400 seconds.
+The manager waits 405 seconds so a timed-out launcher can stop its server and report the failure.
 OpenCode 1.19.5 may spend about 60 seconds recovering dependency-install locks left by a first model-catalog lookup before loading the plugin.
 Cotal does not modify those locks.
 
