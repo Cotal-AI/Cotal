@@ -2,8 +2,8 @@ import { resolve } from "node:path";
 import { skillPluginArgs } from "./skill-plugins.js";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { fileURLToPath } from "node:url";
-import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, skillsEnv } from "@cotal-ai/connector-core";
+import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type AgentDef, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
+import { aclEnv, claudeLaunchInstructions, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, seatGuidance, skillsEnv } from "@cotal-ai/connector-core";
 import { carriedForkRecord, claudeResumeTranscript, placeCarried, refuseCarriedLaunch } from "./carried.js";
 import { CLAUDE_READY_TEXTS, CLAUDE_STARTUP_BLOCKERS, CLAUDE_WORKSPACE_TRUST_REPLIES } from "./trust.js";
 import { assertChannelServerDeclared, claudeUserMcpEnvKeys } from "./user-mcp.js";
@@ -130,6 +130,14 @@ function pushMcpConfigArgs(
   }
   if (exclusive) args.push("--strict-mcp-config");
   args.push("--mcp-config", mcpConfig);
+}
+
+/** What a launch adds to Claude's system prompt: the persona, then what the tool server's instructions
+ *  have no room for, with the rules of the agent's Operating Model last. */
+function launchSystemText(opts: LaunchOpts, def: AgentDef | undefined, env: NodeJS.ProcessEnv): string {
+  const rest = claudeLaunchInstructions({ name: opts.name, space: opts.space, creds: opts.creds, userAuth: opts.userAuth, feedbackKey: env.COTAL_FEEDBACK_KEY?.trim() || undefined,
+    capabilities: opts.capabilities?.length ? opts.capabilities : def?.capabilities, guidance: seatGuidance(env) });
+  return def?.persona ? `${def.persona}\n\n${rest}` : rest;
 }
 
 /**
@@ -387,14 +395,12 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       pushMcpConfigArgs(args, artifacts, shared, mcpServers, exclusive);
 
       if (agentFile) env.COTAL_AGENT_FILE = agentFile;
-      if (def?.persona) {
-        // A persona can carry private project vocabulary or instructions. Passing its body through
-        // `--append-system-prompt` publishes it in the process argv to every same-host observer.
-        // Claude Code has a native file-shaped input, so write the text owner-only and expose only
-        // its path. No text-argv fallback: failing to create a private carrier refuses the launch.
-        // The file must outlive buildLaunch for startup and resume, so it is a launch artifact too.
-        args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", def.persona));
-      }
+      // A persona can carry private project vocabulary or instructions. Passing its body through
+      // `--append-system-prompt` publishes it in the process argv to every same-host observer.
+      // Claude Code has a native file-shaped input, so write the text owner-only and expose only
+      // its path. No text-argv fallback: failing to create a private carrier refuses the launch.
+      // The file must outlive buildLaunch for startup and resume, so it is a launch artifact too.
+      args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", launchSystemText(opts, def, env)));
       args.push(...chosen.args);
       Object.assign(env, chosen.env);
 

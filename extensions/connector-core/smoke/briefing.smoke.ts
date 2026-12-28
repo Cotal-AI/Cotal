@@ -9,12 +9,16 @@ import {
   ATTENTION_GUIDANCE,
   BRIEFING_HARNESSES,
   briefing,
+  CLAUDE_INSTRUCTIONS_LIMIT,
+  claudeLaunchInstructions,
+  claudeServerInstructions,
   CHANNEL_GUIDANCE,
   cotalToolSpecs,
   feedbackLine,
   GATEWAY_TOOLS,
   MESH_FIRST_STEER,
   ORIENTATION_BOOTSTRAP,
+  REPLY_ETIQUETTE,
   REPLY_GUIDANCE,
   TOOL_STEER,
   WORKFLOW_STEER,
@@ -155,6 +159,30 @@ cell("each launched harness says how a peer message arrives, in its own shape", 
     pi: /user messages tagged 📨/,
   };
   for (const [h, re] of Object.entries(arrival)) assert.match(briefing(cfg, h as BriefingHarness), re, h);
+});
+
+cell("Claude Code's server instructions stay below what it keeps, for the longest names", () => {
+  const long = "n".repeat(128);
+  for (const config of [cfg, { ...cfg, displayName: long, role: long, space: long }, { ...cfg, displayName: long, role: long, space: long, guidance: "rule ".repeat(800) }]) {
+    const text = claudeServerInstructions(config);
+    assert.ok(text.length <= CLAUDE_INSTRUCTIONS_LIMIT, `${text.length} characters, ${CLAUDE_INSTRUCTIONS_LIMIT} are kept`);
+    assert.ok(text.endsWith(REPLY_ETIQUETTE), text.slice(-80));
+  }
+});
+
+cell("Claude Code's server instructions say how to answer before the channel rules", () => {
+  const text = claudeServerInstructions(cfg), reply = text.indexOf(REPLY_GUIDANCE), channels = text.indexOf(CHANNEL_GUIDANCE);
+  assert.ok(reply > 0 && channels > reply, `${reply} ${channels}`);
+});
+
+cell("Claude Code's two parts hold the whole briefing once, and the owner's rules only in the launch's part", () => {
+  const rules = "Ask Ada before you publish.";
+  for (const config of [{ ...cfg, guidance: rules }, { ...cfg, creds: "CREDS", guidance: rules }, { ...cfg, creds: "CREDS", capabilities: ["spawn", "run"], guidance: rules }]) {
+    const server = claudeServerInstructions(config), launch = claudeLaunchInstructions(config);
+    assert.deepEqual([...server.split("\n\n"), ...launch.split("\n\n")].sort(), briefing(config, "claude-code").split("\n\n").sort());
+    assert.ok(launch.endsWith(`\n\n${rules}`) && !server.includes(rules), launch.slice(-60));
+  }
+  assert.ok(!claudeLaunchInstructions(cfg).includes("undefined"));
 });
 
 cell("the gateway briefing leaves the arrival sentence out", () => {

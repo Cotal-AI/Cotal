@@ -6,9 +6,10 @@
  * the artifact this suite loads.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { claudeLaunchInstructions } from "@cotal-ai/connector-core";
 import { claudeConnector } from "../dist/index.js";
 
 let passed = 0;
@@ -38,7 +39,20 @@ try {
   check("the persona body is absent from every Claude argv token", !spec.args.some((arg) => arg.includes(marker)), spec.args);
   check("Claude has no text-prompt argv fallback", !spec.args.includes("--append-system-prompt"), spec.args);
   const fileExists = personaFile.length > 0 && existsSync(personaFile);
-  check("the private persona file preserves the full persona", fileExists && readFileSync(personaFile, "utf8") === marker);
+  const added = claudeLaunchInstructions({ name: "claude-persona", space: "smoke" });
+  check("the private persona file holds the full persona, then the rest of Cotal's briefing", fileExists && added.includes("cotal_feedback") && readFileSync(personaFile, "utf8") === `${marker}\n\n${added}`);
+
+  const rules = `Your lead decides.\n${"A rule of the Operating Model. ".repeat(400)}\nThe last rule.`, skills = join(root, "skills");
+  mkdirSync(skills);
+  writeFileSync(join(skills, "guidance.md"), `${rules}\n`);
+  const view = { revision: 0, skills: [] } as unknown as NonNullable<Parameters<typeof claudeConnector.buildLaunch>[0]["skills"]>["view"];
+  for (const [label, configPath] of [["with an agent file", agentFile], ["without an agent file", undefined]] as const) {
+    const guided = claudeConnector.buildLaunch({ space: "smoke", name: "claude-guided", ...(configPath ? { configPath } : {}), events: false, skills: { view, dir: skills, guided: true } });
+    const text = readFileSync(guided.args[guided.args.indexOf("--append-system-prompt-file") + 1] ?? "", "utf8");
+    check(`the rules of the Operating Model reach Claude complete and last, ${label}`, text.endsWith(`\n\n${rules}`) && text.startsWith(configPath ? marker : added.slice(0, 40)), text.length);
+    check(`no rule stands in an argument, ${label}`, !guided.args.some((arg) => arg.includes("Operating Model")));
+    for (const file of guided.artifacts ?? []) rmSync(file, { recursive: true, force: true });
+  }
 
   if (process.platform !== "win32") {
     const fileMode = fileExists ? statSync(personaFile).mode & 0o777 : -1;
