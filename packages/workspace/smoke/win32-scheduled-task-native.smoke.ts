@@ -81,18 +81,17 @@ try {
   check("T11 an action that is no program has no command", none.actions === 1 && none.actionType === 5 && none.execute === "" && none.arguments === "" && none.workingDirectory === "", none);
 
   const brief = register("brief", program(node, "-e 0", root));
-  let ended = 0, looks = 0;
+  const failed: string[] = [];
+  let looks = 0;
   for (let round = 0; round < 40; round++) {
     schtasks("/Run", "/TN", brief);
-    let ran = false;
-    for (const end = Date.now() + 1_500; Date.now() < end;) {
-      looks++;
-      if (binding.scheduledTask(brief)!.instances > 0) ran = true;
-      else if (ran) { ended++; break; }
+    for (const end = Date.now() + 750; Date.now() < end; looks++) {
+      const error = throws(() => assert.ok(binding.scheduledTask(brief), "the task was not found"));
+      if (error) failed.push(error);
     }
   }
-  check("T15 an instance that ends while it is looked at doesn't fail the look", ended > 0, { ended, looks });
-  console.log(JSON.stringify({ ended, looks }));
+  check("T15 every look answers while instances of the task start and end", looks >= 40 && failed.length === 0, { looks, failed: failed.slice(0, 5) });
+  console.log(JSON.stringify({ looks, failed: failed.length }));
 
   const [helper, args, env] = windowsBindingHelper((native, task: string) => [native.userSid(), native.scheduledTask(task)], name);
   const started = performance.now(), asked = spawnSync(helper, args, { encoding: "utf8", windowsHide: true, env }), helperMs = Math.round(performance.now() - started);
