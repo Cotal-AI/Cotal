@@ -1149,7 +1149,7 @@ export function hasIdpSpaceCatalog(dir: string, idpUrl: string, sub: string): bo
 /** Revoke the session server-side (sign out). A 401 back means the session is already dead —
  *  the goal state, treated as success; any other failure is thrown because a still-live
  *  server-side session is a real leak the operator must hear about. */
-export async function revokeIdpSession(idpUrl: string, sessionToken: string): Promise<void> {
+export async function revokeIdpSession(idpUrl: string, sessionToken: string, cancel?: AbortSignal): Promise<void> {
   const base = normalizeIdpUrl(idpUrl);
   jwtCache.delete(`${base}\0${sessionToken}`); // this process stops minting from it now, not within the hold
   const res = await idpFetch(`${base}/sign-out`, {
@@ -1157,7 +1157,7 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
     redirect: "manual",
     headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
     body: "{}",
-  });
+  }, cancel);
   if (!res.ok && res.status !== 401) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`idp logout: ${base}/sign-out failed (HTTP ${res.status}) - the server-side session may still be alive`);
