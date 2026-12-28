@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 49;
+const EXPECTED_CELLS = 50;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -574,6 +574,17 @@ try {
     check("bytes that are not the declared ones are refused at the commit with no record, and the next sweep removes their blocks, but never one that cannot ask which uploads are under way",
       /the bytes hash to/.test(mismatch) && /not-executed/.test(mismatch) && !(await metaPresent(claimed)) && left === 4 && unwired.uploadsRemoved === 0 && leftUnwired === 4 && (await stored(claimed, wrong)) === 0,
       { mismatch, left, leftUnwired });
+
+    // The bound on held bytes is one for all callers.
+    const near = [71, 72, 73].map((seed) => bytesOf(60_000, seed)), ids: string[] = [];
+    for (const [i, c] of [alice, carol].entries()) ids.push(await beginLarge(c, 60_000, sha(near[i])));
+    const kept = large.staging.own(ids[0], alice)!, spilled = large.staging.own(ids[1], carol)!, together = large.staging.heldBytes();
+    for (const [i, c] of [alice, carol].entries()) { await send(c, ids[i], near[i]); await commitLarge(c, ids[i]); await confirm(c, "team.large", sha(near[i])); }
+    const opened = await Promise.all([0, 1].map(async (i) => sha(await fetchAll(bob, "team.large", sha(near[i]))) === sha(near[i])));
+    const third = await beginLarge(carol, 60_000, sha(near[2])), again = large.staging.own(third, carol)!.streamed === undefined;
+    large.staging.drop(third);
+    check("uploads of two agents that do not fit in memory together: the second goes to the store as it arrives, both open, and the next one is held again",
+      kept.streamed === undefined && spilled.streamed !== undefined && together === 60_000 && opened.every(Boolean) && again && large.staging.heldBytes() === 0, { together, opened, again });
 
     // A commit cut between its reservation and its record, by a daemon that is gone.
     const cutBytes = bytesOf(150_000, 64), cutDigest = sha(cutBytes), gone = randomUUID().replaceAll("-", "");

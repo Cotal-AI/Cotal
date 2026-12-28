@@ -67,7 +67,9 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   channel message names a file with a `ref`, that release attaches it once the sender confirms it. Do not
   change the space's store while the earlier release runs: it leaves the rows of shares and of an
   interrupted cleanup behind. Once the new
-  store has rows too, later store changes are refused until `cotal clean store` has run.
+  store has rows too, later store changes are refused until `cotal clean store` has run. A release that takes at
+  most 256 MiB per file cannot open a file that went to the store as it arrived, and its cleanup removes that
+  file. Save such files elsewhere before you go back.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that
   comes back and preloads the request account beside the space's own. On a broker with the full account
@@ -435,8 +437,8 @@ index that only lost its generation marker needs neither: the daemon puts the ma
 
 - On a direct store, a link already handed out keeps working until it expires, even after the reader
   loses access. The store also sees each uploader's and reader's network address.
-- The default store sets no limit on one file. The daemon holds an upload of up to 256 MiB in memory until
-  its commit, and writes a larger one to the store as it arrives. The files take their size on the
+- The default store sets no limit on one file. The daemon holds at most 256 MiB of uploads in memory until their
+  commits, for all agents together. An upload that does not fit goes to the store as it arrives. The files take their size on the
   broker's disk, which also holds the messages. A [storage limit](#storage-limits) holds down what people
   upload, but it reserves no disk space: it counts the sizes of files, and neither the messages nor what an
   ended upload left behind until the daemon removes it. Cotal creates its streams with one replica. If you

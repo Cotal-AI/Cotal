@@ -12,8 +12,8 @@
  * and counted, until its commit settles. So overlapping commits cannot refill the bound while earlier
  * buffers are still held. A chunk that carries no byte makes no progress and is refused.
  *
- * An upload too large to hold is streamed: each full block goes to the store as it fills, and only the tail and
- * a running hash stay here. It counts as an upload, and for the space's storage limits, but not for the bound
+ * An upload that does not fit beside the ones held here is streamed: each full block goes to the store as it fills,
+ * and only the tail and a running hash stay here. It counts as an upload, and for the space's storage limits, but not for the bound
  * on bytes held in memory. Its own bound is {@link STREAM_WINDOW_BYTES}. The sweep asks {@link StagingLedger.holds}
  * before it removes an upload's blocks.
  */
@@ -94,6 +94,11 @@ export class StagingLedger {
   chargeOf(caller: Caller): { uploads: number; bytes: number } {
     const mine = this.charged(caller);
     return { uploads: mine.length, bytes: mine.reduce((n, s) => n + s.size, 0) };
+  }
+
+  /** The declared bytes of every upload held in memory, for all callers together. */
+  heldBytes(): number {
+    return [...this.open.values(), ...this.committing].reduce((n, s) => n + (s.streamed === undefined ? s.size : 0), 0);
   }
 
   /** Add the declared bytes charged now to `sums`, by owner. */

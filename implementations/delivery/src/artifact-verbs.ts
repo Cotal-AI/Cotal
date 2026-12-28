@@ -113,7 +113,7 @@ export interface VerbDeps {
   /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
   direct?: () => DirectDeps | undefined;
   now?: () => number;
-  /** The largest upload held in memory until its commit. Absent: {@link ARTIFACT_MAX_BYTES}. */
+  /** The most bytes of uploads held in memory until their commits, for all callers together. Absent: {@link ARTIFACT_MAX_BYTES}. */
   heldBytes?: number;
   /** Ordered test barriers: awaited at the named point of a real handler, so a cell holds a verb there
    *  and drives the sweep or a quiesce against it. Absent in a running daemon. */
@@ -203,10 +203,8 @@ export class ArtifactVerbs {
     if (args.size === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
     const { objects } = this.stores("put-begin");
     const direct = this.deps.direct?.();
-    // Without a direct store a small upload is held in this process until its commit, and a larger one goes to the
-    // store block by block.
-    const streamed = direct === undefined && args.size > (this.deps.heldBytes ?? ARTIFACT_MAX_BYTES);
-    if (streamed && objects.uploads === undefined) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
+    const mayHold = this.deps.heldBytes ?? ARTIFACT_MAX_BYTES;
+    if (direct === undefined && objects.uploads === undefined && args.size > mayHold) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${mayHold}-byte artifact limit; nothing was staged`);
     const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
     if (direct !== undefined) directPutChecks(args, sctx.replyFits !== undefined);
@@ -215,7 +213,10 @@ export class ArtifactVerbs {
         const fence = writeFence(scope);
         return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING));
       }
-      // The staging bound is checked and charged in one step.
+      // Without a direct store an upload is held in this process until its commit while all held ones together fit,
+      // and goes to the store block by block when they don't. The staging bound is checked and charged in one step.
+      const streamed = this.staging.heldBytes() + args.size > mayHold;
+      if (streamed && objects.uploads === undefined) throw notExecuted("resource-exhausted", "put-begin: the uploads under way take all the memory for them; nothing was staged, try again later");
       const over = this.staging.refusal(caller, args.size, streamed);
       if (over !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${over}`);
       scope.fence.check(scope.generation, "staging the upload");
