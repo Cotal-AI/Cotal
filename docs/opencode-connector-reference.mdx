@@ -345,6 +345,13 @@ in-process plugin does everything.
   example after its link was down for longer than the ack wait, and the broker may then
   redeliver it. Delivery stays at-least-once: see
   [Durable transport](presence-and-delivery.mdx#durable-transport).
+- **A failed turn does not repeat its messages.** OpenCode keeps a prompt it took in the session,
+  also when the model then fails. So the next prompt, whether the connector sends it or you type it,
+  tells the agent to go on where it stopped. The connector reads the session's user messages first
+  and sends in full only a message the session does not hold, as after `/new`. While the session
+  cannot be read, those messages wait and no role request is taken. An owner's command still runs.
+  On 1.x the connector tries again after 1 second, doubling to 30 seconds. On 2.x the next try comes
+  with the broker's redelivery, after one ack wait, or with a new message.
 - **An unanswered direct message gets one reminder on 2.x.** When a turn that carried a live
   direct message, role request or `@mention` ends cleanly and no `cotal_dm`, `cotal_send` or
   `cotal_anycast` call succeeded in it, the connector submits one short turn. That turn reminds the
@@ -493,8 +500,10 @@ they have not loaded within 10 seconds, because the list is incomplete until the
 OpenCode's cold server bootstrap can take longer than the generic 30-second manager check;
 the connector declares a two-minute readiness window for this check and the mesh join.
 
-On 2.x the connector also stores the pinned model, with its variant, on the session it creates, and
-on a session it continues, reopens or forks that stores none. OpenCode ends a turn on a stored model
+On 2.x the connector stores the pinned model and variant on a new session. It also restores that
+pin when it continues, reopens, or forks a session that stores no model. A plugin reload that ends
+the old setup before reattaching restores a missing pin too. If the setups overlap, the new setup
+takes over the running seat and leaves its session as it is. OpenCode ends a turn on a stored model
 that it does not list with Model unavailable, and the agent shows a model condition. The naming
 request's session stores the same model. These limits apply:
 

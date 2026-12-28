@@ -18,12 +18,20 @@ import { parseServiceCallerPayloadRecord, serviceCallerPayloadCheck, SERVICE_CAL
 const decoder = new TextDecoder("utf-8", { fatal: true });
 interface EffectiveEndpointCaller { capabilities: EpCapability[]; expiresAt?: number; evidenceDigest?: string }
 export async function effectiveEndpointCaller(registry: LifecycleRegistry, accountPublicKey: string, ledgerDir: string,
-  grantee: ServicePrincipal): Promise<EffectiveEndpointCaller> {
+  grantee: ServicePrincipal, scoped?: { endpoint: string; instanceId: string; command: string; onRead?(kind: "actor" | "policy"): void }): Promise<EffectiveEndpointCaller> {
   const { space, authKv, jsm } = registryStores(registry);
-  const current = findActorUnified(ledgerDir, grantee.owner, grantee.actor);
+  const readActor = (owner: string, actor: string) => {
+    scoped?.onRead?.("actor");
+    return findActorUnified(ledgerDir, owner, actor);
+  };
+  const current = readActor(grantee.owner, grantee.actor);
   if (!current || current.lifecycleUid !== grantee.lifecycleUid)
     throw new EpEnvelopeError("permission-denied", "endpoint caller lifecycle is not the current actor grant");
-  const policy = await readNativeServiceCallerPolicy(registry, { accountPublicKey, space, grantee });
+  const readPolicy = (principal: ServicePrincipal) => {
+    scoped?.onRead?.("policy");
+    return readNativeServiceCallerPolicy(registry, { accountPublicKey, space, grantee: principal });
+  };
+  const policy = await readPolicy(grantee);
   if (!policy) return { capabilities: [] };
   // Eligibility is re-established from current exact ledger ancestry below for every grant.
   const read = async <T>(key: string, parse: (raw: unknown) => T): Promise<T | undefined> => {
@@ -43,12 +51,14 @@ export async function effectiveEndpointCaller(registry: LifecycleRegistry, accou
   let expiresAt = Number.MAX_SAFE_INTEGER;
   for (const grant of policy.row.grants) {
     if (grant.status.state !== "active") continue;
+    if (scoped && (scoped.endpoint !== grant.endpoint || scoped.instanceId !== grant.instanceId ||
+      (scoped.command !== "describe" && !grant.capabilities.some(cap => cap.command === scoped.command)))) continue;
     const source = grant.source;
     if (source.kind !== "service-owner")
       throw new EpEnvelopeError("permission-denied", "delegated endpoint caller issuance is unsupported");
     const parents = await callerParentRefs({ space, ledgerDir, grantee, capabilities: grant.capabilities, expectedRefs: grant.parentRefs,
       service: { endpoint: grant.endpoint, instanceId: grant.instanceId, approvalDigest: grant.serviceApprovalDigest },
-      readPolicy: async parent => (await readNativeServiceCallerPolicy(registry, { accountPublicKey, space, grantee: parent }))?.row });
+      readPolicy: async parent => (await readPolicy(parent))?.row, ...(scoped?.onRead ? { readActor } : {}) });
     if (canonicalJson(parents) !== canonicalJson(grant.parentRefs))
       throw new EpEnvelopeError("permission-denied", "endpoint caller parent lifecycle or covering grants changed");
     const asg = await read(`svcasg.${endpointToken(grant.endpoint)}.${grant.instanceId}`, parseServiceAssignmentRecord);
@@ -79,10 +89,10 @@ export async function effectiveEndpointCaller(registry: LifecycleRegistry, accou
   }
   // Reads are fresh observations, not a linearized revoke fence. Re-read the complete policy after
   // authority resolution so a revoke/append that landed during the walk never releases stale rows.
-  const final = await readNativeServiceCallerPolicy(registry, { accountPublicKey, space, grantee });
+  const final = await readPolicy(grantee);
   if (!final || final.revision !== policy.revision || canonicalJson(final.row) !== canonicalJson(policy.row))
     throw new EpEnvelopeError("permission-denied", "endpoint caller policy changed during issuance");
-  const latest = findActorUnified(ledgerDir, grantee.owner, grantee.actor);
+  const latest = readActor(grantee.owner, grantee.actor);
   if (!latest || latest.lifecycleUid !== grantee.lifecycleUid || latest.kind !== current.kind || latest.parent !== current.parent)
     throw new EpEnvelopeError("permission-denied", "endpoint caller lifecycle changed during issuance");
   return { capabilities, ...(capabilities.length ? { expiresAt } : {}), evidenceDigest: contractDigest(evidence) };

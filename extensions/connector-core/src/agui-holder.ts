@@ -19,11 +19,19 @@
  */
 import type { AguiEvent, CotalMeta } from "./agui.js";
 import { AguiEmitterHalted, type AguiEmitter, type HeldTerminal, type ReportedTerminal } from "./agui-emitter.js";
-import { haltCause, haltRetryReport } from "./agui-halt-cause.js";
+import { haltRefusal, recordRefusal, refusalRetryReport } from "./agui-halt-cause.js";
 
-/** The longest wait between re-establish attempts while the emitter keeps halting. */
+/** The longest wait between re-establish attempts while the same refusal persists. */
 const HALT_RETRY_CEILING_MS = 300_000;
 const HALT_REPORT_INTERVAL_MS = 60_000;
+const HALT_STATUS_REASON: Record<AguiEmitterHalted["reason"], string> = {
+  "duplicate-ack": "The broker returned a duplicate acknowledgement for an event frame.",
+  "cas-loss": "The event channel advanced beyond the publisher's expected position.",
+  "egress-policy": "An event frame contained tool data that cannot be sent on this channel.",
+  "egress-unreadable": "An event frame could not be checked for private data.",
+  "egress-extra-property": "An event frame contained an unexpected field.",
+  "egress-run-error": "An event frame contained private run error details.",
+};
 
 /**
  * The connector's hooks into an {@link AguiEmitterHolder}.
@@ -48,8 +56,9 @@ export interface AguiEmitterHolderHooks {
    */
   sourceEnd: (path: string) => Promise<string>;
   /** The wait between re-establish attempts while the plane stays down. The first attempt after
-   *  a failure is at once; this paces the ones after it. Default one second. A halt waits this
-   *  long first, then twice as long while the cause is unchanged, up to five minutes. */
+   *  a transient failure is at once; this paces the ones after it. Default one second. A halt waits this
+    *  long first, then twice as long while the cause is unchanged, up to five minutes. The same
+    *  backoff applies to a refused record at an unchanged position. */
   retryMs?: number;
   /**
    * Told which run {@link AguiEmitterHolder.closeRun} closed, so the connector's own mapper can
@@ -90,12 +99,13 @@ export interface AguiEmitterHolderHooks {
   endOpen?: (runId: string, timestamp: number) => AguiEvent[];
 }
 
-/** Report an event-plane failure and the next retry, with a short summary for an unchanged halt. */
+/** Report an event-plane failure and the next retry, summarizing repeated refusals. */
 export function eventPlaneStopped(opts: { log: (line: string) => void }): (e: Error, retryInMs: number | null) => void {
   return (e, retryInMs) => {
-    const suppressed = haltRetryReport.get(e);
+    const suppressed = refusalRetryReport.get(e);
     if (suppressed === null) return;
-    const detail = suppressed === undefined ? e.message : `halt cause unchanged (${suppressed} ${suppressed === 1 ? "retry" : "retries"} suppressed)`;
+    const kind = e instanceof AguiEmitterHalted ? "halt" : "record refusal";
+    const detail = suppressed === undefined ? e.message : `${kind} cause unchanged (${suppressed} ${suppressed === 1 ? "retry" : "retries"} suppressed)`;
     opts.log(
       `AG-UI emitter stopped: ${detail}` +
         (retryInMs === null ? "" : retryInMs === 0 ? "; re-establishing the event plane now" : `; re-establishing the event plane in ${retryInMs}ms`),
@@ -110,8 +120,8 @@ function reasonOf(failure: unknown): string {
 }
 
 /**
- * Holds at most one {@link AguiEmitter} at a time, started on first adopt and re-established at
- * once after a failure.
+ * Holds at most one {@link AguiEmitter} at a time, started on first adopt and re-established
+ * after a failure.
  *
  * `T` is the connector's source record type; the holder never inspects one. It owns four things —
  * WHEN the emitter starts, that ONE runs at a time, that everything touching it is serialized,
@@ -127,18 +137,13 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
    * The failure the plane is down for. While set, this holder starts and pumps nothing; it clears
    * when {@link revive} re-establishes the plane.
    *
-   * The re-establish runs AT ONCE, off the failing step: a seat whose plane is down is a seat
-   * whose turns are missing from the wire, and nothing is gained by waiting to find out whether
-   * the fault has cleared. While it stays down the attempts follow every `retryMs`, a fixed wait:
-   * a standing fault costs one start a second, and the plane is back within that second of the
-   * fault clearing, whether or not the agent is doing anything. A HALT is different: the emitter
-   * refused something a retry cannot clear by itself, and every start republishes the refused
-   * frame, so its wait doubles from `retryMs` up to {@link HALT_RETRY_CEILING_MS} while the cause
-   * is unchanged. This is the same recovery a connector restart runs: `start()` settles a pending
-   * frame before reading anything new. The log reports the full cause once, then summarizes repeats.
+   * A transient failure gets one immediate re-establish attempt and then a fixed `retryMs` wait.
+   * For a halt or a refused record, each start can repeat expensive work, so the wait doubles
+   * from `retryMs` to {@link HALT_RETRY_CEILING_MS} while the cause and position stay the same.
+   * The log reports the full cause once, then summarizes repeats.
    */
   private dead?: Error;
-  /** The first failure's time and the latest failure's text, kept until a re-establish has gone
+  /** The first failure's time and the latest reason, kept until a re-establish has gone
    *  through in full. */
   private down?: { since: number; reason: string };
   /** The first adopt's context, kept so a re-establish starts the emitter as the first start did. */
@@ -146,7 +151,7 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
   /** True from a failure until a re-establish has gone through in full. A failure under it is the
    *  plane still down, and the next attempt is paced by `retryMs`; without it, at once. */
   private retried = false;
-  private halt?: { reason: AguiEmitterHalted["reason"]; cause: string; delay: number; reportedAt: number; suppressed: number };
+  private refusal?: { key: string; delay: number; reportedAt: number; suppressed: number };
   private reviveTimer?: ReturnType<typeof setTimeout>;
   /**
    * The turn terminals held while no emitter can take them: ones that arrived while the plane was
@@ -491,7 +496,9 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
     // the cause with a symptom.
     if (this.dead) return;
     this.dead = e;
-    this.down = { since: this.down?.since ?? Date.now(), reason: reasonOf(e) };
+    const record = recordRefusal.get(e);
+    const reason = e instanceof AguiEmitterHalted ? HALT_STATUS_REASON[e.reason] : record?.reason ?? reasonOf(e);
+    this.down = { since: this.down?.since ?? Date.now(), reason };
     // Every terminal the dying emitter still held, and the last turn it had begun on the wire: the
     // terminals it had were handed to it when it was the live one, and the fresh emitter takes
     // them back. With no emitter (a fresh start that failed before it returned) what was carried
@@ -509,34 +516,37 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
     // AT ONCE for the first failure, off this step: a transient fault is over by the time the
     // start runs, and the turns it left unpublished are on the wire before the agent's next
     // action. A failure under a re-establish is the plane still down, paced by `retryMs`, fixed,
-    // so the plane is back within one wait of the fault clearing. A halt is paced from `retryMs`
-    // and doubles up to the ceiling, because each start republishes the frame it refused.
+    // so the plane is back within one wait of the fault clearing. A halt or a refused record is
+    // paced from `retryMs` and doubles up to the ceiling while the refusal stays the same.
     const retryMs = this.hooks.retryMs ?? 1_000;
-    const delay = e instanceof AguiEmitterHalted ? this.haltDelay(e, retryMs) : this.retried ? retryMs : 0;
-    if (!(e instanceof AguiEmitterHalted)) this.halt = undefined;
+    const halt = haltRefusal.get(e);
+    const key = e instanceof AguiEmitterHalted ? JSON.stringify(["halt", e.reason, halt?.position, halt?.cause ?? e.message])
+      : record && JSON.stringify(["record", record.position, record.cause]);
+    const delay = key === undefined ? (this.retried ? retryMs : 0) : this.refusalDelay(e, key, retryMs);
+    if (key === undefined) this.refusal = undefined;
     this.retried = true;
     this.reviveTimer = setTimeout(() => this.revive(), delay);
     try {
       this.hooks.onError(e, delay);
     } finally {
-      haltRetryReport.delete(e);
+      refusalRetryReport.delete(e);
     }
   }
 
-  private haltDelay(error: AguiEmitterHalted, retryMs: number): number {
-    const cause = haltCause.get(error) ?? error.message;
+  private refusalDelay(error: Error, key: string, retryMs: number): number {
     const now = performance.now();
-    const prior = this.halt;
-    if (!prior || prior.reason !== error.reason || prior.cause !== cause) {
-      this.halt = { reason: error.reason, cause, delay: Math.min(retryMs, HALT_RETRY_CEILING_MS), reportedAt: now, suppressed: 0 };
-      return this.halt.delay;
+    const prior = this.refusal;
+    if (prior?.key !== key) {
+      const delay = Math.min(retryMs, HALT_RETRY_CEILING_MS);
+      this.refusal = { key, delay, reportedAt: now, suppressed: 0 };
+      return delay;
     }
     prior.delay = Math.min(prior.delay * 2, HALT_RETRY_CEILING_MS);
     prior.suppressed++;
     if (now - prior.reportedAt < HALT_REPORT_INTERVAL_MS) {
-      haltRetryReport.set(error, null);
+      refusalRetryReport.set(error, null);
     } else {
-      haltRetryReport.set(error, prior.suppressed);
+      refusalRetryReport.set(error, prior.suppressed);
       prior.reportedAt = now;
       prior.suppressed = 0;
     }
@@ -548,7 +558,7 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
    * and a pump on the chain. The start is a fresh `startEmitter`, which reopens the
    * write-ahead log, settles any frame it left pending, and builds the connector's mapper from the
    * bracket state the log holds, before reading on from the stored cursor. A failure here is
-   * reported like the first, and the next attempt follows after `retryMs`.
+   * reported and schedules another attempt.
    *
    * THE EMITTER IS DROPPED WHETHER OR NOT IT HALTED. A failure that leaves it running leaves it
    * running with state the log never accepted: a publish that failed on the wire leaves the frame
@@ -602,7 +612,7 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
       await this.settle(emitter);
       this.reviving = false;
       this.retried = false;
-      this.halt = undefined;
+      this.refusal = undefined;
       this.down = undefined;
     });
   }

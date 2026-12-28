@@ -160,6 +160,15 @@ function meshMode(flags: { space?: string; server?: string }): string | undefine
   catch { return undefined; }
 }
 
+/** What a start that worked still has to say. */
+function launchWarnings(result: ManagedLaunchResult, target: object, { eventsNotice, startupNotice, terminalNotice }: Omit<ReturnType<typeof readManagedLaunch>, "result">): OutputWarning[] {
+  return [
+    ...(eventsNotice ? [{ code: "EVENT_PLANE_NOTICE", target, message: eventsNotice }] : []),
+    ...(startupNotice ? [{ code: "STARTUP_NOTICE", target, message: `${result.name} joined, but ${startupNotice}` }] : []),
+    ...(terminalNotice ? [{ code: "TERMINAL_NOTICE", target, message: terminalNotice }] : []),
+  ];
+}
+
 /** A failed reply for an accepted goal is a terminal result, not a failure to observe the goal.
  *  The terminal can reflect failed preparation or a child exit; it makes no process effect claim. */
 function recordConfirmedLaunchFailure(reply: ManagerReply): void {
@@ -296,6 +305,7 @@ export async function launchManagedPersona(
     // anyway, so the operator must hold the admin tier for the spawn to succeed at all).
     events: eventsRequired ? true : events,
     ...(values["no-event-payloads"] || policy?.eventPayloads === "withheld" ? { eventPayloads: false } : {}),
+    files: values["no-files"] ? false : undefined,
     ...(values.runtime !== undefined ? { runtime: values.runtime.trim() } : {}),
     // #159 B1: the manager replies only on a REAL outcome (presence join / process exit / ~30s
     // readiness backstop) — the start request must outlive that window, not the 5s op default.
@@ -379,14 +389,10 @@ export async function launchManagedPersona(
     const unknown = reply.nativeOutcome !== "executed" || reply.unanswered;
     throw new CommandFailure(unknown ? "unknown" : "failed", unknown ? "OPERATION_UNKNOWN" : "OPERATION_FAILED", reply.error ? oneLine(reply.error) : "the manager did not confirm launch readiness", { target, native, remedy: "inspect `cotal ps` and the selected manager before retrying; this launch was not submitted again" });
   }
-  const { result, eventsNotice, startupNotice, terminalNotice } = readManagedLaunch(reply, { space: t.space, requestedModel: values.model ?? null, detached: values.detach === true }, target);
+  const { result, ...notices } = readManagedLaunch(reply, { space: t.space, requestedModel: values.model ?? null, detached: values.detach === true }, target);
   const { streamsTerminal } = result;
   const presentation = presentationOf(values);
-  const warnings: OutputWarning[] = [
-    ...(eventsNotice ? [{ code: "EVENT_PLANE_NOTICE", target, message: eventsNotice }] : []),
-    ...(startupNotice ? [{ code: "STARTUP_NOTICE", target, message: `${result.name} joined, but ${startupNotice}` }] : []),
-    ...(terminalNotice ? [{ code: "TERMINAL_NOTICE", target, message: terminalNotice }] : []),
-  ];
+  const warnings = launchWarnings(result, target, notices);
   if (observer) {
     try { observer.ready(result, warnings); }
     catch { throw new CommandFailure("partial", "OPERATION_PARTIAL", "the agent joined, but the composite command could not record its native readiness; no replacement was launched", { target, changed: [result], remedy: "inspect the original agent and manager before another launch" }); }

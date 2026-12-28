@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import type { CommandCatalog, CommandListOpts } from "@cotal-ai/core";
 import { piCommandEntries, piRunsCommands, type PiCommandInfo } from "./commands.js";
+import { piCommand } from "./pi-install.js";
 import { askPi } from "./rpc-once.js";
 
 const DIST = new URL(import.meta.url.includes("/dist/") ? "./" : "../dist/", import.meta.url);
@@ -27,7 +28,8 @@ function commandInfos(listed: unknown): PiCommandInfo[] {
 /** `env` is the environment a seat's pi gets, so the list comes from the same configuration. */
 export async function piCommandCatalog(opts: CommandListOpts, env: Record<string, string>): Promise<CommandCatalog> {
   const bin = opts.resolvedBinaries?.pi ?? "pi";
-  const { stdout } = await promisify(execFile)(bin, ["--version"], { env, timeout: 5_000, windowsHide: true });
+  const pi = piCommand(bin, env);
+  const { stdout } = await promisify(execFile)(pi.command, [...pi.args, "--version"], { env: pi.env, timeout: 5_000, windowsHide: true });
   const version = stdout.trim();
   if (!piRunsCommands(version))
     return { supported: false, reason: `pi ${version} sends an extension's /name to its model as text, so its seats run no agent commands; pi 0.84.2 or later runs them` };
