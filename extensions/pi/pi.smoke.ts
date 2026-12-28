@@ -855,8 +855,13 @@ const saysGoOn = (sent?: { content: string }): boolean => /Go on where it stoppe
     driver.onAgentEnd(failedEnd, repeat);
   }
   ok(host.sent.length === 1, "nothing is sent beside a repeat that Pi makes itself");
-  await pause(160);
-  ok(host.sent.length === 2 && saysGoOn(host.sent[1]), "Pi's own repeats use up none of the driver's attempts");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await pause(160);
+    const turn = settled();
+    driver.onAgentStart(turn);
+    driver.onAgentEnd(failedEnd, turn);
+  }
+  ok(host.sent.length === 3 && host.sent.slice(1).every(saysGoOn), "Pi's own repeats use up none of the driver's two attempts");
   driver.requestShutdown();
 }
 
@@ -947,6 +952,86 @@ for (const replaced of [true, false]) {
     host.sent.length === 2 && sent.includes("body m1") === replaced && saysGoOn(host.sent[1]) === !replaced,
     replaced ? "a session that replaced the failed one gets the message in full" : "a reloaded session is told to go on",
   );
+  driver.requestShutdown();
+}
+
+// Two messages went into the turn that failed. The session that replaced it gets both.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1", { text: "body m1" })];
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  const first = startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  confirm(driver, first);
+  mesh.items.push(item("m2", { text: "body m2" }));
+  driver.onIncoming();
+  confirm(driver, startBatch(driver, host));
+  driver.onAgentEnd(failedEnd, ctx);
+  driver.onSessionShutdown();
+  const next = settled();
+  driver.onSessionStart(next, true);
+  await pause(120);
+  const sent = host.sent[2];
+  ok(
+    host.sent.length === 3 && sent!.content.includes("body m1") && sent!.content.includes("body m2") && !saysGoOn(sent),
+    "a session that replaced the failed one gets every message of the turn in full, once",
+  );
+  ok(mesh.drained.length === 0 && [...mesh.held].sort().join() === "m1,m2", "none of them counts as done before that session took it");
+  driver.onAgentStart(next);
+  confirm(driver, startBatch(driver, host));
+  driver.onAgentEnd(cleanEnd, next);
+  ok(mesh.drained.join() === "m1,m2" && driver.state === "idle" && mesh.held.size === 0, "they are committed at the end of its turn");
+}
+
+// The person who stopped the turn and began a new session decides when the agent goes on.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1", { text: "body m1" })];
+  const host = new FakeHost();
+  const stop = new AbortController();
+  const ctx = Object.assign(settled(), { signal: stop.signal });
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  const details = startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  confirm(driver, details);
+  stop.abort();
+  driver.onAgentEnd([{ role: "assistant", stopReason: "aborted" }], ctx);
+  driver.onSessionShutdown();
+  const next = settled();
+  driver.onSessionStart(next, true);
+  await pause(120);
+  ok(host.sent.length === 1 && driver.state === "held", "a stopped turn is not taken up again in a new session by itself");
+  driver.onAgentStart(next);
+  ok(host.sent.length === 2 && host.sent[1]!.content.includes("body m1") && mesh.drained.length === 0, "the next turn the person starts there carries the message in full");
+  confirm(driver, startBatch(driver, host));
+  driver.onAgentEnd(cleanEnd, next);
+  ok(mesh.drained.join() === "m1" && driver.state === "idle", "and commits it");
+}
+
+// A mention in focus is a hint without a message of its own, so the new session needs the hint again.
+{
+  const mesh = new FakeMesh();
+  mesh.attention = "focus";
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  driver.onMentionWake(item("m1", { kind: "channel", channel: "ops", mentionsMe: true }));
+  const details = startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  confirm(driver, details);
+  driver.onAgentEnd(failedEnd, ctx);
+  driver.onSessionShutdown();
+  driver.onSessionStart(settled(), true);
+  await pause(120);
+  ok(host.sent.length === 2 && host.sent[1]!.content === host.sent[0]!.content && /@mentioned on #ops/.test(host.sent[1]!.content), "a session that replaced the failed one gets the mention hint again");
   driver.requestShutdown();
 }
 

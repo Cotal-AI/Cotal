@@ -20,6 +20,8 @@ const COMPACTION_WAITS = 12;
 // The most characters of Pi's error a held reason repeats, so a provider's long error body does not
 // fill the presence line.
 const ERROR_EXCERPT_LIMIT = 300;
+// How a once task ends whose session is gone before its turn was through.
+const REPLACED_NOTE = "Pi's session was replaced before the task was finished, and a once task is not run again";
 // How often a due command checks again whether Pi settled after its last turn.
 const SETTLE_POLL_MS = 10;
 
@@ -61,6 +63,10 @@ interface Batch {
    *  request carrying it (two-phase — a lost batch re-surfaces them instead of arming a `done` for
    *  unseen work). */
   turnIds?: string[];
+  /** The run turn is a once task, which is handed over at most once. */
+  once?: true;
+  /** The mention hint the batch carries. No inbox message stands for it. */
+  nudge?: string;
 }
 
 function detailsOf(message: unknown): CotalBatchDetails | undefined {
@@ -103,6 +109,8 @@ export class PiDriver {
   private overflowRetry = false;
   private continuationAttempts = 0;
   private continuationTimer?: ReturnType<typeof setTimeout>;
+  /** A held delivery goes on by itself. Otherwise it waits for a turn that a person starts. */
+  private goesOn = false;
   private _state: DriverState = "idle";
   private heldReason?: string;
   /** A batch's role requests are being taken; the take's own pump dispatches it. */
@@ -196,9 +204,8 @@ export class PiDriver {
     this.host = host;
   }
 
-  /** `replaced` says that this is another session than the last one, so it holds none of its messages. */
+  /** `replaced` says that this is another session than the last one ({@link takeBack}). */
   onSessionStart(context: PiContextLike, replaced = false): void {
-    if (replaced) for (const batch of this.batches) delete batch.inSession;
     this.context = context;
     this.running = false;
     this.currentTurn = undefined;
@@ -206,7 +213,36 @@ export class PiDriver {
       context.shutdown();
       return;
     }
+    if (replaced) this.takeBack();
     this.pump();
+  }
+
+  /** The session that these batches went to is gone, and the one that replaced it holds none of them. What they carried
+   *  waits again and is sent in full, except a once task the model took: running it a second time is what its spawner
+   *  could not see, so it ends as blocked. A hold that waits for a person still does, and then their next turn carries it. */
+  private takeBack(): void {
+    if (this.batches.length === 0) return;
+    this.clearWatchdogs();
+    for (const batch of this.batches) {
+      this.mesh.releaseInFlight(batch.ids);
+      if (batch.nudge) this.nudges.unshift(batch.nudge);
+      if (!batch.turnIds) continue;
+      if (batch.once && batch.confirmed)
+        for (const turn of batch.turnIds) void this.mesh.yieldTurn("blocked", { turn, note: REPLACED_NOTE }).catch(() => {});
+      this.mesh.releaseTurns(batch.turnIds);
+      this.mesh.unsurfaceTurns(batch.turnIds);
+    }
+    this.batches = [];
+    this.contextBatchIds.clear();
+    this.requestBatchIds.clear();
+    this.terminalEvidenceBatchIds.clear();
+    this.pendingContinuation = false;
+    this.continuationAttempts = 0;
+    if (this._state === "held" && !this.goesOn) return;
+    if (this.continuationTimer) clearTimeout(this.continuationTimer);
+    this.continuationTimer = undefined;
+    this.heldReason = undefined;
+    this._state = "idle";
   }
 
   onSessionShutdown(): void {
@@ -522,6 +558,7 @@ export class PiDriver {
 
     let ids: string[] = [];
     let content: string | undefined;
+    let nudge: string | undefined;
     // A taken batch whose takes left nothing that wakes goes out only when forced or with a run turn.
     // Otherwise the next batch is chosen again.
     if (taken?.length && (force || turnPeek || taken.some((item) => wakeable(this.mesh, item)))) {
@@ -533,7 +570,7 @@ export class PiDriver {
       if (ids.length > 0 && !this.mesh.holdInFlight(ids)) return;
       content = items.length > 0 ? formatInjection(items) : undefined;
     } else if (this.nudges.length > 0) {
-      content = this.nudges.splice(0).join("\n");
+      content = nudge = this.nudges.splice(0).join("\n");
     } else {
       const items = this.inbox.select(reserved, BATCH_LIMIT);
       // A role request is shown only once its take is recorded (SPEC §8.1), and only the batch
@@ -561,7 +598,8 @@ export class PiDriver {
     if (turns) content = content ? `${content}\n\n${turns.text}` : turns.text;
     if (!content) return;
 
-    const batch: Batch = { id: randomUUID(), ids, content, started: false, confirmed: false, ...(turns ? { turnIds: turns.goalIds } : {}) };
+    const batch: Batch = { id: randomUUID(), ids, content, started: false, confirmed: false,
+      ...(turns ? { turnIds: turns.goalIds, ...(turns.once ? { once: true } : {}) } : {}), ...(nudge ? { nudge } : {}) };
     this.lastWasCommand = false;
     this.batches.push(batch);
     this._state = "dispatching";
@@ -647,6 +685,7 @@ export class PiDriver {
    *  host.sendMessage path `pump` uses, giving Pi a bounded number of real turns to clear the hold
    *  itself before the driver gives up and holds for intervention. */
   private scheduleContinuation(): void {
+    this.goesOn = true;
     if (this.continuationTimer) clearTimeout(this.continuationTimer);
     this.continuationTimer = setTimeout(() => this.continueBatch(), this.continuationWaitMs * (this.overflowRetry ? COMPACTION_WAITS : 1));
     this.continuationTimer.unref?.();
@@ -680,6 +719,7 @@ export class PiDriver {
   private hold(reason: string): void {
     if (this._state === "shuttingDown") return;
     this._state = "held";
+    this.goesOn = false;
     this.heldReason = reason;
     this.clearWatchdogs();
     // A once task in a batch Pi has not confirmed may have run in part: it is sealed and reported,
