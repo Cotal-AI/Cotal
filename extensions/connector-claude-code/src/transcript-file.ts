@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { readSync, writeSync } from "node:fs";
+import { LOCAL_FORK_ROW_MAX_BYTES } from "@cotal-ai/core";
 
 const CHUNK_BYTES = 256 * 1024;
 const MAX_TRANSCRIPT_BYTES = 1024 * 1024 * 1024;
-const MAX_LINE_BYTES = 64 * 1024 * 1024;
 const LOCAL_COPY_TIME_MS = 15_000;
 
 export class ClaudeTranscriptSizeError extends Error {}
@@ -32,12 +32,14 @@ function* transcriptChunks(fd: number, size: bigint, deadline: number): Generato
 }
 
 /** Hold only one native record across chunk boundaries, with strict UTF-8 and a final newline. */
-export function* claudeTranscriptLines(fd: number, size: bigint, hash?: ReturnType<typeof createHash>, deadline = claudeTranscriptDeadline()): Generator<string> {
+export function* claudeTranscriptLines(fd: number, size: bigint, hash?: ReturnType<typeof createHash>, deadline = claudeTranscriptDeadline(),
+  copyChunk?: (chunk: Uint8Array) => void): Generator<string> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const parts: Buffer[] = [];
   let pending = 0;
   for (const chunk of transcriptChunks(fd, size, deadline)) {
     hash?.update(chunk);
+    copyChunk?.(chunk);
     let start = 0;
     for (let newline = chunk.indexOf(10); newline !== -1; newline = chunk.indexOf(10, start)) {
       const line = chunk.subarray(start, newline);
@@ -57,8 +59,13 @@ export function* claudeTranscriptLines(fd: number, size: bigint, hash?: ReturnTy
 }
 
 function checkLineSize(bytes: number): void {
-  if (bytes > MAX_LINE_BYTES)
-    throw new ClaudeTranscriptSizeError(`A Claude transcript record is at least ${bytes} bytes. The per-record copy limit is ${MAX_LINE_BYTES} bytes (64 MiB).`);
+  if (bytes > LOCAL_FORK_ROW_MAX_BYTES) throw new ClaudeTranscriptRowSizeError(bytes);
+}
+
+export class ClaudeTranscriptRowSizeError extends ClaudeTranscriptSizeError {
+  constructor(readonly bytes: number) {
+    super(`A Claude transcript record is at least ${bytes} bytes. The per-record copy limit is ${LOCAL_FORK_ROW_MAX_BYTES} bytes (64 MiB).`);
+  }
 }
 
 /** Read the approved inode a second time without reopening its name. */
