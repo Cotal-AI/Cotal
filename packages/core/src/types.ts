@@ -371,6 +371,8 @@ export interface AclRecord {
   issuedAllowSubscribe?: string[];
   /** Set only on the row of a file sharer ({@link openFileSharer}), which is never an agent's (SPEC 13.23). */
   fileSharer?: true;
+  /** The lifecycle's retirement fence has been written. */
+  retiring?: true;
   /** Bumped each write; stale-write guard companion to the KV revision CAS. */
   revision: number;
   /** Epoch ms of the last write (diagnostics only). */

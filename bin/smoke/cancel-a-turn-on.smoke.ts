@@ -227,6 +227,7 @@ try {
     assert.equal(bindings.has("starting"), true);
     assert.equal(await cancel("starting", request), "undone");
     await ended;
+    assert.equal(await Promise.race([reconciler.settled().then(() => "settled"), pause(1_000, "waiting")]), "settled", "a successful Cancel still settles before the space answers");
     assert.deepEqual([writes.splice(0), bindings.has("starting"), hosts.status("starting").state, reconciler.held("starting")?.removed ?? true], [["starting on", "starting off"], false, "stopped", true]);
     answer("starting");
     await pause(500);
@@ -455,6 +456,29 @@ try {
     await clear("lost");
     await ended;
     ok("where nobody knows whether it went off, the account's next list decides");
+  }
+  {
+    const space = "refused", request = randomUUID();
+    // The setup request turned this space on. Only the start and its Cancel matter from here.
+    await reconciler.switches.run(space, request, async made => {
+      askAccount(made);
+      made.takeBack = async () => { throw new SwitchKept("The space stays on."); };
+      return true;
+    });
+    slow.set(space, []);
+    const started = startToo(space, request);
+    await until("the question before launch", () => waiting(space) === 1);
+    try {
+      assert.equal(await cancel(space, request), "kept");
+      assert.equal((await started).state, "starting", "the request answers on Cancel");
+      const settled = reconciler.settled();
+      const wait = await Promise.race([settled.then(() => "settled"), pause(250, "waiting")]);
+      assert.deepEqual([wait, reconciler.queue.busy(), hosts.status(space).state], ["waiting", true, "starting"]);
+      await hosts.disconnect(space, { local: true });
+      await settled;
+      assert.equal(reconciler.queue.busy(), false);
+    } finally { await clear(space); }
+    ok("when Cancel leaves the space on, settling still waits for the start that goes on");
   }
 
   {
@@ -803,4 +827,4 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 console.log(`${checks} checks passed`);
-assert.equal(checks, 47);
+assert.equal(checks, 48);

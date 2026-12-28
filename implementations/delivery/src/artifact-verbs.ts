@@ -211,7 +211,8 @@ export class ArtifactVerbs {
     const begin = async (): Promise<ArtifactsPutBeginOutput> => {
       if (direct !== undefined) {
         const fence = writeFence(scope);
-        return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING));
+        const notAfter = scope.deadlineRequired || direct.objects.direct.supportsUploadLinkDeadline ? scope.expiresAt : undefined;
+        return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING), notAfter);
       }
       // Without a direct store an upload is held in this process until its commit while all held ones together fit,
       // and goes to the store block by block when they don't. The staging bound is checked and charged in one step.
@@ -395,9 +396,11 @@ export class ArtifactVerbs {
     const args = sctx.request.args as unknown as ArtifactsFetchChunkInput;
     const { row, meta, objects, gone } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args);
     const direct = this.deps.direct?.();
-    if (direct !== undefined)
+    if (direct !== undefined) {
+      const notAfter = scope.deadlineRequired || direct.objects.direct.supportsRangeLinkDeadline ? scope.expiresAt : undefined;
       return directFetchChunk(direct, meta as DirectRecord, args as { offset: number; accept?: string[] },
-        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined) as Promise<ArtifactsFetchChunkReply>;
+        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined, notAfter) as Promise<ArtifactsFetchChunkReply>;
+    }
     if (args.offset > meta.size) throw notExecuted("bad-request", `fetch-chunk: offset ${args.offset} is past the ${meta.size}-byte artifact`);
     if (!sctx.replyFits) throw notExecuted("unavailable", "fetch-chunk: this serving connection cannot measure a reply, so no chunk is sent");
     const fits = sctx.replyFits;

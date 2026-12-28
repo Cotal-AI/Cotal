@@ -9652,8 +9652,8 @@ nor end a share.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
 constant: cluster URN `ai.cotal.artifacts`, revision 5, every input schema closed. Every command is
-ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
-(`cotal up --serve artifacts`); a daemon not asked serves nothing new.
+ephemeral and untargeted. The reference serves it from the delivery daemon, by default in an
+authenticated space that `cotal up` starts. `cotal up --serve none` starts the space without it.
 
 | command | input | output | repeat-safe |
 |---|---|---|---|
@@ -9893,6 +9893,10 @@ direct store:
   current epoch. `confirm-attach` consumes the caller's reservation only when it is the one written
   with the possession that authorized it. A lapsed reservation is deleted only if it has not changed
   since it was read.
+
+**Host-set artifact serving deadline.** `epdeadline.artifacts` is a closed per-space record in the auth bucket. First registration creates it, before it registers anything, with the deadline that the host gives in that registration, else with explicit `none`; stock never deletes or purges it. An unmarked legacy registration with no deadline record is unbounded; a marked registration refuses a missing, deleted or unreadable record. A policy-changing issuance requires an explicit deadline or `none` and releases only after the existing instance-gate CAS and a CAS on the observed deadline revision. An ordinary mint rechecks that revision after its instance-gate CAS; it cannot change the deadline. The native `exp` cannot exceed the active deadline. The marker on a bounded instance carries no deadline; it makes a closed-schema old Manager refuse. Before setting an end in a space, every host MUST ensure that every process that registers its artifact service runs a version that understands the deadline compatibility marker. A trusted host that uses a hard UTC cutoff must qualify the participating clocks and subtract its safety margin. Both GET and PUT authorizations issued on a bounded generation end by that generation's native expiry. Renewing does not re-sign previously issued links; an HTTP request already accepted at the store can finish.
+
+Every credential with `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>` can read `epdeadline.artifacts`: NATS selects the key in the request body, so the existing read is stream-scoped. The row contains no secret. The host holding the space data-account signing key mints the policy-changing `artifacts` endpoint-serve executor with the exact write `$KV.cotal_auth_<space>.epdeadline.artifacts`; the ordinary registration and renewal executors cannot publish to it. Only the policy-changing executor can set the initial value, request a later deadline, or clear one with explicit `none`. The broker enforces the subject, not the value: the deadline limits ordinary issuers and bounded serving generations, not the host signer or a compromised policy-changing executor. Such a writer can delete or purge the row and stop issuance. Auth buckets have no bucket-wide age or message cap that evicts the latest value, but do allow per-message TTL and expire deletion markers after one hour. A live instance that observed the row and a persisted marked gate refuse its later absence. These checks do not protect a restarted instance without that evidence: after the marker expires, it can read absence as no end. That residual requires the space host's write authority.
 
 **Store ownership.** A space's artifact index belongs to one store. The direct path's generation
 marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
@@ -13132,9 +13136,11 @@ single-function profiles, each granting only the verbs its function needs and no
   bucket, provided that read began after each of them arrived. Before it asks for that inventory,
   the manager MUST fence the lifecycle: it narrows the lifecycle's read-ACL row to an empty
   `allowSubscribe` with a compare-and-set update of the existing row, keeping its ceiling and never
-  creating a row, under a deprovisioner credential pinned to that lifecycle. In a policy-enabled
-  space (§15) the same update also sets the explicit marker `retiring: true` on the row, and the
-  marker, not the empty `allowSubscribe`, is the fence: a row without it is not fenced (§7.1).
+  creating a row, under a deprovisioner credential pinned to that lifecycle. The same update also
+  sets the explicit marker `retiring: true` on the row, also when `allowSubscribe` is already empty.
+  A write that gives a running lifecycle a channel back MUST refuse a row that carries the marker.
+  In a policy-enabled space (§15) the marker, not the empty `allowSubscribe`, is the fence: a row
+  without it is not fenced (§7.1).
   The daemon MUST read the lifecycle's exact ACL row immediately before a `durableJoin` writes the row that creates or reopens
   its membership, and again after that write. It MUST refuse the join when the channel is not within
   that row, and after the write it MUST first remove the row by its exact key. In a policy-enabled
@@ -13365,6 +13371,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | Date | Revision |
 | --- | --- |
 | 2026-12-28 | **Expired credential rows of the `artifacts` endpoint are removed (§13.1, §13.12).** Every renewal of that endpoint's serving credential left one ledger row and one key record for the life of the space, and each registration walked them all. A mint now purges the rows whose credential expired more than 24 hours ago, with the record of the row's key, unless that record is still needed to prune the key from the saved account claim; a barrier leaves rows more than 23 hours past out. No wire shape changes. A reader of an earlier release that treats every deletion in the family as corruption reports the purge marker as such for an hour after each purge, which is all the time beside a newer host that keeps renewing; its answer is then "unknown". |
+| 2026-12-28 | **A retiring lifecycle's read row carries `retiring: true` in every space (Appendix B), additive.** The fence sets the marker with its own update, also on a row that is already empty. A write that gives a channel back refuses a marked row. Readers in a space without access rules decide as before. |
 | 2026-12-28 | **A credential for a service that gives files to agents (§9, §13.23, Appendix B), additive, draft name.** The profile `file-sharer` holds the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and no other. Its access ends when the read-ACL row of its lifecycle is removed, and that lifecycle is never opened again. No capability token gives it, no existing credential changes, and no command, schema or service revision changes. |
 | 2026-12-28 | **A run starts helpers only while its starter may start agents (§14.8), a narrowing.** On a user-auth mesh the issuing host refuses to enroll a further helper of a run once the starter's current row holds none of `spawn`, `run` and `admin`. The run's step fails with that refusal. The host does not end a helper enrolled before that; a run that fails on the refusal ends its own as §14.8 says. Before, only the rights handed to the helper were compared with that row. |
 | 2026-12-27 | **MCP servers from Cloud are on from the start for one's own agents (§13.22).** An agent that a Manager registered for one owner launches for that owner accepts `mcp-change` without `cotal host mcp allow`. `cotal host mcp deny` stays the way to switch it off. Where another person's account is signed in on the same computer account it is off, also after `allow` and also for an agent that already runs. No schema or digest changes. |

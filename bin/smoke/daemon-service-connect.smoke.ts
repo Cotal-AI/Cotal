@@ -3629,6 +3629,10 @@ process.stdin.once('data', () => {
               const readRegistration = async () => readSvcRecordLeader(await jetstreamManager(broker), ON, key);
               const before = await readRegistration();
               assert.ok(before && !("deleted" in before), "the first Manager registered before it reached the boot gate");
+              const registrationRevision = async () => {
+                const held = await readRegistration();
+                return held && !("deleted" in held) ? held.revision : undefined;
+              };
               const bucket = epAuthBucket(ON);
               gateReader = await openAuthorityClient({ server: servers, space: ON,
                 dataAccount: { pub: ctx[0]!.auth.account.pub, signingSeed: ctx[0]!.auth.account.signingSeed! }, label: "read fixture Manager epoch",
@@ -3647,8 +3651,8 @@ process.stdin.once('data', () => {
                 });
                 const untrack = teardownOnSignal(contender);
                 let output = "";
-                contender.stdout.on("data", bytes => { output += String(bytes); });
-                contender.stderr.on("data", bytes => { output += String(bytes); });
+                contender.stdout!.on("data", bytes => { output += String(bytes); });
+                contender.stderr!.on("data", bytes => { output += String(bytes); });
                 try {
                   const code = await new Promise<number | null>((resolve, reject) => {
                     contender.once("error", reject);
@@ -3662,10 +3666,10 @@ process.stdin.once('data', () => {
                 }
               };
               await rejectContender();
-              const after = await readRegistration();
-              const unchanged = before.revision === after?.revision && managerStartupOperations.join() === "prepare,activate";
+              const after = await registrationRevision();
+              const unchanged = before.revision === after && managerStartupOperations.join() === "prepare,activate";
               check("a second hosted Manager cannot change a starting Manager's registration", unchanged,
-                { previous: before.revision, current: after?.revision, operations: managerStartupOperations });
+                { previous: before.revision, current: after, operations: managerStartupOperations });
 
               releaseBoot();
               await waitFor("the first Manager finished its held boot scan", () => readFileSync(logPath, "utf8").includes("manager up"));
@@ -3697,7 +3701,7 @@ process.stdin.once('data', () => {
                 check("simultaneous and repeated contenders leave the serving Manager and live seat in place",
                   settled?.pid === first.pid && settled?.state === "answering" && same?.lifecycleUid === seat.lifecycleUid && same?.pid === seat.pid &&
                   settledGate?.state === "open" && settledGate.processEpoch === firstGate.processEpoch &&
-                  (await readRegistration())?.revision === before.revision && managerStartupOperations.join() === "prepare,activate",
+                  (await registrationRevision()) === before.revision && managerStartupOperations.join() === "prepare,activate",
                   { managerPid: settled?.pid, before: seat, after: same, operations: managerStartupOperations });
               } finally { assert.equal((await call("stop", { name })).ok, true, "retire the owned fixture seat"); }
             } finally {

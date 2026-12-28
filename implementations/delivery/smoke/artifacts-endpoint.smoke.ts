@@ -47,14 +47,14 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_SERVE_DEADLINE_KEY, readArtifactsServeDeadline, withEndpointServeExecutorSession, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES,
   composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
   isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, readSvcRecordLeader, recordStatusKey,
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, walkKvEntries, type CredentialLedgerRow, type SecretStore,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
-  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint, singleUseKeyKey,
+  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint, singleUseKeyKey, askArtifactsEndpoint, remintDaemonEndpointServeWithDeadline,
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
@@ -66,7 +66,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 56;
+const EXPECTED_CELLS = 62;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -90,12 +90,15 @@ const space = `artifacts-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
 const requestAccount = await withRequestAccount(broker, account, auth);
+// A second space whose endpoint nothing has registered yet.
+const newSpace = `${space}-new`, newAccount = await createSpaceAccountAuth(broker, newSpace), newAuth = composeSpaceAuth(broker, newAccount);
+const newRequests = await withRequestAccount(broker, newAccount, newAuth);
 const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-writeFileSync(join(brokerDir, "server.conf"), serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: requestAccount.extraAccounts }));
+writeFileSync(join(brokerDir, "server.conf"), serverConfig(broker, [account, newAccount], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js"), extraAccounts: [...requestAccount.extraAccounts, ...newRequests.extraAccounts] }));
 const nats = spawn("nats-server", ["-c", join(brokerDir, "server.conf")], { stdio: "ignore" });
 const release = teardownOnSignal(nats, brokerDir);
 const composition = { injected: true as const };
-let handle: DeliveryServiceHandle | undefined;
+let handle: DeliveryServiceHandle | undefined, newHandle: DeliveryServiceHandle | undefined;
 const endpoints: CotalEndpoint[] = [];
 const conns: NatsConnection[] = [];
 
@@ -711,12 +714,94 @@ try {
   const closing = parted.close().then(() => "closed"), closedEarly = await within(closing, 1_000);
   last.finish();
   check("a close after such a loss waits for the call that still runs", closedEarly === "still waiting" && await closing === "closed" && !(await last.reply).ok, { closedEarly });
+
+  // ---- the host sets an end while a credential without one is taken over ----
+  const endpointId = { endpoint: ARTIFACTS_ENDPOINT, instanceId: instanceId! };
+  const host = { auth, servers, space, store, serveIdentity: await loadOrCreateDaemonEndpointServeIdentity(store, space, ARTIFACTS_ENDPOINT), instanceId: instanceId!, log: () => {} };
+  const endAt = async (serveUntil: number) => remintDaemonEndpointServeWithDeadline(host, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!(), { serveUntil,
+    expectedRevision: await withEndpointServeExecutorSession({ auth, servers, space, tls: false }, endpointId, async ({ authKv }) => (await readArtifactsServeDeadline(authKv)).revision) });
+  const nobody = await endAt(Math.floor(Date.now() / 1000) + 60).then(() => "moved", (e: Error) => e.message);
+  check("with no delivery service running the host is told so, and not to update", /did not say whether it can end signed artifact links: .*no deadline moved/.test(nobody) && !/needs a Cotal version/.test(nobody), nobody);
+  handle = await startDeliveryService({
+    context: { accountPublicKey: account.account.pub, lifecycleUid: "artifacts-ctx" },
+    space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  let between: (() => Promise<void>) | undefined, minted60 = "";
+  const turned = new DaemonEndpointBinder({ space, servers, tls: false, log: () => {}, endpoint: realEndpoint,
+    hold: async (at) => { const run = at === "bound" ? between : undefined; if (run) { between = undefined; await run(); } } });
+  between = async () => { minted60 = (await endAt(Math.floor(Date.now() / 1000) + 60)).creds; };
+  const overtaken = await adoptBy(turned), unserved = turned.serveState();
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND), minted60);
+  const underEnd = await adoptBy(turned);
+  check("an end the host sets while a credential without one is taken over refuses that credential (control: the one minted under the end binds)",
+    /exceeds the stored deadline/.test(overtaken) && !unserved.bound && underEnd === "bound" && turned.serveState().bound, { overtaken, unserved, underEnd });
+
+  // ---- the registration loses its mark, as a write of an older version would leave it ----
+  const markGate = async (deadlinePolicy: true | undefined) => {
+    const at = (await authKv.get(gateKey))!;
+    await authKv.update(gateKey, new TextEncoder().encode(JSON.stringify({ ...at.json<Record<string, unknown>>(), deadlinePolicy })), at.revision);
+  };
+  await markGate(undefined);
+  const unmarked = await adoptBy(turned);
+  await markGate(true);
+  check("a registration without its mark is refused in words of its own (control: with the mark the same credential binds)",
+    /this registration is not marked for it/.test(unmarked) && !/exceeds/.test(unmarked) && await adoptBy(turned) === "bound", unmarked);
+  await turned.close();
+
+  // ---- a registration dies holding its freeze, and its end passes before a host returns ----
+  const spec = DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!();
+  const said = (run: Promise<unknown>) => run.then(() => "done", (e: Error) => e.message);
+  const deadlineSession = { ...endpointId, changeArtifactsDeadline: true as const };
+  await withEndpointServeExecutorSession({ auth, servers, space, tls: false }, deadlineSession, ({ authKv }) =>
+    authKv.put(ARTIFACTS_SERVE_DEADLINE_KEY, new TextEncoder().encode(JSON.stringify({ serveUntil: Math.floor(Date.now() / 1000) - 1 }))));
+  await endpointRegistrationBarrier(authKv, space, { ...endpointId, opId: mintLifecycleUid() }).freeze((await authKv.get(gateKey))!.revision);
+  const until = Math.floor(Date.now() / 1000) + 600;
+  const withoutEnd = await said(bootstrapDaemonEndpoint(target, spec)), onlyRenewed = await said(renewDaemonEndpoint({ ...target, serveUntil: until }, spec));
+  const storedEnd = () => withEndpointServeExecutorSession({ auth, servers, space, tls: false }, endpointId, async ({ authKv }) => (await readArtifactsServeDeadline(authKv)).serveUntil);
+  const servingEnd = async () => ((await askArtifactsEndpoint({ auth, servers, space }, "serveState")) as { state?: { expiresAt?: number } }).state?.expiresAt;
+  const registeredAgain = await said(bootstrapDaemonEndpoint({ ...target, serveUntil: until }, spec));
+  const firstEnd = [await storedEnd(), await servingEnd()];
+  check("a registration cut off before its end passed is completed by one that sets a later end, and serves only until then (control: without the end, and as a renewal, it is refused)",
+    /deadline has passed/.test(withoutEnd) && /gate is frozen/.test(onlyRenewed) && registeredAgain === "done" && firstEnd.join() === [until, until - 5].join(),
+    { withoutEnd, onlyRenewed, registeredAgain, firstEnd, until });
+
+  const issued = async () => (await endpointRegistrationBarrier(authKv, space, { ...endpointId, opId: mintLifecycleUid() }).enumerate()).length;
+  const rowsBefore = await issued(), epochBefore = (await authKv.get(gateKey))!.json<{ processEpoch: number }>().processEpoch;
+  const extended = await said(renewDaemonEndpoint({ ...target, serveUntil: until + 300 }, spec));
+  const movedEnd = [await storedEnd(), await servingEnd()], added = await issued() - rowsBefore;
+  const epochAfter = (await authKv.get(gateKey))!.json<{ processEpoch: number }>().processEpoch;
+  const shorter = await said(renewDaemonEndpoint({ ...target, serveUntil: until }, spec));
+  check("a renewal that sets a later end moves what serves with one new credential and the same registration, and an earlier end is refused",
+    extended === "done" && movedEnd.join() === [until + 300, until + 295].join() && added === 1 && epochAfter === epochBefore && /cannot shorten a stored deadline/.test(shorter)
+      && await servingEnd() === until + 295, { extended, movedEnd, added, epochBefore, epochAfter, shorter });
+
+  // ---- the very first registration of a space is given an end and breaks off before it registers anything ----
+  await setupSpaceStreams({ servers, space: newSpace, creds: await mintCreds(newAuth, newIdentity(), "provisioner") });
+  const newStore = new MemoryStore({ kind: "injected", coordinate: `memory:${newSpace}` });
+  await newRequests.save(newStore);
+  await newStore.put(deliveryCredsKey(newSpace, composition), await mintCreds(newAuth, newIdentity(), "delivery"));
+  await newStore.put(membershipObserverCredsKey(newSpace, composition), await mintMembershipObserverCreds(newAuth, newIdentity()));
+  await newStore.put(membershipRwCredsKey(newSpace, composition), await mintCreds(newAuth, newIdentity(), "membership-rw"));
+  await newStore.put(connectionEvictorCredsKey(newSpace, composition), await mintConnectionEvictorCreds(newAuth, newIdentity()));
+  newHandle = await startDeliveryService({
+    context: { accountPublicKey: newAccount.account.pub, lifecycleUid: "artifacts-new" },
+    space: newSpace, servers, store: newStore, storeIdentity: newStore.identity, stateDir: join(brokerDir, "state-new"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  const newTarget = { auth: newAuth, servers, space: newSpace, store: newStore, log: () => {} }, given = Math.floor(Date.now() / 1000) + 600;
+  const brokeOff = await said(bootstrapDaemonEndpoint({ ...newTarget, serveUntil: given }, { ...spec, artifactValues: () => { throw new Error("the host stopped here"); } }));
+  const newId = { endpoint: ARTIFACTS_ENDPOINT, instanceId: (await readDaemonEndpointInstanceId(newStore, newSpace, ARTIFACTS_ENDPOINT))! };
+  const kept = await withEndpointServeExecutorSession({ auth: newAuth, servers, space: newSpace, tls: false }, newId, async ({ authKv }) => (await readArtifactsServeDeadline(authKv)).serveUntil);
+  const ordinary = await said(bootstrapDaemonEndpoint(newTarget, spec));
+  const newEnd = ((await askArtifactsEndpoint({ auth: newAuth, servers, space: newSpace }, "serveState")) as { state?: { expiresAt?: number } }).state?.expiresAt;
+  check("a first registration that breaks off leaves the end it was given, and a later one that names none serves only until then",
+    /the host stopped here/.test(brokeOff) && kept === given && ordinary === "done" && newEnd === given - 5, { brokeOff, kept, ordinary, newEnd, given });
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));
 } finally {
   for (const ep of endpoints) await ep.stop().catch(() => {});
   for (const nc of conns) await nc.close().catch(() => {});
   await handle?.close().catch(() => {});
+  await newHandle?.close().catch(() => {});
   await release();
 }
 finish();
