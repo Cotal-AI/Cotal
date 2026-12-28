@@ -1,15 +1,16 @@
-import { fallbackOf, isDamagedUpdateRecord, isWaitingRestore, readAutomaticUpdateNotice, readUpdateRecoveryState, readUpdateSettings, readWindowsUpdatePause, recoveryDisposition } from "@cotal-ai/workspace";
+import { fallbackOf, isDamagedUpdateRecord, isWaitingRestore, readAutomaticUpdateNotice, readUpdateRecoveryState, readUpdateSettings, recoveryDisposition } from "@cotal-ai/workspace";
 
 /** A check may explain the last attempt, and promises a retry only where the background service makes one: with no interrupted update recorded, one
  *  that the next update retires, or a restore that waits for it. */
 export function updateCheckAttemptNotice(current: string, latest: string | undefined, desktop: boolean, env: NodeJS.ProcessEnv) {
-  if (desktop || env.COTAL_NO_UPDATE_CHECK === "1" || !readUpdateSettings().auto) return;
+  if (desktop) return;
+  const enabled = env.COTAL_NO_UPDATE_CHECK !== "1" && readUpdateSettings().auto;
+  if (!enabled) return readAutomaticUpdateNotice(current, latest, false);
   let canRetry = false;
   try {
     const recovery = readUpdateRecoveryState();
     const action = recovery.kind === "valid" ? recoveryDisposition(recovery.record).action : "retire";
-    canRetry = !isDamagedUpdateRecord(recovery) && (action === "retire" || action === "restore" && recovery.kind === "valid" && isWaitingRestore(recovery.record))
-      && (process.platform !== "win32" || !readWindowsUpdatePause());
+    canRetry = !isDamagedUpdateRecord(recovery) && (action === "retire" || action === "restore" && recovery.kind === "valid" && isWaitingRestore(recovery.record));
   } catch { /* What can't be read cannot promise a retry. */ }
   return readAutomaticUpdateNotice(current, latest, true, undefined, canRetry);
 }

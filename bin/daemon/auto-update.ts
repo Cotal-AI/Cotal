@@ -9,15 +9,16 @@ import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
 import { readWindowsActivation, windowsActivationDeferred } from "./update-windows-result.js";
-import { CorruptExtensionsManifestError, WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
+import { CorruptExtensionsManifestError, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
 import { cleanLaunchUpdate, startLaunchUpdate } from "./update-launchd.js";
 import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-observation.js";
 import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateTimeout, linuxUpdateUnresolved, startLinuxUpdate } from "./update-linux.js";
-import { UPDATE_HANDOFF_INTERRUPTED, UPDATE_RETRY_SUFFIX } from "./update-handoff-limit.js";
+import { UPDATE_RETRY_SUFFIX } from "./update-handoff-limit.js";
 import { daemonServiceRequirement } from "./guidance.js";
 import { automaticUpdateRetainHold } from "./retain-admission.js";
 
 const unreadableInventory = "Cotal couldn't read its extensions list, so it can't tell whether its connectors are up to date. Run `cotal ext list` to see why.";
+const windowsInterruptionCleared = "Windows automatic update interruption cleared";
 
 /** Whether a built-in connector still needs this version, or the list that says so cannot be read. A damaged list is pending: the update repairs it. */
 function reconciliationPending(version: string): boolean | "unreadable" {
@@ -119,12 +120,14 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
       }
     }
     if (linuxUnresolved) { automatic = false; reason = state.result.startsWith(linuxUpdateTimeout) ? `${state.result}. ${linuxUnresolved}` : linuxUnresolved; }
-    if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; paused = true; reason = WINDOWS_INTERRUPTED_UPDATE; }
   } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
   if (process.platform === "win32") {
     try {
-      const activation = readWindowsActivation();
-      if (activation && activation.target === state.version && activation.target !== host.version && !readWindowsUpdatePause()) {
+      paused = readWindowsUpdatePause() !== undefined;
+      if (paused) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
+      else if (reason === WINDOWS_INTERRUPTED_UPDATE || reason === UPDATE_HANDOFF_INTERRUPTED) reason = windowsInterruptionCleared;
+      const activation = paused ? undefined : readWindowsActivation();
+      if (activation && activation.target === state.version && activation.target !== host.version) {
         if (activation.activation === "deferred") reason = windowsActivationDeferred;
         if (activation.activation === "failed" || activation.activation === "interrupted") reason = `The automatic update did not finish activating the background service. ${windowsActivationDeferred}`;
       }
@@ -134,7 +137,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
   }
   if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
   if (desktop) reason = "Cotal Desktop updates this service";
-  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(cached?.error ? { checkFailed: true } : {}), ...(installResult ? { installResult } : {}), ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && !paused && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!desktop && paused ? { windowsPause: { version: state.version } } : {}), ...(cached?.error ? { checkFailed: true } : {}), ...(installResult ? { installResult } : {}), ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && !paused && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
 }
 
 function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore: boolean, observe?: ObserveWrite) {
@@ -288,7 +291,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         const recorded = custody === "absent" ? observeWrite(observe, home, () => recoverAttempt(file, state, host.report)) : readAttempt(file);
         // A pause written by an earlier release records the shared sentence; a counted interruption records its own.
         const cleared = recorded.result === UPDATE_HANDOFF_INTERRUPTED || recorded.result === WINDOWS_INTERRUPTED_UPDATE;
-        state = cleared ? { ...recorded, checkRefusal: undefined, next: 0, result: "Windows automatic update interruption cleared" } : recorded;
+        state = cleared ? { ...recorded, checkRefusal: undefined, next: 0, result: windowsInterruptionCleared } : recorded;
         if (cleared || custody !== "absent") persist();
       } catch (error) {
         unresolvedCustody(`Windows automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}`);

@@ -6,6 +6,7 @@ import type { Facts } from "../src/state/context.ts";
 import type { ServiceState } from "../src/state/service.ts";
 import type { UpdatesState } from "../src/state/updates.ts";
 import { updateView, type UpdateView } from "../src/updates-view.ts";
+import { windowsPauseSummary, type UpdateStatus } from "../src/updates.ts";
 import { VERSION, working } from "./stage.ts";
 
 const NEXT = "0.231.0", OLD = "0.229.0";
@@ -71,6 +72,15 @@ test("what the background service's own install led to is said, with the one thi
   assert.deepEqual([stopped.detail, stopped.offer?.action], ["the installer's own words", undefined]);
   assert.deepEqual(after().action?.step, "installer");
   assert.deepEqual([after().policy.label, after().policy.on, after(undefined, { automatic: false }).policy.on], ["Install updates automatically", true, false], "a service from npm updates itself, so that is the choice");
+});
+
+test("Settings explains a Windows service pause without offering a command", () => {
+  const service: UpdateStatus = { channel: "npm", current: VERSION, latest: NEXT, automatic: false, lastResult: "updating" };
+  assert.equal(windowsPauseSummary({ ...service, windowsPause: { version: NEXT } }),
+    `The automatic update to ${NEXT} was interrupted. Automatic updates for the background service are paused. Restart the computer to resume them.`);
+  assert.match(windowsPauseSummary({ ...service, lastResult: "The last automatic update was interrupted. Restart the computer or run `cotal update` to clear it." })!, /Restart the computer to resume them\.$/);
+  assert.equal(windowsPauseSummary({ ...service, lastResult: "Windows automatic update interruption cleared" }), undefined);
+  assert.equal(windowsPauseSummary({ ...service, lastResult: "global install failed: network" }), undefined);
 });
 
 test("on Linux an install that didn't work stays on Home, and the page says who has to help", () => {

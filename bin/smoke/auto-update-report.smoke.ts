@@ -41,13 +41,16 @@ try{
    const typed = rendered.automaticUpdate;
    const line = await cli(["--plain"]);
    if (sentence) {
-     assert.equal(typed.version, "2.0.0");
+     // A wait that came before the updater knew the new version names none.
+     assert.equal(typed.version, version === "2.0.0" ? "2.0.0" : undefined);
+     assert.ok(line.includes(version === "2.0.0" ? "The automatic update to 2.0.0" : "The last automatic update"), line);
+     if (version !== "2.0.0") assert.doesNotMatch(line, /The automatic update to /);
      assert.equal(typed.nextAttempt, new Date(next).toISOString());
      assert.ok(line.includes(sentence), line);
      assert.doesNotMatch(line, /PRIVATE/);
    } else {
      assert.equal(typed, undefined);
-     assert.doesNotMatch(line, /The automatic update to /);
+     assert.doesNotMatch(line, /The automatic update to |The last automatic update/);
    }
  }
  writeFileSync(attempt, JSON.stringify({ version: "2.0.0", result: "Automatic updater ended before completing", next, failures: 1,
@@ -69,7 +72,12 @@ try{
  assert.deepEqual(JSON.parse(await cli(["--json"])).result.automaticUpdate, { state: "unreadable" });
  const unreadable = await cli(["--plain"]);
  assert.doesNotMatch(unreadable, /PRIVATE/);
- for (const row of ["Last result", "Failures", "Next attempt"]) assert.ok(unreadable.includes(row), row);
+ assert.match(unreadable, /The automatic update attempt record could not be read\./);
+ for (const row of ["Last result", "Failures", "Next attempt"]) assert.ok(!unreadable.includes(row), `${row} repeats a record that is not trusted`);
+ writeFileSync(attempt, JSON.stringify({ version: "2.0.0", result: "Automatic updater ended before completing", next, failures: 1 }), { mode: 0o600 });
+ const unexplained = await cli(["--plain"]);
+ assert.match(unexplained, /The automatic update to 2\.0\.0 didn't finish\. To update now, run/);
+ for (const row of ["Last result", "Failures", "Next attempt"]) assert.ok(unexplained.includes(row), row);
  Object.assign(update,{automatic:false});assert.match(await cli(["--plain"]),/Automatic updates\W+off\b/);
  assert.equal(JSON.parse(await cli(["--json"])).result.automaticUpdate, undefined);
  Object.assign(update,{channel:"desktop"});assert.match(await cli(["--plain"]),/Automatic updates\W+set in Cotal Desktop/);

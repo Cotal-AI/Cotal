@@ -1031,6 +1031,8 @@ For standalone CLI installations with automatic updates on, `cotal update --chec
 `cotal daemon status` explain a failed attempt for the latest offered release. They show a
 scheduled retry when one is known, or how to retry manually. If the attempt record cannot be read,
 they report that without guessing why it failed.
+On Windows, an automatic update that was interrupted pauses automatic updates. Both commands,
+`cotal status` and the app's **Settings** say so until you restart the computer or run `cotal update`.
 It performs no install, reconcile or process restart and takes no mesh selection. It supports
 `--json/-j` and `--plain`. The registry read runs npm with a temporary cache that is removed
 afterwards, no log files and no npm update notifier, so it leaves nothing in npm's cache, log

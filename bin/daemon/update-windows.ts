@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { lockExclusiveNb } from "@cotal-ai/seat";
-import { homeCotalDir, claimUpdateClosureAccess, readLocalRecordSource, windowsBootDisposition, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE, UPDATE_HOUR_MS, win32ProcessBinding } from "@cotal-ai/workspace";
+import { homeCotalDir, claimUpdateClosureAccess, readLocalRecordSource, windowsBootDisposition, windowsUpdateManuallyCleared, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE, UPDATE_HOUR_MS, win32ProcessBinding } from "@cotal-ai/workspace";
 import { daemonStartedByOwnedService } from "./install.js";
 import { daemonPaths } from "./endpoint.js";
 import { xmlText } from "./install-xml.js";
@@ -13,7 +13,7 @@ import { windowsArgument } from "./install-win32.js";
 import { readWindowsActivation, saveWindowsActivation } from "./update-windows-result.js";
 import { installedGenerationVersion } from "./generation.js";
 import { windowsPowerShellModules } from "./windows-powershell-modules.js";
-import { handoffDeadline, handoffExpired, UPDATE_HANDOFF_INTERRUPTED, UPDATE_HANDOFF_LIMIT_MS, UPDATE_HANDOFF_TIMEOUT, UPDATE_RETRY_SUFFIX, validHandoffLimit, WINDOWS_TASK_NO_LIMIT, windowsTaskLimit } from "./update-handoff-limit.js";
+import { handoffDeadline, handoffExpired, UPDATE_HANDOFF_LIMIT_MS, UPDATE_HANDOFF_TIMEOUT, UPDATE_RETRY_SUFFIX, validHandoffLimit, WINDOWS_TASK_NO_LIMIT, windowsTaskLimit } from "./update-handoff-limit.js";
 import { handoffAttemptResult } from "./update-handoff-attempt.js";
 
 interface WindowsUpdateReceipt {

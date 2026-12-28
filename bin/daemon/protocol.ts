@@ -233,6 +233,7 @@ export interface DaemonUpdateStatus {
   readonly lastCheck?: string;
   readonly lastResult: string;
   readonly checkFailed?: true;
+  readonly windowsPause?: { readonly version?: string };
   readonly installResult?: { readonly kind: "retry" | "stopped" | "setup-incomplete"; readonly version: string };
   readonly nextAttempt?: string;
   readonly automatic: boolean;

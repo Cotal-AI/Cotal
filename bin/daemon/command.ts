@@ -179,7 +179,8 @@ export function agentAppRows(manager: NonNullable<DaemonStatus["managers"]>[numb
 }
 function statusView(s: DaemonStatus & { heldAgents: HeldAgents; automaticUpdate?: AutomaticUpdateNotice }, home: string | undefined): Report {
   const held = runningHeldSentence(s.heldAgents);
-  const legacyOutcome = !s.automaticUpdate || s.automaticUpdate.state === "unreadable"
+  // These rows repeat the updater's own record, so they stay out when that record is not to be trusted.
+  const legacyOutcome = !s.automaticUpdate || s.automaticUpdate.state === "unknown"
     || s.automaticUpdate.state === "check" && s.update?.lastResult.includes(": ");
   return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`], ...(s.diskFull ? [["Disk", "full. Free up space on this computer. Cotal continues by itself once there is room."]] as [string, string][] : [])] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [generationSummary(s.generation)] }] : [])] },
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
@@ -364,7 +365,7 @@ async function status(args: ParsedArgs): Promise<void> {
   const recovery = receipt && readWorkerStartup(paths, receipt);
   const recovered = recovery?.state === "recovered" ? `The background service started its worker after an earlier launch failure: ${recovery.reason}.` : undefined;
   const heldAgents = await heldAgentsForDisplay(home);
-  const automaticUpdate = result.update && readAutomaticUpdateNotice(result.update.current, result.update.latest, result.update.automatic && result.update.channel !== "desktop", home, result.update.nextAttempt !== undefined);
+  const automaticUpdate = result.update && result.update.channel !== "desktop" && readAutomaticUpdateNotice(result.update.current, result.update.latest, result.update.automatic, home, result.update.nextAttempt !== undefined);
   writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result: { ...result, heldAgents, ...(automaticUpdate ? { automaticUpdate } : {}) }, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, s => {
     const view = statusView(s, home);
     return recovered ? { ...view, sections: [...view.sections, { title: "Service recovery", blocks: [{ kind: "lines", lines: [recovered] }] }] } : view;

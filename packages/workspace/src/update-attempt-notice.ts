@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { homeCotalDir } from "./cotal-home.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { newerUpdate } from "./update-check.js";
+import { readWindowsUpdatePause, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE, WINDOWS_UPDATE_RESUME } from "./update-windows-state.js";
 
 const reasons = {
   "the running Manager check": "Cotal couldn't confirm that your agents would keep running",
@@ -14,9 +15,12 @@ const reasons = {
   "update preflight": "Cotal could not complete its checks before installing the update",
 } as const;
 
-export type AutomaticUpdateNotice = { readonly state: "unreadable" } | {
+type WindowsPauseNotice = { readonly state: "paused"; readonly version?: string; readonly nextAttempt: null };
+
+export type AutomaticUpdateNotice = { readonly state: "unreadable" } | WindowsPauseNotice | {
   readonly state: "check" | "network" | "agents" | "unknown";
-  readonly version: string;
+  /** Missing where the updater had to wait before it knew which version it would install. */
+  readonly version?: string;
   readonly check?: keyof typeof reasons | keyof typeof knownChecks;
   readonly code?: string;
   readonly nextAttempt: string | null;
@@ -34,7 +38,7 @@ const knownChecks = {
   "updater handoff": "the background service could not start the updater",
 } as const;
 
-type AttemptReason = Omit<Exclude<AutomaticUpdateNotice, { state: "unreadable" }>, "version" | "nextAttempt">;
+type AttemptReason = Omit<Exclude<AutomaticUpdateNotice, { state: "unreadable" | "paused" }>, "version" | "nextAttempt">;
 
 function describe(result: string, failures: number): AttemptReason | undefined {
   if (result === "waiting for agents to stop") return { state: "agents" };
@@ -49,14 +53,23 @@ function describe(result: string, failures: number): AttemptReason | undefined {
     return { state: "unknown" };
 }
 
-/** Read the matching attempt without presenting free text from an error or modifying updater state. */
+/** Read the matching attempt without presenting free text from an error or modifying updater state.
+ * A Windows pause is reported even if new automatic attempts are disabled. */
 export function readAutomaticUpdateNotice(current: string, latest: string | undefined, enabled: boolean, home = homeCotalDir(), canRetry = enabled): AutomaticUpdateNotice | undefined {
-  if (!enabled) return;
+  let paused: WindowsPauseNotice | undefined;
+  try {
+    if (process.platform === "win32" && readWindowsUpdatePause(home)) paused = { state: "paused", nextAttempt: null };
+  } catch { return enabled ? { state: "unreadable" } : undefined; }
+  if (!enabled && !paused) return;
   try {
     const source = readLocalRecordSource(join(home, "update-attempt.json"), 128 * 1024, true);
-    if (!source) return;
+    if (!source) return paused;
     const { version, result, failures, next, checkRefusal } = JSON.parse(source.toString("utf8"));
-    if ((version !== undefined && (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version))) ||
+    const validVersion = typeof version === "string" && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version);
+    if (paused) return validVersion ? { ...paused, version } : paused;
+    // The Windows record, not the attempt's old wording, determines whether the pause still holds.
+    if (result === UPDATE_HANDOFF_INTERRUPTED || result === WINDOWS_INTERRUPTED_UPDATE) return;
+    if ((version !== undefined && !validVersion) ||
         typeof result !== "string" || !Number.isSafeInteger(failures) || failures < 0 || !Number.isFinite(next) || next < 0) return { state: "unreadable" };
     if (!latest || !newerUpdate(latest, current) || version !== latest && !(version === current && currentVersionDeferrals.has(result))) return;
     const recordedCheck = typeof checkRefusal === "string" ? describe(checkRefusal, 0) : undefined;
@@ -64,16 +77,26 @@ export function readAutomaticUpdateNotice(current: string, latest: string | unde
       ? undefined : recordedCheck ?? describe(result, failures);
     if (!reason) return;
     const nextAttempt = reason.state !== "unknown" && canRetry && failures < 2 && next > 0 && next <= 8_640_000_000_000_000 ? new Date(next).toISOString() : null;
-    return { version: latest, ...reason, nextAttempt };
-  } catch { return { state: "unreadable" }; }
+    return { ...(version === latest ? { version } : {}), ...reason, nextAttempt };
+  } catch { return paused ?? { state: "unreadable" }; }
+}
+
+/** The pause that an interrupted automatic update leaves on Windows, for a list of notes about this computer. Everywhere else there is none. */
+export function automaticUpdatePauseNotes(): string[] {
+  const notice = readAutomaticUpdateNotice("", undefined, false);
+  return notice?.state === "paused" ? [automaticUpdateNoticeLine(notice, false)] : [];
 }
 
 /** `answering`: whether the background service, which makes the next try, is known to run. Otherwise the sentence says that the try needs it. */
 export function automaticUpdateNoticeLine(notice: AutomaticUpdateNotice, answering: boolean, now = Date.now()): string {
   if (notice.state === "unreadable") return "The automatic update attempt record could not be read.";
-  const prefix = `The automatic update to ${notice.version}`;
+  if (notice.state === "paused") {
+    const interrupted = notice.version ? `The automatic update to ${notice.version} was interrupted.` : UPDATE_HANDOFF_INTERRUPTED;
+    return `${interrupted} Automatic updates are paused. ${WINDOWS_UPDATE_RESUME}`;
+  }
+  const prefix = notice.version ? `The automatic update to ${notice.version}` : "The last automatic update";
   const manual = "To update now, run `cotal update --self`.";
-  if (notice.state === "unknown") return `${prefix} didn't finish, and Cotal has no record of why. ${manual}`;
+  if (notice.state === "unknown") return `${prefix} didn't finish. ${manual}`;
   const time = notice.nextAttempt && Date.parse(notice.nextAttempt) > now ? `at ${notice.nextAttempt}` : "at its next check";
   const next = notice.nextAttempt ? `It ${notice.state === "agents" ? "looks" : "tries"} again ${time}${answering ? "" : ", if the background service is running"}.` : manual;
   if (notice.state === "network") return `${prefix} couldn't reach the npm registry. ${next}`;

@@ -17,7 +17,7 @@ import { accountsHere, accountsUnread } from "../space-rows";
 import { accountKey } from "../state/accounts";
 import { serviceTitle, unsureOf } from "../state/service";
 import { surfaceOf } from "../surface-copy";
-import { releaseUrl } from "../updates";
+import { releaseUrl, serviceUpdates, windowsPauseSummary } from "../updates";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { RestartQuestion } from "./Home";
@@ -146,7 +146,7 @@ function AppUpdates() {
   const app = useApp(), { all } = useStore(app.operations), { forUpdate } = useStore(app.presence), { asking } = useStore(app.updates), moves = forUpdate && all.move?.state !== "failed" ? all.move : undefined;
   const operation = moves ?? all.update, saving = all["update-policy"], changing = all.service && all.service.state !== "failed";
   useStore(app.facts);
-  useStore(app.service);
+  const service = useStore(app.service), pause = service.phase === "ready" ? windowsPauseSummary(serviceUpdates(service.status)) : undefined;
   const { summary, state, action, fallback, check, lastCheck, before, detail, policy, older, progress } = app.update(), quiet = !operation || operation.state === "failed";
   return (
     <Group title="Updates">
@@ -157,7 +157,7 @@ function AppUpdates() {
           {check && <Button id="check-updates" size="sm" variant="outline" onClick={() => void app.updates.check()}>{check}</Button>}
         </>}
         below={asking ? <RestartQuestion /> : detail && quiet ? <Details id="update-result-text">{detail}</Details> : undefined}>
-        {before && <span className="block">{before}</span>}<span id="settings-last-check">{lastCheck || "Not checked yet"}</span>
+        {before && <span className="block">{before}</span>}{pause && <span className="block">{pause}</span>}<span id="settings-last-check">{lastCheck || "Not checked yet"}</span>
       </Row>
       {older && !progress && <Row name="Background service" title={older.text} actions={older.action && !changing && <Button size="sm" variant="outline" onClick={() => app.updateStep(older.action!.step)}>{older.action.label}</Button>} />}
       <Row name="Automatic updates" title={policy.label} operation={saving}
