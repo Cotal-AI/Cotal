@@ -24,7 +24,7 @@
  * when a later step failed.
  */
 import {
-  ARTIFACTS_ENDPOINT, artifactsClusterArtifacts, artifactsContractArtifactValues, describeEndpoint, DEV_OWNER, dialerFor, drainAndClose,
+  ARTIFACTS_ENDPOINT, artifactsClusterArtifacts, artifactsContractArtifactValues, credsClaims, describeEndpoint, DEV_OWNER, dialerFor, drainAndClose,
   mintCreds, mintLifecycleUid, newIdentity, standaloneConnectOpts, type ControlReply, type Profile, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
@@ -142,6 +142,32 @@ export async function bootstrapDaemonEndpoint(
   endpoint: DaemonEndpointBootstrap,
 ): Promise<{ epoch: number; instanceId: string }> {
   return handOver(target, endpoint, "register");
+}
+
+/** {@link bootstrapDaemonEndpoint} for a start that found the broker and the daemon running: an endpoint the daemon already
+ *  serves is left alone. Registering it again would end the calls it is serving, and a failure there would fail a start that
+ *  changes nothing. */
+export async function ensureDaemonEndpoint(
+  target: Parameters<typeof bootstrapDaemonEndpoint>[0],
+  endpoint: DaemonEndpointBootstrap,
+): Promise<void> {
+  if (await servesStoredRegistration(target, endpoint.endpoint)) target.log(`• ${endpoint.endpoint}: the running delivery daemon already serves it`);
+  else await bootstrapDaemonEndpoint(target, endpoint);
+}
+
+/** Whether the daemon serves the registration this store holds, a request reached it, and its credential has more than half of
+ *  its life left. Without a manager a repeated start is what renews that credential. Anything unclear answers no. */
+async function servesStoredRegistration(target: Parameters<typeof bootstrapDaemonEndpoint>[0], name: string): Promise<boolean> {
+  const { store, space } = target;
+  const held = await daemonEndpointRegistration(store, space, name);
+  const creds = await store.get(daemonEndpointKey(space, name, DAEMON_ENDPOINT_SERVE_CREDS_KIND));
+  if (held === undefined || creds === undefined) return false;
+  const { iat, exp } = credsClaims(creds);
+  if (iat === undefined || exp === undefined || (iat + exp) / 2 <= Date.now() / 1000) return false;
+  const reply = await withScopedEndpoint({ space, servers: target.servers, auth: target.auth, tlsRequired: target.tls }, "endpoint-evictor", "delivery-endpoint-serveState",
+    (ep) => ep.requestDeliveryAdmin("serveState", { endpoint: name }, 5_000)).catch(() => undefined);
+  const data = reply?.ok ? reply.data as { bound?: unknown; state?: { instanceId?: unknown; credentialFingerprint?: unknown; reached?: unknown } } | undefined : undefined;
+  return data?.bound === true && data.state?.reached === true && `${data.state.instanceId} ${data.state.credentialFingerprint}` === held;
 }
 
 /** Renew a delivery-served endpoint's credentials (the manager's renewal pass): re-mint the serve

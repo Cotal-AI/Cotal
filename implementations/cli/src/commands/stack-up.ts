@@ -118,8 +118,9 @@ export interface StackUpNative {
    *  as after `cotal space delete`, and say whether it did. */
   recreateDeletedStreams(opts: { root: string; space: string; server: string; mode: StackMode; readSeed: () => ChannelRegistryFile | undefined }): Promise<boolean>;
   recordMesh(entry: { space: string; server: string; root: string; mode: StackMode; tlsRequired: boolean; storeDir: string; userAuth?: UserAuthInfo; maxSessions?: number; attachHost?: string; maxFileStore?: number; serve?: string[] }): void;
-  /** Register each asked-for endpoint from the root's signer and have the running delivery member bind it. */
-  bootstrapServedEndpoints(target: { root: string; space: string; server: string; serve: readonly string[]; tls: boolean }): Promise<void>;
+  /** Register each asked-for endpoint from the root's signer and have the running delivery member bind it. With `ran`, the
+   *  broker and that member ran before this start, and an endpoint it already serves is left alone. */
+  bootstrapServedEndpoints(target: { root: string; space: string; server: string; serve: readonly string[]; tls: boolean; ran: boolean }): Promise<void>;
   /** Record the transport, and the auth callout timeout, payload limit and account resolver the
    *  prepared configuration rendered. */
   commitTransport(root: string, transport: BrokerTransport, limits?: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full" }): void;
@@ -1309,7 +1310,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       await start("delivery", delivery);
       // The asked-for endpoints, registered from this root's signer and bound before up goes on; a
       // failure fails the delivery member, never a served-looking stack.
-      const served = serve?.length ? { root, space, server, serve, tls: resolveNativeServiceTarget(root, space, server).tlsRequired } : undefined;
+      const served = serve?.length ? { root, space, server, serve, tls: resolveNativeServiceTarget(root, space, server).tlsRequired, ran: !prepared && runningDelivery !== undefined } : undefined;
       if (served) { failedRole = "delivery"; await servedOrWithout(space, servesByDefault, () => native.bootstrapServedEndpoints(served)); failedRole = undefined; }
     }
     if (mode === "user") {

@@ -11,7 +11,7 @@ import {
   deliveryLeaseHolderFor,
   type SpaceAuth,
 } from "@cotal-ai/core";
-import { DELIVERY_PROCESS, DELIVERY_CREDS_KIND, DELIVERY_LOGFILE, DELIVERY_PIDFILE, DAEMON_ENDPOINT_BOOTSTRAPS, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, commandIsCotalDelivery, deliveryCredsKey, findCotalRoot, findMesh, mintDeliveryCreds, getSpaceAuth, listSpaceAccounts, localProcessPath, parsePid, probeLiveness, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord, recordMesh, segmentedKey, stopReservationPath, type LivenessProbe, type LocalProcessContext, type ProcessRecord, type ProcessRecordState, workspaceSecretStore, writePidPair } from "@cotal-ai/workspace";
+import { DELIVERY_PROCESS, DELIVERY_CREDS_KIND, DELIVERY_LOGFILE, DELIVERY_PIDFILE, DAEMON_ENDPOINT_BOOTSTRAPS, authDir, bootstrapDaemonEndpoint, ensureDaemonEndpoint, canonicalLocalProcessPath, commandIsCotalDelivery, deliveryCredsKey, findCotalRoot, findMesh, mintDeliveryCreds, getSpaceAuth, listSpaceAccounts, localProcessPath, parsePid, probeLiveness, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord, recordMesh, segmentedKey, stopReservationPath, type LivenessProbe, type LocalProcessContext, type ProcessRecord, type ProcessRecordState, workspaceSecretStore, writePidPair } from "@cotal-ai/workspace";
 import { daemonArgv, displayCmd } from "./self-exec.js";
 import { resolveRuntimeSpace } from "./status.js";
 import { cotalRoot } from "./paths.js";
@@ -54,7 +54,9 @@ type Opts = { space?: string; server?: string; tls?: boolean; open?: boolean; sp
   /** Endpoints the delivery daemon also serves. Not given: what the mesh's record says, else none. */
   serve?: readonly string[];
   /** Nobody chose `serve`: when it does not come up, say so and go on without it. */
-  servesByDefault?: true };
+  servesByDefault?: true;
+  /** The broker ran before this start. A daemon that also did keeps what it already serves. */
+  brokerRan?: true };
 
 /** Said when nobody chose to serve files and this start does not. */
 export const filesOff = (space: string, why: string): string => `! space "${space}" runs without files: ${why}. Messages and agents work as before.`;
@@ -413,7 +415,7 @@ export async function ensureDelivery(
   // registration barrier has its eviction oracle.
   if (o.serve?.length) {
     const serve = o.serve;
-    await servedOrWithout(space, o.servesByDefault === true, () => bootstrapServedEndpoints(serve, ready, { auth, server, space, tls: o.tls === true }));
+    await servedOrWithout(space, o.servesByDefault === true, () => bootstrapServedEndpoints(serve, ready, o.brokerRan === true && launched === undefined, { auth, server, space, tls: o.tls === true }));
   }
   // The caller hears WHICH of the two states it got. `running` still means "a daemon process is
   // there" (unchanged for every existing caller), but a caller that needs the responder — anything
@@ -428,13 +430,14 @@ export { DELIVERY_PROCESS } from "@cotal-ai/workspace";
  *  proof. A failure is loud and the caller hears it: an asked-for endpoint that did not bind is never
  *  reported as served. A responder not yet bound is not a refusal here: each bootstrap waits, bounded,
  *  for the daemon's delivery-admin rail and for its start-up to finish, and fails loud when that wait
- *  ends. On a loaded host the lease wait can end first while the daemon is still coming up. */
-async function bootstrapServedEndpoints(serve: readonly string[], ready: boolean, t: { auth: SpaceAuth; server: string; space: string; tls: boolean }): Promise<void> {
+ *  ends. On a loaded host the lease wait can end first while the daemon is still coming up. With `ran`, the
+ *  broker and the daemon ran before this start, and an endpoint the daemon already serves is left alone. */
+async function bootstrapServedEndpoints(serve: readonly string[], ready: boolean, ran: boolean, t: { auth: SpaceAuth; server: string; space: string; tls: boolean }): Promise<void> {
   if (!ready) console.error(`• delivery: waiting for the daemon to answer before registering ${serve.join(", ")}`);
   for (const name of serve) {
     const spec = DAEMON_ENDPOINT_BOOTSTRAPS[name];
     if (spec === undefined) throw new Error(`--serve ${name}: the delivery daemon serves only ${Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS).join(", ")}`);
-    await bootstrapDaemonEndpoint({ auth: t.auth, servers: t.server, space: t.space, tls: t.tls, store: credsStore(), log: (line) => console.error(line) }, spec());
+    await (ran ? ensureDaemonEndpoint : bootstrapDaemonEndpoint)({ auth: t.auth, servers: t.server, space: t.space, tls: t.tls, store: credsStore(), log: (line) => console.error(line) }, spec());
   }
 }
 

@@ -1713,6 +1713,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         attachHost: attachHostFor(held.space, values.host),
         maxSessions: maxSessionsFor(held.space, maxSessions),
         ...(serveFor(held.space, serve) ? { serve: serveFor(held.space, serve) } : {}),
+        brokerRan: true,
         managerName,
         managerSeatCap, managerMaxAgents,
         noManager,

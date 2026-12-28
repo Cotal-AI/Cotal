@@ -30,7 +30,7 @@ import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } fr
 import { servedOrWithout } from "../src/lib/delivery-proc.js";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 24;
+const EXPECTED = 26;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -146,6 +146,9 @@ try {
   check("the new daemon re-registers artifacts as a takeover and binds it at a later epoch",
     second.bound === true && second.state!.epoch > first.state!.epoch && second.state!.instanceId === first.state!.instanceId, { first, second });
   check("the record still keeps the decision after the bare up", JSON.stringify(findMesh(space)?.serve) === JSON.stringify(["artifacts"]), findMesh(space));
+  const untouched = await cli("untouched", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000), stillSecond = await serveState();
+  check("a bare cotal up over a daemon that serves files leaves its registration alone",
+    untouched.code === 0 && /artifacts: the running delivery daemon already serves it/.test(untouched.err) && stillSecond.bound === true && stillSecond.state!.epoch === second.state!.epoch, { err: untouched.err, stillSecond });
 
   // ---- a takeover's revocations do not pile up: a spent serve key's entry is pruned, never re-added ----
   // The daemon records each serve key it mints, which signs one JWT. Moving those records' expiry into the
@@ -224,6 +227,10 @@ try {
   const ctlState = await serveState(ctlRoot, ctlSpace, ctlServer);
   check("on a controller-owned root, a bare cotal up starts the delivery member serving files, bound before up returns",
     ctlUp.code === 0 && existsSync(join(ctlRoot, ".cotal", "stack-controller.json")) && ctlState.bound === true, { err: ctlUp.err, ctlState });
+  const ctlAgain = logs.ctlAgain = await foregroundCliProbe(cliEntry, tsx, ctlRoot, env, ["up", "--detach", "--no-manager", "--server", ctlServer, "--space", ctlSpace], 180_000);
+  const ctlStill = await serveState(ctlRoot, ctlSpace, ctlServer);
+  check("and so does a second cotal up on that root", ctlAgain.code === 0 && /artifacts: the running delivery daemon already serves it/.test(ctlAgain.err)
+    && ctlStill.bound === true && ctlStill.state!.epoch === ctlState.state!.epoch, { err: ctlAgain.err, ctlStill });
   const deliveryDefinition = await foregroundCliProbe(cliEntry, tsx, ctlRoot, env, ["service", "show", "stack-delivery", "--space", ctlSpace, "--json"], 30_000);
   const ctlPid = parsePid(readFileSync(canonicalLocalProcessPath(DELIVERY_PIDFILE, { root: ctlRoot, space: ctlSpace }), "utf8"));
   // `service show` reports options by count, never by value; the running member's argv is the evidence.

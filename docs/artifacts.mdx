@@ -29,7 +29,8 @@ with, so run `cotal down` first. An open mesh has no delivery daemon and serves 
 `up` registers the endpoint once the daemon answers and reports success only after the daemon proves
 it bound. If you did not choose and the space cannot serve files, `up` starts it without them and says why:
 `space "<name>" runs without files: <reason>`. The next start tries again. If you chose `--serve artifacts`,
-the same case is an error. See [`--serve`](cli-startup-reference.mdx) for every case.
+the same case is an error. A repeated `up` leaves files alone when the running daemon already serves them.
+See [`--serve`](cli-startup-reference.mdx) for every case.
 
 When the endpoint is registered again, as at every daemon restart, every serving credential issued
 before is revoked at the broker before the new one is issued: its connection is closed and it cannot

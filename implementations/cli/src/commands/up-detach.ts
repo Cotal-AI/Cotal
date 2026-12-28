@@ -202,6 +202,8 @@ export async function startDeliveryWithBroker(
     serve?: readonly string[];
     /** Nobody chose `serve`, so the control plane comes up without it when it fails. */
     servesByDefault?: true;
+    /** The broker ran before this start, so a daemon that also did keeps what it already serves. */
+    brokerRan?: true;
     managerName?: string;
     managerSeatCap?: SeatCap;
     managerMaxAgents?: number;
