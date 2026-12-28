@@ -448,6 +448,12 @@ export function artifactsReadCallerCapabilities(): EpCapability[] {
   return ["fetch-begin", "fetch-chunk"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
 }
 
+/** The rows of a `file-sharer` credential: store a file, share it with one agent, end that share, and the
+ *  endpoint's own `describe`, whose contract every call is checked against. No capability token gives this set. */
+export function artifactsSharerCallerCapabilities(): EpCapability[] {
+  return ["describe", "put-begin", "put-chunk", "put-commit", "share", "unshare"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
+}
+
 /** The `spawn` capability's addition (Appendix B): the manager endpoint's lifecycle commands.
  *  `spawn` (creation) is UNTARGETED — a virgin child has no lifecycle UID to resolve against the
  *  current mapping, so an owner-mode row would be un-invokable under the verb grammar (§13.2). The

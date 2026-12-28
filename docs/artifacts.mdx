@@ -182,8 +182,9 @@ async function exportReport({ subject: { caller } }: EpServeContext) {
 }
 ```
 
-`files` is a connected endpoint of the service on a credential of its own that holds the `artifacts` capability.
-The credential that serves the endpoint cannot send files. `bytes` may be an open file (`ArtifactSource`), so a
+`files` is a connected endpoint of the service on a credential of its own. The credential that serves the endpoint
+cannot send files. A host that holds the space's signing key gives it [one that can only store and share
+files](#a-credential-that-only-shares-files). `bytes` may be an open file (`ArtifactSource`), so a
 large one is never held in memory. The answer holds the part and none of the file, so its size does not matter to
 the answer's limit.
 
@@ -200,6 +201,41 @@ open it.
 - After `ShareUnconfirmed` the share may stand. End it with `unshareArtifact` and answer with an error. A handler that
   lets it through answers `unknown`, with the digest and the `ref` in the error's details. The caller can end the
   share with them only when its credential covers `unshare`: `artifacts` does, `artifacts-read` does not.
+
+### A credential that only shares files
+
+`openFileSharer` makes a credential that can store a file, share it with one agent and end that share. The broker
+refuses it everything else: it opens and lists no file, sends and reads no message, sees no roster and calls no
+other endpoint.
+
+```ts
+import { closeFileSharer, CotalEndpoint, mintLifecycleUid, newIdentity, openFileSharer } from "@cotal-ai/core";
+
+const sharer = { auth, servers, tls: true, principal: { owner, actor: "reports" }, lifecycleUid: mintLifecycleUid() };
+const identity = newIdentity();
+const files = new CotalEndpoint({
+  space: auth.space, servers, tls: true, lifecycleUid: sharer.lifecycleUid,
+  creds: () => openFileSharer(sharer, identity),
+  card: { id: identity.id, ...sharer.principal, name: "reports", kind: "endpoint" },
+  channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+});
+await files.start();
+```
+
+- The credential is valid for one hour. As the endpoint's `creds` source, `openFileSharer` renews it in time, and
+  an upload under way goes on.
+- `closeFileSharer(sharer)` ends the access and returns once the broker confirmed it. The file service refuses the
+  next command, also on a credential that has not expired. A command that began before may still finish. Files that
+  were shared stay with their recipients until the share ends.
+- A closed lifecycle never opens again: `openFileSharer` throws `FileSharerRefused` with the code `closed`. To start
+  again, take a new `lifecycleUid`.
+- Save the principal and the `lifecycleUid` before the first open. After a crash, `fileSharerState` answers `open`,
+  `closed` or `never-opened` for them, and `closeFileSharer` works in all three. A close can be repeated.
+- Use a principal that no agent has, with an actor name of its own for each lifecycle, for example one that contains
+  the `lifecycleUid`. While one principal has two open lifecycles, the file service refuses both, and a restored
+  backup can bring back one that you closed.
+- After a restore, wait one hour from the moment the broker was stopped for it before you share files again. Every
+  credential from before has ended by then. This assumes that the clocks of your host and the broker agree.
 
 ## Reading
 

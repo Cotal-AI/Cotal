@@ -177,6 +177,7 @@ export * from "./artifacts-contract.js";
 export * from "./artifact-store.js";
 export { type ArtifactSource } from "./artifact-source.js";
 export * from "./artifacts-client.js";
+export * from "./file-sharer.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
 export * from "./tool-view.js";
