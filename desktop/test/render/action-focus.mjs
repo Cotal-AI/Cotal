@@ -113,4 +113,37 @@ try {
     assert.ok(await page.evaluate(() => document.activeElement?.getAttribute("aria-label") === "Agent apps"), "focus moved to the named group when its row disappeared");
     console.log("ok removing a focused row moves focus to the group");
   });
+
+  // The page is opened with the question already in its row, so the row, its group and the focus appear together.
+  if (!baseline) await scene(scenes.find(scene => scene.name === "apps-windows-setting-asks").native, async page => {
+    const open = name => page.getByRole("button", { name }).first().click();
+    await open(/^Agent apps/);
+    await button(page, "Set up chats: Codex").click();
+    const question = page.locator('#app-codex [role="group"]');
+    await question.waitFor();
+    await open(/^Settings/);
+    await question.waitFor({ state: "detached" });
+    await open(/^Agent apps/);
+    await question.waitFor();
+    assert.ok(await question.evaluate(el => el === document.activeElement), "the question has the focus when its page opens");
+    await page.evaluate(() => {
+      window.__scene.apps = window.__scene.apps.filter(app => app.name !== "codex");
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.locator("#app-codex").waitFor({ state: "detached" });
+    assert.ok(await page.evaluate(() => document.activeElement?.getAttribute("aria-label") === "Agent apps"), "focus moved to the group when the row went that had the focus from the start");
+    console.log("ok a row that appeared with the focus passes it on to its group");
+  });
+
+  const lab = { ...working.status.managers[0], space: "lab", instanceId: "host-lab", hostingIntent: true };
+  if (!baseline) for (const pressed of [false, true]) await scene({ ...working, status: { ...working.status, managers: [...working.status.managers, lab] } }, async page => {
+    const row = name => page.locator(`#spaces [data-row="${name}"]`);
+    await row("lab").getByRole("switch").focus();
+    if (pressed) await row("Acme Research").click({ position: { x: 4, y: 4 } });
+    await page.evaluate(managers => window.__status({ managers }), working.status.managers);
+    await row("lab").waitFor({ state: "detached" });
+    const taken = await page.evaluate(() => document.activeElement === document.querySelector("#spaces h2"));
+    assert.equal(taken, !pressed, pressed ? "a press on another row had ended the focus on this one" : "the group takes the focus of the row that went");
+    console.log(pressed ? "ok a row that lost the focus to a press takes none along" : "control the group's heading takes the focus of the row that went");
+  });
 } finally { await close(); }

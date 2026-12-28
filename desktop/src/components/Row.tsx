@@ -142,7 +142,7 @@ function Failed({ operation, provider, space, rescue, instead }: { operation: Op
       {detail && <Details>{detail}</Details>}
       <div className="mt-2 flex flex-wrap gap-2 pl-6">
         {rescue}
-        {instead !== undefined ? <Fragment key="instead">{instead}</Fragment> : (step && <Button key={way} size="sm" variant="outline" onClick={() => { if (!stays) leave(); step(); }}>{label}</Button>)}
+        {instead != null ? <Fragment key="instead">{instead}</Fragment> : (step && <Button key={way} size="sm" variant="outline" onClick={() => { if (!stays) leave(); step(); }}>{label}</Button>)}
         <Button size="sm" variant="ghost" onClick={leave}>Dismiss</Button>
       </div>
     </div>
