@@ -13,7 +13,7 @@ The same holds for an agent that you start with `cotal spawn`: it gets your own 
 
 An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, a persona with `fileAccess: starter`, as the shipped default persona now has, gets it as well. Write `capabilities: []` for that agent to start it without. A team that already runs keeps what it has, and this makes none of its agents stale.
 
-A helper that a [workflow](workflows.mdx) starts gets the file permission that the run's starter held when the run began, under the same condition. On a mesh with sign-in the starter must still hold it. Write `capabilities: []` in its persona to start it without.
+A helper that a [workflow](workflows.mdx) starts gets the file permission that the run's starter held when the run began, under the same condition. On a mesh with sign-in the starter must still hold it. Where the grant of the starter cannot be read, the helper gets none. Write `capabilities: []` in its persona to start it without.
 
 ## The default persona's channel access
 
