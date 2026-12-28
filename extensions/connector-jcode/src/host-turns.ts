@@ -368,6 +368,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     publishInboundHealth();
     let turnClient: JcodeClient | undefined;
     let ownSend = 0;
+    const replaced = (): boolean => hostState.client !== undefined && hostState.client !== turnClient;
     try {
       turnClient = hostState.client;
       // This is the dispatch boundary. A drive that returns before it leaves the kickoff owned and
@@ -378,7 +379,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       const { dispatched: runTurn, ownSend: sent } = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
       ownSend = sent;
       await runTurn;
-      closeEventRun();
+      if (!replaced()) closeEventRun();
       await events?.settled();
       // The SDK's event iterator returns normally when its socket closes. That is not a successful
       // turn: the model may never have received the injection, so preserving the inbox batch is the
@@ -404,13 +405,14 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     } catch (error) {
       if (!ownSend) releaseSession(turnClient, hostState); // Nothing was sent.
       prompt.accepted?.(error);
-      closeEventRun(error as Error);
+      if (!replaced()) closeEventRun(error as Error);
       await events?.settled();
       // Jcode acknowledged this send before refusing it, so the acceptance marked its run turns
       // surfaced although the model never saw them. Offer them again; left surfaced, they would end
       // on a `done` for work nobody did, or wait out their deadline (#5918).
       if (isJcodeBusyRefusal(error) && ownSend === hostState.plainSends) agent.unsurfaceTurns(turnIds);
-      // A recovery has settled a lost connection's turn, or left it running. The ledger may be the next turn's by now.
+      // A recovery has settled a lost connection's turn, or left it running. With its replacement in place, all below is the next turn's.
+      if (replaced()) return;
       if (!hostState.reconnecting && hostState.client === turnClient) {
         noteGiven(hostState);
         agent.releaseInFlight(hostState.surfacedIds);
@@ -419,11 +421,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.consecutiveFailures++;
       const condition = jcodeTurnCondition(error);
       if (condition) relayTurnCondition(condition);
-      writeJcodeDiagnostic(
-        `[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`,
-      );
+      writeJcodeDiagnostic(`[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`);
     } finally {
-      if (hostState.client === turnClient) hostState.hostRun = false;
+      if (!replaced()) hostState.hostRun = false;
       await endHostTurn(turnClient);
     }
   };

@@ -29,8 +29,8 @@ export function promptable(hostState: Pick<HostTurnState, "givenKeys" | "reserve
   return items.filter((item) => !hostState.reservedIds.has(item.recvKey) && (held.has(item.recvKey) || !given(hostState, item)));
 }
 
-/** Take what the prompt being prepared may carry. The answer says whether a message waits that came after the choice,
- *  so that this prompt neither looked for it nor asked for its take. */
+/** Take what the prompt being prepared may carry. The answer says whether a message waits for another look: one that
+ *  came after the choice, or one that a turn of the terminal took in and failed on meanwhile. */
 export async function takeForPrompt(hostState: Pick<HostTurnState, "givenKeys" | "reservedIds">, agent: Pick<MeshAgent, "inboxPreview" | "takeChosen">, held: ReadonlySet<string>): Promise<() => boolean> {
   let chosen = new Set<string>();
   await agent.takeChosen("automatic", (preview) => {
@@ -38,7 +38,8 @@ export async function takeForPrompt(hostState: Pick<HostTurnState, "givenKeys" |
     chosen = new Set(items.map((item) => item.recvKey));
     return items;
   });
-  return () => agent.inboxPreview("automatic").some((item) => !hostState.reservedIds.has(item.recvKey) && !chosen.has(item.recvKey));
+  return () => agent.inboxPreview("automatic").some((item) => !hostState.reservedIds.has(item.recvKey)
+    && (!chosen.has(item.recvKey) || (given(hostState, item) && !held.has(item.recvKey))));
 }
 
 /** A turn ends without a commit: note the messages the session was given in it. They stay owed, and the session may

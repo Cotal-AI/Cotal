@@ -132,7 +132,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
   /** What a presence write waits for. */
   const presence: { write?: Promise<void> } = {};
   /** How often the host asked for the messages it is about to show, and what the next ask waits for. */
-  const takes: { asked: number; wait?: Promise<void>; chosen: string[] } = { asked: 0, chosen: [] };
+  const takes: { asked: number; wait?: Promise<void>; chosen: string[]; refused?: boolean } = { asked: 0, chosen: [] };
   /** The holder's queued work: closing a run takes `closing` ms, and `settled()` waits for what is queued by then. */
   const work = { queued: Promise.resolve(), closing: 0 };
   /** Whether a turn still may be sent when its send comes up. */
@@ -173,7 +173,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
       takes.chosen = chosen.map((item) => item.text);
       takes.wait = undefined;
       await wait;
-      inbox.push(...gated.filter((item) => chosen.includes(item)));
+      if (!takes.refused) inbox.push(...gated.filter((item) => chosen.includes(item)));
       gated = gated.filter((item) => !chosen.includes(item));
       return chosen;
     },
@@ -1056,6 +1056,33 @@ console.log("a turn that ends or begins while the host prepares");
   await tick();
 }
 {
+  const s = seat();
+  s.dm("a direct message");
+  s.dm("a role request");
+  s.untaken(...s.items().splice(1, 1));
+  let answered!: () => void;
+  s.takes.wait = new Promise<void>((resolve) => { answered = resolve; });
+  s.takes.refused = true;
+  void s.drive();
+  await tick();
+  // The terminal's own turn takes the direct message in and fails, all before the refusal of the role request is here.
+  const chosen = s.takes.chosen.length === 2;
+  s.frame("session_status", { status: "running" });
+  s.client.history.push({ role: "user", content: formatInjection(s.items())! });
+  s.hostState.surfacedIds = ["a direct message"];
+  s.frame("error", { code: "internal", message: "provider refused" });
+  s.frame("turn_done");
+  const noted = s.hostState.givenKeys.has("a direct message") && s.hostState.driving;
+  answered();
+  await tick();
+  const next = s.client.sent[0]?.content ?? "";
+  check("a chosen message that the terminal's failed turn took in meanwhile is looked for at once", chosen && noted && s.client.historyReads === 1
+    && next.includes("an earlier turn stopped on an error") && !next.includes("a direct message"), { chosen, noted, reads: s.client.historyReads, next });
+  s.stop();
+  s.client.sent[0]?.finish();
+  await tick();
+}
+for (const late of [false, true]) {
   const replacement = new FakeClient();
   const s = seat(true, replacement);
   s.dm("first");
@@ -1064,12 +1091,18 @@ console.log("a turn that ends or begins while the host prepares");
   replacement.history.push(...s.client.history);
   // The old turn's record closes slowly, so the replacement's first turn starts before the old one is through.
   s.work.closing = 60;
-  s.client.lose();
+  if (late) s.client.emit("close");
+  else s.client.lose();
   await tick(90);
   const begun = replacement.sent.length === 1 && s.hostState.surfacedIds.join() === "first";
+  const closed = s.closes.length;
+  // Or the old turn itself ends only now, and with an error that has a condition of its own.
+  if (late) s.client.sent[0]!.fail("provider_error", "You have hit your usage limit.");
   await tick(120);
-  check("the end of a turn on a lost connection leaves the turn on its replacement alone", begun && s.hostState.surfacedIds.join() === "first" && s.hostState.driving && s.hostState.hostRun,
-    { begun, surfaced: s.hostState.surfacedIds, driving: s.hostState.driving, hostRun: s.hostState.hostRun });
+  const { surfacedIds, driving, hostRun, consecutiveFailures, turnConditionPublished } = s.hostState;
+  check(`the end of a turn on a lost connection leaves the turn on its replacement alone${late ? ", also when it ends later" : ""}`,
+    begun && surfacedIds.join() === "first" && driving && hostRun && consecutiveFailures === 0 && !turnConditionPublished && s.closes.length === closed,
+    { begun, surfacedIds, driving, hostRun, consecutiveFailures, turnConditionPublished, closes: s.closes, closed });
   replacement.sent[0]?.finish();
   await tick(150);
   check("and that turn's clean end acknowledges the message", s.waiting().length === 0, s.waiting());
