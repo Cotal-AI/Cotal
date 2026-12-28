@@ -28,7 +28,8 @@ export interface Showable {
  * turn that did not finish, so the conversation may hold it, and `read` tells for those. It comes first, because a take
  * ends its sender's chance to cancel (SPEC §8.1): when it throws, or when `closed` says after it that no prompt goes
  * out, nothing is taken, and in the second case the answer is `undefined`. A message whose turn failed during the read
- * waits for the next prompt, since nobody looked for it.
+ * waits for the next prompt, since nobody looked for it. When nothing else can be shown no prompt would follow, so
+ * then it looks again.
  */
 export async function takeShowable(agent: Pick<MeshAgent, "inboxPreview" | "takeChosen">, look: {
   wanted?(item: InboxItem): boolean;
@@ -39,13 +40,25 @@ export async function takeShowable(agent: Pick<MeshAgent, "inboxPreview" | "take
   const wanted = (item: InboxItem): boolean => look.wanted?.(item) ?? true;
   // One without an id cannot be found in a conversation, so nobody looks for it.
   const unknown = (item: InboxItem): boolean => item.id !== "" && look.given(item);
-  const asked = agent.inboxPreview("automatic").filter((item) => wanted(item) && unknown(item));
-  const held = asked.length > 0 ? await look.read(asked) : new Set<string>();
-  if (look.closed()) return undefined;
-  const known = new Set(asked.map((item) => item.recvKey));
-  const showable = (item: InboxItem): boolean => wanted(item) && (known.has(item.recvKey) || !unknown(item));
-  const items = await agent.takeChosen("automatic", (preview) => preview.filter(showable));
-  return { items: items.filter(showable), held };
+  for (;;) {
+    const asked = agent.inboxPreview("automatic").filter((item) => wanted(item) && unknown(item));
+    const read = asked.length > 0 ? await look.read(asked) : new Set<string>();
+    if (look.closed()) return undefined;
+    const known = new Set(asked.map((item) => item.recvKey));
+    const showable = (item: InboxItem): boolean => wanted(item) && (known.has(item.recvKey) || !unknown(item));
+    let offered = new Set<string>();
+    const taken = await agent.takeChosen("automatic", (preview) => {
+      const chosen = preview.filter(showable);
+      offered = new Set(chosen.map((item) => item.recvKey));
+      return chosen;
+    });
+    const items = taken.filter(showable);
+    // One that was offered and is not among the items waits for its take, and the inbox announces it again.
+    const missed = (item: InboxItem): boolean => wanted(item) && !(offered.has(item.recvKey) && showable(item));
+    if (items.length > 0 || !agent.inboxPreview("automatic").some(missed)) {
+      return { items, held: new Set(items.map((item) => item.recvKey).filter((key) => read.has(key))) };
+    }
+  }
 }
 
 /** The inbox part of a prompt: the messages the conversation does not hold yet, and for those it does the word to go on. */
