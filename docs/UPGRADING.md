@@ -15,7 +15,7 @@ An agent in a [team file](manifest.mdx) gets your file permission too, when neit
 
 A helper that a [workflow](workflows.mdx) starts normally gets the file permission of the run's starter, under the same condition. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh. Write `capabilities: []` in its persona to start it without.
 
-On a space with its own sign-in, `cotal auth grant <name> --full` now also gives `artifacts`, so the person and the agents they start can send and open files. A grant from before stays as it is; grant it again to add the permission. To leave files out, name the list yourself with `--scope`.
+On a space with its own sign-in, `cotal auth grant <name> --full` now also gives `artifacts`, so the person and the agents they start can send and open files. A grant from before stays as it is until you grant it again. With `--full` that adds the file permission, also when you grant again for another reason. To keep files out, name the list yourself with `--scope`.
 
 A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
 
