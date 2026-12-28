@@ -970,6 +970,18 @@ asks first and lists them. Its bridge requests are `repair-plan` and `repair-app
 The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
 result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
 installation's owner is identified only as `app` or `cli`.
+
+On Linux and Windows, when the package that the recorded service starts was removed, for example after `npm uninstall -g cotal-ai`, and the service is down and was not stopped by you,
+the bridge's `status` refusal carries `detail.programRemoved: true`. A package is removed only when nothing stands at its path, not even a link, while the runtime
+that starts it is there and the folder that held it, `node_modules` for an npm install, is still there and can be read. A missing volume, a folder that is not
+mounted yet, a path that can't be searched, a folder where the program was, a link and a package that npm is
+replacing at that moment all read as can't be told, and nothing changes then. The app moves the
+service to itself without asking, once for each time it is opened, only when nothing else about the service is wrong, no agent stops with it and no change to
+the service is running. It then says what was done and that **Remove** in Settings takes the service away again. To go back
+to the npm copy, choose **Remove**, install it again and run `cotal daemon install` from it. On Windows npm refuses to
+install Cotal beside the app, so uninstall the app first. Your choices about MCP servers, skills and updates stay as they were,
+because the move writes only the service's unit or task and its record. Otherwise the card with **Use this app** stays. The plan's step carries `removed: true`
+for such a service. On macOS, Repair asks before moving a service. The plan still marks a program that is not found as one to move by hand, with your yes, as it does for a copy on an ejected disk image.
 When the daemon does not answer, desktop status and watch use the local service receipt to tell a
 stopped service from one that has not been set up. Start and a fix check the native service when
 you choose them.

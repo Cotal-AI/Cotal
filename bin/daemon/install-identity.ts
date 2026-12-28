@@ -3,6 +3,8 @@ import { basename, dirname, join } from "node:path";
 import { CommandFailure } from "@cotal-ai/workspace/local-observation";
 import type { ServiceMechanism, UnitReceipt } from "./install.js";
 
+const decode = (value: string) => value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
+
 /** The package folder of the installation an entry starts. The app's Windows task starts its launcher, which stands beside that folder. */
 export function installationRoot(entry: string): string {
   return basename(entry).toLowerCase() === "cotal-desktop.exe" ? join(dirname(entry), "runtime") : dirname(dirname(entry));
@@ -41,7 +43,6 @@ export function recordedSourceIdentity(receipt: UnitReceipt, mechanism: ServiceM
 
 /** Read the program coordinates from the already-verified snapshot of a native service source. */
 export function recordedServiceProgram(bytes: Buffer, mechanism: ServiceMechanism): { executable: string; entry: string } {
-  const decode = (value: string) => value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
   let argv: string[];
   if (mechanism === "systemd-user") {
     argv = recordedSystemdArgv(bytes.toString("utf8"));
@@ -61,4 +62,14 @@ export function recordedServiceProgram(bytes: Buffer, mechanism: ServiceMechanis
   if (mechanism === "scheduled-task") entry = entry?.replace(/daemon-native\.js$/, "cotal.js");
   if (!executable || !entry) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon installation could not be identified");
   return { executable, entry };
+}
+
+/** The files a recorded Windows task starts: its program, and the script that program is given. The app's task has only its launcher. */
+export function recordedTaskFiles(bytes: Buffer): string[] {
+  const text = bytes.subarray(2).toString("utf16le");
+  const executable = decode(/<Command>([^<]*)<\/Command>/.exec(text)?.[1] ?? "");
+  const args = decode(/<Arguments>([^<]*)<\/Arguments>/.exec(text)?.[1] ?? "");
+  const argv = [...args.matchAll(/"([^"]*)"|(\S+)/g)].map(match => match[1] ?? match[2]!);
+  const daemon = argv.indexOf("daemon"), script = daemon >= 1 ? argv[daemon - 1] : undefined;
+  return [executable, ...script !== undefined && /\.[cm]?js$/i.test(script) ? [script] : []];
 }
