@@ -632,7 +632,7 @@ export class SeatStart {
       if (opts.files === false) capabilities = capabilities?.filter((c) => !mayFetchArtifacts([c]));
       else if (filesByDefault) {
         const files = run === undefined ? await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode, authenticatedCaller)
-          : [await this.launch.runFileCapability(run.admission, bound, channelMode)].filter((token) => token !== undefined);
+          : [await this.launch.runFileCapability(run.admission, bound, channelMode, opts.callerCapabilities)].filter((token) => token !== undefined);
         if (files?.length) capabilities = [...new Set([...(capabilities ?? []), ...files])];
       }
     } catch (e) {

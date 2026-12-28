@@ -737,8 +737,14 @@ export class SeatLaunch {
 
   /** The file permission a workflow's helper takes from the run's starter: what the starter held when the run was
    *  admitted and, where this Manager can read it, still holds. On a hosted space only the host can read an agent's
-   *  grant, and it checks both when it enrolls the helper. A person's grant that cannot be read gives none. */
-  async runFileCapability({ caller, delegation }: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode): Promise<string | undefined> {
+   *  grant, and it checks both when it enrolls the helper. A person's grant that cannot be read gives none.
+   *  `asked` only narrows: the run asks for less after the host refused more. */
+  async runFileCapability(admission: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode, asked?: readonly string[]): Promise<string | undefined> {
+    const held = await this.runStarterFiles(admission, bound, channelMode), limit = asked === undefined ? held : heldFileCapability(asked);
+    return limit === ARTIFACTS_CAPABILITY ? held : held && limit;
+  }
+
+  private async runStarterFiles({ caller, delegation }: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode): Promise<string | undefined> {
     const mode = this.deps.meshMode(), hosted = this.config.remoteAuthority;
     if (mode === "static") {
       if (bound.kind === "exempt") return ARTIFACTS_CAPABILITY;

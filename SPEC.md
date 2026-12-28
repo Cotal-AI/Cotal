@@ -1516,7 +1516,8 @@ what the run already records, so a step recorded before its handler bound an age
 changes no other command or grant, and no one who may read a run.
 Revision 71 adds the optional `callerCapabilities`, an array of capability tokens, to the closed
 `spawn` input, and an earlier revision rejects it. It is what the calling agent says it holds, for the
-file permission of a helper whose persona omits `capabilities` (§13.23). It grants nothing by itself.
+file permission of a helper whose persona omits `capabilities` (§13.23). From a workflow run it is the most the
+run asks for, and it only narrows what the run's admission covers. It grants nothing by itself.
 Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
 it. `false` starts the agent without a file permission, also when its persona lists one.
 
@@ -9603,7 +9604,9 @@ When a person starts an agent directly or in a team file, the launcher adds the 
 own current grant covers, when the persona omits `capabilities` or asks for its starter's file permission; where the
 launcher cannot read that grant, it adds none. For a workflow run's spawn it adds, under the same condition on the
 persona, the token that the run's admission (§14.8) covers and, on a user-auth mesh, the starter's current grant
-covers as well. An explicit list, an empty one included, otherwise stands
+covers as well; where it cannot read a person's grant, it adds none. Only the host can read the grant of an agent
+that started a run on a hosted space, so the manager asks it for the admission's token. When the host refuses that
+token, the run asks again with less in `callerCapabilities`, as a direct caller may. An explicit list, an empty one included, otherwise stands
 unchanged. No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
 Neither token decides which files its holder can open: the server checks each fetch against what the

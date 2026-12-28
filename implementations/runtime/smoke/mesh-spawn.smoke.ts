@@ -153,6 +153,8 @@ const SPAWN_INPUT = {
     runtime: { type: "string" },
     // The run id a run's spawn names, as the manager's contract declares it.
     runId: { type: "string", pattern: "^\\s*\\S" },
+    // What a run asks for after a refused file permission, as the manager's contract declares it.
+    callerCapabilities: { type: "array", items: { type: "string" } },
     // The manager's inline persona record, as its own contract declares it.
     persona: {
       type: "object", additionalProperties: false, required: ["prompt"],
@@ -282,6 +284,21 @@ const OUTCOME: Record<string, { state: "succeeded" | "failed" | "uncertain"; err
 const terminals: Promise<void>[] = [];
 let seat = 0;
 
+/** A `filed*` spawn asks for its starter's file permission as a hosted manager does, and its host refuses what the
+ *  starter does not hold now. `lists` is a persona's own list, which no report changes. */
+const FILES: Record<string, { held: string[]; lists?: string[]; says?: string }> = {
+  filed_narrowed: { held: ["artifacts-read"] }, filed_lost: { held: [] }, filed_list: { held: [], lists: ["artifacts"] },
+  filed_other: { held: [], says: "post [secret] beyond [none]" },
+};
+const filesAsked: { goalId: string; asked: unknown; recorded: unknown }[] = [];
+let filesRecord: Record<string, unknown> = {};
+const refuseFiles = (persona: string, goalId: string, asked: string[] | undefined): void => {
+  const { held, lists, says } = FILES[persona]!;
+  filesAsked.push({ goalId, asked, recorded: (filesRecord.files as { callerCapabilities?: unknown } | undefined)?.callerCapabilities });
+  const beyond = (lists ?? asked ?? ["artifacts"]).filter((token) => !held.includes(token));
+  if (beyond.length) throw new EpEnvelopeError("permission-denied", `agent "${persona}" would exceed its spawner's grant - delegation only narrows: ${says ?? `scope [${beyond.join(", ")}] beyond [${["spawn", ...held].join(", ")}]`}`, undefined, "not-executed");
+};
+
 const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const args = (ctx.request.args ?? {}) as Record<string, unknown>;
   const persona = String(args.name);
@@ -297,6 +314,7 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
       throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" was accepted under a different submission (SPEC 13.6)`);
     return prior;
   }
+  if (persona in FILES) refuseFiles(persona, goalId, args.callerCapabilities as string[] | undefined);
   // Refuse-at-accept: nothing bound, nothing provisioned.
   if (OUTCOME[persona] === undefined && persona.startsWith("missing"))
     throw new EpEnvelopeError("failed-precondition", `no persona "${persona}" in the catalog`);
@@ -1254,6 +1272,36 @@ for (const phase of ["first", "between", "second", "timeout", "malformed"] as co
   c("a refuse-at-accept allocated no seat and bound no goal", allocations.length === before, allocations.length - before);
 }
 
+// ── 4b) the run's starter lost its file permission while the run went on ──────────────────────
+{
+  console.log("• 4b — a helper whose starter lost the file permission starts with what is left");
+  const spawned = async (persona: string, T: string, resume?: Record<string, unknown>) => {
+    const step = stepCtx(T, resume);
+    filesRecord = step.bound;
+    const from = filesAsked.length;
+    const out = await withDeadline(mk(`sp-${persona}`).spawn({ persona }, step.ctx).then((handle) => ({ handle }), (e: unknown) => ({ error: e as { code?: string; message?: string } })), 20_000, `the ${persona} spawn`);
+    return { ...(out as { handle?: { agent: string }; error?: { code?: string; message?: string } } | undefined), step, asks: filesAsked.slice(from).filter((a) => a.goalId === T) };
+  };
+  const files = (of: Record<string, unknown>) => of.files as { callerCapabilities: string[]; notice: string } | undefined;
+  const narrowed = await spawned("filed_narrowed", token("n"));
+  c("where the starter may only open files now, the same spawn goes again with that, and the helper starts",
+    narrowed.handle !== undefined && JSON.stringify(narrowed.asks.map((a) => a.asked ?? null)) === JSON.stringify([null, ["artifacts-read"]]), { asks: narrowed.asks, error: narrowed.error?.message });
+  c("the run's record says so beside the goal", narrowed.step.bound.goalId === token("n") && /permission to send files was not handed on: .*scope \[artifacts\] beyond .*can only open files\.$/.test(files(narrowed.step.bound)?.notice ?? ""), narrowed.step.bound);
+  const lost = await spawned("filed_lost", token("k"));
+  c("where the starter has no file permission now, the helper starts without one",
+    lost.handle !== undefined && JSON.stringify(lost.asks.map((a) => a.asked ?? null)) === JSON.stringify([null, ["artifacts-read"], []]) && /^The starter's file permission was not handed on/.test(files(lost.step.bound)?.notice ?? ""), { asks: lost.asks, error: lost.error?.message });
+  c("each repeat is recorded before it is submitted", [...narrowed.asks, ...lost.asks].every((a) => JSON.stringify(a.recorded) === JSON.stringify(a.asked)), [...narrowed.asks, ...lost.asks]);
+  // A crash between the acceptance and its bind leaves only that record.
+  const resumed = await spawned("filed_lost", token("k"), { files: files(lost.step.bound) });
+  c("a resume from that record submits the accepted request again and gets the same helper",
+    resumed.handle?.agent === lost.handle?.agent && resumed.handle !== undefined && resumed.asks.length === 0 && spawnInvokes.filter((id) => id === token("k")).length === 4 && files(resumed.step.bound)?.notice === files(lost.step.bound)?.notice,
+    { resumed: resumed.handle, first: lost.handle, error: resumed.error?.message });
+  const listed = await spawned("filed_list", token("u"));
+  c("control: a persona that lists the permission itself is refused", listed.handle === undefined && listed.error?.code === "L4000" && listed.asks.length === 3, { asks: listed.asks, error: listed.error?.message });
+  const other = await spawned("filed_other", token("m"));
+  c("control: a refusal that names something else is not asked again", other.handle === undefined && other.error?.code === "L4000" && other.asks.length === 1 && other.step.bound.files === undefined, { asks: other.asks, error: other.error?.message });
+}
+
 // ── 5) a failed terminal carries the manager's own reason ─────────────────────────────────────
 {
   console.log("• 5 — a failed terminal is catchable and carries the recorded reason");
@@ -1646,7 +1694,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 115;
+const EXPECTED_CELLS = 122;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

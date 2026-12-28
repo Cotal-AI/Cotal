@@ -176,7 +176,7 @@ The launcher checks what the starter holds. Where the starter has no file permis
 A persona with a list gets what the list names, and `capabilities: []` gets nothing.
 With `fileAccess: starter` a persona keeps its list and takes the starter's file permission as well. The shipped default persona does that. A `define-persona` prompt cannot set it, and redefining the persona with `capabilities` removes it.
 `cotal spawn --no-files` starts an agent without a file permission, whatever the file says.
-A helper that a [workflow](workflows.mdx) starts takes what the run's starter held when the run began and still holds. Where another Manager of a signed-in mesh hosts the run, the helper starts without.
+A helper that a [workflow](workflows.mdx) starts takes what the run's starter held when the run began and, on a signed-in mesh, still holds. If the starter loses the permission during the run, the next helper starts with what is left.
 An agent that runs already keeps what it has.
 
 ### The manager role
