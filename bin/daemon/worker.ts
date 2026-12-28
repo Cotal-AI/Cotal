@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
-import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
+import { DAEMON_WORKER_PROTOCOLS, endsWithItsRequest, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
 import { retainAdmission, RetainStopBusy } from "./retain-admission.js";
 import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, HostingCheckResult, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
@@ -102,7 +102,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
   // Every change has a name, so the app can stop it, and hear how it ended, while its request goes on.
   const attempt = req.op === "agent-apps" ? undefined : signIns.begin();
   const looks = req.op === "agent-app-sign-out" && "check" in req;
-  const stopWatching = attempt && (req.op === "agent-app-sign-in" || looks) ? watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt)) : undefined;
+  const stopWatching = attempt && endsWithItsRequest(req) ? watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt)) : undefined;
   const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
