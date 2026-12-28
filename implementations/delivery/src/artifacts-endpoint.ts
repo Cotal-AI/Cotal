@@ -273,6 +273,12 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       return { owners: answer.owners, serving: serving ? answer.serving : null };
     },
     serveExtras: () => proofFailedOf(store, installed?.objects, direct),
+    // With nothing installed, this process has signed nothing. Once it is bound under an end, it refuses a link that the
+    // store cannot end in time. So only an installed store can say no, and a space whose end has passed can get a later one.
+    signedLinkDeadlines: () => {
+      const storeDirect = installed?.objects.direct;
+      return storeDirect === undefined || (storeDirect.supportsUploadLinkDeadline === true && storeDirect.supportsRangeLinkDeadline === true);
+    },
     defs: (scope) => artifactsCommandDefs(scope, verbs, list),
     nativeConnections: () => [
       ...(installed ? [{ label: "artifact-data", binding: installed.data.native.binding() }] : []),

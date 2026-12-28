@@ -151,9 +151,9 @@ try {
   });
   const binder = new DaemonEndpointBinder({ space, servers: "nats://127.0.0.1:1", tls: false,
     endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster: artifactsClusterArtifacts(), defs: () => [] }, log: () => {} });
-  const live = (binder as unknown as { live: Set<number> }).live;
+  const live = (binder as unknown as { live: Map<number, number> }).live;
   let generation = 0;
-  const scope = (): ServeScope => { binder.leaseRegained(); live.add(++generation); return { generation, incarnation: (binder as unknown as { incarnation: number }).incarnation, fence: binder.fence }; };
+  const scope = (): ServeScope => { binder.leaseRegained(); live.set(++generation, Number.MAX_SAFE_INTEGER / 1000); return { generation, incarnation: (binder as unknown as { incarnation: number }).incarnation, fence: binder.fence }; };
   const s = scope();
   const ctx = (c: Caller, args: Record<string, unknown>) => ({
     identity: {}, subject: { caller: c }, request: { args },

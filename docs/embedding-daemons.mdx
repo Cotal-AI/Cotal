@@ -41,6 +41,17 @@ await runAuthService(
 
 ### Delivery administration
 
+For `artifacts`, the space signer can set or explicitly clear a serving deadline with
+`remintDaemonEndpointServeWithDeadline`. Pass `serveUntil` as a whole Unix second, or `"none"`,
+and the observed deadline revision. Ordinary renewals and registrations inherit the existing value.
+Check the adopting daemon's exact instance, epoch, adoption ID, credential fingerprint and `expiresAt`
+in `serveState`; minting alone does not establish that it is serving. Until the daemon adopts the new
+credential, the earlier generation keeps serving, at the latest until its own credential ends. Service ends
+5 seconds before the deadline you set. When a deadline has passed, set a later one the same way: a daemon
+that serves nothing accepts it. Old Managers refuse to remint at a marked gate. Stop older registering
+processes before first using the policy, since they do not know about the space-wide record. On direct storage, qualify both upload and download deadline support
+and let any links from an older unbounded generation expire before relying on the bound.
+
 `runDelivery(args, store?, onStarted?)` runs from a **pre-minted scoped `delivery` cred** and never loads the
 signer. Provide the cred either through the injected store (under
 `deliveryCredsKey(space, { injected: true })`) or with a
