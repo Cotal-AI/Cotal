@@ -652,7 +652,8 @@ the channel's replay policy.
 A run turn rides the message that starts a Cotal-owned turn. It counts as shown once the Harness
 accepts that message, so the seat can `cotal_yield` it during the turn that carries it. A turn that
 fails yields `blocked`, with the sentence of its condition as the note, and the retry carries only the
-messages. A send the
+messages. The note is "The turn failed." when Jcode reported no code, such as when the turn ended with
+the connection to Jcode. A send the
 Harness never accepts leaves it unshown, and the next turn carries it again. The connector finishes
 the previous turn's terminal status write before it accepts another goal, so that earlier idle cannot
 complete a goal the next native turn is still processing.

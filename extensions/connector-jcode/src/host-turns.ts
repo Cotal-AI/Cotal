@@ -24,6 +24,7 @@ import { type PositionedJcodeJournalRecord } from "./agui-map.js";
 import type { JcodeDeltaStream } from "./stream-deltas.js";
 import {
   RUN_ACCEPT_WINDOW_MS,
+  TURN_FAILED,
   jcodeTurnCondition,
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
@@ -418,7 +419,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.consecutiveFailures++;
       const condition = jcodeTurnCondition(error);
       if (condition) relayTurnCondition(condition, (error as Error).message);
-      failure = condition?.message;
+      failure = condition?.message ?? TURN_FAILED;
       writeJcodeDiagnostic(
         `[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`,
       );

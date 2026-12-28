@@ -7,7 +7,7 @@ import { type InboxItem } from "@cotal-ai/connector-core";
 import { noteGiven } from "./held-messages.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
-import { BRIDGE_RECOVERY_WINDOW_MS, permanentBridgeRecoveryFailure } from "./host-support.js";
+import { BRIDGE_RECOVERY_WINDOW_MS, TURN_FAILED, permanentBridgeRecoveryFailure } from "./host-support.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
 /** What bridge recovery reads from createHostTurns: host deps plus three of its sibling closures. */
@@ -100,7 +100,8 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     for (const batch of heldReservations) agent.releaseInFlight([...batch]);
     heldReservations.clear();
     hostState.reservedIds = new Set();
-    void agent.setStatus("waiting").catch(() => {});
+    // A kept instance goes on with its turn. Any other turn ends here, and its run turns yield `blocked`.
+    void agent.setStatus("waiting", undefined, preserveInstance ? undefined : TURN_FAILED).catch(() => {});
     let lastError: unknown;
     const deadline = Date.now() + BRIDGE_RECOVERY_WINDOW_MS;
     try {
