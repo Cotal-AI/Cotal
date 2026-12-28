@@ -519,8 +519,8 @@ for (const status of ["blocked", "handoff"] as const) {
     text.includes("the run context") && text.includes("Ship it?") && text.includes("/checkpoint:approve#0") && text.includes("escalated to you"),
     text.slice(0, 400));
   check("the schema, when the checkpoint carries one, is shown as the record wanted", text.includes("approved: boolean"), text.slice(0, 400));
-  check("the escalation answer command is the hosted form too, with no caller-chosen `--by`",
-    text.includes("cotal run answer r1 /checkpoint:approve#0 --value") && !text.includes("--by"), text.slice(0, 400));
+  check("the escalation is answered through the seat's own tools, not the command line",
+    !text.includes("cotal run answer") && text.includes('command="run-answer", self=true') && text.includes('{"runId":"r1","stepKey":"/checkpoint:approve#0","value":<json record>}'), text);
 }
 
 // ── 6c) a plain turn is never told to answer an ask ─────────────────────────────────────────
