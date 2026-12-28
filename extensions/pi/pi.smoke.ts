@@ -1396,12 +1396,13 @@ for (const assistant of [
       userAuth: { owner: "owner", actor: "actor", sentinelCredsPath: "/tmp/sentinel", bearerCmd: ["token"] },
     });
     ok(launch.args.includes("flag/model") && !launch.args.includes("file/model"), "spawn model overrides the agent file model");
+    const personaFile = launch.args[launch.args.indexOf("--append-system-prompt") + 1]!;
+    ok(readFileSync(personaFile, "utf8") === "Persona body" && launch.artifacts?.includes(dirname(personaFile)) === true,
+      "the frontmatter-stripped persona is forwarded by a file that the launcher owns");
     // `LaunchSpec.env` is optional on the interface; a managed Pi launch always carries one, so
     // bind it once and assert that, rather than reading through an optional at every cell.
     const env = launch.env;
     assert.ok(env, "a managed Pi launch carries a child env");
-    ok(!!env.COTAL_PI_PERSONA_FILE && readFileSync(env.COTAL_PI_PERSONA_FILE, "utf8") === "Persona body" &&
-      !launch.args.some((arg) => arg.includes("Persona body") || arg === env.COTAL_PI_PERSONA_FILE), "Pi's extension receives the private persona file without a command-line argument");
     ok(typeof piConnector.eventChannel === "function", "Pi declares the shared event channel for grant minting");
     ok(env.COTAL_EVENTS === "1" && env.COTAL_WORKSPACE_ROOT === root, "managed Pi arms durable events at the stable workspace root");
     assert.throws(() => piConnector.buildLaunch({ space: "test", name: "pi" }), /workspaceRoot/);
@@ -1449,7 +1450,7 @@ for (const assistant of [
       "managed Pi launch env carries the exact session-state path",
     );
     ok(launch.args.some((arg) => arg.endsWith("spawn-entry.js")), "managed Pi launches use the dedicated bundled entry");
-    if (env.COTAL_PI_PERSONA_FILE) rmSync(dirname(env.COTAL_PI_PERSONA_FILE), { recursive: true, force: true });
+    rmSync(dirname(personaFile), { recursive: true, force: true });
 
     assert.throws(
       () => piConnector.buildLaunch({ space: "test", name: "pi", events: false, creds: "creds", userAuth: { owner: "o", actor: "a", sentinelCredsPath: "s", bearerCmd: ["b"] } }),

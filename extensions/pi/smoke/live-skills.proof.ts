@@ -195,8 +195,7 @@ function checkPiPersona(label: string, expected = true) {
   const limitAt = system.indexOf(ownerLimit);
   assert(briefingAt >= 0 && limitAt > briefingAt, `${label}: Cotal briefing precedes the owner's limit`);
   assert.equal(system.split(personaMarker).length - 1, expected ? 1 : 0, `${label}: system persona count`);
-  if (expected) assert(system.indexOf(personaMarker) < briefingAt, `${label}: persona precedes Cotal briefing`);
-  else assert(!/^\s*(?:#+\s*)?persona\s*:?\s*$/im.test(system), `${label}: no empty persona heading`);
+  if (!expected) assert(!/^\s*(?:#+\s*)?persona\s*:?\s*$/im.test(system), `${label}: no empty persona heading`);
 }
 
 function fromSkill(report: SkillReport, skill: string, from: "managed" | "other") {
@@ -373,14 +372,14 @@ async function proveRestart(seat: RunningSeat, dir: string, revision: number, ow
     checkPiPersona("after-resume");
     await stop(forked);
     const empty = launch(reopenedSkills, { configPath: noPersonaFile });
-    assert.equal(empty.spec.env?.COTAL_PI_PERSONA_FILE, undefined, "an empty body creates no persona artifact");
+    assert(!empty.spec.args.includes("--append-system-prompt"), "an empty body adds no prompt file");
     await waitFor("Pi without persona", () => {
       const row = presence();
       return row?.status === "idle" && row.runtime?.id !== forkedRuntime ? true : undefined;
     });
     await send("no-persona");
     checkPiPersona("no-persona", false);
-    console.log("Pi model received persona before Cotal and owner guidance, once after reload, reopen and resume, and none for an empty body");
+    console.log("Pi's model received the persona once in each turn, also after a reload, a reopen and a resume, and none for an empty body");
   }
 }
 
