@@ -30,6 +30,8 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { managerFamilyCopyFile } from "./family-copy-file.js";
 import { logCredentialHistory } from "./registration-progress.js";
+import { hintLocalSeats } from "./seat-retry-hint.js";
+import type { ManagedAgent } from "./seat-types.js";
 
 /** The serve connection's ping, the same as every agent connection's (CotalEndpoint's default), so a
  *  Manager and its agents judge one outage alike: every 10 s, stale after 2 unanswered. */
@@ -65,6 +67,7 @@ function openMeshFrozenGateRefusal(e: unknown, instanceId: string): unknown {
 
 /** Current manager authority and shared renewal state, read when an operation runs. */
 export interface ServePlaneDeps {
+  localSeats?: () => ReadonlyMap<string, ManagedAgent>;
   managerServeIdentity(): Identity;
   leaseStopping(): boolean;
   remoteStandingBudgetMs: number;
@@ -91,6 +94,7 @@ export interface ServePlaneDeps {
  *  field the Manager assigns later is current and a member a test replaces on the instance is the one that runs. */
 export function servePlaneDeps(m: Manager): ServePlaneDeps {
   return {
+    localSeats: () => m["agents"],
     managerServeIdentity: () => m["managerServeIdentity"],
     leaseStopping: () => m["leaseStopping"],
     remoteStandingBudgetMs: REMOTE_STANDING_BUDGET_MS,
@@ -121,6 +125,14 @@ type RemoteAuthority = Pick<NonNullable<ManagerOptions["remoteAuthority"]>,
 
 /** Registers and recovers the manager control service and its dedicated session authority. */
 export class ServePlane {
+  private retryHintGeneration = 0;
+
+  private hintRecoveredSeats(nc: NatsConnection): void {
+    const edge = ++this.retryHintGeneration;
+    const seats = this.deps.localSeats?.();
+    if (!seats || this.serviceServe?.nc !== nc || this.leaseStopping) return;
+    void hintLocalSeats(seats, () => edge === this.retryHintGeneration && this.serviceServe?.nc === nc && !this.leaseStopping && !nc.isClosed()).catch(() => {});
+  }
   /** Maps credentialId → the nkey that credential was minted for, for the live per-session
    *  SERVING credentials. The §13.1 ledger row records the holder principal, and the row is written
    *  at stage time (after the mint), so the two steps need this one hop. Entries are dropped at
@@ -193,7 +205,11 @@ export class ServePlane {
       maxPingOut: SERVE_MAX_PING_OUT,
     };
     const nc = await (deadline === undefined ? this.deps.dial(opts) : this.deps.dialRemoteStanding(opts, deadline));
-    this.parts.brokerTransport.trackTransport(nc);
+    this.parts.brokerTransport.trackTransport(nc, connected => {
+      if (this.serviceServe?.nc !== nc) return;
+      if (connected) this.hintRecoveredSeats(nc);
+      else this.retryHintGeneration++;
+    });
     let handle: EpServeHandle | undefined;
     try {
       // The typed surface + the derived `describe`. The descriptor stays PUBLIC in static
@@ -290,6 +306,7 @@ export class ServePlane {
       }
       s.nc = nc;
       s.handle = handle;
+      this.hintRecoveredSeats(nc);
       this.syncClassSpawn();
       console.error(`manager service endpoint re-dialed: ${MANAGER_ENDPOINT}/${this.managerInstanceId} (epoch ${s.grant.epoch})`);
       return true;

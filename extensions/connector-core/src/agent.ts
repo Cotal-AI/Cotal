@@ -65,7 +65,7 @@ import {
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
   notConnectedText,
-  pauseAnswerCandidate,
+  pauseAnswerCandidate, retryAfterManagerRecovery,
   sleep,
   waitForStop,
   type ConnectionState,
@@ -423,10 +423,9 @@ export class MeshAgent extends EventEmitter {
     return this._stopping;
   }
 
-  /** Whether the cooperative sleep quiesce gate is currently raised. */
-  get quiesced(): boolean {
-    return this.quiesceGate.quiesced;
-  }
+  get quiesced(): boolean { return this.quiesceGate.quiesced; }
+
+  retryAfterManagerRecovery(): boolean { return retryAfterManagerRecovery(this, this.settledTurns.values()); }
 
   /** Raise the sleep quiesce gate: hold incoming deliveries unacked and block presence writes. */
   quiesce(): void {

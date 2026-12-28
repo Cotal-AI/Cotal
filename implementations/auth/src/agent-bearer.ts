@@ -34,9 +34,8 @@ function missingSpawnerDiagnosis(reason: string | undefined, actor: string, spac
 
 /** `cotal agent-bearer` — the ONE thing a spawned user-mode agent execs to refresh its auth: read
  *  its spawn-time secret from the 0600 token file, exchange it at the space's auth service (agent
- *  grant type), print the fresh bearer to STDOUT, exit. Machine-facing: stdout carries the bearer
- *  and NOTHING else; every failure is a stderr sentence + exit 1 (the endpoint surfaces it as a
- *  loud "error" event and retries). A rate-limited exchange is the one exception: stdout carries
+ *  grant type), print the fresh bearer to STDOUT, exit. Failures report a stderr sentence and exit 1;
+ *  an exchange with no HTTP response also prints `exchange-unanswered`. A rate-limited exchange prints
  *  `retry-after <seconds>`, the exit is 2, and the endpoint waits that long before it runs this
  *  again. The secret rides a file, never argv (ps-visible) or env. */
 async function runAgentBearer(args: ParsedArgs): Promise<void> {
@@ -117,9 +116,17 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
       ...(managerCall ? { view: "manager-caller", ...(managerInstance !== undefined ? { managerInstanceId: managerInstance } : {}) } : {}),
     });
     let res: Response;
+    let answered = false;
     try {
-      res = await exchangeWithRetry((signal) => fetch(exchangeUrl, { method: "POST", headers, redirect: "manual", body: requestBody, signal }), EXCHANGE_LIMITS);
+      res = await exchangeWithRetry(async (signal) => {
+        const response = await fetch(exchangeUrl, { method: "POST", headers, redirect: "manual", body: requestBody, signal });
+        answered = true;
+        return response;
+      }, EXCHANGE_LIMITS);
     } catch (e) {
+      if (!answered) await new Promise<void>((resolve, reject) => {
+        process.stdout.write("exchange-unanswered\n", error => error ? reject(error) : resolve());
+      });
       const reason = [e instanceof Error ? e.message : String(e), failureCode(e)].filter((part) => part !== undefined).join(": ");
       throw new Error(
         remote

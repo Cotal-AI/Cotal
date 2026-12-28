@@ -645,6 +645,7 @@ export class EndpointConnection {
     try {
       await this.bindConnection(refreshStatic);
     } catch (error) {
+      if (isAuthRejection(error) || error instanceof PermissionViolationError) this.parts.reconnection.blockRetryHint();
       await this.closeFailedBind();
       throw error;
     }
@@ -662,6 +663,7 @@ export class EndpointConnection {
     void nc.closed().then((err) => {
       if (this.lifecycle.stopped) return;
       if (this.conn.nc !== nc) return; // epoch-stale — a rebuild already swapped this connection
+      if (isAuthRejection(err) || err instanceof PermissionViolationError) this.parts.reconnection.blockRetryHint();
       const refusal = this.cred.currentBearer && this.cred.bearerRenewalRefusal && bearerExpiryMs(this.cred.currentBearer) <= Date.now() ? this.cred.bearerRenewalRefusal : undefined;
       // ORDER IS PART OF THE DIAGNOSTIC CONTRACT. MeshAgent retains endpoint errors only while it is
       // not bound, so readiness must turn false before the matching terminal-close error is emitted.
@@ -729,6 +731,7 @@ export class EndpointConnection {
         // A rebuild can replace `this.nc` before the old iterator finishes. Late disconnect/close
         // from that old epoch says nothing about the replacement and must not flip its liveness.
         if (this.conn.nc !== nc) continue;
+        if (s.type === "error" && isAuthRejection(s.error)) this.parts.reconnection.blockRetryHint();
         // A requested reconnect is reported before the socket closes and `disconnect` follows.
         if (nativeBindingAfter(s.type) === false) {
           this.conn.nativeBound = false;
