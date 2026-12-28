@@ -25,7 +25,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, so its `CommandRefused` is the class the seat throws.
 import { createCommandLane, servedCommands, type CommandLane } from "../../connector-core/dist/agent-commands.js";
 import { StructuredSeat } from "../src/structured-seat.js";
-import { ClaudeControlRefused, type ClaudeStructuredTransport } from "../src/structured-transport.js";
+import { ClaudeControlRefused, ClaudeFrameTooLarge, STRUCTURED_FRAME_BYTES, type ClaudeStructuredTransport } from "../src/structured-transport.js";
 import type { StructuredPrompts } from "../src/structured-prompts.js";
 
 const { check, finish } = createSuite();
@@ -41,7 +41,10 @@ class FakeClaude {
   refuseInterrupt = false;
   seat!: StructuredSeat;
   readonly transport = {
-    send: async (frame: Record<string, unknown>) => { this.sent.push(frame); },
+    send: async (frame: Record<string, unknown>) => {
+      if (Buffer.byteLength(JSON.stringify(frame)) > STRUCTURED_FRAME_BYTES) throw new ClaudeFrameTooLarge("too large");
+      this.sent.push(frame);
+    },
     ask: async (request: Record<string, unknown>) => {
       this.asked.push(request);
       if (request.subtype === "interrupt" && this.refuseInterrupt) throw new ClaudeControlRefused("busy");
@@ -85,25 +88,29 @@ function rig() {
   return { claude, seat, lane };
 }
 
-function inboxRig(texts = ["structured wake"]) {
+/** A seat with messages waiting, and with the text of a run turn when `run` gives one each time it is asked. */
+function inboxRig(texts = ["structured wake"], run: () => string | undefined = () => undefined) {
   const claude = new FakeClaude();
   const bus = new EventEmitter();
   let waiting = texts.map((text, i) => ({ id: `dm-${i + 1}`, recvKey: `dm-${i + 1}`, ts: Date.now(), fromId: "peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text }) as InboxItem);
   const held: string[][] = [];
+  let shown = false;
+  let fatal = 0;
   const agent = Object.assign(bus, {
     config: { reasoningEvents: false } as AgentConfig,
     queuedCommands: 0,
     pendingWake: () => waiting.length,
-    peekPendingTurns: () => undefined,
+    peekPendingTurns: () => { const text = shown ? undefined : run(); return text === undefined ? undefined : { text, goalIds: ["goal-1"] }; },
+    claimTurns: () => true, commitSurfacedTurns: () => { shown = true; }, releaseTurns: () => {},
     takeChosen: async (_scope: string, choose: (items: InboxItem[]) => readonly InboxItem[]) => [...choose(waiting)],
-    holdInFlight: (keys: string[]) => { held.push(keys); waiting = waiting.filter((i) => !keys.includes(i.recvKey)); return true; },
+    holdInFlight: (keys: string[]) => { if (keys.length) held.push(keys); waiting = waiting.filter((i) => !keys.includes(i.recvKey)); return true; },
     releaseInFlight: () => {}, drainInboxDeliveries: () => {}, reportSentRun: () => {}, setStatus: async () => {},
   }) as unknown as MeshAgent;
   const prompts = { request() {}, cancel() {}, observed() {}, finish() {} } as unknown as StructuredPrompts;
-  const seat = new StructuredSeat(agent, claude.transport, prompts, THREAD, undefined, () => { throw new Error("fatal"); }, () => {}, () => {});
+  const seat = new StructuredSeat(agent, claude.transport, prompts, THREAD, undefined, () => { fatal++; }, () => {}, () => {});
   claude.seat = seat;
   seat.open({ commands: [], models: [] });
-  return { claude, held };
+  return { claude, held, fatal: () => fatal };
 }
 
 /** A seat with a once task waiting, a first message, and what the seat tells the mesh about both. */
@@ -211,9 +218,25 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
     held.map((keys) => keys.join()).join(" ") === "dm-1 dm-2 dm-3" && claude.users()[1]?.includes(large) === true, { held, sent: claude.users().map((t) => t.length) });
 }
 {
-  const { claude, held } = inboxRig(["x".repeat(5 * 1024 * 1024), "small"]);
+  const { claude, held } = inboxRig(["x".repeat(5 * 1024 * 1024), "y".repeat(3 * 1024 * 1024), "small"]);
   await flush();
-  check("a message Claude Code's input cannot take stays queued and holds up no other one", held.map((keys) => keys.join()).join(" ") === "dm-2" && claude.users().length === 1, held);
+  for (let turns = 0; turns < 2; turns++) { claude.replay(); claude.result(); await flush(); }
+  check("a message Claude Code's input cannot take stays queued and holds up no other one, and one it can take goes", held.map((keys) => keys.join()).join(" ") === "dm-2 dm-3", held);
+}
+{
+  const run = "r".repeat(3.5 * 1024 * 1024), large = "x".repeat(1024 * 1024);
+  const { claude, held, fatal } = inboxRig([large, "small"], () => run);
+  await flush();
+  for (let turns = 0; turns < 3; turns++) { claude.replay(); claude.result(); await flush(); }
+  const users = claude.users();
+  check("a large message does not join a run turn it does not fit beside: it goes after it, and the session lives",
+    fatal() === 0 && users.length === 3 && users[0] === run && users[1]!.includes(large) && held.map((keys) => keys.join()).join(" ") === "dm-1 dm-2", { fatal: fatal(), held, sent: users.map((t) => t.length) });
+}
+{
+  let asked = 0;
+  const { claude, held } = inboxRig(["x".repeat(60_000)], () => asked++ ? undefined : "a run turn that ends while the messages are chosen");
+  await flush();
+  check("a large message that waited for a run turn goes when that turn is gone", held.join() === "dm-1" && claude.users().length === 1, { held, asked });
   claude.replay();
   claude.result();
   await flush();

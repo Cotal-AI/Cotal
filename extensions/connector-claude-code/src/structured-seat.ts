@@ -13,8 +13,8 @@ const TERMINAL_MS = 8_000;
 const COMPACT_MS = 90_000;
 /** What the messages of one turn may add up to. A larger message gets a turn of its own. */
 const INBOX_MAX_CHARS = 16_000;
-/** The largest message handed over, as JSON. It leaves room in the frame for the text of a run turn. */
-const MESSAGE_MAX_BYTES = STRUCTURED_FRAME_BYTES / 2;
+/** Whether Claude Code's input takes a text. The rest of its frame stays far under 1 KB. */
+const fitsFrame = (text: string): boolean => Buffer.byteLength(JSON.stringify(text)) <= STRUCTURED_FRAME_BYTES - 1_024;
 const MAX_CHECKPOINT_INPUTS = 256;
 type Frame = Record<string, unknown>;
 type Compact = { manual: boolean; finish(output: string | undefined): void };
@@ -351,22 +351,29 @@ export class StructuredSeat implements CommandDispatcher {
     await this.skills?.beforeTurn();
     if (this.first !== undefined && !await this.startFirst()) return false;
     if (this.turnState || this.dead || (!this.pullHint && !this.agent.pendingWake())) return false;
+    let behind = false;
     const items = await this.agent.takeChosen("automatic", (pending) => {
       const fitting: InboxItem[] = [];
       for (const item of pending) {
         const text = formatInjection([...fitting, item]);
         if (!text) continue;
-        // It waits for the next turn, and so does everything behind it.
-        if (fitting.length && text.length > INBOX_MAX_CHARS) break;
-        if (Buffer.byteLength(JSON.stringify(text)) <= MESSAGE_MAX_BYTES) fitting.push(item);
+        if (text.length > INBOX_MAX_CHARS) {
+          // It goes alone, after the smaller messages before it and the run turns, and everything behind it waits too.
+          behind = fitting.length > 0 || this.agent.peekPendingTurns() !== undefined;
+          if (behind) break;
+          if (!fitsFrame(text)) continue;
+        }
+        fitting.push(item);
       }
       return fitting;
     });
+    const messages = formatInjection(items) ?? "";
     // Read once nothing is waited for any more: a run turn can end or pass its deadline during the wait above.
-    const turns = this.agent.peekPendingTurns();
+    const turns = messages.length > INBOX_MAX_CHARS ? undefined : this.agent.peekPendingTurns();
     const hint = this.pullHint ? "A Cotal mention is waiting. Read it with cotal_inbox." : "";
-    const text = [turns?.text, formatInjection(items), hint].filter(Boolean).join("\n\n");
-    if (!text || this.turnState || this.dead) return false;
+    const text = [turns?.text, messages, hint].filter(Boolean).join("\n\n");
+    // What a large message waited for can be gone by now. Nothing else would ask for it again.
+    if (!text || this.turnState || this.dead) return behind;
     const keys = items.map((item) => item.recvKey);
     if (!this.agent.holdInFlight(keys)) return false;
     // A once task is handed over at most once, so its permit is taken right before the send.
