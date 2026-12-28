@@ -370,6 +370,8 @@ export async function provisionUserForeground(
       "--health-file", healthPath,
     ];
     await runBearerPreflight(bearerCmd);
+    if (grant.activityOnlySubscribe?.length)
+      stderrLine("! ", `${name} reads the activity of ${grant.activityOnlySubscribe.join(", ")}, not the tool details: everyone who started it needs that exact channel in their own grant.`, c.yellow);
     return {
       userAuth: { owner, actor: name, sentinelCredsPath: sentinelPath, bearerCmd },
       allowSubscribe: read,
