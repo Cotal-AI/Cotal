@@ -486,6 +486,10 @@ cotal spawn --harness claude --resume <session-id> --detach --on <instance>
 The transcript carry and transfer authorization use the space and broker already selected for the launch.
 They do not select another mesh or repeat the registry liveness scan.
 
+For a managed launch without `--on`, Cotal uses the saved conversation directly when it can confirm
+that the selected manager runs on this computer. If it can't confirm that, pass `--on` to choose
+where to carry the conversation.
+
 Before carrying a session:
 
 - Install Claude Code 2.1.234 or later on the manager host.
