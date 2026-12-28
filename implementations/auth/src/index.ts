@@ -235,6 +235,7 @@ export { cotalAuthProvider, closeRemoteServiceRegistration } from "./provider.js
 export { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "./service-registration-repair.js";
 import "./service-adapter.js"; // self-registers the native auth service preset and child
 export { chooseAccount, chooseAccountChoice, type DaemonLogoutCoordinator } from "./commands.js";
+export { mcpAfterSignIn } from "./kept-sign-ins.js";
 import "./commands.js"; // self-registers `login` / `logout` / `actor` / `auth-service` into the core Registry
 // NB: writeEndpointGate (the D14 endpoint-registration stand-in) is deliberately NOT
 // re-exported here (import it directly from the module in smokes/provisioning). The public

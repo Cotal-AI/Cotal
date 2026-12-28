@@ -40,6 +40,7 @@ import { cancelServiceChange, desktopAppRequest } from "./desktop-app-routing.js
 import { fullAccessFrame, parseFullAccessRequest, type FullAccessRequest } from "./desktop-full-access.js";
 import { withServiceChange } from "./agent-app-admission.js";
 import { cancelled, isCancelled, pause, stopIfCancelled } from "./cancelled.js";
+import { desktopFolderPermissions } from "./folder-permissions.js";
 
 export type DesktopRequest =
   | AppSignOutRequest
@@ -1038,6 +1039,28 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<bool
   return stop.signal.aborted;
 }
 
+async function desktopRepair(req: Extract<DesktopRequest, { op: "repair-plan" | "repair-apply" }>, opts: DesktopBridgeOptions,
+  { paths, home }: ReturnType<DesktopBridgeOptions["resolveTarget"]>, emit: (frame: unknown) => void, signal: AbortSignal) {
+  const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
+  if (req.op === "repair-plan") {
+    const plan = await planRepair(repair);
+    // A lock or a review that can't be opened costs only this question. The rest of the plan still comes.
+    const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal).catch((error: unknown) => {
+      if (signal.aborted) throw error;
+      return undefined;
+    }) : undefined;
+    if (!folder || !("digest" in folder)) return plan;
+    const steps = process.platform === "win32" ? plan.steps.filter(step => step.step !== "cotal-home") : plan.steps;
+    return { ...plan, steps: [...steps, { ...folder.steps[0], digest: folder.digest }] };
+  }
+  const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
+  if (!folder || !("repaired" in folder)) return applyRepair({ ...repair, digest: req.digest, consent: req.consent });
+  if (!folder.repaired) return folder;
+  const current = await planRepair(repair).catch(() => undefined);
+  const remaining = current?.steps.filter(step => step.outcome !== "ok");
+  return { ...folder, repaired: remaining?.length === 0, ...(remaining ? { remaining } : {}) };
+}
+
 async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOptions, emit: (frame: unknown) => void, signal: AbortSignal): Promise<void> {
   let target: ReturnType<DesktopBridgeOptions["resolveTarget"]> | undefined;
   let startedAt: number | undefined;
@@ -1090,8 +1113,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     if (req.op === "service" || req.op === "restart" || req.op === "remove-service") { emit({ v: 1, event: "result", ok: true, result: await manageDesktopService(req, paths, home, opts) }); return; }
     if (req.op === "stop" || req.op === "start") { emit({ v: 1, event: "result", ok: true, result: await servicePower(req, paths, home, opts) }); return; }
     if (req.op === "repair-plan" || req.op === "repair-apply") {
-      const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
-      emit({ v: 1, event: "result", ok: true, result: req.op === "repair-plan" ? await planRepair(repair) : await applyRepair({ ...repair, digest: req.digest, consent: req.consent }) });
+      emit({ v: 1, event: "result", ok: true, result: await desktopRepair(req, opts, target, emit, signal) });
       return;
     }
     const client = { paths, peerUid: opts.peerUid, peerPid: opts.peerPid };

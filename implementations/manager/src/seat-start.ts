@@ -2,12 +2,13 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, mayFetchArtifacts, takesStarterFiles, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { CLAUDE_FIRST_RUN_NOTICE, agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, mayFetchArtifacts, takesStarterFiles, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import type { LaunchCaller } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
+import { otherPerson } from "./other-person.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
 import { removeSeatStore } from "@cotal-ai/core/seat-store";
 import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
@@ -1206,8 +1207,11 @@ export class SeatStart {
           launchOpts.carried = { home: seatHome, transcript: carried.path, cwd };
         }
         // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
-        const consent = decideLaunchConsent(launchOpts);
+        const consent = decideLaunchConsent(launchOpts, otherPerson(this.config.remoteAuthority));
         launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
+        if (connector.chooseClaudeSeatMode && runtime.kind === "pty" && !reopenSession && !opts.resume && !carried) {
+          launchOpts.claudeSeatMode = connector.chooseClaudeSeatMode({ ...launchOpts, claudeSeatMode: "choose-first-run" });
+        }
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         buildingLaunch = true;
         spec = await connector.buildLaunch(launchOpts);
@@ -1275,7 +1279,7 @@ export class SeatStart {
           forkSource: opts.resume === undefined ? undefined : spec?.resumeRecordSource ?? opts.resume,
           ...(opts.resume !== undefined && spec?.resumeRecordPath ? { resumeRecordPath: spec.resumeRecordPath } : {}),
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
-          ...(structuredClaude ? { seatMode: "structured" as const } : {}),
+          ...(spec?.claudeSeatMode === "first-run-structured" ? { seatMode: "first-run-structured" as const } : structuredClaude ? { seatMode: "structured" as const } : {}),
           unresolvedLaunchOptionKeys: unresolvedLaunchOptionKeys.length ? unresolvedLaunchOptionKeys : undefined,
         },
         // A delegated agent is never restarted (SPEC 13.16), and a once seat never runs its task
@@ -1400,7 +1404,7 @@ export class SeatStart {
       // "no role", so dropping the key preserves the reply (surfaced by readiness:live).
       // A host that granted other channels than this spawn asked for: the receipt carries both.
       const acl = enrolled ? enrolledAcl(requestedEnrollmentChannels ?? { allowSubscribe, allowPublish }, enrolled.material) : undefined;
-      const okData = { name, agent, id: managed.id, mode: managed.handle.kind, streamsTerminal: managed.handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
+      const okData = { ...(managed.launch.seatMode === "first-run-structured" ? { terminalNotice: CLAUDE_FIRST_RUN_NOTICE } : {}), name, agent, id: managed.id, mode: managed.handle.kind, streamsTerminal: managed.handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
       // The task is served once the succeeded terminal is written, so a served task always has it
       // and a successor reads it as the readiness verdict. Every failure arm above ran before it. A
       // terminal this call did not commit never served the task: the seat is stopped, which cancels it.

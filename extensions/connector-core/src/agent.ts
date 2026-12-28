@@ -644,7 +644,7 @@ export class MeshAgent extends EventEmitter {
       warn: (msg) => this.log(msg), onNamed: () => this.naming?.end(),
       showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
       policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
-      mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
+      mcpConsent: this.options.mcpConsent ?? "off", mcpLookAgain: this.config.mcpLookAgain, dispatcher: this.options.commands,
       onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(), asleep: () => this.quiesced, watchChanges: (changing) => { this.turns.ownerChanging = changing; },
       onOptionPendingChanged: (pending) => this.emit("option-pending", pending),
     };

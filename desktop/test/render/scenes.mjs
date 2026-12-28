@@ -31,6 +31,12 @@ const LINK_REFUSED = "Codex agents can't run on this computer yet. Windows doesn
 const installed = [apps[0], ...none.slice(1)];
 
 const working = { status: { state: "ready", pid: 4242, startedAt: "2026-12-25T08:00:00.000Z", account: account([connected]), managers: [host("acme")], agents, agentTerminal: true }, spaces: catalog, apps };
+const folderFound = "/home/ada/.config gives people in the group staff write access. That isn't a Cotal folder.";
+const folderBesideService = { ...working, platform: "linux", replies: { "repair-plan": { digest: "a".repeat(64), steps: [
+  { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is stopped." },
+  { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: folderFound, change: `${folderFound} Remove their write access?` },
+] } } };
+
 const signOutApp = { ...apps[0], signOut: true, signIn: true };
 const signOutHome = { ...working, apps: [signOutApp, ...apps.slice(1)] };
 const appSignedOut = { app: { ...signOutApp, state: "signed-out" }, signOut: { remaining: [], running: [], inventoryUnknown: false } };
@@ -71,6 +77,19 @@ const reasonBeside = text => async page => {
   for (const said of [text, "Windows doesn't let this account make the link"]) await waitForText(said)(page);
   if (await page.getByRole("button", { name: /Windows Settings/ }).count()) throw new Error("the way to the setting stands there too");
 };
+
+/** Another account can write to Cotal's folder on Windows. The command stands on a line of its own. */
+const homeWriter = { digest: "0".repeat(64), steps: [{ step: "cotal-home", outcome: "needs-you",
+  found: "Cotal's folder needs repair: the Cotal home C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users (S-1-5-32-545) write; nothing was written. Run the command in PowerShell. Afterwards only this account, Windows itself and administrators have access to the folder and items that inherit its permissions. Files already inside keep their own access entries.\n& { $ErrorActionPreference = 'Stop'; $folder = Get-Item -LiteralPath 'C:\\Users\\Ada\\AppData\\Local\\Cotal' -Force; if ($folder -isnot [System.IO.DirectoryInfo] -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'Choose a real Cotal folder' }; $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)', [System.Security.AccessControl.AccessControlSections]::Access); if ($PSVersionTable.PSEdition -eq 'Desktop') { $folder.SetAccessControl($acl) } else { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl) } }" }] };
+const showsHomeWriter = async page => {
+  const card = page.getByRole("region", { name: "What Cotal found" });
+  await card.getByText(/lets Users .* write; nothing was written.*Run the command in PowerShell/).waitFor();
+  await card.getByRole("button", { name: "Check again" }).waitFor();
+};
+const windowsFolderRepair = { ...working, platform: "win32", replies: { "repair-plan": { digest: "a".repeat(64), steps: [
+  { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: "The Cotal folder C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users write.",
+    change: "The Cotal folder C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users write. Afterwards only this account, Windows itself and administrators will have access to this folder and what inherits its permissions. Other accounts lose read and write access there, except where a file has its own entry. Cotal does not check what is already in the folder. Fix the folder's permissions?" },
+] } } };
 
 export const scenes = [
   // Starting and setting up
@@ -221,6 +240,22 @@ export const scenes = [
     if (!await page.getByRole("switch", { name: "Open Cotal at login" }).isEnabled()) throw new Error("the switch can't be used beside the error");
   } },
   { name: "full-access-asks", native: { ...working, texts }, act: steps(settings, press("button", "Review and allow")), expect: async page => { for (const part of texts.allowed) await waitForText(part)(page); } },
+  { name: "home-windows-folder-writer", native: { ...working, platform: "win32", replies: { "repair-plan": homeWriter } }, expect: showsHomeWriter },
+  { name: "settings-windows-folder-writer", native: { ...working, platform: "win32", replies: { "repair-plan": homeWriter } }, act: settings, expect: showsHomeWriter },
+  { name: "windows-folder-repair-question", native: windowsFolderRepair, act: steps(settings, press("button", "Fix folder permissions")), expect: async page => {
+    await waitForText(/Other accounts lose read and write access/)(page);
+    await page.getByRole("button", { name: "Limit access", exact: true }).waitFor();
+    if (await page.getByText(/SetAccessControl/).count()) throw new Error("The manual command stands beside the repair button");
+  } },
+  { name: "windows-folder-repaired", native: { ...windowsFolderRepair, replies: { ...windowsFolderRepair.replies, "repair-apply": { steps: [{ ...windowsFolderRepair.replies["repair-plan"].steps[0], changed: "Only this account, Windows itself and administrators now have access to C:\\Users\\Ada\\AppData\\Local\\Cotal and what inherits its permissions. Items with their own access entries keep those entries. Cotal did not check the folder's contents. To restore the saved access list, run in PowerShell:\n& { $ErrorActionPreference = 'Stop'; $folder = Get-Item -LiteralPath 'C:\\Users\\Ada\\AppData\\Local\\Cotal' -Force; if ($folder -isnot [System.IO.DirectoryInfo] -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'Choose a real Cotal folder' }; $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetSecurityDescriptorSddlForm(([System.IO.File]::ReadAllLines('C:\\Users\\Ada\\AppData\\Roaming\\Cotal\\folder-permissions-Xq3f8K\\home.acl', [System.Text.Encoding]::Unicode))[1], [System.Security.AccessControl.AccessControlSections]::Access); if ($PSVersionTable.PSEdition -eq 'Desktop') { $folder.SetAccessControl($acl) } else { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl) } }" }], repaired: true } } }, act: steps(settings, press("button", "Fix folder permissions"), page => page.evaluate(() => { window.__scene.replies["repair-plan"] = { digest: "c".repeat(64), steps: [] }; }), press("button", "Limit access")), expect: async page => {
+    await waitForText(/To restore the saved access list/)(page);
+    await page.getByRole("button", { name: "Copy the command" }).waitFor();
+    if (await page.getByRole("button", { name: "Fix folder permissions" }).count()) throw new Error("the button stands beside its own answer");
+  } },
+  { name: "windows-folder-unconfirmed", native: { ...windowsFolderRepair, replies: { ...windowsFolderRepair.replies, "repair-apply": { steps: [{ ...windowsFolderRepair.replies["repair-plan"].steps[0], changed: "To restore the saved access list, run in PowerShell:\n& { $ErrorActionPreference = 'Stop'; $folder = Get-Item -LiteralPath 'C:\\Users\\Ada\\AppData\\Local\\Cotal' -Force; if ($folder -isnot [System.IO.DirectoryInfo] -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'Choose a real Cotal folder' }; $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetSecurityDescriptorSddlForm(([System.IO.File]::ReadAllLines('C:\\Users\\Ada\\AppData\\Roaming\\Cotal\\folder-permissions-Xq3f8K\\home.acl', [System.Text.Encoding]::Unicode))[1], [System.Security.AccessControl.AccessControlSections]::Access); if ($PSVersionTable.PSEdition -eq 'Desktop') { $folder.SetAccessControl($acl) } else { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl) } }", failed: "Cotal couldn't confirm the folder's permissions. Check again." }], repaired: false } } }, act: steps(settings, press("button", "Fix folder permissions"), press("button", "Limit access")), expect: async page => {
+    await waitForText(/To restore the saved access list/)(page);
+    await page.getByRole("button", { name: "Copy the command" }).waitFor();
+  } },
   { name: "full-access-allowed", native: { ...working, access: { choice: "allowed", record: "3".repeat(64) } }, act: settings, expect: waitForText("Everyone who may start agents on this computer") },
   { name: "full-access-reset-asks", native: { ...working, texts, access: { choice: "never", record: "3".repeat(64) } }, act: steps(settings, press("button", "Reset to Not decided")), expect: waitForText(texts.undecided[0]) },
   { name: "full-access-damaged", native: { ...working, access: { choice: "unreadable", record: "3".repeat(64) } }, act: settings, expect: waitForText("until you choose again") },
@@ -257,6 +292,8 @@ export const scenes = [
   { name: "update-result-unreadable", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { unreadable: true } } }, expect: waitForText("read the update result") },
   { name: "older-service", native: { ...working, status: { ...working.status, version: "0.229.0" } }, act: settings, expect: waitForText("still runs Cotal 0.229.0") },
   { name: "linux-settings", native: { ...working, platform: "linux" }, act: settings },
+  { name: "folder-repair-beside-service", native: folderBesideService, act: settings, expect: waitForText("Fix folder permissions"), waits: true },
+  { name: "folder-question-beside-service", native: folderBesideService, act: steps(settings, press("button", "Fix folder permissions")), expect: waitForText("Remove their write access?"), waits: true },
 ];
 
 /** The scenes to draw: all of them, or the ones named in CASES. */

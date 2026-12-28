@@ -11,20 +11,23 @@
  * Run: tsx extensions/connector-claude-code/smoke/live-fork.smoke.ts
  */
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { mock } from "node:test";
-import { CONTROL_PROTOCOL_VERSION, LOCAL_FORK_FILE_DIR, LOCAL_FORK_FILE_MAX_BYTES, LOCAL_FORK_ROW_MAX_BYTES, LOCAL_FORK_SNAPSHOT_MAX_BYTES, serverExchange, type LaunchOpts } from "@cotal-ai/core";
+import { CONTROL_PROTOCOL_VERSION, controlCall, LOCAL_FORK_FILE_DIR, LOCAL_FORK_FILE_MAX_BYTES, LOCAL_FORK_ROW_MAX_BYTES, LOCAL_FORK_SNAPSHOT_MAX_BYTES, serverExchange, type LaunchOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { listLocalForkSource, readLocalForkSource } from "../../../implementations/manager/src/control-fork-source.js";
+import { startClaudeControlServer } from "../src/claude-control-server.js";
 import { claudeConnector } from "../src/extension.js";
 import { claudeForkSource, type ClaudeTurnState } from "../src/fork-source.js";
 import { retainClaudePickerFork } from "../src/retained-picker-fork.js";
 import { captureClaudeSavedSessionFork } from "../src/saved-session-fork.js";
 import { claudeLocalStore } from "../src/saved-session-record.js";
+import type { ClaudeWorkerHandle } from "../src/seat-surface.js";
 import { assertForkPackage, hasSessionPackage } from "../src/session-package.js";
 
 if (process.platform !== "linux") skipSuite("Claude Code live forks are offered on Linux only");
@@ -43,6 +46,41 @@ const transcript = (id: string) => join(project, `${id}.jsonl`);
 const sha = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const refused = (reply: Record<string, unknown>) => JSON.stringify(reply) === '{"ok":false}';
 const signal = new AbortController().signal;
+
+async function checkQuiescedForkSource() {
+  const endpoint = { path: join(dir, "quiesced.sock"), token: "q".repeat(43), version: CONTROL_PROTOCOL_VERSION };
+  const runtimeId = "rt-1";
+  let probes = 0;
+  let reads = 0;
+  const fork = claudeForkSource({ directory: cwd, runtimeId: () => runtimeId, state: async () => { reads++; return undefined; }, store: () => undefined });
+  const worker = {
+    agent: { quiesced: true },
+    ...fork,
+  };
+  const { server } = startClaudeControlServer(endpoint, {
+    guards: {} as never,
+    getWorker: () => { probes++; return worker as unknown as ClaudeWorkerHandle; },
+    onShutdown() {}, onHookSettled() {}, async onUpgradeConnector() { return { ok: false }; },
+  });
+  try {
+    await once(server, "listening");
+    const reply = await listLocalForkSource(endpoint, cwd, runtimeId, true);
+    check("a quiesced file-capable seat advises retry without an inline probe", "refusal" in reply && /retry/.test(reply.refusal) && probes === 1, { reply, probes });
+    const ask = async (fields: Record<string, unknown>) =>
+      JSON.parse(await controlCall(endpoint, { op: "fork-source", ...fields }, { timeoutMs: 2000, maxReplyBytes: 2048 })) as Record<string, unknown>;
+    for (const [name, fields] of Object.entries({
+      "another directory": { directory: dir },
+      "no directory": {},
+      "a non-string directory": { directory: 123 },
+      "an unknown key": { directory: cwd, extra: 1 },
+    })) {
+      const invalid = await ask({ file: true, ...fields });
+      check(`a quiesced file probe with ${name} is refused without retry metadata`, refused(invalid), invalid);
+    }
+    const inline = await ask({ directory: cwd });
+    check("a quiesced seat retains the inline refusal and never reads the transcript", refused(inline) && reads === 0, { inline, reads });
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+}
 
 async function checkManagerForkSource(forkRoot: string) {
   const endpoint = { path: join(dir, "fork-source.sock"), token: "a".repeat(43), version: CONTROL_PROTOCOL_VERSION };
@@ -106,7 +144,7 @@ try {
   let states: (ClaudeTurnState | undefined)[] = [];
   let between: (() => void) | undefined;
   const idle = (turns = 3, id = session): ClaudeTurnState => ({ running: false, turns, session: id });
-  const reply = claudeForkSource({
+  const { onForkSource } = claudeForkSource({
     directory: cwd, store: () => claudeLocalStore(cwd, env), runtimeId: () => "rt-1",
     // The second answer comes after the first read; a change made then lands between the two reads.
     state: async () => {
@@ -118,7 +156,7 @@ try {
   const ask = (frame: Record<string, unknown>, answers: (ClaudeTurnState | undefined)[], change?: () => void) => {
     states = answers;
     between = change;
-    return reply({ op: "fork-source", ...frame }, signal);
+    return onForkSource({ op: "fork-source", ...frame }, signal);
   };
 
   check("another directory is refused", refused(await ask({ directory: dir }, [idle(), idle()])));
@@ -154,6 +192,7 @@ try {
 
   const forkRoot = join(realpathSync(userInfo().homedir), LOCAL_FORK_FILE_DIR);
   mkdirSync(forkRoot, { recursive: true, mode: 0o700 });
+  await checkQuiescedForkSource();
   await checkManagerForkSource(forkRoot);
   const token = `fork-${createHash("sha256").update(dir).digest("hex").slice(0, 32)}`;
   const staged = join(forkRoot, token);

@@ -28,6 +28,7 @@ import {
   listIdpAccounts,
   normalizeIdpUrl,
 } from "./login.js";
+import { mcpAfterSignIn } from "./kept-sign-ins.js";
 import { refreshServiceSessions } from "./service-sessions.js";
 import { conversationLogoutWarnings, previousAccountConversationsNotice, retryConversationCleanup, signOutIdpSession } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
@@ -297,6 +298,7 @@ async function runLogin(args: ParsedArgs): Promise<void> {
     const skippedServices: string[] = [];
     await retryConversationCleanup(homeCotalDir(), idp, session);
     const refreshedServices = refreshServiceSessions(homeCotalDir(), idp, session, skippedServices);
+    const mcpNote = mcpAfterSignIn(previousSub !== undefined);
     const provider = resolveAuthProvider();
     let credentialsKept: ReturnType<typeof removeCatalogAccount>["credentialsKept"] = [];
     if (previousSub) {
@@ -311,7 +313,8 @@ async function runLogin(args: ParsedArgs): Promise<void> {
     if (provider.hasSpaceCatalog?.({ dir: homeCotalDir(), idpUrl: idp, sub })) {
       const consumer = resolveSpaceCatalogConsumer();
       const results = await provider.syncSpaceCatalogAfterLogin?.({ dir: homeCotalDir(), idpUrl: idp, validate: consumer.validate, apply: consumer.apply }).catch((error: unknown) => {
-        // This failure ends the login, so the previous account's files that stayed are named beside it.
+        // This failure ends the login, so what the report below would have said is named beside it.
+        if (mcpNote) recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: mcpNote });
         if (credentialsKept.length) {
           const { message, remedy } = keptCatalogCredentials(credentialsKept);
           recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: oneLine(`${message}; ${remedy}`) });
@@ -348,6 +351,7 @@ async function runLogin(args: ParsedArgs): Promise<void> {
       ] },
       ...(refreshedServices.length ? [{ title: "Manager services signed in", blocks: [{ kind: "lines" as const, lines: refreshedServices.map(service => `Signed in ${oneLine(service)} with the same approval.`) }] }] : []),
       ...(skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: skippedServices }] }] : []),
+      ...(mcpNote ? [{ title: "MCP servers from Cloud", blocks: [{ kind: "lines" as const, lines: [mcpNote] }] }] : []),
       ...(discovered.length ? [{ title: "Your spaces", blocks: [{ kind: "fields" as const, rows: discovered.map((m): [string, string] => [m.space, [m.catalogName ?? m.space, m.catalogRole].filter(Boolean).join(" · ")]) }] }] : []),
       ...(selected ? [{ title: "Selected space", blocks: [{ kind: "lines" as const, lines: [`Selected ${oneLine(selected)}. Change it with \`cotal use <name>\`.`] }] }] : []),
       { title: "Next", blocks: [{ kind: "commands", items: selected

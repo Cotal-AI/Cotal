@@ -4,8 +4,6 @@ import { homeCotalDir, userCotalDir } from "./cotal-home.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { prepareCotalHomeForWrite } from "./protected-records.js";
 
-export const SKILLS_FROM_CLOUD_NOTICE = "By default your signed-in client can add and change skills for your agents on this computer; run `cotal host skills deny` here to block adding and changing.";
-
 const file = "skills-from-cloud.json";
 export const skillsConsentPath = () => join(homeCotalDir(), "daemon", file);
 
