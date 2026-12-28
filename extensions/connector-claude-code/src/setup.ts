@@ -21,6 +21,7 @@ import {
   type SignedInSpace,
 } from "@cotal-ai/core";
 import { ConnectorRefreshDeferredError, ENV_REFERENCE, isConfigProtected, isDirectoryProtected, npmProgram, setupCommandEnv } from "@cotal-ai/connector-core";
+import { claudeAppPrograms } from "./app-copy.js";
 import { CLI_RECORD } from "./cli-record.js";
 import { desktopConfigPath, desktopEntryCurrent, desktopNameClash, readDesktopEntry, writeDesktopEntry, type DesktopEntry } from "./desktop-config.js";
 import { claudeUserMcpPath, claudeUserMcpServers } from "./user-mcp.js";
@@ -230,32 +231,10 @@ function findClaudeCommand(): string | undefined {
   if (terminal.status === 0) return program;
   if (pinned !== undefined || (terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
     throw new Error("The installed Claude Code command could not run. Repair it before running `cotal setup`.");
-  const config = desktopConfigPath();
-  const app = config ? dirname(config) : process.platform === "linux"
-    ? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "Claude")
-    : undefined;
-  if (!app || !existsSync(join(app, "claude-code"))) return undefined;
-  const cache = join(app, "claude-code");
-  const versions = readdirSync(cache, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name))
-    .sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
-  const executable = process.platform === "win32" ? "claude.exe" : "claude";
-  for (const version of versions) {
-    const root = join(cache, version.name);
-    for (const entry of readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isDirectory()) continue;
-      const candidates = process.platform === "darwin"
-        ? [join(root, entry.name, "claude.app", "Contents", "MacOS", "claude"), join(root, entry.name, executable)]
-        : [join(root, entry.name, executable)];
-      for (const candidate of candidates) {
-        if (!existsSync(candidate)) continue;
-        if (spawnSync(candidate, ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true }).status !== 0)
-          throw new Error("Claude Desktop's bundled Code executable could not run. Update or reinstall Claude Desktop.");
-        return candidate;
-      }
-    }
-  }
-  return undefined;
+  const [bundled] = claudeAppPrograms();
+  if (bundled !== undefined && spawnSync(bundled, ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true }).status !== 0)
+    throw new Error("Claude Desktop's bundled Code executable could not run. Update or reinstall Claude Desktop.");
+  return bundled;
 }
 
 function claudeCommand(): string {

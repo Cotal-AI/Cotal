@@ -7,14 +7,12 @@
  *  The checks are made once, before Claude starts, by the OS account that runs the seat. Every process
  *  of that account is trusted, as it is for every connector's session files: the checks do not isolate
  *  seats sharing an account, and do not fix which bytes Claude later reads. */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import type { FolderWriterCheck, LaunchOpts } from "@cotal-ai/core";
 import { assertRetainedForkKept } from "./retained-picker-fork.js";
-import { checkClaudeProject, claudeLocalStore, exactClaudeTranscript, isClaudeSessionId, launchFolderRule } from "./saved-session-record.js";
-
-/** Bound on the transcript read that proves it belongs to this session and folder. */
-const MAX_REOPEN_BYTES = 64 * 1024 * 1024;
+import { checkClaudeProject, claudeLocalStore, exactClaudeTranscriptLines, isClaudeSessionId, launchFolderRule } from "./saved-session-record.js";
+import { ClaudeTranscriptSizeError, claudeTranscriptLines } from "./transcript-file.js";
 
 /** The argv that reopens `opts.reopenSession` or continues `opts.continueSession`, or nothing when
  *  the launch does neither. It writes nothing, so a validate-only launch runs it too: a batch is
@@ -40,6 +38,7 @@ export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): string[] {
     try { check(); }
     catch (e) {
       if ((e as Error).message.startsWith("claude connector:")) throw e;
+      if (e instanceof ClaudeTranscriptSizeError) refuse(e.message);
       refuse(`${path} cannot be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
     }
   };
@@ -64,29 +63,35 @@ function assertOwnTranscript(path: string, cwd: string, id: string, refuse: (why
   const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (!entry) return refuse(`no transcript at ${path}`);
   if (!entry.isFile() || entry.nlink !== 1n) return refuse(`${path} is not a plain file`);
-  if (entry.size === 0n || entry.size > BigInt(MAX_REOPEN_BYTES)) return refuse(`${path} is empty or larger than ${MAX_REOPEN_BYTES} bytes`);
-  if (!exactClaudeTranscript(readExact(path, entry.size), cwd, id)) return refuse(`${path} is not a conversation of this session in ${cwd}`);
+  if (entry.size === 0n) return refuse(`${path} is empty`);
+  if (!exactFile(path, entry, cwd, id)) return refuse(`${path} is not a conversation of this session in ${cwd}`);
 }
 
 /** The whole file through one descriptor that refuses a link swapped in after the check, read only
  *  when the opened object is a regular file with one link, owned by this user and not writable by its
  *  group or others. */
-function readExact(path: string, size: bigint): string {
+function exactFile(path: string, entry: BigIntStats, cwd: string, id: string): boolean {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || opened.nlink !== 1n) throw new Error("the transcript is not a plain file");
     if (process.getuid && opened.uid !== BigInt(process.getuid())) throw new Error("the transcript is not this user's");
     if ((opened.mode & 0o022n) !== 0n) throw new Error("the transcript is writable by others");
-    if (opened.size !== size) throw new Error("the transcript changed while it was read");
-    const bytes = Buffer.allocUnsafe(Number(size));
-    for (let offset = 0; offset < bytes.length;) {
-      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
-      if (!count) throw new Error("the transcript ended while it was read");
-      offset += count;
+    if (!sameFile(entry, opened)) throw new Error("the transcript changed while it was read");
+    let valid: boolean;
+    try { valid = exactClaudeTranscriptLines(claudeTranscriptLines(fd, opened.size), cwd, id); }
+    catch (error) {
+      if (error instanceof SyntaxError) return false;
+      throw error;
     }
-    return bytes.toString("utf8");
+    if (!sameFile(opened, fstatSync(fd, { bigint: true })) || !sameFile(opened, lstatSync(path, { bigint: true })))
+      throw new Error("the transcript changed while it was read");
+    return valid;
   } finally {
     closeSync(fd);
   }
+}
+
+function sameFile(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
 }

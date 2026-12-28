@@ -660,6 +660,9 @@ On Linux, the service can also move a Manager whose terminal seats are held by s
 After a staged update, it verifies the package selected by the CLI bootstrap, even if npm still lists
 the earlier version. If that check fails, the old Manager keeps answering and the service retries
 after five minutes. A pending start, a seat held in the Manager process or unreadable work delays the move.
+When a move attempt cannot finish, the background service logs the reason. Status shows the reason
+during the retry window while the same Manager can still move. If its stop has not confirmed exit,
+status instead says it is waiting for the old Manager to exit.
 
 An agent start sent to the Manager while it is fenced is refused as not executed, and nothing ran.
 After the old Manager has left and before the new one has registered, a start pinned to its instance
@@ -892,8 +895,11 @@ your account change it. A link and a folder that another account owns are refuse
 advice. The path check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
 npm updater attempts to restore the previous version.
 The CLI checks Windows extension staging and rollback scratch paths under the global config
-folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
-check applies POSIX permissions only.
+folder with the same drive-root ownership and access rules. Before writing protected records,
+Cotal checks the Windows home itself (`%LOCALAPPDATA%\Cotal` by default). If another account can
+change the folder, run the PowerShell command from the error, then retry. It replaces the folder's
+access list in one write. Files already inside keep their own access entries. If the folder is a link
+or junction, use a real folder instead.
 
 If connector retention refuses because another account can delete a folder's contents, the npm
 self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop

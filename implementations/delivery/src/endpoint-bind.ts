@@ -123,6 +123,8 @@ export interface ServeFence {
  *  connection it serves on, so a handler never captures another connection's. */
 export interface ServeScope {
   generation: number;
+  /** The unbroken hold of the lease it serves under. A new bind keeps it, and a lease that was away changes it. */
+  incarnation: number;
   fence: ServeFence;
 }
 
@@ -418,7 +420,7 @@ export class DaemonEndpointBinder {
       // A request the candidate takes before `bound()` settles is served by the same handlers, against
       // the last-good store connections until the commit below; its reply row was proven by the claims
       // check above.
-      handle = serveEndpoint(nc, this.opts.space, grant, this.opts.endpoint.defs({ generation, fence: this.fence }), { public: true }, {
+      handle = serveEndpoint(nc, this.opts.space, grant, this.opts.endpoint.defs({ generation, incarnation, fence: this.fence }), { public: true }, {
         replyGate: this.replyGate(generation),
         requests: { nc: opened, dataAccount, onStated: () => { proof.reached = true; }, onRefused: (command, reason) => this.onRefused(command, reason) },
       });
@@ -442,7 +444,7 @@ export class DaemonEndpointBinder {
     // since, and the store set, the sweep scope and the bound generation are published together. The
     // retirement of what served before is under way from here, so a quiesce or a close that comes at any
     // point after it ends this generation too and waits for the one before it.
-    const retireStores = staged?.install({ generation, fence: this.fence });
+    const retireStores = staged?.install({ generation, incarnation, fence: this.fence });
     const previous = this.served;
     const bound: Served = { generation, nc, requests, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state, proof };
     this.served = bound;

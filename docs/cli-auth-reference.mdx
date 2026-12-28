@@ -407,7 +407,7 @@ cotal actor list [--sub <IdP subject>] [--json|--plain]
 | `--sub <subject>` | none | The IdP subject (shown by `cotal login`) the actor belongs to. With `list`, only that subject's rows are listed |
 | `--owner <u_…>` | none | The derived owner token (alternative to `--sub`) |
 | `--full` | off | Fill each ACL flag left off with its wide default; without it, `grant` refuses unless all three are named |
-| `--scope <a,b>` | `spawn,run,tags,role:default` with `--full` | Capability scope (`''` = none; `spawn` = may run agents; `run` = may start workflow runs; `artifacts` = may send and open files; `artifacts-read` = may open files only; `agent-apps` = may ask a hosted Manager for installed application versions; `agent-skills` = may read and change skills for the person’s own agents; `tags` = may list or edit channel display labels from a person’s own signed-in session; `role:<r>` = may delegate role r; `admin` = cross-agent control; `supervise` = eligible for the closed remote manager-service view when the host enables it). Any other name is refused |
+| `--scope <a,b>` | `spawn,run,tags,artifacts,role:default` with `--full` | Capability scope (`''` = none; `spawn` = may run agents; `run` = may start workflow runs; `artifacts` = may send and open files; `artifacts-read` = may open files only; `agent-apps` = may ask a hosted Manager for installed application versions; `agent-skills` = may read and change skills for the person’s own agents; `tags` = may list or edit channel display labels from a person’s own signed-in session; `role:<r>` = may delegate role r; `admin` = cross-agent control; `supervise` = eligible for the closed remote manager-service view when the host enables it). Any other name is refused |
 | `--allow-subscribe <a,b>` | `>` (all channels) with `--full` | Channel read ACL; the user's envelope, their agents can never read beyond it |
 | `--allow-publish <a,b>` | `>` (all channels) with `--full` | Channel post ACL; also the envelope for their agents' posting |
 | `--role <r>` | none | Role (scopes the task-queue consumer) |
@@ -445,7 +445,7 @@ signed-in session of the same owner. The agent and each link need `tags` and cha
 A started agent reads the tool details of another person's agent only when every starter, up to an administrator or the top of its chain, holds that exact event channel.
 Where it gets the activity alone, `actor list` and `auth grants` mark the channel `(activity only)`, and JSON names it in `activityOnlySubscribe`.
 When you start an agent in a terminal, on a space this computer hosts with sign-in, the command also names the channels that give it only the activity.
-`grant --full` includes all channels and scope `spawn,run,tags,role:default`, covering the shipped default persona, which does not itself include `tags`, and workflow runs where the mesh supports them.
+`grant --full` includes all channels and scope `spawn,run,tags,artifacts,role:default`, covering the shipped default persona, which does not itself include `tags`, and workflow runs where the mesh supports them.
 The default persona can also start with narrower channel lists when the starter has the required scope and the launcher can read the grant.
 An explicit `--scope` still overrides that default, including `--scope ''`. Existing grants are unchanged until the operator grants them again. A
 `grant` that leaves off `--scope`, `--allow-subscribe` or `--allow-publish` without `--full` is
@@ -669,6 +669,9 @@ confirmed server outcome. `logout --local` clears this machine's cached login an
 discovered registry entries without asking the provider to revoke the session, for a provider that is down or does
 not confirm sign-out. It leaves saved conversations at their space authorities. The provider
 session stays valid until it expires or is revoked at the provider, and the receipt says so.
+Without `--local`, sign-out marks the account's saved conversations before it contacts a server. A marked one
+doesn't connect again without a new approval, also where its space never confirmed the end. **Sign out** in the
+desktop app asks the same servers and also ends the login on this computer when they don't confirm.
 `logout` does not seed or refresh connectors, so a connector
 install problem does not keep the cached login.
 

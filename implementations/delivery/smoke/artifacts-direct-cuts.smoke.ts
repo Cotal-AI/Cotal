@@ -153,7 +153,7 @@ try {
     endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster: artifactsClusterArtifacts(), defs: () => [] }, log: () => {} });
   const live = (binder as unknown as { live: Set<number> }).live;
   let generation = 0;
-  const scope = (): ServeScope => { binder.leaseRegained(); live.add(++generation); return { generation, fence: binder.fence }; };
+  const scope = (): ServeScope => { binder.leaseRegained(); live.add(++generation); return { generation, incarnation: (binder as unknown as { incarnation: number }).incarnation, fence: binder.fence }; };
   const s = scope();
   const ctx = (c: Caller, args: Record<string, unknown>) => ({
     identity: {}, subject: { caller: c }, request: { args },

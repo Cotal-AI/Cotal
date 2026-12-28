@@ -93,12 +93,8 @@ let turns = 0;
 // Message count where the uninterrupted main-turn chain began, so a later prompt in the chain
 // does not move the slice past tools an abort already moved to the background.
 let since;
-// The owner's model switch (SPEC 13.22): `{ model, effort? }`, which every step of each main turn
-// that starts after it goes out on. It lives in this session alone, because Claude Code's own
-// /model and /effort save the person's settings.
-let wanted;
-// The switch the running main turn started under: a turn already running keeps its model.
-let running;
+// The owner's model switch (SPEC 13.22) belongs to this native session, including after a mod reload.
+const MODEL = { plugin: 'cotal', key: 'modelSwitch' };
 // Resolvers for interrupts waiting on a main turn's completion, by turn id.
 const completions = new Map();
 // The owner's words for a running main turn (SPEC 13.22 `steer`), in the order they came, each with
@@ -381,11 +377,19 @@ async function usage($) {
   };
 }
 
-// The model the session runs from its next main turn: the one named, else the one in force.
+async function wantedModel($, session) {
+  const { value } = await $.state.get(MODEL);
+  return value?.session === session ? value : undefined;
+}
+
+// An effort-only switch can keep a named override. The native model is read for the reply only.
 async function switchModel($, { model, effort }) {
-  const name = model ?? wanted?.model ?? (await $.session.model());
-  wanted = { model: name, ...(effort !== undefined ? { effort } : {}) };
-  return { op: 'model', ...wanted };
+  const session = await $.session.id();
+  const override = model ?? (await wantedModel($, session))?.model;
+  const name = override ?? await $.session.model();
+  const variant = effort === undefined ? {} : { effort };
+  await $.state.set(MODEL, { session, ...(override === undefined ? {} : { model: override }), ...variant });
+  return { op: 'model', model: name, ...variant };
 }
 
 // Whether a main turn is running now, how many have started, and the session they belong to. A live
@@ -633,7 +637,6 @@ export function register(on) {
       turnId = e.turnId;
       ending = undefined;
       turns += 1;
-      running = wanted;
       since ??= await $.session.messages().then((m) => m.length, () => undefined);
     }
     return next(e);
@@ -643,15 +646,19 @@ export function register(on) {
   on('turn.step', { turnId: /./ }, async function* ($, e, next) {
     // A step after an end went beneath: another hook held the turn open, and it takes words again.
     if (e.agentId === undefined) ending = undefined;
-    if (e.agentId !== undefined || running === undefined || e.turnId !== turnId) return yield* next(e);
-    return yield* next({ ...e, ...running });
+    if (e.agentId !== undefined) return yield* next(e);
+    const wanted = await wantedModel($, await $.session.id());
+    if (wanted?.model === undefined && wanted?.effort === undefined) return yield* next(e);
+    return yield* next({ ...e, ...(wanted.model === undefined ? {} : { model: wanted.model }), ...(wanted.effort === undefined ? {} : { effort: wanted.effort }) });
   });
-  // A /model or /effort run at the seat wins from the next turn: Claude Code shows the person its own
+  // A /model or /effort run at the seat wins from the next request: Claude Code shows the person its own
   // setting, which a switch leaves unchanged. This mod never runs either.
   on('command.run', { command: /^(model|effort)$/ }, async ($, e, next) => {
     const ran = await next(e);
-    if (e.command === 'model') wanted = undefined;
-    else if (wanted) wanted = { model: wanted.model };
+    const wanted = await wantedModel($, await $.session.id());
+    if (wanted && (wanted.model !== undefined || wanted.effort !== undefined)) {
+      await $.state.set(MODEL, { session: wanted.session, ...(e.command === 'effort' && wanted.model !== undefined ? { model: wanted.model } : {}) });
+    }
     return ran;
   });
   // A row appended here rides the turn's next request. One appended at `turn.step` misses the

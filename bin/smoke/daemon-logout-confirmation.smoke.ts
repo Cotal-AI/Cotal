@@ -11,7 +11,7 @@ import { loadIdpSession, saveIdpSession } from "@cotal-ai/auth";
 import { spawn as spawnPty } from "@lydell/node-pty";
 import { registry, type Command } from "@cotal-ai/core";
 import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { isCommandFailure, shellPath } from "@cotal-ai/workspace";
+import { isCommandFailure, recordMesh, shellPath } from "@cotal-ai/workspace";
 import { logoutReviewViaDaemon, logoutViaDaemon, serviceViaDaemon } from "../daemon/client.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { runDesktopBridge } from "../daemon/desktop.js";
@@ -73,7 +73,7 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
   setAccount("initial-owner");
   const spaces = new Map(initial);
   const effects = { stops: 0, disconnects: 0, requests: 0, reviews: 0 };
-  const hooks: { preflight?: () => Promise<void>; reviewed?: (review: LogoutReview) => void; old?: "UNKNOWN_OP" | "UNKNOWN_FIELD"; sent?: ReviewedLogout; inventory?: () => Promise<void>; disconnectReview?: () => void; damage?: (review: Record<string, unknown>) => Record<string, unknown> } = {};
+  const hooks: { preflight?: () => Promise<void>; reviewed?: (review: LogoutReview) => void; disconnect?: (local: boolean) => void; old?: "UNKNOWN_OP" | "UNKNOWN_FIELD"; sent?: ReviewedLogout; inventory?: () => Promise<void>; disconnectReview?: () => void; damage?: (review: Record<string, unknown>) => Record<string, unknown> } = {};
   /** Change the space's list on its way out, in the answer and in a refusal alike. */
   const damaged = (frame: DaemonResponse): DaemonResponse => {
     const copy = structuredClone(frame) as { result?: Record<string, unknown>; error?: { review?: Record<string, unknown> } };
@@ -100,7 +100,8 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
             ? { space, state: "unreadable", observedAt, message: "unavailable" }
             : { space, state: "read", observedAt, agents }); },
           preflightDisconnect: async () => { await hooks.preflight?.(); },
-          async disconnect(space) {
+          async disconnect(space, options) {
+            hooks.disconnect?.(options?.local === true);
             effects.disconnects++;
             effects.stops += spaces.get(space)?.length ?? 0;
             spaces.delete(space);
@@ -370,6 +371,42 @@ await cell("bridge sends only review fields and passes fresh rows", async () => 
       assert.equal(f.effects.requests, 2);
     }
     result += `; control ${counts(f)}`;
+  });
+  return result;
+});
+
+await cell("a Manager that isn't confirmed stopped keeps the sign-in where the server is gone", async () => {
+  let result = "";
+  await fixture([["alpha", []]], async f => {
+    const bridge = async (body: Record<string, unknown>) => {
+      const output = new PassThrough();
+      let raw = "";
+      output.on("data", chunk => { raw += String(chunk); });
+      await runDesktopBridge({ version: "0.221.0", resolveTarget: () => ({ paths: f.paths, home: f.home }), input: Readable.from([JSON.stringify({ idp, ...body }) + "\n"]), output });
+      return JSON.parse(raw.trim().split("\n").at(-1)!);
+    };
+    const signOut = async () => bridge({ op: "logout", stopAgents: true, reviewed: consent((await bridge({ op: "logout-review" })).result) });
+    const asked: boolean[] = [];
+    f.hooks.preflight = async () => { throw new Error("could not reach the server"); };
+    f.hooks.disconnect = local => { asked.push(local); throw new Error("the Manager is still running"); };
+    const refused = await signOut();
+    // This sign-in's Manager is in a space the review doesn't list, so only the server's word ends the sign-in.
+    assert.equal(refused.ok, false); assert.match(refused.error.message, /couldn't confirm whether sign-out finished/); assert.equal(f.signedIn(), true); assert.equal(asked.length, 0);
+    process.env.COTAL_HOME = f.home;
+    recordMesh({ space: "alpha", server: "nats://127.0.0.1:1", root: f.home, mode: "user", origin: "catalog", catalogOwner: createHash("sha256").update(`${new URL(idp).origin} initial-owner`).digest("hex"),
+      userAuth: { provider: "cotal", idp: { url: idp, issuer: idp, audience: "cotal" } }, ts: observedAt });
+    // Neither way of the look before the stop answers, so nothing is stopped.
+    const unlooked = await signOut();
+    assert.equal(unlooked.ok, false); assert.match(unlooked.error.message, /couldn't disconnect alpha/); assert.equal(f.signedIn(), true); assert.equal(asked.length, 0);
+    let first = true;
+    f.hooks.preflight = async () => { if (first) { first = false; throw new Error("could not reach the server"); } };
+    const running = await signOut();
+    assert.equal(running.ok, false); assert.match(running.error.message, /couldn't disconnect alpha, so it stopped signing out/); assert.equal(f.signedIn(), true); assert.deepEqual(asked, [true]);
+    first = true;
+    f.hooks.disconnect = local => { asked.push(local); };
+    const done = await signOut();
+    assert.equal(done.ok, true); assert.deepEqual([done.result.serverRevoked, done.result.localLoginCleared, f.signedIn()], [false, true, false]); assert.deepEqual(asked, [true, true]);
+    result = counts(f);
   });
   return result;
 });
