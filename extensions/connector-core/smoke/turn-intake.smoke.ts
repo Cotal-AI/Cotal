@@ -11,7 +11,8 @@
  *      directed-strength in `pendingWake` — and the surface is TWO-PHASE: `peekPendingTurns` is
  *      pure (a lost frame costs nothing) and only `commitSurfacedTurns` arms anything.
  *   2. The pull is the reconciler: a turn gone from `turn-pending` was settled elsewhere
- *      (deadline, another yield path) and is dropped, never yielded into.
+ *      (deadline, another yield path) and is dropped. A yield for it records nothing: it asks the
+ *      manager once how the turn ended, and is refused with that.
  *   3. The working→idle boundary yields `done` for every SURFACED turn — ending the host turn IS
  *      the done signal — and sends no pull of its own: the manager's notice brings the next turn.
  *   4. An UNSURFACED turn never auto-yields: a payload the model never saw is not "done".
@@ -76,6 +77,8 @@ const rig = () => {
     pending: [] as PendingTurnRow[],
     yieldReply: { ok: true as boolean, error: undefined as string | undefined },
     yields: [] as Record<string, unknown>[],
+    /** Holds the answers to yields until it resolves. */
+    yieldHeld: undefined as Promise<void> | undefined,
     /** Endings the manager names for turns that are over. A turn in neither list is `not-found`. */
     ended: new Map<string, string>(),
     /** Every adapter swallows a presence-write failure, so the suite has to be able to cause one. */
@@ -101,6 +104,7 @@ const rig = () => {
       }
       if (command === "turn-yield") {
         state.yields.push(args as Record<string, unknown>);
+        await state.yieldHeld;
         if (!state.yieldReply.ok) return { reply: { ok: false, error: { message: state.yieldReply.error ?? "refused" } } };
         const named = String((args as { goalId?: unknown }).goalId);
         if (state.ended.has(named)) return { reply: { ok: true, data: { goalId: named, state: state.ended.get(named) } } };
@@ -146,7 +150,7 @@ const row = (goalId: string, context: string, acceptedAt = Date.now()): PendingT
 
 // ── 2) the poll is the reconciler ─────────────────────────────────────────────────────────────
 {
-  console.log("2 — a turn settled elsewhere vanishes from the pull and is dropped, never yielded into");
+  console.log("2 — a turn settled elsewhere vanishes from the pull and is dropped, and a yield for it records nothing");
   const { a, state, poll } = rig();
   state.pending = [row("g2", "work")];
   await poll();
@@ -157,14 +161,14 @@ const row = (goalId: string, context: string, acceptedAt = Date.now()): PendingT
   check("the dropped turn is not yieldable: the refusal names its settlement", r.ok === false && String(r.error).includes('turn "g2" was already settled by the run (deadline '), r.error);
 
   // A pull says that a turn is over and not how. The manager says it to the yield.
-  const over = async (id: string, state2: string | undefined, shown = true) => {
+  const over = async (id: string, state2: string | undefined, shown = true, late: { status: "done" | "handoff"; to?: string } = { status: "done" }) => {
     state.pending = [row(id, "work")];
     await poll();
     if (shown) a.commitSurfacedTurns([id]);
     state.pending = [];
     if (state2 !== undefined) state.ended.set(id, state2);
     await poll();
-    return a.yieldTurn("done", { turn: id });
+    return a.yieldTurn(late.status, { turn: id, to: late.to });
   };
   const sent = (id: string) => state.yields.filter((y) => y.goalId === id).length;
   const withdrawn = await over("g2b", "cancelled");
@@ -175,12 +179,60 @@ const row = (goalId: string, context: string, acceptedAt = Date.now()): PendingT
   check("the manager is asked once, and a later yield hears the same reason", again.error === withdrawn.error && bare.error === withdrawn.error && sent("g2b") === 1, { again, bare, sent: sent("g2b") });
   const failed = await over("g2c", "failed");
   check("another ending is named by its state", failed.ok === false && String(failed.error).includes('turn "g2c" was already settled by the run as failed (deadline '), failed);
-  const recorded = await over("g2d", "succeeded");
+  // `succeeded` names no result: it may be another yield's, or a question's answer.
+  const recorded = await over("g2d", "succeeded", true, { status: "handoff", to: "bob" });
   const recordedAgain = await a.yieldTurn("done", { turn: "g2d" });
-  check("a yield whose answer was lost hears that the result is on record", recorded.ok === true && sent("g2d") === 1
-    && recordedAgain.ok === false && String(recordedAgain.error).includes('turn "g2d" was already yielded done by this seat'), { recorded, recordedAgain });
+  check("a turn that has a result refuses another one", recorded.ok === false && sent("g2d") === 1 && recordedAgain.error === recorded.error
+    && /^turn "g2d" already has a result on record \(deadline [^)]+\), so this yield was not recorded$/.test(String(recorded.error)), { recorded, recordedAgain });
   const unseen = await over("g2e", "cancelled", false);
   check("a turn the session was never shown is not yielded to the manager", unseen.ok === false && sent("g2e") === 0 && String(unseen.error).includes('turn "g2e" was already settled by the run (deadline '), unseen);
+
+  // Asked at most once, whatever came back: no answer, or one that is still under way.
+  const forgotten = await over("g2g", undefined);
+  await a.yieldTurn("done", { turn: "g2g" });
+  check("a manager that forgot the turn is not asked again", forgotten.ok === false && sent("g2g") === 1, { forgotten, sent: sent("g2g") });
+  let answer = () => {};
+  state.yieldHeld = new Promise((resolve) => { answer = resolve; });
+  const one = over("g2h", "succeeded");
+  while (sent("g2h") === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  const two = a.yieldTurn("blocked", { turn: "g2h", note: "no" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  answer();
+  state.yieldHeld = undefined;
+  const both = await Promise.all([one, two]);
+  check("of two yields at once neither is recorded, and the manager is asked once", both.every((x) => x.ok === false) && sent("g2h") === 1, { both, sent: sent("g2h") });
+
+  // A yield under way when a pull drops the turn: its answer is the seat's own result, and a later one leaves it.
+  state.pending = [row("g2i", "work")];
+  await poll();
+  a.commitSurfacedTurns(["g2i"]);
+  state.yieldHeld = new Promise((resolve) => { answer = resolve; });
+  const own = a.yieldTurn("done", { turn: "g2i" });
+  while (sent("g2i") === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  const kept = state.pending;
+  state.pending = [];
+  await poll();
+  state.pending = kept;
+  const other = a.yieldTurn("handoff", { turn: "g2i", to: "bob" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  state.ended.set("g2i", "succeeded");
+  answer();
+  state.yieldHeld = undefined;
+  const [ownReply, otherReply] = await Promise.all([own, other]);
+  check("a yield whose turn a pull dropped meanwhile is the recorded one, and the one after it is told so", ownReply.ok === true
+    && sent("g2i") === 2 && otherReply.ok === false && String(otherReply.error).includes('turn "g2i" was already yielded done by this seat'), { ownReply, otherReply });
+
+  state.pending = [row("g2j", "work")];
+  await poll();
+  a.commitSurfacedTurns(["g2j"]);
+  state.pending = [];
+  state.ended.set("g2j", "cancelled");
+  await poll();
+  await over("g2k", "failed");
+  const older = await a.yieldTurn("done", { turn: "g2j" });
+  const newest = await a.yieldTurn("done");
+  check("asking about an older turn leaves the newest one the newest", String(older.error).startsWith('turn "g2j" was withdrawn') && sent("g2j") === 1
+    && String(newest.error).startsWith('turn "g2k" '), { older, newest });
 
   // The same reason reaches a yield that finds the ending before a pull does.
   state.pending = [row("g2f", "work")];
@@ -1670,7 +1722,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 78;
+const EXPECTED_CELLS = 82;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
