@@ -1556,7 +1556,8 @@ It needs Claude Code 2.1.330 or later with mods on. With an updated Manager and 
 a private local file and supports conversations up to 256 MiB, with up to 64 MiB per transcript
 record, if the host has room for the staging file and the independent copy.
 Older peers retain the 2 MiB limit. The new agent forks the copy before any model turn, and the
-source session keeps running unchanged.
+source session keeps running unchanged. If the Manager has paused the source seat, retry when
+the seat is available again.
 
 - `cotal spawn --resume <id>` (foreground) is the primary surface: the transcript is on
   *your* machine, and errors are Claude's own stderr, inline.
