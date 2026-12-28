@@ -183,6 +183,7 @@ let sessionSeq = 0;
 let sessionID = "";
 const prompts: { session: string; text: string }[] = [];
 let serverModels: Record<string, unknown> = { "catalog-only": {} };
+let connected: string[] | undefined = ["or1stub"];
 let providerReads = 0;
 let sessionGate: Promise<void> | undefined;
 let forcedSessionId: string | undefined;
@@ -197,7 +198,7 @@ const oc = createHttpServer((req, res) => {
   req.on("end", () => {
     if (req.method === "GET" && req.url === "/provider") {
       providerReads++;
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ all: [{ id: "or1stub", models: serverModels }], connected: ["or1stub"], default: {} }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ all: [{ id: "or1stub", models: serverModels }], connected, default: {} }));
       return;
     }
     if (req.method === "POST" && req.url === "/session") {
@@ -284,7 +285,15 @@ try {
   process.env.COTAL_NAME = "ModelReadiness";
   process.env.COTAL_ID = "model_readiness";
   process.env.COTAL_MODEL = catalog.models[0].id;
-  serverModels = { "served-only": {} };
+  // A provider without a sign-in stands in the same listing, with its models.
+  for (const [cell, models, signedIn, said] of [
+    ["catalog/server model mismatch refuses before mesh join", { "served-only": {} }, ["or1stub"], [catalog.source, "server /provider"]],
+    ["a listed model of a provider without a sign-in refuses before mesh join", { "catalog-only": {} }, ["another"], ["OpenCode isn't signed in to or1stub"]],
+    ["a listing that doesn't say which providers are connected refuses before mesh join", { "catalog-only": {} }, undefined, ["did not return a model catalog"]],
+  ] as const) {
+  serverModels = models;
+  connected = signedIn && [...signedIn];
+  const readsBefore = providerReads;
   let modelRefusal = "";
   let exitCode: number | undefined;
   const originalExit = process.exit;
@@ -292,7 +301,7 @@ try {
   process.exit = ((code?: number) => { exitCode = code; }) as typeof process.exit;
   process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
     const line = String(chunk);
-    if (line.includes("or1stub/catalog-only")) modelRefusal = line;
+    if (line.includes("or1stub/catalog-only") || line.includes("did not return a model catalog")) modelRefusal = line;
     return originalStderrWrite.call(process.stderr, chunk, ...(args as [BufferEncoding, (error?: Error | null) => void]));
   }) as typeof process.stderr.write;
   clearPluginGuard();
@@ -300,14 +309,15 @@ try {
   for (let i = 0; i < 30 && exitCode === undefined; i++) await sleep(100);
   process.exit = originalExit;
   process.stderr.write = originalStderrWrite;
-  check("catalog/server model mismatch refuses before mesh join",
-    exitCode === 1 && providerReads === 1 && sessionSeq === beforeSession &&
+  check(cell,
+    exitCode === 1 && providerReads === readsBefore + 1 && sessionSeq === beforeSession &&
     !watcher.getRoster().some((p) => p.card.name === "ModelReadiness") &&
-    modelRefusal.includes("or1stub/catalog-only") &&
-    modelRefusal.includes(catalog.source) && modelRefusal.includes("server /provider"),
-    { exitCode, providerReads, sessionSeq, beforeSession, modelRefusal });
+    (signedIn === undefined || modelRefusal.includes("or1stub/catalog-only")) && said.every((part) => modelRefusal.includes(part)),
+    { exitCode, providerReads, readsBefore, sessionSeq, beforeSession, modelRefusal });
+  }
   delete process.env.COTAL_MODEL;
   serverModels = { "catalog-only": {} };
+  connected = ["or1stub"];
 
   // ARM A — booted WITH a prompt. Exactly one turn, carrying that text.
   process.env.COTAL_NAME = "Booty";
@@ -317,7 +327,7 @@ try {
   clearPluginGuard();
   armA = await bootPlugin();
   await waitForPrompts(1);
-  check("a model served by the running server boots normally", providerReads === 2, providerReads);
+  check("a model served by the running server boots normally", providerReads === 4, providerReads);
   delete process.env.COTAL_MODEL;
   check("a boot prompt drives a turn without any peer traffic", prompts.length === 1, prompts);
   check("the boot turn carries the operator's prompt text", prompts[0]?.text.includes(BOOT_TEXT) === true, prompts[0]);
@@ -1071,8 +1081,8 @@ try {
     free.ctx.feed({ type: "session.execution.failed", durable: { aggregateID: SID2, seq: ++pinSeq }, data: { sessionID: SID2, error: { type: "provider.free-limit", message: FREE_SENTENCE, status: 429 } } });
     const freeCondition = await awaitCondition("Free2");
     const { since: freeSince, ...freeRead } = freeCondition ?? { since: undefined };
-    check("condition:a turn that hit OpenCode's free limit reads as `failed` with its own kind and sentence",
-      JSON.stringify(freeRead) === JSON.stringify({ code: "failed", source: "provider.free-limit", message: FREE_SENTENCE }) && typeof freeSince === "number",
+    check("condition:a turn that hit OpenCode's free limit reads as `failed` with its own kind and the fixed sentence",
+      JSON.stringify(freeRead) === JSON.stringify({ code: "failed", source: "provider.free-limit", message: "The turn failed (429)." }) && typeof freeSince === "number",
       { condition: freeCondition ?? null });
     await dispose2?.();
     dispose2 = undefined;
@@ -1093,7 +1103,7 @@ try {
     await dispose2?.();
     dispose2 = undefined;
 
-    // CELL D2: the pin leaves the list after the seat joined. OpenCode fails the turn, the owner reads why, and
+    // CELL D2: the pin leaves the list after the seat joined. OpenCode fails the turn, peers read the cause, and
     // nothing runs on another model.
     const gone = await launchSeat("Gone2", { model: "prov/m" });
     dispose2 = gone.dispose;
@@ -1101,8 +1111,8 @@ try {
     await dmTurn(gone, "a DM after the pin left the list");
     const goneCondition = await awaitCondition("Gone2");
     const { since: goneSince, ...goneRead } = goneCondition ?? { since: undefined };
-    check("D2: a pinned seat whose model left the list reads `model` from provider.no-route with OpenCode's own sentence",
-      JSON.stringify(goneRead) === JSON.stringify({ code: "model", source: "provider.no-route", message: "Model unavailable: prov/m" }) && typeof goneSince === "number",
+    check("D2: a pinned seat whose model left the list reads `model` from provider.no-route with the fixed sentence",
+      JSON.stringify(goneRead) === JSON.stringify({ code: "model", source: "provider.no-route", message: "The model was not found." }) && typeof goneSince === "number",
       { condition: goneCondition ?? null, ran });
     check("D2: no turn of that seat ran on another model", !ran.includes(FALLBACK_MODEL), { ran });
     await dispose2?.();

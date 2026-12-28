@@ -344,7 +344,7 @@ current and live, and the request came from that lifecycle. A hosted program can
 conversation that admitted the run. Pending turns arrive through the native session reader. An
 explicit `cotal_yield` reports `done`, `blocked` or `handoff`. Ending the native host turn reports
 `done` automatically for ordinary turns, skips turns that carry an open `ask` or `checkpoint`
-token, and reports `blocked` with Claude Code's error when the turn ends on `StopFailure`. Participation never adds stop, attach, input or terminal custody. Persona text
+token, and reports `blocked` with the kind of Claude Code's error when the turn ends on `StopFailure`. Participation never adds stop, attach, input or terminal custody. Persona text
 and model pins do not change the conversation's own instructions or model.
 
 The plugin's ordinary command hooks supply the session and transcript binding. Its native module
@@ -776,7 +776,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 | `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
 | `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
 | `Notification` (`permission_prompt` / `agent_needs_input`) | `waiting` with condition `approval` / `input` (activity names only the pending tool, e.g. `Bash`, without command text or arguments) |
-| `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary, yields each run turn the session was shown `blocked` with the error as its note where `Stop` yields `done`, and on the [event plane](#event-plane) closes the run with `RUN_ERROR`. |
+| `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary, yields each run turn the session was shown `blocked`, with that value and a fixed sentence for it as the note, where `Stop` yields `done`, and on the [event plane](#event-plane) closes the run with `RUN_ERROR`. |
 | `SessionEnd` | `offline` (graceful leave) |
 
 An interrupt, such as Escape in the session, fires no hook. Claude Code writes it to the transcript
@@ -791,7 +791,8 @@ roster instead of staying on it as a live peer.
 `StopFailure` maps `rate_limit` and `overloaded` directly; auth and credential failures to
 `auth`; account and billing failures to `billing`; `invalid_request` to `request`;
 `model_not_found` to `model`; `server_error` to `server`; `max_output_tokens` to `context`; and
-`unknown` to `failed`. The native value remains in `condition.source`.
+`unknown` to `failed`. The native value remains in `condition.source`, and `condition.message` is a
+fixed sentence for the code. Claude Code's own error text stays in its session.
 
 Hooks are relayed over the connector's **authenticated** local control endpoint. The hook and the
 connector each prove they hold the launch's key without sending it, and the hook prints a reply only
@@ -1556,7 +1557,8 @@ It needs Claude Code 2.1.330 or later with mods on. With an updated Manager and 
 a private local file and supports conversations up to 256 MiB, with up to 64 MiB per transcript
 record, if the host has room for the staging file and the independent copy.
 Older peers retain the 2 MiB limit. The new agent forks the copy before any model turn, and the
-source session keeps running unchanged.
+source session keeps running unchanged. If the Manager has paused the source seat, retry when
+the seat is available again.
 
 - `cotal spawn --resume <id>` (foreground) is the primary surface: the transcript is on
   *your* machine, and errors are Claude's own stderr, inline.

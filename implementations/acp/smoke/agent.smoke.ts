@@ -1006,7 +1006,7 @@ check("a failed run fails the prompt with the seat's message", failed?.code === 
 check("its open tool call is closed as failed", updates.some((u) => u.update.sessionUpdate === "tool_call_update" && (u.update as { status: string }).status === "failed"), updates);
 
 // A failed run with the harness's own error. Every connector publishes RUN_ERROR with only the fixed
-// text "run failed"; the harness's text and kind are on the seat's presence condition, written as each
+// text "run failed"; the harness's kind and a sentence for it are on the seat's presence condition, written as each
 // connector's failure-condition code writes it, sometimes after the RUN_ERROR arrives.
 const failedTurn = async (failWith: FakeMesh["failWith"], replyFirst?: string) => {
   const s = await agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
@@ -1019,25 +1019,24 @@ const failedTurn = async (failWith: FakeMesh["failWith"], replyFirst?: string) =
   return { seat: s.sessionId, error, said: updates.filter((u) => u.sessionId === s.sessionId).map((u) => JSON.stringify(u.update)).join("\n") };
 };
 const conditionOf = (error: { data?: unknown } | undefined) => (error?.data as { condition?: Condition } | undefined)?.condition;
-const usage = "You've hit your usage limit. Upgrade to Pro or try again at Nov 28th, 2026 9:00 AM.";
 const harnesses: { name: string; condition: Condition; ms: number }[] = [
-  // codexCondition: the app-server's turn error, its codexErrorInfo as the source.
-  { name: "Codex", condition: { code: "billing", source: "usageLimitExceeded", message: usage }, ms: 300 },
-  // Claude Code's StopFailure hook: `error` as the source, `error_details` as the message.
-  { name: "Claude Code", condition: { code: "rate_limit", source: "rate_limit", message: "API Error: 429 rate_limit_error: This request would exceed your rate limit." }, ms: 0 },
-  // OpenCode 1.x `session.error`: its error name and `data.message`.
-  { name: "OpenCode 1.x", condition: { code: "auth", source: "ProviderAuthError", message: "Invalid API key for provider anthropic" }, ms: 150 },
-  // OpenCode 2.x `session.execution.failed`: its error type and message.
-  { name: "OpenCode 2.x", condition: { code: "auth", source: "provider.auth", message: "Missing API key" }, ms: 150 },
-  // Pi: the assistant message's errorMessage, under its stop reason.
-  { name: "Pi", condition: { code: "failed", source: "error", message: "No API key found for anthropic" }, ms: 50 },
-  // Jcode: the Harness API error's code and message.
-  { name: "Jcode", condition: { code: "rate_limit", source: "rate_limit", message: "provider returned 429 Too Many Requests" }, ms: 50 },
+  // codexCondition: the app-server's codexErrorInfo as the source.
+  { name: "Codex", condition: { code: "billing", source: "usageLimitExceeded", message: "The quota is used up or a payment is due." }, ms: 300 },
+  // Claude Code's StopFailure hook: `error` as the source.
+  { name: "Claude Code", condition: { code: "rate_limit", source: "rate_limit", message: "The model provider limits the number of requests." }, ms: 0 },
+  // OpenCode 1.x `session.error`: its error name and HTTP status.
+  { name: "OpenCode 1.x", condition: { code: "auth", source: "ProviderAuthError", message: "The model provider refused the sign-in." }, ms: 150 },
+  // OpenCode 2.x `session.execution.failed`: its error type and HTTP status.
+  { name: "OpenCode 2.x", condition: { code: "auth", source: "provider.auth", message: "The model provider refused the sign-in (401)." }, ms: 150 },
+  // Pi: the assistant message's stop reason.
+  { name: "Pi", condition: { code: "failed", source: "error", message: "The turn failed." }, ms: 50 },
+  // Jcode: the Harness API error's code.
+  { name: "Jcode", condition: { code: "failed", source: "internal", message: "The turn failed." }, ms: 50 },
 ];
 for (const h of harnesses) {
   const { seat, error } = await failedTurn({ condition: { ...h.condition, since: Date.now() }, ms: h.ms });
   const kept = conditionOf(error);
-  check(`${h.name}: a failed turn fails the prompt with the harness's own text and kind, not "run failed"`,
+  check(`${h.name}: a failed turn fails the prompt with the condition's sentence and the harness's kind, not "run failed"`,
     error?.code === -32603 && error.message === `${seat}'s turn failed: ${h.condition.message} (${h.condition.source})`, error);
   check(`${h.name}: the error's data carries the condition's code, source and message`,
     kept?.code === h.condition.code && kept.source === h.condition.source && kept.message === h.condition.message, error?.data);

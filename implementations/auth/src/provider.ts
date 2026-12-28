@@ -1,6 +1,7 @@
 import { exchangeRateLimit, readAuthResponseJson, type ExchangeRateLimit } from "./response-json.js";
 import { conversationLogoutLogin, idpSessionDir } from "./session-context.js";
 import { agentExchangeUrl, exchangeAgentToken } from "./agent-exchange.js";
+import { readKeptSignIns, signInKeys } from "./kept-sign-ins.js";
 import { exchangeBody, isGatewayOutage, postRemoteExchange } from "./remote-exchange.js";
 import { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
@@ -506,9 +507,9 @@ export const cotalAuthProvider: AuthProvider = {
     return { outcome: r.outcome, ...(typeof r.pending === "string" ? { pending: r.pending } : {}) };
   },
 
-  async managerServiceAuthority({ store, dir, request, starting }: { store: SecretStore; dir: string; request: RemoteManagerAuthorityRequest; starting?: boolean }): Promise<RemoteManagerAuthorityMaterial> {
+  async managerServiceAuthority({ store, dir, request, starting, signedInAs }: { store: SecretStore; dir: string; request: RemoteManagerAuthorityRequest; starting?: boolean; signedInAs?(account: string[] | undefined, server: string[]): void }): Promise<RemoteManagerAuthorityMaterial> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "requesting manager-service authority");
-    const proof = starting ? await managerStartProof(idpUrl) : undefined;
+    const proof = starting ? await managerStartProof(idpUrl, signedInAs) : undefined;
     try {
       return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager-service authority", proof) as RemoteManagerAuthorityMaterial;
     } catch (error) {
@@ -798,6 +799,8 @@ export const cotalAuthProvider: AuthProvider = {
         : "not-granted",
     };
   },
+
+  keptSignIns: readKeptSignIns,
 
   async confirmLogin({ dir, space }) {
     const idpUrl = loadPinnedIdp(dir)?.url ?? remoteUserAuthEntry(dir, space)?.idp.url;
@@ -1097,8 +1100,10 @@ async function managerAuthorityEndpoint(
 /** The login proof for a request of a Manager's start. No person waits for it, and a start that gives up begins again
  *  from nothing, so an answer that is only slow is worth waiting for: on a bad path some took up to 39 s. With the 30 s
  *  the request itself may take, a start still reports progress within the 90 s its supervisor allows. */
-async function managerStartProof(idpUrl: string): Promise<string> {
-  return fetchIdpJwt(idpUrl, requireIdpSession(idpSessionDir(), idpUrl).token, undefined, false, idpTimeoutMs(50_000));
+async function managerStartProof(idpUrl: string, signedInAs?: (account: string[] | undefined, server: string[]) => void): Promise<string> {
+  const { token, sub } = requireIdpSession(idpSessionDir(), idpUrl);
+  signedInAs?.(sub ? signInKeys(idpUrl, sub) : undefined, signInKeys(idpUrl, undefined));
+  return fetchIdpJwt(idpUrl, token, undefined, false, idpTimeoutMs(50_000));
 }
 
 /** POST one typed manager-authority request with this machine's fresh login proof. Redirects are

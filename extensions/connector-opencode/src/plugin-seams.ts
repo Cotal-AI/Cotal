@@ -1,6 +1,7 @@
 // The OpenCode plugin's shared seams, moved verbatim from plugin.ts. plugin.ts re-exports the public
 // names so importers keep their paths.
 import { formatUnheld, heldAmong, takeShowable, type InboxItem, type MeshAgent, type Showable } from "@cotal-ai/connector-core";
+import { OPENCODE_MODEL_MISSING, OPENCODE_SIGNED_OUT } from "./startup.js";
 
 export function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -32,12 +33,21 @@ export async function verifyServerModel(serverUrl: string, serverAuth: string, s
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) throw new Error(`opencode connector: server /provider returned HTTP ${response.status} while checking model ${selectedModel}`);
-  const listing = await response.json() as { all?: Array<{ id?: string; models?: Record<string, unknown> }> };
+  const listing = await response.json() as { all?: Array<{ id?: string; models?: Record<string, unknown> }>; connected?: unknown };
   const slash = selectedModel.indexOf("/");
   const provider = selectedModel.slice(0, slash);
   const model = selectedModel.slice(slash + 1);
-  if (slash < 1 || !model || !listing.all?.some((entry) => entry.id === provider && Object.hasOwn(entry.models ?? {}, model)))
+  if (!Array.isArray(listing.all) || !Array.isArray(listing.connected)) throw new Error("opencode connector: server /provider did not return a model catalog");
+  if (slash < 1 || !model || !listing.all.some((entry) => entry.id === provider && Object.hasOwn(entry.models ?? {}, model))) {
+    process.stderr.write(`${OPENCODE_MODEL_MISSING}\n`);
     throw new Error(modelRefusalSentence(selectedModel, "CLI opencode models --pure --verbose may list it; server /provider does not"));
+  }
+  // `all` holds the models of every provider that OpenCode knows. It can use only a connected one, and
+  // with another its screen may go on with a model that nobody chose.
+  if (!listing.connected.includes(provider)) {
+    process.stderr.write(`${OPENCODE_SIGNED_OUT}\n`);
+    throw new Error(modelRefusalSentence(selectedModel, `OpenCode isn't signed in to ${provider}`));
+  }
 }
 /**
  * How long one swap step may hold the chain, or a teardown may hold the process, before it is

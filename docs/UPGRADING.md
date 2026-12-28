@@ -1,5 +1,13 @@
 # Upgrading a running deployment
 
+## Write access to the Cotal folder on Windows
+
+If another account or a company group can write to `%LOCALAPPDATA%\Cotal`, Cotal leaves the folder as it is and shows the repair command when it refuses to save the space list or selection, skills or their settings, trusted projects, prepared spaces, remembered chats, or other protected records. Other writers still remove grants to Everyone, Authenticated Users and Users when they secure their files and folders, as before. Agents that already run go on.
+
+The PowerShell repair limits access to the folder and items that inherit its permissions. Files already inside keep their own access entries.
+
+A Cotal folder that is a link or a junction is refused as well, also one that worked before. No command repairs that. Stop your agents and Cotal's background service, remove the link, move the real folder to its place, and start Cotal again.
+
 ## The file permission of a new agent
 
 After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.
@@ -18,6 +26,22 @@ A helper that a [workflow](workflows.mdx) starts normally gets the file permissi
 On a space with its own sign-in, `cotal auth grant <name> --full` now also gives `artifacts`, so the person and the agents they start can send and open files. A grant from before stays as it is until you grant it again. With `--full` that adds the file permission, also when you grant again for another reason. To keep files out, name the list yourself with `--scope`.
 
 A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
+
+## MCP servers from Cloud after 0.244.0
+
+Until 0.244.0 a computer accepted MCP servers from Cloud only after `cotal host mcp allow`. Now your own
+agents accept them on a computer you registered for yourself. The update says so once in its output, and
+`cotal host mcp` shows the setting at any time.
+
+- To keep them off, run `cotal host mcp deny`. If you ran it before, they stay off.
+- After a `deny`, `cotal host mcp reset` turns them on again for your own agents only. `cotal host mcp allow`
+  turns them on for every agent that a Manager starts there.
+- Where more than one account is signed in on the same computer account, no agent accepts them, even if
+  you ran `cotal host mcp allow` before. Sign the other account out with `cotal logout`, then restart the
+  agent.
+
+An agent that already runs keeps what it was started with, until you restart it. Once it was started by
+this version, a `deny` and another account that signs in also count for it at once.
 
 ## The default persona's channel access
 

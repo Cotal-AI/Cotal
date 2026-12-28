@@ -160,6 +160,15 @@ function meshMode(flags: { space?: string; server?: string }): string | undefine
   catch { return undefined; }
 }
 
+/** What a start that worked still has to say. */
+function launchWarnings(result: ManagedLaunchResult, target: object, { eventsNotice, startupNotice, terminalNotice }: Omit<ReturnType<typeof readManagedLaunch>, "result">): OutputWarning[] {
+  return [
+    ...(eventsNotice ? [{ code: "EVENT_PLANE_NOTICE", target, message: eventsNotice }] : []),
+    ...(startupNotice ? [{ code: "STARTUP_NOTICE", target, message: `${result.name} joined, but ${startupNotice}` }] : []),
+    ...(terminalNotice ? [{ code: "TERMINAL_NOTICE", target, message: terminalNotice }] : []),
+  ];
+}
+
 /** A failed reply for an accepted goal is a terminal result, not a failure to observe the goal.
  *  The terminal can reflect failed preparation or a child exit; it makes no process effect claim. */
 function recordConfirmedLaunchFailure(reply: ManagerReply): void {
@@ -175,6 +184,12 @@ async function resolveLaunchingSeat(flags: Parameters<typeof resolveSeatControlT
     remedy: "nothing was launched; a managed seat launches its own agents with its `cotal_spawn` tool, which acts as the seat in the seat's own space",
   });
   return seat;
+}
+
+/** Waits for `work` and says `line` on stderr when it takes longer than 30 s. */
+async function saidWhenSlow<T>(work: Promise<T>, line: string | undefined): Promise<T> {
+  const timer = line === undefined ? undefined : setTimeout(() => console.error(c.dim(line)), 30_000).unref();
+  try { return await work; } finally { clearTimeout(timer); }
 }
 
 /** Shared managed launch. The manager resolves its persona and returns real readiness before
@@ -200,26 +215,7 @@ export async function launchManagedPersona(
   const seatIntent = Boolean(process.env.COTAL_NAME || process.env.COTAL_ID || process.env.COTAL_LIFECYCLE_UID || process.env.COTAL_ACCEPTED_TOKEN);
   if (seatIntent && values.creds !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "a managed seat's child launch uses that seat's own caller, not a --creds override");
   let cwd = values.cwd;
-  // On a terminal, a pinned manager that is not known to run on this host is asked which of its
-  // folders the agent works in, unless -C names one. One resolve, dropped again here, answers
-  // everything that question needs: that the mesh runs and the pin names a manager that is running,
-  // which manager an unpinned launch on a user-auth mesh goes to (the exchange picks your only live
-  // one, and the launch is pinned to it so the question asks about the manager that runs the
-  // agent), and the host that manager reports. So an unknown --on or a stopped mesh is refused
-  // before anything is asked, and the question still holds no manager credential: a typed folder is
-  // checked under a view of that manager acquired after it is answered, and the launch acquires its
-  // own below. A manager that has stopped by the time the launch is sent is refused there and goes
-  // to no other manager.
-  if (!implicitResume && cwd === undefined && !seatIntent && canPrompt() && (on !== undefined || (values.creds === undefined && meshMode(flags) === "user"))) {
-    const probe = await resolveControlTarget(flags, "control-caller-privileged", on, { onRefusal: "throw" });
-    const pin = on ?? probe.auth.managerInstanceId;
-    if (pin !== undefined) {
-      if (!probe.auth.bearer) await refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin, pinAdvice);
-      on = pin;
-      const selection = await managerSelection(values, pin, probe);
-      if (selection.manager.host !== hostname()) cwd = await askLaunchFolder(selection, flags, pin);
-    }
-  }
+  if (!implicitResume && cwd === undefined && !seatIntent) ({ on, cwd } = await launchFolder(values, flags, on, pinAdvice));
   const seat = seatIntent ? await resolveLaunchingSeat(flags, on) : undefined;
   let t = seat ?? await resolveControlTarget(flags, "control-caller-privileged", on, { onRefusal: "throw" });
   recordOperationSpace(t.space);
@@ -305,10 +301,12 @@ export async function launchManagedPersona(
   // A refusal before execution launched nothing, so the launch is sent again once a name held by a
   // lifecycle that is not running is released. A name that runs is not launched a second time.
   let reply: Awaited<ReturnType<typeof start>>;
+  // Each attempt has its own notice, so waiting for a held name to be released isn't called a start. The launcher adds what a first start of OpenCode 1 may take.
+  const startOnce = () => saidWhenSlow(start(), !observer && toStdout && values.agent === "opencode" ? "The agent hasn't started yet. Cotal is still waiting." : undefined);
   try {
     let mesh: MeshTarget | undefined;
     try { mesh = resolveMeshTarget(process.cwd(), { space: flags.space, server: flags.server }); } catch { /* no registered mesh: nothing to release */ }
-    reply = await settleHeldName(flags, start, (o) => "value" in o && !o.value.ok && o.value.nativeOutcome === "not-executed"
+    reply = await settleHeldName(flags, startOnce, (o) => "value" in o && !o.value.ok && o.value.nativeOutcome === "not-executed"
       ? heldAnswer({ code: o.value.code, details: o.value.details, message: o.value.error ?? "" }, values.name) : undefined, meshRelease(mesh));
   } catch (e) {
     if (!(e instanceof AgentAlreadyRunning)) throw e;
@@ -380,13 +378,10 @@ export async function launchManagedPersona(
     const unknown = reply.nativeOutcome !== "executed" || reply.unanswered;
     throw new CommandFailure(unknown ? "unknown" : "failed", unknown ? "OPERATION_UNKNOWN" : "OPERATION_FAILED", reply.error ? oneLine(reply.error) : "the manager did not confirm launch readiness", { target, native, remedy: "inspect `cotal ps` and the selected manager before retrying; this launch was not submitted again" });
   }
-  const { result, eventsNotice, startupNotice } = readManagedLaunch(reply, { space: t.space, requestedModel: values.model ?? null, detached: values.detach === true }, target);
+  const { result, ...notices } = readManagedLaunch(reply, { space: t.space, requestedModel: values.model ?? null, detached: values.detach === true }, target);
   const { streamsTerminal } = result;
   const presentation = presentationOf(values);
-  const warnings: OutputWarning[] = [
-    ...(eventsNotice ? [{ code: "EVENT_PLANE_NOTICE", target, message: eventsNotice }] : []),
-    ...(startupNotice ? [{ code: "STARTUP_NOTICE", target, message: `${result.name} joined, but ${startupNotice}` }] : []),
-  ];
+  const warnings = launchWarnings(result, target, notices);
   if (observer) {
     try { observer.ready(result, warnings); }
     catch { throw new CommandFailure("partial", "OPERATION_PARTIAL", "the agent joined, but the composite command could not record its native readiness; no replacement was launched", { target, changed: [result], remedy: "inspect the original agent and manager before another launch" }); }
@@ -518,6 +513,31 @@ async function askLaunchFolder(selection: Awaited<ReturnType<typeof managerSelec
   const folder = await askManagerFolder(selection, process.argv.slice(2), path => checkFolder(flags, pin, path));
   if (folder === null) process.exit(0);
   return folder;
+}
+
+async function launchFolder(values: FlagValues<typeof spawnFlags>, flags: ConnectFlags, on: string | undefined, pinAdvice: { canOmitPin: boolean }): Promise<{ on?: string; cwd?: string }> {
+  let cwd: string | undefined;
+  // On a terminal, a pinned manager that is not known to run on this host is asked which of its
+  // folders the agent works in, unless -C names one. One resolve, dropped again here, answers
+  // everything that question needs: that the mesh runs and the pin names a manager that is running,
+  // which manager an unpinned launch on a user-auth mesh goes to (the exchange picks your only live
+  // one, and the launch is pinned to it so the question asks about the manager that runs the
+  // agent), and the host that manager reports. So an unknown --on or a stopped mesh is refused
+  // before anything is asked, and the question still holds no manager credential: a typed folder is
+  // checked under a view of that manager acquired after it is answered, and the launch acquires its
+  // own below. A manager that has stopped by the time the launch is sent is refused there and goes
+  // to no other manager.
+  if (canPrompt() && (on !== undefined || (values.creds === undefined && meshMode(flags) === "user"))) {
+    const probe = await resolveControlTarget(flags, "control-caller-privileged", on, { onRefusal: "throw" });
+    const pin = on ?? probe.auth.managerInstanceId;
+    if (pin !== undefined) {
+      if (!probe.auth.bearer) await refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin, pinAdvice);
+      on = pin;
+      const selection = await managerSelection(values, pin, probe);
+      if (selection.manager.host !== hostname()) cwd = await askLaunchFolder(selection, flags, pin);
+    }
+  }
+  return { on, cwd };
 }
 
 /** An ID resolved on the Manager keeps its folder choice and launches on the instance that answered it. */

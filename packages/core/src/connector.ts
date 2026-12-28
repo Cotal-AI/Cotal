@@ -33,6 +33,8 @@ export interface LaunchSkills {
 
 /** Identity + mesh coordinates the manager hands a connector to launch an agent. */
 export interface LaunchOpts {
+  /** Manager-owned choice for an existing seat, or permission to choose the first-run mode for a new one. */
+  claudeSeatMode?: ClaudeSeatMode | "choose-first-run";
   /** Validate options without creating launch files or changing session state. The returned spec
    * is not executable. Only set when the connector declares {@link Connector.supportsLaunchValidation}. */
   validateOnly?: boolean;
@@ -216,7 +218,7 @@ export interface LaunchOpts {
    *  native discovery uses this intent to retain its host's per-spawn isolation policy. */
   mcpServersExclusive?: boolean;
   /** Whether this computer's user allows MCP servers from Cloud, as the Manager read it for this
-   *  launch (`cotal host mcp allow`). A connector passes saved servers from Cloud only when it is true.
+   *  launch (`cotal host mcp`). A connector passes saved servers from Cloud only when it is true.
    *  Absent for a launch with no Manager. */
   mcpFromCloud?: boolean;
   /** This launch may start in the mode where its harness asks for nothing, as the Manager decided it
@@ -263,7 +265,10 @@ export interface OnceSeat {
 
 /** What {@link Connector.needsFullAccess} is asked about. The Manager also asks before the start, when a
  *  {@link LaunchOpts.carried} conversation has no home of its own yet. */
-export type FullAccessLaunch = Pick<LaunchOpts, "cwd" | "launchOptions"> & { carried?: Omit<NonNullable<LaunchOpts["carried"]>, "home"> };
+export type ClaudeSeatMode = "structured" | "first-run-structured";
+export const CLAUDE_FIRST_RUN_NOTICE = "This agent runs without Claude Code's screen because Claude Code's first setup wasn't finished when it started. New agents get a terminal once you run claude in one and finish that setup.";
+
+export type FullAccessLaunch = Pick<LaunchOpts, "cwd" | "launchOptions" | "claudeSeatMode"> & { carried?: Omit<NonNullable<LaunchOpts["carried"]>, "home"> };
 
 /** A recipe for starting an agent as a mesh node — command, args, and extra env. */
 export interface LaunchSpec {
@@ -272,6 +277,8 @@ export interface LaunchSpec {
   env?: Record<string, string>;
   /** Run a connector-owned controller on pipes, without an attachable terminal. */
   headless?: true;
+  /** The Claude seat mode selected for this launch, retained for this same agent. */
+  claudeSeatMode?: ClaudeSeatMode;
   /** Auto-clear a one-time spawn prompt: when this text appears in the agent's
    *  early output, the runtime presses Enter once so a supervised launch stays
    *  non-interactive. Matched after stripping ANSI + whitespace (TUIs position
@@ -725,6 +732,8 @@ export interface Connector extends Extension {
    *  one before anything is provisioned. A value other than the first is refused on a runtime that
    *  does not run the seat as a local child. `buildLaunch` must refuse a value this does not list. */
   seatModes?(opts?: SeatModeOpts): readonly SeatModeInfo[];
+  /** Resolve the default for a managed launch before its permission decision. */
+  chooseClaudeSeatMode?(opts: LaunchOpts): ClaudeSeatMode | undefined;
   /** The saved sessions a launch on this connector may fork from. Absent: the manager answers
    *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} or
    *  {@link supportsSnapshotFork} offers them; one that sets only the second forks a listed row
@@ -877,6 +886,8 @@ export interface Connector extends Extension {
    * not an application-health promise: presence still means only that the seat joined the mesh.
    */
   readonly readinessTimeoutMs?: number;
+  /** Whether to leave model-only launch validation to the harness's starting session. */
+  deferModelOnlyPreflight?(opts: ModelCatalogOpts): boolean | Promise<boolean>;
   /** One short clause telling the operator what to expect on a FOREGROUND spawn, appended to the
    *  "spawning <name> on the mesh" line. What happens next differs per harness — one opens on an
    *  interactive gate, another paints a full-screen UI after a pause — and a hint naming the wrong

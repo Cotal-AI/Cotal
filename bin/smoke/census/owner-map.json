@@ -1464,6 +1464,7 @@
   "env:COTAL_MANAGED_HANDOFF_FILE": "internal:seat session variable the launcher writes for a spawned seat",
   "env:COTAL_MANAGER_INSTANCE": "internal:seat session variable the launcher writes for a spawned seat",
   "env:COTAL_MCP_FROM_CLOUD": "internal:the computer's consent to MCP servers from Cloud, which the manager pins into each seat at launch from cotal host mcp",
+  "env:COTAL_MCP_LOOK_AGAIN": "internal:the files of cotal host mcp and of the kept sign-ins, which the manager names to each seat at launch so that a later deny or another account counts there at once",
   "env:COTAL_MCP_TOKEN": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_MEMBERSHIP_INTERVAL_MS": "pending:config",
   "env:COTAL_MODEL": "current:spawn --model",

@@ -7,11 +7,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import { SKILL_REPORT_FORMAT, type SelectedSkills, type SkillReport } from "@cotal-ai/core/agent-selection";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
-import { changeSeatSkills, prepareSeatSkills, readSeatSelection, recordMesh, SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
+import { changeSeatSkills, FROM_CLOUD_NOTICE, prepareSeatSkills, readSeatSelection, recordMesh } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { fixture } from "../../../packages/core/smoke/skill-fixture.js";
 import { promisify } from "node:util";
-import { HELPER_FILES_NOTICE, reportSkillsUpdate } from "../src/commands/update-skills-notice.js";
+import { HELPER_FILES_NOTICE, reportUpdateNotices } from "../src/commands/update-notices.js";
 
 const root = mkdtempSync(join(tmpdir(), "cotal-skill-cli-"));
 const cli = resolve(import.meta.dirname, "../../../bin/dist/cotal.js");
@@ -28,7 +28,7 @@ const run = (...words: string[]) => JSON.parse(execFileSync(process.execPath, co
 /** What an update from one version to another says about what is on by default since then. */
 function updateNotice(previous: string | undefined, current: string, code = 0): string[] {
   const said: string[] = [];
-  assert.equal(reportSkillsUpdate({ env: { COTAL_UPDATE_PREVIOUS_VERSION: previous }, out: (line) => { said.push(line); } }, current, code), code);
+  assert.equal(reportUpdateNotices({ env: { COTAL_UPDATE_PREVIOUS_VERSION: previous }, out: (line) => { said.push(line); } }, current, code), code);
   return said;
 }
 
@@ -116,9 +116,9 @@ try {
   assert.throws(() => run("library", "remove", "example@1"), (error) => answer(error).includes("an exact version"));
   assert.equal(run("library", "remove", "example@1.0.0").packages[0].name, "example");
   assert.throws(() => run("library", "remove", "example"), (error) => answer(error).includes('"code":"OPERATION_FAILED","message":"no added package example'));
-  for (const previous of ["0.230.0", "0.240.0", undefined, "not-a-version"]) assert.deepEqual(updateNotice(previous, "0.242.0"), [SKILLS_FROM_CLOUD_NOTICE, HELPER_FILES_NOTICE], String(previous));
-  assert.deepEqual(updateNotice("0.241.0", "0.242.0"), [HELPER_FILES_NOTICE]);
-  for (const [previous, current, code] of [["0.242.0", "0.242.0", 0], ["0.242.0", "0.243.0", 0], ["0.241.0", "0.242.0", 1]] as const)
+  for (const previous of ["0.230.0", "0.241.0", undefined, "not-a-version"]) assert.deepEqual(updateNotice(previous, "0.245.0"), [FROM_CLOUD_NOTICE, HELPER_FILES_NOTICE], String(previous));
+  for (const previous of ["0.242.0", "0.244.0"]) assert.deepEqual(updateNotice(previous, "0.245.0"), [FROM_CLOUD_NOTICE], previous);
+  for (const [previous, current, code] of [["0.245.0", "0.245.0", 0], ["0.245.0", "0.246.0", 0], ["0.244.0", "0.245.0", 1]] as const)
     assert.deepEqual(updateNotice(previous, current, code), [], `${previous} to ${current}, exit ${code}`);
   console.log("skill CLI smoke: library commands, local selection, removals and personal reports passed");
   emitSentinel({ passed: 26, failed: 0 });

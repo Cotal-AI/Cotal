@@ -31,10 +31,16 @@ const LINK_REFUSED = "Codex agents can't run on this computer yet. Windows doesn
 const installed = [apps[0], ...none.slice(1)];
 
 const working = { status: { state: "ready", pid: 4242, startedAt: "2026-12-25T08:00:00.000Z", account: account([connected]), managers: [host("acme")], agents, agentTerminal: true }, spaces: catalog, apps };
+const folderFound = "/home/ada/.config gives people in the group staff write access. That isn't a Cotal folder.";
+const folderBesideService = { ...working, platform: "linux", replies: { "repair-plan": { digest: "a".repeat(64), steps: [
+  { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is stopped." },
+  { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: folderFound, change: `${folderFound} Remove their write access?` },
+] } } };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
 /** An account that needed a sign-in before that, with the words the service has for it. */
 const lapsed = account([connected], { mode: "sign-in-required", message: "sign in again" });
+const GONE = "http://127.0.0.1:4780/api/auth", gone = { idpUrl: GONE, sub: "Kq3VtTn8XyRz5WbLm2PdHs7JcGf4Ue9A", mode: "account", hostSupport: "unknown", cloud: { state: "retrying" }, message: "Can't reach 127.0.0.1:4780. Cotal asks again by itself.", spaces: [] };
 const accountsUnread = { ...working, spaces: [], status: { ...working.status, account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [], agents: [] } };
 const silent = (code, detail) => ({ ...working, status: undefined, refusals: { status: { code, message: "The background service did not answer.", detail } } });
 const takeover = { space: "acme", desired: true, observed: "not-requested", provider: SELF, custodyRecovery: { holder: SELF, candidate: "b".repeat(64) } };
@@ -69,11 +75,24 @@ const reasonBeside = text => async page => {
   if (await page.getByRole("button", { name: /Windows Settings/ }).count()) throw new Error("the way to the setting stands there too");
 };
 
+/** Another account can write to Cotal's folder on Windows. The command stands on a line of its own. */
+const homeWriter = { digest: "0".repeat(64), steps: [{ step: "cotal-home", outcome: "needs-you",
+  found: "Cotal's folder needs repair: the Cotal home C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users (S-1-5-32-545) write; nothing was written. Run the command in PowerShell. Afterwards only this account, Windows itself and administrators have access to the folder and items that inherit its permissions. Files already inside keep their own access entries.\n& { $ErrorActionPreference = 'Stop'; $folder = Get-Item -LiteralPath 'C:\\Users\\Ada\\AppData\\Local\\Cotal' -Force; if ($folder -isnot [System.IO.DirectoryInfo] -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'Choose a real Cotal folder' }; $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)', [System.Security.AccessControl.AccessControlSections]::Access); if ($PSVersionTable.PSEdition -eq 'Desktop') { $folder.SetAccessControl($acl) } else { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl) } }" }] };
+const showsHomeWriter = async page => {
+  const card = page.getByRole("region", { name: "What Cotal found" });
+  await card.getByText(/lets Users .* write; nothing was written.*Run the command in PowerShell/).waitFor();
+  await card.getByRole("button", { name: "Check again" }).waitFor();
+};
+const windowsFolderRepair = { ...working, platform: "win32", replies: { "repair-plan": { digest: "a".repeat(64), steps: [
+  { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: "The Cotal folder C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users write.",
+    change: "The Cotal folder C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users write. Afterwards only this account, Windows itself and administrators will have access to this folder and what inherits its permissions. Other accounts lose read and write access there, except where a file has its own entry. Cotal does not check what is already in the folder. Fix the folder's permissions?" },
+] } } };
+
 export const scenes = [
   // Starting and setting up
   { name: "checking", native: { ...working, status: undefined, hold: ["status", "status-watch", "about"] } },
   { name: "first-run", native: fresh, expect: waitForText("Connect this computer") },
-  { name: "first-run-other-host", native: fresh, act: press("button", "Use another Cotal host") },
+  { name: "first-run-other-host", native: fresh, act: press("button", "Use another server") },
   { name: "signing-in", native: { ...fresh, hold: ["login"], events: { login: [prompt] }, replies: { install: {} }, refusals: {} , status: { agents: [] } }, act: press("button", "Sign in"), expect: waitForText("WDJB-MJHT") },
   { name: "signing-in-no-browser", native: { ...fresh, refusals: { open_browser: "No browser." }, status: { agents: [] }, hold: ["login"], events: { login: [prompt] } }, act: press("button", "Sign in"), expect: waitForText("Your browser didn't open") },
   { name: "sign-in-declined", native: { ...fresh, status: { agents: [] }, refusals: {}, replies: { login: { outcome: "refused", reason: "denied", message: "No." } } }, act: press("button", "Sign in"), expect: waitForText("Sign-in was declined") },
@@ -177,6 +196,13 @@ export const scenes = [
   { name: "settings-remove-asks", native: { ...working, replies: { service: portrait } }, act: steps(settings, press("button", "Remove the background service")), expect: waitForText("Running now:"), waits: true },
   { name: "settings-remove-unread", native: { ...working, refusals: unread }, act: steps(settings, press("button", "Remove the background service")), expect: waitForText("check which agents are running"), waits: true },
   { name: "settings-sign-out-asks", native: { ...working, replies: { "logout-review": { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [{ space: "acme", agents: [{ id: "a1", name: "reviewer", application: "claude-code" }] }] } } }, act: steps(settings, press("button", "Sign out of Cotal Cloud")), waits: true },
+  // An account without a name, whose server is gone.
+  ...["settings-account-gone", "settings-sign-out-unconfirmed"].map((name, at) => ({ name, native: { ...working, status: { ...working.status, account: { ...gone, accounts: [gone, account([connected])] } },
+    replies: { "logout-review": { kind: "logout-review", idp: GONE, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { kind: "logout", serverRevoked: false, localLoginCleared: true, removedRegistrations: [] } } },
+    act: at ? steps(settings, press("button", "Sign out of 127.0.0.1:4780"), press("button", /^Sign out$/)) : settings, expect: async page => {
+      await (at ? page.getByText("127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.").first().waitFor() : waitForText("Can't reach 127.0.0.1:4780.")(page));
+      if (await page.getByText(gone.sub).count()) throw new Error("an account's id is shown");
+    } })),
   { name: "settings-remove-spaces-asks", native: { ...working, status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] }, reviews: { acme: ["reviewer"], launch: [] } }, act: steps(settings, press("button", "Turn off spaces: Cotal Cloud")), expect: waitForText("Turn off your spaces at Cotal Cloud"), waits: true },
   { name: "settings-restart-changed", native: { ...working, status: { ...working.status, pid: 1 }, replies: { service: portrait } }, act: steps(settings, press("button", "Restart the background service"), page => page.evaluate(() => window.__status({ pid: 2 }))), expect: waitForText("changed in the meantime"), waits: true },
   { name: "settings-other-copy", native: { ...working, replies: { service: { ...portrait, own: false, kind: "cli", location: "/usr/local/bin/cotal" } } }, act: settings, expect: waitForText("Another copy of Cotal set it up") },
@@ -184,17 +210,23 @@ export const scenes = [
     await waitForText("Choose Use this app to run it from here.")(page);
     if (await page.locator("#service-start").count()) throw new Error("another copy's service is offered a Start that is refused");
   } },
-  { name: "settings-account-message", native: { ...working, status: { ...working.status, account: account([connected], { message: "Cotal Cloud refused this computer. Cotal asks again by itself." }) } }, act: settings, expect: waitForText("Cotal asks again by itself.") },
+  { name: "settings-account-message", native: { ...working, status: { ...working.status, account: account([connected], { message: "Cotal Cloud answered with an error. Cotal asks again by itself." }) } }, act: settings, expect: waitForText("Cotal asks again by itself.") },
   { name: "home-accounts-unread", native: accountsUnread, expect: async page => {
     await waitForText("so it can't check the accounts")(page);
     if (await page.locator("#recover").count()) throw new Error("a sign-in is offered that can't be saved");
   } },
+  { name: "settings-add-account", native: { ...working, status: { ...working.status, account: account([connected], { idpUrl: SELF }) } }, act: steps(settings, press("button", "Add account")), expect: async page => {
+    if (await page.evaluate(() => document.activeElement?.textContent) !== "Cotal Cloud") throw new Error("the next press could start a sign-in");
+  } },
+  { name: "settings-add-server", native: working, act: steps(settings, press("button", "Add account")), expect: async page => page.getByLabel("Web address").waitFor() },
+  { name: "settings-add-server-mistyped", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").fill("http://cotal.example.com"), page => page.locator("form").getByRole("button", { name: "Sign in" }).click()), expect: waitForText("Use an address that starts with https://") },
+  { name: "settings-add-server-not-cotal", native: { ...working, replies: { login: { outcome: "failed", reason: "authorization-refused", notCotal: true, message: "No." } } }, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").fill("cotal.example.com"), page => page.locator("form").getByRole("button", { name: "Sign in" }).click()), expect: waitForText("This address didn't answer as Cotal") },
   { name: "settings-accounts-unread", native: accountsUnread, act: settings, expect: async page => {
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
   } },
   // The form for another host is open when the file can't be read any more.
-  { name: "settings-accounts-unread-remembered", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Cotal host sign-in URL").waitFor(), page => page.evaluate(account => window.__status({ account }), { ...lapsed, unread: UNREAD, accounts: [lapsed] })), expect: async page => {
+  { name: "settings-accounts-unread-remembered", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").waitFor(), page => page.evaluate(account => window.__status({ account }), { ...lapsed, unread: UNREAD, accounts: [lapsed] })), expect: async page => {
     await waitForText("Cotal can't check this account right now.")(page);
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
@@ -205,6 +237,22 @@ export const scenes = [
     if (!await page.getByRole("switch", { name: "Open Cotal at login" }).isEnabled()) throw new Error("the switch can't be used beside the error");
   } },
   { name: "full-access-asks", native: { ...working, texts }, act: steps(settings, press("button", "Review and allow")), expect: async page => { for (const part of texts.allowed) await waitForText(part)(page); } },
+  { name: "home-windows-folder-writer", native: { ...working, platform: "win32", replies: { "repair-plan": homeWriter } }, expect: showsHomeWriter },
+  { name: "settings-windows-folder-writer", native: { ...working, platform: "win32", replies: { "repair-plan": homeWriter } }, act: settings, expect: showsHomeWriter },
+  { name: "windows-folder-repair-question", native: windowsFolderRepair, act: steps(settings, press("button", "Fix folder permissions")), expect: async page => {
+    await waitForText(/Other accounts lose read and write access/)(page);
+    await page.getByRole("button", { name: "Limit access", exact: true }).waitFor();
+    if (await page.getByText(/SetAccessControl/).count()) throw new Error("The manual command stands beside the repair button");
+  } },
+  { name: "windows-folder-repaired", native: { ...windowsFolderRepair, replies: { ...windowsFolderRepair.replies, "repair-apply": { steps: [{ ...windowsFolderRepair.replies["repair-plan"].steps[0], changed: "Only this account, Windows itself and administrators now have access to C:\\Users\\Ada\\AppData\\Local\\Cotal and what inherits its permissions. Items with their own access entries keep those entries. Cotal did not check the folder's contents. To restore the saved access list, run in PowerShell:\n& { $ErrorActionPreference = 'Stop'; $folder = Get-Item -LiteralPath 'C:\\Users\\Ada\\AppData\\Local\\Cotal' -Force; if ($folder -isnot [System.IO.DirectoryInfo] -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'Choose a real Cotal folder' }; $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetSecurityDescriptorSddlForm(([System.IO.File]::ReadAllLines('C:\\Users\\Ada\\AppData\\Roaming\\Cotal\\folder-permissions-Xq3f8K\\home.acl', [System.Text.Encoding]::Unicode))[1], [System.Security.AccessControl.AccessControlSections]::Access); if ($PSVersionTable.PSEdition -eq 'Desktop') { $folder.SetAccessControl($acl) } else { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl) } }" }], repaired: true } } }, act: steps(settings, press("button", "Fix folder permissions"), page => page.evaluate(() => { window.__scene.replies["repair-plan"] = { digest: "c".repeat(64), steps: [] }; }), press("button", "Limit access")), expect: async page => {
+    await waitForText(/To restore the saved access list/)(page);
+    await page.getByRole("button", { name: "Copy the command" }).waitFor();
+    if (await page.getByRole("button", { name: "Fix folder permissions" }).count()) throw new Error("the button stands beside its own answer");
+  } },
+  { name: "windows-folder-unconfirmed", native: { ...windowsFolderRepair, replies: { ...windowsFolderRepair.replies, "repair-apply": { steps: [{ ...windowsFolderRepair.replies["repair-plan"].steps[0], changed: "To restore the saved access list, run in PowerShell:\n& { $ErrorActionPreference = 'Stop'; $folder = Get-Item -LiteralPath 'C:\\Users\\Ada\\AppData\\Local\\Cotal' -Force; if ($folder -isnot [System.IO.DirectoryInfo] -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'Choose a real Cotal folder' }; $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetSecurityDescriptorSddlForm(([System.IO.File]::ReadAllLines('C:\\Users\\Ada\\AppData\\Roaming\\Cotal\\folder-permissions-Xq3f8K\\home.acl', [System.Text.Encoding]::Unicode))[1], [System.Security.AccessControl.AccessControlSections]::Access); if ($PSVersionTable.PSEdition -eq 'Desktop') { $folder.SetAccessControl($acl) } else { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl) } }", failed: "Cotal couldn't confirm the folder's permissions. Check again." }], repaired: false } } }, act: steps(settings, press("button", "Fix folder permissions"), press("button", "Limit access")), expect: async page => {
+    await waitForText(/To restore the saved access list/)(page);
+    await page.getByRole("button", { name: "Copy the command" }).waitFor();
+  } },
   { name: "full-access-allowed", native: { ...working, access: { choice: "allowed", record: "3".repeat(64) } }, act: settings, expect: waitForText("Everyone who may start agents on this computer") },
   { name: "full-access-reset-asks", native: { ...working, texts, access: { choice: "never", record: "3".repeat(64) } }, act: steps(settings, press("button", "Reset to Not decided")), expect: waitForText(texts.undecided[0]) },
   { name: "full-access-damaged", native: { ...working, access: { choice: "unreadable", record: "3".repeat(64) } }, act: settings, expect: waitForText("until you choose again") },
@@ -241,6 +289,8 @@ export const scenes = [
   { name: "update-result-unreadable", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { unreadable: true } } }, expect: waitForText("read the update result") },
   { name: "older-service", native: { ...working, status: { ...working.status, version: "0.229.0" } }, act: settings, expect: waitForText("still runs Cotal 0.229.0") },
   { name: "linux-settings", native: { ...working, platform: "linux" }, act: settings },
+  { name: "folder-repair-beside-service", native: folderBesideService, act: settings, expect: waitForText("Fix folder permissions"), waits: true },
+  { name: "folder-question-beside-service", native: folderBesideService, act: steps(settings, press("button", "Fix folder permissions")), expect: waitForText("Remove their write access?"), waits: true },
 ];
 
 /** The scenes to draw: all of them, or the ones named in CASES. */
