@@ -35,6 +35,7 @@ const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { stat
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
 /** An account that needed a sign-in before that, with the words the service has for it. */
 const lapsed = account([connected], { mode: "sign-in-required", message: "sign in again" });
+const GONE = "http://127.0.0.1:4780/api/auth", gone = { idpUrl: GONE, sub: "Kq3VtTn8XyRz5WbLm2PdHs7JcGf4Ue9A", mode: "account", hostSupport: "unknown", cloud: { state: "retrying" }, message: "Can't reach 127.0.0.1:4780. Cotal asks again by itself.", spaces: [] };
 const accountsUnread = { ...working, spaces: [], status: { ...working.status, account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [], agents: [] } };
 const silent = (code, detail) => ({ ...working, status: undefined, refusals: { status: { code, message: "The background service did not answer.", detail } } });
 const takeover = { space: "acme", desired: true, observed: "not-requested", provider: SELF, custodyRecovery: { holder: SELF, candidate: "b".repeat(64) } };
@@ -169,6 +170,13 @@ export const scenes = [
   { name: "settings-remove-asks", native: { ...working, replies: { service: portrait } }, act: steps(settings, press("button", "Remove the background service")), expect: waitForText("Running now:"), waits: true },
   { name: "settings-remove-unread", native: { ...working, refusals: unread }, act: steps(settings, press("button", "Remove the background service")), expect: waitForText("check which agents are running"), waits: true },
   { name: "settings-sign-out-asks", native: { ...working, replies: { "logout-review": { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [{ space: "acme", agents: [{ id: "a1", name: "reviewer", application: "claude-code" }] }] } } }, act: steps(settings, press("button", "Sign out of Cotal Cloud")), waits: true },
+  // An account without a name, whose server is gone.
+  ...["settings-account-gone", "settings-sign-out-unconfirmed"].map((name, at) => ({ name, native: { ...working, status: { ...working.status, account: { ...gone, accounts: [gone, account([connected])] } },
+    replies: { "logout-review": { kind: "logout-review", idp: GONE, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { kind: "logout", serverRevoked: false, localLoginCleared: true, removedRegistrations: [] } } },
+    act: at ? steps(settings, press("button", "Sign out of 127.0.0.1:4780"), press("button", /^Sign out$/)) : settings, expect: async page => {
+      await (at ? page.getByText("127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.").first().waitFor() : waitForText("Can't reach 127.0.0.1:4780.")(page));
+      if (await page.getByText(gone.sub).count()) throw new Error("an account's id is shown");
+    } })),
   { name: "settings-remove-spaces-asks", native: { ...working, status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] }, reviews: { acme: ["reviewer"], launch: [] } }, act: steps(settings, press("button", "Turn off spaces: Cotal Cloud")), expect: waitForText("Turn off your spaces at Cotal Cloud"), waits: true },
   { name: "settings-restart-changed", native: { ...working, status: { ...working.status, pid: 1 }, replies: { service: portrait } }, act: steps(settings, press("button", "Restart the background service"), page => page.evaluate(() => window.__status({ pid: 2 }))), expect: waitForText("changed in the meantime"), waits: true },
   { name: "settings-other-copy", native: { ...working, replies: { service: { ...portrait, own: false, kind: "cli", location: "/usr/local/bin/cotal" } } }, act: settings, expect: waitForText("Another copy of Cotal set it up") },
@@ -176,7 +184,7 @@ export const scenes = [
     await waitForText("Choose Use this app to run it from here.")(page);
     if (await page.locator("#service-start").count()) throw new Error("another copy's service is offered a Start that is refused");
   } },
-  { name: "settings-account-message", native: { ...working, status: { ...working.status, account: account([connected], { message: "Cotal Cloud refused this computer. Cotal asks again by itself." }) } }, act: settings, expect: waitForText("Cotal asks again by itself.") },
+  { name: "settings-account-message", native: { ...working, status: { ...working.status, account: account([connected], { message: "Cotal Cloud answered with an error. Cotal asks again by itself." }) } }, act: settings, expect: waitForText("Cotal asks again by itself.") },
   { name: "home-accounts-unread", native: accountsUnread, expect: async page => {
     await waitForText("so it can't check the accounts")(page);
     if (await page.locator("#recover").count()) throw new Error("a sign-in is offered that can't be saved");

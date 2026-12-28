@@ -188,11 +188,9 @@ export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: st
 export const isAway = ({ cloud }: Pick<ComputerAccount, "cloud">): boolean => cloud?.state === "retrying";
 
 /** The name the settings account line shows beside the host. A missing or whitespace-only label is not
- *  one, so the line uses the subject. Both blank leaves the host by itself. */
-export function shownAccountLabel(label: string | undefined, sub: string | undefined): string | undefined {
-  if (label && label.trim()) return label;
-  if (sub && sub.trim()) return sub;
-  return undefined;
+ *  one, and leaves the host by itself. */
+export function shownAccountLabel(label: string | undefined): string | undefined {
+  return label?.trim() ? label : undefined;
 }
 
 /** The account's host knows its computers and has a page for them. */
@@ -218,7 +216,11 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
   return `Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`;
 }
 
+/** What a sign-out left open: where the account's server didn't confirm it, and conversations nobody saw the end of. */
 export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string): string {
+  const unconfirmed = result.serverRevoked === false && provider
+    ? `You're signed out on this computer. ${provider} didn't confirm it, so this sign-in may stay valid there until it expires.${Array.isArray(result.disconnectedSpaces) && result.disconnectedSpaces.length ? " Your spaces may still list this computer." : ""}`
+    : "";
   const count = result.unconfirmedConversationCount;
   const ownersCanHelp = result.unconfirmedConversationsAllMemberSpaces === true;
   const knownCount = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
@@ -232,7 +234,7 @@ export function conversationLogoutNotice(result: Record<string, unknown>, provid
   const unavailable = result.conversationCheck === "unavailable"
     ? "Cotal couldn't check all saved conversations, so some may still be able to use their spaces."
     : "";
-  return [left, unavailable].filter(Boolean).join(" ");
+  return [unconfirmed, left, unavailable].filter(Boolean).join(" ");
 }
 
 function cleanDetailText(text: string): string {

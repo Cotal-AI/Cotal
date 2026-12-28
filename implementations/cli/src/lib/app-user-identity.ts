@@ -313,7 +313,7 @@ export async function provisionUserApp(
  *  grant is unknown. */
 function refuseBaselineOverSavedRecord(session: string, space: string): void {
   const root = identityRoot();
-  const settled = (record: SavedIdentity): boolean => record.state === "retiring" ||
+  const settled = (record: SavedIdentity): boolean => ending(record) ||
     (record.state === "creating" && !!record.remote && (!record.remote.material || (record.selection === undefined && record.suggested === undefined && record.selectionVersions === undefined)));
   const held = !existsSync(root) ? [] : readdirSync(root).filter((entry) => {
     const dir = join(root, entry);
@@ -337,10 +337,13 @@ async function prepareOtherSpaces(session: string, space: string): Promise<void>
       throw new Error(record.space === space ? "this native conversation still has a live inbox consumer; no identity was reissued"
         : "this native conversation still has a live consumer on another space; disconnect it before choosing another");
     if (record.space === space) continue;
-    if (!hasIssuedApproval(record)) retire.push(dir);
+    if (!hasIssuedApproval(record) && !await endsAtSignIn(record)) retire.push(dir);
   }
   for (const dir of retire) await retireUserApp(dir);
 }
+
+/** A sign-out left it, and its account isn't signed in here now. The next sign-in ends it, so it holds up nothing meanwhile. */
+const endsAtSignIn = async (r: SavedIdentity): Promise<boolean> => r.signOutCleanup === true && !!r.remote && await account()?.key(r.remote.idpUrl) !== r.accountKey;
 
 async function provisionOnSpace(
   target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
@@ -401,7 +404,7 @@ async function provisionRequest(
   const saved = selected.record;
   const registered = target;
   if (saved?.remote && saved.session === session) {
-    if ((saved.accountKey && saved.state !== "retiring") || (saved.proof && matchesResumeBinding(saved, saved.proof))) await requireResumeLogin(saved);
+    if ((saved.accountKey && !ending(saved)) || (saved.proof && matchesResumeBinding(saved, saved.proof))) await requireResumeLogin(saved);
     if (hasIssuedApproval(saved)) target = await resumeRegistration(saved, target);
   }
   const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(workspaceSecretStore(target.root), target.space);
@@ -428,7 +431,7 @@ async function provisionRequest(
   let { reason, resumed } = chain;
   const { replaces, heldName } = chain;
   // A reconnect first finishes the previous explicit departure.
-  if (existsSync(join(dir, RECORD)) && read(dir).state === "retiring") {
+  if (existsSync(join(dir, RECORD)) && ending(read(dir))) {
     try { await retireUserApp(dir); }
     catch (error) {
       const message = `this conversation's previous identity is still retiring: ${(error as Error).message}. Connect again to retry it`;
@@ -558,9 +561,7 @@ async function prepareSavedIdentity(dir: string, expected: {
 }, authority: ConversationAuthority | undefined): Promise<SavedPreparation> {
   if (!existsSync(join(dir, RECORD))) return {};
   const previous = read(dir);
-  if (previous.state === "retiring") {
-    return {};
-  }
+  if (ending(previous)) return {};
   const selectionChanged = canonicalJson(previous.selection ?? null) !== canonicalJson(expected.selection ?? null);
   const changed = previous.label !== expected.name || selectionChanged;
   if (previous.proof) {
@@ -860,14 +861,16 @@ export const conversationSignOut: ConversationSignOut = {
     if (!existsSync(root)) return [];
     privateDir(root);
     const failures: UnconfirmedConversation[] = [];
-    for (const entry of readdirSync(root)) {
+    const entries = readdirSync(root).filter(entry => (/^[a-f0-9]{64}$/.test(entry) || isUnconfirmedDirectory(entry)) && existsSync(join(root, entry, RECORD)));
+    const wanted = (entry: string) => (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey)
+      && (!pendingOnly || Boolean(accountKey && r.accountKey === accountKey && ending(r)));
+    // All of them are marked before the first space is asked, so one that isn't reached in time ends later and doesn't connect again.
+    for (const entry of entries) try { markSignedOut(join(root, entry), wanted(entry)); } catch { /* Reported below. */ }
+    for (const entry of entries) {
       const dir = join(root, entry);
-      const setAside = isUnconfirmedDirectory(entry);
-      if ((!/^[a-f0-9]{64}$/.test(entry) && !setAside) || !existsSync(join(dir, RECORD))) continue;
       let failure: UnconfirmedConversation = {};
       try {
-        const matches = (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey)
-          && (!pendingOnly || Boolean(accountKey && r.accountKey === accountKey && (r.signOutCleanup === true || r.state === "retiring")));
+        const matches = wanted(entry);
         const record = read(dir);
         if (!matches(record)) continue;
         onProgress?.();
@@ -919,7 +922,10 @@ function matchesUnconfirmed(entry: string, record: SavedIdentity): boolean {
   return record.state === "retiring" && (entry === prefix || (entry.startsWith(prefix) && /^-[a-f0-9]{16}$/.test(entry.slice(prefix.length))));
 }
 
-const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !!r.remote?.material;
+/** The person left it or signed out, so it ends first and never connects again. */
+const ending = (r: SavedIdentity): boolean => r.state === "retiring" || r.signOutCleanup === true;
+
+const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !ending(r) && !!r.remote?.material;
 
 /** Clean up dead consumers in this mesh. Issued approvals stay saved unless retirement is
  *  underway. A live or unknown consumer keeps its identity and is never locked. */
@@ -946,6 +952,16 @@ function setAside(dir: string, record: SavedIdentity, suffix = ""): void {
   save(dir, record);
   renameSync(dir, join(identityRoot(), `unconfirmed-${record.requestId}${suffix}`));
   if (process.platform !== "win32") syncFile(identityRoot());
+}
+
+function markSignedOut(dir: string, when: (record: SavedIdentity) => boolean): void {
+  const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
+  try {
+    const record = read(dir);
+    if (!record.accountKey || record.signOutCleanup || !when(record)) return;
+    record.signOutCleanup = true;
+    save(dir, record);
+  } finally { lock.release(); }
 }
 
 /** `when` is decided under the record's lock, so a consumer that reissued it in between keeps it. */

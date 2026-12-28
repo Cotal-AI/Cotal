@@ -12,6 +12,14 @@ test("sign-out identifies one or several unconfirmed conversations and an unavai
   assert.equal(conversationLogoutNotice({}), "");
 });
 
+test("a sign-out that the account's server didn't confirm says so first, and what else is left", () => {
+  const said = "You're signed out on this computer. 127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.";
+  assert.equal(conversationLogoutNotice({ serverRevoked: false }, "127.0.0.1:4780"), said);
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} Your spaces may still list this computer.`);
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedConversationCount: 2, conversationCleanupRetried: true }, "127.0.0.1:4780"), `${said} Cotal couldn't confirm yet that 2 saved conversations ended. It checks again the next time you sign in to 127.0.0.1:4780.`);
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), "");
+});
+
 test("a blank space label is the space id and a label with a character stays", () => {
   assert.equal(shownSpaceLabel(" ", "team"), "team");
   assert.equal(shownSpaceLabel("", "team"), "team");
@@ -27,14 +35,10 @@ test("a blank space label is the space id and a label with a character stays", (
   assert.equal(shownSpaceKind("team"), "Team");
 });
 
-test("a blank account label is the subject and a label with a character stays", () => {
-  assert.equal(shownAccountLabel(" ", "user-1"), "user-1");
-  assert.equal(shownAccountLabel("", "user-1"), "user-1");
-  assert.equal(shownAccountLabel("\n", "user-1"), "user-1");
-  assert.equal(shownAccountLabel(undefined, "user-1"), "user-1");
-  assert.equal(shownAccountLabel(" ", " "), undefined);
-  assert.equal(shownAccountLabel(" ada", "user-1"), " ada");
-  assert.equal(shownAccountLabel("Ada", "user-1"), "Ada");
+test("a blank account label leaves the host by itself and a label with a character stays", () => {
+  for (const blank of [" ", "", "\n", undefined]) assert.equal(shownAccountLabel(blank), undefined);
+  assert.equal(shownAccountLabel(" ada"), " ada");
+  assert.equal(shownAccountLabel("Ada"), "Ada");
 });
 
 test("Cloud identity recognizes only the canonical and legacy auth URLs", () => {

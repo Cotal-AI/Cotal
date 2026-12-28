@@ -667,7 +667,9 @@ must return before local login and registry cleanup. If revocation is unconfirme
 for retry, and the refusal names `--local`; a later cleanup failure is partial and keeps the
 confirmed server outcome. `logout --local` clears this machine's cached login and that account's
 discovered registry entries without asking the provider to revoke the session, for a provider that is down or does
-not confirm sign-out. It leaves saved conversations at their space authorities. The provider
+not confirm sign-out. It leaves saved conversations at their space authorities. Without `--local`, sign-out marks the account's
+saved conversations before it contacts a server. A marked one doesn't connect again without a new approval, also
+where its space never confirmed the end. The provider
 session stays valid until it expires or is revoked at the provider, and the receipt says so.
 `logout` does not seed or refresh connectors, so a connector
 install problem does not keep the cached login.

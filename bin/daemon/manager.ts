@@ -11,7 +11,7 @@ import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-p
 import { firstStart, managerProgram, named } from "./manager-program.js";
 import { abortMoveHold, attachHostedManagerUnit, attachHostedManagerUnits, SEAT_HOLD_UNCONFIRMED, settleAdoptedExit, verifyHostedHandoff } from "./manager-adoption.js";
 import { HostedManagerRefusal, hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedApplications, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
-import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
+import { daemonManagerIntentFile, managerLogin, within, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
 import { SPACE_ACCESS_ACTION_REFUSAL } from "./account-state.js";
 import type { DaemonPaths } from "./endpoint.js";
@@ -417,6 +417,7 @@ async function deregisterHostedManagerInstance(input: {
   space: string;
   instanceId: string;
   held: Live;
+  limit?: AbortSignal;
   incomplete: (reason: string) => never;
   refuse: (held: Live, reason: string, next: string) => void;
   remedy: () => string;
@@ -424,7 +425,7 @@ async function deregisterHostedManagerInstance(input: {
   saveCleanup: (record: Parameters<typeof writeManagerCleanup>[1]) => void;
   removeCleanup: () => void;
 }): Promise<void> {
-  const { home, space, instanceId, held, incomplete, refuse, remedy, markAuthMissing, saveCleanup, removeCleanup } = input;
+  const { home, space, instanceId, held, limit, incomplete, refuse, remedy, markAuthMissing, saveCleanup, removeCleanup } = input;
   held.view = { ...held.view, instanceId };
   let cleanup = readManagerCleanup(home, space);
   if (!cleanup) {
@@ -452,9 +453,9 @@ async function deregisterHostedManagerInstance(input: {
   refuse(held, "Manager registration removal is unconfirmed", remedy());
   let result;
   try {
-    result = parseRemoteEndpointDeregisterResult(await withIdpSessionDir(home, () => deregister({
+    result = parseRemoteEndpointDeregisterResult(await within(limit, () => withIdpSessionDir(home, () => deregister({
       store: workspaceSecretStore(cleanup.root), dir: userAuthStateDir(cleanup.root, space, { readOnly: true }), request,
-    })), request);
+    }))), request);
   } catch (error) {
     if (isCommandFailure(error) && error.outcome === "refused") {
       saveCleanup({ ...cleanup, phase: "pending" });
@@ -1348,7 +1349,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return repairHostedManagerCleanup({ home, space, options, attachingUnits, blockedUnits, live, status,
         disconnect: target => this.disconnect(target), refusalFile, start, notify, schedule });
     },
-    async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<SkippedRegistration | undefined> {
+    /** With `limit`, a space that doesn't confirm the removal by then is left as `local` leaves it. */
+    async disconnect(space: string, options?: { account?: boolean; local?: boolean; limit?: AbortSignal }): Promise<SkippedRegistration | undefined> {
       if (attachingUnits) await attachingUnits;
       if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The retained Manager could not be verified; its registration and hosting intent were kept", "The background service kept the Manager registration.");
       // A crash during child shutdown must not restore a withdrawn hosting intent.
@@ -1399,23 +1401,27 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         return undefined;
       }
       live.set(space, held);
-      let skipped: SkippedRegistration | undefined;
-      if (options?.local) {
-        skipped = skippedRegistration(instanceId, existsSync(cleanupFile) || existsSync(refusalFile(space)));
-        remove(cleanupFile);
-        held.view = { ...held.view, registrationCleanup: undefined };
-      } else if (instanceId) {
+      let skipped: SkippedRegistration | undefined, local = options?.local === true;
+      if (!local && instanceId) try {
         await deregisterHostedManagerInstance({
-          home, space, instanceId, held, incomplete, refuse, remedy,
+          home, space, instanceId, held, limit: options?.limit, incomplete, refuse, remedy,
           markAuthMissing: (idpUrl) => { authMissing = true; knownIdpUrl = idpUrl; },
           saveCleanup,
           removeCleanup: () => remove(cleanupFile),
         });
+      } catch (error) {
+        if (!options?.limit) throw error;
+        local = true;
+      }
+      if (local) {
+        skipped = skippedRegistration(instanceId, existsSync(cleanupFile) || existsSync(refusalFile(space)));
+        remove(cleanupFile);
+        held.view = { ...held.view, registrationCleanup: undefined };
       }
       held.view = { ...held.view, state: "stopped", pid: undefined, reason: undefined, lastRefusal: undefined, next: options?.account ? "enable this space for this computer in the dashboard to host its Manager again" : `run \`cotal daemon setup --space ${space}\` to host its Manager again` };
       held.agents = held.launched = undefined; held.startupFailure = undefined; held.exits = undefined; held.unitUnconfirmedSince = undefined;
-      if (target && options?.local) writeManagerWithdrawal(home, space, target, true, true);
-      else if (!options?.local) remove(withdrawalFile(intent));
+      if (target && local) writeManagerWithdrawal(home, space, target, true, true);
+      else if (!local) remove(withdrawalFile(intent));
       remove(refusalFile(space));
       notify();
       return skipped;

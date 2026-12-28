@@ -70,7 +70,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "login-start": { required: ["idp"], optional: ["clientId", "discoveryPins"] },
   "logout-review": { required: ["idp"], optional: ["local", "localOnly"] },
   "logout-repair": { required: ["idp", "targets"], optional: [] },
-  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "cleanupProgress", "reviewed"] },
+  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "finishHere", "cleanupProgress", "reviewed"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: ["hosting"] },
   register: { required: ["space"], optional: ["repair"] },
@@ -184,7 +184,7 @@ export type DaemonRequest =
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-review"; readonly idp: string; readonly local?: boolean; readonly localOnly?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly finishHere?: true; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
@@ -648,7 +648,7 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   }
   if (op === "logout") {
     if (obj.fixPermissions === true) return { ok: true, request: { v, id, op, idp, fixPermissions: true } };
-    if (obj.cleanupProgress !== undefined && obj.cleanupProgress !== true) return bad(id, "cleanupProgress must be true when supplied");
+    if ([obj.cleanupProgress, obj.finishHere].some(value => value !== undefined && value !== true)) return bad(id, "cleanupProgress and finishHere must be true when supplied");
     if ([obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "local, stopAgents, fixPermissions, and localOnly must be booleans");
     let reviewed: ReviewedLogout | undefined;
     if (obj.reviewed !== undefined) {
@@ -667,6 +667,7 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
         ...(obj.fixPermissions !== undefined ? { fixPermissions: obj.fixPermissions as boolean } : {}),
         ...(obj.localOnly !== undefined ? { localOnly: obj.localOnly as boolean } : {}),
         ...(reviewed ? { reviewed } : {}),
+        ...(obj.finishHere === true ? { finishHere: true as const } : {}),
         ...(obj.cleanupProgress === true ? { cleanupProgress: true as const } : {}),
       },
     };

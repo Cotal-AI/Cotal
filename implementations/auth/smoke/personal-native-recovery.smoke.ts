@@ -49,9 +49,10 @@ if (process.argv[2] === "child-renewal") {
   const restartModes = process.env.NATIVE_RESTART_LEGACY_CLI || process.env.NATIVE_RESTART_CHILD ? ["restart"] : ["claude", "codex"].flatMap((host) =>
     (availabilityOnly ? ["availability"] : ["reconnect", "availability", "disconnect", "revoke", "mismatch"]).map((group) => `restart:${host}:${group}`));
   const startupModes = process.env.NATIVE_RESTART_LEGACY_CLI || process.env.NATIVE_RESTART_CHILD || process.env.NATIVE_RESTART_CLAUDE_PLUGIN
-    ? [] : ["startup-conflict"];
+    ? [] : ["startup-conflict", "signed-out"];
   const modes = process.argv.includes("--restart-sign-in") ? ["restart:claude:reconnect", "restart:codex:reconnect", "restart:claude:availability"]
     : process.argv.includes("--startup-conflict") ? ["startup-conflict"]
+    : process.argv.includes("--signed-out") ? ["signed-out"]
     : availabilityOnly ? restartModes
     : process.argv.includes("--restart-matrix") ? [...startupModes, ...restartModes]
     : process.argv.includes("--retry-signout") ? ["retry-signout"]
@@ -534,6 +535,47 @@ if (process.argv[2] === "child-renewal") {
       writeFileSync(sessions.get(session)!, JSON.stringify({ type: "user", uuid: `before-${session}`, message: { role: "user", content: "PRIVATE_BEFORE_CONNECT" }, timestamp: new Date().toISOString() }) + "\n");
     }
     check("real broker, auth-service exchange and isolated HTTPS authority are live", broker.exitCode === null && authService.exitCode === null);
+
+    // The account's server had no time left to be asked, so the sign-in ended on this computer only.
+    if (mode === "signed-out") {
+      retirement.driverRan = true;
+      const { signOutIdpSession } = await import("../src/logout.js");
+      const session = "recovery-session-1", name = "signed_out";
+      const first = await gateway([session]);
+      assert((await first.connect(name, session)).id);
+      await stopped(first.child);
+      const actor = actorOf(session)!, login = loadIdpSession(home, idpUrl)!, attempts = counts.retirementAttempts, posts = counts.posts;
+      const left = () => record(session) as { state: string; signOutCleanup?: boolean } | undefined;
+      const ended = await signOutIdpSession({ dir: home, idp: idpUrl, local: false, finishHere: AbortSignal.abort() });
+      check("a sign-out without time for the server ends the sign-in here and marks the conversation",
+        "skippedServices" in ended && !ended.serverRevoked && ended.localLoginCleared && !loadIdpSession(home, idpUrl) && ended.unconfirmedConversations?.length === 1 &&
+        left()?.state === "ready" && left()?.signOutCleanup === true && counts.retirementAttempts === attempts && idpSignOuts === 0 && await granted(actor), ended);
+      const second = await gateway([session]);
+      const signedOut = await second.call("cotal_connect", { name, context: session });
+      check("signed out, the marked conversation doesn't connect", signedOut.error && !/connection_id:/.test(signedOut.text) && await granted(actor), signedOut.text);
+      saveIdpSession(home, idpUrl, login);
+      const asked = await second.call("cotal_connect", { name, context: session });
+      const request = pendingOf(asked.text);
+      check("signed in again, it is ended first and asks for a new approval", request && !/connection_id:/.test(asked.text) &&
+        !await granted(actor) && footprint(actor) === "terminal" && counts.posts === posts + 1 && left()?.signOutCleanup === undefined, asked.text);
+      authority.decide(request!.requestId, { approve: EMPTY });
+      const next = await second.call("cotal_connect", { name, context: session });
+      check("the new approval connects another actor", /connection_id:/.test(next.text) && actorOf(session) !== actor, next.text);
+      await stopped(second.child);
+      // One that belongs to an account that isn't signed in here. The conversation goes to another space.
+      const file = join(recordDir(session), "identity.json"), { proof: _proof, ...kept } = JSON.parse(readFileSync(file, "utf8"));
+      const theirs = { ...kept, tokenHashOnly: true, state: "retiring", accountKey: "0".repeat(64) };
+      for (const marked of [false, true]) {
+        writeFileSync(file, JSON.stringify(marked ? { ...theirs, signOutCleanup: true } : theirs), { mode: 0o600 });
+        const other = await gateway([session]);
+        const moved = await other.call("cotal_connect", { name: "signed_out_elsewhere", context: session, space: foreign });
+        check(marked ? "one that a sign-out left doesn't hold up another space" : "one that was left without a sign-out still does",
+          marked ? pendingOf(moved.text) && left()?.signOutCleanup === true : moved.error && !pendingOf(moved.text), moved.text);
+        await stopped(other.child);
+      }
+      restartChecks += checks;
+      continue;
+    }
 
     if (mode === "startup-conflict") {
       const { execFile } = await import("node:child_process");

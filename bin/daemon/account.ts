@@ -224,9 +224,10 @@ function computerStatus(state: AccountComputerStatus, contexts: ReadonlyMap<stri
   return { ...(ordered[0]?.state ?? (unread ? { mode: "unavailable", hostSupport: "unknown", message: unread } : state)), ...(unread ? { unread } : {}), accounts: distinctComputers(ordered).map(context => ({ ...context.state, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
 }
 
-/** For the notice beside a Cloud retry, which says nothing about agents while the list of spaces can't be read. */
-function agentsRunHere(reconciler: ReturnType<typeof createAccountReconciler>): boolean {
-  try { return reconciler.view().some(row => row.observed === "connected"); } catch { return false; }
+/** For the notice beside an account's retry, which says nothing about agents while the list of spaces can't be read. */
+function agentsRunHere(reconciler: ReturnType<typeof createAccountReconciler>, owner: string | undefined): boolean {
+  if (owner === undefined) return false;
+  try { const held = reconciler.custody(owner); return reconciler.view().some(row => row.observed === "connected" && held.has(row.space)); } catch { return false; }
 }
 
 /** An answer from the host counts for the account's health, and what fails here after it is logged again. */
@@ -269,9 +270,9 @@ export function createAccountComputer(home: string, version: string, reconciler:
     context.logged = next;
     log(`daemon: account computer ${next}`);
   };
-  const runningAgents = () => agentsRunHere(reconciler);
+  const retried = (context: AccountContext) => ({ idpUrl: context.state.idpUrl, agentsRunning: agentsRunHere(reconciler, [...contexts].find(([, item]) => item === context)?.[0]) });
   const beginRetry = (context: AccountContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => {
-    const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, runningAgents(), retryAfterMs, failure);
+    const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, retried(context), retryAfterMs, failure);
     context.cloud = next.cloud;
     context.state.cloud = next.cloud;
     context.failures = next.failures;
@@ -313,7 +314,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       const session = loadIdpSession(home, account.idpUrl);
       Object.assign(context.state, { idpUrl: account.idpUrl, sub: account.sub, label: session?.label, computer: name });
       if (context.cloud?.state === "retrying") {
-        context.cloud.notice = accountCloudNotice(context.cloud, Date.now(), runningAgents());
+        context.cloud.notice = accountCloudNotice(context.cloud, Date.now(), retried(context));
         context.state.cloud = context.cloud;
         if (context.cloud.notice) context.state.message = context.cloud.notice;
       }
@@ -350,7 +351,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (context.state.machineId === undefined || context.work || context.state.mode !== "account" || context.abort.signal.aborted) return [];
       const due = [(context.retryAt || context.pollAt || now + ACCOUNT_POLL_MS) - now];
       const since = context.cloud?.state === "retrying" && context.cloud.since ? Date.parse(context.cloud.since) : NaN;
-      if (Number.isFinite(since) && since + ACCOUNT_CLOUD_QUIET_MS > now && !accountCloudNotice(context.cloud, now, runningAgents())) due.push(since + ACCOUNT_CLOUD_QUIET_MS - now);
+      if (Number.isFinite(since) && since + ACCOUNT_CLOUD_QUIET_MS > now && !accountCloudNotice(context.cloud, now, retried(context))) due.push(since + ACCOUNT_CLOUD_QUIET_MS - now);
       return due;
     });
     timer = setTimeout(run, Math.max(1, Math.min(ACCOUNT_POLL_MS, ...waits)));
