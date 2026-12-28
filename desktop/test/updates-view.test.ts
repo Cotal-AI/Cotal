@@ -171,18 +171,24 @@ test("a previous Linux install does not cover the current update or its result",
   assert.equal(running.progress?.text, "Installing Cotal 0.232.0…");
   assert.notEqual(running.state, "reopen-app");
 
-  const stopped = view({ app: { phase: "unconfirmed", unresolved: true }, receipt }, linux, service);
+  const stopped = view({ app: { phase: "unconfirmed", installPause: "paused" }, receipt }, linux, service);
   assert.equal(stopped.action?.label, "Install as administrator");
   assert.equal(stopped.check, "Check again");
   assert.match(stopped.summary, /updates are paused/i);
   const failed = view({ app: { phase: "failed", reason: "install" }, receipt }, linux, service);
   assert.equal(failed.summary, "Cotal couldn’t install the update.");
 
-  const waiting = updateView({ updates: { app: { phase: "unconfirmed", unresolved: true }, receipt, auto: false, checking: false, finished: false, noService: false, slow: false },
+  const waiting = updateView({ updates: { app: { phase: "unconfirmed", installPause: "paused" }, receipt, auto: false, checking: false, finished: false, noService: false, slow: false },
     facts: linux, service, busy: true });
   assert.notEqual(waiting.state, "reopen-app", "the pending administrator request remains visible");
   assert.equal(waiting.action?.label, "Install as administrator");
   assert.equal(waiting.check, "Check again");
+
+  // The worker answers about a pause by itself, also when the last check said that the version is installed.
+  const paused = view({ app: { ...pending, installPause: "paused" }, receipt }, linux, service);
+  assert.deepEqual([paused.state === "reopen-app", paused.action?.label], [false, "Install as administrator"]);
+  assert.notEqual(view({ app: { ...pending, installPause: "running" }, receipt }, linux, service).state, "reopen-app", "another install still runs");
+  for (const installPause of ["clear", "unknown"] as const) assert.equal(view({ app: { ...pending, installPause }, receipt }, linux, service).state, "reopen-app", installPause);
 
   const unreadable = view({ app: pending, receipt, result: "unreadable" }, linux, service);
   assert.equal(unreadable.summary, "Cotal couldn't read the update result.");
