@@ -50,6 +50,8 @@ pub mod first_paint;
 pub mod setup_state;
 #[cfg(all(windows, feature = "desktop"))]
 mod setup_finish;
+#[cfg(any(test, all(windows, feature = "desktop", cotal_updater)))]
+mod setup_start;
 
 /// The bundled Node executable name, without the platform extension.
 pub const NODE_SIDECAR: &str = if cfg!(windows) { "node" } else { "cotal-node" };
