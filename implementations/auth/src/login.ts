@@ -949,6 +949,27 @@ export function prepareIdpSpaceCatalogs(opts: PrepareCatalogOpts): Promise<AuthS
   return work;
 }
 
+async function proveLegacyCatalogSignIn(idpUrl: string, session: IdpSession) {
+  try {
+    const token = await fetchIdpJwtResponse(idpUrl, session.token);
+    let claims: ReturnType<typeof decodeJwt>;
+    try { claims = decodeJwt(token.jwt); }
+    catch { throw new Error(`idp session: ${idpUrl} returned a token that is not a decodable JWT - run \`${loginRecoveryCommand(idpUrl)}\` again`); }
+    const { iss, sub } = claims;
+    if (typeof sub !== "string" || !sub)
+      throw new Error(`idp session: ${idpUrl} minted a user JWT without a sub - run \`${loginRecoveryCommand(idpUrl)}\` again`);
+    return { ok: true as const, iss, sub, link: token.response.headers.get("link") };
+  } catch (error) {
+    // A report without a proved owner never reaches the catalog consumer.
+    return { ok: false as const, failure: {
+      account: { idpUrl, issuer: new URL(idpUrl).origin, sub: "", ownerKey: "" },
+      state: "failed",
+      error: error instanceof Error ? error.message : String(error),
+      ...(error instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
+    } satisfies AuthSpaceCatalogResult };
+  }
+}
+
 async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<AuthSpaceCatalogResult[]> {
   const requested = opts.idpUrl ? normalizeIdpUrl(opts.idpUrl) : undefined;
   // No account means no catalog work. Do not create a control directory just to lock an empty
@@ -976,13 +997,11 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
       // Signed out by another process since the lock was taken, for example while an account before this one was refreshed.
       if (!session) { if (requested) throw signedOut(); continue; }
       if (!session.sub) {
-        const tokenResult = await fetchIdpJwtResponse(idpUrl, session.token);
-        const claims = decodeJwt(tokenResult.jwt);
-        if (typeof claims.sub !== "string" || !claims.sub)
-          throw new Error(`idp session: ${idpUrl} minted a user JWT without a sub - run \`${loginRecoveryCommand(idpUrl)}\` again`);
-        session = { ...session, sub: claims.sub };
+        const proof = await proveLegacyCatalogSignIn(idpUrl, session);
+        if (!proof.ok) { results.push(proof.failure); continue; }
+        session = { ...session, sub: proof.sub };
         saveIdpSession(opts.dir, idpUrl, session);
-        saveCatalogAdvertisement(opts.dir, idpUrl, claims.iss, claims.sub, tokenResult.response.headers.get("link"));
+        saveCatalogAdvertisement(opts.dir, idpUrl, proof.iss, proof.sub, proof.link);
         file = readCatalogsFile(opts.dir);
       }
       const sub = session.sub;
@@ -997,14 +1016,16 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
       };
       try {
         const advertisementFresh = typeof state.advertisementCheckedAt === "string" && Date.now() - Date.parse(state.advertisementCheckedAt) < CATALOG_FRESH_MS;
-        if (!state.advertised || (!state.catalogUrl && (opts.force || !advertisementFresh))) {
+        const ask = !state.advertised || (!state.catalogUrl && (opts.force || !advertisementFresh));
+        if (ask) {
           state = await discoverAdvertisement(state, session);
           file.accounts[key] = state;
           changed = true;
         }
         const catalogUrl = state.catalogUrl;
         if (!catalogUrl) {
-          if (state.failing) {
+          // Only an answer ends an outage. A command that didn't ask leaves the mark, so the next one stays quiet.
+          if (ask && state.failing) {
             state = { ...state, failing: undefined };
             file.accounts[key] = state;
             changed = true;

@@ -35,7 +35,8 @@ export interface RowProps {
   children?: ReactNode;
   /** The row's buttons while nothing runs. How something failed has its own. */
   actions?: ReactNode;
-  /** What stands at the end of the row whatever runs, such as its switch. */
+  /** What stands in the row whatever runs, such as its switch. Where the buttons stand under a long text it comes first, so it keeps
+   *  its place when the others go and the second click of a double click never meets it. Elsewhere it ends the row. */
   control?: ReactNode;
   operation?: Operation;
   /** Whose sign-in a failure may ask for. */
@@ -62,7 +63,8 @@ const LIT_MS = 1_500;
 /** One thing, and what runs for it. The row shows its own progress and its own way out, and never holds up another one. */
 export function Row({ name, title, id, media, children, actions, control, operation, provider, space, rescue, instead, below, long, marked, shown, said }: RowProps) {
   const ref = useRef<HTMLLIElement>(null), [lit, setLit] = useState(false);
-  useKeptFocus(ref);
+  const titleRef = useRef<HTMLDivElement>(null);
+  useKeptFocus(ref, titleRef);
   useEffect(() => { if (marked) ref.current?.scrollIntoView({ block: "nearest" }); }, [marked]);
   useEffect(() => {
     if (!shown) return;
@@ -77,10 +79,10 @@ export function Row({ name, title, id, media, children, actions, control, operat
     <li ref={ref} id={id} tabIndex={shown ? -1 : undefined} data-row={name} data-operation={running ? operation.key : undefined} data-started={running ? operation.startedAt : undefined} className={cn("flex flex-wrap items-center gap-x-3 gap-y-2.5 px-4 py-3", (marked || lit) && "shadow-[inset_0_0_0_2px_var(--color-gold)] first:rounded-t-xl last:rounded-b-xl")}>
       {media}
       <div className={cn("min-w-0 flex-1", long ? "basis-full" : "basis-56")}>
-        <div className="font-medium break-words">{title}</div>
+        <div ref={titleRef} tabIndex={-1} className="font-medium break-words">{title}</div>
         {running ? <Progress operation={operation} said={said} /> : children && <div className="text-muted-foreground break-words">{children}</div>}
       </div>
-      <div className="flex flex-wrap items-center gap-2 empty:hidden">{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{control}</div>
+      <div className="flex flex-wrap items-center gap-2 empty:hidden">{long && control}{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{!long && control}</div>
       {operation?.state === "failed" && <Failed operation={operation} provider={provider} space={space} rescue={rescue} instead={instead} />}
       {below && <div className="basis-full">{below}</div>}
     </li>

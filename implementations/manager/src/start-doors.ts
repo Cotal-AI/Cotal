@@ -42,7 +42,7 @@ export class StartDoors {
   /** Parse a served `spawn` request into {@link StartAgentOpts}. The compiled spawn input contract
    *  is the shape check: it already refused a non-mapping `launchOptions`, a `supervise` that is not
    *  the closed `{ restarts, windowMs }` pair, and a list on `subscribe`, `allowSubscribe`,
-   *  `allowPublish`, `shareTools`, `join` or `callerAcl` that is not an array of strings. This reads
+   *  `allowPublish`, `shareTools`, `join`, `callerAcl` or `callerCapabilities` that is not an array of strings. This reads
    *  those fields as admitted, the way it reads the string fields. The connector still validates the
    *  launch-option keys, and `startAgent` still refuses a supervise budget the seat record would not
    *  take. `once` is shape-checked by that same contract. Its omitted `deadlineMs` takes the default
@@ -128,6 +128,7 @@ export class StartDoors {
         allowPublish: args.allowPublish as string[] | undefined,
         join: args.join as string[] | undefined,
         callerAcl,
+        callerCapabilities: args.callerCapabilities as string[] | undefined,
         shareTools: args.shareTools as string[] | undefined,
         ...(supervise !== undefined ? { supervise } : {}),
         ...(once !== undefined ? { once } : {}),

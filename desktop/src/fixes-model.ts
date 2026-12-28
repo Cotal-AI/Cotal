@@ -7,7 +7,7 @@ import type { Part } from "./question.js";
 
 const CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration", "fix-file-access"] as const;
 type Consent = (typeof CONSENTS)[number];
-export interface PlanStep { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; /** The old registration is gone, and this didn't finish after it. */ afterRemoval?: "start" | "disconnect"; detail?: string; consent?: Consent; access?: AccessTarget; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; keepsAgents?: true; resumesMove?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
+export interface PlanStep { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; /** The old registration is gone, and this didn't finish after it. */ afterRemoval?: "start" | "disconnect"; detail?: string; consent?: Consent; access?: AccessTarget; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; keepsAgents?: true; resumesMove?: true; removed?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
 export interface Plan { digest: string; steps: PlanStep[] }
 export type Handover = { target: string; until: number };
 
@@ -25,7 +25,7 @@ const FIELDS: { readonly [K in Exclude<keyof PlanStep, "step" | "outcome" | "fou
   spaces: value => Array.isArray(value) && value.every(isText),
   agents: value => Array.isArray(value) && value.every(item => item !== null && typeof item === "object" && [item.space, item.name, item.application].every(isText)),
   owner: value => value !== null && typeof value === "object" && among("app", "cli")((value as { kind?: unknown }).kind),
-  disconnected: isYes, finishDisconnect: isYes, agentsUnknown: isYes, keepsAgents: isYes, resumesMove: isYes,
+  disconnected: isYes, finishDisconnect: isYes, agentsUnknown: isYes, keepsAgents: isYes, resumesMove: isYes, removed: isYes,
 };
 function readable(item: unknown): item is PlanStep {
   const raw = item as Record<string, unknown> | null;

@@ -22,7 +22,7 @@ import {
   retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
-import { canonicalSleepSessionFile, inspectSleepSessionFile } from "./sleep-session-file.js";
+import { canonicalSleepSessionFile, claudeSleepFolderRefusal, inspectSleepSessionFile } from "./sleep-session-file.js";
 import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal } from "./runtime/stopped-processes.js";
 import { trackHeadlessGroup, UnverifiedHeadlessGroup } from "./runtime/headless-group-stop.js";
 import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
@@ -138,14 +138,16 @@ export class ManagerSleep {
     const integrity = this.m["inventoryReferenceError"](agent);
     if (integrity) throw new NotStartableAgain(integrity);
     try {
-      const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, "keep-stopped"), 8_000, "the authority did not answer");
+      const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, stopped.reason === "requested" ? "stop" : "keep-stopped"), 8_000, "the authority did not answer");
+      agent = { ...agent, role: (authority.role || undefined) === agent.role ? agent.role : undefined, launch: { ...agent.launch, ...authority.access } };
       const expiry = authority.rootExpiresAt;
-      if (wakeBy === undefined && agent.identity.mode === "user" && expiry !== undefined && Number.isSafeInteger(expiry)) {
+      if (agent.identity.mode === "user" && expiry !== undefined && Number.isSafeInteger(expiry)) {
         const deadline = Math.min(stopped.at + this.config.sleepMaxDurationMs, expiry - USER_SLEEP_WAKE_BY_MARGIN_MS);
-        if (deadline > Date.now()) wakeBy = deadline;
+        if (wakeBy !== undefined) wakeBy = Math.min(wakeBy, deadline);
+        else if (deadline > Date.now()) wakeBy = deadline;
       }
     } catch (error) {
-      if (retainedAuthorityChanged(error)) throw error;
+      if (retainedAuthorityChanged(error) || (agent.identity.mode === "user" && stopped.reason === "requested")) throw error;
       console.error(`! ${agent.name}: wake must verify retained authority (${rejectionText(error)})`);
     }
     return {
@@ -595,6 +597,10 @@ export class ManagerSleep {
         await callControlUnquiesce(a.control);
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
       }
+      if (!now && a.agent === "claude" && !q.sessionFile) {
+        await callControlUnquiesce(a.control);
+        return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} has no saved Claude conversation to reopen; try sleep after its first turn`, outcome: "not-executed" };
+      }
       return now ? this.stopAndKeep(a, wakeBy) : this.commitQuiescedSleep(a, q, wakeBy);
     } catch (error) {
       if (now) return this.stopAndKeep(a, wakeBy);
@@ -613,9 +619,13 @@ export class ManagerSleep {
     } catch (error) {
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: rejectionText(error), outcome: "not-executed" };
     }
+    if (!connector.supportsSleep && connector.name === "claude" && process.platform === "win32") {
+      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
+    }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.
-    if (!connector.supportsSleep || !connector.supportsSessionReopen || !a.restart?.sessionStatePath || !a.restart.armed) {
+    const provedSession = (a.restart?.armed && a.restart.sessionStatePath) || a.adoptedSessionStatePath;
+    if (!connector.supportsSleep || !connector.supportsSessionReopen || !provedSession) {
       return {
         ok: false,
         code: "UNSUPPORTED",
@@ -676,7 +686,7 @@ export class ManagerSleep {
       sessionId = record.sleep.sessionId;
       if (this.m["agents"].get(a.name) !== a || a.terminalizing || a.handle.status() !== "running")
         throw new Error("the process ended before the requested stop");
-      if (wakeBy !== undefined && Date.now() >= wakeBy) {
+      if (record.sleep.wakeBy !== undefined && Date.now() >= record.sleep.wakeBy) {
         if (a.control) await callControlUnquiesce(a.control);
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: its credential expires too soon; try again or remove the agent`, outcome: "not-executed" };
       }
@@ -719,9 +729,21 @@ export class ManagerSleep {
       baseEntry = this.m["resumeEntryOf"](a);
       const referenceError = this.m["inventoryReferenceError"](baseEntry);
       if (referenceError) throw new Error(referenceError);
+      if (baseEntry.identity.mode === "user") {
+        const { access, role } = await withTimeout(this.m["validateRetainedAuthority"](baseEntry, "stop"), 8_000, "the authority did not answer");
+        Object.assign(baseEntry.launch, access);
+        if ((role || undefined) !== baseEntry.role) baseEntry.role = undefined;
+      }
       if (!quiesced.sessionFile && a.agent === "pi") throw new Error("Pi did not report its conversation file");
       if (quiesced.sessionFile) {
         const path = canonicalSleepSessionFile(quiesced.sessionFile);
+        if (a.agent === "claude") {
+          const reason = claudeSleepFolderRefusal(path);
+          if (reason) {
+            await callControlUnquiesce(a.control!);
+            return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: ${reason}`, outcome: "not-executed" };
+          }
+        }
         const file = path === undefined ? undefined : inspectSleepSessionFile(path, true);
         if (!file || file.state === "unknown") throw new Error("its conversation file could not be verified");
         if (file.state === "present") sessionDigest = file.digest;
@@ -1161,7 +1183,8 @@ export class ManagerSleep {
 /** What the caller reads when the agent did not agree to sleep. */
 export function quiesceRefusedText(name: string, reason: string): string {
   if (reason.startsWith("holds workflow turn")) return `${name} ${reason}; it can sleep after it yields the turn`;
-  if (reason.startsWith("an owner's change")) return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  if (reason.startsWith("an owner's change") || reason === "owner command is in flight") return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  if (reason.startsWith("Claude ") && reason !== "Claude turn is active") return `${name} cannot sleep now: ${reason}`;
   return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
 }
 
@@ -1216,7 +1239,7 @@ function retainedAuthorityEnded(error: unknown): boolean {
     (value instanceof EpEnvelopeError && value.code === "expired" && value.outcome === "not-executed"));
 }
 
-/** Also when the lifecycle goes on with other rights than the record has. Its owner can change those back. */
+/** A different role, starter or principal also prevents using the retained record. */
 function retainedAuthorityChanged(error: unknown): boolean {
   return retainedAuthorityEnded(error) || withCause(error).some((value) => value instanceof ChangedRetainedAuthority);
 }

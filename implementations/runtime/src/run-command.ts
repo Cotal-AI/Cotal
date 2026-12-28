@@ -109,6 +109,7 @@ import {
   shellPath,
 } from "@cotal-ai/workspace";
 import { startStackManagerRemedy } from "@cotal-ai/workspace/control";
+import { outlastOutages } from "./broker-away.js";
 import { offlineWorkflow, sourceOf } from "./offline-command.js";
 import { seatTurnCommand } from "./seat-turn-command.js";
 import { openRequestKeys, printRunDetail, printRunList, runReceipt } from "./workflow-views.js";
@@ -219,6 +220,7 @@ async function openMediator(driver: Planes, pin: RunDriverGrantArgs): Promise<Ru
   refuseSingleCredential(conn);
   const creds = conn.auth === undefined ? undefined : await mintCreds(conn.auth, newIdentity(), "run-mediator", { runMediator: pin });
   const nc = await dialerFor(conn.server)({ servers: conn.server, ...standaloneConnectOpts({ creds, tls: conn.tls }) });
+  outlastOutages(nc);
   try {
     return { nc, js: jetstream(nc), jsm: await jetstreamManager(nc), kv: await openRecordsBucket(nc, conn.space), space: conn.space };
   } catch (error) {

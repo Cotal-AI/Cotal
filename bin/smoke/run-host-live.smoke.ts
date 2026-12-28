@@ -53,7 +53,7 @@ const { authDir, saveSpaceAuth, recordMesh, removeMesh, userAuthStateDir } = awa
 const { agentLifecycleSecretFilePaths } = await import("@cotal-ai/workspace");
 const { Manager, RunHosting } = await import("../../implementations/manager/dist/index.js");
 // Importing the runtime is what registers the `cotal-lang` run host the manager resolves.
-const { runWorkflow } = await import("../../implementations/runtime/dist/index.js");
+const { runWorkflow, RunJournalStore } = await import("../../implementations/runtime/dist/index.js");
 const { MeshAgent } = await import("@cotal-ai/connector-core");
 const { bootBroker } = await import("../../implementations/manager/smoke/_boot-broker.js");
 // The delivery daemon: the liveness oracle a manager restart on an auth mesh verify-evicts through
@@ -1230,13 +1230,21 @@ try {
   console.log("A9. the same manager resumes a hosted run after a broker outage");
   {
     const file = join(wsA, "outage.cotal.js");
-    writeFileSync(file, 'await sleep("8s", { name: "before" }); await sleep("1s", { name: "after" });');
+    writeFileSync(file, 'await sleep("2s", { name: "before" }); await sleep("1s", { name: "after" });');
     const cli = async (...args: string[]) => (await execFile(process.execPath,
       [resolve("bin/dist/cotal.js"), "run", ...args, "--space", spaceA, "--server", brokerA.servers, "--json"],
       { cwd: wsA, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, timeout: 30_000 })).stdout;
     const creds = await mintCreds(auth, newIdentity(), "delivery");
     const timerConnection = () => connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: -1 });
     let timerNc = await timerConnection();
+    // A step waits out an outage, so the broker goes away with the record of the first sleep's end.
+    const { append } = RunJournalStore.prototype;
+    let ended = false, stopped!: () => void;
+    const brokerStopped = new Promise<void>((go) => { stopped = go; });
+    RunJournalStore.prototype.append = async function (entry) {
+      if (entry.name === "before" && entry.state === "settled") { ended = true; await brokerStopped; }
+      return append.call(this, entry);
+    };
     try {
       const timer = await startTimerWriter(timerNc, spaceA);
       void timer.done.catch(() => {});
@@ -1248,11 +1256,13 @@ try {
         return pendingStep(view, "/sleep:before#0") !== undefined ? view : undefined;
       }, 15_000);
       if (!parked) throw new Error("the outage run never parked at its first sleep");
+      if (!await until(async () => ended || undefined, 15_000)) throw new Error("the first sleep never ended");
       const errors: string[] = [];
       const realError = console.error;
       console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); realError(...args); };
       try {
         await brokerA.interrupt(async () => {
+          stopped();
           const interrupted = await until(async () => errors.find(line => line.includes(runId)
             && line.includes('"released" status write did not land')), 80_000);
           if (!interrupted) throw new Error("the outage did not interrupt a journal append");
@@ -1276,6 +1286,8 @@ try {
         completed?.journal.some(row => row.kind === "step" && row.step === `/sleep:${name}#0` && row.outcome === "ok")), completed?.journal);
       await restarted.stop();
     } finally {
+      RunJournalStore.prototype.append = append;
+      stopped();
       await timerNc.close();
     }
   }

@@ -91,6 +91,8 @@ export interface AgentMessagingDeps {
   settledChannelAccess: () => ReturnType<MeshAgent["settledChannelAccess"]>;
   roleHolders: (...args: Parameters<MeshAgent["roleHolders"]>) => ReturnType<MeshAgent["roleHolders"]>;
   unanswered: () => MeshAgent["unanswered"];
+  /** A published DM named message `id` in its `replyTo`. */
+  repliedTo: (id: string) => void;
 }
 
 /** `parts` builds the message's parts once the recipient is known and before anything is sent, so a file is
@@ -564,11 +566,14 @@ export class AgentMessaging {
     return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
   }
 
-  /** Refuse when presence shows that a peer was started again since it was picked: what was made for the run it
-   *  had then is no use to the new one. */
-  private async requireSameRun({ id, name }: { id: string; name: string }, lifecycleUid: string): Promise<void> {
-    const now = (await this.readRoster()).roster.find((p) => p.card.id === id)?.lifecycleUid;
-    if (now !== undefined && now !== lifecycleUid) throw new PeerStartedAgain(name);
+  /** What presence shows of a picked peer once the parts are made for it, which can take a while. Refuse when it
+   *  was started again since: what was made for the run it had then is no use to the new one. */
+  private async statusBeforeSend({ id, name }: { id: string; name: string }, picked: Presence | undefined): Promise<Presence["status"] | "unrostered" | "unobserved"> {
+    const { roster, failure } = await this.readRoster();
+    const now = roster.find((p) => p.card.id === id);
+    if (picked?.lifecycleUid && now?.lifecycleUid !== undefined && now.lifecycleUid !== picked.lifecycleUid) throw new PeerStartedAgain(name);
+    if (failure) return "unobserved";
+    return now?.status ?? (picked ? "unobserved" : "unrostered");
   }
 
   private async publishDm(recipient: { id: string; name: string }, text: string, opts: DmOptions,
@@ -583,12 +588,14 @@ export class AgentMessaging {
     if (entry) entry.pending = true;
     try {
       const parts = await opts.parts?.(asRecipient(recipient.id, addressFence?.lifecycleUid ?? peer?.lifecycleUid));
-      if (parts && peer?.lifecycleUid) await this.requireSameRun(recipient, peer.lifecycleUid);
+      if (parts && !addressFence) recipientStatusAtSend = await this.statusBeforeSend(recipient, peer);
       const { msg, ack } = await this.port.publish.unicast(recipient.id, text, { ...stamp, ...(parts ? { parts } : {}), ...(addressFence ? { addressFence } : {}) });
       this.recordSentExcerpt(msg, text);
       if (answered) {
         this.unanswered.delete(answered.id);
         this.noteAnswered(answered.id, { fromId: recipient.id, contextId: answered.contextId });
+        // Without a `replyTo` this is only the oldest waiting message, and the agent may mean another.
+        if (opts.replyTo?.trim()) this.deps.repliedTo(answered.id);
       }
       return { msg, peer, recipient, ack, recipientStatusAtSend };
     } finally {

@@ -7,6 +7,8 @@ import type { ActiveTurn, SettledTurn } from "./agent-turns.js";
 export interface AgentInboxHandoffState {
   handledIds: string[];
   handledIdsPrev: string[];
+  /** Absent from a connector that did not keep them. */
+  peekedIds?: string[];
   attention: AttentionMode;
   channelModes: Array<[string, ChannelMode]>;
   focusSince?: number;
@@ -36,7 +38,8 @@ export function parseAgentHandoff(raw: unknown): AgentHandoffState | undefined {
   const r = raw as Partial<AgentHandoffState>;
   if (r.v !== 1 || !r.inbox || typeof r.inbox !== "object") return undefined;
   if (!Array.isArray(r.inbox.handledIds) || !Array.isArray(r.inbox.handledIdsPrev) || !Array.isArray(r.inbox.channelModes)) return undefined;
-  const { focusRoute, pluginFocusSince } = r.inbox;
+  const { focusRoute, pluginFocusSince, peekedIds } = r.inbox;
+  if (peekedIds !== undefined && !(Array.isArray(peekedIds) && peekedIds.every((id) => typeof id === "string"))) return undefined;
   if (focusRoute !== undefined && focusRoute !== "legacy" && focusRoute !== "isolated") return undefined;
   if (pluginFocusSince !== undefined && (focusRoute !== "isolated" || !Array.isArray(pluginFocusSince) ||
     !pluginFocusSince.every((row) => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" &&

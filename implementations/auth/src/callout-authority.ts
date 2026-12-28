@@ -391,7 +391,9 @@ export function serveCallout(nc: CalloutConnection, args: {
       async (token, enabled) => {
         const acl = await (enabled ? resolveRoutedAcl : resolveAcl)(token);
         if (enabled && acl.kind === undefined)
-          assertChatListsContained(readChatParentRow(dir, token.owner), { read: acl.allowSubscribe ?? [], post: acl.allowPublish ?? [] }, true);
+          assertChatListsContained(readChatParentRow(dir, token.owner), {
+            read: [...(acl.allowSubscribe ?? []), ...(acl.literalSubscribe ?? [])], post: acl.allowPublish ?? [],
+          }, true);
         return args.eventPayloadsWithheld === true ? { ...acl, eventPayloads: false } : acl;
       },
       hooks.authorizeManagerCaller, hooks.verifySession, hooks.issueUserCaller, hooks.resolveEndpointCaller, hooks.issueListing, hooks.resolvePluginChannelState,
