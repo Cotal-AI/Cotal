@@ -346,7 +346,7 @@ try {
     const run = { sends: await inRun(sender, "inside"), opens: await inRun(issuedCallerOf("opener"), "inside"), without: await inRun(caller, "inside") };
     check("a workflow's helper takes the file permission of the run's starter: sending, only opening, or none", sendsToo(run.sends) && opensOnly(run.opens) && nothing(run.without), run);
     const standing = { closed: await inRun(sender, "closed"), listed: await inRun(sender, "listed"), off: await inRun(sender, "inside", { files: false }) };
-    check("and none beside a list of its own or with files: false", JSON.stringify(standing.closed) === JSON.stringify({ seat: [], commands: [] }) && JSON.stringify(standing.listed) === JSON.stringify({ seat: ["spawn"], commands: [] }) && nothing(standing.off), standing);
+    check("and none beside a list of its own or with files: false", JSON.stringify(standing.closed) === JSON.stringify({ seat: [], commands: [] }) && JSON.stringify(standing.listed) === JSON.stringify({ seat: ["spawn"], commands: [] }) && JSON.stringify(standing.off) === JSON.stringify({ seat: [], commands: [] }), standing);
     const root = holds(await spawnAs(undefined, "inside"));
     check("the composition root reports nothing, so its seats get nothing", nothing(root), root);
   }
