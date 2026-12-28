@@ -189,10 +189,10 @@ function goalResultCall(goalId: string): string {
 
 const CHECK_SPAWN = "Check the roster for the seat or ask the operator to check the manager.";
 
-function unknownSpawnSubmission(name: string, goalId: string, reason: string | undefined, canInvoke: boolean): ToolResult {
+function unknownSpawnSubmission(name: string, goalId: string, reason: string | undefined, canInvoke: boolean, files: string): ToolResult {
   const next = canInvoke ? goalResultCall(goalId) : CHECK_SPAWN;
   const followUp = canInvoke ? `Next: ${next} as this same caller.` : next;
-  const message = `Spawn submission for ${name} has an unknown outcome for goal "${goalId}". Acceptance has not been confirmed; the seat may appear later. Do NOT retry: another submission could create a second lifecycle. ${reason ?? "The submission wait ended."} ${followUp} A missing result does not prove the submission failed.`;
+  const message = `Spawn submission for ${name} has an unknown outcome for goal "${goalId}". Acceptance has not been confirmed; the seat may appear later. Do NOT retry: another submission could create a second lifecycle. ${reason ?? "The submission wait ended."} ${followUp} A missing result does not prove the submission failed.${files}`;
   return { text: message, structured: { status: "unknown", name, goalId, next, message } };
 }
 
@@ -367,14 +367,15 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // failed launch, and the caller's retry starts a second agent on the same work.
           const pending = reply.code === "uncertain";
           const accepted = reply.data as { goalId?: string; submissionUnknown?: boolean } | undefined;
+          const files = reply.fileNotice === undefined ? "" : ` ${reply.fileNotice}`;
           if (!reply.ok && !pending && reply.outcome === "unknown" && accepted?.goalId && !accepted.submissionUnknown) {
             const goalId = accepted.goalId;
             const followUp = canInvoke ? `Read the outcome with ${goalResultCall(goalId)} as this same caller.` : CHECK_SPAWN;
-            const message = `Spawn for ${name} was accepted as goal "${goalId}", but its outcome is not known yet. It may still be starting or may already have succeeded. An identical retry in this session returns the same goal instead of submitting another spawn. ${followUp}`;
+            const message = `Spawn for ${name} was accepted as goal "${goalId}", but its outcome is not known yet. It may still be starting or may already have succeeded. An identical retry in this session returns the same goal instead of submitting another spawn. ${followUp}${files}`;
             return { text: message, structured: { status: "unknown", name, goalId, manager: reply.instanceId, message } };
           }
           if (!reply.ok && accepted?.submissionUnknown && accepted.goalId)
-            return unknownSpawnSubmission(name, accepted.goalId, reply.error, canInvoke);
+            return unknownSpawnSubmission(name, accepted.goalId, reply.error, canInvoke, files);
           if (!reply.ok && !pending) return err(`Couldn't spawn ${name}: ${renderLifecycleBlocked(reply.error ?? "manager refused", reply)}`);
           const d = reply.data as SpawnData | undefined;
           const actual = d?.name ?? name; // the manager auto-numbers on a collision — report what it spawned
@@ -385,7 +386,6 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // `actual`, not silently address the wrong peer later (the tool result is the only channel).
           const lead = actual !== name ? `"${name}" was taken — spawning ${who} instead` : `Spawning ${who}`;
           const pin = d?.model ? ` recorded model ${JSON.stringify(d.model)}` : "";
-          const files = reply.fileNotice === undefined ? "" : ` ${reply.fileNotice}`;
           const partial = d && spawnPinAudit(lead, actual, d, d.executor?.lifecycleUid ?? reply.instanceId, pending, canInvoke, files);
           if (partial) return partial;
           if (pending) {

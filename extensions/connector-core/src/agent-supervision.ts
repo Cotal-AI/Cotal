@@ -206,7 +206,7 @@ export class AgentSupervision {
     const reports = !mayFetchArtifacts(own) ? [] : own!.includes(ARTIFACTS_CAPABILITY) ? [own, [ARTIFACTS_READ_CAPABILITY]] : [own];
     let why: string | undefined;
     const noticed = (reply: ManagerReply, lost: string, left: string): ManagerReply =>
-      why === undefined || !(reply.ok || reply.code === "uncertain") ? reply : { ...reply, fileNotice: `${lost} was not handed on: ${why}. ${left}` };
+      why === undefined || !(reply.ok || reply.code === "uncertain" || reply.outcome === "unknown") ? reply : { ...reply, fileNotice: `${lost} was not handed on: ${why}. ${left}` };
     for (const callerCapabilities of reports) {
       const reply = await this.managerInvoke("spawn", { ...args, callerCapabilities }, opts);
       if (reply.unsentArg === "callerCapabilities") { why = "this manager runs an older Cotal that does not hand it on"; break; }
