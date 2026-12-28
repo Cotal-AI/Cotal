@@ -5,13 +5,14 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
+import { connect } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { agentAppReceiptFile, recordAgentAppInstall, runningAgentCount } from "../daemon/agent-app-maintenance.js";
-import { daemonPaths } from "../daemon/endpoint.js";
+import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
 
@@ -29,8 +30,10 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "
   if (found) symlinkSync(found, join(sys, tool));
 }
 
-type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string } }; error?: { code?: string; message?: string; outcome?: string; native?: { code?: string } } };
-function fixture(name: string) {
+type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string }; signOut?: unknown }; error?: { code?: string; message?: string; outcome?: string; native?: { code?: string } } };
+/** What the app's main window sets for its own requests. */
+const WINDOW = { COTAL_DESKTOP_MAIN_WINDOW: "1" };
+function fixture(name: string, more: NodeJS.ProcessEnv = {}) {
   const dir = join(root, name);
   for (const leaf of ["home", "cotal", "config", "native", "cache", "data", "state", "installers"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
   const runtime = userServiceFixture(join(dir, "native"), join(dir, "config"));
@@ -38,7 +41,7 @@ function fixture(name: string) {
     HOME: join(dir, "home"), COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: runtime,
     XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
     PATH: `${join(dir, "native")}:${sys}`, TMPDIR: tmpdir(), LANG: "C.UTF-8", USER: userInfo().username, LOGNAME: userInfo().username,
-    COTAL_ALLOW_CHECKOUT_SEED: "1", FAKE_INSTALLERS: join(dir, "installers"), CURL_CALLS: join(dir, "curl.calls"),
+    COTAL_ALLOW_CHECKOUT_SEED: "1", FAKE_INSTALLERS: join(dir, "installers"), CURL_CALLS: join(dir, "curl.calls"), ...more,
   };
   for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(dir, "home", profile), `export PATH="${env.PATH}"\n`, { mode: 0o600 });
   writeFileSync(env.CURL_CALLS!, "");
@@ -75,9 +78,9 @@ async function ready(target: ReturnType<typeof fixture>): Promise<void> {
   throw new Error("real background service did not become ready");
 }
 
-function request(target: ReturnType<typeof fixture>, op: string, name = "claude", extra: Record<string, unknown> = {}): Promise<Frame[]> {
+function request(target: ReturnType<typeof fixture>, op: string, name = "claude", extra: Record<string, unknown> = {}, env: NodeJS.ProcessEnv = {}): Promise<Frame[]> {
   return new Promise((resolve, reject) => {
-    const child = spawn(node, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv(target.env), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(node, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv({ ...target.env, ...env }), stdio: ["pipe", "pipe", "pipe"] });
     let out = "", err = "";
     child.stdout.on("data", chunk => { out += chunk; }); child.stderr.on("data", chunk => { err += chunk; });
     child.once("close", () => { try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(new Error(`${String(error)}\n${out}\n${err}`)); } });
@@ -87,6 +90,103 @@ function request(target: ReturnType<typeof fixture>, op: string, name = "claude"
 
 const last = (frames: Frame[]) => frames.at(-1)!;
 let checks = 0;
+async function signOutThroughBridge(): Promise<void> {
+  const target = fixture("sign-out");
+  await ready(target);
+  try {
+    assert.equal(last(await request(target, "agent-app-install")).ok, true);
+    const program = join(target.env.HOME!, ".local", "bin", "claude");
+    const logout = join(target.env.HOME!, ".logout-ran");
+    writeFileSync(program, `#!/bin/sh
+case "$1 $2" in
+ '--version ') echo '2.0.0 (Claude Code)';;
+ 'auth logout') touch "$HOME/.logout-ran";;
+ 'auth status')
+   if test -f "$HOME/.logout-ran"; then echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi
+   echo '{"loggedIn":true,"authMethod":"claude.ai"}';;
+ *) exit 99;;
+esac
+`, { mode: 0o700 });
+    const signOut = (extra: Record<string, unknown>) => request(target, "agent-app-sign-out", "claude", extra, WINDOW).then(last);
+    const before = await signOut({ check: true });
+    assert.deepEqual([before.ok, before.result?.app?.state, before.result?.signOut, existsSync(logout)],
+      [true, "signed-in", { remaining: ["your terminal sign-in"], running: [], inventoryUnknown: false }, false], `a look says what is there and signs nobody out: ${JSON.stringify(before)}`); checks++;
+    // The service runs, but nothing on this computer says who installed it. The person must not be told to start it.
+    const unit = join(target.paths.state, "service-unit.json");
+    renameSync(unit, `${unit}.away`);
+    const blocked = await signOut({ stop: [] });
+    renameSync(`${unit}.away`, unit);
+    assert.deepEqual([blocked.error?.native?.code, blocked.error?.message, existsSync(logout)],
+      ["APP_FOREGROUND", "Cotal is running without an installed background service.", false], `the refusal names the service's real state: ${JSON.stringify(blocked)}`); checks++;
+    const answer = await signOut({ stop: [] });
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    assert.equal(answer.result?.app?.state, "signed-out");
+    assert.deepEqual(answer.result?.signOut, { remaining: [], running: [], inventoryUnknown: false }, "the bridge hands on what the sign-out found");
+    assert.ok(existsSync(logout), "the maker logout ran through the bridge and service");
+    checks += 4;
+  } finally { await target.stop(); }
+}
+
+/** With a folder of its own for Claude Code, the row and the agents would mean two sign-ins. Nothing is signed out then, and the person reads why. */
+async function signOutWithAnotherFolder(): Promise<void> {
+  const target = fixture("sign-out-folder", { CLAUDE_CONFIG_DIR: join(root, "sign-out-folder", "claude-folder") });
+  await ready(target);
+  try {
+    assert.equal(last(await request(target, "agent-app-install")).ok, true);
+    const logout = join(target.env.HOME!, ".logout-ran");
+    writeFileSync(join(target.env.HOME!, ".local", "bin", "claude"), `#!/bin/sh
+case "$1 $2" in
+ '--version ') echo '2.0.0 (Claude Code)';;
+ 'auth logout') touch "$HOME/.logout-ran";;
+ 'auth status') echo '{"loggedIn":true,"authMethod":"claude.ai"}';;
+ *) exit 99;;
+esac
+`, { mode: 0o700 });
+    for (const extra of [{ stop: [] }, { check: true }]) {
+      const refused = last(await request(target, "agent-app-sign-out", "claude", extra, WINDOW));
+      assert.deepEqual([refused.error?.code, refused.error?.message, existsSync(logout)], ["UNSUPPORTED",
+        "Cotal can't sign out Claude Code here, because CLAUDE_CONFIG_DIR names another folder for its sign-in. Nothing was changed. Sign out with claude auth logout in a terminal that has the same setting.", false],
+      `the reason reaches the window: ${JSON.stringify(refused)}`); checks++;
+    }
+  } finally { await target.stop(); }
+}
+
+/** A look at the sign-out ends with whoever asked for it, so what they start next doesn't wait for it. */
+async function lookEndsWithItsRequest(): Promise<void> {
+  const target = fixture("sign-out-look");
+  await ready(target);
+  try {
+    assert.equal(last(await request(target, "agent-app-install")).ok, true);
+    const file = join(target.env.HOME!, ".status-calls"), calls = () => existsSync(file) ? readFileSync(file, "utf8").length : 0;
+    writeFileSync(join(target.env.HOME!, ".local", "bin", "claude"), `#!/bin/sh
+case "$1 $2" in
+ '--version ') echo '2.0.0 (Claude Code)';;
+ 'auth status') printf x >> "$HOME/.status-calls"; sleep 1; echo '{"loggedIn":false,"authMethod":"none"}'; exit 1;;
+ *) exit 99;;
+esac
+`, { mode: 0o700 });
+    const hello = await queryDaemon({ paths: target.paths, timeoutMs: 5_000 });
+    assert.ok(hello.ok);
+    const look = () => {
+      const socket = connect(target.paths.socket);
+      let answer = "";
+      socket.setEncoding("utf8").on("data", chunk => { answer += chunk; });
+      socket.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: "look", op: "agent-app-sign-out", appVersion: hello.result.version, name: "claude", check: true })}\n`);
+      return { socket, answered: () => answer.includes('"signOut"') };
+    };
+    const left = look();
+    await until(() => calls() === 1, "the look to ask Claude Code");
+    left.socket.destroy();
+    await delay(5_000);
+    assert.equal(calls(), 1, "nothing more is asked once nobody waits for the answer"); checks++;
+    // The control: with somebody waiting, the same look asks again for the row.
+    const waited = look();
+    await until(waited.answered, "the look to answer");
+    waited.socket.destroy();
+    assert.ok(calls() >= 3, `a look that is waited for goes on after the first question: ${calls()}`); checks++;
+  } finally { await target.stop(); }
+}
+
 async function installedLifecycle(): Promise<void> {
   const target = fixture("lifecycle"); await ready(target);
   try {
@@ -251,6 +351,10 @@ esac
 `, { mode: 0o700 });
 
     const first = await heldUpdate(target, "2.0.0");
+    const during = async (extra: Record<string, unknown>) => last(await request(target, "agent-app-sign-out", "claude", extra, WINDOW));
+    const looked = await during({ check: true }), change = await during({ stop: [] });
+    assert.deepEqual([looked.ok, looked.result?.signOut, change.error?.message], [true, { remaining: [], running: [], inventoryUnknown: false }, "Wait for the current change to finish, then try again."],
+      `during an update a look is answered and a sign-out waits: ${JSON.stringify([looked, change])}`); checks++;
     // The service manager is slow to answer from here on, as it is on Windows. A stop goes to the process that was checked before the update.
     writeFileSync(join(target.env.HOME!, ".slow-service-manager"), "");
     const wasRunning = first.running(), asked = Date.now();
@@ -331,6 +435,9 @@ esac
 
 try {
   await installedLifecycle();
+  await signOutThroughBridge();
+  await signOutWithAnotherFolder();
+  await lookEndsWithItsRequest();
   await removalRefusals();
   await claudeDesktopApp();
   runningAgentGuard();

@@ -45,6 +45,17 @@ export class Agents {
     return { ...read, agents, unreadable: read.unreadable.filter(stays), starting: read.starting.filter(stays), kept: [...kept.values()] };
   }
 
+  /** What a sign-out of an app asks about. The service counts every space there, also one that is being removed. Its agents aren't offered any
+   *  more, so while one of this app still runs in it, or nobody can say so, that space counts as one that can't be read. */
+  review(application: string): ShownAgents {
+    const shown = this.inventory(), { status } = this.service.get(), nothing: ShownAgents = { agents: [], unreadable: [], starting: [], kept: [], available: false };
+    if (!shown || !status) return nothing;
+    let read: AgentInventory;
+    try { read = agentInventory(status); } catch { return nothing; }
+    const offered = new Set(shown.agents.map(agentKey)), left = read.agents.filter(agent => agent.application === application && agent.state === "running" && !offered.has(agentKey(agent))).map(agent => agent.space);
+    return { ...shown, unreadable: [...new Set([...read.unreadable, ...left])], starting: read.starting };
+  }
+
   /** Whether the service's own list has the agent running, or nothing where the list of its space can't be read. */
   private listed(agent: LocalAgent): boolean | undefined {
     try {

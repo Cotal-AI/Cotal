@@ -25,8 +25,9 @@ import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 import type { ManagerStartStep } from "./manager-start-progress.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
+import { signOutTargets } from "./agent-app-sign-out.js";
 
-const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout-review", "logout-repair", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-disconnect-review", "service-status", "daemon-handoff", "ack"] as const;
+const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-sign-out", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout-review", "logout-repair", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-disconnect-review", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 /** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
@@ -44,6 +45,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "agent-app-update": { required: ["appVersion", "name"], optional: [] },
   "agent-app-remove": { required: ["appVersion", "name"], optional: [] },
   "agent-app-sign-in": { required: ["appVersion", "name"], optional: ["elsewhere"] },
+  "agent-app-sign-out": { required: ["appVersion", "name"], optional: ["check", "stop"] },
   "agent-app-sign-in-cancel": { required: ["appVersion", "attempt"], optional: [] },
   "agent-app-setup": { required: ["appVersion", "name"], optional: ["space"] },
   "update-settings": { required: [], optional: ["auto", "notify"] },
@@ -87,6 +89,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
 const TAKES_ACK: Record<DaemonOp, boolean> = {
   "agent-app-versions": false, "agent-apps": false, "agent-app-install": true, "agent-app-update": true, "agent-app-remove": true, "agent-app-sign-in": true, "agent-app-sign-in-cancel": false, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
   "daemon-stop": false, "daemon-retain-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
+  "agent-app-sign-out": true,
   "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
   "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
   "managers-abort-restart": true, "connectors-repair": true, "login-start": true, "login-cancel": false, "logout-review": false, "logout-repair": false, logout: true,
@@ -512,8 +515,8 @@ export function parseRequest(line: string): ParsedRequest {
 function ackFieldRefusal(obj: Record<string, unknown>, op: DaemonOp): string | undefined {
   if (obj.ack === undefined) return undefined;
   if (obj.ack !== true) return "ack must be true when present";
-  // `name` without a name reads the status back, so it is a read.
-  if (!TAKES_ACK[op] || (op === "name" && obj.name === undefined)) return `${op} does not acknowledge its result`;
+  // `name` without a name reads the status back, and `check` only looks at a sign-out, so both are reads.
+  if (!TAKES_ACK[op] || (op === "name" && obj.name === undefined) || (op === "agent-app-sign-out" && obj.check !== undefined)) return `${op} does not acknowledge its result`;
   return undefined;
 }
 
@@ -523,6 +526,13 @@ const isAgentAppOp = (op: DaemonOp): op is AgentAppOp => op.startsWith("agent-ap
 function parseAgentAppOp(obj: Record<string, unknown>, op: AgentAppOp, id: string): ParsedRequest {
   const v = DAEMON_PROTOCOL_VERSION;
   const appVersion = typeof obj.appVersion === "string" && /^[A-Za-z0-9.+-]{1,80}$/.test(obj.appVersion) ? obj.appVersion : undefined;
+  if (op === "agent-app-sign-out") {
+    const { name, check, stop } = obj;
+    if (!appVersion || (name !== "claude" && name !== "codex")) return bad(id, "invalid application sign-out");
+    if (check === true && stop === undefined) return { ok: true, request: { v, id, op, appVersion, name, check } };
+    if (check === undefined && signOutTargets(stop)) return { ok: true, request: { v, id, op, appVersion, name, stop } };
+    return bad(id, "invalid sign-out confirmation");
+  }
   if (op === "agent-app-versions") {
     const { space, instanceId, pid } = obj;
     if (!isDaemonSpaceName(space) || typeof instanceId !== "string" || !ID_PATTERN.test(instanceId) || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0)
