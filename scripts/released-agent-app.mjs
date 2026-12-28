@@ -63,6 +63,7 @@ function diagnostic(value) {
   if (typeof value !== "string") return undefined;
   const firstLine = value.split(/[\r\n]/, 1)[0].replace(/[\x00-\x1f\x7f]/g, " ");
   return firstLine.replace(/`[^`]*(?:`|$)/g, "[redacted]")
+    .replace(/(?:[A-Z]:[\\/]|\\\\)[^\s"'<>|]+|(?:^|\s)\/(?:tmp|home|var)\/[^\s"'<>|]+/gi, " [path]")
     .replace(/\b(?:run|execute|command(?: line)?)\s*[:=]?\s*(?:cotal|npm|node|jcode|claude|codex|opencode|pi|hermes)\s+.*$/i, "[command omitted]")
     .replace(/\blocal-trial-only\b|\b(?:sk-[\w-]+|eyJ[\w.-]+)\b|\b(?:Bearer\s+|(?:[\w-]*(?:KEY|TOKEN|PASSWORD|SECRET))\s*[:=]\s*)[^\s,;]+/gi, "[redacted]")
     .trim().slice(0, 300) || undefined;
@@ -103,6 +104,37 @@ function refusalOf(command, answer) {
   const message = diagnostic(error?.message);
   const first = command === "setup" ? message?.split(/(?<=[.!?])\s+/u, 1)[0] : message;
   return `${command} ${code}: ${first ?? "no JSON message"}`;
+}
+
+function installerLines(lines) {
+  return lines.filter(line => typeof line === "string" && !/\b(?:argv|command line|authorization|cookie|headers|environment)\b|(?:^|\s)--[a-z][\w-]*/i.test(line))
+    .map(diagnostic).filter(Boolean).slice(-6);
+}
+
+function reportInstaller(error, frames) {
+  const native = /^[A-Z0-9_]{1,60}$/.test(error?.native?.code ?? "") ? error.native.code : "not reported";
+  console.log(`info Pi installer: native=${native}; ${diagnostic(error?.message) ?? "no error message"}`);
+  const detail = error?.native?.detail;
+  const lines = typeof detail === "string" && detail ? detail.split(/\r?\n/) : frames;
+  for (const line of installerLines(lines)) console.log(`info Pi installer output: ${line}`);
+}
+
+async function standalonePi() {
+  const script = "irm 'https://pi.dev/install.ps1' | iex";
+  try {
+    const result = await execute("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; ${script}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`], { timeout: 900_000, maxBuffer: 2_000_000, windowsHide: true });
+    const shim = join(homedir(), ".pi", "agent", "bin", "pi.cmd");
+    const installed = existsSync(shim) || existsSync(join(dirname(shim), "pi.exe"));
+    console.log(`${installed ? "ok" : "BAD"} standalone Pi installer: declared install folder ${installed ? "contains Pi" : "has no Pi command"}`);
+    for (const line of installerLines(result.stdout.split(/\r?\n/))) console.log(`info Pi installer output: ${line}`);
+    if (!installed) process.exitCode = 1;
+  } catch (error) {
+    const code = typeof error.code === "number" || /^[A-Z0-9_]{1,60}$/.test(error.code ?? "") ? error.code : "unknown";
+    console.log(`BAD standalone Pi installer: exit=${code}`);
+    for (const line of installerLines(`${error.stdout ?? ""}\n${error.stderr ?? ""}`.split(/\r?\n/))) console.log(`info Pi installer output: ${line}`);
+    process.exitCode = 1;
+  }
+  console.log(`RESULT pi Windows standaloneInstaller=${process.exitCode ? "failed" : "installed"}`);
 }
 
 /** Probe the Windows npm shim using the same shell-free operation setup uses. */
@@ -232,9 +264,12 @@ async function trial(record, external) {
   const env = environment(root, home, bin);
   const run = (args, ms = 20_000, input) => cli(args, env, work, ms, input);
   const decode = reply => reply.code === 0 ? json(reply.output)?.result : undefined;
+  let installerProgress = [];
   const desktop = async (request, ms) => {
     const reply = await run(["daemon", "desktop"], ms, JSON.stringify(request) + "\n");
-    return reply.output.trim().split("\n").map(json).findLast(frame => frame?.event === "result");
+    const frames = reply.output.trim().split("\n").map(json);
+    if (request.op === "agent-app-install") installerProgress = frames.filter(frame => frame?.event === "agent-app-progress").map(frame => frame.line);
+    return frames.findLast(frame => frame?.event === "result");
   };
   const id = randomUUID(), markers = { persona: `The silver bell keeps a small promise ${id}.`, dm: `Direct note ${id}`, reply: `Receipt ${id}` };
   const model = await modelServer(spec.protocol, markers, { app, model: spec.model });
@@ -262,6 +297,7 @@ async function trial(record, external) {
       const refusal = installed?.error?.code;
       const code = typeof refusal === "string" && /^[A-Z_]{1,60}$/.test(refusal) ? ` (${refusal})` : "";
       record(Boolean(after && after.state !== "missing"), !before ? "Cotal could not list the app" : before.state !== "missing" ? "app was already present before install" : !installed?.ok ? `Cotal's installer did not succeed${code}` : "installed state not reported");
+      if (windows && app === "pi" && !installed?.ok) reportInstaller(installed?.error, installerProgress);
       if (!after || after.state === "missing") return;
     }
 
@@ -326,7 +362,9 @@ function record(passed, reason) {
   if (passed) { ok++; console.log(`ok ${check}${check === checks[3] ? `: ${reason}` : ""}`); }
   else { bad++; console.log(`BAD ${check}: ${reason}`); }
 }
-if (spec) {
+if (windows && app === "pi" && process.argv[3] === "--standalone-installer") {
+  await standalonePi();
+} else if (spec) {
   try {
     const declaration = releaseApp(), unmanaged = windows && declaration.unmanagedOn?.win32;
     const external = windows && app === "opencode" && !declaration.install?.installers?.win32;
@@ -341,5 +379,7 @@ if (spec) {
 } else {
   while (bad < checks.length) record(false, "unknown app");
 }
-console.log(`RESULT ${app} ${system} ok=${ok} bad=${bad} notOffered=${notOffered}${app === "hermes" && !windows ? " model=spawn.env" : ""}`);
-process.exitCode = bad ? 1 : 0;
+if (ok + bad + notOffered) {
+  console.log(`RESULT ${app} ${system} ok=${ok} bad=${bad} notOffered=${notOffered}${app === "hermes" && !windows ? " model=spawn.env" : ""}`);
+  process.exitCode = bad ? 1 : 0;
+}
