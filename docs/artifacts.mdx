@@ -68,8 +68,8 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   change the space's store while the earlier release runs: it leaves the rows of shares and of an
   interrupted cleanup behind. Once the new
   store has rows too, later store changes are refused until `cotal clean store` has run. A release that takes at
-  most 256 MiB per file cannot open a file that went to the store as it arrived, and its cleanup removes that
-  file. Save such files elsewhere before you go back.
+  most 256 MiB per file cannot open a file that went to the store as it arrived, and says that it expired. It
+  keeps the file as long as any other, so the file opens again after the next update.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that
   comes back and preloads the request account beside the space's own. On a broker with the full account

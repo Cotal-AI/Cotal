@@ -525,7 +525,7 @@ try {
     const large = new ArtifactVerbs({
       space, stores: () => ({ index, objects }), locks, heldBytes: 100_000,
       fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
-      mayReadChannel: async () => {}, readChatEntry: async (seq) => chat.get(seq), hold: (point) => hold(point),
+      mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async (seq) => chat.get(seq), hold: (point) => hold(point),
     });
     const sweepLarge = (offsetMs = 0) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, now: () => Date.now() + offsetMs, holdsUpload: (id) => large.staging.holds(id) });
     const beginLarge = async (c: Caller, size: number, digest: string) =>
@@ -578,13 +578,13 @@ try {
     // The bound on held bytes is one for all callers.
     const near = [71, 72, 73].map((seed) => bytesOf(60_000, seed)), ids: string[] = [];
     for (const [i, c] of [alice, carol].entries()) ids.push(await beginLarge(c, 60_000, sha(near[i])));
-    const kept = large.staging.own(ids[0], alice)!, spilled = large.staging.own(ids[1], carol)!, together = large.staging.heldBytes();
+    const inMemory = large.staging.own(ids[0], alice)!, spilled = large.staging.own(ids[1], carol)!, together = large.staging.heldBytes();
     for (const [i, c] of [alice, carol].entries()) { await send(c, ids[i], near[i]); await commitLarge(c, ids[i]); await confirm(c, "team.large", sha(near[i])); }
     const opened = await Promise.all([0, 1].map(async (i) => sha(await fetchAll(bob, "team.large", sha(near[i]))) === sha(near[i])));
     const third = await beginLarge(carol, 60_000, sha(near[2])), again = large.staging.own(third, carol)!.streamed === undefined;
     large.staging.drop(third);
     check("uploads of two agents that do not fit in memory together: the second goes to the store as it arrives, both open, and the next one is held again",
-      kept.streamed === undefined && spilled.streamed !== undefined && together === 60_000 && opened.every(Boolean) && again && large.staging.heldBytes() === 0, { together, opened, again });
+      inMemory.streamed === undefined && spilled.streamed !== undefined && together === 60_000 && opened.every(Boolean) && again && large.staging.heldBytes() === 0, { together, opened, again });
 
     // A commit cut between its reservation and its record, by a daemon that is gone.
     const cutBytes = bytesOf(150_000, 64), cutDigest = sha(cutBytes), gone = randomUUID().replaceAll("-", "");
