@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
@@ -33,7 +33,7 @@ function machine(name: string, app: string | undefined, npm: string) {
   const notes: string[] = [];
   let handed: { file: string; args: string[]; env: NodeJS.ProcessEnv } | undefined;
   const io: HandoverIo = { platform: "linux", env: {}, args: ["status", "--space", "a b"], packageRoot: pkg, selectedRoot: pkg, appRoot,
-    appParents: [base, join(base, "usr"), join(base, "usr/lib")], nodeVersion: "22.15.0", home, units: ["shell-config", "config"].map(dir => join(base, dir, "systemd/user/cotal-daemon.service")), owner: uid, uid, tty: true,
+    appParents: [base, join(base, "usr"), join(base, "usr/lib")], nodeVersion: "22.15.0", home, units: ["shell-config", "config"].map(dir => join(base, dir, "systemd/user/cotal-daemon.service")), locks: "/proc/locks", owner: uid, uid, tty: true,
     execve: (file, args, env) => { handed = { file, args, env }; }, write: line => notes.push(line) };
   return { base, appRoot, pkg, home, io, notes, handed: () => handed };
 }
@@ -318,6 +318,23 @@ await cell2("the same process takes the signals: the app's command has this proc
   assert.equal(Number(readFileSync(c.pidFile, "utf8")), proc.pid, "no second process: the pid the app's command sees is the one that was started");
   proc.kill("SIGTERM");
   assert.deepEqual(await ended, [null, "SIGTERM"], "the signal reached the app's command");
+});
+
+await cell2("an empty lock file that a starting daemon holds keeps the npm copy, and goes to the app once that process has ended", async () => {
+  const m = machine("starting-daemon", "0.241.0", "0.241.0"), lock = join(m.home, "daemon/daemon.lock"), hold = join(m.base, "hold.mjs");
+  write(hold, `import { excludeLifetime } from ${JSON.stringify(new URL("../daemon/lifetime.ts", import.meta.url).href)};\nglobalThis.held = excludeLifetime(${JSON.stringify(lock)});\nconsole.log("held");\nsetInterval(() => {}, 1000);\n`);
+  const holder = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), hold], { stdio: ["ignore", "pipe", "inherit"] });
+  const ended = new Promise<string>(done => holder.on("exit", () => done("ended")));
+  try {
+    const said = await Promise.race([new Promise<string>(done => holder.stdout.on("data", bytes => done(String(bytes)))), ended,
+      new Promise<string>(done => { setTimeout(done, 60_000, "no answer").unref(); })]);
+    assert.equal(said, "held\n");
+    assert.equal(statSync(lock).size, 0, "the lock is taken and no record is written yet");
+    assert.equal(npmHandover(m.io, true), undefined, "the npm copy's service is starting");
+  } finally { holder.kill("SIGKILL"); await ended; }
+  assert.equal(statSync(lock).size, 0);
+  assert.deepEqual(npmHandover(m.io, true), { command: join(m.appRoot, "bin/cotal") }, "nobody holds the same file now");
+  assert.equal(npmHandover({ ...m.io, locks: join(m.base, "no-list") }, true), undefined, "without the kernel's list this can't be told");
 });
 
 async function cell2(name: string, run: () => Promise<void>): Promise<void> { await run(); cells++; console.log(`PASS ${name}`); }

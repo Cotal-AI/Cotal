@@ -669,6 +669,8 @@ export type HandoverIo = {
   selectedRoot: string; nodeVersion: string; appParents: readonly string[];
   /** Where the service's unit can be, for a service whose receipt is gone: the folder this shell names, and the one systemd reads by itself. */
   units: readonly string[];
+  /** The kernel's list of held locks. */
+  locks: string;
   owner: number; uid: number; tty: boolean; execve: ((file: string, args: string[], env: NodeJS.ProcessEnv) => unknown) | undefined; write: (line: string) => void;
 };
 
@@ -728,10 +730,20 @@ function insideFolder(path: string, folder: string): boolean {
   }));
 }
 
+/** Whether a process holds a lock on the file at `path`, by the kernel's list. Only the inode is compared: on btrfs the list names another device than
+ *  the file does, and a chance match only keeps the npm copy. */
+function lockHeld(path: string, locks: string): boolean {
+  const inode = String(lstatSync(path, { bigint: true }).ino);
+  return readFileSync(locks, "utf8").split("\n").some(line => {
+    const file = /\s[0-9a-f]+:[0-9a-f]+:(\d+)\s/.exec(line);
+    return file !== null && file[1] === inode;
+  });
+}
+
 /** Whether the background service runs from `lib` (this npm copy or its retained generations), or this cannot be told: nothing is handed over then.
  *  It reads what observeService reads: the four record files that mean a change is under way, the receipt, and the unit whose digest the receipt holds.
  *  A unit without its receipt says nothing about the program it runs, so it counts as one that can't be told. */
-function serviceKeepsNpm({ home, uid, units }: HandoverIo, lib: string): boolean {
+function serviceKeepsNpm({ home, uid, units, locks }: HandoverIo, lib: string): boolean {
   const state = join(home, "daemon"), unitThere = () => units.some(path => {
     try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return true; }
   });
@@ -743,8 +755,9 @@ function serviceKeepsNpm({ home, uid, units }: HandoverIo, lib: string): boolean
   } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT" || unitThere(); }
   if (SERVICE_BUSY.some(name => names.indexOf(name) >= 0)) return true;
   if (names.indexOf("service-unit.json") < 0) {
-    // The lock file stays after a daemon ended or was removed. Only an empty one says that nothing holds it.
-    try { if (names.indexOf("daemon.lock") >= 0 && lstatSync(join(state, "daemon.lock")).size > 0) return true; } catch { return true; }
+    // The lock file stays after a daemon ended or was removed. One that is starting holds it before its record is written, so for an empty file the kernel's list decides.
+    const lock = join(state, "daemon.lock");
+    try { if (names.indexOf("daemon.lock") >= 0 && (lstatSync(lock).size > 0 || lockHeld(lock, locks))) return true; } catch { return true; }
     return unitThere();
   }
   let receipt: Record<string, unknown>, unit: Buffer | undefined;
@@ -814,7 +827,7 @@ function handoverIo(packageRoot: string, selectedRoot: string, runs: boolean): H
   return {
     platform: process.platform, env: process.env, args: process.argv.slice(2), packageRoot, selectedRoot, appRoot: APP_ROOT,
     appParents: ["/", "/usr", "/usr/lib"], nodeVersion: process.versions.node,
-    home: process.env.COTAL_HOME || join(homedir(), ".cotal"), units: [process.env.XDG_CONFIG_HOME, join(homedir(), ".config")].filter(Boolean).map(dir => join(dir!, "systemd", "user", "cotal-daemon.service")), owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
+    home: process.env.COTAL_HOME || join(homedir(), ".cotal"), units: [process.env.XDG_CONFIG_HOME, join(homedir(), ".config")].filter(Boolean).map(dir => join(dir!, "systemd", "user", "cotal-daemon.service")), locks: "/proc/locks", owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
     // The line for an older app says that this copy runs.
     tty: runs && isatty(2), execve: typeof replace === "function" ? replace.bind(process) : undefined, write: line => { fs.writeSync(2, `${line}\n`); },
   };
@@ -831,7 +844,7 @@ export function startExecutionProgram(): void {
   const handOver = (selectedRoot: string, runs: boolean): void => {
     // Looking up this account's home folder can fail, so only a start that npm's command marked does it.
     try { if (process.platform === "linux" && process.env.COTAL_NPM_COMMAND === "1") handOverToApp(handoverIo(packageRoot, selectedRoot, runs)); }
-    catch { /* this copy runs as before */ }
+    catch { /* It goes on as without the app: this copy runs, or says why it can't. */ }
     delete process.env.COTAL_NPM_COMMAND;
   };
   // Before the guard, which counts a start of this copy that the hand-over ends here.
