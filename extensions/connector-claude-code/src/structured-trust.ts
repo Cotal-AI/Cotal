@@ -118,15 +118,17 @@ function inAcceptedRepository(folder: string, accepted: (path: string) => boolea
   } catch { return false; }
 }
 
-/** Whether one settings file forbids something, has Claude Code ask first, lets a hook decide about a tool or sets the sandbox. One that
- *  cannot be read may do any of these. */
+/** Whether one settings file forbids something, has Claude Code ask first, runs a hook or sets the sandbox. Most hooks can stop a tool or a
+ *  turn, so any of them counts. A file that cannot be read may do any of these. */
 function restricts(file: string): boolean {
   try {
     if (statSync(file).size > MAX_CONFIG_BYTES) return true;
     const settings = record(JSON.parse(readFileSync(file, "utf8"))), rules = record(settings?.permissions), hooks = record(settings?.hooks);
     if (!settings || (settings.permissions !== undefined && !rules) || (settings.hooks !== undefined && !hooks)) return true;
-    if (settings.sandbox !== undefined && record(settings.sandbox)?.enabled !== false) return true;
-    return rules?.disableBypassPermissionsMode !== undefined || [rules?.deny, rules?.ask, hooks?.PreToolUse, hooks?.PermissionRequest].some((list) => list !== undefined && !(Array.isArray(list) && list.length === 0));
+    // Its other values count beside `enabled: false` too: the person's or the organization's settings can turn the sandbox on.
+    const sandbox = settings.sandbox === undefined ? {} : record(settings.sandbox);
+    if (!sandbox || Object.entries(sandbox).some(([key, value]) => key !== "enabled" || value !== false)) return true;
+    return rules?.disableBypassPermissionsMode !== undefined || [rules?.deny, rules?.ask, ...Object.values(hooks ?? {})].some((list) => list !== undefined && !(Array.isArray(list) && list.length === 0));
   } catch (error) { return !["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException).code)); }
 }
 

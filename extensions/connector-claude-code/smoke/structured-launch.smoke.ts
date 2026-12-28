@@ -216,14 +216,16 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       const limits: [string, unknown, string?][] = [["a deny rule", { permissions: { deny: ["Bash(rm *)"] } }], ["an ask rule", { permissions: { ask: ["Bash"] } }], ["its own local deny rule", { permissions: { deny: ["WebFetch"] } }, "settings.local.json"],
         ["a ban on that mode", { permissions: { disableBypassPermissionsMode: "disable" } }], ["settings that can't be read", "{ not json"], ["rules of another shape", { permissions: ["odd"] }],
         ["a hook that checks each tool", { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "./check.sh" }] }] } }], ["a hook that answers approvals", { hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: "./answer.sh" }] }] } }],
-        ["hooks of another shape", { hooks: ["odd"] }], ["a sandbox of its own", { sandbox: { enabled: true } }]];
+        ["a hook that can send a prompt back", { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "./prompt.sh" }] }] } }], ["a hook that can keep a turn going", { hooks: { PreToolUse: [], Stop: [{ hooks: [{ type: "command", command: "./done.sh" }] }] } }],
+        ["hooks of another shape", { hooks: ["odd"] }], ["a sandbox of its own", { sandbox: { enabled: true } }],
+        ["sandbox limits beside a sandbox that is off", { sandbox: { enabled: false, filesystem: { denyWrite: ["/etc"] } } }], ["a sandbox of another shape", { sandbox: ["odd"] }]];
       for (const [what, value, name] of limits) {
         holds(value, name);
         check(`a folder nobody accepted is refused Full access over ${what}, from a folder inside it too`, said.test(at(limited)) && said.test(at(sub)), [at(limited), at(sub)]);
       }
       check("and it still starts in a mode that asks", refusal({ ...option("auto"), cwd: limited }) === "");
       for (const [what, value] of [["other settings", { model: "opus", env: {} }], ["empty lists and only allow rules", { permissions: { deny: [], ask: [], allow: ["Bash(ls *)"] } }],
-        ["a hook that only runs afterwards", { hooks: { PreToolUse: [], PostToolUse: [{ hooks: [{ type: "command", command: "./format.sh" }] }] }, sandbox: { enabled: false } }]] as const) {
+        ["empty hook lists and a sandbox that is off", { hooks: { PreToolUse: [], Stop: [] }, sandbox: { enabled: false } }], ["an empty sandbox entry", { hooks: {}, sandbox: {} }]] as const) {
         holds(value);
         check(`${what} limit nothing`, at(limited) === "", at(limited));
       }

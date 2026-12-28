@@ -11,4 +11,4 @@ New Claude Code agents can run without a terminal on Linux while Claude Code's f
 
 Cotal tells you why the agent has no terminal. Finish Claude Code's setup in a terminal to start new agents with one. In a folder you haven't accepted in Claude Code, such an agent works without the folder's own settings, hooks and MCP servers. If those limit what an agent may do, Cotal doesn't start it until you accept the folder there.
 
-Full access without a terminal now also waits for that when the folder has a hook that decides about tools, or sandbox settings.
+Full access without a terminal now also waits for that when the folder has hooks or sandbox settings.

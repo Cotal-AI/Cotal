@@ -264,7 +264,7 @@ export interface OnceSeat {
 /** What {@link Connector.needsFullAccess} is asked about. The Manager also asks before the start, when a
  *  {@link LaunchOpts.carried} conversation has no home of its own yet. */
 export type ClaudeSeatMode = "structured" | "first-run-structured";
-export const CLAUDE_FIRST_RUN_NOTICE = "This agent runs without Claude Code's screen because its first setup isn't finished. Run claude once in a terminal and finish setup to give new agents a terminal.";
+export const CLAUDE_FIRST_RUN_NOTICE = "This agent runs without Claude Code's screen because Claude Code's first setup wasn't finished when it started. New agents get a terminal once you run claude in one and finish that setup.";
 
 export type FullAccessLaunch = Pick<LaunchOpts, "cwd" | "launchOptions" | "claudeSeatMode"> & { carried?: Omit<NonNullable<LaunchOpts["carried"]>, "home"> };
 
