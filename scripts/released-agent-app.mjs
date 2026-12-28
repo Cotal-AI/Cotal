@@ -1,4 +1,4 @@
-import { spawn, execFile } from "node:child_process";
+import { spawn, spawnSync, execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, homedir, tmpdir, userInfo } from "node:os";
@@ -103,6 +103,19 @@ function refusalOf(command, answer) {
   const message = diagnostic(error?.message);
   const first = command === "setup" ? message?.split(/(?<=[.!?])\s+/u, 1)[0] : message;
   return `${command} ${code}: ${first ?? "no JSON message"}`;
+}
+
+/** Probe the Windows npm shim using the same shell-free operation setup uses. */
+function probeOpenCode(bin, env) {
+  const shim = join(bin, "opencode.cmd");
+  const npmPackage = join(bin, "node_modules", "opencode-ai", "package.json");
+  const version = existsSync(npmPackage) && json(readFileSync(npmPackage, "utf8"))?.version;
+  const safeVersion = typeof version === "string" && /^\d+\.\d+\.\d+(?:[-.][\w.-]+)?$/.test(version) ? version : "unread";
+  for (const [label, command] of [["PATH name", "opencode"], ["npm shim", shim]]) {
+    const result = spawnSync(command, ["--version"], { env, encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const code = /^[A-Z0-9_]{1,60}$/.test(result.error?.code ?? "") ? result.error.code : "none";
+    console.log(`info OpenCode ${label}: npmVersion=${safeVersion} shim=${existsSync(shim) ? "present" : "missing"} status=${result.status ?? "none"} native=${code}`);
+  }
 }
 
 async function until(read, ms) {
@@ -241,6 +254,7 @@ async function trial(record, external) {
         await execute(process.execPath, [npm, "install", "-g", "--prefix", bin, "opencode-ai@1"], { env, cwd: work, timeout: 180_000, windowsHide: true });
       } catch { record(false, "manual OpenCode installation or extension seeding failed"); return; }
       if (seed.code !== 0) { record(false, "Cotal could not seed the connector"); return; }
+      probeOpenCode(bin, env);
     } else {
       const before = seed.code === 0 ? await listApp() : undefined;
       const installed = before?.state === "missing" ? await desktop({ op: "agent-app-install", name: app }, 960_000) : undefined;
@@ -252,11 +266,14 @@ async function trial(record, external) {
     }
 
     const setup = await run(["setup", "--destination", "local", "--harness", app, "--project", work, "--space", space, "--no-input", "--json"], 120_000);
+    const setupAnswer = json(setup.output);
+    const pluginPartial = external && setupAnswer?.error?.code === "OPERATION_PARTIAL" && setupAnswer.result?.harness?.failed?.title === "Install the OpenCode plugin";
+    if (pluginPartial) console.log(`info ${refusalOf("setup", setup)} Continuing with the saved space preparation.`);
     const file = join(work, "file.md");
     privateFile(file, `---\nname: ${name}\nagent: ${app}\n---\n${markers.persona}\n`);
-    const up = setup.code === 0 ? await run(["up", "--root", work, "--space", space, "--detach"], 120_000) : undefined;
+    const up = setup.code === 0 || pluginPartial ? await run(["up", "--root", work, "--space", space, "--detach", "--json"], 120_000) : undefined;
     started = up?.code === 0;
-    if (!started) { record(false, setup.code !== 0 ? refusalOf("setup", setup) : "Manager did not start"); return; }
+    if (!started) { record(false, up ? refusalOf("up", up) : refusalOf("setup", setup)); return; }
 
     const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
     const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 90_000);
