@@ -1,9 +1,10 @@
 import nodeAssert from "node:assert/strict";
-import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
-import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot, MAX_CLAUDE_FORK_BYTES, readClaudeForkSnapshot } from "../src/saved-session-record.js";
+import { basename, join } from "node:path";
+import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type LaunchOpts, type NativeKind, type NativeRow } from "@cotal-ai/core";
+import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "../src/saved-session-record.js";
+import { retainClaudePickerFork, reopenClaudePickerFork } from "../src/retained-picker-fork.js";
 import { claudeCheckpointRow, claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
@@ -387,9 +388,13 @@ if (process.platform === "linux") {
   try {
     const cwd = join(root, "exact"), otherCwd = join(root, "other"), profile = join(root, "profile");
     await mkdir(profile);
-    const store = await claudeLocalStore(cwd, { CLAUDE_CONFIG_DIR: profile });
+    const env = { CLAUDE_CONFIG_DIR: profile };
+    const empty = claudeLocalStore(cwd, env);
+    assert.ok(empty);
+    await mkdir(empty.project, { recursive: true, mode: 0o700 });
+    await mkdir(cwd);
+    const store = claudeLocalStore(cwd, env);
     assert.ok(store);
-    await mkdir(store.project, { recursive: true });
     const path = join(store.project, `${sessionId}.jsonl`);
     const nativeMessage = (folder: string, id = sessionId) => JSON.stringify({ type: "user", cwd: folder, sessionId: id });
     const clean = `${nativeMessage(cwd)}\n`;
@@ -398,34 +403,69 @@ if (process.platform === "linux") {
     assert.equal(snapshot?.bytes.toString(), clean);
     assert.equal(snapshot?.revision, await claudeRecordRevision(store, cwd, sessionId));
     assert.ok(snapshot);
-    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, snapshot.revision), clean);
-    assert.equal(readClaudeForkSnapshot(store, otherCwd, sessionId, snapshot.revision), undefined);
+    const base = { name: "saved", space: "proof", lifecycleUid: "a".repeat(32), cwd } as LaunchOpts;
+    const fork = (revision: string, extra?: Partial<LaunchOpts>) => retainClaudePickerFork({ ...base, resume: sessionId,
+      resumeSource: { cwd, store: store.identity, revision }, ...extra }, env, "unused");
+    const saved = fork(snapshot.revision);
+    const destinationId = basename(saved.path, ".jsonl");
+    assert.notEqual(destinationId, sessionId);
+    assert.equal(await readFile(saved.path, "utf8"), `${nativeMessage(cwd, destinationId)}\n`);
+    assert.equal(await readFile(path, "utf8"), clean);
+    assert.equal(reopenClaudePickerFork({ ...base, resume: saved.ref }, env), saved.path);
+    await mkdir(otherCwd);
+    const otherStore = claudeLocalStore(otherCwd, env);
+    assert.ok(otherStore);
+    assert.equal(otherStore.identity, store.identity);
+    await mkdir(otherStore.project, { mode: 0o700 });
+    await writeFile(join(otherStore.project, `${sessionId}.jsonl`), `${nativeMessage(otherCwd)}\n`);
+    const otherRevision = await claudeRecordRevision(otherStore, otherCwd, sessionId);
+    assert.ok(otherRevision);
+    assert.throws(() => fork(otherRevision, { cwd: otherCwd }), /approved saved-session fork/, "approved source directory must match the launch directory");
+    const meta = `{ "nested": {"sessionId":"${sessionId}"}, "\\u0073essionId" : "${sessionId}", "largeNumber":9007199254740993, "text":"日本語" }\n`;
+    const metadataSource = `${clean}${meta}`;
+    await writeFile(path, metadataSource);
+    const metadataRevision = await claudeRecordRevision(store, cwd, sessionId);
+    assert.ok(metadataRevision);
+    const preserved = fork(metadataRevision);
+    const preservedId = basename(preserved.path, ".jsonl");
+    assert.equal(await readFile(preserved.path, "utf8"), `${nativeMessage(cwd, preservedId)}\n${meta.replace(` : "${sessionId}"`, ` : "${preservedId}"`)}`);
+    assert.equal(await readFile(path, "utf8"), metadataSource);
+    const names = await readdir(store.project);
 
     const padding = JSON.stringify({ type: "metadata", text: "x".repeat(64 * 1024) });
     for (const foreign of [nativeMessage(otherCwd), nativeMessage(cwd, messageId)]) {
       await writeFile(path, `${clean}${padding}\n${foreign}\n`);
       const revision = await claudeRecordRevision(store, cwd, sessionId);
       assert.ok(revision);
-      assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, revision), undefined);
+      assert.throws(() => fork(revision), /approved saved-session fork/);
       assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
     }
     await writeFile(path, clean.trimEnd());
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
-    await writeFile(path, `${clean}${"x".repeat(MAX_CLAUDE_FORK_BYTES)}\n`);
+    await writeFile(path, `${clean}${padding}`);
+    const incomplete = await claudeRecordRevision(store, cwd, sessionId);
+    assert.ok(incomplete);
+    assert.throws(() => fork(incomplete), /approved saved-session fork/);
+    assert.deepEqual(await readdir(store.project), names, "an interrupted copy publishes neither a conversation nor a marker");
+
+    const large = 1024 * 1024 * 1024 + 1;
+    await truncate(path, large);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
     const oversized = await claudeRecordRevision(store, cwd, sessionId);
     assert.ok(oversized);
-    assert.equal(await claudeRecordRevision(store, cwd, sessionId, MAX_CLAUDE_FORK_BYTES), undefined);
-    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, oversized), undefined);
+    assert.throws(() => fork(oversized), /1073741825 bytes.*1073741824 bytes/);
+    assert.deepEqual(await readdir(store.project), names);
 
     await writeFile(path, clean);
-    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, snapshot.revision), undefined);
+    assert.throws(() => fork(snapshot.revision), /approved saved-session fork/);
     const alias = join(root, "alias");
     await link(path, alias);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    assert.equal(await claudeRecordRevision(store, cwd, sessionId), undefined);
     await rm(path);
     await symlink(alias, path);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    assert.equal(await claudeRecordRevision(store, cwd, sessionId), undefined);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
