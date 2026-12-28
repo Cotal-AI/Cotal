@@ -19,7 +19,7 @@ import { withTimeout } from "./manager-timeout.js";
 import { enrolledAcl } from "./remote-authority.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, reportHeldSeatRecord, supervisePolicy } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
-import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
+import { saysExited, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
 import { reopensStoppedRun, watchConnectorHolder } from "./seat-custody.js";
 import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
@@ -232,13 +232,14 @@ export class SeatStart {
 
   private async recordIdleWake(managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
     const stopped = (): boolean => managed.terminalizing === true || this.leaseStopping;
+    const ended = (): boolean => saysExited(managed.handle);
     let channelUpdate = managed.control && (startup === "ready" || startup === "confirmed")
       ? await reconcileControlWakeChannel(managed.control, startup === "confirmed").then(
           (status) => ({ status }), (error) => ({ error: rejectionText(error) }))
       : undefined;
     const reconciled = channelUpdate && "status" in channelUpdate ? channelUpdate.status : undefined;
     let wake = managed.control && startup === "ready" && reconciled && !reconciled.commandReaderAttached
-      ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS), stopped)
+      ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS), () => stopped() || ended())
       : reconciled ?? (managed.control ? await controlWakeStatus(managed.control).catch(() => undefined) : undefined);
     if (channelUpdate && !("error" in channelUpdate)) {
       const expected = startup === "confirmed";
@@ -258,6 +259,8 @@ export class SeatStart {
       return undefined;
     }
     if (!updateError && (startup !== "ready" || wake?.commandReaderAttached)) return undefined;
+    // An agent whose program has ended is not one that merely can't be woken.
+    if (ended()) return this.refuseEndedStart(managed, "exited", hooks);
     const reason = updateError ? `the connector did not accept the startup Channel state: ${updateError}`
       : wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
     const error = `${managed.name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
@@ -267,6 +270,16 @@ export class SeatStart {
     // A reader that is attached, or a Channel that a confirmed startup leaves active, can wake the agent. The failed check then has no cause of its own.
     const wakes = wake?.commandReaderAttached || (startup === "confirmed" && wake?.channelActive);
     await hooks?.onOutcome?.({ kind: "failed", ...(wakes ? {} : { cause: "wake-not-proven" }), data: { error } });
+    return { ok: false, error };
+  }
+
+  /** Refuse a start whose program ended, or was stopped by its startup watch, after the agent joined, with what the program said last. */
+  private async refuseEndedStart(managed: ManagedAgent, startup: "failed" | "exited", hooks?: SpawnHooks): Promise<ControlReply> {
+    const error = await startupFailureDetail(managed, startup);
+    if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error }; }
+    this.watchExit(managed);
+    if (managed.once) this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
+    await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });
     return { ok: false, error };
   }
 
@@ -1366,13 +1379,7 @@ export class SeatStart {
       if (!onceTask && !managed.handle.headless && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
-        if (startup === "failed" || startup === "exited") {
-          const error = await startupFailureDetail(managed, startup);
-          if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error }; }
-          this.watchExit(managed);
-          await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });
-          return { ok: false, error };
-        }
+        if (startup === "failed" || startup === "exited") return this.refuseEndedStart(managed, startup, hooks);
         const wakeRefusal = await this.applyIdleWakeRequirement(connector, managed, startup, launchedAt, readinessTimeoutMs, hooks);
         if (wakeRefusal) return wakeRefusal;
       }

@@ -94,18 +94,19 @@ async function olderRuleOnce(): Promise<SpawnOutcome | undefined> {
   return outcome;
 }
 
-/** The same check, stopped `afterMs` into it by a despawn of the seat or by the manager's own stop,
- *  with about ten seconds of its bound left. */
-async function stoppedWake(control: ControlEndpoint, by: "despawn" | "manager", once: boolean, afterMs: number): Promise<{ reply: unknown; tookMs: number; done: string[] }> {
+/** The same check, ended `afterMs` into it by a despawn of the seat, by the manager's own stop or by the end of the seat's
+ *  program, with about ten seconds of its bound left. */
+async function stoppedWake(control: ControlEndpoint, by: "despawn" | "manager" | "program", once: boolean, afterMs: number): Promise<{ reply: unknown; tookMs: number; done: string[] }> {
   const done: string[] = [];
-  let leaseStopping = false;
-  const managed: { name: string; control: ControlEndpoint; once?: object; terminalizing?: boolean; startupDiagnostics?: unknown } = { name: "stand-in", control, ...(once ? { once: {} } : {}) };
-  const seat = Object.assign(Object.create(SeatStart.prototype), { watchExit() {}, stopAndTrack() { done.push("stopped again"); },
+  let leaseStopping = false, status: "running" | "exited" = "running";
+  const handle = { status: () => status, waitForExit: async () => {}, exitInfo: () => ({ code: 1, diagnostic: "the program's last words" }) };
+  const managed: { name: string; control: ControlEndpoint; handle: object; once?: object; terminalizing?: boolean; startupDiagnostics?: unknown } = { name: "stand-in", control, handle, ...(once ? { once: {} } : {}) };
+  const seat = Object.assign(Object.create(SeatStart.prototype), { watchExit() { if (by === "program") done.push("exit watched"); }, stopAndTrack() { done.push("stopped again"); },
     endOnceBeforeServe() { done.push("task ended"); }, deps: { leaseStopping: () => leaseStopping } }) as WakeCheck;
   const began = Date.now();
-  setTimeout(() => { if (by === "despawn") managed.terminalizing = true; else leaseStopping = true; }, afterMs);
-  const reply = await seat.recordIdleWake(managed, "ready", began - 25_000, 0, { onOutcome: (o) => { done.push(`outcome ${o.kind}`); }, onTerminalDeferred: () => { done.push("terminal left to the stop"); } });
-  if (managed.startupDiagnostics !== undefined) done.push("startup recorded");
+  setTimeout(() => { if (by === "despawn") managed.terminalizing = true; else if (by === "manager") leaseStopping = true; else status = "exited"; }, afterMs);
+  const reply = await seat.recordIdleWake(managed, "ready", began - 25_000, 0, { onOutcome: (o) => { done.push(`outcome ${o.kind}${o.kind === "failed" && o.cause ? ` ${o.cause}` : ""}`); }, onTerminalDeferred: () => { done.push("terminal left to the stop"); } });
+  if (by !== "program" && managed.startupDiagnostics !== undefined) done.push("startup recorded");
   return { reply, tookMs: Date.now() - began, done };
 }
 
@@ -118,7 +119,7 @@ try {
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
   const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel", "idle-command-pending-unproved-no-channel"];
   const onceNames = observe ? [] : ["idle-command-once-no-channel", "idle-no-channel-once", "idle-command-held-once-no-channel", "idle-command-held-no-channel",
-    "idle-command-held-self-no-channel", "idle-command-held-self-once-no-channel", "idle-command-held-parent-no-channel", "idle-command-held-parent-once-no-channel", "idle-command-held-unproved-no-channel", "idle-command-held-first-no-channel", "idle-command-old-child-no-channel"];
+    "idle-command-held-self-no-channel", "idle-command-held-self-once-no-channel", "idle-command-held-parent-no-channel", "idle-command-held-parent-once-no-channel", "idle-command-held-unproved-no-channel", "idle-command-held-first-no-channel", "idle-command-held-ended-no-channel", "idle-command-held-ended-once-no-channel", "idle-command-old-child-no-channel"];
   for (const name of [...names, ...onceNames]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -187,6 +188,12 @@ try {
             assert.deepEqual([stop.reply, stop.done], [{ ok: false, error: "stand-in was stopped before its startup ended" }, ["terminal left to the stop"]],
               `a ${isOnce ? "once" : "standing"} seat stopped by a ${by} stop while its reader is awaited says so and nothing else`);
             assert.ok(stop.tookMs < 5_000, `the stop ends the wait: ${stop.tookMs} ms`);
+          }
+          for (const isOnce of [true, false]) {
+            const end = await stoppedWake(standIn.endpoint, "program", isOnce, 700);
+            assert.deepEqual([end.reply, end.done], [{ ok: false, error: "stand-in: the program's last words" }, ["exit watched", ...(isOnce ? ["task ended"] : []), "outcome failed startup-not-confirmed"]],
+              `a ${isOnce ? "once" : "standing"} seat whose program ends while its reader is awaited says what the program said`);
+            assert.ok(end.tookMs < 5_000, `the program's end ends the wait: ${end.tookMs} ms`);
           }
         }
       } finally { await new Promise<void>((resolve) => standIn.server.close(() => resolve())); }
@@ -337,6 +344,19 @@ try {
     const stoppedAt = Date.now(), heldReply = await heldStart;
     assert.deepEqual([heldReply.ok, heldReply.error], [false, "idle-command-held-no-channel was stopped before its startup ended"], "a standing start says that it was stopped");
     assert.ok(Date.now() - stoppedAt < 5_000, `the stop ends the start: ${Date.now() - stoppedAt} ms`);
+
+    // So does the end of its program, which is not reported as a wake that could not be proved.
+    for (const name of ["idle-command-held-ended-no-channel", "idle-command-held-ended-once-no-channel"]) {
+      const goal = name.includes("once") ? await beginOnce(name) : await begin(name, {});
+      const agent = await whileAwaited(name);
+      process.kill((agent as unknown as { handle: { pid: number } }).handle.pid, "SIGTERM");
+      const endedAt = Date.now(), ended = await resultOf(goal);
+      assert.equal(ended?.state, "failed", `the start of an agent whose program ended fails: ${JSON.stringify(ended)}`);
+      assert.match(ended?.data?.error ?? "", /the seat exited before startup confirmation completed/, "and names the program's end");
+      assert.ok(Date.now() - endedAt < 8_000, `soon after it: ${Date.now() - endedAt} ms`);
+      assert.ok(await until(() => !liveAgents.has(name), 20_000), `${name} is gone`);
+      if (agent.once) assert.equal((await resultOf(agent.once.ref.goalId))?.state, "cancelled", "its task has ended too");
+    }
 
     // Every other stop of the seat ends its start too, and says why.
     const stops = manager as unknown as { managedPrincipal(a: LiveAgent): string; opStopSelf(caller: string, args: Record<string, unknown>): unknown; reapChildrenOf(parent: string): void; awaitHandleExit(handle: unknown): Promise<void>; assertGoalWriterEpochCurrent(epoch: number): Promise<void> };
