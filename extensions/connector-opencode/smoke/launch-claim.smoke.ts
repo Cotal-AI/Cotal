@@ -17,7 +17,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { OPENCODE_BOOT_TIMEOUT_MS, OPENCODE_READINESS_TIMEOUT_MS } from "../src/startup.js";
+import { OPENCODE_MODEL_MISSING, OPENCODE_READINESS_TIMEOUT_MS, OPENCODE_SIGNED_OUT, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "../src/startup.js";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
 if (process.platform === "win32") skipSuite("launch-claim drives a POSIX stub opencode");
@@ -41,6 +41,15 @@ case "$1" in
     if [ "$STUB_FAIL" = 1 ]; then echo "dependency install refused" >&2; exit 7; fi
     if [ "$STUB_CLEAN_EXIT" = 1 ]; then echo "serve stopped early"; exit 0; fi
     if [ -n "$STUB_REFUSE" ]; then echo "[cotal-connector] plugin loaded" >&2; echo "[cotal-connector] $STUB_REFUSE" >&2; exit 1; fi
+    if [ "$STUB_MODEL_MISSING" = 1 ]; then echo '${OPENCODE_MODEL_MISSING}' >&2; exit 1; fi
+    if [ "$STUB_SIGNED_OUT" = 1 ]; then echo '${OPENCODE_SIGNED_OUT}' >&2; exit 1; fi
+    if [ "$STUB_HEALTHY" = 1 ]; then
+      shift
+      exec '${process.execPath}' -e 'const args = process.argv.slice(1); require("node:http").createServer((req, res) => {
+        res.writeHead(req.url === "/global/health" && req.headers.authorization ? 200 : 503).end();
+      }).listen(Number(args[args.indexOf("--port") + 1]), "127.0.0.1");
+      setTimeout(() => console.log("[cotal-session] stub-session"), 125000);' -- "$@"
+    fi
     if [ -n "$STUB_DELAY" ]; then trap 'kill $! 2>/dev/null; exit 0' TERM; sleep "$STUB_DELAY" & wait; fi
     echo "[cotal-session] stub-session"; trap 'kill $! 2>/dev/null; exit 0' TERM; sleep 600 & wait ;;
   *) exit 2 ;;
@@ -144,13 +153,27 @@ try {
     expect(code === 1 && last.endsWith("Read the boot log for the server's output.") && !refused.out().includes(reason) && logs.includes(reason), { code, last });
   });
 
-  await check("a first run exceeding the old 60-second abort still announces its session", async () => {
-    expect(OPENCODE_BOOT_TIMEOUT_MS === 120_000 && OPENCODE_READINESS_TIMEOUT_MS === 125_000, { boot: OPENCODE_BOOT_TIMEOUT_MS, readiness: OPENCODE_READINESS_TIMEOUT_MS });
-    const slow = launch({ STUB_DELAY: "65" });
-    const up = await until(() => /\[cotal-serve\]/.test(slow.out()) || slow.child.exitCode !== null, 80_000);
+  await check("OpenCode 1 starts past two minutes and reports the wait", async () => {
+    expect(opencodeBootTimeoutMs(1) === 400_000 && opencodeBootTimeoutMs(2) === 120_000 && OPENCODE_READINESS_TIMEOUT_MS === 405_000, { readiness: OPENCODE_READINESS_TIMEOUT_MS });
+    const slow = launch({ STUB_HEALTHY: "1" });
+    const up = await until(() => /\[cotal-serve\]/.test(slow.out()) || slow.child.exitCode !== null, 140_000);
     const ready = /\[cotal-serve\]/.test(slow.out());
     await stop(slow);
-    expect(up && ready, { up, ready, out: slow.out() });
+    expect(up && ready && slow.out().includes(OPENCODE_SLOW_START_NOTICE), { up, ready, out: slow.out() });
+  });
+
+  await check("a model that OpenCode doesn't offer and one of a provider without a sign-in are refused in words of their own", async () => {
+    const wrong = launch({ STUB_MODEL_MISSING: "1", COTAL_MODEL: "trial/not-a-model" });
+    expect(await wrong.exited === 1 && wrong.out().includes("OpenCode doesn't offer model \"trial/not-a-model\" in this agent's folder. To see models, run `cotal models -H opencode` (model)"), wrong.out());
+    const signedOut = launch({ STUB_SIGNED_OUT: "1", COTAL_MODEL: "trial/a-model" });
+    expect(await signedOut.exited === 1 && signedOut.out().includes("OpenCode isn't signed in to trial, so it can't use model \"trial/a-model\". Run `opencode auth login`, then start the agent again (model)"), signedOut.out());
+  });
+
+  await check("Stop during an OpenCode 1 boot reaps the server", async () => {
+    const starting = launch({ STUB_DELAY: "300" });
+    const started = await until(() => liveServes() === 1, 8_000);
+    await stop(starting);
+    expect(started && liveServes() === 0 && !starting.out().includes("session not ready"), starting.out());
   });
 
   await check("boot timeout is a complete bounded diagnostic and retains output across retries", async () => {
@@ -160,7 +183,7 @@ try {
     const diagnostic = hung.out().split("\n").find((line) => line.startsWith("[cotal-connector]"));
     const after = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
     expect(exited && hung.child.exitCode === 1, { exited, code: hung.child.exitCode, out: hung.out() });
-    expect(Boolean(diagnostic && [...diagnostic].length <= 240 && diagnostic.endsWith("then launch again.")), { diagnostic });
+    expect(Boolean(diagnostic && diagnostic.includes("after 120s") && [...diagnostic].length <= 240 && diagnostic.endsWith("then launch again.")), { diagnostic });
     expect(after.length === before.length + 1 && before.every((f) => after.includes(f)), { before, after });
     const latest = after.find((f) => !before.includes(f))!;
     expect(readFileSync(join(bootDir, latest), "utf8").includes(diagnostic!), { latest, diagnostic });
@@ -209,4 +232,4 @@ try {
 
 console.log(`\nopencode-launch-claim.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || passed !== 10) process.exitCode = 1;
+if (failed > 0 || passed !== 12) process.exitCode = 1;
