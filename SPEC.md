@@ -9603,8 +9603,8 @@ nor end a share.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
 constant: cluster URN `ai.cotal.artifacts`, revision 5, every input schema closed. Every command is
-ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
-(`cotal up --serve artifacts`); a daemon not asked serves nothing new.
+ephemeral and untargeted. The reference serves it from the delivery daemon, by default in an
+authenticated space that `cotal up` starts. `cotal up --serve none` starts the space without it.
 
 | command | input | output | repeat-safe |
 |---|---|---|---|

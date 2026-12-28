@@ -48,6 +48,8 @@ import {
   readMaintenanceJournal,
   type MaintenanceLock,
   readBrokerPolicy,
+  readServeChoice,
+  recordServeChoice,
   removePidPair,
   writePidPair,
   verifyIdentityPin,
@@ -196,8 +198,10 @@ export async function startDeliveryWithBroker(
     /** P2 item 6: broker ws listener port for the console session client. */
     wsPort?: number;
     maxSessions?: number;
-    /** `cotal up --serve`: endpoints the delivery daemon also serves, registered once it answers. */
+    /** Endpoints the delivery daemon also serves, registered once it answers. */
     serve?: readonly string[];
+    /** Nobody chose `serve`, so the control plane comes up without it when it fails. */
+    servesByDefault?: true;
     managerName?: string;
     managerSeatCap?: SeatCap;
     managerMaxAgents?: number;
@@ -373,8 +377,6 @@ export async function serveReadyListener(l: {
   /** The raw `--host` flag, so the record can tell an operator's address from the loopback default. */
   host?: string;
   maxSessions?: number;
-  /** `cotal up --serve`: endpoints the delivery daemon also serves; recorded on the mesh entry. */
-  serve?: readonly string[];
   managerName?: string;
   managerSeatCap?: SeatCap;
   managerMaxAgents?: number;
@@ -418,7 +420,7 @@ export async function serveReadyListener(l: {
   // Read the prior host and session limit before replacing the registry entry on resume.
   const attachHost = attachHostFor(space, l.host);
   const maxSessions = maxSessionsFor(space, l.maxSessions);
-  const serve = serveFor(space, l.serve);
+  const serve = setup?.serve;
   try {
     recordOurMesh({
       space, server, root: cotalRoot(),
@@ -455,6 +457,7 @@ export async function serveReadyListener(l: {
     attachHost,
     maxSessions,
     ...(serve ? { serve } : {}),
+    ...(setup?.servesByDefault ? { servesByDefault: true as const } : {}),
     managerName: l.managerName,
     managerSeatCap: l.managerSeatCap,
     managerMaxAgents: l.managerMaxAgents,
@@ -589,7 +592,7 @@ export async function prepareBrokerStart(opts: DetachOpts) {
     let fd: number | undefined;
     try { fd = openBrokerLog(logFile); } finally { if (fd !== undefined) closeSync(fd); }
   }
-  const setup = useAuth ? await authSetup(storeDir, server, space, host, opts.userAuth, transport, opts.rotateSys, opts.maxFileStore, opts.quietBoot, { authTimeout: opts.authTimeout, maxPayload: opts.maxPayload, accountResolver: opts.accountResolver, manager: opts.noManager !== true, logFile, logfileSizeLimit: opts.logfileSizeLimit, logfileMaxNum: opts.logfileMaxNum, wsPort: opts.wsPort, serve: serveFor(space, opts.serve) }) : undefined;
+  const setup = useAuth ? await authSetup(storeDir, server, space, host, opts.userAuth, transport, opts.rotateSys, opts.maxFileStore, opts.quietBoot, { authTimeout: opts.authTimeout, maxPayload: opts.maxPayload, accountResolver: opts.accountResolver, manager: opts.noManager !== true, logFile, logfileSizeLimit: opts.logfileSizeLimit, logfileMaxNum: opts.logfileMaxNum, wsPort: opts.wsPort, serve: serveAtStart(space, opts.serve, opts.resumeAttempt !== undefined) }) : undefined;
   const maxPayload = setup?.maxPayload ?? opts.maxPayload ?? readBrokerPolicy(root)?.maxPayload;
   const port = Number(new URL(server).port) || 4222;
   // Same rule as the foreground path: every route to a listener names its transport (see
@@ -640,7 +643,6 @@ export async function startMeshDetached(
     ...(opts.recreateMembershipStore ? { recreateMembershipStore: true } : {}),
     host: opts.host,
     maxSessions: opts.maxSessions,
-    ...(opts.serve ? { serve: opts.serve } : {}),
     managerName: opts.managerName,
     managerSeatCap: opts.managerSeatCap,
     managerMaxAgents: opts.managerMaxAgents,
@@ -902,11 +904,18 @@ export function maxSessionsFor(space: string, explicit?: number): number | undef
 }
 
 /** The endpoints the delivery daemon serves for this mesh: the ones this invocation asked for, else the
- *  recorded decision. Every relaunch of the daemon reads it, so a restart never quietly stops serving
- *  what the operator asked for with `cotal up --serve`. */
+ *  recorded ones, which can be none. `undefined` when nobody chose and no start served any. Every relaunch
+ *  of the daemon reads it, so a restart never quietly stops serving what an earlier start served. */
 export function serveFor(space: string, explicit?: readonly string[]): string[] | undefined {
-  const recorded = explicit ?? findMesh(space)?.serve;
-  return recorded?.length ? [...recorded] : undefined;
+  const recorded = explicit ?? findMesh(space)?.serve ?? readServeChoice({ root: cotalRoot(), space });
+  return recorded && [...recorded];
+}
+
+/** {@link serveFor} for a start that brings the broker up. A choice made now is kept for later starts. A resumed
+ *  space keeps what it had, so one that served nothing goes on without. */
+export function serveAtStart(space: string, explicit: readonly string[] | undefined, resumed: boolean): string[] | undefined {
+  if (explicit) recordServeChoice({ root: cotalRoot(), space }, explicit);
+  return serveFor(space, explicit) ?? (resumed ? [] : undefined);
 }
 
 /**

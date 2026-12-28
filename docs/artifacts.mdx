@@ -15,16 +15,21 @@ contract is [SPEC §13.23](../SPEC.md#1323-the-artifacts-endpoint).
 
 ## Turning it on
 
-The reference serves `artifacts` from the [delivery daemon](delivery-daemon.mdx), only when asked:
+The reference serves `artifacts` from the [delivery daemon](delivery-daemon.mdx). `cotal up` turns it on for
+every authenticated space that it starts. To start a space without it:
 
 ```bash
-cotal up --serve artifacts
+cotal up --serve none
 ```
 
+The choice is recorded in the space's folder, so later starts keep it, also after `cotal down`.
+`cotal up --serve artifacts` turns files on again. A running delivery daemon keeps what it was started
+with, so run `cotal down` first. An open mesh has no delivery daemon and serves no files.
+
 `up` registers the endpoint once the daemon answers and reports success only after the daemon proves
-it bound. The choice is recorded, so a bare `cotal up`, a repair, a resume and a restart of a dead
-daemon keep serving it. An open mesh has no delivery daemon and refuses the flag. See
-[`--serve`](cli-startup.mdx) for every case.
+it bound. If you did not choose and the space cannot serve files, `up` starts it without them and says why:
+`space "<name>" runs without files: <reason>`. The next start tries again. If you chose `--serve artifacts`,
+the same case is an error. See [`--serve`](cli-startup-reference.mdx) for every case.
 
 When the endpoint is registered again, as at every daemon restart, every serving credential issued
 before is revoked at the broker before the new one is issued: its connection is closed and it cannot
@@ -49,7 +54,7 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
 
 - **A broker that is already running** on the default account resolver does not know the new account.
   `cotal up --serve artifacts` then refuses to serve files and says so; everything else keeps running.
-  Run `cotal down`, then `cotal up --serve artifacts`. This is needed once for each space, also after an
+  Run `cotal down`, then `cotal up`. This is needed once for each space, also after an
   update from a release that did not have the account.
 - **A broker on the full account resolver** (`cotal up --account-resolver full`) takes the account while it
   runs. The broker has to be one standalone server, and the root has to hold the system signing seed.

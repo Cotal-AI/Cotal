@@ -1,4 +1,6 @@
-/** `cotal up --serve artifacts` through the real CLI (A1, E9). The shipped path, not a harness that
+/** The files endpoint of a new space, and `cotal up --serve`, through the real CLI (A1, E9). A bare `cotal up` of a
+ * new space serves files. `--serve none` switches them off, also for the start after `cotal down`, and a running
+ * daemon refuses it. A root that cannot serve them starts without and says why. The shipped path, not a harness that
  * calls the bootstrap directly: the launcher passes `--serve` to the daemon it starts, registers the
  * endpoint from the root's signer once the daemon answers, and reports success only after the daemon
  * proves it bound. The decision is recorded on the mesh entry, so a relaunch without the flag keeps
@@ -18,17 +20,17 @@
  * Uses a private home and root on an allocated loopback port, starts no agents (`--no-manager`), and
  * retains the sandbox and logs. Needs nats-server on PATH. Run: pnpm smoke:up-serve:live */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { accountRevocations, ARTIFACTS_ENDPOINT, CotalEndpoint, isReachable, mintCreds, newIdentity } from "@cotal-ai/core";
 import {
-  canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, REVOCATION_PRUNE_MARGIN_SEC, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
+  canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, recordMesh, REVOCATION_PRUNE_MARGIN_SEC, SERVE_CHOICE_RECORD, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 17;
+const EXPECTED = 22;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -92,15 +94,36 @@ try {
   check("--serve with -f is refused, since a manifest launch does not take it",
     manifest.code !== 0 && /--serve cannot be combined with --file/.test(manifest.err) && findMesh(space) === undefined, manifest.err);
 
-  // ---- asked for on a mesh that is already up: its broker never loaded the account the requests come through ----
-  const plain = await cli("plain", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
+  const down = async (name: string) => {
+    assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
+    await cli(name, ["down", "--yes"], 60_000);
+    started = false;
+  };
+
+  // ---- nobody chose: a new space serves files ----
+  const fresh = await cli("fresh", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
   started = true;
+  const files = await serveState();
+  check("a new space serves files without a flag, bound before up returns, and its record keeps that",
+    fresh.code === 0 && files.bound === true && /--serve artifacts/.test(daemonArgv(daemonPid()!)) && JSON.stringify(findMesh(space)?.serve) === JSON.stringify(["artifacts"]), { err: fresh.err, files, mesh: findMesh(space) });
+  const stop = await cli("stop", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "none"], 60_000);
+  check("--serve none on a running mesh that serves files is refused and names the restart; files stay on",
+    stop.code !== 0 && /can't change --serve/.test(stop.err) && /cotal up --serve none/.test(stop.err) && (await serveState()).bound === true, stop.err);
+  await down("downFresh");
+
+  // ---- switched off ----
+  const plain = await cli("plain", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "none"], 180_000);
+  started = true;
+  check("--serve none starts the space without files, says nothing about them, and its record keeps that",
+    plain.code === 0 && (await serveState()).bound !== true && !/--serve/.test(daemonArgv(daemonPid()!)) && !/without files/.test(plain.err) && JSON.stringify(findMesh(space)?.serve) === "[]", { err: plain.err, mesh: findMesh(space) });
   const late = await cli("late", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "artifacts"], 180_000);
   check("--serve artifacts on a running mesh whose broker does not know the request account fails and names the restart; the broker keeps running",
-    plain.code === 0 && late.code !== 0 && /does not know the request account of space "up-serve"/.test(late.err) && /`cotal down`, then `cotal up`/.test(late.err) && await isReachable(server), { plain: plain.err, late: late.err, code: late.code });
-  assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
-  logs.downPlain = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 60_000);
-  started = false;
+    late.code !== 0 && /does not know the request account of space "up-serve"/.test(late.err) && /`cotal down`, then `cotal up`/.test(late.err) && await isReachable(server), { late: late.err, code: late.code });
+  await down("downOff");
+  const stillOff = await cli("stillOff", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
+  started = true;
+  check("after cotal down a later bare up keeps them off", stillOff.code === 0 && (await serveState()).bound !== true && JSON.stringify(findMesh(space)?.serve) === "[]", { err: stillOff.err, mesh: findMesh(space) });
+  await down("downStillOff");
 
   // ---- the shipped start: daemon launched with --serve, endpoint registered and bound ----
   const up = await cli("up", ["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", "artifacts"], 180_000);
@@ -169,14 +192,25 @@ try {
   logs.downLegacy = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 60_000);
   started = false;
 
+  // ---- nobody chose, on a root that retained no system seed: messages come up, files do not ----
+  rmSync(canonicalLocalProcessPath(SERVE_CHOICE_RECORD, { root: mesh, space }));
+  const kept = findMesh(space);
+  if (kept) recordMesh({ ...kept, serve: undefined });
+  await workspaceSecretStore(mesh).delete(systemSigningSeedKey(space));
+  const without = await cli("without", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
+  started = true;
+  check("a root that retained no system seed starts without files, says why and how to get them, and succeeds",
+    without.code === 0 && (await serveState()).bound !== true && /runs without files: .*kept no system signing seed/.test(without.err) && /cotal up --rotate-sys --serve artifacts/.test(without.err) && findMesh(space)?.serve === undefined, { code: without.code, err: without.err, mesh: findMesh(space) });
+  await down("downWithout");
+
   // ---- the controller-owned route: a prepared root starts as exact controller members ----
   const prepared = await foregroundCliProbe(cliEntry, tsx, ctlRoot, env, ["space", "create", ctlSpace, "--root", ctlRoot], 60_000);
   logs.prepared = prepared;
   assert.equal(prepared.code, 0, prepared.err);
-  const ctlUp = logs.ctlUp = await foregroundCliProbe(cliEntry, tsx, ctlRoot, env, ["up", "--detach", "--no-manager", "--server", ctlServer, "--space", ctlSpace, "--serve", "artifacts"], 180_000);
+  const ctlUp = logs.ctlUp = await foregroundCliProbe(cliEntry, tsx, ctlRoot, env, ["up", "--detach", "--no-manager", "--server", ctlServer, "--space", ctlSpace], 180_000);
   ctlStarted = true;
   const ctlState = await serveState(ctlRoot, ctlSpace, ctlServer);
-  check("on a controller-owned root, cotal up --serve artifacts starts the delivery member serving it, bound before up returns",
+  check("on a controller-owned root, a bare cotal up starts the delivery member serving files, bound before up returns",
     ctlUp.code === 0 && existsSync(join(ctlRoot, ".cotal", "stack-controller.json")) && ctlState.bound === true, { err: ctlUp.err, ctlState });
   const deliveryDefinition = await foregroundCliProbe(cliEntry, tsx, ctlRoot, env, ["service", "show", "stack-delivery", "--space", ctlSpace, "--json"], 30_000);
   const ctlPid = parsePid(readFileSync(canonicalLocalProcessPath(DELIVERY_PIDFILE, { root: ctlRoot, space: ctlSpace }), "utf8"));

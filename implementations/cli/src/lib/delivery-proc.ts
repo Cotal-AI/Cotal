@@ -11,7 +11,7 @@ import {
   deliveryLeaseHolderFor,
   type SpaceAuth,
 } from "@cotal-ai/core";
-import { DELIVERY_PROCESS, DELIVERY_CREDS_KIND, DELIVERY_LOGFILE, DELIVERY_PIDFILE, DAEMON_ENDPOINT_BOOTSTRAPS, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, commandIsCotalDelivery, deliveryCredsKey, findCotalRoot, findMesh, mintDeliveryCreds, getSpaceAuth, listSpaceAccounts, localProcessPath, parsePid, probeLiveness, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord, segmentedKey, stopReservationPath, type LivenessProbe, type LocalProcessContext, type ProcessRecord, type ProcessRecordState, workspaceSecretStore, writePidPair } from "@cotal-ai/workspace";
+import { DELIVERY_PROCESS, DELIVERY_CREDS_KIND, DELIVERY_LOGFILE, DELIVERY_PIDFILE, DAEMON_ENDPOINT_BOOTSTRAPS, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, commandIsCotalDelivery, deliveryCredsKey, findCotalRoot, findMesh, mintDeliveryCreds, getSpaceAuth, listSpaceAccounts, localProcessPath, parsePid, probeLiveness, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord, recordMesh, segmentedKey, stopReservationPath, type LivenessProbe, type LocalProcessContext, type ProcessRecord, type ProcessRecordState, workspaceSecretStore, writePidPair } from "@cotal-ai/workspace";
 import { daemonArgv, displayCmd } from "./self-exec.js";
 import { resolveRuntimeSpace } from "./status.js";
 import { cotalRoot } from "./paths.js";
@@ -51,8 +51,13 @@ const deliveryCredsKeysToClear = (space: string) => [segmentedKey(DELIVERY_CREDS
  *  `open` is the mesh's mode, decided by the caller. An open mesh runs no delivery daemon, whatever
  *  trust material the root still holds from an earlier static stack. */
 type Opts = { space?: string; server?: string; tls?: boolean; open?: boolean; spawn?: string[]; runtime?: string; launch?: string; attachHost?: string; resumeAttempt?: string; resumeCommit?: { path: string; sha256: string }; wsPort?: number; maxSessions?: number; managerName?: string; managerSeatCap?: ManagerStartOpts["managerSeatCap"]; managerMaxAgents?: ManagerStartOpts["managerMaxAgents"]; noManager?: boolean; onDeliveryExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
-  /** Endpoints the delivery daemon also serves (`cotal up --serve`). Not given: none. */
-  serve?: readonly string[] };
+  /** Endpoints the delivery daemon also serves. Not given: what the mesh's record says, else none. */
+  serve?: readonly string[];
+  /** Nobody chose `serve`: when it does not come up, say so and go on without it. */
+  servesByDefault?: true };
+
+/** Said when nobody chose to serve files and this start does not. */
+export const filesOff = (space: string, why: string): string => `! space "${space}" runs without files: ${why}. Messages and agents work as before.`;
 
 /** The recorded daemon, attributed by {@link readProcessRecord} to a `cotal deliver` process.
  *  Same order as {@link managerRecordState}: the space and root, then the test seams. */
@@ -394,7 +399,16 @@ export async function ensureDelivery(
     );
   // The endpoints asked for (plan section 2, E1): the daemon is up and answers delivery-admin, so the
   // registration barrier has its eviction oracle.
-  if (o.serve?.length) await bootstrapServedEndpoints(o.serve, ready, { auth, server, space, tls: o.tls === true });
+  if (o.serve?.length) {
+    try { await bootstrapServedEndpoints(o.serve, ready, { auth, server, space, tls: o.tls === true }); }
+    catch (e) {
+      if (!o.servesByDefault) throw e;
+      // Not a choice that a later start has to keep: the next one tries again.
+      const mesh = findMesh(space);
+      if (mesh) recordMesh({ ...mesh, serve: undefined });
+      console.error(filesOff(space, (e as Error).message));
+    }
+  }
   // The caller hears WHICH of the two states it got. `running` still means "a daemon process is
   // there" (unchanged for every existing caller), but a caller that needs the responder — anything
   // that is about to spawn, retire or join — can now ask instead of assuming, which it could not do

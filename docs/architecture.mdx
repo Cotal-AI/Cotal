@@ -55,7 +55,7 @@ A direct message goes to the recipient's inbox, even if the agent has gone offli
 
 ## Large payloads travel as artifacts
 
-For files too large for a message, enable [artifacts](artifacts.mdx) with `cotal up --serve artifacts` in an authenticated space. The message carries the file's name, media type, size, and SHA-256 digest. The reader fetches the bytes separately and checks the digest.
+For files too large for a message, an authenticated space serves [artifacts](artifacts.mdx). The message carries the file's name, media type, size, and SHA-256 digest. The reader fetches the bytes separately and checks the digest.
 
 ## Endpoints expose commands
 

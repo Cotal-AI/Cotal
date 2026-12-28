@@ -1,5 +1,12 @@
 # Upgrading a running deployment
 
+## Files in a space that `cotal up` starts
+
+A new start of an authenticated space now also serves files, without `--serve artifacts`. A space that already runs does not change until you run `cotal down` and then `cotal up`.
+No agent gets a new permission from this: only an agent that holds `artifacts` or `artifacts-read` can use files.
+To keep a space without files, start it with `cotal up --serve none`. That choice also holds for later starts.
+A space that cannot serve files, because its nats-server is older than 2.12.6 or its folder holds no system signing seed, starts as before. `cotal up` says why files are off.
+
 ## The file permission of a new agent
 
 After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.
