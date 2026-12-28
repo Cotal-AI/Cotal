@@ -28,6 +28,7 @@ import { createCodexSwapCoordinator } from "./host-swap.js";
 import { codexHostTui } from "./host-tui.js";
 import { MCP_SERVER_NAME, MCP_TOKEN_ENV, startDelegatedCotalMcp, type DelegatedCotalMcpEndpoint } from "./mcp.js";
 import { claimMcpCredentials, dropMcpCredentials, MCP_FILE_STORE_OVERRIDE } from "./mcp-credentials.js";
+import { WINDOWS_LAUNCH_CHECKED } from "./windows-sandbox.js";
 import { codexSeatHome, codexSessionCheckpoint, codexSessionTarget, persistCodexSession } from "./session.js";
 import { watchCodexSkills } from "./seat-skills.js";
 import { linkSignIn, operatorCodexHome } from "./sign-in-link.js";
@@ -189,7 +190,8 @@ export async function runCodexHost(): Promise<void> {
   const forkBundle = takeApprovedCodexFork();
   if (forkBundle && exactTarget) throw new Error("codex connector: an approved fork starts a new session, not a continued one");
   const codexBin = codexProgram(process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || "codex", process.env);
-  const baseOverrides = configOverrides(config.model, config.variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
+  const tier = process.env[WINDOWS_LAUNCH_CHECKED] === "1" ? undefined : process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined; // The checked settings hold it already.
+  const baseOverrides = configOverrides(config.model, config.variant, config.askPermissions === true, tier);
   const launchPrompt = process.env.COTAL_CODEX_PROMPT?.trim();
   const tuiEnabled = envFlag(process.env, "COTAL_CODEX_TUI") ?? process.stdout.isTTY === true;
   const control = controlFromEnv();

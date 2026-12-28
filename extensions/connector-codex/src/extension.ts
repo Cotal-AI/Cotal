@@ -28,6 +28,8 @@ import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
 import { signInLinkObstacle, signInLinkRefusal } from "./sign-in-link.js";
 import { linkCodexSkills } from "./seat-skills.js";
 import { checkLinuxSandbox } from "./linux-sandbox.js";
+import { checkWindowsSandbox } from "./windows-sandbox-preflight.js";
+import { WINDOWS_SANDBOX, WINDOWS_TABLE } from "./windows-sandbox.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -168,6 +170,16 @@ function refuseUnsupported(opts: LaunchOpts): void {
   if (unlinked) throw new Error(unlinked);
 }
 
+function codexLaunchOptions(options: LaunchOpts["launchOptions"]): [string, unknown][] {
+  const { [WINDOWS_SANDBOX]: backend, ...other } = options ?? {};
+  const entries = connectorLaunchOptions("codex", other);
+  if (Object.hasOwn(options ?? {}, WINDOWS_SANDBOX)) {
+    if (Object.hasOwn(other, WINDOWS_TABLE)) throw new Error("codex connector: set windows.sandbox only once");
+    entries.push([WINDOWS_SANDBOX, backend]);
+  }
+  return entries;
+}
+
 export const codexConnector: Connector = {
   kind: "connector",
   name: "codex",
@@ -223,7 +235,7 @@ export const codexConnector: Connector = {
   fixedOptions: CODEX_FIXED_OPTIONS,
 
   supportsLaunchValidation: true,
-  preflightLaunch: checkLinuxSandbox,
+  preflightLaunch: process.platform === "win32" ? checkWindowsSandbox : checkLinuxSandbox,
   // `cotal setup` asks without a launch. It sets up the plugin for the person's own conversations, which need no link.
   launchUnavailable: (opts) => opts && signInLinkRefusal(),
   launchObstacle: signInLinkObstacle,
@@ -322,14 +334,14 @@ export const codexConnector: Connector = {
     if (tier) env.COTAL_CODEX_SERVICE_TIER = tier;
     // Opaque connector options → codex `-c key=value` config overrides on the app-server child,
     // RAW passthrough (the spawn capability is the trust boundary, not the key set — see
-    // connectorLaunchOptions). The key-shape guard admits top-level config keys only (no dotted
-    // paths). The host appends its autonomy defaults (approval_policy, sandbox_mode) and the
+    // connectorLaunchOptions). Only the Windows sandbox selector may use a dotted key.
+    // The host appends its autonomy defaults (approval_policy, sandbox_mode) and the
     // model and effort selectors ONLY for keys the operator didn't set, so an explicit --opt wins.
     // The service tier is the exception: the fast mode and an operator service_tier both choose
     // it, and either winning would run a tier the other asked against, so the mix is refused.
     const overrides: Record<string, unknown> = {};
     let hasOverrides = false;
-    for (const [k, v] of connectorLaunchOptions("codex", opts.launchOptions)) {
+    for (const [k, v] of codexLaunchOptions(opts.launchOptions)) {
       // A `-c` value is TOML text. Scalars render faithfully (`String(v)`); an object/array from
       // a persona's launchOptions mapping would render "[object Object]" — a silently garbled
       // override — so non-scalars are refused (write the TOML inline-table text yourself if you

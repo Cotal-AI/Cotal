@@ -211,6 +211,7 @@
     "smoke:pi-once": "tsx extensions/pi/smoke/once-handoff.smoke.ts",
     "smoke:codex-args": "tsx extensions/connector-codex/smoke/codex-args.smoke.ts",
     "smoke:codex-linux-sandbox": "tsx extensions/connector-codex/smoke/linux-sandbox.smoke.ts",
+    "smoke:codex-windows-sandbox": "tsx extensions/connector-codex/smoke/windows-sandbox.smoke.ts",
     "smoke:codex-event-plane-port": "tsx extensions/connector-codex/smoke/event-plane-port.smoke.ts",
     "smoke:windows-npm-programs": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/windows-npm-programs.smoke.ts",
     "smoke:codex-model-catalog": "tsx extensions/connector-codex/smoke/model-catalog.smoke.ts",
