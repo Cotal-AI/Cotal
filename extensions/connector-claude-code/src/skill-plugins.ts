@@ -4,7 +4,7 @@
  * of plugins is given at launch, and a package chosen later is one more plugin in it.
  */
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { linkSkills, SkillsBusy } from "@cotal-ai/connector-core";
 import { rejectionText, type LaunchSkills } from "@cotal-ai/core";
 import type { SkillView, SkillViewEntry } from "@cotal-ai/core/agent-selection";
@@ -37,20 +37,22 @@ export function skillPluginArgs(skills: LaunchSkills | undefined): string[] {
   if (skills?.dir === undefined) return [];
   const { root, commit } = stagePlugins(skills.dir, skills.view);
   commit();
-  const { skills: chosen } = skills.view;
+  const { skills: chosen, store } = skills.view;
   // Claude Code allows a file behind a link only when both the path it was asked for and the file itself
   // have a rule. The second one names the chosen skill's own folder, so the rest of the store stays closed.
-  const rules = chosen.length ? readRules([root, ...chosen.map((skill) => realpathSync(skill.path))]) : [];
+  const inStore = (folder: string) => folder.startsWith(realpathSync(store) + sep);
+  const rules = chosen.length ? readRules([root, ...chosen.map((skill) => realpathSync(skill.path)).filter(inStore)]) : [];
   return ["--plugin-dir", root, ...rules.flatMap((rule) => ["--allowedTools", rule])];
 }
 
 /** One rule per folder that lets Claude Code read its files without asking. A rule is a gitignore pattern
- *  with an absolute path behind `//`, and `C:\Users` is written `//c/Users`. A name with `*`, `?` or a
- *  backslash of its own can't be written as itself, so such a folder gets no rule. */
+ *  with an absolute path behind `//`, and `C:\Users` is written `//c/Users`. A path with `*`, `?` or a
+ *  backslash of its own can't be written as itself, and Claude Code reads what follows a `)` and a space
+ *  or a comma as another rule, so a folder with such a sign, a parenthesis or a line break gets none. */
 export function readRules(folders: readonly string[], platform: NodeJS.Platform = process.platform): string[] {
   return folders
     .map((folder) => platform === "win32" ? folder.replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`).replaceAll("\\", "/") : folder)
-    .filter((path) => !/[*?\\]/.test(path))
+    .filter((path) => !/[*?\\(),\r\n]/.test(path))
     .map((path) => `Read(/${path.replace(/[[\]]/g, "\\$&")}/**)`);
 }
 

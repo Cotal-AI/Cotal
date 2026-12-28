@@ -684,7 +684,9 @@ a name with a skill you switched off. See [Skill stacks](agent-files.mdx#skill-s
 An agent can read every file of its chosen skills without asking, in every permission mode. Cotal adds a
 read rule for each skill's own folder when the agent starts. For a skill you add or change while the
 agent runs, the rule comes with its next start. Until then the skill itself works, and its other files
-follow the agent's permission mode. Your own `deny` and `ask` rules still apply.
+follow the agent's permission mode. The same is true when the path of your home folder holds a
+parenthesis, a comma, `*` or `?`, because such a path has no safe form in a rule. Your own `deny` and
+`ask` rules still apply.
 
 ## Good to know
 

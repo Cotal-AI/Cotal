@@ -19,12 +19,12 @@
  *
  * Run: pnpm smoke:claude-launch-env
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
-import { readRules } from "../src/skill-plugins.js";
+import { readRules, skillPluginArgs } from "../src/skill-plugins.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -312,10 +312,20 @@ if (process.platform !== "win32") {
 // The rule that lets Claude Code read a chosen skill's folder names that folder and no other.
 {
   const said = (folder: string, platform: NodeJS.Platform = "linux") => readRules([folder], platform);
-  check("a folder is named by its absolute path, spaces and parentheses included", said("/home/a b/Finance (2024)")[0] === "Read(//home/a b/Finance (2024)/**)", said("/home/a b/Finance (2024)"));
+  check("a folder is named by its absolute path, spaces included", said("/home/a b/Finance 2024")[0] === "Read(//home/a b/Finance 2024/**)", said("/home/a b/Finance 2024"));
   check("a bracket in a folder's name is a bracket and not a pattern", said("/home/x[1]")[0] === "Read(//home/x\\[1\\]/**)", said("/home/x[1]"));
   check("a folder whose name can only be written as a pattern gets no rule", ["/home/a*", "/home/a?", "/home/a\\b"].every((folder) => said(folder).length === 0));
-  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\alice\\.cotal", "win32")[0] === "Read(//c/Users/alice/.cotal/**)", said("C:\\Users\\alice\\.cotal", "win32"));
+  // Claude Code 2.1.358 ran a command without asking with the rule `Read(//…/x) Bash Read(y/**)`.
+  check("a folder whose name could end its rule and begin another gets none", ["/home/x) Bash Read(y", "/home/x),Bash,Read(y", "/home/x (1)", "/home/a, b", "/home/a\nb"].every((folder) => said(folder).length === 0));
+  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\Alice Smith\\.cotal", "win32")[0] === "Read(//c/Users/Alice Smith/.cotal/**)", said("C:\\Users\\Alice Smith\\.cotal", "win32"));
+
+  const base = mkdtempSync(join(managedRoot, "skills-"));
+  const [store, dir, elsewhere] = ["store", "seat", "elsewhere"].map((name) => join(base, name)) as [string, string, string];
+  for (const folder of [join(store, "inside"), dir, elsewhere]) mkdirSync(folder, { recursive: true });
+  symlinkSync(elsewhere, join(store, "leaves"), "junction");
+  const skills = ["inside", "leaves"].map((name) => ({ package: "probe", version: "1.0.0", name, path: join(store, name) }));
+  const args = skillPluginArgs({ dir, view: { store, skills } } as never).filter((arg) => arg.startsWith("Read("));
+  check("a skill folder that leads out of the store gets no rule", JSON.stringify(args) === JSON.stringify(readRules([join(dir, "plugins"), realpathSync(join(store, "inside"))])), args);
 }
 
 // A step after the mint that throws (here the carried transcript is gone when it is placed) leaves
