@@ -1216,6 +1216,9 @@ export class SeatStart {
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
       }
       const controlPath = this.retainControlRecord(name, lifecycleUid, spec?.control, provisioned);
+      // Keep only this known non-secret selector. Other imperative options remain opaque.
+      const structuredClaude = connector.name === "claude" && opts.launchOptions?.["seat-mode"] === "structured";
+      const unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
       const starting: Omit<ManagedAgent, "handle"> = {
         name,
         role,
@@ -1271,10 +1274,8 @@ export class SeatStart {
           forkSource: opts.resume === undefined ? undefined : spec?.resumeRecordSource ?? opts.resume,
           ...(opts.resume !== undefined && spec?.resumeRecordPath ? { resumeRecordPath: spec.resumeRecordPath } : {}),
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
-          unresolvedLaunchOptionKeys:
-            opts.launchOptions && Object.keys(opts.launchOptions).length
-              ? Object.keys(opts.launchOptions).sort()
-              : undefined,
+          ...(structuredClaude ? { seatMode: "structured" as const } : {}),
+          unresolvedLaunchOptionKeys: unresolvedLaunchOptionKeys.length ? unresolvedLaunchOptionKeys : undefined,
         },
         // A delegated agent is never restarted (SPEC 13.16), and a once seat never runs its task
         // twice, so neither slot arms recovery.

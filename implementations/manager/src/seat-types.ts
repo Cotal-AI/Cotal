@@ -178,6 +178,9 @@ export interface ManagedLaunch {
   /** The connector's {@link LaunchSpec.resumeRecordPath} for this seat's fork. */
   resumeRecordPath?: string;
   sessionId?: string;
+  /** The explicit, non-secret structured Claude seat selector. */
+  seatMode?: "structured";
+  /** Other imperative option values are opaque and may be secrets. */
   unresolvedLaunchOptionKeys?: string[];
 }
 
