@@ -23,7 +23,7 @@ const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL
 const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor,
   ARTIFACTS_ENDPOINT, mintConnectionEvictorCreds, mintMembershipObserverCreds, sessionTransferActor } = core;
 const { connect } = await import("@nats-io/transport-node");
-const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject, loadActorLedger, loadAuthServiceInfo, ledgerRowFilename, managedActorLedgerDir, VERIFY_ENROLLMENT_PATH } = auth as any;
+const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject, loadActorLedger, ledgerRowFilename, managedActorLedgerDir, VERIFY_ENROLLMENT_PATH } = auth as any;
 const { DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey } = await import("@cotal-ai/workspace");
 const { startDeliveryService } = await import("../../delivery/dist/index.js");
 const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
@@ -152,7 +152,7 @@ try {
   // Set: the next enrollment goes to the door that a host platform asks before it writes the grant itself, and no further.
   let platform: ((answer: { status: number; body: any }) => void) | undefined;
   const askDoor = async (request: any) => {
-    const { url, cap } = loadAuthServiceInfo(a.stateDir);
+    const { url, cap } = service!;
     const response = await fetch(`${url}${VERIFY_ENROLLMENT_PATH}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${cap}` }, body: JSON.stringify({ owner, request }) });
     return { status: response.status, body: await response.json() as any };
   };
