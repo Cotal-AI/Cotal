@@ -139,7 +139,7 @@ import {
 export {
   isFromSubjectSender,
 } from "./endpoint-messages.js";
-export type { MulticastOptions } from "./endpoint-messaging.js";
+export { OfflineAddressChanged, type MulticastOptions } from "./endpoint-messaging.js";
 export type { PluginChannelPosition } from "./endpoint-channel-positions.js";
 
 export class CotalEndpoint extends EventEmitter {

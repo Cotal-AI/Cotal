@@ -584,6 +584,10 @@ try {
   }
   }
   }
+} catch (error) {
+  // The cleanup below can fail too, and then only its own error would be seen.
+  console.error(error);
+  throw error;
 } finally {
   await old.close();
   if (replacement) await killAndAwaitExit(replacement, "SIGTERM");

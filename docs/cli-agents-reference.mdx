@@ -49,9 +49,9 @@ has a choice of its own there.
 
 | Choice | Who can start such an agent |
 | --- | --- |
-| **Not decided** | An agent or a workflow run of this computer. A start by a person, or by anyone Cotal can't place, is refused with the command that allows it. This is how every computer begins. |
+| **Not decided** | An agent or a workflow run that Cotal started on this computer. A start by you, by anyone else, or by an agent Cotal can't check is refused with the command that allows it. This is how every computer begins. |
 | **Allowed** | Everyone who may start agents on this computer. That includes people in your spaces who have that right, their agents, workflow runs and schedules. |
-| **Never** | Nobody. |
+| **Never** | Nobody. A start that is under way and not yet through its last check is refused too. |
 
 `allow` shows the whole text and needs a yes that you type in a terminal on this computer. There is no
 flag for that yes, and an agent can't give it. In the app, **Review and allow** shows the same text, and

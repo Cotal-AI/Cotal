@@ -69,7 +69,7 @@ const freshRoot = (label: string) => {
   assert.ok(names(holder).has("cotal_artifact_fetch"), "listed with the artifacts capability");
   const reader: AgentConfig = { ...base, capabilities: ["artifacts-read"] };
   assert.ok(names(reader).has("cotal_artifact_fetch"), "listed with artifacts-read");
-  assert.ok(!names(reader).has("cotal_artifact_send"), "artifacts-read lists no tool that sends");
+  assert.ok(!names(reader).has("cotal_artifact_send") && !names(reader).has("cotal_artifact_unshare"), "artifacts-read lists no tool that sends or ends a share");
   assert.ok(!names(base).has("cotal_artifact_fetch"), "not listed without the artifacts capability");
   assert.ok(!names({ ...base, creds: undefined }).has("cotal_artifact_fetch"), "not listed in open mode either: open mode serves no artifacts endpoint");
 }

@@ -38,5 +38,6 @@ export async function readChatEntryForConfirm(jsm: JetStreamManager, space: stri
   let parts: unknown;
   try { parts = (JSON.parse(new TextDecoder().decode(m.data)) as { parts?: unknown }).parts; } catch { return undefined; }
   if (!Array.isArray(parts)) return undefined;
-  return { subject, artifactDigests: parts.filter(isArtifactPart).map((p) => p.digest) };
+  // A part with a `ref` names a share, not a file of this channel.
+  return { subject, artifactDigests: parts.filter(isArtifactPart).filter((p) => p.ref === undefined).map((p) => p.digest) };
 }
