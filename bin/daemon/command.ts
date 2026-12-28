@@ -656,6 +656,14 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
 
 const waitingNext = (home: string | undefined): string => `Run ${codeSpan(daemonCommandCopy("status", home))}; when every space answers, run ${codeSpan(daemonCommandCopy("repair", home))} again.`;
 
+/** What was found and what to run about it, which stands on lines of its own there. Such a line is a command to copy, so it is never
+ *  wrapped or respelled. */
+const foundRows = (rows: readonly (readonly [string, string])[]) => {
+  const commands = rows.flatMap(([, text]) => text.split("\n").slice(1));
+  return [{ kind: "fields" as const, rows: rows.map(([name, text]): [string, string] => [name, text.split("\n")[0]!]) },
+    ...(commands.length ? [{ kind: "lines" as const, lines: commands.map(text => ({ text, tone: "command" as const })) }] : [])];
+};
+
 /** `cotal daemon repair`: show what Repair would fix, or run that exact plan with --apply. */
 async function repairCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
@@ -665,7 +673,7 @@ async function repairCommand(args: ParsedArgs): Promise<void> {
   if (values.apply === undefined) {
     const plan = await planRepair(opts);
     writeResult(presentation, { command: "daemon repair", target: null, result: plan }, () => ({ sections: [
-      { title: "Repair", blocks: [{ kind: "fields", rows: plan.steps.map((step): [string, string] => [step.step, step.outcome === "fix" ? [step.found, step.change, ...(step.access ? [fileAccessChangeCopy(step.access)] : [])].join(" ") : step.found]) }] },
+      { title: "Repair", blocks: foundRows(plan.steps.map(step => [step.step, step.outcome === "fix" ? [step.found, step.change, ...(step.access ? [fileAccessChangeCopy(step.access)] : [])].join(" ") : step.found])) },
       ...(() => {
         const next = [
           ...(plan.steps.some(step => step.outcome === "fix") ? [`Run ${codeSpan(daemonCommandCopy("repair", home, [["--apply", plan.digest], ...(plan.steps.some(step => step.consent) ? ["--yes" as const] : [])]))} to fix this.`] : []),
@@ -679,7 +687,7 @@ async function repairCommand(args: ParsedArgs): Promise<void> {
   if (!/^[0-9a-f]{64}$/.test(values.apply)) throw new CommandFailure("refused", "USAGE_INVALID", "--apply needs the 64-character plan digest that `cotal daemon repair` printed");
   const result = await applyRepair({ ...opts, digest: values.apply, consent: values.yes === true ? [...REPAIR_CONSENTS] : [], throwOnFailure: true });
   writeResult(presentation, { command: "daemon repair", target: null, result }, () => ({ sections: [
-    { title: result.repaired ? "Repaired" : "Repaired in part", blocks: [{ kind: "fields", rows: result.steps.map((step): [string, string] => [step.step, step.changed ?? step.found]) }] },
+    { title: result.repaired ? "Repaired" : "Repaired in part", blocks: foundRows(result.steps.map(step => [step.step, step.changed ?? step.found])) },
     ...(result.waiting ? [{ title: "Next", blocks: [{ kind: "lines" as const, lines: [waitingNext(home)] }] }] : []),
   ] }));
 }

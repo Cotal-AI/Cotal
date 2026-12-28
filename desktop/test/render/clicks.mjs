@@ -64,7 +64,8 @@ async function pressOne(scene, name, position) {
     const calls = await page.evaluate(() => window.__calls);
     pressed++;
     for (const op of calls.filter(op => op in ENDS_AGENTS)) { assert.match(answers ?? "", ENDS_AGENTS[op], `${op} is sent without its question`); answered++; }
-    if (calls.includes("repair-apply") && !answers) assert.equal(scene.native.replies["repair-plan"].steps.filter(step => step.outcome === "fix").length, 1, "several changes are sent without a question");
+    // A step with a digest of its own has a button of its own, and no other press sends it.
+    if (calls.includes("repair-apply") && !answers) assert.equal(scene.native.replies["repair-plan"].steps.filter(step => step.outcome === "fix" && !step.digest).length, 1, "several changes are sent without a question");
     if (!calls.length) return;
     held++;
     // What it asked for never answers. Everything else goes on.
