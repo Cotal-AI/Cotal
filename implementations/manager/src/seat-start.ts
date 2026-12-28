@@ -1472,9 +1472,8 @@ export class SeatStart {
   }
 
   /** The capabilities of a new agent once the file permission is settled. A persona that names none, or asks with
-   *  `fileAccess: starter`, gets its starter's file permission. A list it does name, `[]` included, otherwise stands as it is.
-   *  A manifest is its own authority, except for a permission that it took from the person who started the team, and the
-   *  starter of a workflow's helper is the run's. `files: false` takes the permission away. */
+   *  `fileAccess: starter`, gets its starter's (a workflow helper: the run's). A list it does name, `[]` included, otherwise stands.
+   *  A manifest is its own authority, except for a permission it took from who started the team. `files: false` takes it away. */
   private async withFilePermission(
     capabilities: string[] | undefined, def: AgentDef | undefined, opts: StartAgentOpts,
     run: Extract<Awaited<ReturnType<SeatStartLaunch["spawnRun"]>>, { admission: unknown }> | undefined,
