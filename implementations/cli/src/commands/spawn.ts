@@ -980,9 +980,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         ...(capabilities !== def.capabilities ? { capabilities } : {}),
         events: launchEvents,
       };
+      await connector.preflightLaunch?.(launch, launchCwd ?? process.cwd());
       spec = connector.buildLaunch(launch);
-      artifacts = spec.artifacts;
-      await connector.preflightLaunch?.(launch, launchCwd ?? process.cwd(), spec);
     } catch (error) {
       if (error instanceof CommandFailure) throw error;
       if (error instanceof EpEnvelopeError && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY))
@@ -992,6 +991,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     applyHandoffManagerInstance(spec, handoffManagerInstanceId);
     // A foreground launch has no Manager, so it never carries the consent, whatever this shell holds.
     spec.env = withoutMcpConsent({ ...spec.env, ...modelPolicyEnv(cotalConfig, role) });
+    artifacts = spec.artifacts;
     scrubEnrollmentEnv(spec.env);
 
     // What happens next belongs to the CONNECTOR: naming one harness's first-run gate for all of

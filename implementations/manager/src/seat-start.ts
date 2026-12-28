@@ -1,4 +1,4 @@
-import { buildExecutionLaunch, type ExecutionConnector } from "./execution-connector.js";
+import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -371,10 +371,11 @@ export class SeatStart {
       launch.fullAccess = await this.deps.fullAccess(connector,
         { ...launch, ...(start.carried && { carried: { transcript: start.carried.path, cwd: launch.cwd } }) }, { caller: start.caller, preflight: true });
     }
-    if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
-      await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
-        prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
-    }
+    const checked = { ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
+      prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined };
+    if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation)
+      await connector.buildLaunch({ ...checked, validateOnly: true });
+    if (!start.runtime.spawnDelegated) await connector.preflightLaunch?.(checked, launch.cwd);
     return reopenSession;
   }
 
@@ -758,7 +759,7 @@ export class SeatStart {
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
         ...hostFields,
       }, exact, resumeFromHandle, { caller: authenticatedCaller, runtime, carried });
-    } catch (error) { return { ok: false, error: rejectionText(error) }; }
+    } catch (error) { return error instanceof EpEnvelopeError ? controlReplyFromThrown(error, rejectionText(error)) : { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
     const unportable = runtime.spawnDelegated ? Object.keys(launchOptions ?? {}).filter((k) => typeof launchOptions![k] !== "string") : [];
     if (unportable.length)
@@ -1214,7 +1215,7 @@ export class SeatStart {
         }
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         buildingLaunch = true;
-        spec = await buildExecutionLaunch(connector, { ...launchOpts, cwd });
+        spec = await connector.buildLaunch(launchOpts);
         buildingLaunch = false;
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);

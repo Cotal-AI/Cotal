@@ -1,4 +1,4 @@
-import { discardLaunchArtifacts, registry, type Connector, type ConnectorSetupProvider, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
+import { registry, type Connector, type ConnectorSetupProvider, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { connectorInstallHint, manifestExtensionNames, materializeFromManifest } from "@cotal-ai/workspace";
 
 type ExecutionHooks = "buildLaunch" | "needsFullAccess" | "launchUnavailable" | "seatModes" | "eventChannel" | "waitsForOperator";
@@ -13,15 +13,10 @@ type AwaitableHooks<T> = {
  * owns admission and waits for each result before it publishes dependent state. */
 export type ExecutionConnector = Omit<Connector, ExecutionHooks> & AwaitableHooks<Pick<Connector, ExecutionHooks>>;
 
+/** The launch of an agent that comes back. A new agent is checked before its start is accepted (`SeatStart.prepareResume`). */
 export async function buildExecutionLaunch(connector: ExecutionConnector, opts: LaunchOpts & { cwd: string }): Promise<LaunchSpec> {
-  const spec = await connector.buildLaunch(opts);
-  try {
-    await connector.preflightLaunch?.(opts, opts.cwd, spec);
-    return spec;
-  } catch (error) {
-    discardLaunchArtifacts(spec.artifacts);
-    throw error;
-  }
+  await connector.preflightLaunch?.(opts, opts.cwd);
+  return connector.buildLaunch(opts);
 }
 
 export interface ConnectorExecution {

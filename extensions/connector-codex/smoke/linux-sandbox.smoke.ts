@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { discardLaunchArtifacts, EP_LAUNCH_DEPENDENCY, EpEnvelopeError, type LaunchOpts } from "@cotal-ai/core";
+import { EP_LAUNCH_DEPENDENCY, EpEnvelopeError, type LaunchOpts } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { codexConnector } from "../src/extension.js";
 
@@ -10,24 +10,21 @@ if (process.platform !== "linux") skipSuite("Codex Linux sandbox preflight runs 
 
 const root = mkdtempSync(join(tmpdir(), "codex-sandbox-smoke-"));
 const bin = join(root, "codex");
-const called = join(root, "called");
+const called = join(root, "called"), homes = join(root, "homes");
 const opts = { space: "s", name: "seat", workspaceRoot: root, cwd: root, resolvedBinaries: { codex: bin }, events: false };
 const before = process.env.COTAL_CODEX_BIN;
 delete process.env.COTAL_CODEX_BIN;
 
 try {
-  const check = async (extra: Partial<LaunchOpts> = {}) => {
-    const launch = { ...opts, ...extra };
-    const spec = codexConnector.buildLaunch(launch);
-    try { await codexConnector.preflightLaunch?.(launch, root, spec); }
-    finally { discardLaunchArtifacts(spec.artifacts); }
-  };
+  const check = async (extra: Partial<LaunchOpts> = {}) => codexConnector.preflightLaunch!({ ...opts, ...extra }, root);
   const command = (body: string) => writeFileSync(bin,
-    `#!/bin/sh\n[ "$PWD" = '${root}' ] && [ -d "$CODEX_HOME" ] && [ "$1" = sandbox ] || exit 99\nwhile [ "$1" != -- ] && [ "$#" -gt 0 ]; do shift; done\n[ "$2" = /usr/bin/true ] || exit 99\nprintf ran > '${called}'\n${body}\n`,
+    `#!/bin/sh\n[ "$PWD" = '${root}' ] && [ -d "$CODEX_HOME" ] && [ "$1" = sandbox ] || exit 99\nwhile [ "$1" != -- ] && [ "$#" -gt 0 ]; do shift; done\n[ "$2" = /usr/bin/true ] || exit 99\nprintf ran > '${called}'\nprintf '%s' "$CODEX_HOME" > '${homes}'\n${body}\n`,
     { mode: 0o700 });
   command("exit 0");
   await check();
   assert.equal(readFileSync(called, "utf8"), "ran", "the launch must run the selected Codex sandbox");
+  const nothingLeft = () => { assert.equal(existsSync(readFileSync(homes, "utf8")), false, "the home of the question is gone"); assert.equal(existsSync(join(root, ".cotal")), false, "nothing is written for the agent"); };
+  nothingLeft();
 
   for (const body of ["echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1", "echo 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2; exit 1",
     "for part in 'bwrap: setting up uid map' ': ' 'Permission denied'; do printf '%s' \"$part\" >&2; /bin/sleep 0.2; done; exit 1"]) {
@@ -35,7 +32,10 @@ try {
     await assert.rejects(check, (error: unknown) => error instanceof EpEnvelopeError && error.code === "unavailable"
       && error.outcome === "not-executed" && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY) === true
       && /user namespaces.*bubblewrap.*bwrap-userns-restrict/.test(error.message), body);
+    nothingLeft();
   }
+  // Someone's yes to Full access changes nothing about the sandbox Codex runs in.
+  await assert.rejects(() => check({ fullAccess: true }), /user namespaces/);
 
   rmSync(called);
   command("echo 'unrelated error' >&2; exit 17");
@@ -55,7 +55,7 @@ try {
   assert.ok(performance.now() - from >= 9_500 && performance.now() - from < 15_000, "a silent sandbox times out and lets launch continue");
   rmSync(bin);
   await check();
-  console.log("COTAL_SMOKE_SENTINEL cells=9 passed=9 failed=0");
+  console.log("COTAL_SMOKE_SENTINEL cells=11 passed=11 failed=0");
 } finally {
   if (before !== undefined) process.env.COTAL_CODEX_BIN = before;
   rmSync(root, { recursive: true, force: true });
