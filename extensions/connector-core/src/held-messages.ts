@@ -29,7 +29,7 @@ export interface Showable {
  * ends its sender's chance to cancel (SPEC §8.1): when it throws, or when `closed` says after it that no prompt goes
  * out, nothing is taken, and in the second case the answer is `undefined`. A message whose turn failed during the read
  * waits for the next prompt, since nobody looked for it. When nothing else can be shown no prompt would follow, so
- * then it looks again.
+ * then it looks again, unless it is `closed` by now.
  */
 export async function takeShowable(agent: Pick<MeshAgent, "inboxPreview" | "takeChosen">, look: {
   wanted?(item: InboxItem): boolean;
@@ -53,11 +53,12 @@ export async function takeShowable(agent: Pick<MeshAgent, "inboxPreview" | "take
       return chosen;
     });
     const items = taken.filter(showable);
-    // One that was offered and is not among the items waits for its take, and the inbox announces it again.
+    // One that was offered and did not come out is left to its take or to its next delivery.
     const missed = (item: InboxItem): boolean => wanted(item) && !(offered.has(item.recvKey) && showable(item));
     if (items.length > 0 || !agent.inboxPreview("automatic").some(missed)) {
       return { items, held: new Set(items.map((item) => item.recvKey).filter((key) => read.has(key))) };
     }
+    if (look.closed()) return undefined;
   }
 }
 

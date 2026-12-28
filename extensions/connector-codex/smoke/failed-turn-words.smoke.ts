@@ -225,6 +225,13 @@ const holds = (text: string | undefined, id: string): boolean => text?.includes(
   const agent = { inboxPreview: () => [refused], takeChosen: async (_: unknown, choose: (preview: InboxItem[]) => readonly InboxItem[]) => { choose([refused]); return []; } };
   const shown = await takeShowable(agent, { given: () => true, read: async () => new Set(["request"]), closed: () => false });
   check("a message whose take was refused is not named among those the thread holds", shown?.items.length === 0 && shown.held.size === 0, shown);
+
+  // While the take is refused, one of a failed turn comes back and the person starts a turn.
+  const back = { id: "second", recvKey: "second" } as InboxItem;
+  let waiting = [refused], closed = false, reads = 0;
+  const busy = { inboxPreview: () => waiting, takeChosen: async (_: unknown, choose: (preview: InboxItem[]) => readonly InboxItem[]) => { choose(waiting); waiting = [back]; closed = true; return []; } };
+  const none = await takeShowable(busy, { given: (item) => item === back, read: async () => { reads++; return new Set<string>(); }, closed: () => closed });
+  check("nothing is looked for again once no prompt goes out", none === undefined && reads === 0, { none, reads });
 }
 for (const cycle of [["20"], ["20", "40"]]) {
   const s = seat();
