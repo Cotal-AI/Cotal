@@ -33,21 +33,32 @@ type Context = {
 export async function checkTeamFilePermission({ cotal, check, home, root, space, grantScope, readGrant, broker }: Omit<Context, "grantFull"> & { broker: string }): Promise<void> {
   const file = join(root, "files-team.yaml"), names = ["files_team_default", "files_team_none"];
   writeFileSync(file, `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nagent: claude\nbroker: ${broker}\nchannels:\n  general: { description: Open coordination. }\nagents:\n  ${names[0]}: { instructions: Witness. }\n  ${names[1]}: { instructions: Witness., capabilities: [] }\n`);
-  for (const [held, files] of [["artifacts", "artifacts"], ["artifacts-read", "artifacts-read"], ["role:default", ""]] as const) {
+  const seen = async (name: string): Promise<string> => {
+    const path = join(home, `${name}.channels.json`);
+    for (const end = Date.now() + 90_000; !existsSync(path) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 200));
+    const session = existsSync(path) ? ((JSON.parse(readFileSync(path, "utf8")) as AgentDef).capabilities ?? []).join() : "no session", row = readGrant(name)?.scope.join();
+    return session === row ? session : `session ${session}, grant ${row}`;
+  };
+  for (const [held, files] of [["role:default", ""], ["artifacts-read", "artifacts-read"], ["artifacts", "artifacts"]] as const) {
     await grantScope(`spawn,run,${held}`);
     const down = await cotal(["down", "--yes"]);
     for (const name of names) rmSync(join(home, `${name}.channels.json`), { force: true });
     const up = await cotal(["up", "-f", file]);
-    const seen = async (name: string): Promise<string> => {
-      const path = join(home, `${name}.channels.json`);
-      for (const end = Date.now() + 90_000; !existsSync(path) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 200));
-      const session = existsSync(path) ? ((JSON.parse(readFileSync(path, "utf8")) as AgentDef).capabilities ?? []).join() : "no session", row = readGrant(name)?.scope.join();
-      return session === row ? session : `session ${session}, grant ${row}`;
-    };
     const got = { default: await seen(names[0]!), none: await seen(names[1]!) };
     check(`the agents of a team file start with what the member holds, here ${files || "nothing"}, and one with an empty list without it`,
       up.status === 0 && got.default === files && got.none === "", { got, down: down.status, up: up.out });
   }
+  // The Manager started again takes the team from its launch file, and asks the grant that the permission came from.
+  const again = async () => {
+    rmSync(join(home, `${names[0]}.channels.json`), { force: true });
+    const run = await cotal(["manager", "restart", "--with-agents", "--yes"]);
+    return { status: run.status, holds: run.status === 0 ? await seen(names[0]!) : "not restarted", out: run.out };
+  };
+  const kept = await again();
+  check("control: a restarted Manager gives a team's agent the same file permission while the member's grant is the same one", kept.status === 0 && kept.holds === "artifacts", kept);
+  await grantScope("spawn,run,role:default");
+  const lost = await again();
+  check("after the member lost the permission, a restarted Manager starts the team's agent without it", lost.status === 0 && lost.holds === "", lost);
 }
 
 export async function checkDefaultPersonaLaunches({ cotal, check, home, root, space, grantFull, grantScope, readGrant }: Context): Promise<void> {

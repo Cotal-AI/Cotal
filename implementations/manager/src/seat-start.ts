@@ -115,6 +115,7 @@ export interface SeatStartLaunch {
   managedStaticInstanceReads: (...args: Parameters<SeatLaunch["managedStaticInstanceReads"]>) => ReturnType<SeatLaunch["managedStaticInstanceReads"]>;
   defaultCapabilities: (...args: Parameters<SeatLaunch["defaultCapabilities"]>) => ReturnType<SeatLaunch["defaultCapabilities"]>;
   runFileCapability: (...args: Parameters<SeatLaunch["runFileCapability"]>) => ReturnType<SeatLaunch["runFileCapability"]>;
+  teamCapabilities: (...args: Parameters<SeatLaunch["teamCapabilities"]>) => ReturnType<SeatLaunch["teamCapabilities"]>;
 }
 
 /** The agent-start path: admission, grant, launch, readiness and the rollback of a failed start. */
@@ -1466,7 +1467,8 @@ export class SeatStart {
 
   /** The capabilities of a new agent once the file permission is settled. A persona that names none, or asks with
    *  `fileAccess: starter`, gets its starter's file permission. A list it does name, `[]` included, otherwise stands as it is.
-   *  A manifest is its own authority, and the starter of a workflow's helper is the run's. `files: false` takes the permission away. */
+   *  A manifest is its own authority, except for a permission that it took from the person who started the team, and the
+   *  starter of a workflow's helper is the run's. `files: false` takes the permission away. */
   private async withFilePermission(
     capabilities: string[] | undefined, def: AgentDef | undefined, opts: StartAgentOpts,
     run: Extract<Awaited<ReturnType<SeatStartLaunch["spawnRun"]>>, { admission: unknown }> | undefined,
@@ -1474,7 +1476,12 @@ export class SeatStart {
   ): Promise<string[] | undefined> {
     // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
     if (opts.files === false) return (capabilities ?? []).filter((c) => !mayFetchArtifacts([c]));
-    if (def === undefined || opts.resolved || !takesStarterFiles(def)) return capabilities;
+    if (opts.resolved) {
+      const team = await this.launch.teamCapabilities(opts.resolved, opts.owner);
+      if (team.lost !== undefined) console.error(`! ${opts.resolved.name}: ${team.lost}`);
+      return team.capabilities;
+    }
+    if (def === undefined || !takesStarterFiles(def)) return capabilities;
     const [asked, bound, , channelMode] = starter;
     const files = run === undefined ? await this.launch.defaultCapabilities(...starter)
       : [await this.launch.runFileCapability(run.admission, bound, channelMode, asked)].filter((token) => token !== undefined);
