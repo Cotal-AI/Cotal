@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import { removeSeatStore } from "@cotal-ai/core/seat-store";
 import type { SkillPackage } from "@cotal-ai/core/skill-package";
+import { readLocalRecordSource } from "../src/local-record-source.js";
 import { changeSeatSkills, localSkillAgents, operatingModelChange, prepareSeatSkills, previewSeatSkills, readSeatSelection, seatSkillsDir } from "../src/seat-skills.js";
 import { addPackage, pinPackage, skillStoreDir, storedPackageDir } from "../src/skill-library.js";
 import { fixture, model as exampleModel, modelFiles } from "../../core/smoke/skill-fixture.js";
@@ -54,6 +57,20 @@ try {
   assert.deepEqual(snapshot(live.dir!), before);
   assert.deepEqual(prepareSeatSkills(a).view, preview.view);
   assert.equal(readSeatSelection(live.dir!)?.revision, result.stored.selection.revision);
+  // A record that another process replaces again and again is always read, though a single read of it is refused at times.
+  const record = join(live.dir!, "selection.json"), replacing = spawn(process.execPath, ["-e", `
+    const { readFileSync, renameSync, writeFileSync } = require("node:fs"), path = process.argv[1], bytes = readFileSync(path);
+    process.stdout.write("ready");
+    setInterval(() => { writeFileSync(path + ".next", bytes, { mode: 0o600 }); renameSync(path + ".next", path); }, 0);`, record], { stdio: ["ignore", "pipe", "inherit"] });
+  let refused = 0;
+  try {
+    await once(replacing.stdout, "data");
+    for (const end = Date.now() + 30_000; refused < 50 && Date.now() < end;) {
+      try { readLocalRecordSource(record, 1024 * 1024, true); } catch (error) { assert.match(String(error), /changed while it was read/); refused++; }
+      assert.equal(readSeatSelection(live.dir!)?.revision, result.stored.selection.revision);
+    }
+  } finally { replacing.kill(); await once(replacing, "exit"); rmSync(`${record}.next`, { force: true }); }
+  assert(refused >= 50, `control: a single read was refused ${refused} times`);
   // A connector learns before any file is written that the agent also has standing guidance.
   const limited = seat("limited"), plain = prepareSeatSkills(limited);
   assert.deepEqual([previewSeatSkills(limited.agent, limited.choice).guided, plain.guided], [false, false]);
@@ -82,5 +99,5 @@ try {
   removeSeatStore(root, a.lifecycleUid);
   assert(!existsSync(live.dir!));
   assert.deepEqual(snapshot(sibling.dir!), untouched);
-  console.log("seat skills smoke: read-only preview, isolated changes, retirement and corrupt list refusal passed");
+  console.log("seat skills smoke: read-only preview, isolated changes, a record replaced under its reader, retirement and corrupt list refusal passed");
 } finally { rmSync(root, { force: true, recursive: true }); }
