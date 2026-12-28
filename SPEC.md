@@ -9639,10 +9639,13 @@ When a person starts an agent with such a persona directly or in a team file, th
 the person's own current grant names; `admin` names neither. Where the launcher cannot read that grant, it adds none. A team file that
 rejects its personas' permissions counts only the list a persona names, which can switch the default off and
 grants nothing. For a workflow run's spawn with such a persona it adds the token that the run's admission
-(§14.8) names, or on a static mesh the one whose rows the admission's ceiling carries, and that on a user-auth
-mesh the starter's current grant names as well; where it cannot read a person's grant, it adds none. Only the host can read the grant of an agent that started a run on a hosted space,
-so the manager asks it for the admission's token. When the host refuses that token, the run asks again with less
-in `callerCapabilities`, as a direct caller may. Any other list stands unchanged, and an empty one always does.
+(§14.8) names, and that on a user-auth mesh the starter's current grant names as well; where it cannot read a
+person's grant, it adds none. On a static mesh it adds the token whose rows the admission's ceiling carries, and
+`artifacts` for a run that the operator's own credential started, although its ceiling carries no such rows. On a
+hosted space the manager reads only the grant of the person's command-line login. Only the host can read the
+grant of any other starter, an agent or another login of the person, so the manager asks it for the admission's
+token. The host does not narrow a starter whose current grant holds `admin`. When the host refuses that token,
+the run asks again with less in `callerCapabilities`, as a direct caller may. Any other list stands unchanged, and an empty one always does.
 No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
 Neither token decides which files its holder can open: the server checks each fetch against what the
