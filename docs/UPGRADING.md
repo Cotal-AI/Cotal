@@ -68,6 +68,14 @@ client can verify the listing generation's resolve permission from its own crede
 `cotal_invoke` still requires a supported instance that answers a pinned `describe`.
 Explicit instance routes and reserved endpoints keep their direct discovery paths.
 
+## Switching service request admission on or off
+
+When a host enables service request admission, an existing connection keeps its listing and its
+recorded permissions until the caller obtains a new generation. When the host switches it off or
+returns to stock that predates it, a same-name reconnect can lose its listing or be refused if a
+listing is required; the managed endpoint rebuilds with a fresh connection name after a terminal
+close, while a client that keeps reusing the old name should open a fresh connection.
+
 ## Terminal sessions verified against the manager's signing key
 
 On a user-auth space, `cotal attach` opens a session by presenting a grant the serving manager

@@ -170,6 +170,18 @@ function addAgentListingRows(space: string, opts: MintOpts, caller: EpCaller, pu
   }
 }
 
+function addExplicitAgentCallerRows(space: string, opts: MintOpts, caller: EpCaller, caps: EpCapability[], pub: string[], sub: string[]): void {
+  if (opts.lifecycleUid !== undefined && assertLifecycleToken(opts.lifecycleUid) !== caller.uid)
+    throw new Error(`permissionsFor: opts.lifecycleUid "${opts.lifecycleUid}" disagrees with the principal's lifecycleUid "${caller.uid}" - one credential names ONE incarnation on the caller rail (SPEC 13.1/13.2)`);
+  const rows = epCallerGrantRows(space, caps, caller);
+  pub.push(...rows.pub);
+  for (const subject of rows.sub) if (!sub.includes(subject)) sub.push(subject);
+  if (opts.listing && opts.listingEndpointCalls === true) {
+    const listingCaller = { ...caller, generation: assertGeneration(opts.listing.generation) };
+    for (const cap of caps) pub.push(...epRequestGrantRows(space, cap, listingCaller));
+  }
+}
+
 /** The roles whose task queue an agent credential binds: its own role, and the role of each
  *  `role:<r>` token in its capabilities, which lets it hand that role on (SPEC 13.15). */
 export function taskRoles(role: string | undefined, capabilities: readonly string[] | undefined): string[] {
@@ -313,6 +325,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     throw new Error(`permissionsFor: a listing generation does not ride the "${profile}" view (SPEC 13.15)`);
   if (opts.listing && opts.issued)
     throw new Error("permissionsFor: an issued credential lists under its own generation; a listing generation beside it is refused (SPEC 13.15)");
+  if (opts.listingEndpointCalls && (profile !== "agent" || !opts.listing || !opts.ledgerKind))
+    throw new Error("permissionsFor: listing endpoint calls require a ledger-backed agent with a listing generation");
   checkSeeSwap(profile, opts, seeActivation);
   if (opts.displayLabels && (profile !== "agent" || !opts.listing || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
     throw new Error("permissionsFor: display labels require a ledger-backed user callout mint with tags and a listing generation");
@@ -727,13 +741,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   const principalRoute = principalRouteRows(space, pr, opts, uid);
   pubAllow.push(...principalRoute.pub);
   epSub.push(...principalRoute.sub);
-  if (opts.endpointCapabilities?.length) {
-    if (opts.lifecycleUid !== undefined && assertLifecycleToken(opts.lifecycleUid) !== uid)
-      throw new Error(`permissionsFor: opts.lifecycleUid "${opts.lifecycleUid}" disagrees with the principal's lifecycleUid "${uid}" - one credential names ONE incarnation on the caller rail (SPEC 13.1/13.2)`);
-    const rows = epCallerGrantRows(space, routedCaps(opts.endpointCapabilities), epCaller);
-    pubAllow.push(...rows.pub);
-    for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
-  }
+  if (opts.endpointCapabilities?.length) addExplicitAgentCallerRows(space, opts, epCaller, routedCaps(opts.endpointCapabilities), pubAllow, epSub);
   // Explicit create-deny (defense-in-depth over default-deny) on the two streams whose
   // create-time filter_subject is the attack surface — DM (private content) and TASK
   // (cross-role work-stealing). Covers the bare ephemeral form (no trailing token), the
