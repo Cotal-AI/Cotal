@@ -1,4 +1,5 @@
 import { lookup } from "node:dns/promises";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
@@ -6,7 +7,7 @@ import { join } from "node:path";
 import { runningTimer } from "@cotal-ai/core";
 import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, timeUpdatePart, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
-import { archiveDigests, releaseArchiveMetadata } from "../lib/release-archive.js";
+import { archiveDigests, archiveMatchesIntegrity, releaseArchiveMetadata } from "../lib/release-archive.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { leaveOutUnusedPrograms } from "../lib/unused-programs.js";
 import { readStamp } from "../seed/authority.js";
@@ -231,16 +232,25 @@ export async function checkInstalledClosure(version: string, releasePackages: Re
         return result.status === 0 && !result.stopped;
       };
       const checked = await withArchiveInterrupt(cancel, async () => {
+        // npm defaults engine-strict to false. Let the full install enforce strict Node and npm ranges.
+        const config = await run(["config", "get", "engine-strict", "--prefix", staging, "--cache", join(staging, ".npm-cache"), "--logs-max=0", "--update-notifier=false"], specs);
+        if (!completed(config) || config.stdout.trim() !== "false") return false;
         const resolved = await run(args.map(arg => arg === "--package-lock=false" ? "--package-lock-only" : arg), specs);
         if (!completed(resolved)) return false;
         const archives = connectorLockArchives(staging, names, version);
         if (!archives) return false;
         const groups = Array.from({ length: Math.ceil(archives.length / 6) }, (_, index) => archives.slice(index * 6, index * 6 + 6));
         const options = args.slice(3, -specs.length).filter(arg => !["--package-lock=false", "--prefer-online", "--no-audit", "--no-fund"].includes(arg));
-        const results = await settleBounded(groups, group => run(["cache", "add", ...group, ...options, "--prefer-offline"], group));
+        const results = await settleBounded(groups, async group => {
+          const names = group.map(archive => archive.spec);
+          if (!completed(await run(["cache", "add", ...names, ...options, "--prefer-offline"], names))) return false;
+          for (const archive of group) if (cancel.signal.aborted || !await cachedLockedArchive(staging, archive)) return false;
+          return !cancel.signal.aborted;
+        });
+        if (results.some(result => result.status === "rejected" && result.reason instanceof ReleaseCheckStopUnconfirmed)) throw new ReleaseCheckStopUnconfirmed();
         return results.map(result => {
           if (result.status === "rejected") throw result.reason;
-          return completed(result.value);
+          return result.value;
         }).every(Boolean);
       }, discard);
       if (checked) return;
@@ -251,7 +261,9 @@ export async function checkInstalledClosure(version: string, releasePackages: Re
   } finally { discard(); }
 }
 
-function connectorLockArchives(staging: string, roots: readonly string[], version: string): string[] | undefined {
+type LockedConnectorArchive = { spec: string; url: string; integrity: string };
+
+function connectorLockArchives(staging: string, roots: readonly string[], version: string): LockedConnectorArchive[] | undefined {
   type Entry = Parameters<typeof platformExcludesHost>[0] & {
     name?: string; version?: string; resolved?: string; integrity?: string; optional?: boolean;
     link?: boolean; inBundle?: boolean; hasShrinkwrap?: boolean; bundleDependencies?: string[];
@@ -260,19 +272,45 @@ function connectorLockArchives(staging: string, roots: readonly string[], versio
   try { entries = JSON.parse(readFileSync(join(staging, "package-lock.json"), "utf8")).packages; } catch { return; }
   if (!entries || typeof entries !== "object") return;
   if (roots.some(name => entries[`node_modules/${name}`]?.version !== version)) return;
-  const archives = new Set<string>();
+  const archives = new Map<string, LockedConnectorArchive>();
   for (const [path, entry] of Object.entries(entries)) {
     if (!path) continue;
     if (!path.startsWith("node_modules/") || !entry || entry.link || entry.inBundle || entry.hasShrinkwrap || entry.bundleDependencies?.length) return;
-    if (entry.optional && platformExcludesHost(entry)) continue;
-    const slot = path.split("node_modules/").at(-1)!;
+    if (platformExcludesHost(entry)) {
+      if (entry.optional) continue;
+      return;
+    }
+    const slot = path.slice("node_modules/".length).split("/node_modules/").at(-1)!;
     const name = entry.name ?? slot;
     if (entry.resolved === "file:unused-program.tgz" && name === "cotal-unused-program" && slot.startsWith("@anthropic-ai/claude-agent-sdk-")) continue;
     const url = typeof entry.resolved === "string" && URL.parse(entry.resolved);
     if (!/^(@[\w.-]+\/)?[\w.-]+$/.test(name) || !entry.version || !/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(entry.version) || typeof entry.integrity !== "string" || !archiveDigests(entry.integrity).length || !url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return;
-    archives.add(`${name}@${entry.version}`);
+    const spec = `${name}@${entry.version}`;
+    const pinned = archives.get(spec);
+    if (pinned && (pinned.url !== url.href || pinned.integrity !== entry.integrity)) return;
+    archives.set(spec, { spec, url: url.href, integrity: entry.integrity });
   }
-  return [...archives];
+  return [...archives.values()];
+}
+
+/** npm 10 through 12 store HTTP responses in cacache index-v5/content-v2. An unfamiliar or ambiguous cache is not proof. */
+async function cachedLockedArchive(staging: string, archive: LockedConnectorArchive): Promise<boolean> {
+  const cache = join(staging, ".npm-cache", "_cacache");
+  const key = `make-fetch-happen:request-cache:${archive.url}`;
+  const bucket = createHash("sha256").update(key).digest("hex");
+  try {
+    const entries = readFileSync(join(cache, "index-v5", bucket.slice(0, 2), bucket.slice(2, 4), bucket.slice(4)), "utf8").trim().split("\n");
+    const entry = entries.at(-1)!;
+    const tab = entry.indexOf("\t");
+    if (tab < 0 || createHash("sha1").update(entry.slice(tab + 1)).digest("hex") !== entry.slice(0, tab)) return false;
+    const indexed = JSON.parse(entry.slice(tab + 1)) as { key?: string; integrity?: string };
+    if (indexed.key !== key || typeof indexed.integrity !== "string") return false;
+    const [content, ...rest] = archiveDigests(indexed.integrity);
+    const locked = archiveDigests(archive.integrity);
+    if (!content || rest.length || !locked.some(digest => digest.algorithm === content.algorithm && digest.digest === content.digest)) return false;
+    const digest = Buffer.from(content.digest, "base64").toString("hex");
+    return await archiveMatchesIntegrity(join(cache, "content-v2", content.algorithm, digest.slice(0, 2), digest.slice(2, 4), digest.slice(4)), locked);
+  } catch { return false; }
 }
 
 /** How long one npm call of the release archive check may run before it is stopped. These are a backstop against a process that never exits,
@@ -475,7 +513,7 @@ async function withArchiveInterrupt<T>(cancel: ArchiveCancel, work: () => Promis
   try { return await work(); }
   finally {
     liveArchiveChecks.delete(cancel);
-    if (archiveInterrupt) discard?.();
+    if (archiveInterrupt) try { discard?.(); } catch { /* Cleanup cannot swallow the interrupt. */ }
     // An interrupted check never answers: the last one to finish its cleanup ends the process for all of them.
     if (liveArchiveChecks.size > 0) { if (archiveInterrupt) await new Promise<never>(() => {}); }
     else {
