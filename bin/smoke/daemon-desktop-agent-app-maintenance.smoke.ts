@@ -53,7 +53,8 @@ function fixture(name: string, more: NodeJS.ProcessEnv = {}) {
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   const unitPath = join(env.XDG_CONFIG_HOME!, "systemd", "user", "cotal-daemon.service");
   mkdirSync(join(env.XDG_CONFIG_HOME!, "systemd", "user"), { recursive: true, mode: 0o700 });
-  const servicePath = `${join(env.HOME!, ".local", "bin")}:${env.PATH}`;
+  // With the folders the installers use, so that an install does not have to restart the service.
+  const servicePath = `${[".local", ".opencode"].map(folder => join(env.HOME!, folder, "bin")).join(":")}:${env.PATH}`;
   const unit = `[Service]\nEnvironment=PATH="${servicePath}"\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${node}" "${cli}" daemon serve\nRestart=always\n`;
   writeFileSync(unitPath, unit, { mode: 0o600 });
   writeFileSync(join(paths.state, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism: "systemd-user", unit: "cotal-daemon.service", unitPath,
