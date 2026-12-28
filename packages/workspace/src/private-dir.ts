@@ -1,8 +1,9 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { resolve, toNamespacedPath } from "node:path";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { installedBindingMayLoad, win32ProcessBinding } from "./win32-process.js";
-import type { WindowsSecurity } from "./windows-writer-gap.js";
+import { installedBindingMayLoad, readWindowsBinding, win32ProcessBinding } from "./win32-process.js";
+import { windowsHomeWriter, type WindowsSecurity } from "./windows-writer-gap.js";
+import { CommandFailure } from "./output.js";
 
 const SYSTEM = "S-1-5-18";
 const ADMINISTRATORS = "S-1-5-32-544";
@@ -25,6 +26,48 @@ function onlyForThese({ reparse, owner, inherits, dacl }: WindowsSecurity, self:
   const all = [...new Set([self, SYSTEM, ADMINISTRATORS])];
   return reparse === false && inherits === false && all.includes(owner) && dacl !== null && dacl.length === all.length
     && all.every(sid => dacl.some(ace => ace.sid === sid && ace.type === 0 && ace.mask === FILE_ALL_ACCESS && ace.flags === flags));
+}
+
+/** Refuse an observed unsafe Windows home. A failed read leaves the caller's hardening in place. */
+export function assertWindowsHomeWriters(path: string, look = readHomeSecurity): void {
+  let observed: ReturnType<typeof look>;
+  try {
+    observed = look(path);
+  } catch {
+    let entry;
+    try { entry = lstatSync(path, { throwIfNoEntry: false }); } catch { return; }
+    if (entry?.isSymbolicLink()) refuseHomeKind(path, true);
+    if (entry && !entry.isDirectory()) refuseHomeKind(path, false);
+    return;
+  }
+  const { security, self } = observed;
+  if (security.reparse || !security.directory) refuseHomeKind(path, security.reparse);
+  if (!self) return;
+  const quoted = `'${path.replace(/['‘’]/g, "$&$&")}'`;
+  if (![self, SYSTEM, ADMINISTRATORS].includes(security.owner)) {
+    throw new CommandFailure("refused", "PERMISSION_DENIED", `the Cotal home ${path} is owned by another account (${security.owner}); nothing was written`, {
+      remedy: `icacls ${quoted} /setowner '*${self}'`, remedyIsCommand: true, target: { path },
+    });
+  }
+  const writer = windowsHomeWriter(security, self);
+  if (!writer) return;
+  // Dropping inherited grants leaves explicit grants intact. If the same writer has both,
+  // the next check offers /remove:g for the remaining explicit grant.
+  const remedy = security.dacl === null || writer.inherited
+    ? `icacls ${quoted} /inheritance:r /grant:r '*${self}:(OI)(CI)(F)' '*${SYSTEM}:(OI)(CI)(F)' '*${ADMINISTRATORS}:(OI)(CI)(F)'`
+    : `icacls ${quoted} /remove:g '*${writer.sid}'`;
+  throw new CommandFailure("refused", "PERMISSION_DENIED", `the Cotal home ${path} ${writer.reason}; nothing was written`, { remedy, remedyIsCommand: true, target: { path } });
+}
+
+function refuseHomeKind(path: string, link: boolean): never {
+  const reason = link ? "is a link, junction or other reparse point" : "is not a folder";
+  throw new CommandFailure("refused", "PERMISSION_DENIED", `the Cotal home ${path} ${reason}; nothing was written`, {
+    remedy: "Choose a real Cotal folder that you own, then try again.", target: { path },
+  });
+}
+
+function readHomeSecurity(path: string): { security: WindowsSecurity; self: string } {
+  return readWindowsBinding((binding, target) => ({ security: binding.securityInfo(target), self: binding.userSid() }), toNamespacedPath(resolve(path)));
 }
 
 let looksFirst = false;

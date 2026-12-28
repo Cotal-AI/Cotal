@@ -10,6 +10,8 @@ import { win32ProcessBinding } from "../src/win32-process.js";
 import { localWriterGapWin32 } from "../src/windows-writer-check.js";
 import { hardenPrivate } from "@cotal-ai/core";
 import { exactlyPrivateDir, exactlyPrivateFile, keepPrivateDir, keepSecretFile, lookBeforeHardening } from "../src/private-dir.js";
+import { assertCotalHomeWriteProtection, prepareCotalHomeForWrite } from "../src/protected-records.js";
+import { CommandFailure } from "../src/output.js";
 
 assert.equal(process.platform, "win32", "this suite requires a native Windows runner");
 const USERS = "*S-1-5-32-545";
@@ -19,6 +21,26 @@ const check = (name: string, condition: boolean, detail?: unknown): void => {
   console.log(`PASS ${name}`);
 };
 const icacls = (...args: string[]) => execFileSync("icacls", args, { stdio: "pipe" });
+
+function cotalHomeRemedy(expected: string | RegExp): string {
+  try { prepareCotalHomeForWrite(); }
+  catch (error) {
+    assert.ok(error instanceof CommandFailure);
+    assert.equal(error.code, "PERMISSION_DENIED");
+    assert.match(error.message, /lets Users \(S-1-5-32-545\) write, delete; nothing was written/);
+    assert.ok(error.remedy);
+    if (typeof expected === "string") assert.equal(error.remedy, expected);
+    else assert.match(error.remedy, expected);
+    return error.remedy;
+  }
+  return assert.fail("expected Cotal home write refusal");
+}
+
+function runRemedy(remedy: string): void {
+  const script = `${remedy}\nexit $LASTEXITCODE`;
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    { stdio: "pipe", windowsHide: true, timeout: 15_000 });
+}
 const root = mkdtempSync(join(tmpdir(), "win32-writer-"));
 const fresh = (name: string) => {
   const folder = join(root, name);
@@ -30,6 +52,52 @@ const fresh = (name: string) => {
 try {
   const binding = win32ProcessBinding();
   const self = binding.userSid();
+  function checkCotalHome(): void {
+    const priorHome = process.env.COTAL_HOME;
+    try {
+      const home = join(root, "Cotal home");
+      process.env.COTAL_HOME = home;
+      mkdirSync(home);
+      hardenPrivate(home, "dir");
+      check("Cotal home: a normal install is accepted", assertCotalHomeWriteProtection() === home);
+      icacls(home, "/grant", `${USERS}:(RX)`);
+      check("Cotal home: a read-only grant is accepted", !exactlyPrivateDir(binding.securityInfo(home), self) && assertCotalHomeWriteProtection() === home);
+      icacls(home, "/grant:r", `${USERS}:(M)`);
+      const before = binding.securityInfo(home);
+      const explicitRemedy = cotalHomeRemedy(`icacls '${home.replaceAll("'", "''")}' /remove:g '${USERS}'`);
+      assert.deepEqual(binding.securityInfo(home), before, "refusing a writer leaves the ACL untouched");
+      runRemedy(explicitRemedy);
+      prepareCotalHomeForWrite();
+      const parent = join(root, "inherited-home-parent");
+      mkdirSync(parent);
+      hardenPrivate(parent, "dir");
+      icacls(parent, "/grant", `${USERS}:(OI)(CI)(M)`);
+      const inheritedHome = join(parent, "Cotal");
+      mkdirSync(inheritedHome);
+      process.env.COTAL_HOME = inheritedHome;
+      runRemedy(cotalHomeRemedy(/\/inheritance:r \/grant:r/));
+      check("Cotal home: the inherited writer remedy leaves a private list", exactlyPrivateDir(binding.securityInfo(inheritedHome), self));
+      prepareCotalHomeForWrite();
+      const mixedHome = join(parent, "Cotal's mixed home");
+      mkdirSync(mixedHome);
+      icacls(mixedHome, "/grant", `${USERS}:(M)`);
+      process.env.COTAL_HOME = mixedHome;
+      runRemedy(cotalHomeRemedy(/\/inheritance:r \/grant:r/));
+      runRemedy(cotalHomeRemedy(/\/remove:g '\*S-1-5-32-545'$/));
+      check("Cotal home: both printed remedies remove the mixed writer", exactlyPrivateDir(binding.securityInfo(mixedHome), self));
+      prepareCotalHomeForWrite();
+      const junction = join(root, "home-junction");
+      symlinkSync(home, junction, "junction");
+      process.env.COTAL_HOME = junction;
+      assert.throws(prepareCotalHomeForWrite, /junction.*nothing was written/);
+      process.env.COTAL_HOME = join(root, "missing-home");
+      check("Cotal home: without a security descriptor it leaves creation to the writer", assertCotalHomeWriteProtection() === process.env.COTAL_HOME);
+    } finally {
+      if (priorHome === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = priorHome;
+    }
+  }
+  checkCotalHome();
 
   // N1: an install this account just made in its own profile reads clean, through C:\ and C:\Users.
   const clean = fresh("clean");

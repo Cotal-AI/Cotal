@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireLock, ensureDirNoSymlink, hardenPrivate, mkSecretDir, realDirNoSymlink, writeSecretFileAtomic } from "@cotal-ai/core";
-import { keepPrivateDir } from "./private-dir.js";
+import { assertWindowsHomeWriters, keepPrivateDir } from "./private-dir.js";
 import { CommandFailure, isCommandFailure } from "./output.js";
 import type { ProtectedLinkChecks } from "./protected-link-write.js";
 import { homeCotalDir } from "./cotal-home.js";
@@ -54,7 +54,7 @@ function privateDirectoryGap(path: string, stat: Stats): { reason: string; remed
  *  home or a folder above it (the rule of {@link protectedLocalEntry}), the write is refused, naming
  *  each path with the chmod that fixes it, and nothing is written. Otherwise the home is created, or an
  *  owned home others can only read is tightened, to the private folder the record store requires.
- *  Windows keeps its access-list model, so only POSIX checks. */
+ *  On Windows the existing home is checked through its access list. */
 export function prepareCotalHomeForWrite(): void {
   const home = assertCotalHomeWriteProtection();
   keepPrivateDir(home);
@@ -63,6 +63,7 @@ export function prepareCotalHomeForWrite(): void {
 /** Verify the Cotal home path for a write without creating or tightening any directory. */
 export function assertCotalHomeWriteProtection(): string {
   const home = homeCotalDir();
+  if (localRecordAccess() === "windows-acl") assertWindowsHomeWriters(home);
   if (localRecordAccess() === "posix") {
     let dir = home;
     while (!lstatSync(dir, { throwIfNoEntry: false }) && dirname(dir) !== dir) dir = dirname(dir);
