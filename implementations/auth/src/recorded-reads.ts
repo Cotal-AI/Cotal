@@ -166,8 +166,10 @@ async function observeChatRights(ctx: LifecycleObservation & { dir: string; spac
   if (live.every(entry => patternInAllow(issued, entry, enabled))) {
     const parent = await observeChatParent(ctx.reader, session, enabled, evidence);
     if (!parent.verified) return;
+    // A parent row that changed ends the chat at its next exchange. Until then the chat is covered only
+    // while everything it was ever issued is still inside the parent's current read grant.
     if (live.every(entry => patternInAllow(parent.read, entry, enabled)))
-      result.covered = session.pinProblem ? "unknown" : "yes";
+      result.covered = !session.pinProblem || issued.every(entry => patternInAllow(parent.read, entry, enabled)) ? "yes" : "unknown";
   }
   return { result, evidence, expiresAt: rec.row.expiresAt };
 }

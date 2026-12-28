@@ -79,6 +79,13 @@ try {
     assert.deepEqual(issues, []);
     putParent([]);
     assert.deepEqual(await observe(active), { capability: "no", readableChannel: "yes", covered: "no" }, "narrowing the same parent makes the same broker list wider"); passed++;
+    putParent([...parentRead, "review.added"]);
+    assert.deepEqual(await observe(active), allowed, "a parent that gained a channel still covers the chat it opened"); passed++;
+    await commitAcl(acl, principal, active.lifecycleUid, []);
+    putParent([outside]);
+    assert.deepEqual(await observe(active, []), { ...allowed, covered: "unknown" },
+      "a narrowed delivery list is not enough once the parent lost a channel the chat was issued"); passed++;
+    await commitAcl(acl, principal, active.lifecycleUid, [channel]);
     putParent(parentRead);
     assert.deepEqual(await observe(active, []), unknown, "a caller-supplied subset does not match the live broker list"); passed++;
     const postOnly = await admit(randomUUID(), []);
