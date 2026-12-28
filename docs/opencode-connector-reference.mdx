@@ -406,13 +406,14 @@ A seat launches with OpenCode's `permission` set to `allow`, so it asks nothing.
 [`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules
 instead: every tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
 agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. A file
-outside the project asks too, except in the folder of the agent's chosen skills. Such a
-launch refuses a `permission` launch option, which would override those rules. A persona whose
-`launchOptions` set an asking permission, such as `{permission: {bash: ask}}`, also makes OpenCode
-ask. An ask then opens a prompt on the agent's `agent` endpoint, on 1.x and 2.x, while
-OpenCode's own dialog stays open. The first reply wins. An ask Cotal cannot turn into a
-prompt stays with OpenCode, to be answered in its dialog. A worker without a terminal viewer
-shows no dialog.
+outside the project asks too, except in the folder of the agent's chosen skills. When the path of
+your project folder contains `*` or `?`, the files of the chosen skills ask as well, because OpenCode
+reads both as patterns in a rule. A launch with `askPermissions` refuses a `permission` launch
+option, which would override those rules. A persona whose `launchOptions` set an asking permission,
+such as `{permission: {bash: ask}}`, also makes OpenCode ask. An ask then opens a prompt on the
+agent's `agent` endpoint, on 1.x and 2.x, while OpenCode's own dialog stays open. The first reply
+wins. An ask Cotal cannot turn into a prompt stays with OpenCode, to be answered in its dialog. A
+worker without a terminal viewer shows no dialog.
 
 - **A permission ask** offers Allow once, Allow always and Reject. Its subject is the tool call it
   gates, with the tool's name and input as the call started, so a client can show the command or
