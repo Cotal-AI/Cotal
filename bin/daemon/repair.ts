@@ -539,10 +539,12 @@ function scopeSpaces(all: readonly RepairStep[], scope: RepairScope): RepairStep
  *  hold it back: a connector repair writes a new copy beside the one they run from. */
 export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
   const failed = connectorFailures.get(plan);
-  const firstSpaces = plan.steps.findIndex(step => step.step === "spaces" && (step.spaces || stateRow(step)));
-  const steps = plan.steps.flatMap((step, index): RepairStep[] => {
-    if (step.step === "service-registration" || step.step === "sign-out-cleanup" || step.step === "cotal-home") return [];
-    if (step.step === "spaces" && (step.spaces || stateRow(step))) return index === firstSpaces ? scopeSpaces(plan.steps, scope) : [];
+  // The finding about the Cotal home is no account's, and no digest covers it.
+  const all = plan.steps.filter(step => step.step !== "cotal-home");
+  const firstSpaces = all.findIndex(step => step.step === "spaces" && (step.spaces || stateRow(step)));
+  const steps = all.flatMap((step, index): RepairStep[] => {
+    if (step.step === "service-registration" || step.step === "sign-out-cleanup") return [];
+    if (step.step === "spaces" && (step.spaces || stateRow(step))) return index === firstSpaces ? scopeSpaces(all, scope) : [];
     if (step.step === "stale-registration" || step.step === "space-reconnect") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
     if (step.step === "account") return step.space === scope.idpUrl || step.outcome === "cannot" ? [step] : [];
     if (step.step === "connectors" && step.outcome === "fix") {
@@ -551,7 +553,8 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
     }
     return [step];
   });
-  return steps.length === plan.steps.length && steps.every((step, index) => step === plan.steps[index]) ? plan : { digest: digestOf(steps, steps.some(step => step.keepsAgents) ? plan.digest : undefined), steps };
+  const narrowed = steps.length !== all.length || steps.some((step, index) => step !== all[index]);
+  return { digest: narrowed ? digestOf(steps, steps.some(step => step.keepsAgents) ? plan.digest : undefined) : plan.digest, steps };
 }
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
@@ -582,14 +585,17 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
 
 /** Read this computer and say what Repair would do. Changes nothing. */
 export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
-  const probe = await probeRepair(opts);
-  const plan = repairPlanFor(opts, probe);
+  return repairPlanFor(opts, await probeRepair(opts));
+}
+
+/** The plan and what it finds about the Cotal home. That finding has no repair action, so it does not change the digest of the actions the person approved. */
+function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
+  const plan = actionsFor(opts, probe);
   const home = opts.repairSpace === undefined && windowsHomeWriteProblem(homeCotalDir());
-  // This finding has no repair action and does not change the digest of the actions the person approved.
   return home ? recordConnectorFailures({ ...plan, steps: [...plan.steps, { step: "cotal-home", outcome: "needs-you", found: home.message }] }, probe.status) : plan;
 }
 
-function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
+function actionsFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
   if (probe.handoverPending || probe.changeRunning || probe.retainedMoveBusy) return plan;
   if (opts.repairSpace === undefined) {

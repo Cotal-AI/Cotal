@@ -458,6 +458,26 @@ await cell("the app's request may carry the hand-over fact on the plan and the a
   }
 });
 
+await cell("the finding about the Cotal home changes no digest, also in one account's plan, and a repair in part names it", async () => {
+  const home: RepairStep = { step: "cotal-home", outcome: "needs-you", found: "Cotal's folder needs repair: made up" };
+  const digest = "a".repeat(64), none = { spaces: new Set<string>() };
+  const moving = { pid: 1, birth: "1", version: VERSION, managers: [], receiptKey: "receipt" };
+  const plans = [
+    ...(["record", "source-edit", "lifetime", "service-removal", "service-install"] as const).map(kind => planFrom({ status: undefined, statusUnknown: false, service: { kind, digest } as RepairProbe["service"] }, VERSION)),
+    planFrom({ status: status(), statusUnknown: false, service: other(VERSION), retainedMove: moving }, VERSION),
+    planFrom({ status: undefined, statusUnknown: false, service: { kind: "this" } }, VERSION),
+  ];
+  for (const plan of plans) {
+    const found = repairModule.scopePlan({ ...plan, steps: [...plan.steps, home] }, none), without = repairModule.scopePlan(plan, none);
+    assert.deepEqual(found, without, plan.steps[0]!.step);
+  }
+  const plan = plans.at(-1)!, steps = [...plan.steps, home];
+  const result = repairModule.resultOf(await runSteps(steps, async () => "Started."), [...plan.steps.map(item => ({ ...item, outcome: "ok" as const })), home], false);
+  assert.equal(result.repaired, false);
+  assert.deepEqual(result.remaining, [home]);
+  assert.deepEqual(result.steps.at(-1), home, "what was done ends with the finding");
+});
+
 await cell("Windows Repair with --daemon-home checks the Cotal home", () => {
   if (process.platform !== "win32") return;
   const root = mkdtempSync(join(tmpdir(), "repair-cotal-home-"));
@@ -475,6 +495,13 @@ await cell("Windows Repair with --daemon-home checks the Cotal home", () => {
     assert.ok(finding, result.stdout);
     assert.ok(finding.found.includes(home) && !finding.found.includes(daemon));
     assert.match(finding.found, /SetSecurityDescriptorSddlForm/);
+    for (const command of ["status", "doctor"]) {
+      const run = (...args: string[]) => spawnSync(process.execPath, [entry, command, ...args], { env, cwd: root, encoding: "utf8", windowsHide: true, timeout: 60_000 });
+      const json = run("--json"), said = run();
+      assert.ok(JSON.parse(json.stdout).warnings.some((warning: { code: string }) => warning.code === "HOME_WRITE_PROTECTION"), `${command}: ${json.stdout}`);
+      assert.doesNotMatch(json.stderr, /needs repair/, `${command} --json keeps the warning in its answer`);
+      assert.match(said.stderr, /needs repair/, `${command} says it to a person`);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

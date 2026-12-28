@@ -279,7 +279,7 @@ function doctorUserAuthMode(root: string, space: string): boolean {
 export async function doctor(args: ParsedArgs): Promise<void> {
   validateDoctorArguments(args);
   const homeProblem = windowsHomeWriteProblem(homeCotalDir());
-  if (homeProblem) recordOperationWarning(homeProblem);
+  if (homeProblem) recordOperationWarning(homeProblem, { echo: !args.values.json });
   if (!args.values.json && !args.values.plain) console.log(`Cotal ${cliVersion()}: ${cachedUpdateSummary(cliVersion())}`);
   const values = args.values as FlagValues<typeof doctorFlags>;
   const cwd = process.cwd(), root = findCotalRoot(cwd);

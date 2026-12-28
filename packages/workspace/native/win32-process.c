@@ -812,15 +812,23 @@ static napi_value replace_access_list(napi_env env, napi_callback_info info) {
   return unreadable(env);
 }
 
+// An optional switch of a call: absent and undefined are both off.
+static bool optional_switch(napi_env env, const napi_value *argv, size_t argc, size_t index, bool *on) {
+  napi_valuetype type;
+  if (index >= argc) return true;
+  if (napi_typeof(env, argv[index], &type) != napi_ok) return false;
+  return type == napi_undefined || napi_get_value_bool(env, argv[index], on) == napi_ok;
+}
+
 // Read the ACL on the entry itself, without traversing a reparse point. When asked, also probe
 // WRITE_DAC and resolve account names for the person reviewing a repair.
 static napi_value security_info(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value argv[3], holder;
   bool check_write_dac = false, lookup_names = false;
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) return refuse(env, "securityInfo needs a path");
-  if (argc >= 2 && napi_get_value_bool(env, argv[1], &check_write_dac) != napi_ok) return refuse(env, "securityInfo needs a boolean permissions check");
-  if (argc == 3 && napi_get_value_bool(env, argv[2], &lookup_names) != napi_ok) return refuse(env, "securityInfo needs a boolean name lookup");
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1 || argc > 3) return refuse(env, "securityInfo needs a path and at most two switches");
+  if (!optional_switch(env, argv, argc, 1, &check_write_dac)) return refuse(env, "securityInfo needs a boolean permissions check");
+  if (!optional_switch(env, argv, argc, 2, &lookup_names)) return refuse(env, "securityInfo needs a boolean name lookup");
   if (napi_create_object(env, &holder) != napi_ok || napi_set_named_property(env, holder, "path", argv[0]) != napi_ok) return NULL;
   wchar_t *path = string_property(env, holder, "path", 0);
   if (path == NULL) return refuse(env, "securityInfo needs a path");
