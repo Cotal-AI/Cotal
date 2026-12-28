@@ -6,7 +6,7 @@ import { freePort, withPrivateServe } from './private-serve.js';
 import { openCodeLocation } from './native-writes2.js';
 import { privateOpenCodeApi } from './opencode2-http.js';
 import { awaitOpenCode2Plugins, readSettledModels } from './settled-models.js';
-import { qualifiedOpenCode2Version } from './opencode-line.js';
+import { qualifiedOpenCode2Version, qualifiedSharedOpenCode2Version } from './opencode-line.js';
 import { seatStoreDir } from '@cotal-ai/core/seat-store';
 import { requirePrivateSeat } from './shared-store.js';
 import { hostPrincipal, sharedLaunch } from './shared-launch.js';
@@ -243,8 +243,8 @@ function privateLaunch(opts: LaunchOpts): LaunchSpec {
   return buildLaunch(opts);
 }
 
-async function hostVersion(bin: string, env: Record<string, string>): Promise<string> {
-  const version = qualifiedOpenCode2Version(await runCatalogCommand(bin, ['--version'], env, CATALOG_VERSION_TIMEOUT_MS, 1024));
+async function hostVersion(bin: string, env: Record<string, string>, qualify = qualifiedOpenCode2Version): Promise<string> {
+  const version = qualify(await runCatalogCommand(bin, ['--version'], env, CATALOG_VERSION_TIMEOUT_MS, 1024));
   if (!version) throw Error('OpenCode managerHost requires a qualified v2 binary');
   return version;
 }
@@ -295,7 +295,7 @@ export async function withSharedOpenCode<T>(options: SharedOpenCodeOptions, run:
   const unavailable = () => { throw Error('shared OpenCode host not ready'); };
   hosts.set(workspace, unavailable);
   try {
-    const version = await hostVersion(bin, env);
+    const version = await hostVersion(bin, env, qualifiedSharedOpenCode2Version);
     const routeToken = randomBytes(32).toString('base64url');
     Object.assign(env, {
       COTAL_OPENCODE_LINE: "2",

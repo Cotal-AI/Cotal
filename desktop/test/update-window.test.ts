@@ -332,6 +332,20 @@ test("an installed update waits for its service and then says it is done", async
   assert.equal(it.app.home.get().surface.title, "This computer is connected");
 });
 
+test("how an update ended can be put away, and the next outcome is shown again", async context => {
+  let attempt = 1;
+  const it = await started(context, undefined, it => { it.commands.app_update_receipt = () => ({ attempt: String(attempt), taken: "startup", result: installed }); });
+  const shown = () => { const { ended } = it.app.update(), { read } = it.app.updates.get(); return ended?.text === read ? undefined : ended?.text; };
+  assert.equal(shown(), `Updated to Cotal ${VERSION}.`);
+  it.app.updates.putAway(shown()!);
+  assert.equal(shown(), undefined);
+  await it.app.updates.learn();
+  assert.equal(shown(), undefined, "the same outcome stays away");
+  attempt = 2;
+  await it.app.updates.learn();
+  assert.equal(shown(), `Updated to Cotal ${VERSION}.`);
+});
+
 test("an update isn't called done while nobody can tell whether its service is set up", async context => {
   const it = await started(context, refused("NOT_RUNNING"), it => {
     it.commands.app_update_receipt = () => ({ attempt: "5", taken: "startup", result: installed });

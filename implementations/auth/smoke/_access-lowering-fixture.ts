@@ -276,6 +276,7 @@ export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
   "control-caller-admin": mintOf("control-caller-admin"),
   deployer: mintOf("deployer"),
   "agent-caller": mintOf("agent-caller"),
+  "file-sharer": mintOf("file-sharer"),
   "endpoint-serve": mintOf("endpoint-serve"),
   "goal-writer": mintOf("goal-writer", { goalWriter: { endpoint: "manager" } }),
   "session-caller": mintOf("session-caller", { sessionCaller: { endpoint: "manager", sessionId: F2_SESSION, epoch: 7 } }),
