@@ -189,22 +189,23 @@ export class AgentInbox {
    *  Cleared wherever `focusRecallUnsafeChannels` is, so a fresh focus says it again. */
   private droppedShown = new Set<string>();
 
-  /** The channels of `droppedChannels` a reader has not been told about yet this focus episode,
-   *  marking them told. The warning rendered from this list says the same sentence whatever caused
+  /** The channels of `droppedChannels` a reader has not been told about yet this focus episode.
+   *  The warning rendered from this list says the same sentence whatever caused
    *  the gap, so naming a channel twice adds nothing a reader can act on, and a plugin channel now
    *  reports an unaccounted position on most reads: it shares one stream with every other plugin
    *  channel in its space, so a sibling's post leaves a position this reader's window cannot
    *  account for.
    *
-   *  THE MARK BELONGS AT THE RENDER, NOT AT THE RECALL. `recallAmbient` is also called
-   *  programmatically, and marking there let a caller that displays nothing consume the one
-   *  telling, after which the reader was never warned at all. That is silence, which is the
-   *  failure this warning exists to prevent, so only a caller that is about to show the list
-   *  calls this. `droppedChannels` itself stays complete for every other caller. */
-  takeUnshownDropped(channels: readonly string[]): string[] {
-    const fresh = channels.filter((c) => !this.droppedShown.has(c));
-    for (const c of fresh) this.droppedShown.add(c);
-    return fresh;
+   *  Asking marks nothing, and `droppedChannels` itself stays complete: `recallAmbient` is also
+   *  called programmatically, and a caller that displays nothing must not consume the one telling.
+   *  The read whose reply named them marks them ({@link noteDroppedShown}). */
+  unshownDropped(channels: readonly string[]): string[] {
+    return channels.filter((c) => !this.droppedShown.has(c));
+  }
+
+  /** A reply that its reader keeps named these channels' gaps. */
+  noteDroppedShown(channels: readonly string[]): void {
+    for (const c of channels) this.droppedShown.add(c);
   }
 
   /** The latest successful, non-empty inbox drain in this session. */

@@ -620,7 +620,9 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         const storedSeen = agent.storedCopiesFull;
         const omittedSeen = agent.omittedChannelPosts;
         const lossNotes = [storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : ""].filter(Boolean).join("\n");
+        let gaps: string[] = [];
         const reply = (text: string): ToolResult => {
+          if (gaps.length && !keeps()) agent.noteDroppedShown(gaps);
           if (storedSeen && !keeps()) agent.clearStoredCopiesFull(storedSeen);
           if (omittedSeen && !keeps()) agent.clearOmittedChannelPosts(omittedSeen);
           return ok(text);
@@ -690,16 +692,13 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // item a reader is pulling and tells it the context around that item is incomplete. A
         // plugin channel instead trips the gap test on most reads, since a sibling on the shared
         // stream leaves a position this window cannot account for, and repeating one identical
-        // sentence for that tells a reader nothing it does not already have. The mark is taken
-        // HERE because this is the only place the list becomes words a reader sees, and memoized
-        // so a second call to this builder renders the same sentence instead of an empty one.
+        // sentence for that tells a reader nothing it does not already have. The reply marks them.
         // A result without the list throttles nothing, so a caller that does not report the split
         // still shows every warning it would have shown before.
-        const gaps = recall.gapOnly ?? [];
-        const alwaysNamed = recall.droppedChannels.filter((c) => !gaps.includes(c));
-        let shown: string[] | undefined;
+        const alwaysNamed = recall.droppedChannels.filter((c) => !recall.gapOnly?.includes(c));
+        gaps = agent.unshownDropped(recall.gapOnly ?? []);
         const focusWarning = () => [inboxConnectionWarning(agent), lossNotes,
-          droppedNote((shown ??= [...alwaysNamed, ...agent.takeUnshownDropped(gaps)])), aheadNote(aheadWithheld)]
+          droppedNote([...alwaysNamed, ...gaps]), aheadNote(aheadWithheld)]
           .filter(Boolean)
           .join(" ");
         // Taken after recall, which can hand an id-less message back into the buffer (#662).
