@@ -275,14 +275,22 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
 {
   // The model's first answer takes longer than the seat waits for Claude to take the message.
   const { claude, seat, fatals } = turnRig({ goal: "g8" });
+  // Another seat's message waits for a turn that Claude runs of its own, as after a background command ended.
+  const waiting = turnRig({ goal: "g9" });
   await flush();
+  waiting.claude.lifecycle("queued");
   claude.lifecycle("queued");
   claude.lifecycle("started");
   await new Promise((resolve) => setTimeout(resolve, 8_500));
   check("a first answer that takes longer than eight seconds does not end the seat", fatals() === 0 && seat.running() === claude.last(), { fatals: fatals() });
+  check("nor does a message that waits longer for Claude's own turn to end", waiting.fatals() === 0 && waiting.said.join() === "claim g9", { fatals: waiting.fatals(), said: waiting.said });
+  waiting.claude.lifecycle("started");
+  waiting.claude.replay();
+  waiting.claude.result();
   claude.replay();
   claude.result();
   await flush();
+  check("and it is taken and answered after that turn", waiting.said.join() === "claim g9,taken g9,working,idle", waiting.said);
 }
 {
   const { seat, said, fatals } = turnRig({ goal: "g6" });
