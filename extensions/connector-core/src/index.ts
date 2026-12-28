@@ -27,7 +27,7 @@ export * from "./agui-wal-path.js";
 export { isCotalPayloadExcludedTool } from "./event-payload-policy.js";
 export * from "./tool-view-build.js";
 export * from "./framing.js";
-export { formatUnheld, goOnNote, heldAmong } from "./held-messages.js";
+export { formatUnheld, goOnNote, heldAmong, takeShowable, type Showable } from "./held-messages.js";
 export * from "./inline-delivery.js";
 export * from "./feedback.js";
 export * from "./tool-specs.js";

@@ -2,7 +2,7 @@
  * What a prompt says about a message whose turn failed. A host that keeps a message it took in the conversation holds
  * it also when the model then fails, so sending it again gives the model one more copy per failed turn.
  */
-import type { InboxItem } from "./agent.js";
+import type { InboxItem, MeshAgent } from "./agent.js";
 import { formatInjection } from "./control.js";
 import { fmtDeliveryItem } from "./framing.js";
 
@@ -15,6 +15,37 @@ const opening = (item: InboxItem): string => `\n${fmtDeliveryItem({ ...item, tex
 export function heldAmong(items: readonly InboxItem[], said: readonly string[]): Set<string> {
   const turns = said.map((text) => `\n${text}`);
   return new Set(items.filter((item) => item.id && turns.some((text) => text.includes(opening(item)))).map((item) => item.recvKey));
+}
+
+/** What a prompt may show, and the receive keys of those messages that the conversation holds already. */
+export interface Showable {
+  items: InboxItem[];
+  held: ReadonlySet<string>;
+}
+
+/**
+ * The waiting messages the next prompt may show, their role requests taken. `given` says that a message went into a
+ * turn that did not finish, so the conversation may hold it, and `read` tells for those. It comes first, because a take
+ * ends its sender's chance to cancel (SPEC §8.1): when it throws, or when `closed` says after it that no prompt goes
+ * out, nothing is taken, and in the second case the answer is `undefined`. A message whose turn failed during the read
+ * waits for the next prompt, since nobody looked for it.
+ */
+export async function takeShowable(agent: Pick<MeshAgent, "inboxPreview" | "takeChosen">, look: {
+  wanted?(item: InboxItem): boolean;
+  given(item: InboxItem): boolean;
+  read(asked: readonly InboxItem[]): Promise<ReadonlySet<string>>;
+  closed(): boolean;
+}): Promise<Showable | undefined> {
+  const wanted = (item: InboxItem): boolean => look.wanted?.(item) ?? true;
+  // One without an id cannot be found in a conversation, so nobody looks for it.
+  const unknown = (item: InboxItem): boolean => item.id !== "" && look.given(item);
+  const asked = agent.inboxPreview("automatic").filter((item) => wanted(item) && unknown(item));
+  const held = asked.length > 0 ? await look.read(asked) : new Set<string>();
+  if (look.closed()) return undefined;
+  const known = new Set(asked.map((item) => item.recvKey));
+  const showable = (item: InboxItem): boolean => wanted(item) && (known.has(item.recvKey) || !unknown(item));
+  const items = await agent.takeChosen("automatic", (preview) => preview.filter(showable));
+  return { items: items.filter(showable), held };
 }
 
 /** The word to go on, for a prompt that follows a failed turn about `kept` messages the conversation holds. */
