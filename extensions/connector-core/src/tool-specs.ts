@@ -8,7 +8,7 @@
  * truth, so the cotal_* surface can't drift across adapters.
  */
 import { z } from "zod";
-import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isBaselineSelfLifecycleCommand, type ChannelAccess, type PresenceStatus } from "@cotal-ai/core";
+import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, isBaselineSelfLifecycleCommand, type ChannelAccess, type PresenceStatus } from "@cotal-ai/core";
 import type { MeshAgent, InboxItem } from "./agent.js";
 // The neutralization and the per-item rendering live in `framing.ts`, one convention shared with
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
@@ -20,7 +20,7 @@ import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
 import { buildOrientation, presenceLiveness, renderOrientation, type OrientationTool } from "./orientation.js";
 import { runDocs } from "./docs.js";
 import { connectorVersion } from "./connector-version.js";
-import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
+import { awayNotice, ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs, runReadToolSpecs } from "./tool-specs-manager.js";
@@ -752,15 +752,7 @@ export function cotalToolSpecs(
           const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo, newConversation });
           const dup = ack.duplicate ? " duplicate publication." : "";
           const who = shownParticipant(recipient.name, recipient.id);
-          const unrostered = recipientStatusAtSend === "unrostered"
-            ? ` ${who} has no roster row: it messaged you from a connection that never joined the roster or has left it, so the space's DM history keeps this DM under its id and it may never reach an inbox.`
-            : "";
-          const offline = recipientStatusAtSend === "offline"
-            ? ` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`
-            : "";
-          const unobserved = recipientStatusAtSend === "unobserved" ? " The message is stored; delivery is not confirmed." : "";
-          const asleep = sleepingDmNotice(recipientStatusAtSend === "unobserved" ? undefined : recipientStatusAtSend);
-          const receipt = `Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
+          const receipt = `Sent to ${who}.${awayNotice(who, recipientStatusAtSend)} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
           return ok(receipt + `\nmessage_id: ${sent.id}`);
         } catch (e) {
           if (e instanceof AmbiguousPeerError) {
