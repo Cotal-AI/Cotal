@@ -132,6 +132,14 @@ function probeOpenCode(bin, env) {
   }
 }
 
+async function probePi(bin, env) {
+  const found = await execute("where.exe", ["pi"], { env, timeout: 10_000, windowsHide: true }).then(result => result.stdout.trim().split(/\r?\n/), () => []);
+  const shim = join(bin, "pi.cmd"), launcher = join(bin, "pi-launcher.js");
+  const version = existsSync(launcher) && await execute(process.execPath, [launcher, "--version"], { env, timeout: 15_000, windowsHide: true })
+    .then(({ stdout }) => stdout.trim().match(/^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/)?.[0], () => undefined);
+  console.log(`info Pi search: shim=${existsSync(shim) ? "present" : "missing"} selected=${found[0]?.toLowerCase() === shim.toLowerCase() ? "declared shim" : found.length ? "other" : "none"} version=${version || "unread"} fileOwnershipProbe=${process.getuid ? "available" : "unavailable"}`);
+}
+
 async function until(read, ms) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -327,16 +335,20 @@ async function trial(record, external) {
       record(Boolean(after && after.state !== "missing"), !before ? "Cotal could not list the app" : before.state !== "missing" ? "app was already present before install" : !installed?.ok ? `Cotal's installer did not succeed${code}` : "installed state not reported");
       if (windows && app === "pi" && !installed?.ok) reportInstaller(installed?.error, installerProgress);
       if (!after || after.state === "missing") return;
+      if (realPiProfile) await probePi(bin, env);
     }
 
     if (claudeProbe) await probeClaudePrint(root, bin, work, env, model);
     const setup = await run(["setup", "--destination", "local", "--harness", app, "--project", work, "--space", space, "--no-input", "--json"], 120_000);
     const setupAnswer = json(setup.output);
     const pluginPartial = external && setupAnswer?.error?.code === "OPERATION_PARTIAL" && setupAnswer.result?.harness?.failed?.title === "Install the OpenCode plugin";
-    if (pluginPartial) console.log(`info ${refusalOf("setup", setup)} Continuing with the saved space preparation.`);
+    const personalPiUnavailable = realPiProfile && setupAnswer?.error?.code === "OPERATION_PARTIAL"
+      && setupAnswer.result?.harness?.unavailable === true && !setupAnswer.result.harness.failed
+      && /^pi is unavailable, so its own setup did not run; the rest is saved\.?$/.test(setupAnswer.error.message);
+    if (pluginPartial || personalPiUnavailable) console.log(`info ${refusalOf("setup", setup)} Continuing with the saved space preparation.`);
     const file = join(work, "file.md");
     privateFile(file, `---\nname: ${name}\nagent: ${app}\n---\n${markers.persona}\n`);
-    const up = setup.code === 0 || pluginPartial ? await run(["up", "--root", work, "--space", space, "--detach", "--json"], 120_000) : undefined;
+    const up = setup.code === 0 || pluginPartial || personalPiUnavailable ? await run(["up", "--root", work, "--space", space, "--detach", "--json"], 120_000) : undefined;
     started = up?.code === 0;
     if (!started) { record(false, up ? refusalOf("up", up) : refusalOf("setup", setup)); return; }
 
