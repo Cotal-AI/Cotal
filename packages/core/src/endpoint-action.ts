@@ -644,6 +644,9 @@ export async function transitionGoal(
     const current = await readGoalStatusLeader(ctx, snap);
     if (current === undefined)
       throw new EpEnvelopeError("failed-precondition", `goal "${snap.goalId}" is unknown; a transition projects only an accepted goal (SPEC 13.6)`);
+    // A write that landed while its answer was lost is refused the second time, and another withdrawal may win the race.
+    // Either way the goal is where this one takes it, and the first terminal fact decides what it comes to.
+    if (pass > 0 && to === "cancelling" && current.value.state === to) return current.value;
     if (!isLegalGoalTransition(current.value.state, to))
       throw new EpEnvelopeError("failed-precondition", `goal "${snap.goalId}" cannot transition ${current.value.state} -> ${to} (SPEC 13.6: accepted -> running <-> waiting -> terminal, cancelling between a cancel and its terminal; terminals are immutable)`);
     // The currency check is PAIRED 1:1 with its CAS attempt, immediately before it: a lost CAS

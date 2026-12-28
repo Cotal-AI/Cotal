@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { connect, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import {
   createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid, standaloneConnectOpts, setupSpaceStreams,
-  DEV_OWNER, epCall, invokeCommand, resolveService, readAcceptedRow, readGoalResult, readGoalIndex, registry,
+  DEV_OWNER, digestIdToken, epCall, invokeCommand, resolveService, readAcceptedRow, readGoalResult, readGoalIndex, registry,
   type Connector, type EpCaller, type IssuedCaller, type LaunchOpts, type LaunchSpec,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -56,7 +56,7 @@ const workspaceRoot = mkdtempSync(join(tmpdir(), "cotal-turn-auth-ws-"));
 mkdirSync(join(workspaceRoot, ".cotal", "agents"), { recursive: true });
 saveSpaceAuth(authDir(workspaceRoot), auth);
 // No role: the suite's spawner holds no issued evidence, so it hands on no role (SPEC 13.15).
-for (const name of ["seat", "indexed", "bound"]) writeFileSync(join(workspaceRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\n---\n`);
+for (const name of ["seat", "indexed", "bound", "tasked", "crossed"]) writeFileSync(join(workspaceRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\n---\n`);
 
 // The real stub agent: joins presence under the credential the manager minted, exactly as a
 // connector's plugin does. Its credential FILE is what the seat-side cells connect with below,
@@ -68,6 +68,7 @@ const envFor = (o: LaunchOpts): Record<string, string> => ({
 });
 const stubCon: Connector = { kind: "connector", name: "turn-stub", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: "node", args: [STUB], env: envFor(o) }) };
 registry.register(stubCon);
+registry.register({ ...stubCon, name: "turn-once-stub", supportsTurnRelay: true });
 
 /** Set to lose one answer: the first request that matches is carried out, then its connection breaks, and its sender
  *  hears a timeout. `also` runs while the sender waits. */
@@ -115,11 +116,12 @@ try {
   // seat under it, and turns the seat on owner reach exactly as the runtime submits it (a static
   // mesh admits a named turn from the seat's spawner). No other profile carried a `turn` row at
   // all until the seat-write set gained it, so every run's turn was broker-dropped on an auth mesh.
+  // The one row added to it is the `cancel` a run driver holds.
   const runnerId = newIdentity();
   const runner: EpCaller = { owner: DEV_OWNER, actor: runnerId.id, uid: mintLifecycleUid() };
   runnerNc = await connect({
     servers: broker.servers,
-    ...standaloneConnectOpts({ creds: await mintCreds(auth, runnerId, "control-caller-admin", { lifecycleUid: runner.uid }), tls: false }),
+    ...standaloneConnectOpts({ creds: await mintCreds(auth, runnerId, "control-caller-admin", { lifecycleUid: runner.uid, endpointCapabilities: [{ endpoint: MANAGER_ENDPOINT, command: "cancel" }] }), tls: false }),
     maxReconnectAttempts: 0,
   });
   const call = (command: string, args: Record<string, unknown> | undefined, opts: { id?: string; target?: { actor: string; lifecycleUid: string } } = {}) =>
@@ -267,6 +269,39 @@ try {
       lost && reply.ok === true && ended?.state === "succeeded" && agent !== undefined && agent.lifecycleUid === reply.data?.uid && (entry === undefined || entry.allocated?.uid === agent.lifecycleUid),
       { lost, reply, entry, ended, uid: agent?.lifecycleUid });
   }
+  {
+    const goalId = goal(), task = digestIdToken(`${goalId}:once`);
+    losing = { match: new RegExp(`^\\$KV\\..*\\.goalidx\\..*\\.${task}$`) };
+    const reply = await call("spawn", { name: "tasked", agent: "turn-once-stub", cwd: repoRoot, events: false, prompt: "one task", once: {} }, { id: goalId }).then((r) => r.reply, asValue) as { ok?: boolean; data?: { uid?: string } };
+    const lost = losing === undefined, entry = await indexOf(task);
+    losing = undefined;
+    const ended = await resultOf(goalId, 60_000);
+    check("a once spawn whose task's index entry got no answer starts its agent, and the entry names it",
+      lost && reply.ok === true && ended?.state === "succeeded" && entry?.allocated?.uid === reply.data?.uid, { lost, reply, entry, ended });
+  }
+  {
+    const goalId = goal();
+    const reply = await turnOf(goalId, 600_000).then((r) => r.reply, asValue) as { ok?: boolean };
+    losing = { match: /^\$KV\..*\.goal\..*\.status$/ };
+    const cancelled = await call("cancel", { goalId }).then((r) => r.reply, asValue) as { ok?: boolean; data?: { state?: string } };
+    const lost = losing === undefined;
+    losing = undefined;
+    const fact = await resultOf(goalId, 5_000), pending = (await seatCall("turn-pending")).data?.turns?.map((turn) => turn.goalId);
+    check("a cancel whose status got no answer withdraws the turn",
+      reply.ok === true && lost && cancelled.ok === true && cancelled.data?.state === "cancelled" && fact?.state === "cancelled" && pending?.includes(goalId) === false, { reply, lost, cancelled, fact, pending });
+  }
+  {
+    const goalId = goal();
+    let other: { ok?: boolean; error?: { message?: string } } | undefined;
+    losing = { match: /^\$KV\..*\.goalidx\./, also: async () => {
+      other = await call("spawn", { name: "crossed", agent: "turn-stub", cwd: repoRoot, events: false }, { id: goalId }).then((r) => r.reply, asValue) as typeof other;
+    } };
+    const reply = await turnOf(goalId, 600_000).then((r) => r.reply, asValue) as { ok?: boolean };
+    const entry = await indexOf(goalId);
+    check("a spawn under the goal id of a turn that is being accepted is refused meanwhile, and the turn keeps its goal",
+      losing === undefined && other?.ok === false && /being accepted under a different submission/.test(other.error?.message ?? "") && reply.ok === true && entry?.allocated?.uid === seat.lifecycleUid && !M.agents.has("crossed"), { other, reply, entry });
+    losing = undefined;
+  }
 } finally {
   await seatNc?.drain().catch(() => seatNc?.close());
   await runnerNc?.drain().catch(() => runnerNc?.close());
@@ -277,7 +312,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 24;
+const EXPECTED_CELLS = 27;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "TURN RELAY AUTH SMOKE OK ✅" : "TURN RELAY AUTH SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

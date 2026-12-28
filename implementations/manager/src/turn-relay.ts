@@ -249,7 +249,8 @@ export class TurnRelay {
    * window would hear `not-found` again.
    */
   private turnAcceptances = new Map<string, { acceptance: TurnAcceptance; ref?: GoalRef; leftoverSince?: number; settled?: { state: string; at: number } }>();
-  private readonly accepts = new AcceptsUnderWay<TurnAcceptance>();
+  /** The goals whose acceptance is under way. A spawn's are held here too: one goal ID names one goal, whichever command it came with. */
+  readonly accepts = new AcceptsUnderWay();
   /** Every relayed turn awaiting its seat's yield, by {@link goalKey}. The seat's `turn-pending` pull
    *  scans it; the deadline sweep drives expiry; a seat reap stamps its entries `seatDiedAt`, which
    *  the deadline terminal carries as `agentDownAt` so the run reads that death as L4002.
@@ -1057,7 +1058,8 @@ export class TurnRelay {
     const { payload, note } = onceTurnNote({ prompt: o.prompt, spawner: o.spawner, holdEpoch: o.executor.epoch, ...(deadlineAt !== undefined ? { deadlineAt, holdToken } : {}), ...(o.retire !== undefined ? { retire: o.retire } : {}), spawn: o.spawnRef.goalId });
     const { seat } = o;
     const idx = await recordGoalIndex(gw.ctx, ref, o.executor.lifecycleUid, { name: seat.name, owner: seat.owner, actor: seat.actor, uid: seat.uid, readinessDeadlineMs: o.readinessDeadlineMs }, note);
-    if (!idx.recorded)
+    // An entry of its own that landed while its answer was lost is refused the second time. It names this start's agent.
+    if (!idx.recorded && idx.existing.allocated?.uid !== seat.uid)
       throw new EpEnvelopeError("failed-precondition", `once: the task goal "${ref.goalId}" is already recorded; a spawn accepts its task once (SPEC 13.6)`);
     const b = await bindGoal(gw.ctx, ref, o.fingerprint);
     if (!b.bound) {
