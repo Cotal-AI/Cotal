@@ -129,10 +129,10 @@ function LinkRow({ provider }: { provider: string }) {
 /** The update's own rows: how the last one ended, what is offered, and what runs for it now, also when the offer was put away. The question
  *  before a restart and the progress stand once, on the row they belong to. */
 function UpdateRows() {
-  const app = useApp(), { all } = useStore(app.operations), { asking, app: updater } = useStore(app.updates), { forUpdate } = useStore(app.presence);
+  const app = useApp(), { all } = useStore(app.operations), { asking, app: updater, read } = useStore(app.updates), { forUpdate } = useStore(app.presence);
   useStore(app.facts);
   useStore(app.service);
-  const { offer, ended, older, progress, finish, summary, state } = app.update(), moves = forUpdate && progressing(all.move) ? all.move : undefined, operation = moves ?? all.update;
+  const { offer, ended: end, older, progress, finish, summary, state } = app.update(), ended = end?.text === read ? undefined : end, moves = forUpdate && progressing(all.move) ? all.move : undefined, operation = moves ?? all.update;
   if (finish) return null;
   // A check that the person started in Settings says how it goes there.
   const lives = moves !== undefined || progressing(all.update) && (all.update!.way === "cancel" || ["downloading", "installing"].includes(updater?.phase ?? ""));
@@ -141,7 +141,10 @@ function UpdateRows() {
   return (
     <Group label="Updates">
       {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : "ok"} />} operation={offer ? undefined : operation}
-        actions={ended.action && !(asking && !offer) && <Button id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>} below={!offer && asking && <RestartQuestion />} />}
+        actions={!(asking && !offer) && <>
+          {ended.action && <Button id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>}
+          <Button size="sm" variant="ghost" onClick={() => app.updates.putAway(ended.text)}>Dismiss</Button>
+        </>} below={!offer && asking && <RestartQuestion />} />}
       {offer && <Row name="The update" title={offer.text} operation={operation} said={said}
         actions={!asking && <>
           {offer.action && <Button size="sm" onClick={() => app.updateStep(offer.action!.step)}>{offer.action.label}</Button>}
