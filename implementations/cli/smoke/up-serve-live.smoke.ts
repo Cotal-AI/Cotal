@@ -208,11 +208,11 @@ try {
   recordMesh({ ...running, serve: ["artifacts"] });
   await assert.rejects(servedOrWithout(space, false, broken), /the store refused/);
   check("a failed registration ends a start that was asked to serve, and the mesh keeps the choice", findMesh(space)?.serve?.[0] === "artifacts");
-  const said: string[] = [], print = console.error;
-  console.error = (line: string) => { said.push(line); };
+  const printed: string[] = [], print = console.error;
+  console.error = (line: string) => { printed.push(line); };
   try { await servedOrWithout(space, true, broken); } finally { console.error = print; }
   check("a failed registration nobody asked for leaves the start running without files, says why, and the next start tries again",
-    said.length === 1 && said[0] === `! space "${space}" runs without files: the store refused. Messages and agents work as before.` && findMesh(space)?.serve === undefined && findMesh(space)?.server === running.server, said);
+    printed.length === 1 && printed[0] === `! space "${space}" runs without files: the store refused. Messages and agents work as before.` && findMesh(space)?.serve === undefined && findMesh(space)?.server === running.server, printed);
   await down("downWithout");
 
   // ---- the controller-owned route: a prepared root starts as exact controller members ----
