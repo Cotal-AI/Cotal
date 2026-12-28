@@ -16,6 +16,7 @@ import { Apps } from "./apps";
 import type { Context, Facts } from "./context";
 import { Fixes } from "./fixes";
 import { FullAccess } from "./full-access";
+import { Hidden, type Keeper } from "./hidden";
 import { Home } from "./home";
 import { Logs } from "./logs";
 import { Presence } from "./presence";
@@ -62,6 +63,7 @@ export class App implements Context {
   readonly logs: Logs;
   readonly updates: Updates;
   readonly home: Home;
+  readonly hidden: Hidden;
   private ticker: ReturnType<typeof setTimeout> | undefined;
   /** How long the next tick was set to take. There is none while a tick runs, because it sets the next one itself. */
   private pace: number | undefined;
@@ -80,7 +82,7 @@ export class App implements Context {
   /** The app was told whether its window is on the screen. */
   private placed = false;
 
-  constructor(readonly native: Native) {
+  constructor(readonly native: Native, keeper?: Keeper) {
     this.bridge = new Bridge(native);
     this.service = new Service(this);
     this.approvals = new Approvals(this);
@@ -94,6 +96,8 @@ export class App implements Context {
     this.logs = new Logs(this);
     this.updates = new Updates(this, this.service);
     this.home = new Home(this, this.service, this.spaces, () => this.update());
+    this.hidden = new Hidden(this, keeper);
+    this.home.subscribe(() => this.hidden.used(this.home.get().rows));
     this.fixes.handover = () => this.updates.handover();
     this.fixes.label = space => this.spaces.label(space);
     this.fixes.applied = () => void this.apps.load().catch(() => undefined);
