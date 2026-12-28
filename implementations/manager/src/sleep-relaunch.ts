@@ -387,9 +387,12 @@ function wakeConversation(record: AsleepSeatRecord, recovered: boolean) {
   // An older record has no path. Reopen by ID, but never infer absence from that record.
   if (owned || connector === "claude" || connector === "opencode" || sessionFile === undefined)
     return { conversation: "same" as const, owned };
-  if (sessionFile === null) return undefined;
+  const unverified = { refusal: "could not verify whether its saved conversation is still there" };
+  if (sessionFile === null) return unverified;
   const { state } = inspectSleepSessionFile(sessionFile);
-  if (state === "unknown") return undefined;
+  if (state === "unknown") return unverified;
+  if (state === "missing" && connector === "codex")
+    return { refusal: "its saved conversation is missing from its private Codex folder; put the folder back and wake it again, or remove the agent and start a new one" };
   return { conversation: state === "missing" ? "fresh" as const : "same" as const, owned, sessionFile };
 }
 
@@ -404,7 +407,7 @@ export async function relaunchSleepingSeat(
   const origSource = record.agent.launch.source;
   const name = record.agent.name;
   const match = wakeConversation(record, recovered);
-  if (!match) return wakeDidNotStart(name, "could not verify whether its saved conversation is still there");
+  if ("refusal" in match) return wakeDidNotStart(name, match.refusal);
   const { conversation, owned, sessionFile } = match;
   let tempDir: string | undefined;
   let wakeEntry: ManagerResumeAgent;

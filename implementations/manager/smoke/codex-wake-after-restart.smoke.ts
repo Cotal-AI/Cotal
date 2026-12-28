@@ -13,6 +13,8 @@
  *   Cell 2: after a restart the wake resumes the recorded thread and reports the same conversation.
  *   Cell 3: after a restart, with the rollout gone, the wake refuses, sends no thread/start and the
  *           seat stays asleep with its message kept.
+ *   Cell 8: under the same Manager, with the seat's private Codex folder gone, the wake is refused
+ *           before anything starts and says why. With the folder back it resumes the same thread.
  *   Cells 4 and 5: a seat whose permission write got no answer is held: no replacement and no work.
  *   Cells 6 and 7: a held seat whose host is killed is kept, and does no work until it is woken. The
  *           wake resumes the thread without sending the unanswered write again. It works only when the
@@ -23,7 +25,7 @@
  * Run: pnpm smoke:manager-codex-wake-after-restart
  */
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
@@ -309,6 +311,35 @@ async function cellSameManager(mesh: Mesh): Promise<void> {
   }
 }
 
+async function cellFolderGone(mesh: Mesh): Promise<void> {
+  const seat = "codex-folder-gone", folder = join(root, ".cotal", "codex"), aside = join(root, "codex-aside");
+  const manager = newManager(mesh);
+  try {
+    await manager.start();
+    const slept = await sleptSeat(manager, mesh, seat);
+    check("cell 8: the seat sleeps under the Manager that started it", slept !== undefined);
+    if (!slept) return;
+    renameSync(folder, aside);
+    const before = received().length;
+    const refused = await manager.wake(seat);
+    await wait(2_000);
+    check("cell 8: the wake is refused as not started", refused.ok === false && refused.outcome === "not-executed");
+    check("cell 8: the refusal says the conversation is missing and what to do, without its path or id",
+      /its saved conversation is missing from its private Codex folder; put the folder back and wake it again, or remove the agent and start a new one$/.test(refused.error ?? "")
+      && !(refused.error ?? "").includes(root) && !(refused.error ?? "").includes(slept.sessionId));
+    check("cell 8: no Codex started and no folder was made", received().length === before && !existsSync(folder));
+    check("cell 8: the seat record still describes it asleep", readSeatRecord(root, mesh.space, seat)?.state === "asleep");
+    rmSync(folder, { recursive: true, force: true });
+    renameSync(aside, folder);
+    const woke = await manager.wake(seat);
+    const data = woke.data as { sessionId?: string; conversation?: string } | undefined;
+    check("cell 8: with the folder back it wakes into the same conversation", woke.ok === true && data?.conversation === "same" && data.sessionId === slept.sessionId
+      && opened(received().at(-1))?.method === "thread/resume" && opened(received().at(-1))?.params?.threadId === slept.sessionId);
+  } finally {
+    await manager.stop({ withAgents: true }).catch(() => {});
+  }
+}
+
 async function cellRestart(mesh: Mesh, removeRollout: boolean): Promise<void> {
   const cell = removeRollout ? "cell 3" : "cell 2", seat = removeRollout ? "codex-gone" : "codex-kept";
   const first = newManager(mesh);
@@ -533,7 +564,7 @@ async function cellHeldThenKept(mesh: Mesh, reported: "never" | "untrusted"): Pr
 }
 
 const HELD_CHECKS = 22 + 6 + 8;
-const EXPECTED_CHECKS = holdOnly ? HELD_CHECKS : 3 + 6 + 10 + HELD_CHECKS;
+const EXPECTED_CHECKS = holdOnly ? HELD_CHECKS : 3 + 6 + 10 + 6 + HELD_CHECKS;
 let mesh: Mesh | undefined;
 try {
   mesh = await openMesh();
@@ -541,6 +572,7 @@ try {
     await cellSameManager(mesh);
     await cellRestart(mesh, false);
     await cellRestart(mesh, true);
+    await cellFolderGone(mesh);
   }
   await cellPermissionHold(mesh, false);
   await cellPermissionHold(mesh, true);
