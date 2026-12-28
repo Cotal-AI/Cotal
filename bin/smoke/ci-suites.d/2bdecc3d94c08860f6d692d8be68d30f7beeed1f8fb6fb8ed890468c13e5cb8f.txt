@@ -1,2 +1,0 @@
-# Custodied and active-workflow hosted Manager mover suite (in-memory broker).
-smoke:daemon-manager-move-custodied

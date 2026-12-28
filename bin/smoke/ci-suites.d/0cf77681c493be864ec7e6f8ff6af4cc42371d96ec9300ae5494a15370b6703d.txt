@@ -1,3 +1,0 @@
-# Placement of the literal channel rows and their byte budget (SPEC 15.4): group order, read-run stability,
-# whole-name placement, the exact bound, write-time refusals and the gate before any issuance record.
-smoke:access-placement

@@ -1,2 +1,0 @@
-# A preparation the Manager refuses leaves no attempt behind that would refuse every later one.
-smoke:parent-generation

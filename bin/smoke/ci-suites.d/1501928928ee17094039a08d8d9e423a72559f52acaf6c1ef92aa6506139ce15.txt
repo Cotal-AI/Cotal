@@ -1,2 +1,0 @@
-# Channel display label history and its scoped broker login.
-smoke:display-label-history

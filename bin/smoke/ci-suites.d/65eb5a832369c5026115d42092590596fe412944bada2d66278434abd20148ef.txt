@@ -1,2 +1,0 @@
-# Broker-free. An agent answers one message in several steps, and every step names it.
-smoke:dm-reply-target

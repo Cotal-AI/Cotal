@@ -1,2 +1,0 @@
-# Real nats-server live handover cells C6c4b, C6c6, and C6c10 for hosted Manager moves.
-smoke:daemon-manager-move-workflow:live

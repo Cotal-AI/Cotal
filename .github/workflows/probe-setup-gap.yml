@@ -1,0 +1,31 @@
+name: How long setup needs until its window is there (trial)
+on:
+  push:
+    branches: ['lane/probe-setup-gap']
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  gap:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        defender: ['as it is', 'on']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        if: matrix.defender == 'on'
+        run: |
+          $e = (Get-MpPreference).ExclusionPath; if ($e) { Remove-MpPreference -ExclusionPath $e }
+          foreach ($i in 1..20) { try { Set-MpPreference -ErrorAction Stop -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false; break } catch { Write-Host "asked again: $($_.Exception.Message)"; Start-Sleep 6 } }
+          Start-Sleep 15
+      - shell: pwsh
+        run: |
+          foreach ($v in '0.245.0', '0.244.0', '0.243.1', '0.242.0', '0.240.0', '0.239.1') { gh release download "v$v" -R "$env:GITHUB_REPOSITORY" -p "Cotal_$($v)_x64-setup.exe" -D "$env:RUNNER_TEMP/setups" }
+          ./gap.ps1 -Setups "$env:RUNNER_TEMP/setups"

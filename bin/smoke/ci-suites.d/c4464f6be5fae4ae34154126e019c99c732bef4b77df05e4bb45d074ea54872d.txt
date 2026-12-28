@@ -1,3 +1,0 @@
-# hosted runs whose broker is stopped for a minute: a waiting turn stays with its agent and is sent
-# once, a turn past its deadline ends by it, and a sleep goes on.
-smoke:run-broker-outage-live

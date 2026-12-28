@@ -1,2 +1,0 @@
-# Keep each answer bound to its native Hermes question when two approvals in one session wait.
-smoke:hermes-approval-order

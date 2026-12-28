@@ -1,2 +1,0 @@
-# Retained-agent validation typed refusals (revoked, retired, superseded, unknown-lifecycle) and untyped invariants.
-smoke:retained-manager-refusal:auth

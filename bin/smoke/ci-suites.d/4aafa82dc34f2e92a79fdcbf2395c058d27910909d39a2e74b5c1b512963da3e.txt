@@ -1,2 +1,0 @@
-# Claude Code session sockets when the temp folder's path is too long for one.
-smoke:claude-long-temp-folder

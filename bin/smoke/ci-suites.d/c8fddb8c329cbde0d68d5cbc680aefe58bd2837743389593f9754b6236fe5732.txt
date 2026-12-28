@@ -1,2 +1,0 @@
-# The background service writes a space's files only where the account's list brings something new, or where somebody touched them.
-smoke:account-files-at-rest

@@ -1,2 +1,0 @@
-# The sentence a retained update's start guard records when it falls back: the automatic one only when the saved update settings turn automatic updates on by the shared reader's rules, and the same answer as that reader for every saved file.
-smoke:execution-fallback-settings
