@@ -1551,10 +1551,13 @@ The picker reads a later Claude Code release's store the way it reads 2.1.332's.
 conversations somewhere else, the list shows only what is left in the old place.
 
 On Linux, the picker can also fork a running managed Claude Code seat's current session into a new
-agent. The seat reads its transcript, 2 MiB at most, only between two answers from its command mod
-that agree no main turn is running and none started, and reads it twice. It needs the command mod,
-so Claude Code 2.1.330 or later with mods on. The new agent forks that copy the same way as a saved
-session, before any model turn. The source session is not changed and keeps running.
+agent. The seat reads the transcript twice and checks with its command mod that no main turn started.
+It needs Claude Code 2.1.330 or later with mods on. With an updated Manager and seat, the copy uses
+a private local file and supports conversations up to 256 MiB, with up to 64 MiB per transcript
+record, if the host has room for the staging file and the independent copy.
+Older peers retain the 2 MiB limit. The new agent forks the copy before any model turn, and the
+source session keeps running unchanged. If the Manager has paused the source seat, retry when
+the seat is available again.
 
 - `cotal spawn --resume <id>` (foreground) is the primary surface: the transcript is on
   *your* machine, and errors are Claude's own stderr, inline.

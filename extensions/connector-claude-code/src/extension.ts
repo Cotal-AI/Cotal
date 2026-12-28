@@ -20,7 +20,7 @@ import { reopenClaudePickerFork, retainClaudePickerFork } from "./retained-picke
 import { assertForkPackage } from "./session-package.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
-import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
+import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, firstRunStructured, PERMISSION_MODE_ID } from "./structured-launch.js";
 import { applyPin } from "./session-state.js";
 import { reopenArgs } from "./session-reopen.js";
 
@@ -201,7 +201,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsSleep: process.platform !== "win32",
   sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
   // A live seat can be forked into a new one through the Manager (fork-source.ts).
-  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const, supportsFileSnapshotFork: true as const }),
   resumeTranscript: claudeResumeTranscript,
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch
@@ -221,11 +221,12 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   seatModes: claudeSeatModes,
   fixedOptions: [PERMISSION_MODE_ID],
   needsFullAccess: claudeNeedsFullAccess,
+  chooseClaudeSeatMode: opts => firstRunStructured(opts) ? "first-run-structured" : undefined,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     assertClaudeSavedSessionFork(opts);
     if (claudeSeatMode(opts) === "structured") {
       if (opts.model) assertServableModel(opts.model);
-      return buildStructuredLaunch(opts, STRUCTURED_ENTRY);
+      return { ...buildStructuredLaunch(opts, STRUCTURED_ENTRY), claudeSeatMode: opts.claudeSeatMode === "first-run-structured" ? "first-run-structured" : "structured" };
     }
     if (opts.fixedOptions && Object.keys(opts.fixedOptions).length) throw new Error("Claude Code permission-mode policy requires a structured seat.");
     if (opts.askPermissions && process.platform === "win32") throw new Error("Claude Code's terminal on Windows cannot send its permission requests to Cotal. Launch without seat-mode=interactive to be asked.");

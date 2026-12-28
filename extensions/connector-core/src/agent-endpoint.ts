@@ -15,6 +15,7 @@ import { sessionSteerHandler, sessionSteerLaneFor } from "./agent-session-steer.
 import type { SessionSteerAttachment } from "./session-steer-lane.js";
 import { optionHandlers, optionLaneFor } from "./agent-options.js";
 import { mcpHandlers, mcpLaneFor, nativeHandlers, nativeLaneFor } from "./agent-native.js";
+import { mcpOffNow } from "./mcp-consent.js";
 import { createSentStore, type SentReports } from "./sent-store.js";
 
 export interface AgentEndpoint {
@@ -124,7 +125,7 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; onOptionPendingChanged?(pending: boolean): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent; asleep?(): boolean; watchChanges?(changing: () => boolean): void },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; onOptionPendingChanged?(pending: boolean): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent; mcpLookAgain?: string; asleep?(): boolean; watchChanges?(changing: () => boolean): void },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   if (opts.dispatcher?.steer && opts.dispatcher.sessionSteer) throw new TypeError("a connector serves at most one of steer and session-steer");
@@ -168,7 +169,7 @@ export async function openAgentEndpoint(
   let onNative = (): void => {};
   const native = nativeLaneFor(ep.runtimeId, { warn });
   // MCP changes carry definitions in clear, so they are served only over a protected connection too.
-  const mcp = mcpLaneFor(ep.runtimeId, native, { warn, consent: opts.mcpConsent ?? "off" });
+  const mcp = mcpLaneFor(ep.runtimeId, native, { warn, consent: opts.mcpConsent ?? "off", denied: () => mcpOffNow(opts.mcpLookAgain) });
   let steer: SteerAttachment | undefined;
   const steerFor = lateSteer(() => steer);
   // The session-steer lane is the runtime's too, with its own keys and slot, and serves only where the

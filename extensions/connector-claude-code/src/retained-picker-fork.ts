@@ -77,7 +77,7 @@ function withProject<T>(opts: LaunchOpts, env: NodeJS.ProcessEnv,
 
 /** Ask the pinned Agent SDK to mint the native fork on disk without a turn. The helper sees one
  * transcript in a temporary profile, with no operator settings or credentials. */
-function materializeInIsolation<T>(reader: string, cwd: string, source: string, snapshot: string | { copyTo(path: string): void },
+function materializeInIsolation<T>(reader: string, cwd: string, source: string, snapshot: string,
   use: (id: string, write: (fd: number) => void) => T): T {
   const home = mkdtempSync(join(realpathSync(tmpdir()), "cotal-claude-fork-"));
   try {
@@ -86,8 +86,7 @@ function materializeInIsolation<T>(reader: string, cwd: string, source: string, 
     if (!project) throw new Error("cannot resolve isolated project");
     mkdirSync(project, { recursive: true, mode: 0o700 });
     const snapshotPath = join(project, `${source}.jsonl`);
-    if (typeof snapshot === "string") writeFileSync(snapshotPath, snapshot, { mode: 0o600, flag: "wx" });
-    else snapshot.copyTo(snapshotPath);
+    writeFileSync(snapshotPath, snapshot, { mode: 0o600, flag: "wx" });
     const id = execFileSync(process.execPath, [reader, "fork", cwd, source], { cwd, env, encoding: "utf8", timeout: 10_000,
       maxBuffer: MAX_RECORD_BYTES, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
     if (!isClaudeSessionId(id) || id.toLowerCase() === source.toLowerCase()) throw new Error("invalid fork destination");
@@ -96,13 +95,25 @@ function materializeInIsolation<T>(reader: string, cwd: string, source: string, 
 }
 
 export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv, reader: string,
-  snapshot?: string | { copyTo(path: string): void }): { path: string; ref: string } {
+  snapshot?: string | { fd: number; size: number; revision: string }): { path: string; ref: string } {
   try {
     if (!opts.cwd || !isClaudeSessionId(opts.resume)) throw new Error("missing Claude source");
     const cwd = opts.cwd, source = opts.resume;
     const seat = seatPin(opts);
-    if (snapshot !== undefined) return materializeInIsolation(reader, cwd, source, snapshot, (id, write) =>
+    if (typeof snapshot === "string") return materializeInIsolation(reader, cwd, source, snapshot, (id, write) =>
       withProject(opts, env, (store, pinned, assertCurrent) => publishFork(store, pinned, seat, id, write, assertCurrent)));
+    if (snapshot !== undefined) return withProject(opts, env, (store, pinned, assertCurrent) => {
+      const id = randomUUID(), bytes = BigInt(snapshot.size);
+      try {
+        const disk = statfsSync(pinned, { bigint: true });
+        if (disk.bavail * disk.bsize < bytes) throw noRoom(bytes);
+        return publishFork(store, pinned, seat, id, (output) =>
+          copyClaudeSavedTranscript(snapshot.fd, bytes, output, cwd, source, id, snapshot.revision), assertCurrent);
+      } catch (error) {
+        if (["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) throw noRoom(bytes);
+        throw error;
+      }
+    });
     return withProject(opts, env, (store, pinned, assertCurrent) => retainLocalFork({ store, pinned, seat, cwd, source, assertCurrent }, opts.resumeSource));
   } catch (error) {
     if (error instanceof ClaudeProjectRefused || error instanceof ClaudeTranscriptSizeError) throw error;

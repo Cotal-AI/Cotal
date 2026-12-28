@@ -142,17 +142,17 @@ function UpdateRows() {
     <Group label="Updates">
       {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : "ok"} />} operation={offer ? undefined : operation}
         actions={!(asking && !offer) && <>
-          {ended.action && <Button id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>}
+          {ended.action && <Button key={ended.action.intent ?? ended.action.step} id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>}
           <Button size="sm" variant="ghost" onClick={() => app.updates.putAway(ended.text)}>Dismiss</Button>
         </>} below={!offer && asking && <RestartQuestion />} />}
       {offer && <Row name="The update" title={offer.text} operation={operation} said={said}
         actions={!asking && <>
-          {offer.action && <Button size="sm" onClick={() => app.updateStep(offer.action!.step)}>{offer.action.label}</Button>}
-          {offer.fallback && <Button size="sm" variant="outline" onClick={() => app.updateStep(offer.fallback!.step)}>{offer.fallback.label}</Button>}
+          {offer.action && <Button key={offer.action.intent ?? offer.action.step} size="sm" onClick={() => app.updateStep(offer.action!.step)}>{offer.action.label}</Button>}
+          {offer.fallback && <Button key={offer.fallback.step} size="sm" variant="outline" onClick={() => app.updateStep(offer.fallback!.step)}>{offer.fallback.label}</Button>}
           <Button size="sm" variant="ghost" onClick={() => app.updates.dismiss()}>Not now</Button>
         </>} below={asking && <RestartQuestion />} />}
       {own && <Row name="The update" title={summary} operation={operation} said={said} below={asking && <RestartQuestion />} />}
-      {late && <Row name="Background service" title={late.text} operation={late.action?.step === "check" && !offer && !ended && !own ? operation : undefined} actions={late.action && !progressing(all.service) && <Button size="sm" variant="outline" onClick={() => app.updateStep(late.action!.step)}>{late.action.label}</Button>} />}
+      {late && <Row name="Background service" title={late.text} operation={late.action?.step === "check" && !offer && !ended && !own ? operation : undefined} actions={late.action && !progressing(all.service) && <Button key={late.action.step} size="sm" variant="outline" onClick={() => app.updateStep(late.action!.step)}>{late.action.label}</Button>} />}
     </Group>
   );
 }
@@ -237,7 +237,7 @@ function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeS
       ? <Button key="show" size="sm" variant="ghost" aria-label={`Show again: ${label}`} onClick={() => app.hidden.show(row)}>Show again</Button>
       : <Button key="hide" size="sm" variant="ghost" aria-label={`Hide: ${label}`} onClick={hide}>Hide</Button>
     : !asks && fix && !(switched && fix.action === "remove") && !(led === "apps" && fix.action === "apps")
-    && <Button size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;
+    && <Button key={fix.action === "fix" ? fix.label : fix.action} size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;
   // While the space connects, the service says how far it is, and that says more than that something runs.
   const shownAs = running && turning === "on" && operation!.state === "running" && word === "Reconnecting" ? { ...operation!, label: text, line: undefined } : operation;
   const below = question?.kind === "move" ? <Ask lead={question.lead} confirm="Move to this account" harmless onConfirm={() => void app.spaces.move(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>
@@ -294,6 +294,7 @@ function Agent({ agent, space, runs, terminal }: { agent: LocalAgent; space: str
       </>}
       below={asking && runs && <Ask lead={`Stop ${name}?`} confirm="Stop" onConfirm={() => { setAsking(false); void app.agents.stop(agent); }} onCancel={() => setAsking(false)}>It ends what it is working on now.</Ask>}>
       <span className="block">{agent.application}{agent.model ? ` (${agent.model})` : ""} in {space}{agent.state === "exited" ? ", ended" : !runs ? "" : time === "Just started" ? ", just started" : `, running for ${time}`}</span>
+      {agent.terminalReason === "claude-first-run" && <span className="block">This agent runs without Claude Code's screen because Claude Code's first setup wasn't finished when it started. New agents get a terminal once you run claude in one and finish that setup.</span>}
       <span title={agent.cwd} className="flex max-w-full font-mono text-xs"><span className="truncate">{folder}</span><span className="max-w-full shrink-0 truncate">{last}</span></span>
     </Row>
   );

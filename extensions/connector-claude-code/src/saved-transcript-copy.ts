@@ -4,7 +4,7 @@ import { assertClaudeTranscriptDigest, claudeTranscriptDeadline, claudeTranscrip
 
 /** The native journal is scoped by its top-level sessionId. Message IDs and parent links stay
  * together in the new session; nested references and message text keep their original bytes. */
-export function copyClaudeSavedTranscript(input: number, size: bigint, output: number, cwd: string, source: string, destination: string): void {
+export function copyClaudeSavedTranscript(input: number, size: bigint, output: number, cwd: string, source: string, destination: string, expectedRevision?: string): void {
   const hash = createHash("sha256");
   const deadline = claudeTranscriptDeadline();
   let exact = false;
@@ -17,7 +17,9 @@ export function copyClaudeSavedTranscript(input: number, size: bigint, output: n
     writeTranscriptBytes(output, Buffer.from(`${next}\n`));
   }
   if (!exact) throw new Error("the Claude transcript has no message for this session and directory");
-  assertClaudeTranscriptDigest(input, size, hash.digest("hex"), deadline);
+  const revision = hash.digest("hex");
+  if (expectedRevision !== undefined && expectedRevision !== revision) throw new Error("the live Claude transcript no longer matches the approved revision");
+  assertClaudeTranscriptDigest(input, size, revision, deadline);
 }
 
 /** Locate the field in already valid JSON so a fork does not reserialize the rest of the record. */
