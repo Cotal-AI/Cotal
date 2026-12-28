@@ -9638,10 +9638,12 @@ request as it was sent, and it then refuses a request for the same name that ask
 When a person starts an agent with such a persona directly or in a team file, the launcher adds the token that
 the person's own current grant names; `admin` names neither. Where the launcher cannot read that grant, it adds none. A team file that
 rejects its personas' permissions counts only the list a persona names, which can switch the default off and
-grants nothing. For a workflow run's spawn with such a persona it starts from the token that the run's admission
-(§14.8) names. On a user-auth mesh where it reads the starter's current grant itself, it adds the lesser of the
-two, and none where that read fails. On a static mesh it adds the token whose rows the admission's ceiling carries, and
-`artifacts` for a run that the operator's own credential started, although its ceiling carries no such rows. On a
+grants nothing. For a workflow run's spawn with such a persona, the run's admission (§14.8) sets the most that
+it adds. On a static mesh that is the token whose rows the admission's ceiling carries, or `artifacts` for a
+run that the operator's own credential started, although its ceiling carries no such rows. On a user-auth mesh
+it is the token in the scope of the admission's delegation. Where the manager reads the starter's current
+grant itself, it adds no more than that grant holds, and none when it cannot establish that the grant is the
+starter's own. On a
 hosted space the manager reads only the grant of the person's command-line login. Only the host can read the
 grant of any other starter, an agent or another login of the person, so the manager asks it for the admission's
 token. The host does not narrow a starter whose current grant holds `admin`. When the host refuses that token,
