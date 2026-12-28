@@ -104,5 +104,7 @@ try {
   removeSeatStore(root, a.lifecycleUid);
   assert(!existsSync(live.dir!));
   assert.deepEqual(snapshot(sibling.dir!), untouched);
-  console.log("seat skills smoke: read-only preview, isolated changes, a record replaced under its reader, retirement and corrupt list refusal passed");
+  const replaced = process.platform === "win32" ? "" : " a record replaced under its reader,";
+  console.log(`seat skills smoke: read-only preview, isolated changes,${replaced} retirement and corrupt list refusal passed`);
+  if (!replaced) console.log("seat skills smoke: a record replaced under its reader is not checked on Windows");
 } finally { rmSync(root, { force: true, recursive: true }); }
