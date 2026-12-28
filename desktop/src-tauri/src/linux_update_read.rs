@@ -58,8 +58,12 @@ pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> 
 /// The last proven install: the run last-installed.json names once the worker keeps a run record, the legacy applied file
 /// before it.
 pub(crate) fn read_applied(state: &Path) -> Result<Option<Receipt>, String> {
+    read_applied_with(state, read_pointer)
+}
+
+fn read_applied_with(state: &Path, read: impl Fn(&Path) -> Pointer) -> Result<Option<Receipt>, String> {
     if !has_record(state) { return update_receipt::read(state.join("applied.json").as_path()); }
-    last_installed(state).map(|run| run.map(|run| proven(&run))).map_err(|()| UNREADABLE.into())
+    last_installed(state, &read).map(|run| run.map(|run| proven(&run))).map_err(|()| UNREADABLE.into())
 }
 
 /// Whether the worker keeps a run record here: either pointer file or any run file. A read that fails counts as a record, so
@@ -75,9 +79,15 @@ fn has_record(state: &Path) -> bool {
 }
 
 /// A pointer can name a verified install before its ended record is committed. Until then there is no applied receipt.
-fn last_installed(state: &Path) -> Result<Option<Run>, ()> {
-    let attempt = read_pointer(&state.join("last-install.json"));
-    installed_named_by(state, read_pointer(&state.join("last-installed.json")), &attempt)
+fn last_installed(state: &Path, read: &impl Fn(&Path) -> Pointer) -> Result<Option<Run>, ()> {
+    let (proof, attempt) = install_pointers(state, read);
+    installed_named_by(state, proof, &attempt)
+}
+
+/// Read in reverse publication order so a proof cannot be combined with an attempt older than that proof.
+fn install_pointers(state: &Path, read: &impl Fn(&Path) -> Pointer) -> (Pointer, Pointer) {
+    let proof = read(&state.join("last-installed.json"));
+    (proof, read(&state.join("last-install.json")))
 }
 
 fn installed_named_by(state: &Path, pointer: Pointer, attempt: &Pointer) -> Result<Option<Run>, ()> {
@@ -133,8 +143,7 @@ fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAns
     // The window shows the pause only when it can see the worker's own reason itself: a pointer file present and not one exact
     // pointer. A pointer the app could not read is unknown and shows the unreadable result below, never a pause; so does a
     // pointer that reads but names a run that does not.
-    let last_install = read(&state.join("last-install.json"));
-    let last_installed = read(&state.join("last-installed.json"));
+    let (last_installed, last_install) = install_pointers(state, read);
     if matches!(last_install, Pointer::Invalid) || matches!(last_installed, Pointer::Invalid) {
         return paused();
     }
@@ -661,6 +670,64 @@ mod tests {
         format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{id}\",\"mode\":\"{mode}\",\"started\":{started},\
 \"state\":\"{state}\",\"stage\":\"{stage}\",\"outcome\":null,\"code\":null,\"changed\":\"{changed}\",\"installedBefore\":\"{WINDOW}\",\
 \"candidate\":{candidate},\"installedAfter\":null,\"resolvedBy\":null,\"ended\":null}}")
+    }
+
+    /// Publish the new attempt and proof after the reader takes its first pointer observation.
+    fn during_pointer_read(state: &State, prior: bool, write: bool) -> impl Fn(&Path) -> super::Pointer + '_ {
+        use std::cell::Cell;
+        if prior {
+            put(state, &format!("runs/{A}.json"), &installed_run(A, 1000, "0.205.0", WINDOW));
+            put(state, "last-install.json", &pointer(A));
+            put(state, "last-installed.json", &pointer(A));
+        }
+        let first = Cell::new(true);
+        move |path| {
+            let result = super::read_pointer(path);
+            if first.replace(false) && write {
+                put(state, &format!("runs/{B}.json"), &unended(B, "admin-install", 2000, "running", "install"));
+                put(state, "last-install.json", &pointer(B));
+                put(state, "last-installed.json", &pointer(B));
+            }
+            result
+        }
+    }
+
+    #[test]
+    fn the_first_install_can_publish_both_pointers_during_a_read() {
+        for write in [false, true] {
+            let state = state();
+            let read = during_pointer_read(&state, false, write);
+            let view = super::record_view_with(&state.0, WINDOW, |_| UnitAnswer::Read {
+                active_state: "activating".into(), invocation_id: B.into(),
+            }, read);
+            assert_eq!((view.phase, view.unresolved), (if write { "installing" } else { "idle" }, None));
+
+            let state = self::state();
+            // A waiting record opts into the run reader before either pointer exists.
+            put(&state, &format!("runs/{B}.json"), &unended(B, "admin-install", 2000, "waiting", "lock"));
+            let read = during_pointer_read(&state, false, write);
+            assert!(super::read_applied_with(&state.0, read).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_new_install_published_during_a_read_supplies_the_active_unit() {
+        for write in [false, true] {
+            let state = state();
+            let read = during_pointer_read(&state, true, write);
+            let asked = std::cell::RefCell::new(Vec::new());
+            let view = super::record_view_with(&state.0, WINDOW, |unit| {
+                asked.borrow_mut().push(unit.to_owned());
+                UnitAnswer::Read { active_state: "activating".into(), invocation_id: B.into() }
+            }, read);
+            assert_eq!((view.phase, view.unresolved), (if write { "installing" } else { "current" }, None));
+            assert_eq!(asked.into_inner(), if write { vec!["cotal-package-update@admin-install.service"] } else { vec![] });
+
+            let state = self::state();
+            let read = during_pointer_read(&state, true, write);
+            let applied = super::read_applied_with(&state.0, read).unwrap().unwrap();
+            assert_eq!(applied.target, WINDOW, "the proof read before publication still names A");
+        }
     }
 
     /// B, the newest run, either recorded its own end before stage install (failed lock-wait or stopped, changed no) or never
