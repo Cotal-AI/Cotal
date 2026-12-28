@@ -12,7 +12,7 @@ If you started a space with `--serve artifacts` in an earlier release and want s
 
 If another account or a company group can write to `%LOCALAPPDATA%\Cotal`, Cotal leaves the folder as it is and shows the repair command when it refuses to save the space list or selection, skills or their settings, trusted projects, prepared spaces, remembered chats, or other protected records. Other writers still remove grants to Everyone, Authenticated Users and Users when they secure their files and folders, as before. Agents that already run go on.
 
-The PowerShell repair limits access to the folder and items that inherit its permissions. Files already inside keep their own access entries.
+The PowerShell repair limits access to the folder and items that inherit its permissions. Files and folders already inside keep their own access entries.
 
 A Cotal folder that is a link or a junction is refused as well, also one that worked before. No command repairs that. Stop your agents and Cotal's background service, remove the link, move the real folder to its place, and start Cotal again.
 
