@@ -20,7 +20,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { DEV_OWNER, principalKey, registry, type AgentHandle, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
-import { resolveOnPath, trustProject } from "@cotal-ai/workspace";
+import { resolveOnPath, trustProject, windowsAgentPath } from "@cotal-ai/workspace";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
 import type { ApplicationPathRead } from "../src/connector-inventory.js";
@@ -86,6 +86,19 @@ const routes: Array<[string, (m: Manager, runtime: Runtime) => Launch]> = [
 ];
 
 try {
+  {
+    const installed = "C:\\Users\\owner\\AppData\\Local\\Cotal";
+    const manager = { installed, node: `${installed}\\daemon\\mr\\0123456789abcdef01234567` };
+    const accountNode = "C:\\Tools\\Node";
+    const system = "C:\\Windows\\System32";
+    const realpath = (dir: string) => dir === "C:\\CotalAlias" ? installed : dir;
+    check("a seat without an account Node gets the Manager's copy, and the app's folder in no spelling",
+      windowsAgentPath(`${installed};${system};C:\\CotalAlias;"${installed.toUpperCase()}\\"`, manager, realpath) === `${system};${manager.node}`);
+    check("the account's Node stays before the Manager's copy, also when the service listed both Cotal folders first",
+      windowsAgentPath(`${installed};${manager.node};${system};${accountNode}`, manager, realpath) === `${system};${accountNode};${manager.node}`);
+    check("a path without the app's folder, and a Manager the service doesn't host, change nothing",
+      windowsAgentPath(`${system};${accountNode}`, manager, realpath) === `${system};${accountNode}` && windowsAgentPath(`${installed};${system}`, undefined, realpath) === `${installed};${system}`);
+  }
   program(account, "proof-app");
   for (const [label, route] of routes) {
     const { manager, runtime, spawned, read } = await managerReading([{ path: account }]);
@@ -185,7 +198,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 12;
+const EXPECTED_CHECKS = 15;
 if (passed() + failed() !== EXPECTED_CHECKS) check(`ran ${passed() + failed()} of ${EXPECTED_CHECKS} checks`, false);
 console.log(`seat-launch-path.smoke: ${passed()} passed, ${failed()} failed`);
 finish();
