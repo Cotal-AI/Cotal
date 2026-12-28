@@ -13,7 +13,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, credsAuthenticator, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
+import { connect, credsAuthenticator, headers, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
+import { jetstream } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   aclBucket, aclKey, anycastSubject, beginPut, commitPut, ARTIFACTS_CAPABILITY, ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, chatStream, chatSubject, chatSubjectPrefix, closeFileSharer, composeSpaceAuth, CotalEndpoint, createBrokerAuth,
@@ -31,7 +32,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 48;
+const EXPECTED_CELLS = 50;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -94,7 +95,7 @@ async function run(kind: Kind): Promise<void> {
     return ep;
   };
   const provisionerEp = await started({ creds: provisioner, card: { id: provisionerId.id, name: "provisioner", role: "provisioner", kind: "agent" } });
-  const acls = await new Kvm(await dial(provisioner)).open(aclBucket(space));
+  const provisionerNc = await dial(provisioner), acls = await new Kvm(provisionerNc).open(aclBucket(space));
 
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
   await requestAccounts[kind].save(store);
@@ -214,9 +215,11 @@ async function run(kind: Kind): Promise<void> {
   const reopened = await isClosed(main);
   await closeFileSharer(main);
   cell("a closed lifecycle opens never again, and closing it a second time succeeds", reopened && await isClosed(main) && await fileSharerState(main) === "closed");
-  const early = sharerOf("early");
+  const early = sharerOf("early"), written = (await acls.status()).streamInfo.state.last_seq;
   await closeFileSharer(early);
-  cell("a lifecycle that is closed before it was opened does not open", await fileSharerState(early) === "closed" && await isClosed(early));
+  const mark = await acls.get(aclKey(principalKey(DEV_OWNER, early.actor).key, early.lifecycleUid));
+  cell("a lifecycle that is closed before it was opened does not open, and the close writes its mark alone, never a row that is live",
+    await fileSharerState(early) === "closed" && await isClosed(early) && mark?.operation === "PURGE" && mark.revision === written + 1, { mark: mark?.operation, at: mark?.revision, written });
   const next = { ...main, lifecycleUid: mintLifecycleUid() }, successor = await service(next);
   const lasting = sharerOf("lasting"), gave = await giveArtifact(await service(lasting), randomBytes(400), meta, ann.who);
   await closeFileSharer(lasting);
@@ -242,6 +245,21 @@ async function run(kind: Kind): Promise<void> {
     const agent = await agentOf(actor, DEV_OWNER, [...reads]), s: FileSharer = { ...main, actor, lifecycleUid: agent.who.lifecycleUid }, was = await acls.get(keyOf(s));
     const tried = await Promise.all([openFileSharer(s, newIdentity()), closeFileSharer(s), fileSharerState(s)].map((p) => (p as Promise<unknown>).then(() => "done", code))), is = await acls.get(keyOf(s));
     cell(`${who} is not opened, closed or read as a file sharer, and its rights stay as they were`, tried.every((r) => r === "not-a-file-sharer") && is?.operation === "PUT" && is.revision === was?.revision, { tried, is: is?.operation });
+  }
+  {
+    // Every reader of these rows takes one under an operation it does not know as live.
+    const odd = (s: FileSharer, record: object) => {
+      const h = headers();
+      h.set("KV-Operation", "OTHER");
+      return jetstream(provisionerNc).publish(`$KV.${aclBucket(space)}.${keyOf(s)}`, JSON.stringify({ allowSubscribe: [], issuedAllowSubscribe: [], revision: 1, updatedAt: 1, ...record }), { headers: h });
+    };
+    const mine = sharerOf("odd"), agents = sharerOf("oddAgent"), at = (await odd(agents, {})).seq;
+    await odd(mine, { fileSharer: true });
+    const state = await fileSharerState(mine);
+    await closeFileSharer(mine);
+    const tried = await Promise.all([openFileSharer(agents, newIdentity()), closeFileSharer(agents), fileSharerState(agents)].map((p) => (p as Promise<unknown>).then(() => "done", code)));
+    cell("a row under an operation nobody knows is live: a file sharer's is closed for good, and another's is refused and stays",
+      state === "open" && (await acls.get(keyOf(mine)))?.operation === "PURGE" && await isClosed(mine) && tried.every((r) => r === "not-a-file-sharer") && (await acls.get(keyOf(agents)))?.revision === at, { state, tried });
   }
   const lost = (await Promise.all(Array.from({ length: 20 }, async (_, i) => {
     const s = sharerOf(`contested${i}`);

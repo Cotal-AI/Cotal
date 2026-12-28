@@ -1,7 +1,9 @@
 /** The credential of a service that stores files and gives each to one agent (SPEC 13.23 "Service callers"), and
  *  the rights row that lets it. The file service answers a caller only while that row is live, so closing
  *  the row ends the service's access at once, also for a credential that has not expired. */
+import { jetstream } from "@nats-io/jetstream";
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
+import { headers, type NatsConnection } from "@nats-io/transport-node";
 import { drainAndClose } from "./connection-cleanup.js";
 import { isCasLoss } from "./endpoint-records.js";
 import { newIdentity, type Identity } from "./identity.js";
@@ -48,10 +50,14 @@ export async function openFileSharer(sharer: FileSharer, identity: Identity): Pr
  *  command. One that began before may still finish, and files it shared stay with their recipients. Closing again does
  *  the same, and closing one that was never opened keeps it from being opened later. An agent's lifecycle is refused. */
 export function closeFileSharer(sharer: FileSharer): Promise<void> {
-  return changeRow(sharer, async (kv, key, row) => {
+  return changeRow(sharer, async (kv, key, row, nc) => {
     if (row && removed(row)) return;
-    // A purge cannot require that the key is still empty, so a lifecycle that was never opened gets its row first.
-    await kv.purge(key, { previousSeq: row?.revision ?? await putRow(kv, key, row) });
+    // What `kv.purge` writes. That one drops the condition when no row was there, and would then remove one written since.
+    const mark = headers();
+    mark.set("KV-Operation", "PURGE");
+    mark.set("Nats-Rollup", "sub");
+    mark.set("Nats-Expected-Last-Subject-Sequence", String(row?.revision ?? 0));
+    await jetstream(nc).publish(`$KV.${aclBucket(sharer.auth.space)}.${key}`, "", { headers: mark });
   });
 }
 
@@ -64,7 +70,8 @@ export function fileSharerState(sharer: FileSharer): Promise<FileSharerState> {
   });
 }
 
-const removed = (row: KvEntry): boolean => row.operation !== "PUT";
+/** As every reader of these rows judges it: one under an operation that nobody knows is live. */
+const removed = (row: KvEntry): boolean => row.operation === "DEL" || row.operation === "PURGE";
 
 /** This lifecycle's row, or its mark after a close. An agent that reads no channel has the same empty lists, so only
  *  {@link AclRecord.fileSharer} says that the row is a file sharer's. */
@@ -84,11 +91,11 @@ function putRow(kv: KV, key: string, row: KvEntry | null): Promise<number> {
 }
 
 /** Run `act` on the row just read, and again when the row changed in between. */
-function changeRow(sharer: FileSharer, act: (kv: KV, key: string, row: KvEntry | null) => Promise<unknown>): Promise<void> {
-  return withRow(sharer, async (kv, key) => {
+function changeRow(sharer: FileSharer, act: (kv: KV, key: string, row: KvEntry | null, nc: NatsConnection) => Promise<unknown>): Promise<void> {
+  return withRow(sharer, async (kv, key, nc) => {
     let lost: unknown;
     for (let attempt = 0; attempt < 5; attempt++) {
-      try { return void await act(kv, key, await readRow(kv, key)); }
+      try { return void await act(kv, key, await readRow(kv, key), nc); }
       catch (e) { if (!isCasLoss(e)) throw e; lost = e; }
     }
     throw new Error(`the file sharer ${key} kept changing; try again`, { cause: lost });
@@ -96,10 +103,10 @@ function changeRow(sharer: FileSharer, act: (kv: KV, key: string, row: KvEntry |
 }
 
 /** Run `act` on this lifecycle's row, over a credential that reaches no other lifecycle's. */
-async function withRow<T>({ auth, servers, tls, actor, lifecycleUid }: FileSharer, act: (kv: KV, key: string) => Promise<T>): Promise<T> {
+async function withRow<T>({ auth, servers, tls, actor, lifecycleUid }: FileSharer, act: (kv: KV, key: string, nc: NatsConnection) => Promise<T>): Promise<T> {
   const { key } = principalKey(DEV_OWNER, actor);
   const creds = await mintCreds(auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: key, lifecycleUid } });
   const nc = await connectOperation(servers, { creds, tls, space: auth.space }, { maxReconnectAttempts: 0, timeout: 5_000 });
-  try { return await act(await new Kvm(nc).open(aclBucket(auth.space), { allow_direct: true }), aclKey(key, lifecycleUid)); }
+  try { return await act(await new Kvm(nc).open(aclBucket(auth.space), { allow_direct: true }), aclKey(key, lifecycleUid), nc); }
   finally { await drainAndClose(nc); }
 }
