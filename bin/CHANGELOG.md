@@ -1,5 +1,33 @@
 # cotal-ai
 
+## 0.244.0
+
+### Minor Changes
+
+- 7e9e256: Starting an agent in this terminal on another person's event channel now says when it gets only the activity.
+  A Manager still refuses starts that name another person's event channel.
+
+### Patch Changes
+
+- a497b36: On Windows, Pi agents that you start from the app, the dashboard or with `cotal spawn --detach` work when Pi was installed with its official installer, and Cotal can list that Pi's models and commands. Setup explains that they need no connection of your personal Pi chats, which is not supported on Windows yet.
+- 8f5dea2: Pi agents keep the instructions from their agent file when Pi reloads its resources, for example after a change to the agent's skills or limits.
+- Updated dependencies [ee6792d]
+- Updated dependencies [4de45ad]
+- Updated dependencies [59c2606]
+- Updated dependencies [a497b36]
+- Updated dependencies [7e9e256]
+  - @cotal-ai/connector-core@0.244.0
+  - @cotal-ai/cli@0.244.0
+  - @cotal-ai/core@0.244.0
+  - @cotal-ai/manager@0.244.0
+  - @cotal-ai/auth@0.244.0
+  - @cotal-ai/delivery@0.244.0
+  - @cotal-ai/registry@0.244.0
+  - @cotal-ai/runtime@0.244.0
+  - @cotal-ai/owner-session@0.244.0
+  - @cotal-ai/workspace@0.244.0
+  - @cotal-ai/seat@0.244.0
+
 ## 0.243.1
 
 ### Patch Changes
