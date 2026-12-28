@@ -723,10 +723,10 @@ cotal tags set <channel> <category:value> [--space <s>] [--server <url>] [--json
 ```
 
 Display labels are shared on user-auth meshes. You can list and edit them from your own signed-in
-web or terminal session with `tags` and permission to read the channel. A started agent can add, set and
-remove one channel's labels with its own credential when every start in its chain is an issued spawn up to a
-person's own signed-in session and each link holds `tags` and covers that channel. Started agents cannot list
-labels, and connected chats cannot use these commands in this release.
+web or terminal session with `tags` and permission to read the channel. A Manager-started agent can
+list and edit labels with its own credential using `cotal_tags`. Every start in its chain must be an
+issued spawn up to a live, signed-in session of the same owner. The agent and each link need `tags`
+and channel read access. Connected chats cannot use these commands.
 Use a concrete channel name, with an optional leading `#`. A label is `name` or `name:value`.
 Each part starts with a lowercase ASCII letter or digit and holds up to 64 letters, digits,
 underscores, or hyphens. `set` replaces all values in one category and keeps any bare label
@@ -957,6 +957,8 @@ rejects it the Next says to run the follow again, which mints one from the curre
 `--json` each line is one record: `{"schemaVersion":1,"stream":"history","type":<type>,"target":…,"receivedAt":…,"data":…}`.
 When the follow starts, it writes a `snapshot` holding the window, then one `event` per message
 that matches the filters. A time-based `--since` applies to both the snapshot and live messages.
+In a finite JSON read, a follow snapshot, or a follow event, a reply includes `replyTo` with the
+original message ID. A message without a reply parent omits `replyTo`.
 A sequence cutoff applies only to the snapshot because live events have no `seq`.
 An `error` record names a failure on the live feed, and a lost
 connection is one `TARGET_UNAVAILABLE` error. A

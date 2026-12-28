@@ -189,10 +189,10 @@ function goalResultCall(goalId: string): string {
 
 const CHECK_SPAWN = "Check the roster for the seat or ask the operator to check the manager.";
 
-function unknownSpawnSubmission(name: string, goalId: string, reason: string | undefined, canInvoke: boolean): ToolResult {
+function unknownSpawnSubmission(name: string, goalId: string, reason: string | undefined, canInvoke: boolean, files: string): ToolResult {
   const next = canInvoke ? goalResultCall(goalId) : CHECK_SPAWN;
   const followUp = canInvoke ? `Next: ${next} as this same caller.` : next;
-  const message = `Spawn submission for ${name} has an unknown outcome for goal "${goalId}". Acceptance has not been confirmed; the seat may appear later. Do NOT retry: another submission could create a second lifecycle. ${reason ?? "The submission wait ended."} ${followUp} A missing result does not prove the submission failed.`;
+  const message = `Spawn submission for ${name} has an unknown outcome for goal "${goalId}". Acceptance has not been confirmed; the seat may appear later. Do NOT retry: another submission could create a second lifecycle. ${reason ?? "The submission wait ended."} ${followUp} A missing result does not prove the submission failed.${files}`;
   return { text: message, structured: { status: "unknown", name, goalId, next, message } };
 }
 
@@ -202,7 +202,7 @@ type SpawnData = {
   once?: { goalId: string; deadlineAt?: number }; waitingFor?: string; startupNotice?: string;
 };
 
-function spawnPinAudit(lead: string, name: string, data: SpawnData, manager: string | undefined, pending: boolean, canInvoke: boolean): ToolResult | undefined {
+function spawnPinAudit(lead: string, name: string, data: SpawnData, manager: string | undefined, pending: boolean, canInvoke: boolean, files: string): ToolResult | undefined {
   if (!data.pinAudit) return undefined;
   // Only the pin read failed. Report the allocated seat so the caller does not launch another.
   const { requested, error: auditError, unreported } = data.pinAudit;
@@ -220,7 +220,7 @@ function spawnPinAudit(lead: string, name: string, data: SpawnData, manager: str
   const followUp = pending
     ? `An identical retry in this session while it is starting returns the same goal. ${checkSeat}`
     : `It is running, so spawning it again would start a second agent. ${checkModel}`;
-  const message = `${lead} (id ${id}, manager ${manager}${agent ? `, harness ${agent}` : ""}${mode ? `, runtime ${mode}` : ""})${goalId ? `, accepted goal "${goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ${followUp}`;
+  const message = `${lead} (id ${id}, manager ${manager}${agent ? `, harness ${agent}` : ""}${mode ? `, runtime ${mode}` : ""})${goalId ? `, accepted goal "${goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ${followUp}${files}`;
   return {
     text: message,
     structured: {
@@ -248,7 +248,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         "To start a saved persona instead, pass its name and no persona; cotal_personas lists them. Pass persona.save: true, or use cotal_persona, only for a persona worth reusing. " +
         'Example: `{name: "reviewer", join: ["review.login-page"], persona: {description: "Reviews login changes for the app lead. Send sign-in bugs here.", prompt: "You review the login page change and report each finding with its file and line.", allowSubscribe: ["review.login-page"], allowPublish: ["review.login-page"]}, prompt: "Read the brief on #review.login-page, post your findings there.", once: true}` ' +
         "The new agent can read and post wherever its persona allows. A persona you pass here, or an operator's persona, that names no channels gets your read and post grants and no more; one you save with cotal_persona gets only the channels it lists. Give a helper only the channels its job needs. " +
-        "On a mesh that checks grants, a spawn that asks for more than you hold is refused. It gets one of your capabilities only if its persona lists it in capabilities. To let it call an endpoint command you can call, list it in persona.endpoints, such as [{endpoint: \"com.example.orders\", commands: [\"list\"]}]. A per-user auth mesh refuses endpoints in a persona, because the operator grants endpoint access there, so ask the user if the job needs it. " +
+        "On a mesh that checks grants, a spawn that asks for more than you hold is refused. It gets one of your capabilities only if its persona lists it in capabilities, with one exception: when the persona names no capabilities, the helper gets your file permission, so that it can send and open files as you can. To let it call an endpoint command you can call, list it in persona.endpoints, such as [{endpoint: \"com.example.orders\", commands: [\"list\"]}]. A per-user auth mesh refuses endpoints in a persona, because the operator grants endpoint access there, so ask the user if the job needs it. " +
         (canListEndpoints
           ? "cotal_orientation shows what you hold, and cotal_endpoints the endpoint commands you can call. "
           : "Your orientation card shows what you hold. The operator can confirm any endpoint access the helper needs. ") +
@@ -267,13 +267,14 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             subscribe: z.array(z.string()).optional().describe("Channels the helper reads at start. Omit every channel field to take your own read and post grants; pass [] for none."),
             allowSubscribe: z.array(z.string()).optional().describe("Channels the helper may read. Each must be one you may read."),
             allowPublish: z.array(z.string()).optional().describe("Channels the helper may post to. Each must be one you may post to."),
-            capabilities: z.array(z.string()).optional().describe("Capabilities to hand on, such as spawn, run or artifacts. Each must be one you hold."),
+            capabilities: z.array(z.string()).optional().describe("Capabilities to hand on, such as spawn, run or artifacts. Each must be one you hold. Omit it, and the helper gets your file permission. A list, [] included, is all the helper gets."),
             endpoints: z.array(z.object({ endpoint: z.string(), commands: z.array(z.string()).min(1), instanceId: z.string().optional() }).strict()).optional().describe("Endpoint commands to hand on, as { endpoint, commands } entries such as { endpoint: \"com.example.orders\", commands: [\"list\"] }. Each must be one you hold. Add instanceId to hand on a command you hold on one instance of the endpoint."),
+            tags: z.array(z.string()).optional().describe("Up to 32 distinct persona tags, such as code or area:billing. They are the author's own words and grant no access."),
             save: z.boolean().optional().describe("Also save this persona to the catalog under `name`, for a broad persona worth reusing. A name already in the catalog is refused before anything starts."),
           })
           .strict()
           .optional()
-          .describe("Define the helper on this spawn instead of from a catalog file: `prompt` (who it is), with optional `role`, `model`, `variant`, `description`, `subscribe`, `allowSubscribe`, `allowPublish`, `capabilities`, `endpoints` and `save`. Not saved unless `save` is true."),
+          .describe("Define the helper on this spawn instead of from a catalog file: `prompt` (who it is), with optional `role`, `model`, `variant`, `description`, `subscribe`, `allowSubscribe`, `allowPublish`, `capabilities`, `endpoints`, `tags` and `save`. Not saved unless `save` is true."),
         join: z
           .array(z.string())
           .optional()
@@ -366,15 +367,16 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // failed launch, and the caller's retry starts a second agent on the same work.
           const pending = reply.code === "uncertain";
           const accepted = reply.data as { goalId?: string; submissionUnknown?: boolean } | undefined;
+          const files = reply.fileNotice === undefined ? "" : ` ${reply.fileNotice}`;
           if (!reply.ok && !pending && reply.outcome === "unknown" && accepted?.goalId && !accepted.submissionUnknown) {
             const goalId = accepted.goalId;
             const followUp = canInvoke ? `Read the outcome with ${goalResultCall(goalId)} as this same caller.` : CHECK_SPAWN;
-            const message = `Spawn for ${name} was accepted as goal "${goalId}", but its outcome is not known yet. It may still be starting or may already have succeeded. An identical retry in this session returns the same goal instead of submitting another spawn. ${followUp}`;
+            const message = `Spawn for ${name} was accepted as goal "${goalId}", but its outcome is not known yet. It may still be starting or may already have succeeded. An identical retry in this session returns the same goal instead of submitting another spawn. ${followUp}${files}`;
             return { text: message, structured: { status: "unknown", name, goalId, manager: reply.instanceId, message } };
           }
           if (!reply.ok && accepted?.submissionUnknown && accepted.goalId)
-            return unknownSpawnSubmission(name, accepted.goalId, reply.error, canInvoke);
-          if (!reply.ok && !pending) return err(`Couldn't spawn ${name}: ${renderLifecycleBlocked(reply.error ?? "manager refused", reply)}`);
+            return unknownSpawnSubmission(name, accepted.goalId, reply.error, canInvoke, files);
+          if (!reply.ok && !pending) return err(`Couldn't spawn ${name}: ${renderLifecycleBlocked(reply.error ?? "manager refused", reply)}${files}`);
           const d = reply.data as SpawnData | undefined;
           const actual = d?.name ?? name; // the manager auto-numbers on a collision — report what it spawned
           const mode = d?.mode;
@@ -384,11 +386,11 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // `actual`, not silently address the wrong peer later (the tool result is the only channel).
           const lead = actual !== name ? `"${name}" was taken — spawning ${who} instead` : `Spawning ${who}`;
           const pin = d?.model ? ` recorded model ${JSON.stringify(d.model)}` : "";
-          const partial = d && spawnPinAudit(lead, actual, d, d.executor?.lifecycleUid ?? reply.instanceId, pending, canInvoke);
+          const partial = d && spawnPinAudit(lead, actual, d, d.executor?.lifecycleUid ?? reply.instanceId, pending, canInvoke, files);
           if (partial) return partial;
           if (pending) {
             const goalId = d?.goalId;
-            const message = `${lead}${pin} (id ${d?.actor}, manager ${d?.executor?.lifecycleUid}): accepted${goalId ? ` as goal "${goalId}"` : ""}, but its readiness outcome is not known yet. It may still be starting. An identical retry by this caller while it is starting returns this same goal, not another seat. Watch cotal_roster for ${shownSpawnName(actual, seatId)} or inspect it before deciding what to do.`;
+            const message = `${lead}${pin} (id ${d?.actor}, manager ${d?.executor?.lifecycleUid}): accepted${goalId ? ` as goal "${goalId}"` : ""}, but its readiness outcome is not known yet. It may still be starting. An identical retry by this caller while it is starting returns this same goal, not another seat. Watch cotal_roster for ${shownSpawnName(actual, seatId)} or inspect it before deciding what to do.${files}`;
             return { text: message, structured: { status: "starting", name: actual, goalId, id: seatId, manager: reply.instanceId, message } };
           }
           // A once spawn names its task and says how the result can reach the spawner.
@@ -399,7 +401,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // The manager's word that nothing wakes the seat while idle: a DM to it waits for a turn
           // somebody else starts, so the spawner must not hand it work and go idle waiting.
           const wake = d?.startupNotice ? ` It joined, but ${d.startupNotice}. A message to it waits until someone starts its next turn.` : "";
-          return ok(spawnResult({ requested: name, started: who, renamed: actual !== name, agent: d?.agent, mode, model: d?.model, join, waitingFor: d?.waitingFor, once: d?.once !== undefined }) + task + wake);
+          return ok(spawnResult({ requested: name, started: who, renamed: actual !== name, agent: d?.agent, mode, model: d?.model, join, waitingFor: d?.waitingFor, once: d?.once !== undefined }) + task + wake + files);
         } catch (e) {
           return controlFailure(`Couldn't spawn ${name}`, e);
         }
@@ -599,8 +601,9 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         subscribe: z.array(z.string()).optional().describe("Optional active read set written into the persona file. Wins over subscribe: in the prompt's frontmatter."),
         allowSubscribe: z.array(z.string()).optional().describe("Optional read ACL written into the persona file. Wins over allowSubscribe: in the prompt's frontmatter."),
         allowPublish: z.array(z.string()).optional().describe("Optional post ACL written into the persona file. Wins over allowPublish: in the prompt's frontmatter."),
-        capabilities: z.array(z.string()).optional().describe("Optional capabilities written into the persona file, such as spawn, run or artifacts. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass [] to clear it. Capabilities in the prompt's frontmatter are dropped."),
+        capabilities: z.array(z.string()).optional().describe("Optional capabilities written into the persona file, such as spawn, run or artifacts. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way. Pass [] for none: a later spawn then adds nothing, while a persona without the field gives its agent the file permission of the agent that spawns it. Capabilities in the prompt's frontmatter are dropped."),
         endpoints: z.array(z.object({ endpoint: z.string(), commands: z.array(z.string()).min(1), instanceId: z.string().optional() }).strict()).optional().describe("Optional endpoint commands written into the persona file, as { endpoint, commands } entries, with instanceId for a command held on one instance. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass [] to clear it. Endpoints in the prompt's frontmatter are dropped."),
+        tags: z.array(z.string()).optional().describe("Up to 32 distinct persona tags, such as code or area:billing. They are the author's own words and grant no access. Explicit tags win over prompt frontmatter. Frontmatter alone sets tags only on a new definition. On a redefine, omit tags to keep the saved list or pass [] to clear it."),
         announce: z
           .string()
           .optional()
@@ -611,7 +614,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       async run(
         agent,
         _config,
-        { name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, announce }: {
+        { name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, tags, announce }: {
           name: string;
           prompt: string;
           instance?: string;
@@ -623,11 +626,14 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           allowPublish?: string[];
           capabilities?: string[];
           endpoints?: PersonaEndpoint[];
+          tags?: string[];
           announce?: string;
         },
       ) {
         try {
-          const reply = await agent.definePersona({ name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, announce });
+          const definition = { name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, announce,
+            ...(tags !== undefined ? { tags } : {}) };
+          const reply = await agent.definePersona(definition);
           const target = `\`name\` set to \`${name}\`${instance === undefined ? "" : ` and \`instance\` set to \`${instance}\``}`;
           if (reply.definitionOutcome === "unknown") {
             const readback = `Read back with \`cotal_personas\` on the same manager before acting. Pass ${target}.`;
@@ -677,7 +683,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       name: "cotal_personas",
       title: "Cotal: list or show personas",
       description:
-        "Read the workspace persona catalog the manager owns (.cotal/agents). Omit `name` to list spawnable persona names (role, model, and a one-line description when you own the file). Pass `name` to show one card you own, including the persona body. Same ownership as cotal_persona: a file you do not own lists as a name only, while unauthorized, unknown, and unparseable shows are all not-found. Use this to see whether a name is taken before cotal_persona, or what a teammate's persona says, without shelling out. Pass `instance` to read one manager's catalog when the owner has several managers.",
+        "Read the workspace persona catalog the manager owns (.cotal/agents). Omit `name` to list spawnable persona names (role, model, a one-line description and the author's tags when you own the file). Pass `name` to show one card you own, including the persona body. Same ownership as cotal_persona: a file you do not own lists as a name only, while unauthorized, unknown, and unparseable shows are all not-found. Use this to see whether a name is taken before cotal_persona, or what a teammate's persona says, without shelling out. Pass `instance` to read one manager's catalog when the owner has several managers.",
       schema: {
         name: z
           .string()
@@ -696,6 +702,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
               role?: string;
               model?: string;
               description?: string;
+              tags?: string[];
               owner?: string;
               persona?: string;
               error?: string;
@@ -710,6 +717,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
               .join("  ");
             const lines = [`Persona \`${row.name ?? name}\`${meta ? `  ${meta}` : ""}`];
             if (row.description) lines.push(row.description);
+            if (row.tags?.length) lines.push(`tags, as its author wrote them: ${row.tags.join(", ")}`);
             if (row.persona) lines.push("", row.persona);
             return ok(lines.join("\n"));
           }
@@ -720,6 +728,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             role?: string;
             model?: string;
             description?: string;
+            tags?: string[];
             owner?: string;
             error?: string;
           }> })?.personas) ?? [];
@@ -728,7 +737,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             if (p.error) return `${p.name}  ⨯ unparseable`;
             const meta = [p.role, p.model && `model=${p.model}`, p.owner && `owner=${p.owner}`].filter(Boolean).join("  ");
             const head = meta ? `${p.name}  ${meta}` : p.name;
-            return p.description ? `${head}\n  ${p.description}` : head;
+            return [head, p.description, p.tags?.length ? `tags, as its author wrote them: ${p.tags.join(", ")}` : undefined].filter(Boolean).join("\n  ");
           });
           return ok(`Personas in the manager catalog (${personas.length}):\n${lines.join("\n")}`);
         } catch (e) {

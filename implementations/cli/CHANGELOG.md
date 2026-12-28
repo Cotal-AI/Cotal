@@ -1,5 +1,43 @@
 # @cotal-ai/cli
 
+## 0.241.0
+
+### Minor Changes
+
+- 9b9aaaf: A conversation connected with `cotal_connect` can now be approved to open files and send none, on a mesh that advertises conversation selection version 2. The request itself asks for the same as before, so what the approval page offers from the start does not change. The conversation gets exactly what the person approves. A conversation approved before this release keeps its access and reconnects without a new approval. After a downgrade, a conversation approved in version 2 needs a new approval.
+- 8013f29: Clean refuses `--dms` outside `clean history` without removing anything.
+- 8013f29: `cotal join` refuses an explicitly empty `--creds` path before contacting the broker.
+
+### Patch Changes
+
+- 8013f29: JSON history includes the original message ID when a message is a reply.
+- 8013f29: The npm install guide explains why older Node.js versions can select legacy Cotal releases and shows how to request the latest release explicitly.
+- a2e67da: Set, clear and read persona tags through the Manager. These tags are the persona author's own words and give no access.
+- 8013f29: Persona YAML tag warnings name the file and location without printing the YAML value or changing whether the definition loads.
+- b02cfd2: The app says some things in plainer words. Before you sign in, the sidebar says Not connected. The button beside a change that can't be stopped is called Finish in background. The app and `cotal host full-access` now describe the choice about Full access in the same words, and `cotal daemon repair` names what it changes in plainer words too.
+- 8013f29: A service start preview with `--idle-exit` on a regular process service warns that the flag is manager-only and predicts no new instance.
+- 638843b: Choose skills for your own agents from a signed-in client on another computer. The client needs the explicit skills scope, and `cotal host skills deny` blocks adding and changing on the computer that runs the agents.
+- 8013f29: The dashboard and command line report when direct-message history is unreadable. SDK callers can opt in to a rejected read with `throwOnDenied`.
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [23d118a]
+- Updated dependencies [21eff9d]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [b02cfd2]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+- Updated dependencies [3b6f5d7]
+- Updated dependencies [e8f7224]
+- Updated dependencies [fbff164]
+- Updated dependencies [142ef0e]
+- Updated dependencies [e5103d0]
+  - @cotal-ai/core@0.241.0
+  - @cotal-ai/workspace@0.241.0
+  - @cotal-ai/seat@0.241.0
+  - @cotal-ai/owner-session@0.241.0
+
 ## 0.240.0
 
 ### Patch Changes

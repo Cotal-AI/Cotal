@@ -216,7 +216,7 @@ export const hermesConnector: Connector = {
       if (!retainedFork && liveSource === undefined) env.COTAL_HERMES_RESUME_HOME = hermesSourceHome();
       env.COTAL_HERMES_RESUME_RECORD = resumeRecordPath!;
     }
-    if (opts.role) env.COTAL_ROLE = opts.role;
+    if (opts.role !== undefined) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
     if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;

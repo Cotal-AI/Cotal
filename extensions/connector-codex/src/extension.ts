@@ -249,7 +249,7 @@ export const codexConnector: Connector = {
     // inventory is a fallback for the common no-override case, carried separately so a managed spawn
     // never silently replaces the binary the operator chose.
     if (opts.resolvedBinaries?.codex) env.COTAL_CODEX_RESOLVED_BIN = opts.resolvedBinaries.codex;
-    if (opts.role) env.COTAL_ROLE = opts.role;
+    if (opts.role !== undefined) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
     if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;

@@ -19,14 +19,17 @@ import { join } from "node:path";
 import { Manager, type FreeSlotCause, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
 import { inlinePersonaDir, inlineSnapshotPath } from "../src/launch.js";
 import { readSeatRecord } from "../src/resume.js";
+import type { SeatLaunch } from "../src/seat-launch.js";
 import {
   createSpaceAuth,
+  credsClaims,
   eventChannel,
   loadAgentFile,
   mintCreds,
   mintLifecycleUid,
   newIdentity,
   principalKey,
+  refusesFilePermission,
   registry,
   runDriverCaller,
   setupSpaceStreams,
@@ -43,6 +46,7 @@ import {
   type LaunchSpec,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { configFromEnv, MeshAgent } from "@cotal-ai/connector-core";
 import { connect } from "@nats-io/transport-node";
 import { bootBroker } from "./_boot-broker.js";
 import { credAcl } from "./_cred-acl.js";
@@ -207,11 +211,72 @@ const linkedInlineDir = (root: string, target: string) => {
   return () => { rmSync(dir); renameSync(`${dir}.real`, dir); };
 };
 
+async function checkInlineTags(lead: EpCaller) {
+  const before = snapshots(workspaceRoot);
+  const maximum = ["area:billing", "area:reviews", ...Array.from({ length: 30 }, (_, index) => `tag${index}`)];
+  const name = "tagged_helper";
+  const launch = (tags: string[]) => spawnAs(lead, name, {
+    persona: { prompt: "Check the change.", subscribe: [], allowPublish: [], tags, save: true },
+  });
+  const refusedTags = [];
+  for (const tags of [[...maximum, "over"], ["Capital"], [""], ["a:b:c"], ["code", "code"]]) {
+    const reply = await launch(tags);
+    refusedTags.push({ tags, reply, unchanged: !seatOf(S.M, name) && !existsSync(catalog(name)) &&
+      JSON.stringify(snapshots(workspaceRoot)) === JSON.stringify(before) && !S.spawned.has(name) });
+  }
+  const accepted = await launch(maximum);
+  check("invalid inline tags refuse before any launch or file write; the same spawn accepts 32 distinct tags",
+    accepted.ok && refusedTags.every(({ reply, unchanged }) => !reply.ok && reply.code === "bad-request" && /tags/.test(reply.error ?? "") && unchanged),
+    { accepted, refusedTags });
+  const options = launched.get(name);
+  const seat = seatOf(S.M, name);
+  const snapshot = seat === undefined ? undefined : inlineSnapshotPath(workspaceRoot, seat.lifecycleUid);
+  const onCard = options?.configPath === undefined ? undefined :
+    new MeshAgent(configFromEnv({ COTAL_AGENT_FILE: options.configPath, COTAL_SPACE: space })).ep.card.tags;
+  const expected = JSON.stringify(maximum);
+  check("inline tags reach the private snapshot, the saved persona and the connector card built from the launch file",
+    accepted.ok && !!snapshot && options?.configPath === snapshot && JSON.stringify(loadAgentFile(snapshot).tags) === expected &&
+    JSON.stringify(loadAgentFile(catalog(name)).tags) === expected && JSON.stringify(onCard) === expected, { snapshot, onCard });
+  if (seat) await retire(S.M, S.seats, name);
+}
+
+async function checkTagsDoNotGrant(lead: EpCaller) {
+  const name = "tags_are_content";
+  const permissions = async (tags?: string[], capabilities?: string[]) => {
+    const reply = await spawnAs(lead, name, { persona: { prompt: "Same helper.", subscribe: [], allowPublish: [], tags, capabilities } });
+    const seat = okData(reply);
+    if (!seat) throw new Error(reply.error ?? "fixture: helper did not start");
+    const path = agentLifecycleSecretFilePaths(workspaceRoot, space, seat.name, seat.lifecycleUid).creds;
+    const nats = credsClaims(readFileSync(path, "utf8")).nats;
+    if (!nats) throw new Error("fixture: helper has no JWT claims");
+    const held = seatOf(S.M, name);
+    const natsPrincipal = held?.id;
+    const generation = held?.issued?.generation;
+    const acceptedToken = launched.get(name)?.acceptedToken;
+    if (!natsPrincipal || !generation || !acceptedToken) throw new Error("fixture: missing issued identity");
+    // Repeated starts pin their own actor and lifecycle in their permissions.
+    const normalize = (rows: string[] | undefined) => rows?.map(row => row.replaceAll(natsPrincipal, "<actor>")
+      .replaceAll(seat.lifecycleUid, "<lifecycle>").replaceAll(generation, "<generation>").replaceAll(acceptedToken, "<accepted>")).sort();
+    const result = { pub: normalize(nats.pub?.allow), sub: normalize(nats.sub?.allow),
+      deniedPub: normalize(nats.pub?.deny), deniedSub: normalize(nats.sub?.deny) };
+    await retire(S.M, S.seats, name);
+    return result;
+  };
+  const plain = await permissions();
+  const labelled = await permissions(["spawn", "admin", "role:manager"]);
+  const spawn = await permissions(undefined, ["spawn"]);
+  check("persona tags give no permission; the actual spawn capability adds a spawn request grant",
+    JSON.stringify(labelled) === JSON.stringify(plain) && !plain.pub?.some(row => row.includes(".manager.spawn.")) &&
+    !!spawn.pub?.some(row => row.includes(".manager.spawn.")), { plain, labelled, spawn });
+}
+
 try {
   await setupSpaceStreams({ servers: SERVERS, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   check("control: the composition root spawns the spawners", (await spawnAs(undefined, "lead")).ok && (await spawnAs(undefined, "narrow")).ok);
   const lead = issuedCallerOf("lead");
   const narrow = issuedCallerOf("narrow");
+  await checkInlineTags(lead);
+  await checkTagsDoNotGrant(lead);
 
   console.log("the record");
   {
@@ -219,6 +284,11 @@ try {
     const shape = async (p: unknown, extra: Record<string, unknown> = {}) => spawnAs(undefined, "shape", { persona: p, ...extra });
     check("a persona that is not an object is refused", refused(await shape("be helpful"), /persona: expected an object/));
     check("an unknown key in the persona is refused by name", refused(await shape({ prompt: "x", owner: "someone" }), /persona: unknown key owner/));
+    for (const value of [123, "artifacts"]) {
+      const r = await shape({ prompt: "x", callerCapabilities: value });
+      check(`so is the spawner's report in a persona, also as ${JSON.stringify(value)}`, refused(r, /persona: unknown key callerCapabilities/) && r.code === "bad-request", r);
+      for (const list of ["subscribe", "allowSubscribe", "allowPublish", "capabilities"]) check(`a persona's ${list} that is ${JSON.stringify(value)} is refused by name`, refused(await shape({ prompt: "x", [list]: value }), new RegExp(list)));
+    }
     check("a persona without a prompt is refused", refused(await shape({ role: "r" }), /persona\.prompt: required/));
     check("a blank prompt is refused", refused(await shape({ prompt: "   " }), /persona\.prompt: expected a non-blank string/));
     check("a channel list item that is not a string is refused", refused(await shape({ prompt: "x", allowSubscribe: ["review", 7] }), /persona\.allowSubscribe: expected an array of strings/));
@@ -444,6 +514,14 @@ try {
     check("a saved [] stays [] in the catalog copy", JSON.stringify(def?.allowSubscribe) === "[]" && JSON.stringify(def?.allowPublish) === "[]" && JSON.stringify(def?.subscribe) === "[]", def);
     const later = minted(await spawnAs(lead, "hush", { callerAcl }));
     check("and a later spawn of it takes no default", later !== undefined && later.sub.length === 0 && later.pub.length === 0, later);
+  }
+  {
+    // The root may name anything, so these two are about what the copy keeps.
+    const said = await spawnAs(undefined, "shut", { persona: { prompt: "x", allowSubscribe: ["review"], capabilities: [], save: true } });
+    const unsaid = await spawnAs(undefined, "unsaid", { persona: { prompt: "x", allowSubscribe: ["review"], save: true } });
+    const copies = { shut: said.ok ? loadAgentFile(catalog("shut")) : undefined, unsaid: unsaid.ok ? loadAgentFile(catalog("unsaid")) : undefined };
+    check("a saved capabilities: [] stays [], and a persona that names none is saved without the field",
+      JSON.stringify(copies.shut?.capabilities) === "[]" && copies.unsaid !== undefined && copies.unsaid.capabilities === undefined, { said, unsaid, copies });
   }
   {
     const r = await spawnAs(undefined, "herald", { persona: { prompt: "x", allowPublish: ["review"], save: true }, events: true });
@@ -780,7 +858,7 @@ try {
   {
     // The ledger is the bound on a user-auth mesh, and it runs inside the grant: the real provider,
     // with the spawner's row reading review only and the record asking for general.
-    const { ensureCalloutAuth, findActorUnified, grantActor, saveServiceKeys } = await import("@cotal-ai/auth");
+    const { ensureCalloutAuth, findActorUnified, grantActor, grantManagedActor, newActorToken, saveServiceKeys } = await import("@cotal-ai/auth");
     const root = join(scratch, "user");
     mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
     const U = managerAt(root, { auth: true });
@@ -844,7 +922,7 @@ try {
     check("a redefine that omits capabilities is refused the saved ones its definer no longer holds, writing nothing",
       refused(resaved, /capabilities run beyond \[spawn\].*saved persona/) && keeper.persona?.trim() === "x" && JSON.stringify(keeper.capabilities) === JSON.stringify(["run"]), { resaved, keeper });
     const cleared = await defineAs(demoted, "keeper", []);
-    check("an explicit [] clears the saved capabilities", cleared.ok && loadAgentFile(definedPath("keeper")).capabilities === undefined, cleared);
+    check("an explicit [] clears the saved capabilities and stays as []", cleared.ok && JSON.stringify(loadAgentFile(definedPath("keeper")).capabilities) === "[]", cleared);
     const held = await U.M.opDefinePersona({ name: "scoped", persona: "new body" }, spawner, false);
     check("a redefine that omits capabilities keeps the saved ones its definer still holds",
       held.ok && JSON.stringify(loadAgentFile(definedPath("scoped")).capabilities) === JSON.stringify(["spawn"]) && loadAgentFile(definedPath("scoped")).persona?.trim() === "new body", held);
@@ -896,6 +974,28 @@ try {
     });
     chmodSync(inlinePersonaDir(root), 0o700);
     check("a user-auth retirement that cannot remove the snapshot logs its path and leaves the file", existsSync(hostedPath) && lines.some((l) => l.includes("could not be removed") && l.includes(hostedPath)), lines);
+    // Files by default: the local ledger is read first, a hosted one cannot be.
+    const launch = (U.mgr as unknown as { parts: { seatLaunch: SeatLaunch } }).parts.seatLaunch;
+    const asks = (actor: string, reported: string[] | undefined) =>
+      launch.defaultCapabilities(reported, { kind: "exempt" }, principalKey(owner, actor).key, { enabled: false }).then((c) => JSON.stringify(c), (e: Error) => `threw ${e.message}`);
+    for (const [actor, scope] of [["files_all", ["spawn", "artifacts"]], ["files_open", ["spawn", "artifacts-read"]], ["files_none", ["spawn"]], ["files_admin", ["admin"]]] as const)
+      grantActor(ledger, { owner, actor, scope: [...scope], allowSubscribe: ["review"], allowPublish: [], label: "smoke files" });
+    const report = ["spawn", "artifacts"], open = ["spawn", "artifacts-read"], all = JSON.stringify(["artifacts"]), read = JSON.stringify(["artifacts-read"]);
+    const local = { all: await asks("files_all", report), open: await asks("files_open", report), none: await asks("files_none", report), admin: await asks("files_admin", report), stranger: await asks("files_unknown", report), silent: await asks("files_all", undefined), narrower: await asks("files_all", open) };
+    check("on a signed-in mesh the spawner's ledger row decides: it hands on what it reports and holds, only opening where it holds only that, and without the right or without a row nothing",
+      local.all === all && local.admin === all && local.open === read && local.narrower === read && [local.none, local.stranger, local.silent].every((r) => r === undefined), local);
+    // A host answers with the ledger's own words, and the connector asks for less only when they name the file permission.
+    const ledgerSays = (actor: string, scope: string[], allowSubscribe: string[]) => {
+      try { grantManagedActor(ledger, { owner, actor: "files_child", parent: principalKey(owner, actor).key, scope, allowSubscribe, allowPublish: [], lifecycleUid: mintLifecycleUid(), tokenHash: newActorToken().tokenHash, custody: { kind: "foreground" } }); return "granted"; }
+      catch (e) { return (e as Error).message; }
+    };
+    const words = { sending: ledgerSays("files_open", ["spawn", "artifacts"], ["review"]), opening: ledgerSays("files_none", ["artifacts-read"], ["review"]), channel: ledgerSays("files_open", ["artifacts-read"], ["other"]), other: ledgerSays("files_all", ["admin"], ["review"]), role: ledgerSays("files_all", ["role:artifacts"], ["review"]) };
+    check("the ledger's refusal of a file permission is told apart from every other one", refusesFilePermission(words.sending) && refusesFilePermission(words.opening) &&
+      [words.channel, words.other, words.role].every((w) => /delegation only narrows/.test(w) && !refusesFilePermission(w)), words);
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = {};
+    const remote = { reported: await asks("files_unknown", report), silent: await asks("files_unknown", ["spawn"]) };
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
+    check("under a hosted authority the spawner's report is asked for, and its host decides", remote.reported === all && remote.silent === undefined, remote);
     // A run spawns under its own derived driver, and saves for the caller it was admitted for, so the
     // copy belongs to the run's starter, whose catalog reads then find it. The host stands in for a
     // run this manager drives: it maps the driver to the starter and holds no admission, which a

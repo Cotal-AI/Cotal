@@ -267,3 +267,4 @@ export function retainedAgentRefusalAuditLine(refusal: RemoteRetainedAgentRefusa
 }
 
 export const LOCAL_RETAINED_EXPIRY_PATH = "/managed-lifecycle/retained-expiry";
+export const LOCAL_RETAINED_STATUS_PATH = "/managed-lifecycle/retained-status";

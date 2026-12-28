@@ -538,6 +538,9 @@ anything starts, naming the value given and the recorded one. The Next resumes w
 
 ## Seat checkpoint admission
 
+On a user-auth mesh, a retained agent starts with the capabilities and channel permissions its
+lifecycle holds at resume time. It joins only channels it may still read.
+
 **Admitting a seat checkpoint.** An ordinary `up` from a preserved cut admits that cut's seat
 checkpoints before it journals the resume attempt and before any process starts, so a refusal costs
 nothing. Three gates run in order, each naming what it saw.

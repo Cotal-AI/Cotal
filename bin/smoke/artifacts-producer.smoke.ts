@@ -159,7 +159,7 @@ async function run({ kind, space, account, requests }: (typeof spaces)[number]):
     agent.start();
     for (let t = 0; t < 20_000 && !agent.connected; t += 100) await wait(100);
     const specs = cotalToolSpecs(config, "smoke", { COTAL_WORKSPACE_ROOT: root });
-    const tool = (tool: string, args: Record<string, unknown>): Promise<ToolResult> => specs.find((s) => s.name === tool)!.run(agent, config, args);
+    const tool = async (tool: string, args: Record<string, unknown>): Promise<ToolResult> => specs.find((s) => s.name === tool)!.run(agent, config, args);
     return { agent, ask: (rows: number) => tool("cotal_invoke", { endpoint: SERVICE, command: EXPORT, args: { rows } }), fetch: (from: { digest: string; ref: string }) => tool("cotal_artifact_fetch", { digest: from.digest, ref: from.ref }) };
   };
   const ann = await session("ann"), ben = await session("ben");

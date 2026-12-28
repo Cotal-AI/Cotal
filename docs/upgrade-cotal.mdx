@@ -43,6 +43,18 @@ curl -fsSL https://get.cotal.ai | sh -s -- --version <target-version> --no-setup
 npm install -g cotal-ai@<target-version>
 ```
 
+### Volta installation
+
+After stopping the local stack and other processes that use this installation, run:
+
+```bash
+volta install cotal-ai@<target-version>
+volta list cotal-ai
+volta run -- cotal --version
+```
+
+Confirm that both version checks show the target, then [reconcile the installation](#reconcile-the-installation).
+
 ### Windows desktop installation
 
 On macOS and Windows, `cotal update --self` in the app's bundled CLI runs the same update as the app's update button, with or without the app window open. It prints each step and ends once the background service runs the new version. With no background service set up, it ends once the new version is installed. If the app or another `cotal update --self` already runs that update, the command waits for it and reports its result. Agents keep running. If an agent or program blocks the update, the command says so and nothing changes. If the update stops before it finishes, or the service does not answer on the new version, the command reports an unconfirmed outcome and exits with 3.
@@ -76,6 +88,8 @@ If the shell selects the old binary, open a new terminal or use the target insta
 ### Execution generations
 
 After a staged update, `cotal --version` reports the release in use even if npm still lists the earlier package. Use `cotal status --verbose` to compare them. A running Manager can still hold its older code and connector files. See [Manager continuity](cli-installation.mdx#manager-continuity) for what keeps running and when activation needs consent. Keep retained files and recovery records while any process may still use them.
+
+On Linux, `volta list cotal-ai` reports the version Volta installed. After `cotal update --self`, that version can differ from the release shown by `cotal --version` even when the update succeeded. To update Volta's inventory, use the [Volta installation](#volta-installation) steps.
 
 ## Update a standalone stack
 

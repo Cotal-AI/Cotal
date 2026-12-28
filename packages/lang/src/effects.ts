@@ -115,6 +115,7 @@ export interface InlineSpawnDefinition {
   readonly capabilities?: readonly string[];
   /** Endpoint commands to hand on. The manager checks the names and bounds them against the run. */
   readonly endpoints?: readonly InlineSpawnEndpoint[];
+  readonly tags?: readonly string[];
   readonly save?: boolean;
 }
 

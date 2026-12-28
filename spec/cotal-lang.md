@@ -425,7 +425,7 @@ journal recorded. `channel()` and `run()` are pure primitives: they build a valu
 
 `persona` in `spawn` is a persona name, a record `{ persona, model?, variant? }`, or an **inline
 persona**: `{ name, prompt, role?, model?, variant?, description?, subscribe?, allowSubscribe?,
-allowPublish?, capabilities?, endpoints?, save? }`. A record with `prompt` is inline and a record with
+allowPublish?, capabilities?, endpoints?, tags?, save? }`. `tags` is a list of strings; the Manager checks its format (§13.7 of SPEC.md). A record with `prompt` is inline and a record with
 `persona` names the catalog. An inline record is closed: one that also names `persona`, carries another
 key, names no `name`, has a blank `prompt`, a string field that is blank, a list that is not of
 strings, or a `save` that is not a boolean is refused (L3049) before the step key is minted.
