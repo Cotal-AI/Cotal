@@ -3,7 +3,7 @@ import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
-import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
+import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey, wakesForAttention } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import { RecallWalk } from "./recall-walk.js";
 import { readCommittedEvent } from "./read-committed-event.js";
@@ -1196,12 +1196,7 @@ export class AgentInbox {
     this.dropLapsedTakes();
     const held = this.mayAskTakes() ? this.gated.filter((p) =>
       (p.taking === undefined || p.takingDrops !== this.transportDrops) && !skip?.(p.item)).length : 0;
-    return held + this.inbox.filter((p) => {
-      const it = p.item;
-      if (p.pullOnly || (it.kind === "channel" && it.historical) || skip?.(it)) return false;
-      if (it.kind !== "channel" || it.mentionsMe) return true;
-      return this._attention === "open";
-    }).length;
+    return held + this.inbox.filter((p) => !p.pullOnly && wakesForAttention(p.item, this._attention, skip)).length;
   }
 
   // ---- attention ------------------------------------------------------------
