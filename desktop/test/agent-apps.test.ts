@@ -37,7 +37,7 @@ test("what finished is worked out from what is known now", () => {
   const service = { management: "service" } as const, pi = app("pi", "installed", { title: "Pi" }), codex = app("codex", "signed-in", { title: "Codex" }), hermes = app("hermes", "installed", { title: "Hermes" });
   const cases: [Parameters<typeof finishedMessage>, string][] = [
     [[pi, { did: "installed" }, service], "Pi is installed."],
-    [[codex, { did: "installed", pathAdded: "your user PATH" }, service], "Codex is installed. Cotal added its folder to PATH in your user PATH."],
+    [[codex, { did: "installed", pathAdded: "your user PATH" }, service], "Codex is installed. Cotal added its folder to your user PATH."],
     [[pi, { did: "installed" }, { ...service, wait: "agents-running" }], "Pi is installed. Your spaces can use it once the running agents finish."],
     [[pi, { did: "installed" }, { ...service, wait: "unconfirmed" }], "Pi is installed. Cotal couldn't confirm that the background service can use it. Choose Check again."],
     [[pi, { did: "installed" }, { ...service, wait: "apps-changing" }], "Pi is installed. Your spaces can use it once Cotal is done with the other agent apps."],
@@ -45,7 +45,7 @@ test("what finished is worked out from what is known now", () => {
     [[hermes, { did: "installed" }, { ...service, wait: "agents-running" }], "uv is installed. The background service can’t pick it up while agents are running."],
     [[codex, { did: "updated" }, service], "Codex is updated."],
     [[codex, { did: "signed in" }, service], "Codex is signed in."],
-    [[codex, { did: "signed in", pathAdded: "your user PATH" }, { management: "local" }], "Codex is ready. Cotal added its folder to PATH in your user PATH."],
+    [[codex, { did: "signed in", pathAdded: "your user PATH" }, { management: "local" }], "Codex is ready. Cotal added its folder to your user PATH."],
     [[codex, { did: "signed in", found: true }, service], "Codex is ready."],
     [[codex, { did: "signed in", found: true }, { management: "other-copy", owner: { kind: "cli" } }], "Codex is signed in."],
     [[codex, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in. Your spaces can use it once the running agents finish."],
@@ -53,7 +53,7 @@ test("what finished is worked out from what is known now", () => {
     // Something is in the way of its agents, for sure or maybe, so nothing is promised.
     ...[{ reason: "x", setting: "windows-developer-mode" as const }, { reason: "x" }].flatMap(obstacle => [
       [[{ ...codex, obstacle }, { did: "signed in" }, { management: "local" }], "Codex is signed in."],
-      [[{ ...codex, obstacle }, { did: "signed in", found: true, pathAdded: "your user PATH" }, service], "Codex is signed in. Cotal added its folder to PATH in your user PATH."],
+      [[{ ...codex, obstacle }, { did: "signed in", found: true, pathAdded: "your user PATH" }, service], "Codex is signed in. Cotal added its folder to your user PATH."],
       [[{ ...codex, obstacle }, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in."],
       [[{ ...codex, obstacle }, { did: "chats" }, service], "Codex is set up for your chats."],
     ] as [Parameters<typeof finishedMessage>, string][]),
