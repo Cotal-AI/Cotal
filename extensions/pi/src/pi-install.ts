@@ -139,14 +139,20 @@ function releasePackage(install: string, version: string, launcher: string): { p
 export function managedWindowsPi(bin: string, platform = process.platform): { install: string; program: string } | undefined {
   if (platform !== "win32" || !bin.toLowerCase().endsWith(".cmd")) return undefined;
   const launcher = realOf(bin);
-  const folder = dirname(launcher ?? bin);
-  const install = claimedInstall(launcher ?? bin) ?? (basename(folder) === "bin" && isFile(join(folder, "pi-launcher.js"))
-    ? join(dirname(folder), "install") : undefined);
-  if (!install) return undefined;
+  const folder = dirname(launcher ?? bin), install = join(dirname(folder), "install");
+  // Another package manager may also keep `bin` beside `install`. Only Pi's own installer leaves its record or its launcher script there.
+  if (basename(folder) !== "bin" || !(isFile(join(install, "managed-install.json")) || isFile(join(folder, "pi-launcher.js")))) return undefined;
   const release = launcher && verifiedRelease(launcher, install);
   if (!release || !/\.[cm]?js$/i.test(release.program))
     throw new Error("Cotal couldn't verify the managed Pi installation. Repair or reinstall Pi with its official Windows installer, then start the agent again.");
   return { install, program: release.program };
+}
+
+/** How Cotal runs Pi itself for a short question. The official Windows launcher is a command file, which a program can't start without a
+ *  shell, so the release it selects runs directly. */
+export function piCommand(bin: string, env: Record<string, string>): { command: string; args: string[]; env: Record<string, string> } {
+  const managed = managedWindowsPi(bin);
+  return managed ? { command: process.execPath, args: [managed.program], env: { ...env, PI_MANAGED_INSTALL_ROOT: managed.install } } : { command: bin, args: [], env };
 }
 
 /** The library the release's package resolves: its own `node_modules` or the release's, and no folder above the release. */

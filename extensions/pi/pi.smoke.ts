@@ -11,6 +11,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import type { ExactDrainResult, InboxItem, InboxScope, MeshAgent } from "@cotal-ai/connector-core";
 import { applyAguiEgressPolicy } from "@cotal-ai/connector-core";
 import { PiDriver, type CotalBatchDetails, type PiContextLike, type PiHost } from "./src/driver.js";
+import { askPi } from "./src/rpc-once.js";
 import cotalMesh, { persistSessionId, supervisedProjectTrust } from "./src/extension.js";
 import { InboxTurn } from "./src/inbox-turn.js";
 import { piConnector } from "./src/connector.js";
@@ -40,7 +41,9 @@ if (process.platform === "win32") {
       mkdirSync(join(modules, ".bin"));
       writeFileSync(join(modules, ".bin", "pi.cmd"), "@exit /b 99\r\n");
       writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version, bin: { pi: "cli.mjs" } }));
-      writeFileSync(join(pkg, "cli.mjs"), `console.log(JSON.stringify({version:${JSON.stringify(version)}, options: process.env.NODE_OPTIONS ?? null, install: process.env.PI_MANAGED_INSTALL_ROOT}));`);
+      writeFileSync(join(pkg, "cli.mjs"), `const about = {version:${JSON.stringify(version)}, options: process.env.NODE_OPTIONS ?? null, install: process.env.PI_MANAGED_INSTALL_ROOT};
+if (process.argv.includes("rpc")) process.stdin.once("data", line => console.log(JSON.stringify({type: "response", id: JSON.parse(line).id, success: true, data: about})));
+else console.log(JSON.stringify(about));`);
     }
     writeFileSync(join(install, "managed-install.json"), JSON.stringify({ kind: "pi-managed-install", schemaVersion: 1, layout: "releases-v1", entrypoint: { type: "script", path: shim } }));
     const opts = { space: "smoke", name: "pi-windows", events: false, resolvedBinaries: { pi: shim } };
@@ -61,9 +64,22 @@ if (process.platform === "win32") {
     const upper = piConnector.buildLaunch({ ...opts, resolvedBinaries: { pi: join(dirname(shim), "pi.CMD") } });
     try { ok(upper.command === process.execPath && upper.args[0]?.endsWith("cli.mjs"), "Windows managed Pi accepts the pi.CMD spelling from PATHEXT"); }
     finally { for (const path of upper.artifacts ?? []) rmSync(path, { recursive: true, force: true }); }
+    const asked = await askPi({ bin: shim, args: ["--offline"], env: { SystemRoot: process.env.SystemRoot! }, boundMs: 10_000 }, ask => ask({ type: "get_state" }));
+    ok("reply" in asked && (asked.reply.data as unknown as Record<string, unknown>).version === "1.12.1" && (asked.reply.data as unknown as Record<string, unknown>).install === install,
+      `a short question reaches the selected release, not the command file: ${JSON.stringify(asked)}`);
 
     writeFileSync(current, "missing-release\r\n");
     assert.throws(() => piConnector.buildLaunch(opts), /reinstall Pi with its official Windows installer/);
+    const other = join(root, "other", "bin", "pi.cmd");
+    mkdirSync(dirname(other), { recursive: true });
+    mkdirSync(join(root, "other", "install"));
+    writeFileSync(other, "@exit /b 0\r\n");
+    const foreign = piConnector.buildLaunch({ ...opts, resolvedBinaries: { pi: other } });
+    try { ok(foreign.command === other && foreign.args[0] === "--extension", "a `bin` beside an `install` of another package manager keeps its launch path"); }
+    finally { for (const path of foreign.artifacts ?? []) rmSync(path, { recursive: true, force: true }); }
+    writeFileSync(join(dirname(other), "pi-launcher.js"), "");
+    assert.throws(() => piConnector.buildLaunch({ ...opts, resolvedBinaries: { pi: other } }), /reinstall Pi with its official Windows installer/);
+    checks++;
     const npm = join(root, "npm", "pi.cmd");
     const launch = piConnector.buildLaunch({ ...opts, resolvedBinaries: { pi: npm } });
     try { ok(launch.command === npm && launch.args[0] === "--extension", "ordinary npm Pi keeps its launch path"); }

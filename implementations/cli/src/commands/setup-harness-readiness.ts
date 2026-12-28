@@ -17,10 +17,10 @@ function setupHarnessRemedy(candidate: SetupConnectorCandidate): string {
 }
 
 export function setupHarnessProblem(candidate: SetupConnectorCandidate): { message: string; remedy: string } {
-  if (candidate.value === "pi" && candidate.unavailable && process.platform === "win32") {
+  if (candidate.value === "pi" && candidate.unavailable && process.platform === "win32" && resolveOnPath("pi", process.env)) {
     return {
-      message: "Personal Pi chats aren't supported on Windows yet. Agents started by Cotal work without personal Pi setup",
-      remedy: "start Pi agents from Cotal",
+      message: "Personal Pi chats aren't supported on Windows yet. Agents you start from the app, the dashboard or with `cotal spawn --detach` work without this setup",
+      remedy: "start a Pi agent in one of those ways",
     };
   }
   const message = candidate.unavailable

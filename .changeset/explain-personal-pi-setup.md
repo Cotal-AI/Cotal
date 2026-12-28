@@ -6,4 +6,4 @@
 "@cotal-ai/pi": patch
 ---
 
-Cotal can start Pi agents on Windows when Pi was installed with its official installer. Setup explains that this works without connecting personal Pi chats, which are not supported on Windows yet.
+On Windows, Pi agents that you start from the app, the dashboard or with `cotal spawn --detach` work when Pi was installed with its official installer, and Cotal can list that Pi's models and commands. Setup explains that they need no connection of your personal Pi chats, which is not supported on Windows yet.
