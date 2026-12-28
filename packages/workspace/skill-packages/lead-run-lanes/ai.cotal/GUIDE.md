@@ -28,7 +28,8 @@ its lead can own and check a separate result, not to pass on messages.
 2. **Brief.** The lead opens the lane record, writes down what belongs to the lane and what does not,
    splits the lane if needed and gives each part to one worker.
 3. **Start.** The worker confirms and reports a first finding. Only then does the work count as started.
-4. **Work.** The worker changes only their own part. The lead checks at the agreed time, with a reminder.
+4. **Work.** The worker changes only their own part, and watches what they started or wait for. The lead
+   checks at the agreed time, with a reminder.
 5. **Hand in.** The worker sends the lead the version, the proof and any doubts.
 6. **Outside check.** The lead makes sure that the reviewer can open and run the exact version, and does
    not change it during the check. The reviewer judges it. After a correction, the new version needs a
@@ -127,7 +128,8 @@ These are needs, not permissions. Somebody has to set them up:
 - the orchestrator, the lead and the workers of a lane can read its channel and post there. If they cannot
   share one, they use direct messages, and the record says so
 - leads can reach or start workers and write to the record
-- the orchestrator and the leads can set a reminder that wakes them, or someone takes over their checks
+- the orchestrator, the leads and the workers can set a reminder that wakes them, or someone takes over
+  their checks
 - workers can read the record, change their own part and reach the lead
 - the lead can see whether workers and reviewers still run, or hears it from the one who started them
 - the reviewer can open and run the version in a place of their own, but cannot change it
