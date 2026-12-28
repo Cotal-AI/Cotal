@@ -34,15 +34,10 @@ import {
   type ResolvedService,
 } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
+import type { ManagerReply } from "./agent-port.js";
 import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
 import { invokeWithStaticManagerRoute, staticSelfManagerInstance } from "./static-manager-route.js";
-
-/** What a manager command answered. `unsentArg` names an argument that this process refused itself, with nothing
- *  sent, because the manager's contract does not declare it. A refusal the manager returned never sets it.
- *  `fileNotice` says, on a spawn that started or may still be starting, that the spawner's file permission was not
- *  handed on in full. */
-export type ManagerReply = ControlReply & { instanceId?: string; outcome?: "executed" | "not-executed" | "unknown"; unsentArg?: string; fileNotice?: string };
 
 type ManagerConfig = Pick<AgentConfig, "space" | "servers" | "tls" | "lifecycleUid" | "userAuth" | "managerInstanceId">;
 type UserAuth = NonNullable<AgentConfig["userAuth"]>;

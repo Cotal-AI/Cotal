@@ -476,6 +476,12 @@ try {
   const releaseBroker2 = teardownOnSignal(nats2, dir2);
   const auth2 = `Basic ${Buffer.from("opencode:test-secret-3").toString("base64")}`;
   const prompts2: { session: string; text: string; system?: string }[] = [];
+  /** The user messages the session holds. */
+  const said2: string[] = [];
+  const deliver2 = (body: Parameters<typeof deliverPrompt>[1]): void => {
+    said2.push((body as { text?: string }).text ?? "");
+    deliverPrompt(SID2, body);
+  };
   const instructions2 = `/api/experimental/session/${SID2}/instructions/entries`;
   let instructionValue: string | undefined;
   let instructionsHeld: Promise<void> | undefined;
@@ -600,6 +606,11 @@ try {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data }));
         return;
       }
+      if (req.method === "GET" && req.url === `/api/session/${SID2}/message?limit=200&order=desc`) {
+        const data = said2.map((text, i) => ({ id: `msg_${i}`, type: "user", text, time: { created: i } })).reverse();
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data, cursor: { next: null } }));
+        return;
+      }
       if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
         const body = raw ? (JSON.parse(raw) as { text?: string; system?: string }) : {};
         prompts2.push({ session: SID2, text: body.text ?? "", system: body.system });
@@ -619,12 +630,12 @@ try {
         }
         if (deliveredThenFails) {
           deliveredThenFails = false;
-          deliverPrompt(SID2, body);
+          deliver2(body);
           res.writeHead(500).end();
           return;
         }
         res.writeHead(204).end();
-        deliverPrompt(SID2, body);
+        deliver2(body);
         return;
       }
       res.writeHead(404).end();
@@ -947,7 +958,7 @@ try {
       const held = heldNudge;
       heldNudge = undefined;
       if (!held) return false;
-      deliverPrompt(SID2, held.body);
+      deliver2(held.body);
       await sleep(300);
       held.res.writeHead(204).end();
       await sleep(300);

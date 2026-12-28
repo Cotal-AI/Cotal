@@ -407,18 +407,32 @@ lists depend on that link: its exchange no longer issues the `tags` capability, 
 replacement occurrence of the same parent does not restore it. The agent keeps its read and post
 access and its role. An agent with no recorded edge keeps its rights.
 
-A trusted host can remove rights from an attested managed grant with
-`narrowAttestedManagedChild(dir, target, expected, restriction)` from `@cotal-ai/auth`.
+A grant can name the event channel of another person's agent and still give only the activity there,
+without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for
+one managed agent's row. `read(owner, actor)` returns the current row of a starter, or `undefined`. A host
+that lists access can mark them the way `cotal actor list` does, with `(activity only)`.
+
+A trusted host can remove rights from an ordinary, attested or linked managed grant with
+`narrowManagedActor(dir, target, expected, restriction)` from `@cotal-ai/auth`.
 It requires the full current row and the exact owner, actor and lifecycle UID. The host authorizes
-the change before calling it. Omitted fields stay as they are; `role: null` removes the role.
+the change before calling it. A cut does not recheck the starter chain. Omitted fields stay as they
+are; `role: null` removes the role. The edit refuses any increase, including a mix of removed and
+added rights. A concrete event channel owned by someone else must already appear in the read list
+as written. A wildcard does not grant its structured payloads. The existing
+`narrowAttestedManagedChild` entry point remains available for unlinked attested grants.
+For ordinary, linked and attested grants, every scope kept by a cut must already appear word for
+word in the stored row. A cut can replace `artifacts` with `artifacts-read`.
 If the cut also removes the retained role's `role:<name>` scope, it must explicitly remove the role.
 The immutable admission edge and the grant occurrence stay the same. Replaying the enrollment
 can return only the persisted narrower grant. The call does not evict broker connections. For
 trusted history reads, pass a fresh read of the narrowed lifecycle to `narrowGrantedReads`.
-Use this writer only where all readers support restricted rows. Older readers refuse their row
-version: one such row can stop the space's ledger listing and old code cannot revoke that row.
-Deploy readers that support restricted rows everywhere before the first write, and keep that
-version as the rollback floor.
+Before using `narrowManagedActor` or making a pinned reduction through `grantManagedActor`, upgrade
+every reader of the ledger. Both paths record the restriction revision, including on an ordinary
+managed grant. Older readers can refuse such rows during lookup, listing and revocation. Keep a
+version that supports these rows as the rollback floor.
+`grantManagedActor` still rechecks the starter when a channel edit reduces access only in the
+space's current routing mode, or when adding `spawn` to a grant that holds only `admin` or `run`
+as its authority to spawn. An explicit `spawn` adds owner-mode grants.
 
 A cut changes only the named lifecycle. Cut affected descendants deepest first, including their
 trusted-history ACLs, then cut their starter. A descendant can otherwise retain access on a live

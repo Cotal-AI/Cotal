@@ -512,7 +512,12 @@ export interface AuthProvider extends Extension {
      *  logical instance id; a foreground spawn passes `foreground`. A remote-manager row is written
      *  only by the auth service's enrollment, never through this method. */
     custody: Exclude<ManagedGrantCustody, { kind: "remote-manager" }>;
-  }): Promise<{ actorToken: string; sentinelCreds: string }>;
+  }): Promise<{
+    actorToken: string;
+    sentinelCreds: string;
+    /** Requested event channels from other owners that grant activity without tool details. */
+    activityOnlySubscribe?: string[];
+  }>;
   /** Revoke an agent grant. False when there was nothing to revoke. New exchanges and new
    *  connects die immediately (both boundaries read the ledger fresh); an already-live
    *  connection dies at its bearer-bound JWT expiry (live eviction is a separate lever).
@@ -532,9 +537,10 @@ export interface AuthProvider extends Extension {
   /**
    * Read-only FRESH read of one granted principal's scope and channel lists, `undefined` when it
    * holds no grant (fail-closed, as {@link actorScope}). Never a mint, never a write. The manager's
-   * `define-persona` bounds a persona's capabilities and channel lists against it.
+   * `define-persona` bounds a persona's capabilities and channel lists against it. `kind` says whose row it is: a
+   * managed agent can carry the actor name of a person who holds no grant.
    */
-  actorGrant(opts: { dir: string; owner: string; actor: string }): Promise<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] } | undefined>;
+  actorGrant(opts: { dir: string; owner: string; actor: string }): Promise<{ kind: "interactive" | "managed-agent"; scope: string[]; allowSubscribe: string[]; allowPublish: string[] } | undefined>;
   /**
    * Remove this provider's SECRET material for a space from the given store — the DELETE half of
    * the seam pair (every kind that reads and writes through a {@link SecretStore} must be

@@ -99,7 +99,7 @@ function definitionInput(values: PersonaValues, name: string): { persona: string
       const allowed = new Set(["name", "role", "model", "agent", "subscribe", "allowSubscribe", "allowPublish", "stacks", "skills", "operatingModel", "tags"]);
       const unsupported = Object.keys(fields ?? {}).filter((field) => !allowed.has(field));
       if (unsupported.length) {
-        const known = ["kind", "description", "quiet", "muted", "variant", "launchOptions", "capabilities", "channelAccess", "owner", "meta"].filter((field) => unsupported.includes(field));
+        const known = ["kind", "description", "quiet", "muted", "variant", "launchOptions", "capabilities", "channelAccess", "fileAccess", "owner", "meta"].filter((field) => unsupported.includes(field));
         throw new CommandFailure("refused", "UNSUPPORTED", `the remote persona wire has no slot for ${known.length ? known.join(", ") : "additional frontmatter fields"}; no supplied metadata or authority was dropped`);
       }
     }
