@@ -1,5 +1,12 @@
 # @cotal-ai/connector-core
 
+## 0.243.0
+
+### Patch Changes
+
+- ff4268f: Claude Code agents with a terminal now get all of Cotal's instructions. Claude Code keeps only about 4,100 characters of what a tool server says, so the rules of an agent's Operating Model, its owner's limits and how to answer other agents were cut off. The tool server's text now fits and says how to answer first. For an agent that Cotal starts, the rest and its Operating Model's rules stand in the file that already carries its own instructions.
+- 65070b7: When an agent sends a file to one agent that is offline or asleep, the reply now says that delivery is not confirmed, as it does for a direct message.
+
 ## 0.242.0
 
 ### Minor Changes

@@ -1,5 +1,15 @@
 # @cotal-ai/workspace
 
+## 0.243.0
+
+### Patch Changes
+
+- e255f4c: Idle Claude Code agents running without a terminal can sleep on Linux and wake in the same conversation. On Windows, the Manager explains that sleep is unavailable and offers Stop instead.
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+  - @cotal-ai/core@0.243.0
+  - @cotal-ai/owner-session@0.243.0
+
 ## 0.242.0
 
 ### Patch Changes

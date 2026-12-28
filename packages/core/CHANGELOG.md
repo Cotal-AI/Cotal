@@ -1,5 +1,12 @@
 # @cotal-ai/core
 
+## 0.243.0
+
+### Patch Changes
+
+- 19a1a48: The host prepares a remote Manager's transfer store before issuing its transfer login.
+- ffbe916: Starting an agent over a slow line to the broker no longer ends with a timeout while the agent comes up. `cotal spawn` and `cotal_spawn` now start their wait again when the start reports its registration and when it reports its launch. Before, every start failed this way at about 0.8 seconds of round trip.
+
 ## 0.242.0
 
 ### Minor Changes
