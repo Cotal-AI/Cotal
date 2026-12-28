@@ -136,8 +136,8 @@ export function formatInjection(items: InboxItem[], options: { metadata?: boolea
   // it carries the same sender and message ids an inbox reader needs to answer one of them. The
   // field is connector-authored metadata, not a new reply route.
   const render = options.metadata === false ? fmtItem : fmtDeliveryItem;
-  // A peek clears nothing, so its message comes again by design. That is said instead of a delivery count.
-  const format = (item: InboxItem): string => render(item.peeked ? { ...item, deliveryCount: undefined, text: `(cotal_inbox has shown you this one already) ${item.text}` } : item);
+  // A peek clears nothing, so its message comes again by design.
+  const format = (item: InboxItem): string => render(item.peeked ? { ...item, text: `(cotal_inbox has shown you this one already) ${item.text}` } : item);
   const blocks: string[] = [];
   if (live.length) {
     const head = `📨 Cotal — ${live.length} new message${live.length === 1 ? "" : "s"} from peers:`;

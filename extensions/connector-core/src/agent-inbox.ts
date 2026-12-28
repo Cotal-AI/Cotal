@@ -712,6 +712,7 @@ export class AgentInbox {
       replyTo: m.replyTo,
       ...(replyExcerpt ? { replyExcerpt } : {}),
       contextId: m.contextId,
+      ...(this.peekedIds.has(m.id) ? { peeked: true as const } : {}),
     };
   }
 
@@ -747,11 +748,13 @@ export class AgentInbox {
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
    *  about to see the request, which ends its sender's chance to cancel it, so call this just before
    *  showing and choose only what will be shown. A request whose take is refused or not yet decided
-   *  is left out. Never throws. */
+   *  is left out. A `peek` shows without handing over: nothing confirms it, so a later copy says nothing
+   *  of a failed handoff. Never throws. */
   async takeChosen(
     scope: InboxScope,
     choose: (preview: InboxItem[]) => readonly InboxItem[],
     waitMs = TAKE_WAIT_MS,
+    peek = false,
   ): Promise<InboxItem[]> {
     const chosen = choose(this.inboxPreview(scope));
     const keys = new Set(chosen.map((i) => i.recvKey));
@@ -768,7 +771,7 @@ export class AgentInbox {
     for (const p of asked) p.awaited = (p.awaited ?? 1) - 1;
     const showable = new Map(this.peekInbox(scope).map((i) => [i.recvKey, i]));
     const shown = chosen.flatMap((i) => showable.get(i.recvKey) ?? []);
-    for (const i of shown) handOver(i);
+    if (!peek) for (const i of shown) handOver(i);
     return shown;
   }
 
@@ -967,15 +970,6 @@ export class AgentInbox {
     }
   }
 
-  /** Restart the ack wait of what only waits as well, for a host that can take none of it until a turn it doesn't own
-   *  has ended. The broker would deliver each message again meanwhile, which says nothing and raises its count. */
-  keepWaiting(on: boolean): void {
-    for (const { item: { recvKey } } of this.inbox) {
-      if (on) this.keepOwned(recvKey);
-      else if (!this.inFlightIds.has(recvKey)) this.stopRenewal(recvKey);
-    }
-  }
-
   private own(p: Pending, redelivery: Delivery["redelivery"]): void {
     p.redelivery = redelivery;
     p.ownedUntil = redelivery && Date.now() + redelivery.ackWaitMs;
@@ -984,7 +978,7 @@ export class AgentInbox {
   }
 
   /** Keep a held durable delivery with this reader for as long as the hold lasts, by restarting its
-   *  ack wait at half the wait. Only a HELD delivery is renewed ({@link keepWaiting} aside): a queued one keeps the broker's
+   *  ack wait at half the wait. Only a HELD delivery is renewed: a queued one keeps the broker's
    *  timer, so a reader busy with other work does not sit on a role request another reader could
    *  take, and an abandoned one (released) runs out and redelivers. */
   private keepOwned(key: string): void {

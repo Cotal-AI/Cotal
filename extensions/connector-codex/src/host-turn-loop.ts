@@ -244,9 +244,7 @@ export class CodexTurnLoop {
   private completeUnownedTurn(): void {
     const { driver } = this.surface;
     void (async () => {
-      if (driver.busy) return;
-      this.agent.keepWaiting(false);
-      if (this.agent.quiesced) return;
+      if (driver.busy || this.agent.quiesced) return;
       await this.safeStatus("idle");
       if (driver.busy) return;
       if (this.pendingPullHint) void this.drive(this.pendingPullHint);
@@ -300,9 +298,7 @@ export class CodexTurnLoop {
     if (this.agent.inboxScope(item.recvKey) !== "automatic") return;
     const directed = item.kind !== "channel" || item.mentionsMe;
     if (this.surface.driver.busy || this.awaitingTurnEnd) {
-      // A turn a person started takes nothing in, so everything waits for its end.
-      if (!this.awaitingTurnEnd) this.agent.keepWaiting(true);
-      else if (directed) void this.steerPending();
+      if (directed) void this.steerPending();
       return;
     }
     if (directed || this.agent.attention === "open") void this.drive();
@@ -343,7 +339,6 @@ export class CodexTurnLoop {
 
   resetForCrash(): void {
     this.driving = false;
-    this.agent.keepWaiting(false);
     this.awaitingTurnEnd = false;
     this.dropSurfaced();
     this.boundaryGen++;

@@ -265,7 +265,7 @@ async function takeForReply(
       const picked = [...candidates.filter((i) => shown.has(i.recvKey)), ...(part ? [part] : [])];
       chosen = new Set(picked.map((i) => i.recvKey));
       return picked;
-    });
+    }, undefined, render.peek);
     taken = new Set(got.map((i) => i.recvKey));
     // A refused take leaves room another message can use, so the reply is chosen again without it. A
     // take still undecided would only repeat its wait if chosen again, so the reply is chosen once

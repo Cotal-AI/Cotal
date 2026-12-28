@@ -4,8 +4,8 @@
  * the broker delivers neither its role request nor the direct message steered into it a second time, and
  * the other holder of the role is never handed the request. A steer that Codex refuses, a failed turn and
  * a crash of the app-server each end the hold. A message that waits behind a turn the person started comes
- * after it, unless the agent read it with a peek and answered it by its id. The broker delivers it once however
- * long that turn takes, and one that a peek had shown says so when it comes.
+ * after it, unless the agent read it with a peek and answered it by its id. One that a peek had shown says so when
+ * it comes, and says nothing of a failed handoff.
  *
  * Run: pnpm smoke:codex-role-hold   (needs `nats-server` on PATH)
  */
@@ -178,15 +178,15 @@ try {
   await op.unicast(other.agent.id, "NEVER-SEEN");
   await until(() => other.row("NEVER-SEEN") !== undefined);
   await sleep(ACK_WAIT_MS * 3);
-  check("the broker delivers what waits behind the person's turn once during three ack waits",
-    firstPeek.includes("SEEN-WHILE-WAITING") && other.row("SEEN-WHILE-WAITING")?.deliveryCount === 1 && other.row("NEVER-SEEN")?.deliveryCount === 1,
+  check("the broker repeats what waits behind the person's turn",
+    firstPeek.includes("SEEN-WHILE-WAITING") && (other.row("SEEN-WHILE-WAITING")?.deliveryCount ?? 0) > 1 && (other.row("NEVER-SEEN")?.deliveryCount ?? 0) > 1,
     [other.row("SEEN-WHILE-WAITING")?.deliveryCount, other.row("NEVER-SEEN")?.deliveryCount]);
   other.received.length = 0;
   other.end("completed", false);
   await until(() => other.received.length > 0);
   const prompt = other.received[0] ?? "";
   check("after that turn they come in one prompt, the oldest first", other.received.length === 1 && prompt.indexOf("SEEN-WHILE-WAITING") > 0 && prompt.indexOf("NEVER-SEEN") > prompt.indexOf("SEEN-WHILE-WAITING"), other.received);
-  check("the one a peek had shown says so, and neither names a delivery count",
+  check("the one a peek had shown says so, and neither speaks of a delivery that failed",
     prompt.includes("(cotal_inbox has shown you this one already) SEEN-WHILE-WAITING") && !prompt.includes("already) NEVER-SEEN") && !prompt.includes("broker redelivery"), prompt);
   other.end("completed");
   check("and that prompt's clean end settles both", await until(() => other.agent.inboxPreview().length === 0) && await until(async () => await unacknowledged() === 0), await unacknowledged());

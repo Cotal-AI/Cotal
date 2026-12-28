@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import type { AnycastTakeOutcome, CotalMessage, Delivery } from "@cotal-ai/core";
 import { MAX_INBOX, MeshAgent, type InboxItem, type ReadCommittedEvent } from "../src/agent.js";
 import { MAX_CORRELATIONS } from "../src/agent-messaging.js";
+import { formatInjection } from "../src/control.js";
 import { readCommittedEvent } from "../src/read-committed-event.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 
@@ -198,14 +199,12 @@ function talker(handoff?: unknown) {
     stop: async () => {},
   });
   const acked: string[] = [];
-  /** The messages the broker was told are still being worked on, once per call. */
-  const renewed: string[] = [];
   const push = (id: string, opts: { count?: number; ackWaitMs?: number; take?: () => Promise<AnycastTakeOutcome>; channel?: string } = {}): void => {
     const role = opts.take !== undefined;
     const message = { id, ts: Date.now(), space: "main", from: { id: "peer", name: "Peer" }, ...(role ? { toService: "helper" } : opts.channel ? { channel: opts.channel } : { to: agent.id }), parts: [{ kind: "text", text: `text of ${id}` }] } as CotalMessage;
     const delivery: Delivery = {
       durable: true, ack: () => { acked.push(id); }, nak: () => {}, ...(opts.take ? { take: opts.take } : {}),
-      redelivery: { deliveryCount: opts.count ?? 1, ackWaitMs: opts.ackWaitMs ?? 60_000, working: () => { renewed.push(id); } },
+      redelivery: { deliveryCount: opts.count ?? 1, ackWaitMs: opts.ackWaitMs ?? 60_000, working: () => {} },
     };
     inner.ep.emit("message", message, delivery, { historical: false, kind: role ? "anycast" : opts.channel ? "channel" : "dm" });
   };
@@ -217,7 +216,7 @@ function talker(handoff?: unknown) {
     try { await agent.dm("Peer", `answer to ${id}`, { replyTo: id }); return "sent"; } catch (e) { return (e as Error).message; }
   };
   const waiting = () => agent.inboxPreview().map((item) => item.id);
-  return { agent, sent, acked, renewed, push, peek, answer, waiting, online };
+  return { agent, sent, acked, push, peek, answer, waiting, online };
 }
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
 
@@ -306,24 +305,27 @@ console.log("\n10. an answer that names a peeked message settles it wherever its
   check("an answer while the session is closed down acknowledges nothing", sent === "sent" && asleep.acked.length === 0, { sent, acked: asleep.acked });
 }
 
-console.log("\n11. a host that can take nothing in keeps what waits");
+console.log("\n11. a peek is no delivery to the agent's own turn");
 {
+  const SHOWN = "(cotal_inbox has shown you this one already) ", UNCONFIRMED = "an earlier handoff in this session was not confirmed";
   const host = talker();
-  host.push("dm", { ackWaitMs: 100 });
-  host.push("post", { ackWaitMs: 100, channel: "general" });
-  await new Promise<void>((resolve) => setTimeout(resolve, 80));
-  const alone = host.renewed.length;
-  host.agent.keepWaiting(true);
-  await new Promise<void>((resolve) => setTimeout(resolve, 260));
-  const kept = [...host.renewed];
-  check("what only waits is not renewed by itself, and every message is while the host asks for it",
-    alone === 0 && ["dm", "post"].every((id) => kept.filter((x) => x === id).length >= 4), { alone, kept });
-  host.agent.holdInFlight(["dm"]);
-  host.agent.keepWaiting(false);
-  host.renewed.length = 0;
-  await new Promise<void>((resolve) => setTimeout(resolve, 260));
-  check("that ends with the host's word, and a message a turn carries stays with the turn", host.renewed.includes("dm") && !host.renewed.includes("post"), host.renewed);
-  host.agent.releaseInFlight(["dm"]);
+  const hand = async (): Promise<string> => formatInjection(await host.agent.takeChosen("automatic", (preview) => preview)) ?? "";
+  for (const id of ["dm", "post"]) host.push(id, id === "post" ? { channel: "general" } : {});
+  await host.peek();
+  for (const id of ["dm", "post"]) host.push(id, { count: 3, ...(id === "post" ? { channel: "general" } : {}) });
+  const again = await host.peek();
+  check("a message that the broker repeats after a peek carries no word of a failed handoff in the next peek", again.includes("text of dm") && again.includes("text of post") && !again.includes("redelivery"), again);
+  const first = await hand();
+  check("nor when it is handed over, which says that a peek has shown it", first.includes(`${SHOWN}text of dm`) && first.includes(`${SHOWN}text of post`) && !first.includes("redelivery"), first);
+  host.push("dm", { count: 4 });
+  const second = await hand();
+  check("after a handover that nothing confirmed, both are said", second.includes(`delivery 4: ${UNCONFIRMED}) ${SHOWN}text of dm`), second);
+
+  // The connector is swapped, so its successor gets a copy of its own.
+  const next = talker(JSON.parse(JSON.stringify(await host.agent.suspendForHandoff())));
+  next.push("dm", { count: 5 });
+  const text = formatInjection(next.agent.inboxPreview()) ?? "";
+  check("a direct message that a peek had shown says so in the connector's next version too", text.includes(`prior model handoff unknown) ${SHOWN}text of dm`), text);
 }
 
 console.log(`\ninbox read committed: ${pass} cells OK, ${failures.length} failed`);

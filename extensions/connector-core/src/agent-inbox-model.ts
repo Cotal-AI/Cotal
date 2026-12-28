@@ -72,7 +72,7 @@ export interface InboxItem {
   /** The broker's count on the copy this session first handed to its host, 0 for a live copy. Below
    *  {@link deliveryCount}, that handoff was never confirmed and the broker delivered it again. */
   handedOverAt?: number;
-  /** A peek showed this copy in full, so the agent knows it although nothing cleared it. */
+  /** A peek showed this message in full, so the agent knows it although nothing cleared it. */
   peeked?: true;
   /** Set on a DM from the space's delivery daemon about one of this session's own role requests
    *  (`anycast`, SPEC §8.1) or about a channel post whose mention the daemon could not deliver
