@@ -1219,7 +1219,7 @@ function edgeVerifies(read: Parameters<typeof assertManagedParentContinuity>[0],
   }
 }
 
-/** The scope tokens an exchange issues. The only right whose use needs a verified edge is the agent label write, which rides `tags`: a row whose edge does not verify
+/** The scope tokens an exchange issues. Agent label edits and lists need a verified edge and ride `tags`: a row whose edge does not verify
  *  gets its scope without it, which is what a row with no edge and the same other fields gets. */
 export function exchangeScope(dir: string, row: ActorRow, pluginChannelsEnabled: boolean): string[] {
   return recordedEdgeHolds(dir, row, pluginChannelsEnabled) ? row.scope : row.scope.filter(token => token !== TAGS_CAPABILITY);

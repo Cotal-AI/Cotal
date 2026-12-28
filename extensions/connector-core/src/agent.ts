@@ -30,7 +30,6 @@ import {
   type CotalMessage,
   type Part,
   type InlinePersona,
-  type PersonaEndpoint,
   type SentRun,
 } from "@cotal-ai/core";
 import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
@@ -1347,20 +1346,7 @@ export class MeshAgent extends EventEmitter {
   > { return this.supervision.listManagerEndpoints(input, instance); }
   async despawn(name?: string, opts?: { graceful?: boolean; instance?: string }): Promise<ControlReply> { return this.supervision.despawn(name, opts); }
   async run(verb: "start" | "resume" | "answer" | "status" | "ps", args: Record<string, unknown>, instance?: string): Promise<ControlReply> { return this.supervision.run(verb, args, instance); }
-  async definePersona(def: {
-    name: string;
-    prompt: string;
-    instance?: string;
-    model?: string;
-    role?: string;
-    agent?: string;
-    subscribe?: string[];
-    allowSubscribe?: string[];
-    allowPublish?: string[];
-    capabilities?: string[];
-    endpoints?: PersonaEndpoint[];
-    announce?: string;
-  }): Promise<ControlReply & { definitionOutcome?: "unknown"; announceError?: string; announceOutcome?: "denied" | "unknown" }> { return this.supervision.definePersona(def); }
+  async definePersona(def: Parameters<AgentSupervision["definePersona"]>[0]): Promise<ControlReply & { definitionOutcome?: "unknown"; announceError?: string; announceOutcome?: "denied" | "unknown" }> { return this.supervision.definePersona(def); }
   async listPersonas(instance?: string): Promise<ControlReply> { return this.supervision.listPersonas(instance); }
   async showPersona(name: string, instance?: string): Promise<ControlReply> { return this.supervision.showPersona(name, instance); }
   async purgeHistory(opts?: { includeDms?: boolean }): Promise<ControlReply> { return this.supervision.purgeHistory(opts); }

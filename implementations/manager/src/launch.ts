@@ -203,17 +203,18 @@ export function inlineSnapshotPath(root: string, lifecycleUid: string): string {
 export function writeInlineSnapshot(
   root: string,
   lifecycleUid: string,
-  p: { name: string; role?: string; model?: string; variant?: string; description?: string; body?: string },
+  p: { name: string; role?: string; model?: string; variant?: string; description?: string; tags?: string[]; body?: string },
 ): string {
   const dir = ensureDirNoSymlink(root, ".cotal", "run", "inline");
   const path = resolve(dir, `${lifecycleUid}.md`);
   if (dirname(path) !== dir) throw new Error(`unsafe lifecycle uid "${lifecycleUid}" - snapshot path escapes ${dir}`);
   // The catalog writer's serializer, so every string the record accepted reads back as itself.
-  const fm: Record<string, string> = { name: p.name };
+  const fm: Record<string, string | string[]> = { name: p.name };
   if (p.role) fm.role = p.role;
   if (p.model) fm.model = p.model;
   if (p.variant) fm.variant = p.variant;
   if (p.description) fm.description = p.description;
+  if (p.tags?.length) fm.tags = p.tags;
   const header = `<!-- Generated runtime artifact: the inline persona of lifecycle ${lifecycleUid}, written by its spawn. Do NOT edit - the seat refuses a changed snapshot on restart, and the file is deleted when the seat retires. It is not a reusable persona and carries no access authority. -->`;
   const body = p.body ? `${p.body.trim()}\n` : "";
   // Create-only (`wx` never follows a link planted at the path): the uid is fresh, so a file already

@@ -68,6 +68,7 @@ function makeCatalogCopy(def: AgentDef | undefined, fields: AgentDef, grant: Per
   return {
     ...fields,
     description: def?.description,
+    tags: def?.tags,
     persona: def?.persona,
     stacks: def?.stacks,
     skills: def?.skills,
@@ -1105,7 +1106,7 @@ export class SeatStart {
       // uid) and before launch, so a refused grant leaves neither file and the snapshot carries the
       // final uid. A copy that loses a create race throws, and the finally rolls the grant back.
       if (inline) {
-        configPath = writeInlineSnapshot(this.config.workspaceRoot, lifecycleUid, { name, role, model, variant, description: def.description, body: def.persona });
+        configPath = writeInlineSnapshot(this.config.workspaceRoot, lifecycleUid, { name, role, model, variant, description: def.description, tags: def.tags, body: def.persona });
         snapshotUid = lifecycleUid;
         if (catalogCopy) saveAgentFile(agentFilePath(this.config.workspaceRoot, ref), catalogCopy, { createOnly: true });
       }

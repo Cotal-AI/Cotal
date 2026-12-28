@@ -39,7 +39,6 @@ type Site = { readonly kind: Class; readonly uses: readonly string[]; readonly i
 const SITES: Readonly<Record<string, Site>> = {
   "implementations/auth/src/auth-admin.ts": { kind: "serve", uses: ["epServeGrantRows"] },
   "implementations/auth/src/authority-client.ts": { kind: "outside", uses: ["epCallerGrantRows"] },
-  "implementations/auth/src/display-label-authority.ts": { kind: "evidence", uses: ["epRequestGrantRows"] },
   "implementations/cli/src/lib/endpoint-scatter.ts": { kind: "evidence", uses: ["epRequestSubject"] },
   "implementations/delivery/src/endpoint-bind.ts": { kind: "serve", uses: ["epServeGrantRows"] },
   "implementations/manager/src/managed-static-lifecycle.ts": { kind: "evidence", uses: ["epPrincipalServeGrantRows", "epRequestGrantRows"] },
