@@ -216,7 +216,7 @@ export interface LaunchOpts {
    *  native discovery uses this intent to retain its host's per-spawn isolation policy. */
   mcpServersExclusive?: boolean;
   /** Whether this computer's user allows MCP servers from Cloud, as the Manager read it for this
-   *  launch (`cotal host mcp allow`). A connector passes saved servers from Cloud only when it is true.
+   *  launch (`cotal host mcp`). A connector passes saved servers from Cloud only when it is true.
    *  Absent for a launch with no Manager. */
   mcpFromCloud?: boolean;
   /** This launch may start in the mode where its harness asks for nothing, as the Manager decided it
