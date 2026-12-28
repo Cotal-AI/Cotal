@@ -120,14 +120,24 @@ prune_runs() {
   done < <(printf '%s\n' "${ended[@]}" | LC_ALL=C sort -r | tail -n +33)
 }
 
-# Installs pause while last-install names an install that last-installed does not: only a pointer proves an install, so
-# nothing says whether it finished. A pointer that does not read is unresolved too. Only an administrator's verified install,
-# which writes both pointers, resolves it; nothing is repaired from history.
+# An attempted install is committed only when both pointers name its ended installed record. Missing or damaged proof leaves
+# the attempt unresolved. Never recover proof from a run the pointers do not name.
 unresolved() {
-  local install installed
+  local install installed path text
   install=$(pointed_run last-install.json) || return 0
   installed=$(pointed_run last-installed.json) || return 0
-  [[ -n $install && $install != "$installed" ]]
+  [[ -n $install ]] || return 1
+  [[ $install == "$installed" ]] || return 0
+  if [[ ${1:-} == query && -d $state/runs && ! -x $state/runs ]]; then return 2; fi
+  path=$state/runs/$install.json
+  [[ -f $path && ! -L $path ]] || return 0
+  if ! text=$(head -c 4097 -- "$path" 2>/dev/null); then
+    [[ ${1:-} != query ]] || return 2
+    return 0
+  fi
+  local proof='^\{"kind":"cotal-linux-package-update-run","schema":1,"run":"'"$install"'","mode":"(scheduled|install|admin-install)","started":[0-9]+,"state":"ended","stage":"install","outcome":"installed","code":null,"changed":"yes","installedBefore":"[0-9]+\.[0-9]+\.[0-9]+","candidate":"([0-9]+\.[0-9]+\.[0-9]+)","installedAfter":"([0-9]+\.[0-9]+\.[0-9]+)","resolvedBy":null,"ended":[0-9]+\}$'
+  if (( ${#text} <= 4096 )) && [[ $text =~ $proof && ${BASH_REMATCH[2]} == "${BASH_REMATCH[3]}" ]]; then return 1; fi
+  return 0
 }
 install_units=(scheduled install admin-install)
 # 0 live, 1 idle, 2 unknown. Only an exact, non-empty invocation match identifies this run.
@@ -168,9 +178,10 @@ pause_readable() {
 }
 
 report_pause() {
-  local unit status answer=paused
+  local unit status answer=paused proof=0
   pause_readable || return 1
-  if ! unresolved; then printf 'clear\n'; return; fi
+  unresolved query || proof=$?
+  case $proof in 1) printf 'clear\n'; return ;; 2) return 1 ;; esac
   for unit in "${install_units[@]}"; do
     status=0; unit_activity "$unit" || status=$?
     case $status in
@@ -179,7 +190,9 @@ report_pause() {
     esac
   done
   pause_readable || return 1
-  if ! unresolved; then answer=clear; fi
+  proof=0
+  unresolved query || proof=$?
+  case $proof in 1) answer=clear ;; 2) return 1 ;; esac
   [[ $answer != unknown ]] || return 1
   printf '%s\n' "$answer"
 }
@@ -254,9 +267,12 @@ case $mode in
 esac
 at_stage check
 prune_runs
-if [[ $paused_admin == yes ]] && another_live; then
-  record ended refused unresolved no
-  exit 0
+if [[ $mode == admin-install ]]; then
+  if unresolved; then paused_admin=yes; else paused_admin=no; fi
+  if [[ $paused_admin == yes ]] && another_live; then
+    record ended refused unresolved no
+    exit 0
+  fi
 fi
 # Automatic installs are off: the plain install unit refuses under the lock, before anything is read or fetched. The administrator
 # unit, the timer's run and a check do not stop here.
@@ -393,13 +409,17 @@ newer() { [[ $1 != "$2" && $(printf '%s\n' "$2" "$1" | sort -V | tail -n 1) == "
 # cotal at the target and nothing is excluded), held (DNF says the target is only excluded, and lists no transaction), or
 # unknown for every other answer. An exit status alone is never read as a decision.
 rpm_decision() {
-  local out status=0 offered=0 excluded=0
+  local out operation=upgrade status=0 offered=0 excluded=0
+  [[ $from != "$target" ]] || operation=reinstall
   # The untranslated messages, whatever locale the unit was given: LANGUAGE would otherwise outrank LC_ALL for some messages.
-  out=$(timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C "$dnf" "${dnf_base[@]}" --assumeno upgrade "cotal-$target" 2>&1) || status=$?
+  out=$(timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C "$dnf" "${dnf_base[@]}" --assumeno "$operation" "cotal-$target" 2>&1) || status=$?
   # A transaction row: cotal, the arch, then the version-release (an epoch 0 may be shown) equal to the target.
   awk -v arch="$arch" -v target="$target" '$1 == "cotal" && $2 == arch { v = $3; sub(/^0:/, "", v); sub(/-[^-]*$/, "", v); if (v == target) found = 1 }
     END { exit !found }' <<< "$out" && offered=1
   grep -Eq 'only (packages excluded by versionlock|excluded packages)' <<< "$out" && excluded=1
+  if [[ $operation == reinstall ]] && grep -Fxq "Packages for argument 'cotal-$target' installed, but not available." <<< "$out"; then
+    excluded=1
+  fi
   if (( status == 1 && offered == 1 )) && ! grep -qi 'exclude' <<< "$out"; then echo positive
   elif (( status == 1 && excluded == 1 && offered == 0 )); then echo held
   else echo unknown; fi
@@ -450,6 +470,43 @@ unchanged() {
   exit 1
 }
 
+# A successful query must name one installed header, including its rpmdb instance.
+rpm_installed_header() {
+  local header
+  header=$(timeout -k 5 15 rpm -q --queryformat '%{VERSION} %{DBINSTANCE}\n' cotal </dev/null) || return 1
+  [[ $header =~ ^[0-9]+\.[0-9]+\.[0-9]+\ [1-9][0-9]*$ ]] || return 1
+  printf '%s' "$header"
+}
+
+# Only RPM's own refused write transaction permits restoring the attempted pointer. The updater lock still covers the fresh
+# database read and the restoration. A crash or uncertain reply leaves this attempt in place.
+run_rpm_install() {
+  local header=$1 status=0 lock
+  shift
+  lock=$(rpm -E '%{_rpmlock_path}') || fail metadata
+  if [[ -e $state/last-install.json || -L $state/last-install.json ]]; then
+    [[ -f $state/last-install.json || -L $state/last-install.json ]] || fail metadata
+    cp -aT -- "$state/last-install.json" "$work/last-install" || fail metadata
+  fi
+  at_stage install maybe
+  pointer last-install.json
+  timeout -k 30 600 rpm --nosignature "$@" </dev/null > "$work/output" 2> "$work/error" || status=$?
+  (( status != 0 )) || return 0
+  cat "$work/output" "$work/error" >&2
+  [[ $status == 1 && $lock == /* && ! -s $work/output &&
+    $(cat "$work/error") == "error: can't create transaction lock on $lock (Resource temporarily unavailable)" &&
+    $(rpm_installed_header) == "$header" ]] || fail install
+  can_run || exit 0
+  if [[ -e $work/last-install || -L $work/last-install ]]; then
+    rm -f -- "$state/last-install.restore"
+    cp -aT -- "$work/last-install" "$state/last-install.restore"
+    mv -fT -- "$state/last-install.restore" "$state/last-install.json"
+  else
+    rm -f -- "$state/last-install.json"
+  fi
+  unchanged busy
+}
+
 install_deb() {
   at_stage download
   run timeout -k 15 300 apt-get "${apt_opts[@]}" download "cotal=$target"
@@ -482,6 +539,8 @@ install_deb() {
 }
 
 install_rpm() {
+  local rpm_action=(-F)
+  [[ $from != "$target" ]] || rpm_action=(--replacepkgs -U)
   at_stage download
   run timeout -k 15 300 "$dnf" "${dnf_opts[@]}" download --arch="$arch" "cotal-$target"
   shopt -s nullglob
@@ -495,7 +554,7 @@ install_rpm() {
   # The private keyring above authenticates the staged file. Do not import into the system RPM keyring.
   # The test transaction changes nothing, so its failure is the update's requirements, recorded before the install stage.
   failure=metadata
-  run timeout -k 15 120 rpm --nosignature -F --test "./${files[0]}"
+  run timeout -k 15 120 rpm --nosignature "${rpm_action[@]}" --test "./${files[0]}"
   # The policy is read again just before the install: anything but the same positive decision installs nothing. A version the
   # policy now excludes is held, recorded as a hold at check like the first decision's, since a hold is refused before
   # anything changes; the record does not show that it was found here.
@@ -504,13 +563,16 @@ install_rpm() {
     held) stage=check; record ended refused held no; exit 0 ;;
     *) fail metadata ;;
   esac
-  before_install
-  # The install stage is recorded before last-install names this run, so a run stopped between the two reads as at install.
-  at_stage install maybe
-  pointer last-install.json
-  failure=install
-  run timeout -k 30 600 rpm --nosignature -F "./${files[0]}"
-  [[ $(installed_version) == "$target" ]] || fail install
+  local header installed
+  header=$(rpm_installed_header) || fail metadata
+  [[ ${header%% *} == "$from" ]] || fail metadata
+  run_rpm_install "$header" "${rpm_action[@]}" "./${files[0]}"
+  installed=$(rpm_installed_header) || fail install
+  [[ ${installed%% *} == "$target" ]] || fail install
+  if [[ $installed == "$header" ]]; then
+    echo 'Cotal: RPM did not install the package.' >&2
+    unchanged install
+  fi
 }
 
 kind=$(cat "$app/package-format")
@@ -523,10 +585,8 @@ esac
 if [[ $from == "$target" ]]; then
   # A run that would install is never told up to date while an earlier install is unresolved: what that install left is not
   # known. The plain install, and the timer's run that would install, refuse as they do for a newer version; a check, and the
-  # timer's run with automatic installs off, still end none. The paused administrator install reinstalls the installed version
-  # on deb, so its own verified install ends the pause; rpm's install cannot reinstall it, so it refuses.
-  if [[ $paused_admin == yes && $kind == rpm ]] \
-    || { [[ $mode == install || ( $mode == scheduled && ! -e $state/automatic-off ) ]] && unresolved; }; then
+  # timer's run with automatic installs off, still end none. A paused administrator install can reinstall the installed version.
+  if [[ $mode == install || ( $mode == scheduled && ! -e $state/automatic-off ) ]] && unresolved; then
     record ended refused unresolved no
     exit 0
   fi
@@ -575,7 +635,7 @@ failure=network
 case $kind in deb) install_deb ;; rpm) install_rpm ;; esac
 receipt installed
 after=$target
-record ended installed '' yes
 pointer last-installed.json
+record ended installed '' yes
 cp -- "$state/receipt.json" "$state/applied.new"
 mv -fT -- "$state/applied.new" "$state/applied.json"
