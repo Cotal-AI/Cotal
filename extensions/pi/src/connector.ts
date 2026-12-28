@@ -250,9 +250,10 @@ export const piConnector: Connector = {
         throw new Error("pi connector: an initial prompt cannot start with '-' or '@' (pi reads those as an option or a file reference); reword it");
     }
     // The persona rides a private file the launcher removes once the child has exited (core
-    // launch-artifacts). Nothing removes it earlier, because Pi reads it again on every resource reload.
+    // launch-artifacts). Cotal doesn't remove it earlier, because Pi reads it again on every resource
+    // reload. Its path stays in Pi's arguments, so what the agent runs can read it.
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, and the
-    // extension drops even that once it has read it, so a shell this seat runs inherits neither. Its
+    // extension drops that variable once it has read it, so a shell this seat runs doesn't inherit it. Its
     // directory is an artifact, so a failed persona write below removes it too. The control endpoint
     // is minted here, after every refusal, because minting makes its socket directory.
     if (opts.validateOnly) return { command: "", args: [] };
