@@ -57,6 +57,7 @@ export {
   updateClosureOwner, waitForLocalLaunchClosure, waitForUpdateClosure,
 } from "./update-closure.js";
 export * from "./update-check.js";
+export * from "./update-attempt-notice.js";
 export * from "./chat-name.js";
 export * from "./present.js";
 export * from "./space-streams.js";

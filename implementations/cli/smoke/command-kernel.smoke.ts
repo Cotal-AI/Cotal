@@ -2437,6 +2437,54 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
   assert.equal(JSON.parse(out).result.latest, "0.13.2", "the check still reports the registry version");
 }
 
+{
+  const home = mkdtempSync(join(tmpdir(), "cotal-update-notice-")), previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  const attempt = join(home, "update-attempt.json"), settings = join(home, "update-settings.json");
+  const { rt } = updateRuntime({ npm: () => ({ status: 0, stdout: '"0.13.2"' }) });
+  const report = async (json: boolean) => {
+    let output = "";
+    const write = process.stdout.write;
+    process.stdout.write = ((text: string) => ((output += text), true)) as typeof process.stdout.write;
+    try { await update({ values: { check: true, ...(json ? { json: true } : { plain: true }) }, positionals: [], raw: ["--check"] }, rt); }
+    finally { process.stdout.write = write; }
+    return output;
+  };
+  try {
+    writeFileSync(settings, JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
+    const next = Date.now() + 60 * 60 * 1000;
+    const reason = "the running Manager check stopped the update (DEPENDENCY_UNAVAILABLE); see update-attempt.log";
+    for (const [version, result, failures, expected] of [
+      ["0.13.2", reason, 1, "Cotal couldn't confirm that your agents would keep running"],
+      ["0.13.2", "waiting for registry access", 0, "couldn't reach the npm registry"],
+      ["0.13.2", "waiting for agents to stop", 0, "waits until your running agents have stopped"],
+      ["0.13.1", reason, 1, undefined],
+      ["0.13.2", "updated to 0.13.2", 0, undefined],
+    ] as const) {
+      writeFileSync(attempt, JSON.stringify({ version, result, next, failures }), { mode: 0o600 });
+      const notice = JSON.parse(await report(true)).result.automaticUpdate;
+      if (expected) {
+        assert.equal(notice.version, version);
+        assert.equal(notice.nextAttempt, new Date(next).toISOString());
+        assert.ok((await report(false)).includes(expected));
+      } else assert.equal(notice, undefined);
+    }
+    writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: reason, next, failures: 2 }), { mode: 0o600 });
+    assert.equal(JSON.parse(await report(true)).result.automaticUpdate.nextAttempt, null);
+    assert.match(await report(false), /To update now, run `cotal update --self`\./);
+    writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: "waiting for agents to stop", next: Date.now() - 1000, failures: 0 }), { mode: 0o600 });
+    assert.match(await report(false), /It looks again at its next check\./);
+    writeFileSync(attempt, "unreadable PRIVATE", { mode: 0o600 });
+    assert.deepEqual(JSON.parse(await report(true)).result.automaticUpdate, { state: "unreadable" });
+    assert.doesNotMatch(await report(false), /PRIVATE/);
+    writeFileSync(settings, JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
+    assert.equal(JSON.parse(await report(true)).result.automaticUpdate, undefined);
+  } finally {
+    if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
 // --- from a source checkout, the --self hint says it installs a separate global copy -------------
 {
   const npm = (args: string[]) => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "" });

@@ -79,7 +79,7 @@ export function reportRestartAdmission(error: unknown, targetVersion: string, rt
     rt.out(reason);
     return 0;
   }
-  recordUpdateStop(targetVersion, updateStopReason("the service restart check", error), error);
+  recordUpdateStop(targetVersion, updateStopReason("the service restart check", error), error, "the service restart check");
   failUpdate(rt, "update admission refused", `update admission refused: ${message(error)}`);
   return 1;
 }
