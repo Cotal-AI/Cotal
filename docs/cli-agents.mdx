@@ -87,7 +87,10 @@ Manager restarted. If the recorded file is missing, Pi starts a new conversation
 If the Manager cannot verify the recorded file, the agent stays asleep. Pi seats put to sleep by an
 older Manager ask Pi to reopen the conversation by ID; if it cannot, the seat stays asleep.
 
-On a user-auth mesh, sleep reports a deadline. Wake must start before that time. It can also
+On a user-auth mesh, `cotal sleep` records the lifecycle's current grant when it stops the agent.
+`cotal wake` starts it with the capabilities and channel permissions it holds then. It joins only
+channels it may still read. A removed role stays removed. A new or different role needs a new seat.
+Sleep reports a deadline that wake must meet. Wake can also
 refuse if there is no room to start another agent. After ordinary sleep the receipt says whether
 the conversation is the same or fresh. After a forced sleep or an unexpected exit that the Manager
 keeps, wake must reopen the same conversation. For each run, the Manager checks that what it

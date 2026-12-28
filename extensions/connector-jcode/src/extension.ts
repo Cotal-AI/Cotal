@@ -151,7 +151,7 @@ export const jcodeConnector: Connector = {
       env.COTAL_JCODE_RESUME = opts.resume;
       env.COTAL_JCODE_RESUME_HOME = resumeHome!;
     }
-    if (opts.role) env.COTAL_ROLE = opts.role;
+    if (opts.role !== undefined) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
     if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
