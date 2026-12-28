@@ -244,6 +244,9 @@ jobs:
       - name: End what a short Codex server started on Windows
         if: runner.os == 'Windows'
         run: pnpm smoke:codex-app-server-children
+      - name: Check Claude Code and Codex sign-out on Windows
+        if: runner.os == 'Windows'
+        run: pnpm exec tsx bin/smoke/daemon-desktop-agent-app-sign-out.smoke.ts
       - if: runner.os == 'Windows'
         run: pnpm --dir desktop test
       - if: runner.os == 'Windows'

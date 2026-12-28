@@ -10,6 +10,8 @@ import { CommandFailure, homeCotalDir, isDiskFull, lookBeforeHardening, readLoca
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonAnswers, daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
+import { signOutTargets, type AppSignOutRequest } from "./agent-app-sign-out.js";
+import { inAgentSession } from "./agent-session.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { answersAsLeftover } from "./install-leftover.js";
@@ -41,6 +43,7 @@ import { cancelled, isCancelled, pause, stopIfCancelled } from "./cancelled.js";
 import { desktopFolderPermissions } from "./folder-permissions.js";
 
 export type DesktopRequest =
+  | AppSignOutRequest
   | AgentRowRequest
   | { readonly op: "update-policy"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
@@ -83,6 +86,14 @@ function parseHandover(value: unknown): { handover?: RepairHandover } {
 }
 
 /** No renderer-supplied command, path, credentials or arbitrary arguments cross this boundary. */
+function parseAppSignOutRequest(o: Record<string, unknown>): AppSignOutRequest {
+  const { name, check, stop } = o;
+  if ((name !== "claude" && name !== "codex") || Object.keys(o).length !== 3) throw new Error("invalid application sign-out");
+  if (check === true && stop === undefined) return { op: "agent-app-sign-out", name, check };
+  if (check === undefined && signOutTargets(stop)) return { op: "agent-app-sign-out", name, stop };
+  throw new Error("invalid sign-out confirmation");
+}
+
 export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request must be an object");
   const o = value as Record<string, unknown>;
@@ -115,6 +126,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])], ...(o.space !== undefined ? { space: o.space } : {}), ...parseHandover(o.handover) };
   }
+  if (o.op === "agent-app-sign-out") return parseAppSignOutRequest(o);
   if (o.op === "agent-app-sign-in-cancel") {
     if (Object.keys(o).some(key => !["op", "attempt"].includes(key))) throw new Error("unknown operation or field");
     if (typeof o.attempt !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(o.attempt)) throw new Error("invalid sign-in attempt");
@@ -1062,6 +1074,14 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
   let pathNote: string | undefined;
   try {
     stopIfCancelled(signal);
+    if (req.op === "agent-app-sign-out") {
+      const message = inAgentSession() ? "Cotal cannot do this from an agent's session. Nothing was changed."
+        : process.env.COTAL_DESKTOP_MAIN_WINDOW !== "1" ? "Use Agent apps in Cotal's main window. Nothing was changed." : undefined;
+      if (message) {
+        emit({ v: 1, event: "result", ok: false, error: { code: "USAGE_INVALID", message } });
+        return;
+      }
+    }
     if (req.op === "update-policy") {
       emit(updatePolicyFrame(req));
       return;
@@ -1089,7 +1109,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
       emit({ v: 1, event: "result", ok: true, result: await cancelServiceChange({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
       return;
     }
-    if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
+    if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup" || req.op === "agent-app-sign-out") {
       const result = await desktopAppRequest({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req,
         (line, attempt, approval) => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line,
           ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}) }), signal);
