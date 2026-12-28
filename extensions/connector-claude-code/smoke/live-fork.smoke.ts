@@ -91,8 +91,8 @@ try {
   const snapshot = Buffer.from(body);
   const base: LaunchOpts = { space: "claudefork", name: "forked", cwd, resume: session, resumeFromHandle: true,
     resumeSource: { cwd, store: "live:rt-1", revision: sha(snapshot), snapshot } };
-  const refusal = (opts: LaunchOpts) => { try { captureClaudeSavedSessionFork(opts, env); return ""; } catch (e) { return (e as Error).message; } };
-  check("the launch takes the exact live snapshot", captureClaudeSavedSessionFork(base, env) === body);
+  const refusal = (opts: LaunchOpts) => { try { captureClaudeSavedSessionFork(opts); return ""; } catch (e) { return (e as Error).message; } };
+  check("the launch takes the exact live snapshot", captureClaudeSavedSessionFork(base) === body);
   check("a snapshot from a store that is not live is refused", /no approved local source/.test(
     refusal({ ...base, resumeSource: { ...base.resumeSource!, store: "a".repeat(64) } })));
   check("a snapshot whose bytes do not have the approved revision is refused", /does not match this launch/.test(
