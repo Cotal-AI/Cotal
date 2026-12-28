@@ -115,11 +115,12 @@ function session1() {
   await s.next();
   const unread = s.taken.length;
   session.reads.refuse = false;
-  await s.next(() => true);
-  const closed = s.taken.length;
+  const before = session.reads.n;
+  await s.next(() => session.reads.n > before);
+  const closed = s.taken.length, looked = session.reads.n - before;
   const next = await s.next();
   check("a role request is not taken while the session cannot be read", unread === 0, s.taken);
-  check("or when the prompt no longer goes out once it was read", closed === 0, s.taken);
+  check("or when the prompt no longer goes out once it was read", closed === 0 && looked === 1, { taken: s.taken, looked });
   check("it is taken right before it is shown", s.taken.join() === "request" && holds(next, "request") && next?.includes(GO_ON) === true, next);
 }
 {

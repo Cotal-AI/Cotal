@@ -584,16 +584,16 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     } else if (override !== undefined) {
       parts.push(override);
     } else {
-      // A role request is shown only once its take is recorded (SPEC §8.1), so only a turn that
-      // carries the inbox takes one. The recheck covers this await, during which a native prompt may
-      // have taken the same requests and carried them: a batch it opened meanwhile goes out alone. A
-      // batch already open before the take is replaced, since a native prompt the host refuses after
-      // its hook (an unreadable attachment, an unknown skill) never runs and nothing else closes it.
+      // A role request is shown only once its take is recorded (SPEC §8.1), so only a turn that carries
+      // the inbox takes one. A batch that a native prompt opens during this await goes out alone. One
+      // already open before is replaced, since a native prompt the host refuses after its hook (an
+      // unreadable attachment, an unknown skill) never runs and nothing else closes it.
       const openBefore = batch.open;
       const closed = (): boolean => !!(execution || submitting || (!openBefore && batch.open) || controller.signal.aborted || quiescing || agent.quiesced || idleGate.sessionClosed);
-      const shown = await batch.showable(() => closed() || idleGate.holdsEnd(() => void drive()));
-      if (closed()) return;
-      if (!shown) return nothingToSend(); // the broker's redelivery drives again
+      let shut = false; // no prompt may go out now, so the messages keep their turn before a command
+      const shown = await batch.showable(() => (shut = closed() || idleGate.holdsEnd(() => void drive())));
+      if (shut || closed()) return;
+      if (!shown) return nothingToSend(); // the session cannot be read; the broker's redelivery drives again
       if (shown.items.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
       if (shown.items.length > 0) {
         carried = shown.items;
