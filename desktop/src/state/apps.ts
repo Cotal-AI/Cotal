@@ -2,7 +2,7 @@ import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DO
 import { uncertain, type Answer } from "../lib/bridge";
 import type { Handle, Operation, Start } from "../lib/operations";
 import { Store } from "../lib/store";
-import { DaemonRefusal, holdsSignIn, sameProvider, type ComputerAccount, type Request } from "../model";
+import { DaemonRefusal, holdsSignIn, signInService, type ComputerAccount, type Request } from "../model";
 import { accountsOf, accountsUnread } from "../space-rows";
 import type { Context } from "./context";
 import type { Service } from "./service";
@@ -70,8 +70,8 @@ export class Apps extends Store<AppsState> {
   /** How many agents run here, while the service says so. */
   private agents: number | undefined;
   private opening: Promise<void> | undefined;
-  /** The last person the service could identify at each provider. */
-  private readonly people: SignIn[] = [];
+  /** Who was signed in to each sign-in service when the service last named somebody there. */
+  private readonly people = new Map<string, ReadonlySet<string>>();
   private signInGeneration = 0;
   constructor(private readonly app: Context, service: Service) {
     super({ done: {}, pages: {}, replace: {}, choose: {} });
@@ -84,13 +84,17 @@ export class Apps extends Store<AppsState> {
 
   /** Only a named replacement ends the notice. A provider absent from a reading may still have the same sign-in. */
   private observeSignIns(people: readonly SignIn[]): void {
-    let changed = false;
+    const named = new Map<string, Set<string>>();
     for (const { idpUrl, sub, mode } of people) {
       if (!idpUrl || !sub || !holdsSignIn({ mode })) continue;
-      const before = this.people.find(person => sameProvider(person.idpUrl, idpUrl));
-      if (before && before.sub !== sub) changed = true;
-      if (before) before.sub = sub;
-      else this.people.push({ idpUrl, sub, mode });
+      const service = signInService(idpUrl);
+      named.set(service, (named.get(service) ?? new Set<string>()).add(sub));
+    }
+    let changed = false;
+    for (const [service, subs] of named) {
+      const before = this.people.get(service);
+      if (before && ![...subs].some(sub => before.has(sub))) changed = true;
+      this.people.set(service, subs);
     }
     if (!changed) return;
     this.signInGeneration++;

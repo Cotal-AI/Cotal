@@ -2,7 +2,7 @@ import { codeOf, uncertain, unknownToService, type Answer } from "../lib/bridge"
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { accountSpace, APPS_FAILED, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
+import { accountSpace, APPS_FAILED, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, plain, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, reviewedDisconnect, type DisconnectReview } from "../removal";
 import { accountsOf, accountsUnread, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
 import { ADD_QUESTION, APP_RETRY_COPY, MOVE_QUESTION, REMOVAL_QUESTION, ROW_COPY } from "../surface-copy";
@@ -61,15 +61,9 @@ const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idp
 /** What a refresh of the accounts left open: whose lists it couldn't read, what is said where it failed as a whole, and which names are taken here. */
 interface LeftOpen { readonly whose: readonly string[]; readonly whole?: string; readonly taken: string }
 const NOTHING_OPEN: LeftOpen = { whose: [], taken: "" };
-/** One text for the different ways to write the same web address: scheme and host in lower case, without the default port and the slash at the end,
- *  and with the service's default path. An address with a user name, a password, a query or a fragment, or one that is not http or https, stays as
- *  it is written. */
-const plain = (address: string): string => {
-  try {
-    const { protocol, origin, pathname, username, password, search, hash } = new URL(address);
-    return /^https?:$/.test(protocol) && !(username || password || search || hash) ? origin + (pathname.replace(/\/+$/, "") || "/api/auth") : address;
-  } catch { return address; }
-};
+
+/** The agent apps were set up once more, and still no agent can run. */
+export class AppRetryFailed extends DaemonRefusal { constructor() { super("OPERATION_FAILED", APP_RETRY_COPY.stillFailed); } }
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */
 export class Spaces extends Store<SpacesState> {
@@ -527,8 +521,7 @@ export class Spaces extends Store<SpacesState> {
         for (const end = Date.now() + START_SEEN_MS; Date.now() < end;) {
           await pause(500);
           const now = await this.service.read() ? host() : undefined;
-          // Only a start from after the button counts. A host that was already up or on its way proves nothing.
-          if (now && runs(now) && (!runs(before) || now.pid !== undefined && now.pid !== before?.pid)) return now;
+          if (now && startedSince(now, before)) return now;
         }
         return answer;
       };
@@ -537,7 +530,9 @@ export class Spaces extends Store<SpacesState> {
       const status = await this.service.read() ? this.service.get().status : undefined;
       const now = status && this.stands(space);
       if (retry && state === "answering" && now?.fix === APPS_FAILED) {
-        throw new DaemonRefusal("OPERATION_FAILED", APP_RETRY_COPY.stillFailed);
+        if (startedSince(managerOf(status, space), before)) throw new AppRetryFailed();
+        // The same host still runs. It names a reason where a workflow in the space keeps it from starting again.
+        throw new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? APP_RETRY_COPY.waitsForWorkflow : "");
       }
       if (runs({ state })) return;
       // As the service sees it now, without what runs in this window: it was turned off meanwhile or is on its way out, it is connected or goes on
@@ -588,6 +583,8 @@ function savedSpaces(value: readonly unknown[]): AccountSpace[] {
 }
 
 const runs = (manager: { state?: unknown } | undefined): boolean => ["starting", "restarting", "answering"].includes(String(manager?.state));
+/** Only a start from after the button counts. A host that was already up or on its way proves nothing. */
+const startedSince = (now: ReturnType<typeof managerOf>, before: ReturnType<typeof managerOf>): boolean => runs(now) && (!runs(before) || now?.pid !== undefined && now.pid !== before?.pid);
 
 const STEPS: Record<string, string> = {
   install: "Getting the background service ready…", "sign-in": "Checking your sign-in…", discover: "Found your space.",

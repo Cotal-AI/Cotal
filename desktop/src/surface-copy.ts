@@ -105,6 +105,7 @@ export const APP_RETRY_COPY = {
   description: "Cotal is reconnecting a space to try setting up its agent apps again.",
   failed: "Your agent apps still aren't ready",
   stillFailed: "Cotal tried setting up the agent apps again, but they still can't run agents here.",
+  waitsForWorkflow: "A workflow is running in this space, so Cotal hasn't set up the agent apps again. Try again when the workflow has finished.",
 } as const;
 
 /** The title when some spaces are not connected yet and the others are. */
