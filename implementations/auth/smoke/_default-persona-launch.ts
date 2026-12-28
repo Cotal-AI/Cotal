@@ -71,10 +71,10 @@ export async function checkTeamFilePermission({ cotal, check, home, root, space,
   };
   const kept = await starts("start", "team-manager");
   check("control: a Manager that starts the saved team again gives its agent the same file permission while the member's grant is the same one",
-    kept.status === 0 && kept.holds === "artifacts", { kept, down: down.out, up: up.out, add: add.out });
+    kept.status === 0 && kept.holds === "artifacts" && kept.none === "", { kept, down: down.out, up: up.out, add: add.out });
   await grantScope("spawn,run,role:default");
   const lost = await starts("restart", "team-manager", "--with-agents", "--yes");
-  check("after the member lost the permission, the restarted Manager starts the team's agent without it", lost.status === 0 && lost.holds === "", lost);
+  check("after the member lost the permission, the restarted Manager starts the team's agent without it", lost.status === 0 && lost.holds === "" && lost.none === "", lost);
   await service("stop", "team-manager", "--with-agents", "--yes");
 }
 

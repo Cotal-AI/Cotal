@@ -48,7 +48,7 @@ import {
 } from "@cotal-ai/core";
 import {
   acquireMaintenanceLock, agentLifecycleSecretFilePaths, beginMaintenanceCut, DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_STARTER_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT, migrateDefaultPersonaFile,
-  recordPreservationManagerCommit, releaseMaintenanceLock, seatCheckpointDir, userAuthStateDir, workspaceSecretStore, writeMaintenanceResumeDocument,
+  recordPreservationManagerCommit, releaseMaintenanceLock, seatCheckpointDir, stackJournalPath, userAuthStateDir, workspaceSecretStore, writeMaintenanceResumeDocument,
 } from "@cotal-ai/workspace";
 import { captureSeatCheckpoints } from "../../cli/src/commands/down-preserve.js";
 import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js";
@@ -1100,6 +1100,10 @@ try {
     holds(["spawn", "artifacts"]); const rejoined = await teamed(began, report), foreign = await teamed(began, report, owner.replace("smoke", "other"));
     check("a person who left hands on nothing any more, also after they came back with the same permission, and nobody else's grant counts",
       [left, rejoined, foreign].every(([capabilities, lost]) => capabilities === "spawn" && /has ended or was replaced/.test(lost)), { left, rejoined, foreign });
+    // `cotal up -f` refuses in a folder that holds a controller stack, so the advice there names another way.
+    writeFileSync(stackJournalPath(root), "{}", { mode: 0o600 }); const inStack = await teamed(began, report); rmSync(stackJournalPath(root));
+    check("the Manager's log names a way to go on that this folder allows",
+      /`cotal up -f`/.test(rejoined[1]) && !/cotal spawn/.test(rejoined[1]) && /`cotal spawn` with a persona file/.test(inStack[1]) && !/up -f/.test(inStack[1]) && inStack[0] === "spawn", { rejoined, inStack });
     // A workflow's helper: the lesser of what the run's admission records and what the starter holds now.
     const inRun = (actor: string, scope?: string[], asked?: string[]) => launch.runFileCapability({ caller: { owner, actor, uid: mintLifecycleUid() }, ...(scope ? { delegation: { scope, allowSubscribe: [], allowPublish: [] } } : {}) } as RunAdmission, { kind: "exempt" }, { enabled: false }, asked);
     const run = { both: await inRun("files_all", report), admittedLess: await inRun("files_all", open), holdsLess: await inRun("files_open", report), lost: await inRun("files_none", report), never: await inRun("files_all", ["spawn"]), unrecorded: await inRun("files_all"), person: await inRun("cli", report) };
