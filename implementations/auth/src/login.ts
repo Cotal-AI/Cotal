@@ -36,7 +36,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
-import { isCredentialTransportUrl, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
+import { isCredentialTransportUrl, keptSignInKey, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
 import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl, inspectLock, keepPrivateDir } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
@@ -126,7 +126,7 @@ export function normalizeIdpUrl(idpUrl: string): string {
 
 /** Stable within an IdP, without saving the provider's raw subject in conversation records. */
 export function conversationAccountKey(idp: string, subject: string | undefined): string | undefined {
-  return subject ? createHash("sha256").update(JSON.stringify([normalizeIdpUrl(idp), subject])).digest("hex") : undefined;
+  return subject ? keptSignInKey(normalizeIdpUrl(idp), subject) : undefined;
 }
 
 interface OAuthError {
@@ -1163,7 +1163,7 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
 // the directory (`homeCotalDir()`); nothing here discovers paths ambiently. One file, all IdPs,
 // keyed by normalized base URL; 0700 dir / 0600 file via core's secret-file helpers.
 
-const SESSIONS_FILE = "idp-sessions.json";
+export const SESSIONS_FILE = "idp-sessions.json";
 const SESSIONS_VER = 1;
 
 interface SessionsFile {

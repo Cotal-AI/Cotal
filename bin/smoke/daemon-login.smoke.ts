@@ -39,7 +39,8 @@
  *  L18 initial refusals stay typed when the optional error body is null or has non-string fields.
  *  L19 replacing an account names the previous subject in human and plain reports, and in JSON;
  *      first sign-ins and same-subject repeats report no replacement.
- *  L20 an address that answers with a page or without a sign-in is told apart from a refusal, a request to wait and a server in trouble.
+ *  L20 a second account in a daemon's own session dir says what changes for MCP servers from Cloud.
+ *  L21 an address that answers with a page or without a sign-in is told apart from a refusal, a request to wait and a server in trouble.
  *
  * Run: tsx bin/smoke/daemon-login.smoke.ts   (Linux only)
  */
@@ -53,7 +54,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
 import { emitSentinel, skipSuite, smokeTelemetryEnv, privateUserHome } from "@cotal-ai/smoke-kit";
-import { loadIdpSession } from "@cotal-ai/auth";
+import { loadIdpSession, saveIdpSession } from "@cotal-ai/auth";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { createLoginCoordinator } from "../daemon/login.js";
@@ -524,10 +525,12 @@ try {
           const run = await runCli(rt, sBase, format);
           check(`L19 ${label} ${step}: exit 0`, run.status === 0, { status: run.status });
           if (label === "--json") {
-            const doc = JSON.parse(run.out) as { result: { sub: string; previousSub?: string } };
+            const doc = JSON.parse(run.out) as { result: { sub: string; previousSub?: string; mcpNotice?: string } };
             check(`L19 ${label} ${step}: current and previous subjects`, doc.result.sub === sub && (previousSub
               ? doc.result.previousSub === previousSub
               : !Object.hasOwn(doc.result, "previousSub")));
+            check(`L19 ${label} ${step}: a word on MCP servers from Cloud only when the subject changes`, previousSub
+              ? /don't accept MCP servers from Cloud/.test(doc.result.mcpNotice ?? "") : doc.result.mcpNotice === undefined, doc.result);
           } else {
             const lines = run.out.trimEnd().split("\n").map((line) => line.trim());
             const replacements = lines.filter((line) => line.startsWith("Replaced account:"));
@@ -535,6 +538,7 @@ try {
             check(`L19 ${label} ${step}: one replacement line only when the subject changes`, previousSub
               ? replacements.length === 1 && replacements[0] === `Replaced account: ${previousSub}`
               : replacements.length === 0, { replacements });
+            check(`L19 ${label} ${step}: and so for MCP servers from Cloud`, run.out.includes("MCP servers from Cloud") === (previousSub !== undefined), run.out);
           }
         }
       } finally { await d.close(); }
@@ -672,7 +676,7 @@ try {
   });
 
   // ---- L16: a sign-in denied at the verification page reaches the terminal as a typed refusal ----
-  await cell("L20 an address that answers, but not as Cotal", async () => {
+  await cell("L21 an address that answers, but not as Cotal", async () => {
     const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     const page = "<!doctype html><title>Sign in first</title>", named = JSON.stringify({ error: "invalid_client", error_description: "no such client" });
@@ -691,8 +695,8 @@ try {
         const w = await wire(paths.socket);
         w.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
         const r = resultOf(await w.next(isResult, 10000));
-        check(`L20 ${name}: ${reason}${notCotal ? ", and not Cotal's" : ""}`, r.outcome === "failed" && r.reason === reason && r.notCotal === notCotal, r);
-        check(`L20 ${name}: the answer isn't passed on, and nothing is asked again`, !JSON.stringify(w.frames).includes("Sign in first") && totalHits() === 1, { frames: w.frames, hits });
+        check(`L21 ${name}: ${reason}${notCotal ? ", and not Cotal's" : ""}`, r.outcome === "failed" && r.reason === reason && r.notCotal === notCotal, r);
+        check(`L21 ${name}: the answer isn't passed on, and nothing is asked again`, !JSON.stringify(w.frames).includes("Sign in first") && totalHits() === 1, { frames: w.frames, hits });
         w.end();
         await w.closed;
       }
@@ -747,6 +751,28 @@ try {
         check(`L17 ${name}: no provider requests, cache unchanged, no secret output`, totalHits() === 0 && readFileSync(path, "utf8") === bytes && !existsSync(join(home, "space-catalogs.json")) && !run.out.includes(SENTINEL) && !run.err.includes(SENTINEL));
       } finally { await d.close(); }
     }
+  });
+
+  // ---- L20: the note on MCP servers from Cloud ----
+  await cell("L20 a second account in the daemon's own session dir", async () => {
+    resetScripted();
+    const { paths, home } = fresh();
+    const signIn = async () => {
+      const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
+      try {
+        approved = true;
+        const a = await wire(paths.socket);
+        a.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
+        const result = resultOf(await a.next(isResult, 10000));
+        a.end();
+        return result;
+      } finally { await d.close(); }
+    };
+    const alone = await signIn();
+    check("L20 one account says nothing", alone.outcome === "signed-in" && alone.mcpNotice === undefined, alone);
+    saveIdpSession(home, "https://other.example.test/api/auth", { token: "not-a-token", expiresAt: 4_000_000_000, sub: "another-person" });
+    const second = await signIn();
+    check("L20 a second one says that agents don't accept them (control: one said nothing)", second.outcome === "signed-in" && /^More than one account is signed in/.test(String(second.mcpNotice)), second);
   });
 } catch (e) {
   fail++;

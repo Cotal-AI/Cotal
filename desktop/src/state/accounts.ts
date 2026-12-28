@@ -61,6 +61,7 @@ export class Accounts extends Store<AccountsState> {
       await this.spaces.load(true);
       const kept = keptCredentialsNotice(result);
       if (kept) this.app.tell(kept);
+      if (typeof result.mcpNotice === "string" && result.mcpNotice) this.app.tell(result.mcpNotice);
       return true;
     });
   }

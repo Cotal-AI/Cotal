@@ -17,7 +17,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { deleteIdpSpaceCatalog, establishIdpSession, IdpDeviceAuthorizationRefusedError, IdpLoginCancelled, IdpUnreachableError, isNotCotal, retryConversationCleanup } from "@cotal-ai/auth";
+import { isNotCotal, deleteIdpSpaceCatalog, establishIdpSession, IdpDeviceAuthorizationRefusedError, IdpLoginCancelled, IdpUnreachableError, mcpAfterSignIn, retryConversationCleanup, withIdpSessionDir } from "@cotal-ai/auth";
 import { registerConversationSignOut } from "@cotal-ai/cli/app-user-identity";
 import { homeCotalDir, isCommandFailure, removeCatalogAccount, type KeptCatalogCredential } from "@cotal-ai/workspace";
 import type { CancelResult, LoginPrompt, LoginResult } from "./protocol.js";
@@ -97,7 +97,8 @@ export function createLoginCoordinator(opts: { readonly sessionDir: string; read
       }
       registerConversationSignOut();
       await retryConversationCleanup(opts.sessionDir, req.idp, r.session);
-      return { outcome: "signed-in", idp: req.idp, sub: r.sub, ...(r.label ? { label: r.label } : {}), ...(r.previousSub ? { previousSub: r.previousSub } : {}), ...(credentialsKept.length ? { credentialsKept } : {}) };
+      const mcpNotice = withIdpSessionDir(opts.sessionDir, () => mcpAfterSignIn(r.previousSub !== undefined));
+      return { outcome: "signed-in", idp: req.idp, sub: r.sub, ...(r.label ? { label: r.label } : {}), ...(r.previousSub ? { previousSub: r.previousSub } : {}), ...(credentialsKept.length ? { credentialsKept } : {}), ...(mcpNotice ? { mcpNotice } : {}) };
     } catch (e) {
       if (e instanceof IdpLoginCancelled) return { outcome: "cancelled" };
       if (e instanceof IdpUnreachableError) return failed("unreachable");

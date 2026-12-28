@@ -901,6 +901,8 @@
     "smoke:native-lane": "tsx extensions/connector-core/smoke/native-lane.smoke.ts",
     "smoke:mcp-lane": "tsx extensions/connector-core/smoke/mcp-lane.smoke.ts",
     "smoke:mcp-consent": "tsx packages/workspace/smoke/mcp-consent.smoke.ts",
+    "smoke:kept-sign-ins": "tsx implementations/auth/smoke/kept-sign-ins.smoke.ts",
+    "smoke:mcp-from-cloud-default": "pnpm --filter cotal-ai... build && tsx bin/smoke/mcp-from-cloud-default.smoke.mjs",
     "smoke:daemon-full-access": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-full-access.smoke.ts",
     "smoke:full-access": "tsx packages/workspace/smoke/full-access.smoke.ts",
     "smoke:full-access-start": "tsx implementations/manager/smoke/full-access-start.smoke.ts",

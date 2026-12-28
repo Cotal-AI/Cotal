@@ -201,7 +201,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsSleep: process.platform !== "win32",
   sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
   // A live seat can be forked into a new one through the Manager (fork-source.ts).
-  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const, supportsFileSnapshotFork: true as const }),
   resumeTranscript: claudeResumeTranscript,
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch

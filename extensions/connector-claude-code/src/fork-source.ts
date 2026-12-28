@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { LOCAL_FORK_SNAPSHOT_MAX_BYTES } from "@cotal-ai/core";
+import { createPrivateFileParts, LOCAL_FORK_FILE_MAX_BYTES, LOCAL_FORK_SNAPSHOT_MAX_BYTES } from "@cotal-ai/core";
 import { exactClaudeTranscript, isClaudeSessionId, type ClaudeLocalStore } from "./saved-session-record.js";
+import { LiveForkTooLarge, scanLiveClaudeSource, withLiveForkDestination } from "./live-fork-file.js";
+import { ClaudeTranscriptRowSizeError } from "./transcript-file.js";
 
 /** What the command mod reports of the session (`hooks/commands.js`). */
 export interface ClaudeTurnState { running: boolean; turns: number; session: string }
@@ -15,7 +17,8 @@ function readTranscript(store: ClaudeLocalStore, directory: string, session: str
   const fd = openSync(join(store.project, `${session}.jsonl`), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile() || before.nlink !== 1n || before.size <= 0n || before.size > BigInt(LOCAL_FORK_SNAPSHOT_MAX_BYTES)) throw new Error("unusable transcript");
+    if (!before.isFile() || before.uid !== BigInt(process.getuid!()) || before.nlink !== 1n || before.size <= 0n) throw new Error("unusable transcript");
+    if (before.size > BigInt(LOCAL_FORK_SNAPSHOT_MAX_BYTES)) throw new LiveForkTooLarge(Number(before.size));
     const bytes = Buffer.allocUnsafe(Number(before.size));
     for (let offset = 0; offset < bytes.length;) {
       const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
@@ -33,11 +36,9 @@ function readTranscript(store: ClaudeLocalStore, directory: string, session: str
   }
 }
 
-/** The seat's side of the Manager's fork-source operation. Without a revision it answers the revision
- *  of the transcript it would give; with one, it answers the bytes only when they still have that
- *  revision. Claude Code writes the transcript, so the seat reads it only between two answers from
- *  the command mod that agree no main turn is running and none started, and reads it twice. It
- *  refuses with `{ ok: false }` and nothing else. The directory is only checked; it does not locate a file. */
+/** Prove the idle seat's exact transcript twice. The revision-free request offers proof, and a
+ *  matching revision authorizes the legacy inline reply or publication in the Manager's private
+ *  staging directory. A refusal carries no transcript or filesystem diagnostics. */
 export function claudeForkSource(deps: {
   /** The seat's working directory, as its transcript records it. */
   directory: string;
@@ -50,15 +51,33 @@ export function claudeForkSource(deps: {
   let reading = false;
   return async (frame: unknown, signal: AbortSignal): Promise<Record<string, unknown>> => {
     const request = (frame ?? {}) as Record<string, unknown>;
-    const { directory, revision } = request;
-    if (reading || typeof directory !== "string" || directory !== deps.directory ||
+    const { directory, revision, file } = request;
+    if (typeof directory !== "string" || directory !== deps.directory ||
       (revision !== undefined && (typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision))) ||
-      Object.keys(request).some((key) => key !== "op" && key !== "directory" && key !== "revision")) return { ok: false };
+      (file !== undefined && (revision === undefined ? file !== true : typeof file !== "string")) ||
+      Object.keys(request).some((key) => key !== "op" && key !== "directory" && key !== "revision" && key !== "file")) return { ok: false };
+    const unavailable = () => file === true ? { ok: false, runtimeId: deps.runtimeId(), fileUnavailable: true } : { ok: false };
+    if (reading) return unavailable();
     reading = true;
     try {
       const first = await deps.state();
       const store = deps.store();
-      if (!first || first.running || !store || signal.aborted) return { ok: false };
+      if (!first || first.running || !store || signal.aborted) return unavailable();
+      if (file !== undefined) {
+        const exportFile = async (output?: ReturnType<typeof createPrivateFileParts>, assertCurrent?: () => void) => {
+          const sameIdle = (state: ClaudeTurnState | undefined) => state && !state.running &&
+            state.turns === first.turns && state.session === first.session && !signal.aborted;
+          const before = scanLiveClaudeSource(store, directory, first.session, output);
+          if (revision !== undefined && revision !== before.revision) return { ok: false };
+          if (!sameIdle(await deps.state()) ||
+            scanLiveClaudeSource(store, directory, first.session).revision !== before.revision) return unavailable();
+          if (!sameIdle(await deps.state())) return unavailable();
+          assertCurrent?.();
+          output?.publish();
+          return { ok: true, revision: before.revision, sessionId: first.session, runtimeId: deps.runtimeId(), fileBytes: before.size };
+        };
+        return await (typeof file === "string" ? withLiveForkDestination(file, exportFile) : exportFile());
+      }
       const bytes = readTranscript(store, directory, first.session);
       const second = await deps.state();
       if (!second || second.running || second.turns !== first.turns || second.session !== first.session || signal.aborted ||
@@ -67,9 +86,15 @@ export function claudeForkSource(deps: {
       const proof = { ok: true, revision: digest, sessionId: first.session, runtimeId: deps.runtimeId() };
       if (revision === undefined) return proof;
       return revision === digest ? { ...proof, snapshot: bytes.toString("base64") } : { ok: false };
-    } catch {
+    } catch (error) {
+      if (error instanceof LiveForkTooLarge) {
+        const limit = file === undefined ? LOCAL_FORK_SNAPSHOT_MAX_BYTES : LOCAL_FORK_FILE_MAX_BYTES;
+        return { ok: false, runtimeId: deps.runtimeId(), tooLarge: error.bytes,
+          error: `The live transcript is ${error.bytes} bytes; the local copy limit is ${limit} bytes.` };
+      }
+      if (error instanceof ClaudeTranscriptRowSizeError) return { ok: false, runtimeId: deps.runtimeId(), rowTooLarge: error.bytes };
       // Neither native diagnostics nor partial transcript bytes belong in a refusal.
-      return { ok: false };
+      return unavailable();
     } finally {
       reading = false;
     }

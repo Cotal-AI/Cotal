@@ -25,6 +25,16 @@ test("signing in sets the service up, opens the browser, and reads the spaces", 
   assert.equal(it.state(KEY), undefined);
 });
 
+test("a sign-in passes on what it changes for MCP servers from Cloud, and says nothing where nothing changes", async context => {
+  const said = "More than one account is signed in on this computer account.";
+  const it = await started(context, working({ account: undefined }));
+  for (const [reply, shown] of [[{ outcome: "signed-in" }, undefined], [{ outcome: "signed-in", mcpNotice: said }, said]] as const) {
+    it.replies.login = () => reply;
+    assert.equal(await it.app.accounts.signIn(CLOUD), true);
+    assert.equal(it.app.window.get().notices.at(-1)?.text, shown);
+  }
+});
+
 test("a sign-in can be cancelled while it waits for the browser", async context => {
   const it = await started(context, working({ account: undefined })), { accounts, operations, approvals } = it.app;
   it.replies.login = undefined;

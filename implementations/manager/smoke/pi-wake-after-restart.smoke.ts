@@ -5,7 +5,7 @@ import { delimiter, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createSpaceAuth, mintCreds, newIdentity, setupSpaceStreams } from "@cotal-ai/core";
 import { createSuite, makeSeatRoot, skipSuite } from "@cotal-ai/smoke-kit";
-import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { authDir, mcpConsentPath, saveSpaceAuth, setMcpConsent, workspaceSecretStore } from "@cotal-ai/workspace";
 import "../../../extensions/pi/dist/index.js";
 import { Manager } from "../dist/index.js";
 import { readSeatRecord, seatRecordPath } from "../src/resume.js";
@@ -29,7 +29,7 @@ writeFileSync(join(home, ".config", "cotal", "config.json"), JSON.stringify({ sp
 writeFileSync(join(bin, "pi"), `#!/bin/sh
 export FAKE_PI_LOG='${journal}' PI_WAKE_ROOT='${root}' FAKE_PI_HOST='${fixture}'
 case " $* " in
-  *' --extension '*) printf '{"name":"%s"}\\n' "$COTAL_NAME" >> '${journal}'
+  *' --extension '*) printf '{"name":"%s","mcp":"%s"}\\n' "$COTAL_NAME" "$COTAL_MCP_FROM_CLOUD" >> '${journal}'
      ${program ? `exec '${program}' --offline "$@" --extension '${fixture}'` : `exec '${process.execPath}' '${fake}' "$@"`} ;;
   *) ${program ? `exec '${program}' "$@"` : `exec '${process.execPath}' '${fake}' "$@"`} ;;
 esac
@@ -84,8 +84,9 @@ function testTranscript(id: string, cwd: string) {
   return JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: new Date().toISOString() }) + "\n";
 }
 
-const launchCount = (name: string) => existsSync(journal) ? readFileSync(journal, "utf8").split("\n")
-  .filter((line) => line && (JSON.parse(line) as { name?: string }).name === name).length : 0;
+const launches = (name: string) => (existsSync(journal) ? readFileSync(journal, "utf8").split("\n").filter(Boolean) : [])
+  .map((line) => JSON.parse(line) as { name?: string; mcp?: string }).filter((launch) => launch.name === name);
+const launchCount = (name: string) => launches(name).length;
 
 async function checkSleepRefusal(first: Manager, name: string, path: string, test: "invalid-at-sleep" | "no-file-at-sleep") {
   const marker = join(root, `${name}.no-file`);
@@ -117,6 +118,7 @@ async function runCase(test: TestCase) {
   if (test === "agent-env-kept") process.env.PI_CODING_AGENT_DIR = customAgent;
   if (test === "session-env-kept") process.env.PI_CODING_AGENT_SESSION_DIR = customSessions;
   if (test === "existing-parent-link-kept") process.env.PI_CODING_AGENT_SESSION_DIR = linkedSessions;
+  if (test === "kept") setMcpConsent(true);
   try {
     await first.start();
     const started = await first.startAgent({ name, agent: "pi", events: false });
@@ -136,6 +138,7 @@ async function runCase(test: TestCase) {
     assert.equal(record?.state, "asleep");
     if (test !== "existing-parent-link-kept") assert.equal(record.sleep?.sessionDigest !== undefined, !test.startsWith("late-file-"));
     prepareWake(test, name, path, id);
+    if (test === "kept") setMcpConsent(false);
     second = manager();
     await second.start();
     assert.ok(!JSON.stringify(second["sleepComponent"].listRows()).includes(path), "sleeping seat rows omit the private path");
@@ -148,6 +151,11 @@ async function runCase(test: TestCase) {
         data.sessionId === id && current?.path === path && data.lifecycleUid === receipt(slept)?.lifecycleUid &&
         !current.persona.includes("was gone") && record.sleep?.sessionFile === realpathSync(path) &&
         (test !== "existing-parent-link-kept" || record.sleep.sessionDigest !== undefined), woke);
+      if (test === "kept") {
+        check("a wake reads the setting for MCP servers from Cloud again: on at the start, off after `deny`",
+          launches(name).map((launch) => launch.mcp).join() === "1,0", launches(name));
+        rmSync(mcpConsentPath());
+      }
     } else if (test.endsWith("link")) {
       check(`${test}: wake refuses before Pi starts and leaves the seat asleep`, !woke.ok && woke.outcome === "not-executed" &&
         woke.error?.includes("could not verify whether its saved conversation is still there") === true && !woke.error.includes(path) &&

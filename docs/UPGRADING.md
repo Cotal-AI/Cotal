@@ -19,6 +19,22 @@ On a space with its own sign-in, `cotal auth grant <name> --full` now also gives
 
 A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
 
+## MCP servers from Cloud after 0.244.0
+
+Until 0.244.0 a computer accepted MCP servers from Cloud only after `cotal host mcp allow`. Now your own
+agents accept them on a computer you registered for yourself. The update says so once in its output, and
+`cotal host mcp` shows the setting at any time.
+
+- To keep them off, run `cotal host mcp deny`. If you ran it before, they stay off.
+- After a `deny`, `cotal host mcp reset` turns them on again for your own agents only. `cotal host mcp allow`
+  turns them on for every agent that a Manager starts there.
+- Where more than one account is signed in on the same computer account, no agent accepts them, even if
+  you ran `cotal host mcp allow` before. Sign the other account out with `cotal logout`, then restart the
+  agent.
+
+An agent that already runs keeps what it was started with, until you restart it. Once it was started by
+this version, a `deny` and another account that signs in also count for it at once.
+
 ## The default persona's channel access
 
 Setup, local `up`, and a default launch update an untouched copy of either older shipped template. Edited files stay as written. The new file uses `channelAccess: starter` and starts with `subscribe: []`.
