@@ -166,7 +166,7 @@ npm.cmd install -g --prefix . cotal-ai
 Add that folder to your user PATH before the old prefix, then [check the installation](#check-the-installation).
 Use the same prefix for later manual npm installs and removals of this copy.
 
-If you have the Cotal app, it already supplies `cotal` and updates it with the app. A global npm install refuses to add a second copy.
+If you have the Cotal app, it already supplies `cotal` and updates it with the app. On Windows and Linux, a global npm install refuses to add a second copy. On Linux, an npm copy that is already there can still be updated. The refusal comes from Cotal's install scripts, which npm 12 skips by default.
 If you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
 If the background service still runs from the npm installation, the launchers stay where they are.
 
