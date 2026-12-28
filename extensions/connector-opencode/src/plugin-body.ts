@@ -664,7 +664,7 @@ class CotalSeat {
             this.noteTurnStart(event.properties.sessionID);
             await this.safeStatus("working");
           } else if (s.type === "idle") {
-            // This can precede session.error. Only a terminal event may settle the turn.
+            // This only shows session state. session.idle and session.error settle the turn.
             this.noteTurnEnd();
             await this.showIdle();
           } else if (s.type === "retry") {
