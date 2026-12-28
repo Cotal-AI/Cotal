@@ -84,7 +84,8 @@ export async function signOutIdpSession({ dir, idp, local, finishHere, onCredent
   if (!local) {
     let reported = false;
     const onProgress = () => { if (!reported) { reported = true; onConversationCleanup?.(); } };
-    // Each pass has its own time, so a space that doesn't answer in the first one is asked again in the second.
+    // Each pass has its own time, so a space that doesn't answer in the first one is asked again in the second. With `finishHere` both share that
+    // limit, and the second one has what is left.
     const pass = () => retireConversations(dir, idp, session!, { onProgress, signal: AbortSignal.any([AbortSignal.timeout(12_000), ...(finishHere ? [finishHere] : [])]) });
     conversations = await pass();
     if (conversations.unconfirmedConversations?.length || conversations.conversationCheck) {
