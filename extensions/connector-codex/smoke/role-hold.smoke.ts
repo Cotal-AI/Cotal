@@ -3,7 +3,8 @@
  * role on a real JetStream broker, over a stand-in for the app-server. A turn outlasts three ack waits:
  * the broker delivers neither its role request nor the direct message steered into it a second time, and
  * the other holder of the role is never handed the request. A steer that Codex refuses, a failed turn and
- * a crash of the app-server each end the hold.
+ * a crash of the app-server each end the hold. A message that waits behind a turn the person started comes
+ * after it, unless the agent read it with a peek and answered it by its id.
  *
  * Run: pnpm smoke:codex-role-hold   (needs `nats-server` on PATH)
  */
@@ -11,16 +12,17 @@ import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MeshAgent, type InboxItem } from "@cotal-ai/connector-core";
-import { CotalEndpoint, isReachable } from "@cotal-ai/core";
+import { MeshAgent, cotalToolSpecs, type AgentConfig, type InboxItem } from "@cotal-ai/connector-core";
+import { connect } from "@nats-io/transport-node";
+import { CotalEndpoint, dmDurable, dmStream, isReachable, parsePrincipalKey } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { CodexSupervisorSurface } from "../src/host-surface.js";
 import { CodexTurnLoop } from "../src/host-turn-loop.js";
 
 const { check, finish } = createSuite();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const until = async (read: () => boolean, ms = 10_000): Promise<boolean> => {
-  for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (read()) return true;
+const until = async (read: () => boolean | Promise<boolean>, ms = 10_000): Promise<boolean> => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (await read()) return true;
   return read();
 };
 const ROLE = "builder", space = "codexrolehold";
@@ -33,10 +35,11 @@ const releaseBroker = teardownOnSignal(broker, dir);
 
 /** One Codex agent: the shipped turn loop over a real MeshAgent, wired as host-worker.ts wires it. */
 function seat(name: string) {
-  const agent = new MeshAgent({
+  const config = {
     space, name, id: name.toLowerCase(), kind: "agent", role: ROLE, servers,
     subscribe: [], allowSubscribe: [], allowPublish: [], tls: false, ackWaitMs: ACK_WAIT_MS,
-  });
+  } as AgentConfig;
+  const agent = new MeshAgent(config);
   agent.on("error", () => {});
   const received: string[] = [];
   /** The words Codex keeps in the thread: every turn's, and every steer it took. */
@@ -61,13 +64,21 @@ function seat(name: string) {
     got: (text: string) => received.filter((input) => input.includes(text)).length,
     row,
     held: (text: string) => { const item = row(text); return item !== undefined && agent.isInFlight(item.recvKey); },
-    end(status: string) { state.busy = false; loop.completeTurn(status, true); },
+    end(status: string, owned = true) { state.busy = false; loop.completeTurn(status, owned); },
+    /** Call a Cotal tool as mcp.ts does for Codex. */
+    async tool(name: string, args: Record<string, unknown>): Promise<string> {
+      const spec = cotalToolSpecs(config, "codex").find((tool) => tool.name === name)!;
+      return (await spec.run(agent, config, (name === "cotal_inbox" ? { ...args, scope: "pull-only" } : args) as never)).text;
+    },
   };
 }
 
 const ann = seat("Ann"), ben = seat("Ben");
 const op = new CotalEndpoint({ space, servers, card: { name: "Op", kind: "agent", id: "op" }, channels: [] });
 op.on("error", () => {});
+/** What the sender got back: the id each DM answers. */
+const answers: (string | undefined)[] = [];
+op.on("message", (message, delivery) => { answers.push(message.replyTo); delivery.ack(); });
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
   await op.start();
@@ -109,6 +120,51 @@ try {
   first.state.busy = false;
   first.loop.resetForCrash();
   check("a crash of the app-server ends the hold and keeps the message", first.row("SECOND-TURN") !== undefined && !first.held("SECOND-TURN"));
+
+  // Five messages wait behind a turn the person started in Codex. The agent peeks at them during that turn.
+  const nc = await connect({ servers });
+  const { owner, actor } = parsePrincipalKey(other.agent.id)!;
+  const lifecycle = op.getRoster().find((p) => p.card.id === other.agent.id)!.lifecycleUid!;
+  /** The broker's own count of the direct messages this agent has not acknowledged. */
+  const unacknowledged = async () => (await nc.request(`$JS.API.CONSUMER.INFO.${dmStream(space)}.${dmDurable(owner, actor, lifecycle)}`, "")).json<{ num_ack_pending: number }>().num_ack_pending;
+  const LONG = `LONG-DM ${"x".repeat(60_000)} THE-END`;
+  other.state.busy = true;
+  for (const text of ["ANSWERED-BY-ID", "ANSWERED-WITHOUT-ID", "ONLY-PEEKED", LONG]) await op.unicast(other.agent.id, text);
+  await until(() => other.agent.inboxPreview().length === 4);
+  const idOf = (text: string) => other.row(text)!.id;
+  const peek = await other.tool("cotal_inbox", { peek: true });
+  await op.unicast(other.agent.id, "NOT-PEEKED");
+  await until(() => other.row("NOT-PEEKED") !== undefined);
+  const before = await unacknowledged();
+  check("instrument: the peek shows three of them in full and the long one not at all",
+    ["ANSWERED-BY-ID", "ONLY-PEEKED", "ANSWERED-WITHOUT-ID"].every((text) => peek.includes(text)) && !peek.includes("LONG-DM") && !peek.includes("THE-END"), peek.slice(0, 600));
+  const named = ["ANSWERED-BY-ID", "LONG-DM", "NOT-PEEKED"].map(idOf), oldest = idOf("ANSWERED-WITHOUT-ID");
+  for (const replyTo of named) await other.tool("cotal_dm", { to: "Op", text: "done", replyTo });
+  const loose = await other.tool("cotal_dm", { to: "Op", text: "done" });
+  check("instrument: the sender gets the three answers that name a message and the one that names none",
+    await until(() => answers.length === 4) && answers.join() === [...named, oldest].join(), { answers, named, oldest, loose });
+  check("the broker has one acknowledgement for them, of the message that was peeked at and answered by its id",
+    before === 5 && await until(async () => await unacknowledged() === 4), { before, now: await unacknowledged() });
+  check("the message that was peeked at and answered by its id leaves the inbox, and no other does",
+    other.agent.inboxPreview().map((item) => item.text.slice(0, 19)).sort().join() === "ANSWERED-WITHOUT-ID,LONG-DM xxxxxxxxxxx,NOT-PEEKED,ONLY-PEEKED", other.agent.inboxPreview().map((item) => item.text.slice(0, 30)));
+  other.received.length = 0;
+  other.end("completed", false);
+  await until(() => other.received.length > 0);
+  check("it does not come after the turn", other.received.length === 1 && other.got("ANSWERED-BY-ID") === 0, other.received.map((text) => text.slice(0, 900)));
+  check("one that was only peeked at comes", other.got("ONLY-PEEKED") === 1);
+  check("so does one whose answer did not name it", other.got("ANSWERED-WITHOUT-ID") === 1);
+  check("and one that was answered before the agent saw it, or saw all of it", other.got("NOT-PEEKED") === 1 && other.got("THE-END") === 1);
+  await sleep(ACK_WAIT_MS * 2);
+  check("nor two ack waits later", other.row("ANSWERED-BY-ID") === undefined && other.got("ANSWERED-BY-ID") === 0);
+
+  // The turn that carries the rest fails. The agent had peeked at one of them and answered it in that turn.
+  const again = await other.tool("cotal_inbox", { peek: true }), carried = idOf("ONLY-PEEKED");
+  await other.tool("cotal_dm", { to: "Op", text: "on it", replyTo: carried });
+  const reached = await until(() => answers.length === 5) && answers[4] === carried;
+  other.end("failed");
+  check("a message that a failed turn carried comes again, also when it was answered in that turn",
+    again.includes("ONLY-PEEKED") && reached && await until(() => other.got("ONLY-PEEKED") === 2), { again: again.slice(0, 300), answers });
+  await nc.close();
 } finally {
   await ann.agent.stop().catch(() => {});
   await ben.agent.stop().catch(() => {});

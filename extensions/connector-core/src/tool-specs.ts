@@ -740,7 +740,7 @@ export function cotalToolSpecs(
           .string()
           .optional()
           .describe(
-            "The id of the peer's message this DM answers. Several DMs can answer the same message. Omit it to answer the peer's oldest unanswered message; when that peer's waiting messages belong to more than one conversation, the DM is refused with their ids.",
+            "The id of the peer's message this DM answers. Several DMs can answer the same message. Omit it to answer the peer's oldest unanswered message; when that peer's waiting messages belong to more than one conversation, the DM is refused with their ids. A message you read with a cotal_inbox peek and answer by its id is not delivered to you again.",
           ),
         newConversation: z
           .boolean()
