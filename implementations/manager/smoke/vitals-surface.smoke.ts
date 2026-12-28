@@ -59,8 +59,8 @@ cell("vitals remains a one-shot command and refuses watch input",
 
 const spec = readFileSync(new URL("../../../SPEC.md", import.meta.url), "utf8");
 const specRevision = Number(/^The Manager cluster revision is (\d+)\./m.exec(spec)?.[1]);
-cell("the Manager revision and its vitals revision row agree with SPEC",
-  specRevision === document.revision && spec.includes(`Revision ${document.revision} changes the \`vitals\` output`),
+cell("the Manager revision agrees with SPEC, which names the revision that changed the vitals output",
+  specRevision === document.revision && spec.includes("Revision 73 changes the `vitals` output"),
   { specRevision, contractRevision: document.revision });
 
 const unavailable = { cpuCount: "unmeasurable", cpuUtilisation: "unmeasurable", ...windowsSample.unavailable };
