@@ -29,6 +29,10 @@ export interface ArtifactStoreRecord {
   /** On a direct store, the kept object's epoch: random, set when the object is kept, never reused.
    *  A possession or reservation counts only at the epoch its record shows. Absent on other stores. */
   epoch?: string;
+  /** On a store without an epoch, what tells this commit record from a later one of the same digest: it stays while
+   *  the record is kept, also when the same bytes are put again, and is never reused. A share is for this record
+   *  only. Absent on a store that cannot tell them apart: `share` is refused there. */
+  commitId?: string;
 }
 
 /** Called immediately before one write or removal effect. Throws to stop it. */

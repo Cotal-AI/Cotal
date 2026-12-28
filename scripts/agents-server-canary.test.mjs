@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { deferredWord, readAdmission } from './update-admission.mjs';
 
 const words = await import('./agents-server-canary-words.mjs').catch(() => ({}));
 const workflowPath = new URL('../.github/workflows/agents-server-canary.yml', import.meta.url);
@@ -92,4 +95,31 @@ test('a receipt line carries a fixed name and a word or a count, and anything el
     assert.throws(() => words.receiptLine('chat', value), /not a fixed word/, String(value));
   }
   assert.throws(() => words.receiptLine('Chat Id', 'same'), /not a fixed word/);
+});
+
+test('an update that waits gives a word by the fixed beginning of its reason, never its text', () => {
+  const source = readFileSync(new URL('../packages/workspace/src/updates.ts', import.meta.url), 'utf8');
+  assert(source.includes('const workflowUpdatePrefix = "The new Cotal version is waiting for ";'), 'the workflow wait prefix is the product one');
+  assert.equal(deferredWord('The new Cotal version is waiting for workflow run run-1 in space canary to finish, which can take days if the run is paused.'), 'deferred-workflow');
+  assert.equal(deferredWord('The background service will activate the installed version safely.'), 'deferred-other');
+  for (const unread of [undefined, null, '', 7]) assert.equal(deferredWord(unread), 'unread', JSON.stringify(unread));
+});
+
+test('how an update treated the agent is read from its record, its output and its result, in that order', context => {
+  const cotalHome = mkdtempSync(join(tmpdir(), 'update-admission-'));
+  context.after(() => rmSync(cotalHome, { recursive: true, force: true }));
+  const read = updateStdout => readAdmission({ cotalHome, target: '0.206.0', updateStdout, space: 'canary', seatName: 'canary_seat' });
+  assert.equal(read(''), 'unread');
+  writeFileSync(join(cotalHome, 'update-attempt.json'), JSON.stringify({ result: 'updated to 0.205.0' }));
+  assert.equal(read(''), 'unread', 'an update to another version says nothing about this one');
+  writeFileSync(join(cotalHome, 'update-attempt.json'), JSON.stringify({ result: 'updated to 0.206.0' }));
+  assert.equal(read('stopping other_seat in canary\n'), 'retain-hosted');
+  assert.equal(read('stopping canary_seat in canary\n'), 'consent-stop');
+  const record = join(cotalHome, `update-activation-${'a'.repeat(64)}.json`);
+  writeFileSync(record, JSON.stringify({ v: 1, target: '0.205.0', reason: 'it waits' }));
+  assert.equal(read('stopping canary_seat in canary\n'), 'consent-stop', 'a record for another version is left out');
+  writeFileSync(record, JSON.stringify({ v: 1, target: '0.206.0', reason: 'it waits' }));
+  assert.equal(read('stopping canary_seat in canary\n'), 'deferred-other');
+  rmSync(cotalHome, { recursive: true });
+  assert.equal(read(''), 'unread');
 });

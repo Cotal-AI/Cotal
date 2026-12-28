@@ -275,7 +275,7 @@ async function resolveDescription(
     if (optional.has(command)) { requested.delete(command); continue; }
     if (endpoint === "manager" && projectedCalls === undefined && (MANAGER_SKILL_COMMANDS as readonly string[]).includes(command))
       throw new EpEnvelopeError("unimplemented", "Use the skill selection and library commands on this computer.", undefined, "not-executed");
-    throw new EpEnvelopeError("not-found", `command "${command}" is not in ${endpoint}'s visible surface; describe lists ${[...visible].sort().join(", ") || "(none)"}`);
+    throw new EpEnvelopeError("not-found", `command "${command}" is not in ${endpoint}'s visible surface; describe lists ${[...visible].sort().join(", ") || "(none)"}`, undefined, "not-executed");
   }
   // The store reads dominate a resolve's wall time and are all caller->broker round-trips, so they
   // are issued CONCURRENTLY and deduped through one memo rather than queued one behind another (a

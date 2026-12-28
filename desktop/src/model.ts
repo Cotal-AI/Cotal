@@ -354,9 +354,9 @@ export function collisionNotice(result: Record<string, unknown>): string {
   const count = Number(result.collisions);
   if (!(count > 0)) return "";
   const names = Array.isArray(result.collisionSpaces) && result.collisionSpaces.every(item => typeof item === "string") ? result.collisionSpaces as string[] : [];
-  if (!names.length) return "Some of your spaces use a name another registration on this computer already has, so they were not added. Your other spaces are up to date.";
+  if (!names.length) return "Some of your spaces use a name that another space on this computer already has, so they were not added. Your other spaces are up to date.";
   const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
-  return `${list} ${names.length === 1 ? "uses a name" : "use names"} another registration on this computer already has, so ${names.length === 1 ? "it was" : "they were"} not added. Your other spaces are up to date.`;
+  return `${list} ${names.length === 1 ? "uses a name" : "use names"} that another space on this computer already has, so ${names.length === 1 ? "it was" : "they were"} not added. Your other spaces are up to date.`;
 }
 
 /** Whether the accounts were asked and every one of them gave its list, with all of it listed here. A space whose name is taken on this
@@ -432,14 +432,14 @@ export const SERVICE_START_SOCKET_IN_USE = "Another program is already using the
 export function requireResult(frame: Frame, power = false): Record<string, unknown> {
   if (frame.v !== 1 || frame.event !== "result" || frame.ok !== true) {
     if (power && (frame.v !== 1 || frame.event !== "result" || frame.ok !== false || !frame.error?.code)) throw new Error("The service did not return a result.");
-    const message = frame.error?.message ?? frame.message ?? (power ? "" : "The daemon did not confirm this operation.");
+    const message = frame.error?.message ?? frame.message ?? (power ? "" : "The background service didn't confirm this.");
     const remedy = frame.error?.remedy && !forTerminal(frame.error.remedy) && !/[`]|\/|\\/.test(frame.error.remedy) ? frame.error.remedy : undefined;
     const native = frame.error?.native;
     const socketInUse = native?.code === "SOCKET_IN_USE" || native?.code === "NOT_ANSWERING" && native.detail?.startupReason === "SOCKET_IN_USE";
     const shown = socketInUse ? SERVICE_START_SOCKET_IN_USE : forTerminal(message) ? power ? "" : "The background service refused this request." : message;
     throw new DaemonRefusal(frame.error?.code ?? frame.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result, frame.error?.agents, frame.error?.changed, frame.error?.review, frame.error?.repair);
   }
-  if (!frame.result || typeof frame.result !== "object" || Array.isArray(frame.result)) throw new Error("The daemon returned an unsupported result.");
+  if (!frame.result || typeof frame.result !== "object" || Array.isArray(frame.result)) throw new Error("The background service gave an answer that this app doesn't know.");
   return frame.result;
 }
 
