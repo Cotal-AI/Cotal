@@ -146,7 +146,7 @@ export class Accounts extends Store<AccountsState> {
         if (result.localLoginCleared === false) this.put("outcomes", provider, { text: "You're still signed in. Cotal kept the newer sign-in.", action: { kind: "none" }, problem: true });
         else if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new DaemonRefusal("OPERATION_UNKNOWN", "Cotal couldn't confirm that you're signed out.");
         else {
-          const notice = file ? localOnlyLogoutNotice(result) : conversationLogoutNotice(result, hostOf(provider));
+          const notice = file ? localOnlyLogoutNotice(result) : conversationLogoutNotice(result, hostOf(provider), this.spaces.label);
           if (notice) this.app.tell(notice);
         }
       } catch (error) {

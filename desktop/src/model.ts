@@ -247,14 +247,15 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
 }
 
 /** What a sign-out left open: where the account's server or a space didn't confirm it, and conversations nobody saw the end of. */
-export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string): string {
-  const unconfirmed = result.serverRevoked === false && provider
-    ? `You're signed out on this computer. ${provider} didn't confirm it, so this sign-in may stay valid there until it expires.${Array.isArray(result.disconnectedSpaces) && result.disconnectedSpaces.length ? " Your spaces may still list this computer." : ""}`
-    : Array.isArray(result.unconfirmedSpaces) && result.unconfirmedSpaces.length
-    ? result.unconfirmedSpaces.length === 1
-      ? `You're signed out. The space ${String(result.unconfirmedSpaces[0])} didn't confirm it, so it may still list this computer.`
-      : `You're signed out. ${result.unconfirmedSpaces.length} spaces didn't confirm it, so they may still list this computer.`
+export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string, label: (space: string) => string = space => space): string {
+  const away = result.serverRevoked === false && provider !== undefined;
+  const names = Array.isArray(result.unconfirmedSpaces) ? result.unconfirmedSpaces.map(space => label(String(space))) : [];
+  const spaces = names.length
+    ? ` The space${names.length === 1 ? "" : "s"} ${new Intl.ListFormat("en", { type: "conjunction" }).format(names)} didn't confirm it${away ? " either" : ""}, so ${names.length === 1 ? "it" : "they"} may still list this computer.`
     : "";
+  const unconfirmed = away
+    ? `You're signed out on this computer. ${provider} didn't confirm it, so this sign-in may stay valid there until it expires.${spaces}`
+    : spaces && `You're signed out.${spaces}`;
   const count = result.unconfirmedConversationCount;
   const ownersCanHelp = result.unconfirmedConversationsAllMemberSpaces === true;
   const knownCount = typeof count === "number" && Number.isSafeInteger(count) && count > 0;

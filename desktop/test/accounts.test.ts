@@ -165,13 +165,13 @@ test("signing out says which agents stop, and sends the list that was shown", as
 });
 
 test("where the account's server doesn't confirm, the person is signed out here and told so", async context => {
-  const it = await started(context), { accounts } = it.app;
+  const it = await started(context, undefined, given => { given.replies.spaces = { spaces: [listed("acme", "Acme Inc.")] }; }), { accounts } = it.app;
   it.replies["logout-review"] = review("writer");
   await accounts.askSignOut(CLOUD);
-  it.replies.logout = () => { it.status = working({ account: account([], { mode: "signed-out" }) }); return { localLoginCleared: true, serverRevoked: false, disconnectedSpaces: ["acme"] }; };
+  it.replies.logout = () => { it.status = working({ account: account([], { mode: "signed-out" }) }); return { localLoginCleared: true, serverRevoked: false, disconnectedSpaces: ["acme"], unconfirmedSpaces: ["acme"] }; };
   await accounts.confirm(CLOUD);
   assert.deepEqual([accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [{}, {}, undefined]);
-  assert.equal(it.app.window.get().notices.at(-1)?.text, "You're signed out on this computer. Cotal Cloud didn't confirm it, so this sign-in may stay valid there until it expires. Your spaces may still list this computer.");
+  assert.equal(it.app.window.get().notices.at(-1)?.text, "You're signed out on this computer. Cotal Cloud didn't confirm it, so this sign-in may stay valid there until it expires. The space Acme Inc. didn't confirm it either, so it may still list this computer.");
 });
 
 test("a question belongs to its account however the service writes the address", async context => {
