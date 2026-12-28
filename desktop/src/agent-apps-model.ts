@@ -180,7 +180,7 @@ export function finishedMessage(app: AgentApp, { did, pathAdded, space, found }:
   // The setup's own rows say that it is there. Whether the space lets those chats in shows only in one of them.
   if (did === "chats") return `${title} is set up for your chats.${space ? ` Open a new chat to see whether it reaches ${space}.` : ""}`;
   if (did !== "signed in" && management === "other-copy" && owner) return otherCopyMessage(owner, { title, uv });
-  const said = uv ? "uv is installed." : `${title} is ${did}.`, path = pathAdded ? ` Cotal added its folder to PATH in ${pathAdded}.` : "";
+  const said = uv ? "uv is installed." : `${title} is ${did}.`, path = pathAdded ? ` Cotal added its folder to ${pathAdded === "your user PATH" ? pathAdded : `PATH in ${pathAdded}`}.` : "";
   // Its row says what is in the way of its agents, so nothing is promised here.
   if (app.obstacle) return `${said}${path}`;
   const waits = management === "service" ? wait : undefined;
