@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import type { AnycastTakeOutcome, CotalMessage, Delivery } from "@cotal-ai/core";
 import { MAX_INBOX, MeshAgent, type InboxItem, type ReadCommittedEvent } from "../src/agent.js";
+import { MAX_CORRELATIONS } from "../src/agent-messaging.js";
 import { readCommittedEvent } from "../src/read-committed-event.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 
@@ -197,14 +198,14 @@ function talker(handoff?: unknown) {
     stop: async () => {},
   });
   const acked: string[] = [];
-  const push = (id: string, opts: { count?: number; ackWaitMs?: number; take?: () => Promise<AnycastTakeOutcome> } = {}): void => {
+  const push = (id: string, opts: { count?: number; ackWaitMs?: number; take?: () => Promise<AnycastTakeOutcome>; channel?: string } = {}): void => {
     const role = opts.take !== undefined;
-    const message = { id, ts: Date.now(), space: "main", from: { id: "peer", name: "Peer" }, ...(role ? { toService: "helper" } : { to: agent.id }), parts: [{ kind: "text", text: `text of ${id}` }] } as CotalMessage;
+    const message = { id, ts: Date.now(), space: "main", from: { id: "peer", name: "Peer" }, ...(role ? { toService: "helper" } : opts.channel ? { channel: opts.channel } : { to: agent.id }), parts: [{ kind: "text", text: `text of ${id}` }] } as CotalMessage;
     const delivery: Delivery = {
       durable: true, ack: () => { acked.push(id); }, nak: () => {}, ...(opts.take ? { take: opts.take } : {}),
       redelivery: { deliveryCount: opts.count ?? 1, ackWaitMs: opts.ackWaitMs ?? 60_000, working: () => {} },
     };
-    inner.ep.emit("message", message, delivery, { historical: false, kind: role ? "anycast" : "dm" });
+    inner.ep.emit("message", message, delivery, { historical: false, kind: role ? "anycast" : opts.channel ? "channel" : "dm" });
   };
   const peek = async (): Promise<string> => {
     const spec = cotalToolSpecs(agent.config, "test").find((tool) => tool.name === "cotal_inbox")!;
@@ -255,6 +256,30 @@ console.log("\n10. an answer that names a peeked message settles it wherever its
   const back = next.waiting().join() === "asked";
   const sent = await next.answer("asked");
   check("a peek before a connector swap counts after it", back && sent === "sent" && next.acked.join() === "asked" && next.waiting().length === 0, { back, sent, acked: next.acked });
+}
+{
+  // More messages than the list of peeked ones holds. The one a peek showed again last stays on it.
+  const busy = talker();
+  busy.push("asked");
+  await busy.peek();
+  busy.agent.notePeeked(Array.from({ length: MAX_CORRELATIONS - 1 }, (_, i) => `older-${i}`));
+  busy.push("another");
+  const shown = await busy.peek();
+  const sent = await busy.answer("asked");
+  check("a message shown again by the last peek counts, however many were peeked at before",
+    shown.includes("text of asked") && shown.includes("text of another") && sent === "sent" && busy.acked.join() === "asked", { sent, acked: busy.acked });
+
+  busy.push("post", { channel: "general" });
+  const posted = await busy.peek();
+  const kept = (await busy.agent.suspendForHandoff() as { inbox: { peekedIds: string[] } }).inbox.peekedIds;
+  check("a channel post takes no place among the peeked ones, because no answer names it",
+    posted.includes("text of post") && kept.includes("another") && !kept.includes("post") && kept.length === MAX_CORRELATIONS - 1, { kept: kept.slice(-3), length: kept.length });
+
+  const state = JSON.parse(JSON.stringify(await talker().agent.suspendForHandoff())) as { inbox: { peekedIds: string[] } };
+  state.inbox.peekedIds = ["", ...Array.from({ length: MAX_CORRELATIONS + 5 }, (_, i) => `peeked-${i}`)];
+  const taken = (await talker(state).agent.suspendForHandoff() as typeof state).inbox.peekedIds;
+  check("a connector swap hands on the newest ones up to the limit, and no empty id",
+    taken.length === MAX_CORRELATIONS && !taken.includes("") && taken[0] === "peeked-5", { length: taken.length, first: taken[0] });
 }
 {
   let takes = 0;

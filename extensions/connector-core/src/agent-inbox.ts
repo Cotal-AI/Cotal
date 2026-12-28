@@ -772,9 +772,9 @@ export class AgentInbox {
     return shown;
   }
 
-  /** A peek showed these messages in full. */
+  /** A peek showed these messages in full. The ones shown last are kept longest. */
   notePeeked(ids: readonly string[]): void {
-    for (const id of ids) if (id !== "") this.peekedIds.add(id);
+    for (const id of ids) if (id !== "") { this.peekedIds.delete(id); this.peekedIds.add(id); }
     while (this.peekedIds.size > MAX_CORRELATIONS) this.peekedIds.delete(this.peekedIds.keys().next().value!);
   }
 
@@ -1471,7 +1471,8 @@ export class AgentInbox {
   importHandoffState(state: AgentInboxHandoffState): void {
     this.handledIds = new Set(state.handledIds);
     this.handledIdsPrev = new Set(state.handledIdsPrev);
-    this.peekedIds = new Set(state.peekedIds);
+    this.peekedIds.clear();
+    this.notePeeked(state.peekedIds ?? []);
     this._attention = state.attention;
     this.channelModes = new Map(state.channelModes);
     this.focusSince = state.focusSince;
