@@ -48,7 +48,8 @@ function unable(answer: ResolvedService | EpAttributedReply): boolean {
  *
  * Each repeat comes after another look at the step. One whose deadline passes instead raises `StepDue`, and a failure
  * that is not repeated and came before the deadline is raised as it is. A cancelled step makes no call and ends as
- * cancelled, once it is known that no request of it was carried out: the caller withdraws one that was.
+ * cancelled, also after its deadline, once it is known that no request of it was carried out: the caller withdraws
+ * one that was.
  */
 export async function whenServed<T extends ResolvedService | EpAttributedReply>(call: (limitMs?: number) => Promise<T>, step: ServedStep): Promise<T> {
   const { nc, signal, until } = step;
@@ -66,25 +67,29 @@ export async function whenServed<T extends ResolvedService | EpAttributedReply>(
     } catch (err) {
       error = err;
     }
+    /** Whether it is known that no request of the step was carried out. */
+    let none = answer !== undefined || unserved(error);
+    const due = () => { if (none) stopIfCancelled(); return new StepDue(); };
     const nobody = unserved(error) && (step.host === undefined || step.host === step.own);
     if (answer === undefined && !nobody && !brokerLost(error)) throw error;
     const late = rest() <= 0;
     // Nobody had the request and there is no time for another one, so the reason does not matter.
-    if (nobody && late) { stopIfCancelled(); throw new StepDue(); }
+    if (nobody && late) throw due();
     const outage = await outlasted(nc, () => rest() <= 0 || nobody && signal?.cancelled === true);
     if (nobody) stopIfCancelled();
     if (outage) returnBy = Date.now() + RETURN_MS;
     else if (answer !== undefined) return answer;
-    else if (!nobody || Date.now() >= returnBy) throw late ? new StepDue() : error;
+    else if (!nobody || Date.now() >= returnBy) throw late ? due() : error;
     // The request is to be made again. Past the deadline the broker may still be away, so nothing is read there.
     if (rest() > 0) {
       if (answer === undefined && await step.accepted() !== undefined) throw error;
+      none = true;
       stopIfCancelled();
     }
     // A repeat needs a second of its own. With less the step waits for its deadline.
     if (rest() <= AGAIN_MS) {
       await delay(Math.max(0, rest()));
-      throw new StepDue();
+      throw due();
     }
   }
 }
