@@ -9,6 +9,7 @@ export const WINDOWS_SANDBOX = "windows.sandbox";
 export const WINDOWS_TABLE = "windows";
 export const WINDOWS_LAUNCH_CHECKED = "COTAL_CODEX_WINDOWS_CHECKED";
 export const WINDOWS_POLICY_REFUSAL = "Your organization's Codex policy does not allow this Windows sandbox. Ask your administrator which sandbox to use.";
+export const WINDOWS_CHOICE_REFUSAL = "On Windows, Cotal takes only the name of a Codex sandbox: --opt windows.sandbox=<mode>.";
 export const WINDOWS_HOME_REFUSAL = "Cotal's default Codex sandbox can't run commands in your home folder or a drive root on Windows. Start the agent in a project folder or choose a sandbox with --opt windows.sandbox=<mode>.";
 
 type Overrides = readonly (readonly [string, string])[];
@@ -62,15 +63,7 @@ export function usesWindowsSandboxDefault(overrides: Overrides, launch: WindowsL
 /** The backend to add when this launch names none: the one in the person's own Codex settings, else `unelevated`. Either way the seat gets the
  *  same limits, because those settings name a backend and not what an agent of Cotal may write. */
 export function windowsSandboxDefault(overrides: Overrides, launch: WindowsLaunch): string | undefined {
-  if (!usesWindowsSandboxDefault(overrides, launch)) return;
-  if (overrides.some(([key]) => key === WINDOWS_SANDBOX)) return;
-  const table = overrides.find(([key]) => key === WINDOWS_TABLE)?.[1];
-  if (table !== undefined) {
-    const config = parse(`windows = ${table}`);
-    if (!config.windows || typeof config.windows !== "object" || Array.isArray(config.windows))
-      throw new Error("Codex launch option windows must be a TOML table.");
-    if (Object.hasOwn(config.windows, "sandbox")) return;
-  }
+  if (!usesWindowsSandboxDefault(overrides, launch) || selectedWindowsSandbox(overrides) !== undefined) return;
   requireProjectFolder(launch);
   return preferredMode(launch.codexHome) ?? "unelevated";
 }
@@ -102,18 +95,14 @@ export function setWindowsSeatTemp(env: Record<string, string>, home: string): v
   Object.assign(env, { TEMP: tmp, TMP: tmp });
 }
 
-/** The backend of this launch, whichever way it was named. One that Codex doesn't know is returned too, so the organization's policy is asked about it. */
+/** The backend this launch names. Only a plain name is taken, alone or as the one entry of `windows`: from anything else Cotal could read another
+ *  backend than Codex does, and ask the organization's policy about the wrong one. A name that Codex doesn't know is returned too, for that question. */
 export function selectedWindowsSandbox(overrides: Overrides): string | undefined {
-  const text = (name: string): string | undefined => overrides.find(([key]) => key === name)?.[1];
-  const direct = text(WINDOWS_SANDBOX), table = text(WINDOWS_TABLE);
-  const value: unknown = direct !== undefined ? tomlValue(direct) : table !== undefined ? (tomlValue(table) as { sandbox?: unknown } | undefined)?.sandbox : undefined;
-  return value === undefined ? undefined : String(value);
-}
-
-/** A `-c` value as Codex reads it: TOML, or else the text without its quotes. */
-function tomlValue(text: string): unknown {
-  try { return parse(`value = ${text}`).value; }
-  catch { return text.trim().replace(/^["']+|["']+$/g, ""); }
+  const [named, second] = overrides.filter(([key]) => key === WINDOWS_SANDBOX || key === WINDOWS_TABLE);
+  if (!named) return;
+  const name = (named[0] === WINDOWS_SANDBOX ? /^ *(["']?)([\w-]+)\1 *$/ : /^ *\{ *sandbox *= *(["'])([\w-]+)\1 *\} *$/).exec(named[1])?.[2];
+  if (second || name === undefined) throw new Error(WINDOWS_CHOICE_REFUSAL);
+  return name;
 }
 
 export function windowsSandboxPolicyRefusal(answer: unknown, backend: string): string | undefined {

@@ -7,7 +7,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { configOverrides } from "../src/codex-config.js";
 import { codexConnector } from "../src/extension.js";
 import { checkWindowsSandboxPolicy } from "../src/windows-sandbox-preflight.js";
-import { selectedWindowsSandbox, setWindowsSeatTemp, WINDOWS_HOME_REFUSAL, WINDOWS_POLICY_REFUSAL, WINDOWS_SANDBOX, windowsSandboxPolicyRefusal } from "../src/windows-sandbox.js";
+import { selectedWindowsSandbox, setWindowsSeatTemp, WINDOWS_CHOICE_REFUSAL, WINDOWS_HOME_REFUSAL, WINDOWS_POLICY_REFUSAL, WINDOWS_SANDBOX, windowsSandboxPolicyRefusal } from "../src/windows-sandbox.js";
 
 const { check, finish } = createSuite();
 function cell(name: string, verify: () => void): void {
@@ -71,10 +71,19 @@ try {
     for (const more of ["exclude_tmpdir_env_var=true", "exclude_slash_tmp=false", 'writable_roots=["C:\\\\other"]'])
       assert.throws(() => render({ sandbox_workspace_write: `{network_access=true,${more}}` }), /takes only network_access/, more);
   });
-  cell("the policy is asked about the backend however the launch names it", () => {
-    for (const [options, backend] of [[[WINDOWS_SANDBOX, '"legacy"'], "legacy"], [["windows", '{sandbox="legacy"}'], "legacy"],
-      [[WINDOWS_SANDBOX, '"""unelevated"""'], "unelevated"], [[WINDOWS_SANDBOX, "unelevated"], "unelevated"], [["windows", "{other=true}"], undefined]] as [[string, string], string | undefined][])
-      assert.equal(selectedWindowsSandbox([options]), backend, options.join());
+  cell("the policy is asked about the backend this launch names", () => {
+    for (const [key, text, backend] of [[WINDOWS_SANDBOX, '"legacy"', "legacy"], [WINDOWS_SANDBOX, "unelevated", "unelevated"], [WINDOWS_SANDBOX, " 'elevated' ", "elevated"],
+      ["windows", '{sandbox="legacy"}', "legacy"], ["windows", "{ sandbox = 'mxc' }", "mxc"]] as const) {
+      assert.equal(selectedWindowsSandbox([[key, text]]), backend, text);
+      assert.equal(render({ [key]: text })[key], text);
+    }
+    assert.equal(selectedWindowsSandbox([["sandbox_mode", '"read-only"']]), undefined);
+  });
+  cell("any other way to write the backend refuses the start", () => {
+    for (const [key, ...texts] of [[WINDOWS_SANDBOX, '["elevated"]', "{ toString = 1 }", '"elevated', "\"elevated'", '""elevated""', '"""elevated"""', "", '"elevated"\nwindows.other = 1'],
+      ["windows", "{other=true}", "{}", "{sandbox=elevated}", '{sandbox=["elevated"]}', '{sandbox="elevated",other=true}', '{ sandbox = "unelevated" }\nvalue = 1', "1979-05-27T07:32:00Z", '"elevated"']] as const)
+      for (const text of texts) assert.throws(() => render({ [key]: text }), { message: WINDOWS_CHOICE_REFUSAL }, `${key} = ${text}`);
+    assert.throws(() => render({ [WINDOWS_SANDBOX]: '"elevated"', windows: '{sandbox="unelevated"}' }), { message: WINDOWS_CHOICE_REFUSAL });
   });
   const fake = join(home, "app-server"), asked = join(home, "asked.jsonl");
   writeFileSync(fake, `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
