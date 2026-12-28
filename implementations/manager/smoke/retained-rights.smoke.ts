@@ -9,7 +9,7 @@ import { createSpaceAuth, credRowKey, epAuthBucket, isReachable, lifecycleHeadKe
 import { connect } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { cotalAuthProvider, ensurePinnedIdp, findManagedActor, grantActor, grantManagedActor, revokeManagedActor } from "@cotal-ai/auth";
-import { killAndAwaitExit, makeSeatRoot, privateUserHome, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, makeSeatRoot, privateUserHome, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { assertUserAuthInfo, authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import "../../../extensions/pi/dist/index.js";
 import { Manager } from "../dist/index.js";
@@ -359,7 +359,7 @@ const prepared = await cotalAuthProvider.prepareServer({
 });
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
-const conf = join(root, "broker.conf");
+const conf = join(root, `${SMOKE_BROKER_TOKEN}broker.conf`);
 writeFileSync(conf, serverConfig(auth, [auth], { port, transport: { kind: "plaintext" }, storeDir: join(root, "js"), extraAccounts: prepared.extraAccounts }), { mode: 0o600 });
 const broker = spawn("nats-server", ["-c", conf], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(broker);
