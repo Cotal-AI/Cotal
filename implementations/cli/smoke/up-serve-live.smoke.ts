@@ -29,13 +29,13 @@ import {
   type SecretStore,
 } from "@cotal-ai/core";
 import {
-  bootstrapDaemonEndpoint, canonicalLocalProcessPath, DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, daemonEndpointKey, DELIVERY_PIDFILE, ensureDaemonEndpoint, findMesh, getSpaceAuth, parsePid, readProcessCommand, recordMesh, REVOCATION_PRUNE_MARGIN_SEC, SERVE_CHOICE_RECORD, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
+  bootstrapDaemonEndpoint, canonicalLocalProcessPath, DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, daemonEndpointKey, DELIVERY_PIDFILE, ensureDaemonEndpoint, findMesh, getSpaceAuth, parsePid, readProcessCommand, recordMesh, renewDaemonEndpoint, REVOCATION_PRUNE_MARGIN_SEC, SERVE_CHOICE_RECORD, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { servedOrWithout } from "../src/lib/delivery-proc.js";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 29;
+const EXPECTED = 31;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -198,14 +198,39 @@ try {
         && JSON.stringify(revokedAfter) === JSON.stringify(revokedBefore) && renewedAcross.whole && renewedAcross.small > 0, { renewedAcross, renewed, stillSecond, revokedBefore, revokedAfter, said13h });
     // The first thing a renewal stores after its mint is the request reader's credential.
     const refusedKey = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_REQUEST_CREDS_KIND);
-    const refusing: SecretStore = { ...(store.identity ? { identity: store.identity } : {}), get: (k) => store.get(k), create: (k, v) => store.create(k, v), delete: (k) => store.delete(k),
-      put: async (k, v) => { if (k === refusedKey) throw new Error("the store refused"); await store.put(k, v); } };
+    const storeWith = (put: SecretStore["put"]): SecretStore => ({ ...(store.identity ? { identity: store.identity } : {}), get: (k) => store.get(k), create: (k, v) => store.create(k, v), delete: (k) => store.delete(k), put });
+    const refusing = storeWith(async (k, v) => { if (k === refusedKey) throw new Error("the store refused"); await store.put(k, v); });
     said13h.length = 0;
     await ensureDaemonEndpoint({ ...target, store: refusing }, files13h, in13h);
     const kept13h = await serveState();
     check("when that renewal fails, the start says why and leaves the daemon serving on the credential it has",
       kept13h.bound === true && kept13h.state!.epoch === renewed.state!.epoch && kept13h.state!.credentialFingerprint === renewed.state!.credentialFingerprint
         && said13h.some((line) => /^! artifacts: its credential was not renewed \(the store refused\)\. The running delivery daemon serves it until /.test(line)) && !said13h.some((line) => /registered/.test(line)), { kept13h, renewed, said13h });
+    // The manager renews at half life too, so its pass and a repeated start can meet.
+    const overtaken = storeWith(async (k, v) => {
+      if (k === refusedKey) { await renewDaemonEndpoint(target, files13h); throw new Error("the store refused"); }
+      await store.put(k, v);
+    });
+    said13h.length = 0;
+    await ensureDaemonEndpoint({ ...target, store: overtaken }, files13h, in13h);
+    const other = await serveState();
+    check("when another renewal finished while this one failed, the start leaves the newer credential serving, at the same epoch and with no key revoked",
+      other.bound === true && other.state!.epoch === renewed.state!.epoch && other.state!.credentialFingerprint !== kept13h.state!.credentialFingerprint
+        && JSON.stringify(Object.keys(await revokedNow()).sort()) === JSON.stringify(revokedAfter)
+        && said13h.some((line) => /^• artifacts: this renewal did not finish \(the store refused\), and the running delivery daemon already serves a newer credential$/.test(line)), { other, kept13h, said13h });
+    // Its new credential is stored for two seconds before the daemon is asked to take it.
+    let storedNow!: () => void;
+    const stored = new Promise<void>((r) => { storedNow = r; }), servedKey = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND);
+    const slow = storeWith(async (k, v) => { await store.put(k, v); if (k === servedKey) { storedNow(); await wait(2_000); } });
+    const renewing = renewDaemonEndpoint({ ...target, store: slow }, files13h);
+    await Promise.race([stored, renewing]);
+    said13h.length = 0;
+    await Promise.all([ensureDaemonEndpoint(target, files13h), renewing]);
+    const settled = await serveState();
+    check("a start in the middle of another renewal waits for it, and registers nothing",
+      settled.bound === true && settled.state!.epoch === renewed.state!.epoch && settled.state!.credentialFingerprint !== other.state!.credentialFingerprint
+        && JSON.stringify(Object.keys(await revokedNow()).sort()) === JSON.stringify(revokedAfter)
+        && said13h.includes("• artifacts: the running delivery daemon already serves it"), { settled, other, said13h });
     await bootstrapDaemonEndpoint(target, files13h);
     const registered = await serveState(), revokedByIt = Object.keys(await revokedNow()).filter((k) => !revokedAfter.includes(k));
     check("control: registering it again in the same place moves the epoch and revokes the key it was served on",
