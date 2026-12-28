@@ -21,9 +21,9 @@ import { spawnSync } from "node:child_process";
 import { nativeWin32CreationToken } from "./win32-process.js";
 import { darwinProcessBinding, type DarwinProcessBinding } from "./darwin-process.js";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import { createPrivateRecord, writePrivateRecord } from "@cotal-ai/core";
+import { createPrivateRecord, fileReplacer, writePrivateRecord, type ReplaceFileIo } from "@cotal-ai/core";
 import { acquireLock, processStartToken as posixStartToken } from "./advisory-lock.js";
 import { probeLiveness, type LivenessProbe } from "./liveness.js";
 
@@ -598,54 +598,13 @@ function lockPidRecord(pidfilePath: string): { release(): void } {
   return acquireLock(`${pidfilePath}.publish.lock`, { label: `the publish lock for ${pidfilePath}`, waitMs: 30_000, pollMs: 20 });
 }
 
-/** How {@link writePidPair} moves a temporary over the record. Production passes none; tests inject a
- *  rename that refuses, a sleep that records and the platform, to drive the Windows retry without
- *  Windows or a real wait. */
-export interface RecordReplaceIo {
-  rename?: (from: string, to: string) => void;
-  sleep?: (ms: number) => void;
-  platform?: NodeJS.Platform;
-}
-
-/** The codes Windows gives a rename over a file another handle holds open, until that handle closes. */
-const WIN32_HELD_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+/** How {@link writePidPair} moves a temporary over the record, see {@link fileReplacer}. */
+export type RecordReplaceIo = ReplaceFileIo;
 
 /** The total backoff one publish may spend across all its renames. The wait is synchronous and taken
  *  under the publish lock, so it blocks the publishing process and any writer queued for the lock;
  *  5 s keeps both far inside the lock's 30 s wait. */
 const PUBLISH_REPLACE_BUDGET_MS = 5_000;
-
-/** The rename one publish uses to move each temporary over the record. On Windows a rename fails with
- *  EPERM, EACCES or EBUSY while another handle holds either file open, such as a reader of the record,
- *  which the publish lock does not serialize, or a virus scanner (#4168). As graceful-fs does for
- *  `fs.rename` on Windows, those codes are retried with a backoff that grows from 0 by 10 ms to 100 ms.
- *  graceful-fs gives up when the destination exists; here the destination is always the record being
- *  replaced, so the retry goes on until the publish has spent {@link PUBLISH_REPLACE_BUDGET_MS} of
- *  backoff, counted across every rename it makes, and then the last error is thrown. Any other error,
- *  and any error on another platform, is thrown at once. */
-function publishRenamer(io: RecordReplaceIo = {}): (from: string, to: string) => void {
-  const rename = io.rename ?? renameSync;
-  const sleep = io.sleep ?? sleepSync;
-  const platform = io.platform ?? process.platform;
-  let spent = 0;
-  return (from, to) => {
-    for (let backoff = 0; ; backoff = Math.min(backoff + 10, 100)) {
-      try {
-        rename(from, to);
-        return;
-      } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
-        if (platform !== "win32" || code === undefined || !WIN32_HELD_RENAME_CODES.has(code) || spent + backoff > PUBLISH_REPLACE_BUDGET_MS) throw e;
-        sleep(backoff);
-        spent += backoff;
-      }
-    }
-  };
-}
-
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
 
 /** Publish the pidfile and its identity pin as ONE transition (issue #1238). The pidfile rename is the
  *  single commit point. Just before it, a BRIDGE pin is renamed into place holding the old record's
@@ -674,7 +633,7 @@ function sleepSync(ms: number): void {
  *  record under the same lock ({@link removePidPair}). A crashed holder's lock is reclaimed by the
  *  next writer.
  *
- *  Its renames go through one {@link publishRenamer}, which retries the brief refusal Windows gives a
+ *  Its renames go through one {@link fileReplacer}, which retries the brief refusal Windows gives a
  *  rename over a record another handle holds open, on one backoff budget for the whole publish. A
  *  refusal that outlasts the budget throws like any other step, leaving the state the previous step
  *  reached.
@@ -696,7 +655,7 @@ export function writePidPair(
   const bridgeTemp = `${pinPath}.publish.${suffix}.bridge`;
   const rec = identityRecord(pid, tokenAt);
   const line: ProcessIdentityRecord = "token" in rec ? rec : { pid, token: NO_START_TOKEN };
-  const replace = publishRenamer(opts.replaceIo);
+  const replace = fileReplacer(PUBLISH_REPLACE_BUDGET_MS, opts.replaceIo);
   // Each temporary is created owner-private and exclusively, never through a symlink, then renamed
   // onto a record under `.cotal`. Only the names this call created are removed afterwards: an EEXIST
   // means the name belongs to someone else.
