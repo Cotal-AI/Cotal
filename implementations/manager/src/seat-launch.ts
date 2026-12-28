@@ -2,7 +2,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { agentFilePath, ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, heldFileCapability, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, mayFetchArtifacts, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveAuthProvider, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import { agentFilePath, ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, heldFileCapability, holdsNoPresenceKey, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, mayFetchArtifacts, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveAuthProvider, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
 import { decideFullAccess, type LaunchCaller } from "./full-access.js";
 import type { ChannelMode } from "./plugin-channel-mode.js";
 import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, migrateDefaultPersonaFile, PersonaSourceError, resolveAgentType, userAuthStateDir } from "@cotal-ai/workspace";
@@ -60,10 +60,10 @@ export function ownPersona(record: InlinePersona): InlinePersona {
  *  manager's own composition root, an operator instrument or a spawner holding the admin set; no
  *  grant at all for a caller whose evidence does not resolve; no spawn at all for a run that was
  *  revoked or whose revocation marker cannot be read; a run's admitted ceiling for its spawns;
- *  otherwise the caller's evidence. `issued` marks an exemption that the caller's own issued evidence
- *  shows. */
+ *  otherwise the caller's evidence. `issued` is the standing for which the caller's own issued evidence
+ *  exempts it. */
 export type StaticSpawnBound =
-  | { kind: "exempt"; issued?: true }
+  | { kind: "exempt"; issued?: "instrument" | "admin" }
   | { kind: "none"; reason: string }
   | { kind: "refused"; reason: string }
   | { kind: "bounded"; caller: EpCaller; ceiling: IssuedSubjectPermissions; run?: string };
@@ -655,7 +655,8 @@ export class SeatLaunch {
     try {
       const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, auth: this.auth!, tls: false }, (s) =>
         s.store.resolve(ref, s.sourceIsLive));
-      return issuedSpawnerStanding(evidence) === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt", issued: true };
+      const issued = issuedSpawnerStanding(evidence);
+      return issued === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt", issued };
     } catch (e) {
       return { kind: "none", reason: `its issued evidence does not resolve: ${rejectionText(e)}` };
     }
@@ -728,7 +729,7 @@ export class SeatLaunch {
     const most = (may: (token: string) => boolean) => { const token = asked.find(may); return token === undefined ? undefined : [token]; };
     if (bound.kind === "bounded") return most((token) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { capabilities: [token] }, channelMode.enabled).length === 0);
     if (bound.kind !== "exempt") return undefined;
-    if (this.deps.meshMode() === "static") return most(() => bound.issued === true);
+    if (this.deps.meshMode() === "static") return most(() => bound.issued !== undefined);
     if (this.config.remoteAuthority) return most(() => true);
     const p = spawner === undefined ? null : parsePrincipalKey(spawner);
     const held = p ? (await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, this.config.space), owner: p.owner, actor: p.actor }))?.scope ?? [] : [];
@@ -744,12 +745,14 @@ export class SeatLaunch {
     return limit === ARTIFACTS_CAPABILITY ? held : held && limit;
   }
 
-  private async runStarterFiles({ caller, delegation }: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode): Promise<string | undefined> {
+  private async runStarterFiles({ caller, delegation, ceiling, spawnExempt }: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode): Promise<string | undefined> {
     const mode = this.deps.meshMode(), hosted = this.config.remoteAuthority;
     if (mode === "static") {
-      if (bound.kind === "exempt") return ARTIFACTS_CAPABILITY;
-      return bound.kind !== "bounded" ? undefined : [ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY].find((token) =>
-        grantOverreach(this.config.space, bound.caller, bound.ceiling, { capabilities: [token] }, channelMode.enabled).length === 0);
+      if (bound.kind !== "exempt" && bound.kind !== "bounded") return undefined;
+      // The operator hands on both. An agent with `admin` is exempt as well, but hands on only what its own rows carry.
+      if (spawnExempt && holdsNoPresenceKey(this.config.space, caller, ceiling)) return ARTIFACTS_CAPABILITY;
+      return [ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY].find((token) =>
+        grantOverreach(this.config.space, caller, ceiling, { capabilities: [token] }, channelMode.enabled).length === 0);
     }
     const admitted = mode === "open" ? undefined : heldFileCapability(delegation?.scope ?? []);
     if (admitted === undefined || (hosted && caller.actor !== CLI_USER_ACTOR)) return admitted;
@@ -758,21 +761,22 @@ export class SeatLaunch {
   }
 
   /** The file permission in the current grant of `starter`, a person on a hosted space and anyone on another
-   *  signed-in one. Undefined where it holds none and where the grant cannot be read. */
+   *  signed-in one. Undefined where it holds none, where the grant cannot be read, and for a managed agent that
+   *  bears the name of the person's own row. */
   private async currentFileCapability(starter: { owner: string; actor: string }): Promise<string | undefined> {
     const hosted = this.config.remoteAuthority, { space } = this.config;
     if (hosted && starter.owner !== hosted.owner) return undefined;
     try {
-      const grant = hosted ? await hostedInteractiveGrant(space, hosted)
-        : await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor });
-      return heldFileCapability(grant?.scope ?? []);
+      if (hosted) return heldFileCapability((await hostedInteractiveGrant(space, hosted))?.scope ?? []);
+      const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor });
+      return starter.actor === CLI_USER_ACTOR && grant?.kind !== "interactive" ? undefined : heldFileCapability(grant?.scope ?? []);
     } catch { return undefined; }
   }
 
   /** What a person who starts an agent holds: the operator of a static mesh everything, anyone else what their
    *  current grant says. Undefined for every other starter, and where the grant cannot be read. */
   private async personFileCapability(bound: StaticSpawnBound, spawner: string | undefined, caller: EpCaller | undefined): Promise<string | undefined> {
-    if (this.deps.meshMode() === "static") return bound.kind === "exempt" && bound.issued ? ARTIFACTS_CAPABILITY : undefined;
+    if (this.deps.meshMode() === "static") return bound.kind === "exempt" && bound.issued === "instrument" ? ARTIFACTS_CAPABILITY : undefined;
     const p = spawner === undefined ? null : parsePrincipalKey(spawner);
     if (bound.kind !== "exempt" || p?.actor !== CLI_USER_ACTOR || caller?.actor !== CLI_USER_ACTOR || caller.owner !== p.owner) return undefined;
     return await this.currentFileCapability(p);

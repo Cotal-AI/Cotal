@@ -16,11 +16,11 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Manager } from "../src/manager.js";
-import type { SeatLaunch } from "../src/seat-launch.js";
 import {
   channelCeiling,
   createSpaceAuth,
   eventChannel,
+  issuedSpawnerStanding,
   mintAcceptedToken,
   mintCreds,
   mintGeneration,
@@ -30,6 +30,7 @@ import {
   registry,
   runDriverCaller,
   setupSpaceStreams,
+  withIssuerSession,
   DEV_OWNER,
   STANDING_RENEWABLE_TTL_SEC,
   STATIC_GENERATION_HORIZON_SEC,
@@ -69,6 +70,8 @@ persona("herald", "allowSubscribe: [review, ops]\nallowPublish: [review]\ncapabi
 persona("keeper", "allowSubscribe: [access.>, general]\nallowPublish: [general]\ncapabilities: [spawn]\n");
 persona("retiree", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn]\n");
 persona("boss", "capabilities: [admin]\n");
+persona("chief", "capabilities: [admin]\n");
+persona("chiefopener", "capabilities: [admin, artifacts-read]\n");
 persona("inside", "subscribe: [review]\nallowPublish: [review]\n");
 persona("reader", "allowSubscribe: [general]\n");
 persona("poster", "allowSubscribe: [ops]\nallowPublish: [ops]\n");
@@ -87,7 +90,7 @@ persona("closedasks", "capabilities: []\nfileAccess: starter\n");
 persona("listedasks", "capabilities: [spawn]\nfileAccess: starter\n");
 persona("listed", "allowSubscribe: [review]\ncapabilities: [spawn]\n");
 
-const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot });
+const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot, maxAgents: 100 });
 (mgr as unknown as { auth: unknown }).auth = auth;
 const fakeSession = { cols: 80, rows: 24, backlog: () => Buffer.alloc(0), onData: () => () => {}, onExit: () => () => {}, write: () => {}, resize: () => {} };
 const fakeHandle = (name: string): AgentHandle => ({ name, kind: "fake", status: () => "running", stop: () => {}, interrupt: () => {}, attach: () => fakeSession });
@@ -336,16 +339,17 @@ try {
     // The helper of a workflow run. The host stands in for a run this Manager drives, admitted with the evidence
     // of `starter`.
     const hosting = mgr as unknown as { runHosting?: unknown };
-    const { seatLaunch } = (mgr as unknown as { parts: { seatLaunch: SeatLaunch } }).parts;
     const runHelper = async (starter: EpCaller, admitted: { ceiling?: unknown; spawnExempt?: true }, name: string, extra: Record<string, unknown> = {}) => {
       const admission = { runId: "filesrun", caller: starter, ...admitted };
       hosting.runHosting = { admittedCaller: () => starter, runAdmission: () => admission, admission: async () => ({ admission, revoked: undefined }) };
       try { return holds(await spawnAs(runDriverCaller("filesrun", starter.owner), name, extra)); }
       finally { hosting.runHosting = undefined; }
     };
+    // The admission records the starter's rows, also for one that is exempt from the bound.
     const inRun = async (starter: IssuedCaller, name: string, extra?: Record<string, unknown>) => {
-      const bound = await seatLaunch.staticSpawnBound(starter, undefined);
-      return runHelper(starter, bound.kind === "bounded" ? { ceiling: bound.ceiling } : {}, name, extra);
+      const { evidence } = await withIssuerSession({ servers: SERVERS, space, auth, tls: false }, (s) =>
+        s.store.resolve({ space, owner: starter.owner, actor: starter.actor, uid: starter.uid, generation: starter.generation }, s.sourceIsLive));
+      return runHelper(starter, { ceiling: evidence.permissions, ...(issuedSpawnerStanding(evidence) !== "bounded" ? { spawnExempt: true as const } : {}) }, name, extra);
     };
     const run = { sends: await inRun(sender, "inside"), opens: await inRun(issuedCallerOf("opener"), "inside"), without: await inRun(caller, "inside") };
     check("a workflow's helper takes the file permission of the run's starter: sending, only opening, or none", sendsToo(run.sends) && opensOnly(run.opens) && nothing(run.without), run);
@@ -356,8 +360,12 @@ try {
     const locally = await runHelper(local, { ceiling: channelCeiling(space, local, [">"], [">"]) }, "inside");
     check("a helper of a local run takes none, however wide the channels of that run", nothing(locally), locally);
     const { epCaller: operator } = await mintControlInstrument({ server: SERVERS, space, tlsRequired: false, auth }, "privileged");
-    const operated = await runHelper(operator, { spawnExempt: true }, "inside");
-    check("a helper of a run that the operator started sends and opens files, as the operator may", sendsToo(operated), operated);
+    const seated = await spawnAs(undefined, "chief");
+    const [byOperator, byAdmin] = [holds(await spawnAs(operator, "inside")), holds(await spawnAs(issuedCallerOf("chief"), "inside"))];
+    check("the operator hands on sending and opening without a report, an agent with `admin` alone nothing", seated.ok === true && sendsToo(byOperator) && nothing(byAdmin), { byOperator, byAdmin });
+    const adminOpens = await spawnAs(undefined, "chiefopener");
+    const byRun = { operator: await inRun(operator as IssuedCaller, "inside"), admin: await inRun(issuedCallerOf("chief"), "inside"), adminOpens: await inRun(issuedCallerOf("chiefopener"), "inside") };
+    check("in a run too: the operator's helper sends and opens, `admin` alone gives nothing, `admin` with `artifacts-read` opening", adminOpens.ok === true && sendsToo(byRun.operator) && nothing(byRun.admin) && opensOnly(byRun.adminOpens), byRun);
     const root = holds(await spawnAs(undefined, "inside"));
     check("the composition root reports nothing, so its seats get nothing", nothing(root), root);
   }

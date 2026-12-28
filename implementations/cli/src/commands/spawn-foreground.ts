@@ -24,7 +24,6 @@ import {
   type CleanupFailure,
   isDelegableCapability,
   type AuthProvider,
-  heldFileCapability,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -43,6 +42,7 @@ import {
 } from "@cotal-ai/workspace";
 import { c, stderrLine } from "../ui.js";
 import { liveMeshNames } from "../lib/live-names.js";
+import { teamFilePermission } from "../lib/manifest/apply.js";
 import { withProvisioner } from "../lib/provisioner.js";
 import { entryScript } from "../seed/paths.js";
 import { AgentAlreadyRunning, heldAnswer, settleHeldName } from "../lib/held-name.js";
@@ -316,7 +316,7 @@ export async function provisionUserForeground(
   };
   try {
     // A person without the right, or whose grant cannot be read here, starts the agent without files.
-    const files = opts.starterFiles ? heldFileCapability((await provider.actorGrant({ dir, owner, actor: "cli" }).catch(() => undefined))?.scope ?? []) : undefined;
+    const files = opts.starterFiles ? await teamFilePermission("user", { provider, dir, owner }) : undefined;
     const capabilities = files === undefined ? opts.capabilities : [...new Set([...(opts.capabilities ?? []), files])];
     // The GRANT first — it is the envelope-rule enforcement point (a delegation must sit within
     // the spawner's own grant), so a refused delegation exits here with zero broker footprint —

@@ -15,6 +15,8 @@ An agent in a [team file](manifest.mdx) gets your file permission too, when neit
 
 A helper that a [workflow](workflows.mdx) starts gets the file permission that the run's starter held when the run began, under the same condition. On a mesh with sign-in the starter must still hold it. Where the grant of the starter cannot be read, the helper gets none. Write `capabilities: []` in its persona to start it without.
 
+A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts on a mesh with sign-in gets no file permission from that person.
+
 ## The default persona's channel access
 
 Setup, local `up`, and a default launch update an untouched copy of either older shipped template. Edited files stay as written. The new file uses `channelAccess: starter` and starts with `subscribe: []`.
