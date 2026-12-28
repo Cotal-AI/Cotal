@@ -17,7 +17,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { OPENCODE_BOOT_TIMEOUT_MS, OPENCODE_READINESS_TIMEOUT_MS } from "../src/startup.js";
+import { OPENCODE1_BOOT_TIMEOUT_MS, OPENCODE_BOOT_TIMEOUT_MS, OPENCODE_READINESS_TIMEOUT_MS } from "../src/startup.js";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
 if (process.platform === "win32") skipSuite("launch-claim drives a POSIX stub opencode");
@@ -144,18 +144,11 @@ try {
     expect(code === 1 && last.endsWith("Read the boot log for the server's output.") && !refused.out().includes(reason) && logs.includes(reason), { code, last });
   });
 
-  await check("a first run exceeding the old 60-second abort still announces its session", async () => {
-    expect(OPENCODE_BOOT_TIMEOUT_MS === 120_000 && OPENCODE_READINESS_TIMEOUT_MS === 125_000, { boot: OPENCODE_BOOT_TIMEOUT_MS, readiness: OPENCODE_READINESS_TIMEOUT_MS });
-    const slow = launch({ STUB_DELAY: "65" });
-    const up = await until(() => /\[cotal-serve\]/.test(slow.out()) || slow.child.exitCode !== null, 80_000);
-    const ready = /\[cotal-serve\]/.test(slow.out());
-    await stop(slow);
-    expect(up && ready, { up, ready, out: slow.out() });
-  });
-
+  // The two slow cells wait side by side, so this 1.x start runs under a name of its own.
+  const slow = launch({ COTAL_NAME: "slow", STUB_DELAY: "125" });
   await check("boot timeout is a complete bounded diagnostic and retains output across retries", async () => {
     const before = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
-    const hung = launch({ STUB_DELAY: "300" });
+    const hung = launch({ STUB_VERSION: "2.6.7", STUB_DELAY: "300" });
     const exited = await until(() => hung.child.exitCode !== null, 130_000);
     const diagnostic = hung.out().split("\n").find((line) => line.startsWith("[cotal-connector]"));
     const after = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
@@ -164,6 +157,15 @@ try {
     expect(after.length === before.length + 1 && before.every((f) => after.includes(f)), { before, after });
     const latest = after.find((f) => !before.includes(f))!;
     expect(readFileSync(join(bootDir, latest), "utf8").includes(diagnostic!), { latest, diagnostic });
+  });
+
+  await check("an OpenCode 1.x first run longer than the 2.x limit still announces its session", async () => {
+    expect(OPENCODE_BOOT_TIMEOUT_MS === 120_000 && OPENCODE1_BOOT_TIMEOUT_MS === 300_000 && OPENCODE_READINESS_TIMEOUT_MS === 305_000,
+      { boot: OPENCODE_BOOT_TIMEOUT_MS, boot1: OPENCODE1_BOOT_TIMEOUT_MS, readiness: OPENCODE_READINESS_TIMEOUT_MS });
+    await until(() => /\[cotal-serve\]/.test(slow.out()) || slow.child.exitCode !== null, 20_000);
+    const ready = /\[cotal-serve\]/.test(slow.out());
+    await stop(slow);
+    expect(ready, { ready, out: slow.out() });
   });
 
   await check("two launches of one name started together: one is refused, one serve runs", async () => {

@@ -31,7 +31,7 @@ import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV
 import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
-import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
+import { OPENCODE1_BOOT_TIMEOUT_MS, OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { requirePrivateSeat } from './shared-store.js';
@@ -415,7 +415,8 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // the loop on it forever (undici queues later requests behind it on the pooled connection).
   const auth = `Basic ${Buffer.from(`${USERNAME}:${SECRET}`).toString("base64")}`;
   const pokePath = line === 2 ? "/api/config" : "/session";
-  const bootDeadline = Date.now() + OPENCODE_BOOT_TIMEOUT_MS;
+  const bootTimeout = line === 1 ? OPENCODE1_BOOT_TIMEOUT_MS : OPENCODE_BOOT_TIMEOUT_MS;
+  const bootDeadline = Date.now() + bootTimeout;
   void (async () => {
     while (Date.now() < bootDeadline && !sessionId && !bootFailed && !stopping) {
       try {
@@ -436,7 +437,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   if (!id) {
     bootFailed = true;
     bootOutput(
-      `[cotal-connector] OpenCode session not ready after ${OPENCODE_BOOT_TIMEOUT_MS / 1000}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
+      `[cotal-connector] OpenCode session not ready after ${bootTimeout / 1000}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
     );
     await terminate(serve);
     return; // close drains both output pipes and exits with the recorded boot failure

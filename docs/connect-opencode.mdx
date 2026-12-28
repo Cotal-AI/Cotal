@@ -89,8 +89,9 @@ Omit `--variant` if you want the default. The model list isn't a launch guarante
 
 If OpenCode stops listing the model after the launch, the agent's next turn ends with Model unavailable and the agent shows a model condition.
 
-Cold startup waits up to two minutes for the Cotal session, with five more seconds for the manager to receive a boot failure.
-On OpenCode 1.19.5, a model-catalog lookup on a fresh home can leave dependency-install locks that OpenCode recovers after about a minute.
+Startup waits for the Cotal session for up to five minutes on OpenCode 1.x and two minutes on 2.x.
+OpenCode 1.x installs its own plugin package in its config folder before the first session. With 1.19.6 that can take two to three minutes on a computer where OpenCode has not run before. Later starts take seconds.
+To avoid the wait, run `npm install --save-exact @opencode-ai/plugin@<version>` in `~/.config/opencode` before the first launch, with the version `opencode --version` prints.
 Each launch keeps its server boot output in `<workspace>/.cotal/opencode-boot/<name>.<token>.log`, including failed launches.
 If OpenCode exits during startup, the launch failure names the retained boot log and the connector's last message. OpenCode's own output goes only to that private boot log, because it can repeat an MCP server's settings.
 If startup fails, read that log on the execution host, correct any setup error, then launch again.
@@ -162,5 +163,5 @@ not edited. See [Skill stacks](agent-files.mdx#skill-stacks).
 - Cotal doesn't rewrite your OpenCode configuration. The launched agent inherits your configured MCP servers, so check which tools those servers make available before launch.
 - OpenCode runs tools without asking by default. In **Ask** mode, most tools prompt, including reads of `.env` files other than `.env.example`. You can answer in Cotal or the OpenCode terminal. The first reply wins.
 - **Allow always** lasts for the session on 1.x. On 2.x it saves a rule for the project, so use **Allow once** if you don't want that rule to persist.
-- OpenCode can take up to two minutes to start. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
+- OpenCode 2.x can take up to two minutes to start, and the first start of 1.x up to five. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
 - On 1.x, `/new` resets the context and keeps the Cotal identity. On 2.x, Cotal stays with the session it launched rather than following `/new`. Launch another agent if you want a separate Cotal conversation.

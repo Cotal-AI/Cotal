@@ -442,9 +442,12 @@ subagent in the background stays open after the agent's own turn.
 
 ## Startup diagnostics
 
-The launcher waits 120 seconds for the plugin's session handshake and keeps poking the server throughout that window.
-The manager waits 125 seconds so a timed-out launcher can stop its server and report the failure.
-OpenCode 1.19.5 may spend about 60 seconds recovering dependency-install locks left by a first model-catalog lookup before loading the plugin.
+The launcher waits for the plugin's session handshake for 120 seconds on OpenCode 2.x and 300 seconds on 1.x, and keeps poking the server throughout that window.
+The manager waits 305 seconds so a timed-out launcher can stop its server and report the failure.
+
+OpenCode 1.x installs `@opencode-ai/plugin` in each of its config folders that lacks it, inside the server process, and answers no request until that ends.
+On a fresh home, 1.19.6 took 115 seconds for this on a computer with two cores.
+A model-catalog lookup or a stopped launch interrupts the install and leaves its lock, which OpenCode takes over after 60 seconds.
 Cotal does not modify those locks.
 
 Before starting the server, the launcher opens an owner-private `.cotal/opencode-boot/<name>.<token>.log`.
