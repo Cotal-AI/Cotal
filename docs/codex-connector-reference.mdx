@@ -79,12 +79,12 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   counting the first attempt and two retries for each buffered message. Codex keeps the words of a
   failed turn in its thread, so a retry tells the agent to go on where it stopped. The host reads the
   thread first and sends in full only a message the thread does not hold. The same holds after the
-  app-server died in a turn. While the thread cannot be read, nothing is sent. Broker redelivery of the
-  same nonempty message id does not reset that budget. At the limit, the host log and seat status
+  app-server died in a turn. While the thread cannot be read, nothing is sent and no role request is
+  taken. Broker redelivery of the same nonempty message id does not reset that budget. At the limit, the host log and seat status
   name the paused message ids and `cotal_inbox` as the way to read them. The messages stay
   unacknowledged, not discarded or reported as handled, and new messages can still start turns.
-  The pause lasts while those messages remain in this host's bounded inbox, across app-server
-  restarts but not a host-process restart. An empty message id has no cross-delivery identity and
+  The pause lasts until those messages are read, also when one left this host's bounded inbox and the
+  broker delivers it again. It lasts across app-server restarts but not a host-process restart. An empty message id has no cross-delivery identity and
   cannot share a retry budget across broker copies. An unknown terminal
   outcome (a missing or unrecognized status) leaves the batch un-acked with no retry of its own. If
   the app-server dies during a turn, the host keeps its mesh identity, credential and durable
