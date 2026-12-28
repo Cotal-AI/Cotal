@@ -1,8 +1,10 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { namedSeatHomeDir } from "@cotal-ai/core/seat-store";
-import { CommandFailure, commandIsCotalSupervisor, localProcessPathCandidates, MANAGER_PIDFILE, probeLiveness, readContainedRecord, readMeshRegistry, readProcessCommand, readProcessRecord } from "@cotal-ai/workspace";
+import { CommandFailure, commandIsCotalSupervisor, localProcessPathCandidates, MANAGER_PIDFILE, probeLiveness, readContainedRecord, readMeshRegistry, readProcessCommand, readProcessRecord, verifyIdentityPin } from "@cotal-ai/workspace";
 import { stopIfCancelled } from "./cancelled.js";
+import { withScopedCotalHome } from "./logout-local-inputs.js";
+import { daemonManagerRoots } from "./manager-root.js";
 import type { HostedAgents } from "./protocol.js";
 
 export type AppSignOutTarget = { readonly space: string; readonly lifecycleUid: string };
@@ -11,6 +13,8 @@ export type AppSignOutRequest = { readonly op: "agent-app-sign-out"; readonly na
   ({ readonly check: true } | { readonly stop: readonly AppSignOutTarget[] });
 
 export type AppSignOutAgents = {
+  /** The folder in which this service lists its spaces and runs their Managers. */
+  readonly home: string;
   inventory(): Promise<readonly HostedAgents[]>;
   stop(space: string, lifecycleUid: string): Promise<void>;
 };
@@ -49,15 +53,20 @@ function unconfirmedSupervisor(root: string, space: string): boolean {
     try {
       const record = readContainedRecord(root, file);
       if (record.state !== "content") return record.state === "unread";
+      // That Manager ended, and another program may have its number now. Windows gives no command to tell them apart.
+      const { kind } = verifyIdentityPin(file);
+      if (kind === "gone" || kind === "mismatch") return false;
       const { state } = readProcessRecord(file, commandIsCotalSupervisor, probeLiveness, readProcessCommand);
       return state === "alive" || state === "unknown" || state === "unattributable";
     } catch { return true; }
   });
 }
 
+const spacesOf = (home: string) => withScopedCotalHome(home, () => readMeshRegistry());
+
 export async function readSignOutInventory(agents: AppSignOutAgents): Promise<SignOutInventory> {
   try {
-    const { entries, unusable } = readMeshRegistry();
+    const { entries, unusable } = spacesOf(agents.home);
     const terminal = entries.find(({ space, root }) => unconfirmedSupervisor(root, space));
     if (terminal) return { notice: `Agents may be running in ${terminal.space}, which was started in a terminal. Stop it there, then choose Check again.` };
     return unusable.length ? {} : { rows: await agents.inventory() };
@@ -83,21 +92,31 @@ export async function stopReviewedAppAgents(req: AppSignOutRequest & { stop: rea
   if (!left || left.length) throw inventoryRefusal(after.notice ?? "Cotal can't confirm that all affected agents have stopped. No sign-out was started. Choose Check again.");
 }
 
-async function codexCopies(rows: readonly HostedAgents[] | undefined, signedOut: (home: string) => Promise<boolean>): Promise<string[]> {
+const UNREAD_SPACES = "Codex agent profiles in spaces Cotal couldn't read";
+const UNREAD_PROFILES = "Codex agent profiles Cotal couldn't read";
+
+/** What a sign-out state is read from. `signal` ends a look between two reads. */
+export type AppSignOutLook = {
+  readonly rows: readonly HostedAgents[] | undefined;
+  readonly home: string;
+  readonly signedOut: (codexHome?: string) => Promise<boolean>;
+  readonly envSignIn: boolean;
+  readonly signal?: AbortSignal;
+};
+
+async function codexCopies({ rows, home, signedOut, signal }: AppSignOutLook): Promise<string[]> {
   let registry: ReturnType<typeof readMeshRegistry>;
-  try { registry = readMeshRegistry(); } catch { return ["Codex agent profiles in spaces Cotal couldn't read"]; }
-  const { entries, unusable } = registry;
-  const remaining = new Set<string>();
-  if (unusable.length) remaining.add("Codex agent profiles in spaces Cotal couldn't read");
+  try { registry = spacesOf(home); } catch { return [UNREAD_SPACES]; }
+  const remaining = new Set<string>(registry.unusable.length ? [UNREAD_SPACES] : []);
+  // An agent's profile is below the folder its Manager runs in: the one of its space, or one that this service keeps for a space.
+  const roots = new Set<string>();
+  for (const { root, catalogRoot } of registry.entries) for (const folder of [root, catalogRoot ?? root])
+    if (isAbsolute(folder)) roots.add(folder); else remaining.add(UNREAD_SPACES);
+  try { for (const folder of await daemonManagerRoots(home)) roots.add(folder); } catch { remaining.add(UNREAD_PROFILES); }
   const known = new Map<string, string>();
-  for (const { space, root } of entries) {
-    if (!isAbsolute(root)) { remaining.add("Codex agent profiles in spaces Cotal couldn't read"); continue; }
-    const row = rows?.find(row => row.space === space);
-    if (row?.state === "read") for (const agent of row.agents) if (agent.application === "codex") {
-      try { known.set(await realpath(namedSeatHomeDir(root, "codex", space, agent.name)), agent.name); } catch { /* No confirmed match. */ }
-    }
+  for (const row of rows ?? []) if (row.state === "read") for (const agent of row.agents) if (agent.application === "codex") for (const root of roots) {
+    try { known.set(await realpath(namedSeatHomeDir(root, "codex", row.space, agent.name)), agent.name); } catch { /* No confirmed match. */ }
   }
-  const roots = new Set(entries.map(entry => entry.root).filter(isAbsolute));
   const checks: { readonly home: string; readonly label: string }[] = [];
   for (const root of roots) {
     const folder = join(root, ".cotal", "codex");
@@ -105,19 +124,19 @@ async function codexCopies(rows: readonly HostedAgents[] | undefined, signedOut:
       for (const part of [join(root, ".cotal"), folder]) if (!(await lstat(part)).isDirectory()) throw new Error("not a directory");
       for (const item of await readdir(folder, { withFileTypes: true })) {
         if (!item.isDirectory() && !item.isSymbolicLink()) continue;
-        const home = join(folder, item.name);
-        const actual = item.isDirectory() ? await realpath(home).catch(() => undefined) : undefined;
+        const actual = item.isDirectory() ? await realpath(join(folder, item.name)).catch(() => undefined) : undefined;
         const label = actual && known.get(actual) || (rows ? "an agent that no longer exists" : "an agent whose profile Cotal couldn't identify");
         if (actual) checks.push({ home: actual, label });
         else remaining.add(label);
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") remaining.add("Codex agent profiles Cotal couldn't read");
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") remaining.add(UNREAD_PROFILES);
     }
   }
   // Keep the maker probes bounded in parallel. Profiles beyond the operation budget are unconfirmed.
   if (checks.length > 256) remaining.add("additional Codex agent profiles Cotal couldn't check");
   for (let at = 0; at < Math.min(checks.length, 256); at += 8) {
+    stopIfCancelled(signal);
     const chunk = checks.slice(at, at + 8);
     const results = await Promise.all(chunk.map(({ home }) => signedOut(home)));
     for (const [index, checked] of results.entries()) if (!checked) remaining.add(chunk[index]!.label);
@@ -125,11 +144,12 @@ async function codexCopies(rows: readonly HostedAgents[] | undefined, signedOut:
   return [...remaining];
 }
 
-export async function appSignOutState(app: "claude" | "codex", rows: readonly HostedAgents[] | undefined, signedOut: (home?: string) => Promise<boolean>, envSignIn: boolean): Promise<AppSignOutResult> {
-  const remaining = await signedOut() ? [] : ["your terminal sign-in"];
-  if (app === "claude" && envSignIn) remaining.push("Claude Code sign-in from the environment, which Cotal can't remove");
-  if (app === "codex") remaining.push(...await codexCopies(rows, signedOut));
-  return { remaining, ...appSignOutRunning(app, rows) };
+export async function appSignOutState(app: "claude" | "codex", look: AppSignOutLook): Promise<AppSignOutResult> {
+  const remaining = await look.signedOut() ? [] : ["your terminal sign-in"];
+  if (app === "claude" && look.envSignIn) remaining.push("Claude Code sign-in from the environment, which Cotal can't remove");
+  if (app === "codex") remaining.push(...await codexCopies(look));
+  stopIfCancelled(look.signal);
+  return { remaining, ...appSignOutRunning(app, look.rows) };
 }
 
 export function appSignOutRunning(app: string, rows: readonly HostedAgents[] | undefined): Pick<AppSignOutResult, "running" | "inventoryUnknown"> {

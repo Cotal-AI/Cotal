@@ -775,6 +775,9 @@ async function signOutAgentApp(req: AppSignOutRequest, progress: Emit, mutation?
     throw new CommandFailure("refused", "UNSUPPORTED", "Cotal can't sign out this copy of the agent app. Use its own sign-out.");
   const profileKey = req.name === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
   const profile = Object.entries(process.env).find(([key]) => process.platform === "win32" ? key.toUpperCase() === profileKey : key === profileKey)?.[1]?.trim();
+  // The row reads Claude Code's own folder, and the agents would use this one. A sign-out has to mean the same sign-in as both.
+  if (profile && req.name === "claude")
+    throw new CommandFailure("refused", "UNSUPPORTED", "Cotal can't sign out Claude Code here, because CLAUDE_CONFIG_DIR names another folder for its sign-in. Nothing was changed. Sign out with claude auth logout in a terminal that has the same setting.");
   if (profile && !(process.platform === "win32" ? win32.isAbsolute(profile) && !/^[\\/](?![\\/])/.test(profile) : posix.isAbsolute(profile)))
     throw new CommandFailure("refused", "UNSUPPORTED", "Cotal can't confirm that this app uses the same profile here and in your terminal. Use its own sign-out.");
   let envSignIn = false;
@@ -784,7 +787,7 @@ async function signOutAgentApp(req: AppSignOutRequest, progress: Emit, mutation?
       const names = new Set(providerKeysFor(status).map(name => name.toUpperCase()));
       envSignIn = Object.entries(process.env).some(([key, value]) => names.has(key.toUpperCase()) &&
         /^(?:ANTHROPIC_.*(?:API_KEY|AUTH_TOKEN|IDENTITY_TOKEN(?:_FILE)?)|CLAUDE_CODE_(?:OAUTH_TOKEN|USE_.*))$/i.test(key) && !!value?.trim() && value !== "0");
-      logoutEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() === "CLAUDE_CONFIG_DIR" || !names.has(key.toUpperCase())));
+      logoutEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !names.has(key.toUpperCase())));
     } catch { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal couldn't confirm the Claude Code sign-in settings. Nothing was changed."); }
   }
   if ("stop" in req) {
@@ -798,12 +801,13 @@ async function signOutAgentApp(req: AppSignOutRequest, progress: Emit, mutation?
     await run(spec.file, spec.args, { env, timeoutMs: 30_000, verbatim: spec.windowsVerbatimArguments }).catch(() => undefined);
   } else stopIfCancelled(signal);
   progress("Checking sign-in and running agents…");
-  const signedOut = async (home?: string) => {
-    try { return (await statusReading(status, program, path, { codexHome: home, claudeConfig: req.name === "claude" })).reading === "out"; }
+  const signedOut = async (codexHome?: string) => {
+    try { return (await statusReading(status, program, path, codexHome)).reading === "out"; }
     catch { return false; }
   };
   const inventory = await readSignOutInventory(agents);
-  const signOut = await appSignOutState(req.name, inventory.rows, signedOut, envSignIn);
+  // Once the maker's command ran, its result is told to the end. A look ends when nobody waits for it any more.
+  const signOut = await appSignOutState(req.name, { rows: inventory.rows, home: agents.home, signedOut, envSignIn, ...("check" in req ? { signal } : {}) });
   const updated = await row(app, path, { copy });
   const terminalOut = !signOut.remaining.includes("your terminal sign-in");
   const finalRows = await readSignOutInventory(agents);

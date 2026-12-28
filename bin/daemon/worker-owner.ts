@@ -405,7 +405,7 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
       queued.stopWatchingDisconnect = connection.disconnect.watch(() => withdrawManagerStart(peer, id));
     }
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");
-    else if (request.op === "agent-app-sign-in") watchRequestDisconnect(peer, id);
+    else if (request.op === "agent-app-sign-in" || request.op === "agent-app-sign-out" && "check" in request) watchRequestDisconnect(peer, id);
   };
 }
 

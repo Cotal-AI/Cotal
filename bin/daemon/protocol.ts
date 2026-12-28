@@ -515,8 +515,8 @@ export function parseRequest(line: string): ParsedRequest {
 function ackFieldRefusal(obj: Record<string, unknown>, op: DaemonOp): string | undefined {
   if (obj.ack === undefined) return undefined;
   if (obj.ack !== true) return "ack must be true when present";
-  // `name` without a name reads the status back, so it is a read.
-  if (!TAKES_ACK[op] || (op === "name" && obj.name === undefined)) return `${op} does not acknowledge its result`;
+  // `name` without a name reads the status back, and `check` only looks at a sign-out, so both are reads.
+  if (!TAKES_ACK[op] || (op === "name" && obj.name === undefined) || (op === "agent-app-sign-out" && obj.check !== undefined)) return `${op} does not acknowledge its result`;
   return undefined;
 }
 

@@ -219,7 +219,7 @@ pub enum DesktopRequest {
         name: String,
         #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
         check: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
         stop: Option<Vec<AppSignOutTarget>>,
     },
     /// Cancels a waiting service sign-in by the attempt the service named on its first progress frame.
@@ -543,6 +543,9 @@ impl DesktopRequest {
         if let Self::Setup { space, .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
+        if let Self::AgentStop { lifecycle_uid, .. } | Self::AgentTerminal { lifecycle_uid, .. } = self {
+            validate_reviewed_agents(std::slice::from_ref(lifecycle_uid))?;
+        }
         if let Self::Disconnect { reviewed: Some(reviewed), .. } = self {
             if serde_json::to_vec(self).map_err(|_| "The removal request could not be encoded.")?.len() >= 64 * 1024 {
                 return Err("The removal request is too large.".into());
@@ -591,6 +594,9 @@ impl DesktopRequest {
         if let Self::AgentAppSignOut { name, check, stop } = self {
             if !matches!(name.as_str(), "claude" | "codex") || !matches!((check, stop), (Some(true), None) | (None, Some(_))) {
                 return Err("Invalid application sign-out.".into());
+            }
+            if serde_json::to_vec(self).map_err(|_| "The sign-out request could not be encoded.")?.len() >= 64 * 1024 {
+                return Err("The sign-out request is too large.".into());
             }
             if let Some(targets) = stop {
                 let mut seen = std::collections::HashSet::new();
@@ -750,6 +756,31 @@ mod tests {
         }
         assert!(req.check_window("main", |_| None).is_ok());
         assert!(req.check_window("other", |_| None).is_err());
+    }
+
+    #[test]
+    fn agent_app_sign_out_takes_only_a_look_or_a_named_confirmation() {
+        for input in [
+            r#"{"op":"agent-app-sign-out","name":"claude","check":true}"#,
+            r#"{"op":"agent-app-sign-out","name":"codex","stop":[]}"#,
+            r#"{"op":"agent-app-sign-out","name":"codex","stop":[{"space":"team","lifecycleUid":"uid-writer"}]}"#,
+        ] {
+            let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
+            assert!(request.validate().is_ok(), "{input}");
+            assert_eq!(serde_json::to_value(request).unwrap(), serde_json::from_str::<serde_json::Value>(input).unwrap());
+        }
+        let stop = |uid: &str| format!(r#"{{"op":"agent-app-sign-out","name":"codex","stop":[{{"space":"team","lifecycleUid":"{uid}"}}]}}"#);
+        assert!(serde_json::from_str::<DesktopRequest>(&stop(&"a".repeat(128))).unwrap().validate().is_ok());
+        let plain = |op: &str, uid: &str| format!(r#"{{"op":"{op}","space":"team","lifecycleUid":"{uid}"}}"#);
+        for input in [
+            r#"{"op":"agent-app-sign-out","name":"claude"}"#.to_string(),
+            r#"{"op":"agent-app-sign-out","name":"claude","check":true,"stop":null}"#.to_string(),
+            r#"{"op":"agent-app-sign-out","name":"claude","stop":null}"#.to_string(),
+            stop(""), stop("a/b"), stop("a b"), stop(&"a".repeat(129)),
+            plain("agent-stop", ""), plain("agent-stop", "a/b"), plain("agent-terminal", &"a".repeat(129)),
+        ] {
+            assert!(serde_json::from_str::<DesktopRequest>(&input).map_or(true, |request| request.validate().is_err()), "{input}");
+        }
     }
 
     #[test]

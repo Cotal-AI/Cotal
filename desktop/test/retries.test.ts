@@ -74,6 +74,28 @@ for (const [name, { status, op, key, looks, given, press, sends }] of Object.ent
   assert.notEqual(it.state(key), "running");
 });
 
+test("signing out of an app: a refusal is asked again as it was, and a look that is stopped settles nothing", async context => {
+  const it = await started(context, undefined, it => { it.replies["agent-apps"] = { management: "service", apps: [app("signed-in")] }; });
+  const key = "app:claude", stop = [{ space: "acme", lifecycleUid: "uid-writer" }], asked = { op: "agent-app-sign-out", name: "claude", stop };
+  const again = async (reply?: Stage["replies"][string]) => {
+    if (reply === undefined) delete it.replies["agent-app-sign-out"]; else it.replies["agent-app-sign-out"] = reply;
+    it.app.operations.again(key);
+    await settle();
+  };
+  it.replies["agent-app-sign-out"] = refused("LIFECYCLE_BLOCKED", { message: "Wait for the current change to finish, then try again." });
+  await it.app.apps.signOut(app("signed-in") as never, stop);
+  const { error, failure } = it.app.operations.of(key)!;
+  assert.equal(failureOf(error, failure).label, "Try again");
+  await again(UNSEEN);
+  assert.deepEqual(it.sent("agent-app-sign-out"), [asked, asked], "nothing ran, so the same is asked again");
+  await again();
+  assert.deepEqual(it.sent("agent-app-sign-out").slice(2), [{ op: "agent-app-sign-out", name: "claude", check: true }], "nobody saw how it ended, so it only looks");
+  assert.deepEqual([it.state(key), it.app.operations.of(key)?.unseen], ["running", true]);
+  it.app.operations.end(key);
+  await settle();
+  assert.deepEqual([it.state(key), it.app.operations.of(key)?.unseen, it.app.apps.get().signedOut], ["failed", true, {}], "and the open question comes back");
+});
+
 test("signing out: an end that nobody saw leaves a button that reads what signing out would stop now", async context => {
   const it = await started(context, undefined, it => { it.replies["logout-review"] = signOut; it.replies.logout = UNSEEN; });
   await it.app.accounts.askSignOut(CLOUD);

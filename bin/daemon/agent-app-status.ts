@@ -159,14 +159,13 @@ const READINGS: Readonly<Record<string, (run: StatusRun) => AccountReading>> = {
 };
 
 /** A connector whose status command must not inherit provider names reads unknown, with nothing started, when its list cannot be trusted. */
-export async function statusReading(declared: readonly string[], command: string, path: string, profile?: { codexHome?: string; claudeConfig?: boolean }): Promise<AccountReading> {
+export async function statusReading(declared: readonly string[], command: string, path: string, codexHome?: string): Promise<AccountReading> {
   let remove: readonly string[];
   try { remove = providerKeysFor(declared); } catch { return { reading: "unknown" }; }
-  if (profile?.claudeConfig) remove = remove.filter(key => key !== "CLAUDE_CONFIG_DIR");
   const env = childEnv(path, remove);
-  if (profile?.codexHome !== undefined) {
+  if (codexHome !== undefined) {
     for (const key of Object.keys(env)) if (key.toUpperCase() === "CODEX_HOME") delete env[key];
-    env.CODEX_HOME = profile.codexHome;
+    env.CODEX_HOME = codexHome;
   }
   const run = await statusRun(command, declared.slice(1), env);
   if (run.code === null) return { reading: "unknown" };

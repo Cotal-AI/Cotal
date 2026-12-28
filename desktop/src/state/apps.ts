@@ -359,8 +359,11 @@ export class Apps extends Store<AppsState> {
     });
   }
 
+  /** `stop` names the agents the person agreed to stop. After a refusal the same is asked again, and the service compares it with what runs
+   *  by then. Without `stop` it only looks, and so does the button after an end that nobody saw. */
   signOut(app: AgentApp, stop?: readonly SignInAgent[]): Promise<void> {
-    return this.app.operations.run(appKey(app.name), { label: stop ? `Signing out of ${app.title}…` : `Checking ${app.title}…`, failure: "Sign-out is incomplete", again: () => void this.signOut(app) }, async handle => {
+    return this.app.operations.run(appKey(app.name), { label: stop ? `Signing out of ${app.title}…` : `Checking ${app.title}…`, failure: "Sign-out is incomplete", ...(stop ? {} : { look: true as const }),
+      again: error => void this.signOut(app, looksOnly(error) ? undefined : stop) }, async handle => {
       const answer = await this.change({ op: "agent-app-sign-out", name: app.name, ...(stop ? { stop } : { check: true as const }) }, handle);
       const result = answer.signOut as SignOutResult | undefined;
       if (!result || !Array.isArray(result.remaining) || !result.remaining.every(label => typeof label === "string") || !Array.isArray(result.running) || typeof result.inventoryUnknown !== "boolean")
