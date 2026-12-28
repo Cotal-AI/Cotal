@@ -581,11 +581,22 @@ class CotalSeat {
       }
     }
 
+  /** Why the turn that just ended failed, for whichever `idle` is written for that end. */
+  private failedTurn: string | undefined;
   private async safeStatus(status: PresenceStatus, activity?: string): Promise<void> {
+      if (status === "working") this.failedTurn = undefined;
       try {
-        if (this.agent.connected) await this.track(this.agent.setStatus(status, activity));
+        if (this.agent.connected) await this.track(this.agent.setStatus(status, activity, status === "idle" ? this.failedTurn : undefined));
       } catch {
         /* presence is best-effort — never throw into opencode */
+      }
+    }
+
+  private async showIdle(): Promise<void> {
+      try {
+        if (this.agent.connected) await this.track(this.agent.resetStatus("idle"));
+      } catch {
+        /* best-effort, as safeStatus */
       }
     }
 
@@ -649,13 +660,13 @@ class CotalSeat {
         case "session.status": {
           if (!this.ours(event.properties.sessionID)) return;
           const s = event.properties.status;
-          // Presence only — session.idle owns ack + drive (so a duplicate idle can't mis-ack).
           if (s.type === "busy") {
             this.noteTurnStart(event.properties.sessionID);
             await this.safeStatus("working");
           } else if (s.type === "idle") {
+            // This only shows session state. session.idle and session.error settle the turn.
             this.noteTurnEnd();
-            await this.safeStatus("idle");
+            await this.showIdle();
           } else if (s.type === "retry") {
             await this.safeStatus("working", "retrying");
           }
@@ -683,6 +694,12 @@ class CotalSeat {
           // reason and for no other; it consumes a one-shot intent, so a second read would be a
           // different answer.
           const interrupted = this.consumeInterruptIntent(event.properties.sessionID) || this.isMessageAbortedError(event.properties.error);
+          // A failed turn says why before it reads idle (a Stop is not a failure). The next turn's
+          // `working` clears it (connector-core). OpenCode reports the session idle right after the error,
+          // and that arm runs while this one waits below, so the reason is written and noted first.
+          const failure = interrupted ? undefined : opencode1FailureCondition(event.properties.error);
+          this.failedTurn = failure?.message;
+          if (failure) void this.safeCondition(failure);
           // Main made holders session-scoped across swaps. Select the current session's holder here,
           // then keep this branch's one-predicate RUN_ERROR mapping on that holder.
           const eventHolder = this.eventsFor(this.sessionID);
@@ -714,9 +731,6 @@ class CotalSeat {
               this.submittedWake = undefined;
             }
           }
-          // A failed turn says why before it reads idle (a Stop is not a failure). The next turn's
-          // `working` clears it (connector-core).
-          if (!interrupted) await this.safeCondition(opencode1FailureCondition(event.properties.error));
           await this.safeStatus("idle");
           if (!interrupted) this.scheduleErrorRetry();
           else {

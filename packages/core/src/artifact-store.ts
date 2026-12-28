@@ -107,6 +107,9 @@ export interface ArtifactStoreUploads {
 /** A short-lived link and the exact headers signed into it. A bearer: never logged or stored. */
 export interface ArtifactStoreLink { url: string; headers: Record<string, string>; expiresAt: string }
 
+/** Absolute Unix second included in the store's signed authorization. */
+export interface ArtifactStoreLinkDeadline { readonly notAfter: number }
+
 /** What a store holds at one key, by its own account. */
 export interface ArtifactStoredObject {
   size: number;
@@ -131,7 +134,7 @@ export interface ArtifactStoreDated<T> { key: T; lastModifiedMs: number }
 export interface ArtifactStoreDirectAt {
   /** A PUT link for the stage key of `uploadId`, with the SHA-256, the length, create-only and the
    *  content type signed in. */
-  uploadLink(uploadId: string, digest: string, size: number): Promise<ArtifactStoreLink>;
+  uploadLink(uploadId: string, digest: string, size: number, options?: ArtifactStoreLinkDeadline): Promise<ArtifactStoreLink>;
   /** The stage object, or "absent" only when the store proved it absent. Anything ambiguous throws. */
   staged(uploadId: string): Promise<ArtifactStoredObject | "absent">;
   /** The durable copy of (digest, uploadId), or "absent" as for {@link staged}. */
@@ -139,7 +142,7 @@ export interface ArtifactStoreDirectAt {
   /** Copy the stage to its durable key in the store, conditioned on `sourceEtag`, with safe metadata. */
   copy(uploadId: string, digest: string, sourceEtag: string, guard: ArtifactStoreGuard): Promise<void>;
   /** A GET link for one closed range of the durable copy of (digest, uploadId). Signs locally. */
-  rangeLink(digest: string, uploadId: string, offset: number, length: number): Promise<ArtifactStoreLink>;
+  rangeLink(digest: string, uploadId: string, offset: number, length: number, options?: ArtifactStoreLinkDeadline): Promise<ArtifactStoreLink>;
   /** Put an empty object in the place of the stage of an ended upload, in one step. Its bytes go, and its key
    *  stays taken, so its link stores nothing again. */
   emptyStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
@@ -155,6 +158,8 @@ export interface ArtifactStoreDirectAt {
 export interface ArtifactStoreDirect {
   /** The longest a link stays usable for starting a request, in seconds: at most 300. */
   readonly linkTtlSeconds: number;
+  readonly supportsUploadLinkDeadline?: true;
+  readonly supportsRangeLinkDeadline?: true;
   /** The largest object that one upload and one copy can make, in bytes. Absent: 256 MiB (`ARTIFACT_MAX_BYTES`). */
   readonly maxObjectBytes?: number;
   /** Identifies the bound location. Records carry it. */

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "general-skills",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Skills for any kind of work: hand over work, find out what happened, review independently, choose a way of working, sum up finished work.",
   "author": { "name": "Cotal", "url": "https://cotal.ai" },
   "homepage": "https://cotal.ai",

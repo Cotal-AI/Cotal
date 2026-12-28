@@ -700,7 +700,8 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   are leaving is flushed and its open run is closed, so a reader never holds a run that never ends.
   On 2.x the connector does not follow `/new`, so only the session it launched is published.
 - **Failed turns set a presence condition.** A turn that failed reads `idle` with a `condition`, so
-  no observer reads it as a turn that finished. `condition.source` is OpenCode's own error kind,
+  no observer reads it as a turn that finished, and its workflow turn yields `blocked`, with
+  `condition.message` as the note. `condition.source` is OpenCode's own error kind,
   verbatim: the 1.x `session.error` name (`ProviderAuthError`, `APIError`, ...) or the 2.x
   `session.execution.failed` type (`provider.auth`, ...). `condition.message` is a fixed sentence
   for the code, with the HTTP status when OpenCode reports one. OpenCode's own message stays in its

@@ -114,9 +114,9 @@ const binder = new DaemonEndpointBinder({
   endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster, defs: () => [] },
   log: () => {},
 });
-const live = (binder as unknown as { live: Set<number> }).live;
+const live = (binder as unknown as { live: Map<number, number> }).live;
 const gen = 7;
-live.add(gen);
+live.set(gen, Number.MAX_SAFE_INTEGER / 1000);
 check("a live generation passes the fence", refusal(() => binder.fence.check(gen, "a write")) === undefined);
 check("a generation that was never live is refused", refusal(() => binder.fence.check(gen + 1, "a write"))?.startsWith("unavailable") === true);
 

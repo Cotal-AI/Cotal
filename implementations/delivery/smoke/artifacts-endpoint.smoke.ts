@@ -47,14 +47,14 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
+  ARTIFACTS_CAPABILITY, readArtifactsServeDeadline, withEndpointServeExecutorSession, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES,
   composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
   isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, readSvcRecordLeader, recordStatusKey,
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
-  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint,
+  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, remintDaemonEndpointServeWithDeadline, renewDaemonEndpoint,
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
@@ -66,7 +66,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 54;
+const EXPECTED_CELLS = 57;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -677,6 +677,39 @@ try {
   const closing = parted.close().then(() => "closed"), closedEarly = await within(closing, 1_000);
   last.finish();
   check("a close after such a loss waits for the call that still runs", closedEarly === "still waiting" && await closing === "closed" && !(await last.reply).ok, { closedEarly });
+
+  // ---- the host sets an end while a credential without one is taken over ----
+  const endpointId = { endpoint: ARTIFACTS_ENDPOINT, instanceId: instanceId! };
+  const host = { auth, servers, space, store, serveIdentity: await loadOrCreateDaemonEndpointServeIdentity(store, space, ARTIFACTS_ENDPOINT), instanceId: instanceId!, log: () => {} };
+  const endAt = async (serveUntil: number) => remintDaemonEndpointServeWithDeadline(host, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!(), { serveUntil,
+    expectedRevision: await withEndpointServeExecutorSession({ auth, servers, space, tls: false }, endpointId, async ({ authKv }) => (await readArtifactsServeDeadline(authKv)).revision) });
+  const nobody = await endAt(Math.floor(Date.now() / 1000) + 60).then(() => "moved", (e: Error) => e.message);
+  check("with no delivery service running the host is told so, and not to update", /did not say whether it can end signed artifact links: .*no deadline moved/.test(nobody) && !/needs a Cotal version/.test(nobody), nobody);
+  handle = await startDeliveryService({
+    context: { accountPublicKey: account.account.pub, lifecycleUid: "artifacts-ctx" },
+    space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  let between: (() => Promise<void>) | undefined, minted60 = "";
+  const turned = new DaemonEndpointBinder({ space, servers, tls: false, log: () => {}, endpoint: realEndpoint,
+    hold: async (at) => { const run = at === "bound" ? between : undefined; if (run) { between = undefined; await run(); } } });
+  between = async () => { minted60 = (await endAt(Math.floor(Date.now() / 1000) + 60)).creds; };
+  const overtaken = await adoptBy(turned), unserved = turned.serveState();
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND), minted60);
+  const underEnd = await adoptBy(turned);
+  check("an end the host sets while a credential without one is taken over refuses that credential (control: the one minted under the end binds)",
+    /exceeds the stored deadline/.test(overtaken) && !unserved.bound && underEnd === "bound" && turned.serveState().bound, { overtaken, unserved, underEnd });
+
+  // ---- the registration loses its mark, as a write of an older version would leave it ----
+  const markGate = async (deadlinePolicy: true | undefined) => {
+    const at = (await authKv.get(gateKey))!;
+    await authKv.update(gateKey, new TextEncoder().encode(JSON.stringify({ ...at.json<Record<string, unknown>>(), deadlinePolicy })), at.revision);
+  };
+  await markGate(undefined);
+  const unmarked = await adoptBy(turned);
+  await markGate(true);
+  check("a registration without its mark is refused in words of its own (control: with the mark the same credential binds)",
+    /this registration is not marked for it/.test(unmarked) && !/exceeds/.test(unmarked) && await adoptBy(turned) === "bound", unmarked);
+  await turned.close();
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

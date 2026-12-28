@@ -89,7 +89,7 @@ export class App implements Context {
     this.fixes = new Fixes(this, this.service);
     this.spaces = new Spaces(this, this.service, this.approvals, this.fixes);
     this.accounts = new Accounts(this, this.service, this.spaces, this.approvals, this.fixes);
-    this.apps = new Apps(this);
+    this.apps = new Apps(this, this.service);
     this.agents = new Agents(this, this.service);
     this.presence = new Presence(this);
     this.fullAccess = new FullAccess(this);
@@ -113,7 +113,7 @@ export class App implements Context {
     // restarts, and that a space is being turned on, while it is.
     let busy = "";
     this.operations.subscribe(() => {
-      const now = [...Object.values(this.operations.get().all).filter(({ key }) => key.startsWith("space:")).map(({ key, state, turns }) => `${key} ${state} ${turns}`), this.service.turns(), this.service.changes()].join();
+      const now = [...Object.values(this.operations.get().all).filter(({ key }) => key.startsWith("space:")).map(({ key, state, turns, retriesApps }) => `${key} ${state} ${turns} ${retriesApps}`), this.service.turns(), this.service.changes()].join();
       if (now !== busy) { busy = now; draw(); }
     });
     this.apps.subscribe(() => this.lookIntoTrouble());

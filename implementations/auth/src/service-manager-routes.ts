@@ -1,4 +1,4 @@
-import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, lifecycleBlockedFrom, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import { type IncomingMessage, type ServerResponse } from "node:http";
 import { AttestedWriteRefusal, NARROWER_KEYS, PROPOSED_KEYS, nothingWritten, type Narrower } from "./managed-attested-write.js";
 import { validateRetainedManagedAgent } from "./continuity.js";
@@ -504,9 +504,11 @@ export async function handleManagerServiceAuthority(req: IncomingMessage, res: S
     }
     const expired = kind === "manager-retained-agent-validation" &&
       e instanceof EpEnvelopeError && e.code === "expired" && e.outcome === "not-executed";
+    const conflict = e instanceof EpEnvelopeError && e.code === "conflict";
     // A conflict, such as a name another lifecycle holds or a stale serve epoch, answers 409.
-    return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, e instanceof EpEnvelopeError && e.code === "conflict" ? 409 : 403,
+    return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, conflict ? 409 : 403,
       { error: reason, ...(expired ? { code: "expired", outcome: "not-executed" } : {}),
+        ...(conflict && lifecycleBlockedFrom(e)?.blockedOp === "retirement" ? { code: "AGENT_LIFECYCLE_RETIRING" } : {}),
         ...(e instanceof ManagerAuthorityDenied ? { refusal: e.refusal } : {}) });
   }
 }

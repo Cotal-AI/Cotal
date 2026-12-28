@@ -21,7 +21,7 @@ someone else started. For a summary of finished work, a short report is enough.
    - what is not saved yet, and where it is
    - actions with an effect outside, such as something sent, paid or published: done, waiting or unknown
    - the next step, and anything that blocks it
-   - every question without an answer: who was asked, when, and when to ask again
+   - every question without an answer: who was asked, the time of each request, and when to look again
 4. **Leave out private conversations.** Link to the evidence instead of copying it.
 5. **Wait until the new owner confirms.** Until then the work is still yours.
 
