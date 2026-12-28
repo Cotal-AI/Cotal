@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { reportedCondition, type CommandEntry, type CommandTarget, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
 import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
-import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
+import { ClaudeControlRefused, ClaudeFrameTooLarge, STRUCTURED_FRAME_BYTES, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import { usageOutput } from "./usage-output.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
@@ -11,7 +11,10 @@ import { structuredSkills } from "./structured-skills.js";
 const ACK_MS = 8_000;
 const TERMINAL_MS = 8_000;
 const COMPACT_MS = 90_000;
+/** What the messages of one turn may add up to. A larger message gets a turn of its own. */
 const INBOX_MAX_CHARS = 16_000;
+/** The largest message handed over, as JSON. It leaves room in the frame for the text of a run turn. */
+const MESSAGE_MAX_BYTES = STRUCTURED_FRAME_BYTES / 2;
 const MAX_CHECKPOINT_INPUTS = 256;
 type Frame = Record<string, unknown>;
 type Compact = { manual: boolean; finish(output: string | undefined): void };
@@ -352,7 +355,10 @@ export class StructuredSeat implements CommandDispatcher {
       const fitting: InboxItem[] = [];
       for (const item of pending) {
         const text = formatInjection([...fitting, item]);
-        if (text && text.length <= INBOX_MAX_CHARS) fitting.push(item);
+        if (!text) continue;
+        // It waits for the next turn, and so does everything behind it.
+        if (fitting.length && text.length > INBOX_MAX_CHARS) break;
+        if (Buffer.byteLength(JSON.stringify(text)) <= MESSAGE_MAX_BYTES) fitting.push(item);
       }
       return fitting;
     });
