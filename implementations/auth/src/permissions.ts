@@ -103,6 +103,12 @@ export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "literalSubscribe" |
   grantOccurrence?: ParentAdmissionEvidence;
 };
 
+function assertCurrentCapabilities(acl: ResolvedAcl, caps: string[]): void {
+  const current = new Set(acl.scope);
+  for (const s of caps) if (!current.has(s))
+    throw new Error(`callout permissions: bearer capability "${s}" is no longer in the actor's CURRENT grant - re-exchange for a fresh bearer`);
+}
+
 /** One side of a saved session's transfer (SPEC 13.22) runs no agent, so it gets its side's rows and never an agent's.
  *  The row says that it is one, and the name alone does not. */
 function transferPermissions(t: ValidatedUserToken, acl: ResolvedAcl, transfer: NonNullable<ResolvedAcl["sessionTransfer"]>, principal: MintPrincipal): Record<string, unknown> {
@@ -204,9 +210,7 @@ export function calloutPermissions(
     const acl = answer;
     if (acl.lifecycleUid !== t.act.lifecycleUid)
       throw new Error("callout permissions: the current row's lifecycle is not the bearer's - the alias was re-granted during connect; re-exchange for a fresh bearer");
-    const current = new Set(acl.scope);
-    for (const s of caps) if (!current.has(s))
-      throw new Error(`callout permissions: bearer capability "${s}" is no longer in the actor's CURRENT grant - re-exchange for a fresh bearer`);
+    assertCurrentCapabilities(acl, caps);
     assertViewServesScope(t.act.view, acl.scope, caps);
     if (acl.sessionTransfer !== undefined) return transferPermissions(t, acl, acl.sessionTransfer, principal);
     if (t.act.view !== undefined) {
