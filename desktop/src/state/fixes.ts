@@ -182,7 +182,7 @@ export class Fixes extends Store<FixesState> {
     } catch (error) {
       if (signal.aborted || codeOf(error) !== "PLAN_CHANGED") throw error;
       if (folderDigest)
-        this.app.tell(`The folder or its permissions changed, ${windowsFolder ? "the folder is in use, " : ""}or this question is more than 10 minutes old. Check again. Nothing was changed.`, true);
+        this.app.tell("Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed.", true);
       more = true;
     } finally {
       await this.service.read();

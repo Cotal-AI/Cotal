@@ -6,7 +6,7 @@ import { dirname, join, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { parseDesktopRequest } from "../daemon/desktop.js";
@@ -510,6 +510,15 @@ await cell("Windows Repair with --daemon-home checks the Cotal home", () => {
     const ran = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(`${printed[0]}\nif (-not $?) { exit 1 }`, "utf16le").toString("base64")], { env, encoding: "utf8", windowsHide: true, timeout: 30_000 });
     assert.equal(ran.status, 0, ran.stderr);
     assert.ok(!JSON.parse(repair("--json").stdout).result.steps.some((step: RepairStep) => step.step === "cotal-home"), "and it repairs that folder");
+    // Nothing repairs a junction, so what to do belongs to the sentence and isn't offered as a command.
+    const real = join(root, "real");
+    renameSync(home, real);
+    symlinkSync(real, home, "junction");
+    const linked = JSON.parse(repair("--json").stdout).result.steps.find((step: RepairStep) => step.step === "cotal-home");
+    assert.equal(linked?.found, `Cotal's folder needs repair: the Cotal home ${home} is a link, junction or other reparse point; nothing was written. Choose a real Cotal folder that you own, then try again.`);
+    const told = repair().stdout.split(/\r?\n/).map(line => line.trim());
+    assert.match(told.join(" "), /Choose a real Cotal folder that you own, then try again\./);
+    assert.ok(!told.includes("Choose a real Cotal folder that you own, then try again."), "and it doesn't stand on a line of its own");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
