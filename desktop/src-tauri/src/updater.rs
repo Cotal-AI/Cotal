@@ -60,6 +60,7 @@ pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<U
     let before = snapshot(&version).await?;
     if !explicit { return Ok(before); }
     // An unread policy sends nothing; the view carries it, and the window says it couldn't confirm the switch.
+    if matches!(before.install_pause, Some("paused" | "running")) { return Ok(before); }
     let Some(mode) = apply_request(before.phase, policy()) else { return Ok(before) };
     let result = request(mode).await;
     let after = snapshot(&version).await?;
@@ -67,9 +68,7 @@ pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<U
     Ok(after)
 }
 
-/// The one way out of paused Linux installs: ask the system updater for the administrator install, which always asks for an
-/// administrator. It takes nothing from the window, so no other mode can be named through it, and it starts nothing unless the
-/// updater's own view, read first, says installs are paused.
+/// Request the administrator install for a pause, an unreadable result, or an unconfirmed run with an unknown pause answer.
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn app_update_resolve(app: tauri::AppHandle) -> Result<UpdateView, String> {
