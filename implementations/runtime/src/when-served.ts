@@ -39,6 +39,12 @@ function unable(answer: ResolvedService | EpAttributedReply): boolean {
   return "reply" in answer && !answer.reply.ok && ["internal", "unavailable"].includes(answer.reply.error.code);
 }
 
+/** Whether a failed request certainly had no effect: nobody received it, or the refusal says so. A refusal without an
+ *  outcome leaves it open (SPEC 13.3). */
+function notExecuted(answer: ResolvedService | EpAttributedReply | undefined, err: unknown): boolean {
+  return answer === undefined ? unserved(err) : "reply" in answer && answer.reply.error?.outcome === "not-executed";
+}
+
 /**
  * Make `call`, and make it again while nobody serves it, or when the broker went away under it. `call` has to be a
  * read, or a submission that sends the same content under the same goal id each time: a Manager that had accepted
@@ -54,6 +60,8 @@ function unable(answer: ResolvedService | EpAttributedReply): boolean {
 export async function whenServed<T extends ResolvedService | EpAttributedReply>(call: (limitMs?: number) => Promise<T>, step: ServedStep): Promise<T> {
   const { nc, signal, until } = step;
   let returnBy = Date.now() + RETURN_MS;
+  /** Whether a request of the step was found on record. */
+  let landed = false;
   /** What is left until the step's own deadline. */
   const rest = () => until === undefined ? Infinity : until - step.now();
   const stopIfCancelled = () => { if (signal?.cancelled) throw new Cancelled(signal.reason ?? "cancelled"); };
@@ -68,7 +76,7 @@ export async function whenServed<T extends ResolvedService | EpAttributedReply>(
       error = err;
     }
     /** Whether it is known that no request of the step was carried out. */
-    let none = answer !== undefined || unserved(error);
+    let none = !landed && notExecuted(answer, error);
     const due = () => { if (none) stopIfCancelled(); return new StepDue(); };
     const nobody = unserved(error) && (step.host === undefined || step.host === step.own);
     if (answer === undefined && !nobody && !brokerLost(error)) throw error;
@@ -76,14 +84,16 @@ export async function whenServed<T extends ResolvedService | EpAttributedReply>(
     // Nobody had the request and there is no time for another one, so the reason does not matter.
     if (nobody && late) throw due();
     const outage = await outlasted(nc, () => rest() <= 0 || nobody && signal?.cancelled === true);
-    if (nobody) stopIfCancelled();
+    if (nobody && none) stopIfCancelled();
     if (outage) returnBy = Date.now() + RETURN_MS;
     else if (answer !== undefined) return answer;
     else if (!nobody || Date.now() >= returnBy) throw late ? due() : error;
     // The request is to be made again. Past the deadline the broker may still be away, so nothing is read there.
     if (rest() > 0) {
-      if (answer === undefined && await step.accepted() !== undefined) throw error;
-      none = true;
+      landed = await step.accepted() !== undefined;
+      none = !landed;
+      // A Manager that refused a request on record is asked again, unless the step is cancelled: then its caller withdraws it.
+      if (landed && (answer === undefined || signal?.cancelled)) throw error ?? new Error("the step is cancelled and its request is on record");
       stopIfCancelled();
     }
     // A repeat needs a second of its own. With less the step waits for its deadline.

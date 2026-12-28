@@ -623,6 +623,7 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
   const lost = (command: string, outcome: "not-executed" | "unknown") =>
     new EpEnvelopeError(outcome === "unknown" ? "deadline-exceeded" : "unavailable", "no reply", [{ kind: EP_UNANSWERED, endpoint: EP, command, rail: "versioned" }] as never, outcome);
   const refusal = { reply: { ok: false, error: { code: "internal", message: "timeout" } } } as never;
+  const unrun = { reply: { ok: false, error: { code: "unavailable", message: "not reconciled yet", outcome: "not-executed" } } } as never;
   const step = async (fail: () => never | Promise<never>, how: { stays?: number; holds?: boolean; until?: number; cancelAt?: number; accepted?: unknown; host?: string }) => {
     const { link, nc } = linked(), started = Date.now(), signal = { cancelled: false, reason: "the race was lost", onCancel: () => {} };
     if (how.cancelAt !== undefined) setTimeout(() => { signal.cancelled = true; }, how.cancelAt);
@@ -639,7 +640,8 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     return { out, calls, lastCall, ms: Date.now() - started };
   };
   const nobody = lost("turn", "not-executed"), silent2 = lost("turn", "unknown");
-  const [cancelled, unsure, unsureDue, dueAway, dueRefused, refusedHeld, refusedAway, unreachable, lastWait, refusedThen, placedThen, unknownThen] = await Promise.all([
+  let asked = 0;
+  const [cancelled, unsure, unsureDue, dueAway, dueRefused, refusedHeld, refusedAway, unreachable, lastWait, refusedThen, placedThen, unknownThen, openThen, openLast, openBack, openOn, openLeft] = await Promise.all([
     step(() => { throw nobody; }, { stays: 6_000, cancelAt: 1_500 }),
     step(() => { throw silent2; }, { stays: 6_000, cancelAt: 1_500, accepted: {} }),
     step(() => { throw silent2; }, { stays: 5_500, cancelAt: 1_500, until: 6_900, accepted: {} }),
@@ -649,9 +651,14 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     step(() => refusal, { stays: 6_000, until: -1 }),
     step(() => { throw nobody; }, { holds: true, until: 800, host: "another" }),
     step(() => { throw nobody; }, { until: 1_800, cancelAt: 1_300 }),
-    step(() => refusal, { stays: 6_000, until: 3_000, cancelAt: 1_500 }),
+    step(() => unrun, { stays: 6_000, until: 3_000, cancelAt: 1_500 }),
     step(async () => { await new Promise((r) => setTimeout(r, 700)); throw nobody; }, { holds: true, until: 500, cancelAt: 200, host: "another" }),
     step(() => { throw silent2; }, { stays: 6_000, until: 3_000, cancelAt: 1_500 }),
+    step(() => refusal, { stays: 6_000, until: 3_000, cancelAt: 1_500 }),
+    step(() => refusal, { until: 1_800, cancelAt: 1_300, accepted: {} }),
+    step(() => refusal, { cancelAt: 500, accepted: {} }),
+    step(() => refusal, { until: 4_000, accepted: {} }),
+    step(() => { if (asked++ > 0) throw nobody; return refusal; }, { cancelAt: 1_500, accepted: {} }),
   ]);
   c("a step that nobody received ends as cancelled while the broker is still away", cancelled.out instanceof Cancelled && cancelled.calls === 1 && cancelled.ms < 4_000, cancelled);
   c("one that may have been received is given back when the broker answers, so that its caller can withdraw it", unsure.out === silent2 && unsure.calls === 1 && unsure.ms >= 6_000, unsure);
@@ -662,9 +669,14 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
   c("one that came while the broker went away is the outage's, also past the deadline", refusedAway.out instanceof StepDue && refusedAway.calls === 1, refusedAway);
   c("a placed host that nobody reaches in the last second before the deadline is reported as unreached", unreachable.out === nobody && unreachable.calls === 1, unreachable);
   c("a step that is cancelled while it waits out its last second ends as cancelled", lastWait.out instanceof Cancelled && lastWait.calls === 1, lastWait);
-  c("so does one that a Manager refused in an outage, when the deadline comes first", refusedThen.out instanceof Cancelled && refusedThen.calls === 1, refusedThen);
+  c("so does one that a Manager refused without running it, when the deadline comes first", refusedThen.out instanceof Cancelled && refusedThen.calls === 1, refusedThen);
   c("and one that a silent placed host never received", placedThen.out instanceof Cancelled && placedThen.calls === 1, placedThen);
   c("one that may have been received ends by its deadline, so that its caller can withdraw it", unknownThen.out instanceof StepDue && unknownThen.calls === 1, unknownThen);
+  c("so does one whose refusal does not say whether it ran", openThen.out instanceof StepDue && openThen.calls === 1, openThen);
+  c("and one whose refused request is on record, when it is cancelled in its last second", openLast.out instanceof StepDue && openLast.calls === 1, openLast);
+  c("with time left, a cancelled step whose refused request is on record is given back to its caller", openBack.out instanceof Error && !(openBack.out instanceof Cancelled) && !(openBack.out instanceof StepDue) && openBack.calls === 1, openBack);
+  c("so is one whose Manager then stops serving", openLeft.out === nobody && openLeft.calls === 2, openLeft);
+  c("one that is not cancelled asks its Manager again", openOn.out instanceof StepDue && openOn.calls > 1, openOn);
 
   // A wait pulls once for each look at its cancel and its deadline.
   {
@@ -959,7 +971,7 @@ done();
 // from this file produced exactly that, a passing run one cell lighter. An assertion silently
 // stops being paid for the moment nobody counts it, which is the same way a displaced mutation
 // anchor stops grading without anything going red.
-const EXPECTED_CELLS = 90;
+const EXPECTED_CELLS = 95;
 const ran = ok + fail;
 if (ran !== EXPECTED_CELLS) {
   console.error(
