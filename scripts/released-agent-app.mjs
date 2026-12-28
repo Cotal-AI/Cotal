@@ -1,6 +1,6 @@
 import { spawn, execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, homedir, tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -74,6 +74,26 @@ function launchDiagnostic(launch, row, read) {
   if (!row) return read ? "spawn was accepted; ps did not list the agent" : "spawn was accepted; ps did not answer";
   const reason = row.condition?.message ?? row.joinHealth?.reason ?? row.stopped?.reason ?? row.startupNotice ?? row.startupDiagnostics?.commandReaderReason;
   return `spawn was accepted; last ps status=${diagnostic(row.status) ?? "unread"}; reason=${diagnostic(reason) ?? "not reported"}`;
+}
+
+function reportJcodeStart(work) {
+  const key = createHash("sha256").update(`${space}\0${name}`).digest("hex").slice(0, 12);
+  const dir = join(work, ".cotal", "jcode", `${space}-${name}-${key}`, "logs");
+  let fd;
+  try {
+    const log = readdirSync(dir, { withFileTypes: true }).filter(file => file.isFile() && /^connector-[\dTZ-]+\.log$/.test(file.name)).map(file => file.name).sort().at(-1);
+    if (!log) throw new Error("missing");
+    fd = openSync(join(dir, log), "r");
+    const size = fstatSync(fd).size, tail = Buffer.alloc(Math.min(size, 16_384));
+    const read = readSync(fd, tail, 0, tail.length, size - tail.length);
+    const lines = tail.toString("utf8", 0, read).split(/\r?\n/).slice(size > tail.length ? 1 : 0);
+    const reasons = lines.filter(line => /^(?:\[cotal-jcode\] (?:fatal:|Error:)|(?:[A-Za-z]*Error|[A-Za-z]*Refusal):|Caused by:)/.test(line))
+      .filter(line => !/\b(?:argv|command line|authorization|cookie|headers|environment)\b|(?:^|\s)--[a-z][\w-]*/i.test(line))
+      .map(diagnostic).filter(Boolean).slice(-6);
+    for (const reason of new Set(reasons)) console.log(`info Jcode startup: ${reason}`);
+    if (!reasons.length) console.log("info Jcode startup: no printable reason in the connector log");
+  } catch { console.log("info Jcode startup: connector log unavailable"); }
+  finally { if (fd !== undefined) closeSync(fd); }
 }
 
 function refusalOf(command, answer) {
@@ -249,6 +269,7 @@ async function trial(record, external) {
       return current?.status === "running" ? current : undefined;
     }, 60_000);
     record(Boolean(row), row ? "" : launchDiagnostic(launch, lastRow, readPs));
+    if (!row && app === "jcode") reportJcodeStart(work);
     const first = row && await until(() => model.seen[0], 60_000);
     record(first?.persona === true, first ? "the first request lacked the agent-file marker" : "no agent model request answered");
     if (row) await roundTrip({ run, decode, model, markers, record });

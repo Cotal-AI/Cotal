@@ -70,8 +70,16 @@ export async function modelServer(protocol, markers, { app, model }) {
       const input = protocol === "responses" ? body.input : body.messages;
       const last = Array.isArray(input) ? input.filter(item => item.role === "user").at(-1) : input;
       // Replayed history on a tool continuation is not another delivery of the DM.
-      const continuation = Array.isArray(input) && (input.at(-1)?.role === "tool" || input.at(-1)?.type === "function_call_output" || input.at(-1)?.content?.some?.(item => item.type === "tool_result"));
-      const dm = !continuation && JSON.stringify(last ?? "").includes(markers.dm);
+      const afterUser = Array.isArray(input) && last ? input.slice(input.lastIndexOf(last) + 1) : [];
+      const toolResult = item => item.role === "tool" || item.type === "function_call_output" || item.content?.some?.(part => part.type === "tool_result");
+      const continuation = (Array.isArray(input) && input.at(-1) && toolResult(input.at(-1))) || app === "hermes" && afterUser.some(toolResult);
+      const hasMarker = JSON.stringify(last ?? "").includes(markers.dm);
+      const dm = !continuation && hasMarker;
+      if (app === "hermes" && hasMarker) {
+        const users = input.filter(item => item.role === "user").length;
+        const roles = afterUser.map(item => ["assistant", "tool", "system", "developer", "user"].includes(item.role) ? item.role : "other");
+        console.log(`info Hermes DM request at=${new Date().toISOString()} userMessages=${users} afterUser=${roles.join(",") || "none"} toolContinuation=${continuation ? "yes" : "no"} stream=${body.stream ? "yes" : "no"} tools=${body.tools?.length ?? 0}`);
+      }
       const offered = Array.isArray(body.tools) ? body.tools : [];
       if (app === "codex" && dm && !listed) {
         listed = true;
