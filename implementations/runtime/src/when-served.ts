@@ -83,8 +83,10 @@ export async function whenServed<T extends ResolvedService | EpAttributedReply>(
     const late = rest() <= 0;
     // Nobody had the request and there is no time for another one, so the reason does not matter.
     if (nobody && late) throw due();
-    const outage = await outlasted(nc, () => rest() <= 0 || nobody && signal?.cancelled === true);
-    if (nobody && none) stopIfCancelled();
+    // A cancelled step ends at once only where nothing of it ran. One on record has to be read, which needs the broker.
+    const unrun = nobody && none;
+    const outage = await outlasted(nc, () => rest() <= 0 || unrun && signal?.cancelled === true);
+    if (unrun) stopIfCancelled();
     if (outage) returnBy = Date.now() + RETURN_MS;
     else if (answer !== undefined) return answer;
     else if (!nobody || Date.now() >= returnBy) throw late ? due() : error;

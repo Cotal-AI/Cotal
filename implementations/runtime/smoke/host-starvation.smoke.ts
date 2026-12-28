@@ -624,24 +624,27 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     new EpEnvelopeError(outcome === "unknown" ? "deadline-exceeded" : "unavailable", "no reply", [{ kind: EP_UNANSWERED, endpoint: EP, command, rail: "versioned" }] as never, outcome);
   const refusal = { reply: { ok: false, error: { code: "internal", message: "timeout" } } } as never;
   const unrun = { reply: { ok: false, error: { code: "unavailable", message: "not reconciled yet", outcome: "not-executed" } } } as never;
-  const step = async (fail: () => never | Promise<never>, how: { stays?: number; holds?: boolean; until?: number; cancelAt?: number; accepted?: unknown; host?: string }) => {
+  const step = async (fail: () => never | Promise<never>, how: { stays?: number; leaves?: number; holds?: boolean; until?: number; cancelAt?: number; accepted?: unknown; host?: string }) => {
     const { link, nc } = linked(), started = Date.now(), signal = { cancelled: false, reason: "the race was lost", onCancel: () => {} };
     if (how.cancelAt !== undefined) setTimeout(() => { signal.cancelled = true; }, how.cancelAt);
     if (how.stays) setTimeout(() => back(link), how.stays);
-    let calls = 0, lastCall = 0;
+    let calls = 0, lastCall = 0, readAway = false;
     const out = await withDeadline(whenServed(async () => {
       calls += 1;
       lastCall = Date.now() - started;
-      if (how.stays) link.away = true;
+      // The broker goes away for `leaves` ms under the second request.
+      if (calls === 2 && how.leaves) { link.away = true; setTimeout(() => back(link), how.leaves); }
+      else if (how.stays) link.away = true;
       else if (!how.holds && calls === 1) back(link);
       return fail();
-    }, { nc, own: IID, ...(how.host === undefined ? {} : { host: how.host }), accepted: async () => how.accepted, signal, ...(how.until === undefined ? {} : { until: started + how.until }), now: () => Date.now() })
+    }, { nc, own: IID, ...(how.host === undefined ? {} : { host: how.host }), accepted: async () => { readAway ||= link.away; return how.accepted; }, signal, ...(how.until === undefined ? {} : { until: started + how.until }), now: () => Date.now() })
       .catch((e: unknown) => e), 20_000, "the step");
-    return { out, calls, lastCall, ms: Date.now() - started };
+    return { out, calls, lastCall, readAway, ms: Date.now() - started };
   };
   const nobody = lost("turn", "not-executed"), silent2 = lost("turn", "unknown");
-  let asked = 0;
-  const [cancelled, unsure, unsureDue, dueAway, dueRefused, refusedHeld, refusedAway, unreachable, lastWait, refusedThen, placedThen, unknownThen, openThen, openLast, openBack, openOn, openLeft] = await Promise.all([
+  /** A Manager that refuses the first request and then stops serving. */
+  const refusesThenLeaves = () => { let asked = 0; return () => { if (asked++ > 0) throw nobody; return refusal; }; };
+  const [cancelled, unsure, unsureDue, dueAway, dueRefused, refusedHeld, refusedAway, unreachable, lastWait, refusedThen, placedThen, unknownThen, openThen, openLast, openBack, openOn, openLeft, openAway, openAwayDue] = await Promise.all([
     step(() => { throw nobody; }, { stays: 6_000, cancelAt: 1_500 }),
     step(() => { throw silent2; }, { stays: 6_000, cancelAt: 1_500, accepted: {} }),
     step(() => { throw silent2; }, { stays: 5_500, cancelAt: 1_500, until: 6_900, accepted: {} }),
@@ -658,7 +661,9 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     step(() => refusal, { until: 1_800, cancelAt: 1_300, accepted: {} }),
     step(() => refusal, { cancelAt: 500, accepted: {} }),
     step(() => refusal, { until: 4_000, accepted: {} }),
-    step(() => { if (asked++ > 0) throw nobody; return refusal; }, { cancelAt: 1_500, accepted: {} }),
+    step(refusesThenLeaves(), { cancelAt: 1_500, accepted: {} }),
+    step(refusesThenLeaves(), { leaves: 4_000, cancelAt: 1_500, accepted: {} }),
+    step(refusesThenLeaves(), { leaves: 6_000, cancelAt: 1_500, until: 3_500, accepted: {} }),
   ]);
   c("a step that nobody received ends as cancelled while the broker is still away", cancelled.out instanceof Cancelled && cancelled.calls === 1 && cancelled.ms < 4_000, cancelled);
   c("one that may have been received is given back when the broker answers, so that its caller can withdraw it", unsure.out === silent2 && unsure.calls === 1 && unsure.ms >= 6_000, unsure);
@@ -676,6 +681,8 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
   c("and one whose refused request is on record, when it is cancelled in its last second", openLast.out instanceof StepDue && openLast.calls === 1, openLast);
   c("with time left, a cancelled step whose refused request is on record is given back to its caller", openBack.out instanceof Error && !(openBack.out instanceof Cancelled) && !(openBack.out instanceof StepDue) && openBack.calls === 1, openBack);
   c("so is one whose Manager then stops serving", openLeft.out === nobody && openLeft.calls === 2, openLeft);
+  c("one whose broker goes away as well is given back when the broker answers, and not read before", openAway.out === nobody && openAway.calls === 2 && !openAway.readAway && openAway.ms >= 4_900, openAway);
+  c("or ends by its deadline, when that comes first", openAwayDue.out instanceof StepDue && openAwayDue.calls === 2 && !openAwayDue.readAway && openAwayDue.ms < 5_000, openAwayDue);
   c("one that is not cancelled asks its Manager again", openOn.out instanceof StepDue && openOn.calls > 1, openOn);
 
   // A wait pulls once for each look at its cancel and its deadline.
@@ -971,7 +978,7 @@ done();
 // from this file produced exactly that, a passing run one cell lighter. An assertion silently
 // stops being paid for the moment nobody counts it, which is the same way a displaced mutation
 // anchor stops grading without anything going red.
-const EXPECTED_CELLS = 95;
+const EXPECTED_CELLS = 97;
 const ran = ok + fail;
 if (ran !== EXPECTED_CELLS) {
   console.error(
