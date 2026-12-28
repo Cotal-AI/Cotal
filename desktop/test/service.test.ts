@@ -5,6 +5,31 @@ import { serviceRuns } from "../src/service-manage.ts";
 import { serviceTitle, unsureOf } from "../src/state/service.ts";
 import { agent, CLOUD, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
 
+test("Windows Restart shows the refusal and Check again does not repeat it", async context => {
+  for (const message of ["Cotal couldn't read the background service's status, so nothing was restarted.",
+    "The background service could not be restarted. Automatic start is still on."]) await context.test(message, async each => {
+    const it = await started(each, working(), it => {
+      it.commands.app_platform = () => "windows";
+      it.replies.about = { platform: "win32", version: VERSION };
+    });
+    it.status = refused("DEPENDENCY_UNAVAILABLE", { message: "Saved service status could not be read." });
+    assert.equal(await it.app.service.read(), false);
+    it.replies.restart = refused("OPERATION_UNKNOWN", { message, native: { code: "RESTART_FAILED" } });
+    it.app.ask("restart");
+    await settle();
+    it.app.answer();
+    await settle();
+    const operation = it.app.operations.of("service")!;
+    const { text, label } = failureOf(operation.error, operation.failure);
+    assert.deepEqual([text, label], [message, "Check again"]);
+    it.status = working();
+    it.app.operations.again("service");
+    await settle();
+    assert.deepEqual([it.state("service"), it.app.window.get().ask, it.sent("restart").length, it.sent("stop"), it.sent("start")],
+      [undefined, undefined, 1, [], []]);
+  });
+});
+
 test("what the window knows about the service follows from how it answers", async context => {
   const cases: [string, Refused, string, boolean][] = [
     ["nothing was ever set up", nothingSetUp(), "not-set-up", false],
