@@ -1216,8 +1216,8 @@ export class SeatStart {
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         buildingLaunch = true;
         spec = await buildManagedLaunch(connector, launchOpts);
-        this.finishBuiltLaunch(name, spec, launchOpts, hostFields, opts);
         buildingLaunch = false;
+        this.finishBuiltLaunch(name, spec, launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
       }

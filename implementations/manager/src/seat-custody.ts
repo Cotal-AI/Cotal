@@ -137,6 +137,11 @@ export class SeatCustody {
 
   /** Clear just the reservation from a wake proved not to have started a process. */
   async clearRefusedWakeCustody(a: { name: string; id: string; lifecycleUid: string }, reserved: RuntimeReference): Promise<void> {
+    return this.restoreRefusedCustody(a, reserved);
+  }
+
+  /** Restore the predecessor only if the active slot still holds this unlaunched reservation. */
+  async restoreRefusedCustody(a: { name: string; id: string; lifecycleUid: string }, reserved: RuntimeReference, previous?: RuntimeReference): Promise<void> {
     if (!this.deps.staticAuth()) return;
     const pin = { owner: DEV_OWNER, actor: a.id, lifecycleUid: a.lifecycleUid, alias: a.name };
     const clear = async (t: LifecycleStateTransport) => {
@@ -144,7 +149,7 @@ export class SeatCustody {
       const ref = slot?.row.runtime;
       if (!slot || slot.row.lifecycleUid !== a.lifecycleUid || ref?.kind !== reserved.kind || ref.id !== reserved.id) return;
       if (slot.row.phase !== "active") throw new Error(`the static slot for ${a.name} is ${slot.row.phase}`);
-      await casStaticSlot(t, { ...slot.row, runtime: undefined }, slot.revision);
+      await casStaticSlot(t, { ...slot.row, runtime: previous }, slot.revision);
     };
     try {
       await this.deps.withLifecycleExecutor(pin, clear);
