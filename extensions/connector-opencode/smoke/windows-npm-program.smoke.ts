@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { skipSuite } from "@cotal-ai/smoke-kit";
+import { opencodeSetupProvider } from "../src/setup.js";
+import { buildLaunch } from "../src/extension.js";
+
+if (process.platform !== "win32") skipSuite("OpenCode npm command shims are a Windows launch path");
+
+const root = mkdtempSync(join(homedir(), "oc-npm-"));
+try {
+  const bin = join(root, "node_modules", "opencode-ai", "bin");
+  mkdirSync(bin, { recursive: true });
+  const exe = join(bin, "opencode.exe"), shim = join(root, "opencode.cmd");
+  copyFileSync(process.execPath, exe);
+  writeFileSync(shim, '@echo off\r\n"%~dp0\\node_modules\\opencode-ai\\bin\\opencode.exe" %*\r\n');
+  process.env.COTAL_HOME = join(root, "cotal");
+  process.env.OPENCODE_CONFIG_DIR = join(root, "config");
+  delete process.env.COTAL_OPENCODE_BIN;
+  const launch = buildLaunch({ name: "npm-shim", space: "trial", servers: "nats://127.0.0.1:1", workspaceRoot: root, events: false, resolvedBinaries: { opencode: shim } });
+  const pinned = launch.env?.COTAL_OPENCODE_RESOLVED_BIN;
+  assert.ok(pinned);
+  assert.equal(pinned?.toLowerCase(), exe.toLowerCase(), "the launch specification pins the executable behind the discovered npm shim");
+  for (const artifact of launch.artifacts ?? []) rmSync(artifact, { recursive: true, force: true });
+  process.env.COTAL_OPENCODE_RESOLVED_BIN = pinned;
+  const { BIN } = await import("../src/launch.js");
+  assert.equal(BIN.toLowerCase(), exe.toLowerCase(), "the launched server uses the executable behind the discovered npm shim");
+  assert.throws(() => opencodeSetupProvider.connector!.run({ cotal: [process.execPath], resolvedBinaries: { opencode: shim } }),
+    /unsupported OpenCode version/, "the setup version probe ran the program behind the shim");
+  console.log("ok OpenCode uses the native executable behind the npm shim for launch and setup");
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}

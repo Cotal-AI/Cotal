@@ -15,7 +15,7 @@ import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type La
 import { approvedForkLaunch } from "./approved-fork2.js";
 import { captureOpenCodeResume, captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
 import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
-import { skillsEnv, aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
+import { skillsEnv, aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS, npmProgram } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
 import { runCatalogCommand } from "./catalog-command.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
@@ -102,7 +102,7 @@ async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCat
   const env = seatProviderEnv(opts.envAllow, opts.resolvedPath);
   // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. A later
   // PATH change cannot pick a different file.
-  const bin = process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode";
+  const bin = npmProgram(process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode", env);
   // Detect the line first (same rule launch.ts uses), on that file, before running any 2.x-incompatible
   // subcommand: `opencode models --pure --verbose` exits 1 on 2.x with the help text rather than a
   // real catalog.
@@ -193,7 +193,10 @@ export const opencodeConnector: Connector = {
   supportsTurnRelay: true,
   listModels: listOpenCodeModels,
   // Seats of both lines run both, and both lines list them before launch (command-catalog.ts).
-  commands: { targets: ["command", "skill"], list: (o) => openCodeCommandCatalog(o, seatProviderEnv(o.envAllow, o.resolvedPath)) },
+  commands: { targets: ["command", "skill"], list: (o) => {
+    const env = seatProviderEnv(o.envAllow, o.resolvedPath);
+    return openCodeCommandCatalog(o, env, npmProgram(process.env.COTAL_OPENCODE_BIN?.trim() || o.resolvedBinaries?.opencode || "opencode", env));
+  } },
   // DECLARING THIS IS WHAT MAKES `--events` REACHABLE. Both the CLI and the manager refuse an armed
   // launch whose connector does not implement it, before anything is provisioned, rather than mint a
   // grant nothing will ever publish to. A connector that emits and does not say so here is refused
@@ -356,14 +359,16 @@ export function buildLaunch(opts: LaunchOpts): LaunchSpec {
     // child has exited.
     const artifacts: string[] = [];
     const env: Record<string, string> = {
-      ...seatProviderEnv(opts.envAllow),
+      ...seatProviderEnv(opts.envAllow, opts.resolvedPath),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts), ...skillsEnv(opts.skills),
     };
-    // Preserve an operator's machine-wide COTAL_OPENCODE_BIN pin from launchEnv. The manager's
-    // boot-resolved executable is a fallback, not permission to overwrite that explicit choice.
-    if (opts.resolvedBinaries?.opencode) env.COTAL_OPENCODE_RESOLVED_BIN = opts.resolvedBinaries.opencode;
+    const pinned = process.env.COTAL_OPENCODE_BIN?.trim();
+    if (pinned) env.COTAL_OPENCODE_BIN = npmProgram(pinned, env);
+    else if (opts.resolvedBinaries?.opencode || process.platform === "win32") {
+      env.COTAL_OPENCODE_RESOLVED_BIN = npmProgram(opts.resolvedBinaries?.opencode || "opencode", env);
+    }
     // The AG-UI event plane. Supporting connectors arm by default; `events: false` is the explicit
     // opt-out. `COTAL_EVENTS` arms the emitter, and arming is not authorization: a
     // publish grant on a channel is not a request to publish to it, so an agent file that can write
