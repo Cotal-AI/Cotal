@@ -481,9 +481,11 @@ await cell("the finding about the Cotal home changes no digest, also in one acco
 await cell("Windows Repair with --daemon-home checks the Cotal home", () => {
   if (process.platform !== "win32") return;
   const root = mkdtempSync(join(tmpdir(), "repair-cotal-home-"));
-  const home = join(root, "home"), daemon = join(root, "daemon");
+  // Its name holds punctuation that plain output spells in another way.
+  const home = join(root, "home — one … two"), daemon = join(root, "daemon");
   const entry = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: home,
+  // Windows PowerShell can't load its own modules from another PowerShell's folders.
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toLowerCase() !== "psmodulepath")), COTAL_HOME: home,
     XDG_CONFIG_HOME: join(root, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
   try {
     for (const dir of [root, home, daemon]) { mkdirSync(dir, { recursive: true }); hardenPrivate(dir, "dir"); }
@@ -502,6 +504,12 @@ await cell("Windows Repair with --daemon-home checks the Cotal home", () => {
       assert.doesNotMatch(json.stderr, /needs repair/, `${command} --json keeps the warning in its answer`);
       assert.match(said.stderr, /needs repair/, `${command} says it to a person`);
     }
+    const repair = (...args: string[]) => spawnSync(process.execPath, [entry, "daemon", "repair", "--daemon-home", daemon, ...args], { env, cwd: root, encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    const command = finding.found.split("\n")[1], printed = repair().stdout.split(/\r?\n/).map(line => line.trim()).filter(line => line.includes("SetSecurityDescriptorSddlForm"));
+    assert.deepEqual(printed, [command], "the command stands on one line of its own, letter for letter");
+    const ran = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(`${printed[0]}\nif (-not $?) { exit 1 }`, "utf16le").toString("base64")], { env, encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.ok(!JSON.parse(repair("--json").stdout).result.steps.some((step: RepairStep) => step.step === "cotal-home"), "and it repairs that folder");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

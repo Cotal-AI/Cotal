@@ -1032,7 +1032,11 @@ async function desktopRepair(req: Extract<DesktopRequest, { op: "repair-plan" | 
   const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
   if (req.op === "repair-plan") {
     const plan = await planRepair(repair);
-    const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
+    // A lock or a review that can't be opened costs only this question. The rest of the plan still comes.
+    const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal).catch((error: unknown) => {
+      if (signal.aborted) throw error;
+      return undefined;
+    }) : undefined;
     if (!folder || !("digest" in folder)) return plan;
     const steps = process.platform === "win32" ? plan.steps.filter(step => step.step !== "cotal-home") : plan.steps;
     return { ...plan, steps: [...steps, { ...folder.steps[0], digest: folder.digest }] };

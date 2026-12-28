@@ -657,7 +657,7 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
       const earlier = queue.drop(row.slug);
       const failed = (error: unknown) => {
         const safe = isCommandFailure(error) && error.native?.code === "HOME_WRITE_PROTECTION"
-          ? "Cotal couldn't save the space list. Run cotal status for the folder and repair command."
+          ? "Cotal couldn't save the space list. Run cotal status to see what to do."
           : error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
         const previous = refusals.get(row.slug);
         refusals.set(row.slug, safe); holds.set(row.slug, signature);

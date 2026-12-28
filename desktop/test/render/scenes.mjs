@@ -31,7 +31,7 @@ const LINK_REFUSED = "Codex agents can't run on this computer yet. Windows doesn
 const installed = [apps[0], ...none.slice(1)];
 
 const working = { status: { state: "ready", pid: 4242, startedAt: "2026-12-25T08:00:00.000Z", account: account([connected]), managers: [host("acme")], agents, agentTerminal: true }, spaces: catalog, apps };
-const folderFound = "People in the group staff can change files in /home/ada/.config. That isn't a Cotal folder.";
+const folderFound = "/home/ada/.config gives people in the group staff write access. That isn't a Cotal folder.";
 const folderBesideService = { ...working, platform: "linux", replies: { "repair-plan": { digest: "a".repeat(64), steps: [
   { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is stopped." },
   { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: folderFound, change: `${folderFound} Remove their write access?` },
@@ -84,7 +84,7 @@ const showsHomeWriter = async page => {
 };
 const windowsFolderRepair = { ...working, platform: "win32", replies: { "repair-plan": { digest: "a".repeat(64), steps: [
   { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: "The Cotal folder C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users write.",
-    change: "The Cotal folder C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users write. Afterwards only this account, Windows itself and administrators will have access to this folder and what inherits its permissions. Other accounts lose read and write access there. Cotal does not check what is already in the folder. Fix the folder's permissions?" },
+    change: "The Cotal folder C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users write. Afterwards only this account, Windows itself and administrators will have access to this folder and what inherits its permissions. Other accounts lose read and write access there, except where a file has its own entry. Cotal does not check what is already in the folder. Fix the folder's permissions?" },
 ] } } };
 
 export const scenes = [

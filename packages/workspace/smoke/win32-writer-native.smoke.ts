@@ -85,23 +85,27 @@ try {
     assert.throws(() => call(root, true, true, true), /at most/);
     check("the security read takes only the switches it knows", true);
   }
+  const elevated = (): boolean => powershell("([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)").trim() === "True";
   function checkRepairOwners(): void {
-    const elevated = powershell("([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)").trim() === "True";
-    if (!elevated) { console.log("SKIP setting Administrators and SYSTEM owners requires elevation"); return; }
+    if (!elevated()) { console.log("SKIP setting Administrators and SYSTEM owners requires elevation"); return; }
     const shells = ["powershell.exe"];
     try { powershell("$PSVersionTable.PSVersion.Major", "pwsh.exe"); shells.push("pwsh.exe"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    for (const executable of shells) for (const owner of ["S-1-5-32-544", "S-1-5-19"]) {
+    for (const executable of shells) for (const owner of ["S-1-5-32-544", "S-1-5-19", "S-1-5-18"]) {
       const home = join(root, `home owned by ${owner} for ${executable}`);
       mkdirSync(home);
       hardenPrivate(home, "dir");
       icacls(home, "/grant:r", `*${self}:(OI)(CI)(M)`, `${USERS}:(M)`);
+      // A folder that only the system may change: administrators have no entry in its list.
+      const system = owner === "S-1-5-18";
       icacls(home, "/setowner", `*${owner}`);
+      if (system) icacls(home, "/remove:g", "*S-1-5-32-544");
       assert.equal(binding.securityInfo(home).owner, owner);
+      if (system) checkChangePermissions(home, false);
       process.env.COTAL_HOME = home;
       const group = () => powershell(`[System.IO.DirectoryInfo]::new('${home.replaceAll("'", "''")}').GetAccessControl('Group').GetGroup([Security.Principal.SecurityIdentifier]).Value`).trim();
       const before = group();
-      const remedy = owner === "S-1-5-32-544" ? cotalHomeRemedy() : cotalHomeRemedy(/owned by another account.*An administrator/);
+      const remedy = owner === "S-1-5-32-544" ? cotalHomeRemedy() : cotalHomeRemedy(system ? /lets Users .*An administrator/ : /owned by another account.*An administrator/);
       runRemedy(remedy, executable);
       const after = binding.securityInfo(home);
       assert.equal(after.owner, "S-1-5-32-544");
@@ -123,11 +127,11 @@ try {
       const step = { step: "folder-permissions", outcome: "fix", found: "The home can be written by another account." };
       const stale = () => new Error("changed, check again");
       const signal = new AbortController().signal;
-      for (const name of ["explicit", "inherited", "both"]) {
+      for (const name of ["explicit", "inherited", "both", "new items"]) {
         const home = join(parent, name);
         mkdirSync(home);
-        if (name === "explicit") hardenPrivate(home, "dir");
-        if (name !== "inherited") icacls(home, "/grant", `${USERS}:(M)`);
+        if (name === "explicit" || name === "new items") hardenPrivate(home, "dir");
+        if (name !== "inherited") icacls(home, "/grant", `${USERS}:${name === "new items" ? "(OI)(CI)(IO)" : ""}(M)`);
         process.env.COTAL_HOME = home;
         const before = binding.securityInfo(home);
         const offer = windowsFolderPermissions();
@@ -236,6 +240,16 @@ try {
       runRemedy(explicitRemedy);
       check("Cotal home: the explicit writer remedy leaves a private list", exactlyPrivateDir(binding.securityInfo(home), self));
       prepareCotalHomeForWrite();
+      const newItems = join(root, "home that passes a right on");
+      mkdirSync(newItems);
+      hardenPrivate(newItems, "dir");
+      icacls(newItems, "/grant", `${USERS}:(OI)(CI)(IO)(M)`);
+      writeFileSync(join(newItems, "before.json"), "{}");
+      check("Cotal home: Users may write a file made in a home that passes the right on", /write/.test(localWriterGapWin32(join(newItems, "before.json"))?.reason ?? ""));
+      process.env.COTAL_HOME = newItems;
+      runRemedy(cotalHomeRemedy(/gives Users \(S-1-5-32-545\) these rights on new items in it: write, delete; nothing was written/));
+      writeFileSync(join(newItems, "after.json"), "{}");
+      check("Cotal home: after the remedy they may not write a new one", exactlyPrivateDir(binding.securityInfo(newItems), self) && localWriterGapWin32(join(newItems, "after.json")) === undefined);
       const parent = join(root, "inherited-home-parent");
       mkdirSync(parent);
       hardenPrivate(parent, "dir");
@@ -275,8 +289,14 @@ try {
       checkChangePermissions(noPermissionChange, false);
       assert.throws(prepareCotalHomeForWrite, { code: "PERMISSION_DENIED", message: /An administrator must run the command in elevated PowerShell/ });
       const beforeDenied = binding.securityInfo(noPermissionChange);
-      assert.throws(() => runRemedy(cotalHomeRemedy()), "the final ACL write is denied");
-      assert.deepEqual(binding.securityInfo(noPermissionChange), beforeDenied, "a failed ACL write leaves the old ACL untouched");
+      if (elevated()) {
+        runRemedy(cotalHomeRemedy());
+        check("Cotal home: an administrator's command takes the folder and then closes it", exactlyPrivateDir(binding.securityInfo(noPermissionChange), self));
+        prepareCotalHomeForWrite();
+      } else {
+        assert.throws(() => runRemedy(cotalHomeRemedy()), "taking the folder needs an administrator");
+        assert.deepEqual(binding.securityInfo(noPermissionChange), beforeDenied, "a refused command leaves the folder as it was");
+      }
       checkRepairOwners();
       const junction = join(root, "home-junction");
       symlinkSync(home, junction, "junction");

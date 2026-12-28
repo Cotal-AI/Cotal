@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, chownSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,6 +116,12 @@ try {
   check("the bridge refuses a caller's path and mode", injected.error?.code === "BAD_REQUEST" && mode(config) === 0o2777);
   const scoped = raw({ op: "repair-apply", digest: folder(current).digest, consent: ["fix-file-access"], space: "fixture" });
   check("scoped repair cannot consume the review", scoped.error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o2777);
+  for (const [what, blocked] of [["lock", `${file}.lock`], ["review", file]] as const) {
+    renameSync(blocked, `${blocked}-kept`); mkdirSync(blocked, { mode: 0o700 });
+    const rest = raw({ op: "repair-plan" });
+    rmdirSync(blocked); renameSync(`${blocked}-kept`, blocked);
+    check(`a ${what} that can't be opened costs only the folder question`, rest.ok === true && !folder(rest.result) && rest.result.steps.some((step: { step: string }) => step.step === "service-owner") && mode(config) === 0o2777);
+  }
   const effectiveGroup = join(root, "effective-group.cjs");
   writeFileSync(effectiveGroup, "process.getgroups = () => [];\n");
   const success = raw({ op: "repair-apply", digest: folder(current).digest, consent: ["fix-file-access"] }, { NODE_OPTIONS: `--require=${effectiveGroup}` });
@@ -127,7 +133,7 @@ try {
 
   chmodSync(parent, 0o757);
   const ancestor = plan();
-  check("an eligible ancestor is named as outside Cotal", folder(ancestor)?.found.includes(`${parent}. That isn't a Cotal folder.`) === true);
+  check("an eligible ancestor is named as outside Cotal", folder(ancestor)?.found.startsWith(`${parent} gives everybody on this computer write access. That isn't a Cotal folder.`) === true);
   chmodSync(config, 0o777);
   check("two gaps cannot be approved together", !folder(plan()) && mode(parent) === 0o757 && mode(config) === 0o777);
   chmodSync(parent, 0o700);
@@ -145,7 +151,7 @@ try {
   check("confined app offers no action", !folder(plan({ SNAP: "/snap/cotal" })) && mode(config) === 0o777);
   chmodSync(config, 0o757);
   const privateGroup = plan();
-  check("world write names everybody even when the folder has a private group", folder(privateGroup)?.found.startsWith("Everybody on this computer") === true);
+  check("world write names everybody even when the folder has a private group", folder(privateGroup)?.found.startsWith(`${config} gives everybody on this computer write access.`) === true);
   const lock = openSync(`${file}.lock`, "r+");
   try {
     assert.ok(lockExclusiveNb(lock));
@@ -177,7 +183,7 @@ require('node:module').syncBuiltinESMExports();\n`);
     for (const path of [root, home, parent]) chmodSync(path, 0o711);
     chownSync(config, uid, shared);
     chmodSync(config, 0o775);
-    check("group write names the actual shared group", folder(plan())?.found.startsWith(`People in the group ${name} `) === true);
+    check("group write names the actual shared group", folder(plan())?.found.startsWith(`${config} gives people in the group ${name} write access.`) === true);
     chownSync(config, uid, gid);
     check("a searchable private-group folder with group write alone passes the existing guard", !folder(plan()) && mode(config) === 0o775);
   } else console.log("SKIP shared group wording: account has no supplementary group");

@@ -18,8 +18,8 @@ function directoryIdentity(st: BigIntStats) {
 const mount = (fd: number) => /^mnt_id:\s*(\d+)$/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const stale = () => new CommandFailure("refused", "CONFLICT", process.platform === "win32"
-  ? "The folder or its permissions changed, or the folder is in use. Check again. Nothing was changed."
-  : "The folder or its permissions changed. Check again. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+  ? "The folder or its permissions changed, the folder is in use, or this question is more than 10 minutes old. Check again. Nothing was changed."
+  : "The folder or its permissions changed, or this question is more than 10 minutes old. Check again. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
 
 function supported(): boolean {
   if (process.platform !== "linux" || !process.geteuid?.() || process.geteuid() !== process.getuid?.()) return false;
@@ -112,8 +112,8 @@ export async function desktopFolderPermissions(req: FolderRequest, signal: Abort
     const checked = checkedFolder();
     if (!checked) { if (apply) throw stale(); return; }
     try {
-      const who = checked.group ? `People in the group ${checked.group}` : "Everybody on this computer";
-      const found = `${who} can change files in ${checked.path}. ${checked.path === checked.config ? "This is Cotal's configuration folder." : "That isn't a Cotal folder."} Cotal can't start agent apps while others can change it.`;
+      const who = checked.group ? `people in the group ${checked.group}` : "everybody on this computer";
+      const found = `${checked.path} gives ${who} write access. ${checked.path === checked.config ? "This is Cotal's configuration folder." : "That isn't a Cotal folder."} Cotal can't start agent apps while others can change it.`;
       const step = { step: STEP, outcome: "fix", consent: CONSENT, found, change: `${found} Remove their write access?` };
       if (!apply) return issueReview(file, issued, checked.key, step);
       if (checked.key !== issued!.key) throw stale();

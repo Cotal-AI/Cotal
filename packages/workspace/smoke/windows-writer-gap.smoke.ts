@@ -76,20 +76,29 @@ const inherited = (owner = SELF) => dir(owner, [allow(SYSTEM, FULL, CI_OI | INHE
   assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(OTHER, MODIFY, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
   assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(USERS, MODIFY)])), { code: "PERMISSION_DENIED", remedy: reset });
   checks += 2;
+  // An entry that applies only to what is inside opens every file that Cotal makes there later.
+  assert.throws(() => inspect(dir(SELF, [allow(SELF, FULL, CI_OI), allow(USERS, MODIFY, CI_OI | INHERIT_ONLY)])), {
+    code: "PERMISSION_DENIED", message: /gives Users \(S-1-5-32-545\) these rights on new items in it: write, delete; nothing was written/, remedy: reset,
+  });
+  checks++;
+  for (const [what, ace] of [["CREATOR OWNER", allow(CREATOR_OWNER, FULL, CI_OI | INHERIT_ONLY)], ["a right to read", allow(USERS, READ_EXECUTE, CI_OI | INHERIT_ONLY)],
+    ["an entry that is passed on to nothing", allow(USERS, MODIFY, INHERIT_ONLY)]] as const)
+    check(inspect(dir(SELF, [allow(SELF, FULL, CI_OI), ace])) === undefined, `a Windows home accepts ${what} for new items`);
   assert.throws(() => inspect(dir(SELF, [], true)), /junction.*nothing was written/);
   assert.throws(() => inspect(dir(OTHER, [])), {
     code: "PERMISSION_DENIED", message: /owned by another account.*An administrator must run/, remedy: /takeown\.exe.*\/A.*SetAccessControl/,
   });
   const writableHome = dir(ADMINS, [allow(OTHER, MODIFY)]);
-  assert.throws(() => inspect({ ...writableHome, canChangePermissions: false }), {
-    code: "PERMISSION_DENIED", message: /nothing was written\. An administrator must run/, remedy: reset,
+  // A list that this account may not change can leave administrators out too, so the command takes the ownership first.
+  for (const owner of [ADMINS, SYSTEM]) assert.throws(() => inspect({ ...writableHome, owner, canChangePermissions: false }), {
+    code: "PERMISSION_DENIED", message: /nothing was written\. An administrator must run/, remedy: /takeown\.exe.*\/A.*SetAccessControl/,
   });
-  assert.throws(() => inspect({ ...writableHome, canChangePermissions: true }), {
-    code: "PERMISSION_DENIED", message: /Run the command in PowerShell.*only this account, Windows itself and administrators have access/, remedy: reset,
+  for (const owner of [ADMINS, SYSTEM]) assert.throws(() => inspect({ ...writableHome, owner, canChangePermissions: true }), {
+    code: "PERMISSION_DENIED", message: /Run the command in PowerShell.*only this account, Windows itself and administrators have access/, remedy: /^(?!.*takeown).*SetSecurityDescriptorSddlForm.*SetAccessControl/,
   });
   assert.throws(() => inspect(dir(SELF, [allow(TRUSTED_INSTALLER, ADD_FILE)])), { code: "PERMISSION_DENIED", remedy: reset });
   assert.throws(() => inspect(dir(SELF, null)), { code: "PERMISSION_DENIED", message: /Everyone.*nothing was written/, remedy: reset });
-  checks += 6;
+  checks += 8;
   const unreadable = () => { throw new Error("ACL could not be read"); };
   const folder = mkdtempSync(join(tmpdir(), "cotal-home-"));
   const link = `${folder}-link`;

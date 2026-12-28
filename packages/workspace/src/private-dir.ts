@@ -46,8 +46,10 @@ export function assertWindowsHomeWriters(path: string, look = readHomeSecurity):
   const foreignOwner = ![self, SYSTEM, ADMINISTRATORS].includes(security.owner);
   const reason = foreignOwner ? `is owned by another account (${security.owner})` : windowsHomeWriter(security, self);
   if (!reason) return;
-  const remedy = windowsAclCommand(path, windowsAclQuote(windowsHomeAcl(self)), foreignOwner);
-  const instruction = foreignOwner || security.canChangePermissions === false
+  // Administrators can be missing from the list too, so whoever runs the command takes the ownership first.
+  const elevated = foreignOwner || security.canChangePermissions === false;
+  const remedy = windowsAclCommand(path, windowsAclQuote(windowsHomeAcl(self)), elevated);
+  const instruction = elevated
     ? "An administrator must run the command in elevated PowerShell." : "Run the command in PowerShell.";
   throw new CommandFailure("refused", "PERMISSION_DENIED",
     `the Cotal home ${path} ${reason}; nothing was written. ${instruction} Afterwards only this account, Windows itself and administrators have access to the folder and items that inherit its permissions. Files already inside keep their own access entries.`,

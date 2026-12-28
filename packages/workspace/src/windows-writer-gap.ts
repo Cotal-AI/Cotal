@@ -40,6 +40,8 @@ export interface WindowsWriterGap { path: string; reason: string; wayOut?: strin
 const ALLOWED = 0;
 const DENIED = 1;
 const INHERIT_ONLY = 0x8;
+/** OBJECT_INHERIT or CONTAINER_INHERIT: an inherit-only entry with neither applies to nothing. */
+const PASSED_ON = 0x3;
 
 const DELETE = 0x00010000;
 const WRITE_DAC = 0x00040000;
@@ -112,11 +114,13 @@ function names(mask: number): string {
 /** The rights untrusted accounts hold on one entry, from its explicit and inherited ACEs. A deny
  *  ACE is not credited: a broader allow for a group the account is also in, or a later ACE order,
  *  can still grant the right, and proving otherwise needs the account's tokens. An ACE type this
- *  check does not understand (object, callback, conditional) is reported as `unknown`. */
-function untrustedRights(security: WindowsSecurity, self: string, rights: number, home = false): { sid: string; mask: number; unknown?: true } | undefined {
+ *  check does not understand (object, callback, conditional) is reported as `unknown`. An inherit-only entry
+ *  says nothing about the entry itself. On the Cotal `home` it opens every file made there later, so it counts as `newItems`. */
+function untrustedRights(security: WindowsSecurity, self: string, rights: number, home = false): { sid: string; mask: number; unknown?: true; newItems?: true } | undefined {
   if (security.dacl === null) return { sid: "everyone (no access list)", mask: rights };
   for (const ace of security.dacl) {
-    if (ace.flags & INHERIT_ONLY) continue;
+    const newItems = (ace.flags & INHERIT_ONLY) !== 0;
+    if (newItems && !(home && ace.flags & PASSED_ON)) continue;
     if (ace.sid === CREATOR_OWNER) continue;
     if (ace.type === DENIED || home && (ace.type === 6 || ace.type === 10 || ace.type === 12)) continue;
     if (ace.type !== ALLOWED) {
@@ -124,7 +128,7 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
     }
     if (home ? privateOwner(ace.sid, self) : trusted(ace.sid, self)) continue;
     const granted = mapGeneric(ace.mask) & rights;
-    if (granted) return { sid: ace.sid, mask: granted };
+    if (granted) return { sid: ace.sid, mask: granted, ...(newItems ? { newItems } : {}) };
   }
   return undefined;
 }
@@ -175,12 +179,13 @@ export function windowsWriterGap(chain: readonly { path: string; security: Windo
   return undefined;
 }
 
-/** A write grant or an unreadable access entry on the home itself. */
+/** A write grant or an unreadable access entry on the home itself, or one that it passes on to new items. */
 export function windowsHomeWriter(security: WindowsSecurity, self: string): string | undefined {
   const found = untrustedRights(security, self, ENTRY_RIGHTS | FILE_DELETE_CHILD, true);
   if (!found) return undefined;
   if (found.unknown) return "has an access entry Cotal can't read";
   const sid = security.dacl === null ? "S-1-1-0" : found.sid;
   const group = GROUPS.get(sid) ?? security.dacl?.find(ace => ace.sid === sid)?.accountName;
-  return `lets ${group ? `${group} (${sid})` : sid} ${names(found.mask)}`;
+  const who = group ? `${group} (${sid})` : sid;
+  return found.newItems ? `gives ${who} these rights on new items in it: ${names(found.mask)}` : `lets ${who} ${names(found.mask)}`;
 }

@@ -130,7 +130,7 @@ export class Fixes extends Store<FixesState> {
       const fix = await this.settled(space, pressed, work);
       // The service puts some things right by itself. The row says so then, and nothing failed.
       if (!fix && await this.service.read({ signal: work.signal }) && !stands()) return;
-      if (!fix?.button || fix.button.act === "folder") throw new DaemonRefusal("OPERATION_FAILED", fix && !fix.button ? fix.found.join(" ") : "Cotal found nothing it can change here. Check again in a moment.");
+      if (!fix?.button || fix.button.act === "folder") throw new DaemonRefusal("OPERATION_FAILED", fix ? fix.found.join(" ") : "Cotal found nothing it can change here. Check again in a moment.");
       if (fix.question) this.put(space, { ...fix, asking: true });
       else if (fix.button.act === "apply") await this.apply(space, fix, work);
     });
@@ -181,8 +181,8 @@ export class Fixes extends Store<FixesState> {
       more = left.more;
     } catch (error) {
       if (signal.aborted || codeOf(error) !== "PLAN_CHANGED") throw error;
-      if (windowsFolder)
-        this.app.tell("The folder or its permissions changed, or the folder is in use. Check again. Nothing was changed.", true);
+      if (folderDigest)
+        this.app.tell(`The folder or its permissions changed, ${windowsFolder ? "the folder is in use, " : ""}or this question is more than 10 minutes old. Check again. Nothing was changed.`, true);
       more = true;
     } finally {
       await this.service.read();
