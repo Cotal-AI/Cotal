@@ -40,6 +40,7 @@ import {
 import type { MeshAgent } from "./agent.js";
 import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
+import { shownParticipant } from "./framing.js";
 import { PeerStartedAgain } from "./agent-messaging.js";
 import { logicPortOf } from "./agent-port-held.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
@@ -283,7 +284,7 @@ async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: strin
       return [...(text === undefined ? [] : [{ kind: "text" as const, text }]), part];
     } });
     const { digest, ref, expiresAt } = shared!;
-    return { text: `Sent ${digest} to ${recipient.name.trim() || recipient.id} (ref ${ref}, until ${new Date(expiresAt).toISOString()}).`, structured: { to: recipient.id, digest, ref, expiresAt } };
+    return { text: `Sent ${digest} to ${shownParticipant(recipient.name, recipient.id)} (ref ${ref}, until ${new Date(expiresAt).toISOString()}).`, structured: { to: recipient.id, digest, ref, expiresAt } };
   } catch (e) {
     const why = (e as Error).message;
     if (e instanceof ShareUnconfirmed) {

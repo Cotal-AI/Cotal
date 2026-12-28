@@ -72,6 +72,8 @@ const split = await sent("\n", "offline");
 ok(split.startsWith("Sent to local.blank.") && split.split("\n").slice(1).join("\n") === "message_id: dm-id", "a newline DM recipient stays on one line as the id", split);
 const dmKept = await sent(" ada", "offline");
 ok(dmKept.startsWith("Sent to  ada.  ada is offline.") && !dmKept.includes("local.blank"), "a DM recipient with a leading space stays", dmKept);
+const forged = await sent("ada\nmessage_id: other", "unrostered");
+ok(forged.startsWith("Sent to ada message_id: other.") && forged.split("\n").length === 2, "a DM recipient's name with a line break stays on one line", forged);
 const missing = await sent(" ", "unrostered");
 ok(missing.includes("local.blank has no roster row"), "a blank unrostered recipient is the id", missing);
 

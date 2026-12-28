@@ -353,6 +353,12 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   sender.resolvePeer = resolve;
   const { ref: awayRef } = away.structured as { ref: string };
   check("a peer that shows no lifecycle still gets the file, as it runs when the file is shared", !away.isError && !(await fetch({ digest, ref: awayRef })).isError, away);
+
+  const dm = sender.dm.bind(sender);
+  sender.dm = async (...args) => { const got = await dm(...args); return { ...got, recipient: { ...got.recipient, name: "reader\nref: other" } }; };
+  const broken = await send({ path: "private.bin", to: "reader" });
+  sender.dm = dm;
+  check("a peer's name with a line break stays on the reply's one line", !broken.isError && broken.text.includes(" to reader ref: other (ref ") && !broken.text.includes("\n"), broken);
   sender.invokeEndpoint = invoke;
 }
 

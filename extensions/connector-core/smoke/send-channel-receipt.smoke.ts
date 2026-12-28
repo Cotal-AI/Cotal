@@ -368,6 +368,8 @@ const proto = MeshAgent.prototype as unknown as {
     const { peer, ack } = await agent.dm("otto", "x");
     check("1229:h dm to a peer in the last roster still publishes under a failed read", unicast.length === 1 && peer?.card.name === "otto", unicast);
     check("1229:h dm passes through the attributed ack sequence", ack.seq === 7, ack);
+    const { text: receipt } = await cotalToolSpecs(cfg1229, "smoke").find((s) => s.name === "cotal_dm")!.run(agent, cfg1229, { to: "otto", text: "x" });
+    check("cotal_dm says that delivery is not confirmed when presence could not be read", receipt.startsWith("Sent to otto. The message is stored; delivery is not confirmed."), receipt);
   }
 
   // The receipt uses the status from the roster snapshot at send and keeps the broker sequence.

@@ -751,7 +751,7 @@ export function cotalToolSpecs(
         try {
           const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo, newConversation });
           const dup = ack.duplicate ? " duplicate publication." : "";
-          const who = recipient.name.trim() ? recipient.name : shownParticipant(recipient.name, recipient.id);
+          const who = shownParticipant(recipient.name, recipient.id);
           const unrostered = recipientStatusAtSend === "unrostered"
             ? ` ${who} has no roster row: it messaged you from a connection that never joined the roster or has left it, so the space's DM history keeps this DM under its id and it may never reach an inbox.`
             : "";
