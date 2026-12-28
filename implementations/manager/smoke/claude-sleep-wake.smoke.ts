@@ -27,13 +27,14 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type ControlReply } from "@cotal-ai/core";
+import { CotalEndpoint, createSpaceAuth, DEV_OWNER, discardLaunchArtifacts, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, registry, setupSpaceStreams, type Connector, type ControlReply } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
+import { launchAgentToStartOpts, materializePersona, writeContinuityAssignment } from "../src/launch.js";
 
 if (process.platform !== "linux") skipSuite("the scripted claude seat runs on the Linux pty runtime");
 
@@ -239,12 +240,21 @@ try {
   check("idle structured sleep with a private group records the pinned session", structuredSleep.ok && structuredSlept?.sessionId === structuredSession, structuredSleep);
   assert.ok(await until(() => structuredRow()?.status === "asleep", 10_000));
   await peer.unicastAttributed(structuredRow()!.card.id, "DM_WHILE_STRUCTURED_SLEPT");
-  const structuredWake = await manager.wake(structuredName);
+  const connector = registry.resolve<Connector>("connector", "claude");
+  const build = connector.buildManagedLaunch!;
+  let wakeUsesWorker = false;
+  connector.buildManagedLaunch = (opts) => {
+    const result = build.call(connector, opts);
+    if (opts.name === structuredName && opts.reopenSession === structuredSession)
+      wakeUsesWorker = result instanceof Promise;
+    return result;
+  };
+  const structuredWake = await manager.wake(structuredName).finally(() => { connector.buildManagedLaunch = build; });
   const structuredWoken = structuredWake.data as { sessionId?: string; lifecycleUid?: string; conversation?: string } | undefined;
   const resumedLaunch = structuredLog().find((e) => e.argv?.includes("--resume"));
   const structuredTranscript = join(profile, "projects", root.replace(/[^A-Za-z0-9]/g, "-"), `${structuredSession}.jsonl`);
   check("structured wake reopens the exact transcript in the same lifecycle without forking",
-    structuredWake.ok && structuredWoken?.conversation === "same" && structuredWoken.sessionId === structuredSession &&
+    wakeUsesWorker && structuredWake.ok && structuredWoken?.conversation === "same" && structuredWoken.sessionId === structuredSession &&
     structuredWoken.lifecycleUid === structuredSlept?.lifecycleUid && flagOf(resumedLaunch?.argv, "--resume") === structuredTranscript &&
     !resumedLaunch?.argv?.includes("--fork-session"), structuredWake);
   const asleepMail = () => structuredLog().filter((e) => e.reply?.includes("DM_WHILE_STRUCTURED_SLEPT"));
@@ -294,6 +304,46 @@ try {
     firstSlept.ok && firstWoke.ok && wokenFirstRun?.launch.seatMode === "first-run-structured" && wokenFirstRun.handle.headless === true
     && wokenFirstRun.lifecycleUid === firstRunSeat.lifecycleUid && firstRunResume !== undefined && !firstRunResume.argv?.includes("--fork-session"),
     { slept: firstSlept.ok, woke: firstWoke.ok, mode: wokenFirstRun?.launch.seatMode });
+  const exact = { name: "structured_exact", agent: "claude", cwd: root, events: false, continuity: "exact" as const,
+    launchOptions: { "seat-mode": "structured" }, subscribe: [], allowSubscribe: [], allowPublish: [], hash: "structured-exact-fixture" };
+  const exactSession = randomUUID();
+  writeFileSync(join(project, `${exactSession}.jsonl`), `${JSON.stringify({ type: "user", cwd: root, sessionId: exactSession })}\n`, { mode: 0o600 });
+  const exactPersona = materializePersona(root, "structured-exact-fixture", exact);
+  writeContinuityAssignment(root, { name: exact.name, connector: exact.agent, space, cwd: root, sessionId: exactSession });
+  let exactUsesWorker = false;
+  connector.buildManagedLaunch = (opts) => {
+    const result = build.call(connector, opts);
+    if (opts.name === exact.name && opts.reopenSession === exactSession && !opts.validateOnly) exactUsesWorker = result instanceof Promise;
+    return result;
+  };
+  const exactStart = await manager.startAgent(launchAgentToStartOpts(exact, exactPersona)).finally(() => { connector.buildManagedLaunch = build; });
+  check("structured exact spawn checks the recorded transcript off the Manager loop", exactStart.ok && exactUsesWorker, exactStart);
+
+  // Give a fresh Manager an open-mesh retained entry; the stand-in placement is after it builds the real spec.
+  const retainedManager = new Manager({ space, runtime: "pty", workspaceRoot: root });
+  const retainedEntry = { ...guardedEntry, identity: { mode: "open" as const, id: "structured_retained", lifecycleUid: mintLifecycleUid() },
+    launch: { ...guardedEntry.launch, unresolvedLaunchOptionKeys: undefined, sessionId: structuredSession } };
+  const placement = new Error("fixture stopped after building the retained launch");
+  retainedManager["reserveCustody"] = () => undefined;
+  retainedManager["spawnCustodied"] = async (_runtime, _name, spec) => {
+    discardLaunchArtifacts(spec.artifacts);
+    throw placement;
+  };
+  const retainedBuilds: Array<{ validateOnly: boolean; async: boolean }> = [];
+  connector.buildManagedLaunch = (opts) => {
+    const result = build.call(connector, opts);
+    if (opts.name === retainedEntry.name && opts.continueSession === structuredSession)
+      retainedBuilds.push({ validateOnly: opts.validateOnly === true, async: result instanceof Promise });
+    return result;
+  };
+  try {
+    const preflight = await retainedManager["resumePreservedAgent"](retainedEntry, true);
+    const materialized = await retainedManager["resumePreservedAgent"](retainedEntry);
+    check("structured preserved preflight and relaunch both use worker verification before placement",
+      preflight.ok && !materialized.ok && materialized.error?.includes(placement.message) === true &&
+      JSON.stringify(retainedBuilds) === JSON.stringify([{ validateOnly: true, async: true }, { validateOnly: false, async: true }]),
+      { preflight, materialized, retainedBuilds });
+  } finally { connector.buildManagedLaunch = build; }
 
   const spawned = await manager.startAgent({ name: "dozer", agent: "claude", events: false });
   check("the Claude Code seat spawns", spawned.ok === true, { ok: spawned.ok === true });
@@ -457,7 +507,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 25 - skipped;
+const EXPECTED_CHECKS = 27 - skipped;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

@@ -1542,9 +1542,9 @@ it when the group is the user's own private group and the folder has no extended
 rule holds for a launch that reopens a managed seat's own conversation, and that launch also requires a
 transcript writable only by the user. For a session picked from the list, the connector checks the
 approved directory, store and revision, then streams the full transcript to a private fork before
-any model turn. If the source changed before copying, list it again. The copy needs free disk space
-and supports transcripts up to 1 GiB, with up to 64 MiB per transcript record. Larger copies are
-refused with the size limit.
+any model turn. A child process copies and verifies the transcript so the Manager can keep answering.
+If the source changed before copying, list it again. The fork needs space for a full copy on the
+project drive. Each transcript record may be up to 64 MiB.
 Manager recovery reopens that fork, including one that never took a turn. A missing or replaced
 copy is refused without forking the original again.
 The picker reads a later Claude Code release's store the way it reads 2.1.332's. If a release keeps its

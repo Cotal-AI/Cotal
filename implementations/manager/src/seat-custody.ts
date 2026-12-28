@@ -53,6 +53,7 @@ export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<Return
 export interface SeatCustodyDeps {
   /** The PATH a resolved program runs with: the connector inventory's `launchPath`. */
   launchPath: () => string | undefined;
+  placementRefusal: () => string | undefined;
   staticAuth: () => boolean;
   endpoint: () => CotalEndpoint;
   runtimeFor: (kind: string) => ExecutionRuntime;
@@ -78,6 +79,7 @@ export interface SeatCustodyDeps {
 export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
   return {
     launchPath: () => m["parts"].connectorInventory.launchPath,
+    placementRefusal: () => m["leaseStopping"] || m["maintenanceState"] !== "active" ? m["maintenanceError"]() : undefined,
     staticAuth: () => !!m["auth"] && !m["userMode"],
     endpoint: () => m["ep"],
     runtimeFor: (kind) => m["runtimeFor"](kind),
@@ -159,14 +161,25 @@ export class SeatCustody {
     return isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
   }
 
+  assertPlacementAllowed(launch?: { name: string; spec: LaunchSpec }): void {
+    const refusal = this.deps.placementRefusal();
+    if (refusal !== undefined) {
+      if (launch) removeOwned(launch.name, ownedLaunchArtifactDirs(launch.spec.artifacts));
+      throw new SpawnRefused(refusal);
+    }
+  }
+
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
   async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false): Promise<AgentHandle> {
-    let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
+    let holder: Awaited<ReturnType<typeof retainConnectorSeat>> | undefined;
     try {
+      this.assertPlacementAllowed();
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
+      this.assertPlacementAllowed();
     } catch (error) {
+      holder?.ended();
       removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
       throw new SpawnRefused(rejectionText(error));
     }

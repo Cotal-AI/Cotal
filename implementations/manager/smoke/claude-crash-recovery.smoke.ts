@@ -58,11 +58,11 @@ mkdirSync(projectDir, { recursive: true, mode: 0o700 });
 
 // Every launch the Manager builds goes through the real Claude Code connector; this records them.
 const claude = registry.resolve<Connector>("connector", "claude");
-const realBuild = claude.buildLaunch.bind(claude);
+const realBuild = (claude.buildManagedLaunch ?? claude.buildLaunch).bind(claude);
 const built: Array<{ name: string; opts: LaunchOpts; spec?: LaunchSpec; refused?: string }> = [];
-claude.buildLaunch = (opts: LaunchOpts): LaunchSpec => {
+claude.buildManagedLaunch = async (opts: LaunchOpts): Promise<LaunchSpec> => {
   try {
-    const spec = realBuild(opts);
+    const spec = await realBuild(opts);
     built.push({ name: opts.name, opts, spec });
     return { ...spec, command: "true", args: [] };
   } catch (error) {
@@ -114,7 +114,7 @@ const seat = async (name: string): Promise<{ pinned: string; statePath: string }
   // The seat's id is its wire token, which allows no '-'; its name is what the Manager files it under.
   const id = name.replace(/[^A-Za-z0-9]/g, "_");
   const opts: LaunchOpts = { ...hostFields, space: "smoke", name, id, lifecycleUid: randomUUID().replace(/-/g, ""), workspaceRoot: root, cwd: root, events: false };
-  const spec = claude.buildLaunch(opts);
+  const spec = await claude.buildManagedLaunch!(opts);
   const handle = await (manager as unknown as { spawnCustodied(r: unknown, n: string, s: LaunchSpec, c: string, x: undefined, connector: string): Promise<CrashHandle> })
     .spawnCustodied((manager as unknown as { runtime: unknown }).runtime, name, spec, root, undefined, "claude");
   const statePath = spec.sessionStatePath ?? "";
