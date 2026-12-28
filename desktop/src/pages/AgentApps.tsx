@@ -72,27 +72,43 @@ function Logo({ item }: { item: AgentApp }) {
 function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   const app = useApp(), { replace, pages, choose, signedOut } = useStore(app.apps), operation = useOperation(appKey(item.name));
   useStore(app.facts);
+  const { phase } = useStore(app.service);
   // The spaces to choose from are the ones on Home at this moment.
   useStore(app.home);
   const { tone, text, copy, obstacle, note, action } = app.apps.status(item), { name, title } = item, finished = app.apps.finished(item), older = replace[name] || item.pendingCodexUpdate;
   const [review, setReview] = useState<ReturnType<typeof app.agents.review>>();
+  const [more, setMore] = useState(false);
+  const [reviewing, setReviewing] = useState<"sign-out" | "remove">();
   const [checkingReview, setCheckingReview] = useState(false);
   const checked = signedOut[name];
   const result = item.state === "signed-in" && !checked?.remaining.length ? undefined : checked;
   const visible = app.agents.inventory();
-  const targets = review?.agents.filter(agent => agent.application === applicationName(name) && agent.state === "running") ?? [];
-  const reviewUnreadable = review !== undefined && (!review.available || review.unreadable.length > 0 || review.starting.length > 0 || targets.some(agent => !agent.lifecycleUid));
+  const reviewed = reviewing === "remove" ? app.agents.review(applicationName(name)) : review;
+  const targets = reviewed?.agents.filter(agent => agent.application === applicationName(name) && agent.state === "running") ?? [];
+  const reviewUnreadable = !reviewed || !reviewed.available || (reviewing === "remove" && phase !== "ready")
+    || reviewed.unreadable.length > 0 || reviewed.starting.length > 0 || (reviewing === "sign-out" && targets.some(agent => !agent.lifecycleUid));
   const leftRunning = visible?.agents.filter(agent => result?.running.some(target => target.space === agent.space && target.lifecycleUid === agent.lifecycleUid)) ?? [];
-  const canSignOut = item.signOut === true && !item.desktopApp && item.state !== "missing";
-  const askSignOut = () => setReview(app.agents.review(applicationName(name)));
+  const installed = item.state !== "missing" && !item.desktopApp;
+  const canSignOut = item.signOut === true && installed;
+  const offerSignOut = canSignOut && item.state !== "signed-out";
+  const canUpdate = installed && item.update === true && !item.unmanaged, canRemove = installed && item.remove === true;
+  const hasMore = offerSignOut || canUpdate || canRemove;
+  const activeReview = reviewing === "remove" ? canRemove : reviewing === "sign-out" && offerSignOut;
+  const controls = `app-${name}-actions`;
+  const closeMore = () => { setMore(false); setReviewing(undefined); setReview(undefined); };
+  const askSignOut = () => {
+    setReviewing("sign-out");
+    setReview(app.agents.review(applicationName(name)));
+  };
   const checkReview = async () => {
     setCheckingReview(true);
-    try { if (await app.service.read()) setReview(current => current && app.agents.review(applicationName(name))); }
+    try { if (await app.service.read() && reviewing === "sign-out") setReview(current => current && app.agents.review(applicationName(name))); }
     finally { setCheckingReview(false); }
   };
   const spaces = !operation && choose[name] && action?.kind === "chats" ? app.apps.spaces(item).list : [];
   const run = operation !== undefined && operation.state !== "failed", failed = operation?.state === "failed", folder = operation?.error instanceof DaemonRefusal && operation.error.detail?.recovery === "folder";
   const act = () => {
+    closeMore();
     switch (action?.kind) {
       case "install": return void app.apps.install(item);
       case "replace": return void app.apps.install(item, true);
@@ -108,26 +124,40 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   return (
     <Row name={title} id={`app-${name}`} title={<>{title}{item.maker && <span className="ml-2 font-normal text-muted-foreground">{item.maker}</span>}</>} media={<Logo item={item} />} operation={operation}
       instead={folder && <Button size="sm" onClick={() => void app.apps.openCodexFolder(item)}>Open folder</Button> || undefined}
-      actions={!review && !asks && !spaces.length && <>
+      actions={!asks && !spaces.length && <>
         {action && <Button key={action.kind} size="sm" variant={first || action.kind === "sign-in" || action.kind === "replace" ? "default" : "outline"} aria-label={`${action.label}: ${title}`} onClick={act}>{action.label}</Button>}
-        {canSignOut && !operation && item.state !== "signed-out" && <Button size="sm" variant="outline" aria-label={`Sign out: ${title}`} onClick={askSignOut}>Sign out</Button>}
-        {canSignOut && !operation && result && (result.remaining.length > 0 || result.inventoryUnknown || result.running.length > 0) && <Button size="sm" variant="outline" onClick={() => void app.apps.signOut(item)}>Check again</Button>}
+        {hasMore && !activeReview && !operation && <Button size="sm" variant="ghost" aria-label={`More: ${title}`} aria-expanded={more} aria-controls={more ? controls : undefined} onClick={() => more ? closeMore() : setMore(true)}>More</Button>}
+        {canSignOut && !activeReview && !operation && result && (result.remaining.length > 0 || result.inventoryUnknown || result.running.length > 0) && <Button size="sm" variant="outline" onClick={() => void app.apps.signOut(item)}>Check again</Button>}
       </>}
-      below={review ? reviewUnreadable ? <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
-          <p className="min-w-0 flex-1 basis-56">Cotal can't confirm which agents are running, so it can't sign out yet.</p>
+      below={!operation && activeReview ? reviewUnreadable ? <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
+          <p className="min-w-0 flex-1 basis-56">Cotal can't confirm which agents are running, so it can't {reviewing === "remove" ? `remove ${title}` : "sign out"} yet.</p>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" disabled={checkingReview} onClick={() => void checkReview()}>{checkingReview ? "Checking…" : "Check again"}</Button>
-            <Button size="sm" variant="outline" onClick={() => setReview(undefined)}>Close</Button>
+            <Button size="sm" variant="outline" onClick={closeMore}>Close</Button>
           </div>
         </div>
+        : reviewing === "remove" ? targets.length ? <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
+          <p className="min-w-0 flex-1 basis-56">Stop {targets.map(agent => shownAgentName(agent.name)).join(", ")} first, then remove {title}.</p>
+          <Button size="sm" variant="outline" onClick={closeMore}>Close</Button>
+        </div> : <Ask lead={`Remove ${title} from this computer?`} confirm="Remove" onConfirm={() => {
+          closeMore();
+          void app.apps.maintain(item, "remove");
+        }} onCancel={closeMore}>If {title} is open in a terminal, close it first. Your sign-in, settings and chats stay.</Ask>
         : <Ask lead={`Sign out of ${title} on this computer?`} confirm={targets.length > 1 ? "Stop the agents and sign out" : targets.length ? "Stop the agent and sign out" : "Sign out"} onConfirm={() => {
-          setReview(undefined);
+          closeMore();
           void app.apps.signOut(item, targets.map(({ space, lifecycleUid }) => ({ space, lifecycleUid: lifecycleUid! })));
-        }} onCancel={() => setReview(undefined)}>
+        }} onCancel={closeMore}>
           This also signs you out in your own terminal. {targets.length ? `Cotal will stop ${targets.map(agent => shownAgentName(agent.name)).join(", ")} before signing out. ` : ""}{name === "codex" ? "Sign-ins for tools you added to Codex stay. " : ""}To use another account, sign in again afterwards.
         </Ask>
         : asks ? <Ask confirm="Update Codex" harmless onConfirm={act} onCancel={() => app.apps.clear(name)}>{note ? `The older Codex is in ${note}.` : "Then this computer has one Codex again."}</Ask>
         : spaces.length ? <Ask lead={`Which space should your chats in ${title} use?`} choices={spaces.map(({ space, label }) => ({ value: space, label }))} confirm="Set up chats" harmless onConfirm={chosen => void app.apps.setUpChats(item, chosen)} onCancel={() => app.apps.clear(name)} />
+        : more && hasMore && !operation ? <div id={controls} role="group" aria-label={`${title} actions`} className="flex flex-wrap gap-2 rounded-lg bg-muted px-3 py-2.5" onKeyDown={event => { if (event.key === "Escape") closeMore(); }}>
+          {canUpdate && <Button size="sm" variant="outline" aria-label={`Update: ${title}`} onClick={() => { closeMore(); void app.apps.maintain(item, "update"); }}>Update</Button>}
+          {offerSignOut && <Button size="sm" variant="outline" aria-label={`Sign out: ${title}`} onClick={askSignOut}>Sign out</Button>}
+          {canRemove && <Button size="sm" variant="outline" aria-label={`Remove: ${title}`} onClick={() => setReviewing("remove")}>Remove</Button>}
+          <Button size="sm" variant="outline" onClick={closeMore}>Close</Button>
+          {canUpdate && item.removeAfterUpdate && <p className="basis-full text-muted-foreground">{title} changed since Cotal installed it. After an update here, you can also remove it.</p>}
+        </div>
         : failed && older ? <p className="text-muted-foreground break-words">The older Codex is in {older}.</p>
         : run && pages[name] ? <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5"><p className="min-w-0 flex-1 basis-56">Your browser opened its sign-in page.</p><Button size="sm" variant="outline" onClick={() => app.apps.openPage(name)}>Open it again</Button></div>
         : blocked ? (

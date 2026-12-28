@@ -603,7 +603,7 @@ export interface HarnessInstall {
   };
   /** The maker's documented update for each operating system. */
   readonly update?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessUpdate>>>;
-  /** The maker's documented removal for each operating system. */
+  /** The maker's documented removal or paths created by its installer, by operating system. */
   readonly remove?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessRemove>>>;
 }
 

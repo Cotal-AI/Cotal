@@ -2,7 +2,7 @@ import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DO
 import { uncertain, type Answer } from "../lib/bridge";
 import type { Handle, Operation, Start } from "../lib/operations";
 import { Store } from "../lib/store";
-import { DaemonRefusal, holdsSignIn, signInService, type ComputerAccount, type Request } from "../model";
+import { DaemonRefusal, holdsSignIn, signInService, type AppMaintenanceRequest, type ComputerAccount, type Request } from "../model";
 import { accountsOf, accountsUnread } from "../space-rows";
 import type { Context } from "./context";
 import type { Service } from "./service";
@@ -32,13 +32,13 @@ export interface ChatSpace { readonly space: string; readonly label: string }
 /** The spaces used here, the ones that work first. `matters` says that the app's chats are about one of them, so the person picks it. */
 export interface ChatSpaces { readonly list: readonly ChatSpace[]; readonly matters: boolean }
 
-type Change = "install" | "replace" | "sign-in" | "chats";
+type Change = "install" | "replace" | "sign-in" | "chats" | "update" | "remove";
 type SignIn = Pick<ComputerAccount, "idpUrl" | "sub" | "mode">;
 /** A question or another change to the same app follows at once, and closes this one too. */
 const GOES_ON = "goes on";
 
 /** Which app this is and how it stands. A list that says otherwise is about something else than what just finished. */
-const standing = (app: AgentApp): string => JSON.stringify([app.package ?? "", app.state, chatsState(app) ?? ""]);
+const standing = (app: AgentApp, done: Done): string => JSON.stringify([app.package ?? "", app.state, chatsState(app) ?? "", done.did === "maintenance-update" ? app.version : undefined]);
 
 /** The service was starting or stopping, or this computer took too long to say. */
 const CHECKING_MS = 3_000;
@@ -157,7 +157,7 @@ export class Apps extends Store<AppsState> {
     for (const { name } of before) if (other(name)) this.app.operations.dismiss(appKey(name));
     this.set({
       apps: orderedApps(apps),
-      done: kept(done, (app, { standing: then }) => standing(app) === then),
+      done: kept(done, (app, result) => standing(app, result) === result.standing),
       // Once the update took, or the list itself says that it isn't finished, there is nothing left to ask about. Another Codex that turns
       // up settles nothing about this folder.
       replace: kept(replace, app => app.selectedByUpdate !== true && !app.pendingCodexUpdate),
@@ -178,6 +178,7 @@ export class Apps extends Store<AppsState> {
     const offered = this.offered(app);
     if (last.change === "sign-in") return offered === "sign-in" || offered === "check";
     if (last.change === "replace") return offered === "replace" && (app.pendingCodexUpdate ?? last.pending).toLowerCase() === last.pending.toLowerCase();
+    if (last.change === "update" || last.change === "remove") return app[last.change] === true;
     return offered === last.change;
   }
 
@@ -299,9 +300,11 @@ export class Apps extends Store<AppsState> {
       if (chats === "not-set-up") throw new DaemonRefusal("OPERATION_FAILED", `The setup ended, but ${title} still says that it isn't set up.`);
       if (chats === "unknown") throw new DaemonRefusal("OPERATION_UNKNOWN", `The setup ran, but Cotal can't tell whether ${title} is set up for your chats now.`);
       // Only what the list says of the very thing that was done is said. Another copy of Codex says nothing about the update.
-      if (!row || row.state === "missing" || done.did === "updated" && row.selectedByUpdate !== true || done.did === "signed in" && row.state !== "signed-in" || done.did === "chats" && chatsState(row) !== "set-up") return;
+      if (!row || (row.state === "missing") !== (done.did === "removed")) return;
+      if ((done.did === "maintenance-update" && row.version !== done.version) || (done.did === "updated" && row.selectedByUpdate !== true)) return;
+      if ((done.did === "signed in" && row.state !== "signed-in") || (done.did === "chats" && chatsState(row) !== "set-up")) return;
       if (done.did === "signed in" && signInGeneration !== this.signInGeneration) return;
-      this.set({ done: { ...this.get().done, [name]: { ...done, standing: standing(row) } } });
+      this.set({ done: { ...this.get().done, [name]: { ...done, standing: standing(row, done) } } });
       operations.say(this.finished(row)!);
     });
     // What follows at once is a change of its own, and the service would restart in the middle of it.
@@ -373,6 +376,26 @@ export class Apps extends Store<AppsState> {
     });
   }
 
+  maintain(app: AgentApp, change: "update" | "remove"): Promise<void> {
+    const updating = change === "update", { title, name } = app;
+    if ((this.of(name) ?? app)[change] !== true) return Promise.resolve();
+    return this.to(app, change, { label: `${updating ? "Updating" : "Removing"} ${title}…`, failure: `${title} wasn't ${updating ? "updated" : "removed"}` },
+      now => void this.maintain(now, change), async handle => {
+        handle.update({ line: "Getting ready…" });
+        const request: AppMaintenanceRequest = { op: updating ? "agent-app-update" : "agent-app-remove", name };
+        let answer: Answer;
+        try { answer = await this.change(request, handle); }
+        catch (error) {
+          if (updating || !(error instanceof DaemonRefusal) || uncertain(error) || error.native === "CANCELLED") throw error;
+          throw new DaemonRefusal(error.code, error.message, error.native, error.remedy, { ...error.detail, recovery: "check-again" });
+        }
+        const row = this.row(answer);
+        if (updating && row?.state !== "missing" && row?.version) return { did: "maintenance-update", version: row.version };
+        if (!updating && row?.state === "missing") return { did: "removed" };
+        throw new DaemonRefusal("OPERATION_UNKNOWN", `Cotal couldn't confirm the ${updating ? "update" : "removal"}. Choose Check again.`);
+      });
+  }
+
   /** Connect the app to the chats the person has open in it. Claude's chats are set up for one space that is used here, and an app that
    *  isn't Cotal's own may do the same. Where there are several, the person says which one, and says it again when that one is gone. */
   async setUpChats(app: AgentApp, chosen?: string): Promise<void> {
@@ -418,7 +441,7 @@ export class Apps extends Store<AppsState> {
     try { return await this.app.bridge.request(body, { signal, onEvent: frame => { const line = frame.line && installerLine(frame.line); if (line) update({ line }); } }); }
     catch (error) {
       const management = error instanceof DaemonRefusal
-        ? appManagementRefusals[error.native ?? ""] ?? (body.op === "agent-app-sign-out" && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(error.code) ? "older-service" : undefined)
+        ? appManagementRefusals[error.native ?? ""] ?? (["agent-app-sign-out", "agent-app-update", "agent-app-remove"].includes(body.op) && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(error.code) ? "older-service" : undefined)
         : undefined;
       if (management) this.manage(management, serviceOwnerOf((error as DaemonRefusal).detail?.owner));
       throw error;

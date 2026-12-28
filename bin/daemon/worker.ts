@@ -31,6 +31,7 @@ import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in
 import { isCancelled } from "./cancelled.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
+import { readSignOutInventory } from "./agent-app-sign-out.js";
 import type { ManagerControl } from "./manager-unit.js";
 
 type SignInAttempts = ReturnType<typeof createSignInAttempts>;
@@ -134,8 +135,8 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
         paths: opts.paths, signal: attempt?.signal,
         signOutAgents: { home: machineHome, inventory: () => managers.agents(false), stop: (space, lifecycleUid) => managers.stopAgent(space, lifecycleUid) },
         runningAgents: async app => {
-          const inventory = await managers.agents(false);
-          return runningAgentCount(inventory, app);
+          const inventory = await readSignOutInventory({ home: machineHome, inventory: () => managers.agents(false) });
+          return inventory.rows ? runningAgentCount(inventory.rows, app) : undefined;
         },
       }, attempt, approve);
     };

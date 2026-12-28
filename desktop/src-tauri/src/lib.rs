@@ -868,6 +868,12 @@ mod tests {
             assert_eq!((request.changes_nothing(), request.stops_itself()), (listed("reads", &body), listed("stopsItself", &body)), "{body}");
             assert_eq!(serde_json::to_value(request).unwrap(), body);
         }
+        for op in ["agent-app-update", "agent-app-remove"] {
+            let extra = serde_json::json!({"op": op, "name": "codex", "path": "elsewhere"});
+            assert!(serde_json::from_value::<DesktopRequest>(extra).is_err());
+            let bad_name = serde_json::json!({"op": op, "name": "../codex"});
+            assert!(serde_json::from_value::<DesktopRequest>(bad_name).unwrap().validate().is_err());
+        }
         let record = "a".repeat(64);
         for allows in [r#"{"op":"full-access","choice":"allowed"}"#.to_string(), format!(r#"{{"op":"full-access","choice":"allowed","record":"{record}"}}"#), r#"{"op":"full-access","choice":"undecided"}"#.into(), format!(r#"{{"op":"full-access","choice":"never","record":"{record}"}}"#), format!(r#"{{"op":"full-access","record":"{record}"}}"#)] {
             assert!(serde_json::from_str::<DesktopRequest>(&allows).unwrap().validate().is_err(), "{allows}");

@@ -1,8 +1,8 @@
 /** Declared agent-app updates and removals. Requests name only an installed connector; every child
  * command and removable path comes from its checked install declaration. */
-import { lstatSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, posix, win32 } from "node:path";
+import { basename, dirname, join, posix, win32 } from "node:path";
 import { writeSecretFileAtomic, type HarnessInstall, type HarnessRemove, type HarnessUpdate } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { cancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
@@ -25,6 +25,7 @@ export interface MaintenanceHost {
   runningAgents(app: string): Promise<number | undefined>;
   /** The person stopped the change. It counts until the change itself begins; `run` and `rerunInstaller` take it from there. */
   readonly signal?: AbortSignal;
+  readonly program?: string;
 }
 
 interface InstallReceipt {
@@ -85,12 +86,75 @@ export function recordAgentAppInstall(paths: DaemonPaths, app: string, version: 
   catch { throw unknownOutcome(); }
 }
 
-function accountPath(raw: string, home = process.env.HOME || homedir()): string {
-  if (raw.startsWith("~/")) return posix.join(home, ...raw.slice(2).split("/"));
+function accountLocation(raw: string): { root: string; parts: string[] } {
+  if (raw.startsWith("~/")) return { root: process.env.HOME || homedir(), parts: raw.slice(2).split("/") };
   const match = /^%([A-Z]+)%\\(.+)$/.exec(raw);
   const root = match ? process.env[match[1]!] : undefined;
   if (!match || !root || !win32.isAbsolute(root)) throw new CommandFailure("refused", "UNSUPPORTED", "This agent app has no supported removal on this account.");
-  return win32.join(root, match[2]!);
+  return { root, parts: match[2]!.split("\\") };
+}
+
+const accountPath = (raw: string): string => {
+  const { root, parts } = accountLocation(raw);
+  return join(root, ...parts);
+};
+
+/** Resolve the account root, but never follow a link below it except when checking a maker's launcher. */
+function removalPath(raw: string): string {
+  const { root, parts } = accountLocation(raw);
+  let parent = realpathSync.native(root);
+  for (const part of parts.slice(0, -1)) {
+    parent = join(parent, part);
+    if (!lstatSync(parent).isDirectory()) throw new Error("redirected installation folder");
+  }
+  return join(parent, parts.at(-1)!);
+}
+
+/** These fixed paths cover only the maker's default standalone installation. */
+function matchesRemovalProgram(app: string, paths: readonly string[], program: string | undefined): boolean {
+  if (app !== "codex" && app !== "claude") return true;
+  if (!program || !paths[0]) return false;
+  try {
+    const first = accountPath(paths[0]);
+    const expected = app === "codex" && system === "win32" ? join(first, "codex.exe") : first;
+    const same = (a: string, b: string) => system === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+    if (!same(program, expected)) return false;
+    const launcher = removalPath(paths[0]);
+    const store = removalPath(paths.at(-1)!);
+    const launcherStat = lstatSync(launcher);
+    if (!lstatSync(store).isDirectory()) return false;
+    if (app === "claude" && system === "win32" && launcherStat.isFile()) return true;
+    if (!launcherStat.isSymbolicLink()) return false;
+    if (app === "codex") {
+      const defaultHome = accountPath(system === "win32" ? "%USERPROFILE%\\.codex" : "~/.codex");
+      const installDir = process.env.CODEX_INSTALL_DIR?.trim();
+      const codexHome = process.env.CODEX_HOME?.trim();
+      const defaultBin = system === "win32" ? first : dirname(first);
+      if ((codexHome && !same(join(codexHome), defaultHome)) || (installDir && !same(join(installDir), defaultBin))) return false;
+    }
+    const standalone = realpathSync.native(store);
+    const target = realpathSync.native(program);
+    const relative = (system === "win32" ? win32 : posix).relative(standalone, target);
+    if (app === "claude") return /^[^\\/]+$/.test(relative) && lstatSync(target).isFile();
+    if (!/^releases[\\/][^\\/]+[\\/](?:bin[\\/])?codex(?:\.exe)?$/i.test(relative)) return false;
+    if (system === "darwin" && paths.length === 3) {
+      const helper = removalPath(paths[1]!);
+      const stat = lstatSync(helper, { throwIfNoEntry: false });
+      if (stat && (!stat.isSymbolicLink() || !/^releases\/[^/]+\/bin\/codex-code-mode-host$/.test(posix.relative(standalone, realpathSync.native(helper))))) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+export function maintenanceOffers(app: MaintainedApp, paths: DaemonPaths, version: string | undefined, program: string | undefined): { update?: true; remove?: true; removeAfterUpdate?: true } {
+  if (!system) return {};
+  const update = app.install?.update?.[system] !== undefined, remove = app.install?.remove?.[system];
+  const receipt = remove && version ? readReceipt(paths, app.name) : undefined;
+  const standard = receipt && remove && (remove.kind !== "paths" || matchesRemovalProgram(app.name, remove.paths, program));
+  return {
+    ...(update ? { update: true } : {}),
+    ...(!standard ? {} : receipt?.version === version ? { remove: true } : update ? { removeAfterUpdate: true } : {}),
+  };
 }
 
 function unsupported(app: MaintainedApp, operation: "update" | "remove"): CommandFailure {
@@ -108,20 +172,12 @@ function unknownOutcome(): CommandFailure {
 /** Refuse removal while any hosted Manager inventory is unreadable or still runs the app. */
 export function runningAgentCount(inventory: readonly { readonly state: string; readonly agents?: readonly { readonly state: string; readonly application: string }[] }[], app: string): number | undefined {
   if (inventory.some(row => row.state !== "read" || !Array.isArray(row.agents))) return undefined;
-  return inventory.flatMap(row => row.agents ?? []).filter(agent => agent.state === "running" && agent.application === app).length;
+  return inventory.flatMap(row => row.agents ?? []).filter(agent => agent.state === "running" && (agent.application === app || app === "claude" && agent.application === "claude-code")).length;
 }
 
 async function runDeclared(app: MaintainedApp, operation: "update" | "remove", declaration: HarnessUpdate | HarnessRemove, host: MaintenanceHost): Promise<void> {
   if (declaration.kind === "paths") {
-    try {
-      for (const path of declaration.paths) {
-        const target = accountPath(path);
-        const stat = lstatSync(target, { throwIfNoEntry: false });
-        if (!stat) continue;
-        rmSync(target, { recursive: stat.isDirectory(), force: true });
-      }
-    }
-    catch { throw unknownOutcome(); }
+    removeDeclaredPaths(app, declaration.paths);
     return;
   }
   let ran: RunResult;
@@ -130,6 +186,64 @@ async function runDeclared(app: MaintainedApp, operation: "update" | "remove", d
   if (ran.cancelled) throw cancelled(`You stopped the ${operation === "update" ? "update" : "removal"} of ${app.install?.title ?? app.name}.`);
   if (ran.timedOut) throw unknownOutcome();
   if (ran.code !== 0) throw failed(app, operation);
+}
+
+function notRemoved(app: MaintainedApp, why: "open" | "refused"): CommandFailure {
+  const title = app.install?.title ?? app.name;
+  return new CommandFailure("failed", "OPERATION_FAILED", why === "open" ? `${title} is still open. Close it, then try again. Nothing was removed.` : `Cotal couldn't remove ${title}. Nothing was removed.`);
+}
+
+/** Windows lets a running program be renamed and refuses only its deletion, so look for one before the first change. Opening writes nothing. */
+function heldOpen(path: string): boolean {
+  const stat = lstatSync(path);
+  if (stat.isDirectory()) return readdirSync(path).some(name => heldOpen(join(path, name)));
+  if (!stat.isFile()) return false;
+  try { closeSync(openSync(path, "r+")); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "EBUSY"; }
+}
+
+function removeDeclaredPaths(app: MaintainedApp, paths: readonly string[]): void {
+  if (system === "win32" && paths.some(raw => {
+    // A path that can't be looked at is left to the removal below, which names what happened.
+    try { return heldOpen(removalPath(raw)); } catch { return false; }
+  })) throw notRemoved(app, "open");
+  let changed = false;
+  for (const raw of paths) {
+    let staging: string | undefined;
+    let moved = false;
+    let removing = false;
+    try {
+      // Do not traverse a redirected install parent. The leaf itself may be a maker link/junction.
+      const target = removalPath(raw);
+      const parent = dirname(target);
+      const stat = lstatSync(target, { throwIfNoEntry: false });
+      if (!stat) continue;
+      removing = true;
+      if (stat.isDirectory() && system === "win32") {
+        // Recursive deletion can partly empty a directory before returning a sharing violation.
+        staging = mkdtempSync(join(parent, ".cotal-remove-"));
+        const staged = join(staging, basename(target));
+        renameSync(target, staged);
+        moved = true;
+        changed = true;
+        rmSync(staging, { recursive: true });
+      } else if (stat.isDirectory()) {
+        changed = true;
+        rmSync(target, { recursive: true });
+      } else {
+        unlinkSync(target);
+        changed = true;
+      }
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (staging && !moved) {
+        try { rmSync(staging, { recursive: true }); } catch { throw unknownOutcome(); }
+      }
+      if (code === "ENOENT" && !removing) continue;
+      if (!changed) throw notRemoved(app, "refused");
+      throw unknownOutcome();
+    }
+  }
 }
 
 /** Run one checked declaration and return only after a fresh state/version read confirms it. */
@@ -155,8 +269,12 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
     if (before.state === "missing" || before.version !== receipt.version)
       throw new CommandFailure("refused", "CONFLICT", "This agent app no longer matches the copy Cotal installed. Nothing was removed.");
     const running = await unlessStopped(host.runningAgents(app.name), host.signal);
-    if (running === undefined || running > 0)
+    if (running === undefined)
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal can't confirm which agents are running. Nothing was removed. Choose Check again.");
+    if (running > 0)
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Running agents must stop before this app can be removed.", { native: { code: "SEATS_ACTIVE" } });
+    if (declaration.kind === "paths" && !matchesRemovalProgram(app.name, declaration.paths, host.program))
+      throw new CommandFailure("refused", "UNSUPPORTED", `Cotal can't remove this copy of ${app.install?.title ?? app.name}. Nothing was removed.`);
   }
   // The last moment at which a stop means that nothing was changed.
   stopIfCancelled(host.signal);

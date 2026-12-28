@@ -373,6 +373,7 @@ function runningStep(status: DaemonStatus | undefined, version: string, owner: R
   if (owner.outcome !== "ok") return unchecked("service-running", "Not checked yet: the background service must be set up first.");
   // The person may have stopped it, so starting it asks first.
   if (!status) return { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is not running.", change: "Start the background service." };
+  if ((compareVersions(status.version, version) ?? 0) > 0) return { step: "service-running", outcome: "ok", found: "The background service runs a newer version than this app." };
   if (status.version !== version) return { step: "service-running", outcome: "fix", found: "The background service runs a different version than this app.", change: "Restart the background service when no agent is running." };
   return { step: "service-running", outcome: "ok", found: "The background service is running." };
 }
