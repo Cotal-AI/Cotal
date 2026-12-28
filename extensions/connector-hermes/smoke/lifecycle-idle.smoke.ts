@@ -79,7 +79,7 @@ const refuse = (reason: unknown, status: unknown, retry = false) => hermesHookHa
 await hermesHookHandle(agent, { hook_event_name: "pre_llm_call" });
 check("a turn whose requests are answered writes no condition", conditions.length === 0, conditions);
 await refuse("rate_limit", 429, true);
-check("a request Hermes sends again by itself shows retrying, with Hermes's reason", shown() === "retrying/rate_limit/HTTP 429", shown());
+check("a request Hermes sends again by itself shows retrying, with Hermes's reason", shown() === "retrying/rate_limit/The turn failed and is tried again (429).", shown());
 await hermesHookHandle(agent, { hook_event_name: "api_request_answered" });
 check("the next answer clears it", conditions.at(-1) === null, conditions);
 await hermesHookHandle(agent, { hook_event_name: "post_llm_call" });
@@ -87,21 +87,21 @@ check("and the turn then ends as done", calls.at(-1) === "set:idle" && failure =
 
 await hermesHookHandle(agent, { hook_event_name: "pre_llm_call" });
 await refuse("auth", 401);
-check("a refused request shows its cause while the turn still runs", shown() === "auth/auth/HTTP 401" && agent.status === "working", shown());
+check("a refused request shows its cause while the turn still runs", shown() === "auth/auth/The model provider refused the sign-in (401)." && agent.status === "working", shown());
 await gatewayIdle(agent, { idle: () => true });
-check("a run Hermes gave up on ends idle, with the cause still shown", calls.at(-1) === "set:idle" && shown() === "auth/auth/HTTP 401", shown());
-check("and its run turns yield blocked with that cause", failure === "auth, HTTP 401", failure);
+check("a run Hermes gave up on ends idle, with the cause still shown", calls.at(-1) === "set:idle" && shown() === "auth/auth/The model provider refused the sign-in (401).", shown());
+check("and its run turns yield blocked with that cause", failure === "The model provider refused the sign-in (401).", failure);
 await hermesHookHandle(agent, { hook_event_name: "pre_llm_call" });
 check("the next turn starts without it", conditions.at(-1) === null, conditions.at(-1));
 
 await refuse("server_error", 500, true);
 await gatewayIdle(agent, { idle: () => true });
-check("a turn that ends between two attempts shows the cause, not retrying", shown() === "server/server_error/HTTP 500", shown());
+check("a turn that ends between two attempts shows the cause, not retrying", shown() === "server/server_error/The model provider had an error (500).", shown());
 for (const [reason, code] of [["timeout", "failed"], ["constructor", "failed"], ["No such: key-canary", "failed"], [undefined, "failed"], ["model_not_found", "model"]] as const) {
   await hermesHookHandle(agent, { hook_event_name: "pre_llm_call" });
   await refuse(reason, undefined);
   const c = conditions.at(-1);
-  check(`the reason ${JSON.stringify(reason)} reads ${code}`, c?.code === code && c.message === undefined && c.source === (reason?.includes(" ") ? undefined : reason), c);
+  check(`the reason ${JSON.stringify(reason)} reads ${code}`, c?.code === code && !JSON.stringify(c).includes("canary") && c.source === (reason?.includes(" ") ? undefined : reason), c);
 }
 
 const EXPECTED_CELLS = 33;

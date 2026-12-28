@@ -12,7 +12,7 @@
  * Hermes hook names into the `hook_event_name` values switched on below.
  */
 import type { HookEvent, MeshAgent } from "@cotal-ai/connector-core";
-import type { PresenceCondition, PresenceConditionCode } from "@cotal-ai/core";
+import { reportedCondition, type PresenceConditionCode } from "@cotal-ai/core";
 import type { BridgeServer } from "./bridge.js";
 
 /** Last tool the turn started — so `waiting` (approval) and `working` can name what it's doing. */
@@ -36,17 +36,7 @@ const REASON_CODES = new Map<unknown, PresenceConditionCode>([
 ]);
 
 /** The model request that failed last. Unset once the model answers one, or a turn starts. */
-let failedRequest: PresenceCondition | undefined;
-
-function requestFailure(ev: HookEvent): PresenceCondition {
-  const reason = typeof ev.reason === "string" && /^[a-z_]{1,64}$/.test(ev.reason) ? ev.reason : undefined;
-  return {
-    code: REASON_CODES.get(reason) ?? "failed",
-    ...(reason && { source: reason }),
-    ...(Number.isInteger(ev.status) && { message: `HTTP ${ev.status}` }),
-    since: failedRequest?.since ?? Date.now(),
-  };
-}
+let failedRequest: ReturnType<typeof reportedCondition> | undefined;
 
 async function clearFailure(agent: MeshAgent): Promise<void> {
   if (!failedRequest) return;
@@ -59,7 +49,7 @@ async function endTurn(agent: MeshAgent): Promise<void> {
   pendingTool = undefined;
   const failure = failedRequest;
   if (failure) await agent.setCondition(failure).catch(() => {});
-  await agent.setStatus("idle", undefined, failure && [failure.source ?? failure.code, failure.message].filter(Boolean).join(", "));
+  await agent.setStatus("idle", undefined, failure?.message);
   // Now idle: if ambient messages were held while busy, ask the bridge to flush them.
   if (agent.pendingWake() > 0) agent.requestWake();
 }
@@ -101,8 +91,9 @@ export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent): Promise
         await agent.setStatus("working", pendingTool);
         return {};
       case "api_request_error": // a model request failed; Hermes may send it again by itself
-        failedRequest = requestFailure(ev);
-        await agent.setCondition(ev.retry === true ? { ...failedRequest, code: "retrying" } : failedRequest);
+        const reported = { source: ev.reason, status: ev.status, since: failedRequest?.since };
+        failedRequest = reportedCondition(REASON_CODES.get(ev.reason) ?? "failed", reported);
+        await agent.setCondition(ev.retry === true ? reportedCondition("retrying", reported) : failedRequest);
         return {};
       case "api_request_answered": // the first answer after a failed request
         await clearFailure(agent);
