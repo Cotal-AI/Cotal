@@ -8,7 +8,8 @@ import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CotalEndpoint, isReachable } from "@cotal-ai/core";
+import { CotalEndpoint, isReachable, type PresenceCondition } from "@cotal-ai/core";
+import { showConnectedTurns } from "@cotal-ai/connector-core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { createCodexPersonalHost } from "../src/personal-host.js";
 
@@ -31,7 +32,8 @@ const add = (line: string) => appendFileSync(rollout, line);
 
 const env = { COTAL_ID: "coder", COTAL_NAME: "coder", COTAL_SPACE: space, COTAL_SERVERS: servers, COTAL_WORKSPACE_ROOT: home, COTAL_EVENTS: "1" };
 writeFileSync(cli, `console.log(JSON.stringify({ ok: true, env: ${JSON.stringify(env)} }));\n`);
-writeFileSync(rollout, record({ type: "session_meta" }) + started() + ended({ error: { message: "from before the connection", codex_error_info: "unauthorized" } }) + started());
+// The failure is the last record, so a publisher that read it would leave it standing.
+writeFileSync(rollout, record({ type: "session_meta" }) + started() + ended({ error: { message: "from before the connection", codex_error_info: "unauthorized" } }));
 const host = createCodexPersonalHost({
   cotal: () => [process.execPath, cli], env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH },
   thread: async (id) => ({ id, cwd: project, path: rollout }),
@@ -56,13 +58,17 @@ try {
   await observer.start();
   host.account(undefined, { threadId: THREAD });
   await host.open(THREAD, "coder");
-  await shows("the turn that connects a conversation shows as working, and an earlier failure is not shown", { status: "working" });
+  await shows("the turn that connects a conversation shows as working", { status: "working" });
   add(ended());
-  await shows("it is idle when that turn ends", { status: "idle" });
+  await shows("it is idle when that turn ends, and a failure from before the connection is not shown", { status: "idle" });
   add(started());
   await shows("a turn shows as working", { status: "working" });
+  add(record({ type: "task_complete", turn_id: "another-turn", error: { codex_error_info: "unauthorized" } }));
+  await new Promise((r) => setTimeout(r, 1_500));
+  check("the end of another turn does not end it", seen()?.status === "working" && seen()?.code === undefined, seen());
+  add(`null\n7\n${JSON.stringify({ timestamp: { toString: null, valueOf: null }, type: "event_msg", payload: { type: "task_complete", turn_id: `turn-${turn}` } })}\n`);
   add(ended());
-  await shows("a finished turn shows as idle", { status: "idle" });
+  await shows("a finished turn shows as idle, also after lines that hold no record", { status: "idle" });
   add(started() + ended({ error: { message: "You've hit your usage limit. made-up-words", codex_error_info: "usage_limit_exceeded" } }));
   await shows("a turn stopped by the quota says so", { status: "idle", code: "billing", source: "usageLimitExceeded" });
   check("Codex's own error text is not in presence", !JSON.stringify(observer.getRoster()).includes("made-up-words"), observer.getRoster());
@@ -70,6 +76,21 @@ try {
   await shows("the next turn clears it", { status: "working" });
   add(record({ type: "turn_aborted", turn_id: `turn-${turn}`, reason: "interrupted" }));
   await shows("a turn the person stopped is idle with no failure", { status: "idle" });
+
+  const writes: (string | undefined)[] = [];
+  let away = false;
+  const turns = showConnectedTurns({
+    async setStatus(status: string) { if (away) throw new Error("the mesh is away"); writes.push(status); },
+    async setCondition(condition: PresenceCondition | null) { writes.push(condition?.code); },
+  });
+  away = true;
+  turns({ at: 10, ended: true, failure: { code: "auth", since: 10 } });
+  away = false;
+  turns({ at: 20, ended: false });
+  check("a turn's start clears a failure whose idle never went out", writes.join() === "working,auth,,working", writes);
+  turns({ at: Number.NaN, ended: true });
+  turns({ at: 15, ended: true });
+  check("an edge with no readable time is left out, and an older one after it too", writes.length === 4, writes);
 } catch (error) {
   check("the connected conversation ran to completion", false, (error as Error).stack ?? String(error));
 } finally {

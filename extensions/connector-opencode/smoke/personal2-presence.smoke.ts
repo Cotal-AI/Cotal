@@ -51,11 +51,11 @@ try {
   await observer.start();
   add({ type: "user", text: "an earlier turn" });
   add({ type: "idle", outcome: "failed", error: { type: "provider.auth", message: "from before the connection" } });
-  add({ type: "user", text: "connect" });
+  // The failure is the last message, so a publisher that read it would leave it standing.
   await host.open(SESSION, "chat");
-  await shows("the turn that connects a chat shows as working, and an earlier failure is not shown", "working");
+  await shows("the turn that connects a chat shows as working", "working");
   add({ type: "idle", outcome: "succeeded" });
-  await shows("it is idle when that turn ends", "idle");
+  await shows("it is idle when that turn ends, and a failure from before the connection is not shown", "idle");
   add({ type: "user", text: "a question" });
   await shows("a turn shows as working", "working");
   add({ type: "user", text: "a prompt that joins it" });

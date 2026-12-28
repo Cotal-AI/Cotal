@@ -290,11 +290,12 @@ ${readFileSync(join(codexHome, "config.toml"), "utf8")}`);
     check("A's own activity reaches its event channel", frames.some((f) => f.includes("RUN_STARTED")));
 
     // The roster follows B's own turns.
+    await until(() => online("codex_b")[0]?.status === "idle", "B did not read idle after its turn");
     const refused = b.say("USED_UP_QUOTA");
     await until(() => online("codex_b")[0]?.status === "working", "B did not read working during its turn");
     await refused;
-    await until(() => online("codex_b")[0]?.condition?.code === "billing", "B's used-up quota was not shown");
-    check("a conversation reads working during its turn, and says so when its quota is used up", online("codex_b")[0]?.status === "idle");
+    await until(() => online("codex_b")[0]?.condition?.code === "billing" && online("codex_b")[0]?.status === "idle", "B's used-up quota was not shown");
+    check("a conversation reads working during its turn, and says so when its quota is used up", true);
 
     // Channel selection: A joins and posts on its selected channel; B reads it there.
     const joinedA = await a.call("cotal_join", { connection_id: idA, channel: "general" });

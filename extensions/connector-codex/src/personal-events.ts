@@ -19,15 +19,24 @@ const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 
 export type { CodexPersonalEvents } from "@cotal-ai/connector-core";
 
-/** The turn a rollout record starts or ends, or undefined for any other record. The rollout names an
+/** Reads the turn a rollout record starts or ends, or undefined for any other record and for the end of
+ *  a turn other than the running one. A rollout line can hold any JSON value. The rollout names an
  *  error's kind in snake case, where the app-server uses camel case. */
-function rolloutTurn(record: CodexRecord): ConnectedTurnEdge | undefined {
-  const { type, error } = (record.payload ?? {}) as { type?: string; error?: { codex_error_info?: unknown } | null };
-  if (record.type !== "event_msg" || (type !== "task_started" && type !== "task_complete" && type !== "turn_aborted")) return undefined;
-  const at = Date.parse(record.timestamp ?? "");
-  if (type === "task_started" || !error) return { at, ended: type !== "task_started" };
-  const kind = JSON.stringify(error.codex_error_info ?? null).replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-  return { at, ended: true, failure: codexCondition({ codexErrorInfo: JSON.parse(kind) as unknown }) };
+function rolloutTurns(): (record: CodexRecord | null) => ConnectedTurnEdge | undefined {
+  let running: unknown;
+  return (record) => {
+    const { type, turn_id: turn, error } = (record?.payload ?? {}) as { type?: string; turn_id?: unknown; error?: { codex_error_info?: unknown } | null };
+    if (record?.type !== "event_msg" || (type !== "task_started" && type !== "task_complete" && type !== "turn_aborted")) return undefined;
+    const at = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
+    if (type === "task_started") {
+      running = turn;
+      return { at, ended: false };
+    }
+    if (running !== undefined && turn !== undefined && turn !== running) return undefined;
+    if (!error) return { at, ended: true };
+    const kind = JSON.stringify(error.codex_error_info ?? null).replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+    return { at, ended: true, failure: codexCondition({ codexErrorInfo: JSON.parse(kind) as unknown }) };
+  };
 }
 
 /** Publish the thread's rollout from `start`, a position taken from the file itself. Codex appends
@@ -36,6 +45,7 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
   threadId: string, rollout: string, start: string): CodexPersonalEvents {
   let mapper: CodexMapper | undefined;
   const show = showConnectedTurns(agent);
+  const turnOf = rolloutTurns();
   const events = new AguiEmitterHolder<CodexRecord>(async (path: string) => {
     await agent.whenConnected(20_000);
     const workspaceRoot = resolveEventsStateRoot(env);
@@ -51,7 +61,7 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
     const emitter = await AguiEmitter.start<CodexRecord>({
       endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source,
       map: (record) => {
-        const turn = rolloutTurn(record);
+        const turn = turnOf(record);
         if (turn) show(turn);
         return map(record);
       },
