@@ -370,7 +370,7 @@ To use the folder's settings, open Claude Code in that folder once, choose **Yes
 
 The launch is refused when Cotal cannot read Claude Code's record. If you set `CLAUDE_CONFIG_DIR`, give it a full path: Claude Code looks for any other path in the session's own folder.
 
-Incoming messages use the structured seat's own prompt path. They do not use the interactive seat's Channel or command-reader startup proof. Waiting messages go together into one turn, up to 16,000 characters. A longer message gets a turn of its own, after the run turns that wait. One over 4 MB stays queued, because the structured input takes no more. The broker's own limit is 1 MB per message unless you raise it.
+Incoming messages use the structured seat's own prompt path. They do not use the interactive seat's Channel or command-reader startup proof. Waiting messages go together into one turn, up to 16,000 characters. A longer message gets a turn of its own, after the run turns that wait. The structured input takes 4 MB of JSON at once, so a message that comes close to that with the heading Cotal gives it stays queued. The broker's own limit is 1 MB per message unless you raise it.
 
 The owner can search the model aliases and effort levels that the running structured session reported at initialization with `model-choices`. Searching does not switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. Leaving effort out of a model switch lets Claude Code choose the level.
 

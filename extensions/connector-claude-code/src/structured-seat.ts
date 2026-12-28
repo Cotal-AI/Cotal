@@ -358,25 +358,25 @@ export class StructuredSeat implements CommandDispatcher {
         const text = formatInjection([...fitting, item]);
         if (!text) continue;
         if (text.length > INBOX_MAX_CHARS) {
+          // One that Claude Code's input cannot take at all stays queued, and nothing waits for it.
+          if (!fitsFrame(formatInjection([item]) ?? "")) continue;
           // It goes alone, after the smaller messages before it and the run turns, and everything behind it waits too.
           behind = fitting.length > 0 || this.agent.peekPendingTurns() !== undefined;
           if (behind) break;
-          if (!fitsFrame(text)) continue;
         }
         fitting.push(item);
       }
       return fitting;
     });
+    const messages = formatInjection(items) ?? "";
     // Read once nothing is waited for any more: a run turn can come, end or pass its deadline during the wait above.
-    const turns = this.agent.peekPendingTurns();
-    // One that came goes first here too. The large message stays queued and is chosen again.
-    const shown = turns && (formatInjection(items)?.length ?? 0) > INBOX_MAX_CHARS ? [] : items;
-    const messages = formatInjection(shown) ?? "";
+    // A large message that was taken goes now, alone, so a run turn that came meanwhile has the next turn.
+    const turns = messages.length > INBOX_MAX_CHARS ? undefined : this.agent.peekPendingTurns();
     const hint = this.pullHint ? "A Cotal mention is waiting. Read it with cotal_inbox." : "";
     const text = [turns?.text, messages, hint].filter(Boolean).join("\n\n");
     // What a large message waited for can be gone by now. Nothing else would ask for it again.
     if (!text || this.turnState || this.dead) return behind;
-    const keys = shown.map((item) => item.recvKey);
+    const keys = items.map((item) => item.recvKey);
     if (!this.agent.holdInFlight(keys)) return false;
     // A once task is handed over at most once, so its permit is taken right before the send.
     if (turns && !this.agent.claimTurns(turns.goalIds)) { this.agent.releaseInFlight(keys); return false; }

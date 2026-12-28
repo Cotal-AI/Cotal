@@ -224,6 +224,16 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   check("a message Claude Code's input cannot take stays queued and holds up no other one, and one it can take goes", held.map((keys) => keys.join()).join(" ") === "dm-2 dm-3", held);
 }
 {
+  const { claude, held } = inboxRig(["small one", "x".repeat(5 * 1024 * 1024), "small two"], () => "a waiting run turn");
+  await flush();
+  const text = claude.users()[0] ?? "";
+  check("a message Claude Code's input cannot take holds up no other one beside a run turn either",
+    ["a waiting run turn", "small one", "small two"].every((part) => text.includes(part)) && held.map((keys) => keys.join()).join(" ") === "dm-1,dm-3", { held, sent: text.slice(0, 400) });
+  claude.replay();
+  claude.result();
+  await flush();
+}
+{
   const run = "r".repeat(3.5 * 1024 * 1024), large = "x".repeat(1024 * 1024);
   const { claude, held, fatal } = inboxRig([large, "small"], () => run);
   await flush();
@@ -236,10 +246,10 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   let asked = 0;
   const { claude, held } = inboxRig(["x".repeat(60_000), "small"], () => asked++ ? "a run turn that comes while the messages are chosen" : undefined);
   await flush();
-  const first = { sent: claude.users().map((t) => t.slice(0, 60)), held: held.length };
+  const first = { large: claude.users()[0]?.includes("x".repeat(60_000)) === true, run: claude.users()[0]?.includes("a run turn") === true, held: held.map((keys) => keys.join()) };
   for (let turns = 0; turns < 3; turns++) { claude.replay(); claude.result(); await flush(); }
-  check("a run turn that comes while a large message is chosen goes first, and the message after it",
-    first.sent.join() === "a run turn that comes while the messages are chosen" && first.held === 0 && held.map((keys) => keys.join()).join(" ") === "dm-1 dm-2", { first, held });
+  check("a large message that was taken is shown, and a run turn that came meanwhile has the next turn",
+    first.large && !first.run && first.held.join() === "dm-1" && claude.users().length === 2 && claude.users()[1]!.startsWith("a run turn that comes") && held.map((keys) => keys.join()).join(" ") === "dm-1 dm-2", { first, held });
 }
 {
   let asked = 0;
