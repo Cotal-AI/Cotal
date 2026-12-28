@@ -68,7 +68,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { applyServiceHiddenApplication, connectorPrograms, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
 import { canPrompt } from "./meshes-wizard.js";
-import { setupHarnessRemedy, setupProviderAvailable } from "./setup-harness-readiness.js";
+import { setupHarnessProblem, setupProviderAvailable } from "./setup-harness-readiness.js";
 import type { ManagedLaunchResult } from "@cotal-ai/workspace/launch";
 import { joinedAgentRows } from "./agents.js";
 import type { SetupStackStartResult } from "./setup-start.js";
@@ -759,7 +759,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   if (candidate.missing.length > 0) recordTelemetryError("the selected agent application was unavailable during setup");
   const problems: Problem[] = [
     ...(candidate.missing.length > 0
-      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: setupHarnessRemedy(candidate) }]
+      ? [setupHarnessProblem(candidate)]
       : failed
         ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
         : []),

@@ -15,6 +15,8 @@ import type { UserTokenIssuer } from "./issuer.js";
 import type { ServiceHostGranter, ServiceHostRequest, ServiceHostResult, ServiceProposalTombstoneView, ServiceProposalView } from "./service-host-contract.js";
 import { serviceRegisterHostRequest, type ServiceHostOperations, type ServiceServeOperation, type ServiceServeResult } from "./service-host-ops.js";
 import { serviceHostOperationId } from "./service-host-kernel.js";
+import type { ServiceRequestAdmission } from "./service-request-admission.js";
+import type { ValidatedUserToken } from "./token.js";
 
 export const SERVICE_ENDPOINT_AUTHORITY_PATH = "/service-endpoint-authority";
 /** The authenticated host route: an owner's decisions and reads with a fresh IdP proof on either
@@ -38,7 +40,22 @@ export function serviceHostGranterFor(request: { operation: unknown; input: unkn
 
 /** What one face serves: the receiver's own account and space, the engine its plane opened, and
  *  the issuer that signs serving material once the engine has fixed its bounds. */
-export interface ServiceAuthorityDoor { space: string; accountPublicKey: string; engine: ServiceHostOperations; material?: ServiceMaterialIssuer }
+export interface ServiceAuthorityDoor { space: string; accountPublicKey: string; engine: ServiceHostOperations; material?: ServiceMaterialIssuer; admitRequest?: ServiceRequestAdmission }
+
+/** Private arm of the existing authority door. A service bearer supplies the entire selector. */
+export async function answerServiceRequestAdmission(door: ServiceAuthorityDoor, subject: string, token: ValidatedUserToken): Promise<ServiceAuthorityReply> {
+  if (!door.admitRequest) return { status: 422, body: { error: "unsupported" } };
+  const witness = token.act.service?.witness;
+  const refused = { status: 403, body: { decision: "refused", subject } };
+  if (token.act.view !== "service-endpoint" || token.act.service?.duty !== "serve" || !witness ||
+      witness.space !== door.space || witness.accountPublicKey !== door.accountPublicKey) return refused;
+  try {
+    return { status: 200, body: { decision: await door.admitRequest(subject, witness, token), subject } };
+  } catch (error) {
+    if (error instanceof EpEnvelopeError && (error.code === "permission-denied" || error.code === "expired")) return refused;
+    return { status: 503, body: { error: "unavailable" } };
+  }
+}
 /** Signs the access bearer and renewal proof of a current registration; it checks nothing else. */
 interface ServiceMaterialIssuer {
   issueServiceAccess(claims: { witness: ServiceRegistrationWitness; expiresAt: number }): Promise<string>;

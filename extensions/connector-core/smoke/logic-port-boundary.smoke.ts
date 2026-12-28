@@ -60,6 +60,7 @@ const AGENT_OWNER_SIDE: Record<string, string> = {
   "await this.ep.stop({ publishOffline });": "lifecycle: stop even if the ordered shutdown is delayed",
   "await this.ep.reconnect();": "lifecycle",
   "this.ep.retryNow();": "lifecycle",
+  "retryAfterManagerRecovery(): boolean { return wakesAfterManagerRecovery(this, this.settledTurns.values()) && this.ep.retryAfterManagerRecovery(); }": "lifecycle: dial again at once",
   'return awaitEdge(this.ep, "connection", (e) => e?.connected ?? this._connected, timeoutMs);': "edge listener",
 };
 

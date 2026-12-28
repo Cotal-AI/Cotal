@@ -237,6 +237,8 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         allowPublish: { type: "array", items: { type: "string" } },
       },
     },
+    // `false` starts the agent without a file permission, whatever its persona or its starter would give it.
+    files: { type: "boolean" },
     // The caller's own capabilities. Used only when the persona names no `capabilities`, to give its
     // helper the caller's file permission; what the caller really holds still bounds the helper.
     callerCapabilities: { type: "array", items: { type: "string" } },

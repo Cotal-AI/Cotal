@@ -13,6 +13,12 @@ import { parseServiceCallerPayloadRecord, SERVICE_CALLER_PAYLOAD_FLOOR, SERVICE_
 import type { ServiceKeys } from "./store.js";
 
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
+
+export function serviceCallerPayloadBootstrapGrants(space: string, id: string) {
+  return { publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${epAuthBucket(space)}`, `$JS.API.STREAM.INFO.KV_${recordsBucket(space)}`,
+    `$JS.API.STREAM.MSG.GET.KV_${epAuthBucket(space)}`, `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`, `$KV.${epAuthBucket(space)}.${SERVICE_CALLER_PAYLOAD_KEY}`], subscribe: [`_INBOX_${id}.>`] };
+}
+
 /** Broker-owner provisioning only. Needs the registered SYS signing seed, not operator/root seed.
  * The resulting short-lived credential can read VARZ only and is never persisted by this helper. */
 export async function mintServiceCallerPayloadObserverCreds(sys: { pub: string; signingSeed: string }): Promise<string> {
@@ -130,8 +136,7 @@ export async function bootstrapServiceCallerPayload(opts: {
   const commit = async (row: Extract<ServiceCallerPayloadRecord, { state: "asserted" }>, serverId: string, deadline: number,
     expect: "adopt" | { revision: number; body: string }): Promise<number> => {
     const writer = await beforeDeadline(deadline, () => openAuthorityClient({ onConnection: opts.onConnection, server: servers, space, dataAccount, label: "cotal:service-caller-payload-bootstrap", noReconnect: true,
-      grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${epAuthBucket(space)}`, `$JS.API.STREAM.INFO.KV_${recordsBucket(space)}`,
-        `$JS.API.STREAM.MSG.GET.KV_${epAuthBucket(space)}`, `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`, `$KV.${epAuthBucket(space)}.${SERVICE_CALLER_PAYLOAD_KEY}`], subscribe: [`_INBOX_${id}.>`] }), log: () => {} }), late => late.close());
+      grants: id => serviceCallerPayloadBootstrapGrants(space, id), log: () => {} }), late => late.close());
     const writerDeadline = setTimeout(() => { void writer.close(); }, Math.max(0, deadline - Date.now()));
     try {
       const r = await beforeDeadline(deadline, () => openLifecycleRegistry(writer.nc, space));

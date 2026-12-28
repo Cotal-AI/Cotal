@@ -84,6 +84,14 @@ export const scenes = [
   // Using it
   { name: "connected", native: working, expect: waitForText("This computer is") },
   { name: "connected-two-hosts", native: { ...working, spaces: [...catalog, listed("lab", "The lab with a name that is a good deal longer than a row is wide", "team", SELF)], status: { ...working.status, account: { ...account([connected]), accounts: [account([connected]), account([{ space: "lab", desired: true, observed: "unreachable" }], { idpUrl: SELF, label: "ada" })] }, managers: [host("acme"), starting("lab", { connection: { state: "unreachable" } })] } }, expect: waitForText("Can't reach one of your spaces") },
+  { name: "space-hidden", native: working, act: press("button", "Hide: Launch week"), expect: async page => {
+    await waitForText("1 hidden space")(page);
+    if (await page.getByRole("switch", { name: "Use Launch week on this computer" }).count()) throw new Error("the hidden space is still on the list");
+  } },
+  { name: "spaces-hidden-shown", native: working, act: steps(press("button", "Hide: Launch week"), press("button", "Hide: Ada's space"), press("button", "Show hidden spaces")), expect: async page => {
+    await waitForText("2 hidden spaces")(page);
+    if (await page.getByRole("button", { name: /^Show again: / }).count() !== 2) throw new Error("both hidden spaces can be put back");
+  } },
   { name: "no-agent-app", native: { ...working, apps: none, status: { state: "ready", account: account([connected]), managers: [host("acme", [])], agents: [] } }, expect: waitForText("Install an") },
   { name: "no-space-yet", native: { ...working, status: { account: account(), managers: [], agents: [] } } },
   { name: "no-spaces-at-all", native: { ...working, spaces: [], status: { account: account(), managers: [], agents: [] } } },
@@ -242,6 +250,9 @@ export const scenes = [
   { name: "update-downloading", native: { ...working, auto: false, update: { phase: "available", version: "0.231.0", checkedAt: Date.now() }, hold: ["app_update_download"] }, act: steps(settings, press("button", "Download update"), page => page.evaluate(() => window.__tell("desktop-update", { phase: "downloading", version: "0.231.0", downloaded: 42, total: 100 }))), expect: waitForText("42%") },
   { name: "update-restart-asks", native: { ...working, apps: none, auto: false, update: { phase: "ready", version: "0.231.0", checkedAt: Date.now() }, hold: ["agent-app-install"] }, act: steps(apps_, press("button", "Install: Claude Code"), settings, press("button", "Restart to update")), expect: waitForText("Restarting Cotal cancels what is still running here:") },
   { name: "updated", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.229.0", target: "0.230.0", phase: "installed", reopen: true } } }, expect: waitForText("Updated to Cotal 0.230.0.") },
+  { name: "updated-put-away", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.229.0", target: "0.230.0", phase: "installed", reopen: true } } }, act: steps(waitForText("Updated to Cotal 0.230.0."), press("button", "Dismiss")), expect: async page => {
+    if (await page.locator("#applied-update").count()) throw new Error("the update's end is still there after Dismiss");
+  } },
   { name: "update-failed", native: { ...working, auto: false, update: { phase: "failed", version: "0.231.0", reason: "The file didn't match.", checkedAt: Date.now() } }, expect: waitForText("Download installer") },
   { name: "update-result-unreadable", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { unreadable: true } } }, expect: waitForText("read the update result") },
   { name: "older-service", native: { ...working, status: { ...working.status, version: "0.229.0" } }, act: settings, expect: waitForText("still runs Cotal 0.229.0") },

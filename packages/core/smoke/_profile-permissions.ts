@@ -90,6 +90,7 @@ export const PROFILE_MINTS: Record<Profile, () => ProfileMint[]> = {
   "control-caller-admin": via("control-caller-admin"),
   deployer: via("deployer"),
   "agent-caller": via("agent-caller"),
+  "file-sharer": via("file-sharer"),
   "endpoint-serve": () => {
     const g = epServeGrantRows(SPACE, { endpoint: EP, instanceId: IID, epoch: EPOCH, ephemeralCommands: ["ps", "attach"] });
     return [{ name: "endpoint-serve", recorded: false, permissions: { pub: { allow: g.pub }, sub: { allow: g.sub } } }];

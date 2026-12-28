@@ -9,7 +9,7 @@ import { createSpaceAuth, credRowKey, epAuthBucket, isReachable, lifecycleHeadKe
 import { connect } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { cotalAuthProvider, ensurePinnedIdp, findManagedActor, grantActor, grantManagedActor, revokeManagedActor } from "@cotal-ai/auth";
-import { killAndAwaitExit, makeSeatRoot, privateUserHome, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, makeSeatRoot, privateUserHome, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { assertUserAuthInfo, authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import "../../../extensions/pi/dist/index.js";
 import { Manager } from "../dist/index.js";
@@ -253,7 +253,6 @@ async function worker(servers: string, previous: boolean, release: string | unde
   }
   const manager = new ctor({ workspaceRoot: root, space, servers, runtime: "pty" });
   await manager.start();
-  let released = false;
   try {
     if (previous) {
       const custody = new CustodialPtyRuntime(process.env.COTAL_SEAT_ROOT, { space, managerInstanceId: manager["managerInstanceId"] });
@@ -267,8 +266,9 @@ async function worker(servers: string, previous: boolean, release: string | unde
       }
       process.send!({ seats });
       await once(process, "message");
-      await manager.stop();
-      released = true;
+      // Hand off live seats explicitly; shutdown still tears down any seat this Manager holds.
+      const release = await manager.releaseCustodiedSeats();
+      assert.equal(release.ok, true, JSON.stringify(release));
     } else {
       await manager.reclaimReleasedSeats();
       if (process.env.RETAINED_EXPIRED_ADOPTION === "1") {
@@ -293,7 +293,7 @@ async function worker(servers: string, previous: boolean, release: string | unde
         assertAccess(readSeatRecord(root, space, cell.name)?.agent.launch, cell);
       }
     }
-  } finally { if (!released) await manager.stop({ withAgents: true }); }
+  } finally { await manager.stop({ withAgents: true }); }
 }
 
 type HeldSeat = { name: string; pid: number; uid: string; reference: NonNullable<ReturnType<CustodialPtyRuntime["reserve"]>> };
@@ -359,7 +359,7 @@ const prepared = await cotalAuthProvider.prepareServer({
 });
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
-const conf = join(root, "broker.conf");
+const conf = join(root, `${SMOKE_BROKER_TOKEN}broker.conf`);
 writeFileSync(conf, serverConfig(auth, [auth], { port, transport: { kind: "plaintext" }, storeDir: join(root, "js"), extraAccounts: prepared.extraAccounts }), { mode: 0o600 });
 const broker = spawn("nats-server", ["-c", conf], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(broker);
