@@ -1,4 +1,4 @@
-import { buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
+import { buildExecutionLaunch, buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, intersectReadLists, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider, SpawnRefused } from "@cotal-ai/core";
 import type { ControlReply, LaunchOpts, LaunchSpec, Presence, RuntimeReference } from "@cotal-ai/core";
 import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, prepareSeatSkills, previewSeatSkills, userAuthStateDir, decideLaunchConsent, type SkillChoice } from "@cotal-ai/workspace";
@@ -986,7 +986,7 @@ export class PreservedResume {
     prepared.launchOpts.skills = prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid, agent: entry.name, space: entry.space, choice: prepared.skillChoice });
     const opts: LaunchOpts = preservedExit ? { ...prepared.launchOpts, preservedExit: true } : prepared.launchOpts;
     const consent = decideLaunchConsent(opts, otherPerson(this.remoteAuthority));
-    const spec = await buildManagedLaunch(connector, consent.opts);
+    const spec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: entry.launch.cwd });
     this.deps.assertPlacementAllowed(entry.name, spec);
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, prepared.launchOpts.role), ...consent.env };
     return Object.assign(prepared, { spec });

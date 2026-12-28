@@ -110,6 +110,8 @@ cotal spawn --harness codex --opt sandbox_mode=read-only --opt approval_policy=o
 
 If a request appears both in Cotal and in the attached Codex terminal, the first answer wins. Keep the terminal available for requests Cotal can't display in full.
 
+On Linux, Codex's sandbox needs user namespaces. Before Cotal starts, resumes or wakes an agent that runs without approvals, it asks Codex to run one harmless command in that sandbox. If this computer doesn't allow the namespaces, the launch is refused with that reason. On Ubuntu 24.04, install the `bubblewrap` and `apparmor-profiles` packages and load the `bwrap-userns-restrict` AppArmor profile before trying again. After any other result, or none within 10 seconds, the launch goes on. Cotal doesn't make this test for an agent that asks for approvals, or for one whose sandbox is `danger-full-access` or `external-sandbox`, because Codex's own sandbox isn't what limits that agent.
+
 Codex's approval requests, its `request_user_input` questions and the forms an MCP server asks for
 open as prompts on the agent's `agent` endpoint, where an ACP client or another authorized caller
 answers them.
