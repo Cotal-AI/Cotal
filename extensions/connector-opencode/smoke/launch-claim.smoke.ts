@@ -17,7 +17,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { OPENCODE_MODEL_MISSING, OPENCODE_READINESS_TIMEOUT_MS, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "../src/startup.js";
+import { OPENCODE_MODEL_MISSING, OPENCODE_READINESS_TIMEOUT_MS, OPENCODE_SIGNED_OUT, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "../src/startup.js";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
 if (process.platform === "win32") skipSuite("launch-claim drives a POSIX stub opencode");
@@ -42,6 +42,7 @@ case "$1" in
     if [ "$STUB_CLEAN_EXIT" = 1 ]; then echo "serve stopped early"; exit 0; fi
     if [ -n "$STUB_REFUSE" ]; then echo "[cotal-connector] plugin loaded" >&2; echo "[cotal-connector] $STUB_REFUSE" >&2; exit 1; fi
     if [ "$STUB_MODEL_MISSING" = 1 ]; then echo '${OPENCODE_MODEL_MISSING}' >&2; exit 1; fi
+    if [ "$STUB_SIGNED_OUT" = 1 ]; then echo '${OPENCODE_SIGNED_OUT}' >&2; exit 1; fi
     if [ "$STUB_HEALTHY" = 1 ]; then
       shift
       exec '${process.execPath}' -e 'const args = process.argv.slice(1); require("node:http").createServer((req, res) => {
@@ -161,9 +162,11 @@ try {
     expect(up && ready && slow.out().includes(OPENCODE_SLOW_START_NOTICE), { up, ready, out: slow.out() });
   });
 
-  await check("a negative server model listing keeps the catalog refusal wording", async () => {
+  await check("a model that OpenCode doesn't offer and one of a provider without a sign-in are refused in words of their own", async () => {
     const wrong = launch({ STUB_MODEL_MISSING: "1", COTAL_MODEL: "trial/not-a-model" });
-    expect(await wrong.exited === 1 && wrong.out().includes("opencode's catalog does not list model \"trial/not-a-model\"; `cotal models -H opencode` lists the models (model)"), wrong.out());
+    expect(await wrong.exited === 1 && wrong.out().includes("OpenCode doesn't offer model \"trial/not-a-model\" in this agent's folder. To see models, run `cotal models -H opencode` (model)"), wrong.out());
+    const signedOut = launch({ STUB_SIGNED_OUT: "1", COTAL_MODEL: "trial/a-model" });
+    expect(await signedOut.exited === 1 && signedOut.out().includes("OpenCode isn't signed in to trial, so it can't use model \"trial/a-model\". Run `opencode auth login`, then start the agent again (model)"), signedOut.out());
   });
 
   await check("Stop during an OpenCode 1 boot reaps the server", async () => {

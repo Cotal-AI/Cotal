@@ -31,7 +31,7 @@ import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV
 import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
-import { OPENCODE_MODEL_MISSING, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "./startup.js";
+import { MODEL_REFUSALS, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { requirePrivateSeat } from './shared-store.js';
@@ -352,7 +352,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // until the handshake; after it, nothing of it is kept or shown, in headless mode too. No line of it
   // is repeated in a startup error: the native process writes both pipes, so any line could be its.
   let sessionId: string | undefined;
-  let modelMissing = false;
+  let refusedModel: ((model: string) => string) | undefined;
   let attached = false;
   let onSession: ((id: string) => void) | undefined;
   const scanner = (stderr = false): ((d: Buffer) => void) => {
@@ -364,7 +364,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       const lines = (partial + decoder.write(d)).split("\n");
       partial = lines.pop() ?? "";
       for (const line of lines) {
-        if (stderr && line.trimEnd() === OPENCODE_MODEL_MISSING) modelMissing = true;
+        if (stderr) refusedModel ??= MODEL_REFUSALS.get(line.trimEnd());
         const session = /\[cotal-session\] (\S+)/.exec(line);
         if (session) {
           sessionId = session[1];
@@ -405,8 +405,8 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       return;
     }
     const model = process.env.COTAL_MODEL?.trim();
-    if (line === 1 && modelMissing && model && !stopping) {
-      bootOutput(`opencode's catalog does not list model ${JSON.stringify(model)}; \`cotal models -H opencode\` lists the models (model)\n`);
+    if (line === 1 && refusedModel && model && !stopping) {
+      bootOutput(`${refusedModel(model)}\n`);
       process.exit(1);
     }
     if (!bootFailed && !stopping) bootOutput(

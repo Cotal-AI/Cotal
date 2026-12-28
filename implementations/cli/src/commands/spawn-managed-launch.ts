@@ -292,7 +292,7 @@ export async function launchManagedPersona(
   // lifecycle that is not running is released. A name that runs is not launched a second time.
   let reply: Awaited<ReturnType<typeof start>>;
   // Each attempt has its own notice, so waiting for a held name to be released isn't called a start. The launcher adds what a first start of OpenCode 1 may take.
-  const startOnce = () => saidWhenSlow(start(), !observer && toStdout && values.agent === "opencode" ? "OpenCode is still starting." : undefined);
+  const startOnce = () => saidWhenSlow(start(), !observer && toStdout && values.agent === "opencode" ? "The agent hasn't started yet. Cotal is still waiting." : undefined);
   try {
     let mesh: MeshTarget | undefined;
     try { mesh = resolveMeshTarget(process.cwd(), { space: flags.space, server: flags.server }); } catch { /* no registered mesh: nothing to release */ }
