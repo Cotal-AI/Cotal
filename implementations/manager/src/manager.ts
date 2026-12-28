@@ -8,7 +8,7 @@ import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInst
 import type { PersonaEndpoint, RunAdmission, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import { createRuntime, isCustodialRuntime, materializeSeatRuntime, requireRuntimeAdopt, type AgentHandle, type ExecutionRuntime, type Runtime, type RuntimeMode } from "./runtime/index.js";
 import { Retirement, retirementDeps, type TeardownTarget } from "./retirement.js";
-import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
+import type { ManagedAgent, ManagedLaunch, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 export type { ManagedAgent, SpawnAcceptance, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { ServePlane, servePlaneDeps } from "./serve-plane.js";
 import { NamesCapacity, namesCapacityDeps, type Occupancy } from "./names-capacity.js";
@@ -399,7 +399,7 @@ export interface ManagerResumeAgent {
   displayName?: string;
   role?: string;
   identity: ManagerResumeIdentity;
-  launch: {
+  launch: Pick<ManagedLaunch, "seatMode" | "unresolvedLaunchOptionKeys"> & {
     connector: string; staticManagerInstanceRoutes?: true;
     runtime: string;
     cwd: string;
@@ -435,8 +435,6 @@ export interface ManagerResumeAgent {
      *  cut captures it so the destination can reopen the same session; without it the checkpoint
      *  carries no pointer and the continuity class is capped below what the connector declares. */
     sessionStatePath?: string;
-    /** Values are deliberately not persisted: connector launch options are opaque and may be secrets. */
-    unresolvedLaunchOptionKeys?: string[];
   };
   /** Host-local files that must survive the maintenance cut, including `.cotal/run` artifacts. */
   dependencies: string[];
