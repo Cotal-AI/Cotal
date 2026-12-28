@@ -10,6 +10,10 @@ on:
         description: Probe Claude print and structured launch on a fresh Ubuntu profile
         type: boolean
         default: false
+      codex_home:
+        description: Check sign-in preservation across Codex home aliases
+        type: boolean
+        default: false
   push:
     branches: ['lane/probe-released-agent-apps*']
 permissions:
@@ -25,7 +29,7 @@ jobs:
         app: [claude, codex, opencode, pi, jcode, hermes]
         os: [windows-2022, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -67,5 +71,18 @@ jobs:
         env:
           TRIAL_PATCHED_OPENCODE: ${{ inputs.patched_opencode && matrix.app == 'opencode' && runner.os == 'Windows' }}
           TRIAL_CLAUDE_FIRST_RUN: ${{ inputs.claude_first_run && matrix.app == 'claude' && runner.os == 'Linux' }}
+          TRIAL_CODEX_HOME: ${{ inputs.codex_home && matrix.app == 'codex' }}
         shell: bash
-        run: umask 077; node scripts/released-agent-app.mjs '${{ matrix.app }}'
+        run: |
+          umask 077
+          if [[ "$TRIAL_CODEX_HOME" != true ]]; then
+            node scripts/released-agent-app.mjs '${{ matrix.app }}'
+          else
+            bad=0
+            node scripts/released-agent-app.mjs codex control || bad=1
+            node scripts/released-agent-app.mjs codex link || bad=1
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              node scripts/released-agent-app.mjs codex drive-case || bad=1
+            fi
+            exit "$bad"
+          fi

@@ -1,6 +1,6 @@
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, cpSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, homedir, tmpdir, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -21,6 +21,7 @@ const apps = {
   hermes: { protocol: "chat", model: "trial", selection: "trial", windows: "extensions/connector-hermes/src/extension.ts:103 (terminal only)" },
 };
 const spec = Object.hasOwn(apps, app) ? apps[app] : undefined;
+const codexHomeCase = app === "codex" && process.env.TRIAL_CODEX_HOME === "true" ? process.argv[3] : undefined;
 const checks = ["Cotal installs the real agent app", "the agent runs in the space", "the first model request includes the agent file", "one DM reaches the model and one reply returns", "Stop leaves no agent app process"];
 
 function releaseApp() {
@@ -77,9 +78,13 @@ function launchDiagnostic(launch, row, read) {
   return `spawn was accepted; last ps status=${diagnostic(row.status) ?? "unread"}; reason=${diagnostic(reason) ?? "not reported"}`;
 }
 
-function reportJcodeStart(work) {
+function jcodeSeat(work) {
   const key = createHash("sha256").update(`${space}\0${name}`).digest("hex").slice(0, 12);
-  const dir = join(work, ".cotal", "jcode", `${space}-${name}-${key}`, "logs");
+  return join(work, ".cotal", "jcode", `${space}-${name}-${key}`);
+}
+
+function reportJcodeStart(work) {
+  const dir = join(jcodeSeat(work), "logs");
   let fd;
   try {
     const log = readdirSync(dir, { withFileTypes: true }).filter(file => file.isFile() && /^connector-[\dTZ-]+\.log$/.test(file.name)).map(file => file.name).sort().at(-1);
@@ -209,13 +214,52 @@ function configure(home, work, address, env) {
     return;
   }
   // The host reads the seat's own config.toml. The operator's file is for discovery before launch.
-  const key = createHash("sha256").update(`${space}\0${name}`).digest("hex").slice(0, 12);
   const config = `model = "trial"\nmodel_provider = "trial"\ncheck_for_update_on_startup = false\n[model_providers.trial]\nname = "Trial"\nbase_url = "${address}/v1"\nwire_api = "responses"\nsupports_websockets = false\n[analytics]\nenabled = false\n`;
   privateFile(join(home, ".codex", "config.toml"), config);
-  privateFile(join(work, ".cotal", "codex", `${space}-${name}-${key}`, "config.toml"), config);
+  privateFile(join(codexSeat(work), "config.toml"), config);
 }
 
-async function appProcesses(root, diagnose = false) {
+function codexSeat(work) {
+  const key = createHash("sha256").update(`${space}\0${name}`).digest("hex").slice(0, 12);
+  return join(work, ".cotal", "codex", `${space}-${name}-${key}`);
+}
+
+function seedCodexAuth(home, work, env) {
+  const seat = codexSeat(work), file = join(seat, "auth.json"), ordinaryHome = join(home, ".codex");
+  // Dummy sign-in is never used outside the loopback model server.
+  const dummy = Buffer.from('{"auth_mode":"apikey","OPENAI_API_KEY":"local-trial-only"}\n');
+  let source = file;
+  if (codexHomeCase === "control") {
+    env.CODEX_HOME = ordinaryHome;
+    source = join(ordinaryHome, "auth.json");
+  } else if (codexHomeCase === "link") {
+    env.CODEX_HOME = join(home, "seat-alias");
+    symlinkSync(seat, env.CODEX_HOME, windows ? "junction" : "dir");
+  } else if (codexHomeCase === "drive-case" && windows && /^[a-z]:\\/i.test(seat)) {
+    const drive = seat[0];
+    env.CODEX_HOME = (drive === drive.toUpperCase() ? drive.toLowerCase() : drive.toUpperCase()) + seat.slice(1);
+  } else throw new Error("unsupported Codex home case");
+  privateFile(source, dummy);
+  if (codexHomeCase !== "control") {
+    const target = lstatSync(realpathSync.native(env.CODEX_HOME)), own = lstatSync(seat);
+    if (target.dev !== own.dev || target.ino !== own.ino) throw new Error("the alias does not lead to the seat");
+  }
+  return { file, source, dummy };
+}
+
+function reportCodexAuth({ file, source, dummy }, launch, running) {
+  let state = "gone", linked = false;
+  try {
+    state = readFileSync(file).equals(dummy) ? "kept" : "changed";
+    if (codexHomeCase === "control") linked = lstatSync(file).isSymbolicLink() && realpathSync.native(file) === realpathSync.native(source);
+  } catch (error) { if (error.code !== "ENOENT") throw error; }
+  const passed = state === "kept" && (codexHomeCase !== "control" || linked && running);
+  const refusal = launch.code !== 0 ? ` | ${refusalOf("spawn", launch)}` : "";
+  console.log(`${passed ? "ok" : "BAD"} Codex home ${codexHomeCase}: ${state}${refusal}`);
+  process.exitCode = passed ? 0 : 1;
+}
+
+async function appProcesses(root, diagnose = false, jcodeIdentity) {
   const norm = value => String(value ?? "").toLowerCase().replaceAll("\\", "/");
   const match = (exe, args) => {
     const image = norm(exe), command = norm(args);
@@ -232,6 +276,9 @@ async function appProcesses(root, diagnose = false) {
   const images = new Set();
   const running = readdirSync("/proc").filter(pid => /^\d+$/.test(pid)).filter(pid => {
     try {
+      if (jcodeIdentity) {
+        return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`JCODE_COTAL_LAUNCH_IDENTITY=${jcodeIdentity}`);
+      }
       const exe = realpathSync(`/proc/${pid}/exe`), args = readFileSync(`/proc/${pid}/cmdline`, "utf8");
       if (diagnose && (/\/claude\/versions\/[^/]+$/.test(norm(exe)) || norm(exe).startsWith(`${norm(root)}/`))) images.add(`${basename(dirname(exe))}/${basename(exe)}`);
       return match(exe, args);
@@ -295,6 +342,10 @@ async function trial(record, external) {
   const bin = join(home, ...parts);
   const env = environment(root, privateHome, bin);
   if (realPiProfile) Object.assign(env, { HOME: home, USERPROFILE: home, LOCALAPPDATA: process.env.LOCALAPPDATA, APPDATA: process.env.APPDATA });
+  if (codexHomeCase && windows) {
+    // The control needs the file symlink the connector normally creates for an agent's sign-in.
+    await execute("reg.exe", ["add", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock", "/v", "AllowDevelopmentWithoutDevLicense", "/t", "REG_DWORD", "/d", "1", "/f"], { timeout: 10_000, windowsHide: true });
+  }
   const run = (args, ms = 20_000, input) => cli(args, env, work, ms, input);
   const decode = reply => reply.code === 0 ? json(reply.output)?.result : undefined;
   let installerProgress = [];
@@ -313,6 +364,7 @@ async function trial(record, external) {
   const claudeProbe = !windows && app === "claude" && process.env.TRIAL_CLAUDE_FIRST_RUN === "true";
   try {
     configure(home, work, model.address, env);
+    const auth = codexHomeCase ? seedCodexAuth(home, work, env) : undefined;
     if (claudeProbe) Object.assign(env, { ANTHROPIC_AUTH_TOKEN: "local-trial-only", ANTHROPIC_BASE_URL: model.address, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
     const seed = await run(["ext", "seed"], 180_000);
     if (external && seed.code === 0 && process.env.TRIAL_PATCHED_OPENCODE === "true") await overlayOpenCode(run, root);
@@ -363,6 +415,10 @@ async function trial(record, external) {
       if (current) lastRow = current;
       return current?.status === "running" ? current : undefined;
     }, 60_000);
+    if (auth) {
+      reportCodexAuth(auth, launch, Boolean(row));
+      return;
+    }
     record(Boolean(row), row ? "" : launchDiagnostic(launch, lastRow, readPs));
     if (!row && app === "jcode") reportJcodeStart(work);
     const first = row && await until(() => model.seen[0], 60_000);
@@ -372,11 +428,18 @@ async function trial(record, external) {
     else record(false, "no running agent to address");
 
     const processScope = realPiProfile ? join(home, ".pi", "agent") : root;
-    const running = row ? await appProcesses(processScope, app === "claude" && !windows) : [];
+    let jcodeIdentity;
+    if (row && app === "jcode") {
+      // The SDK starts the native Jcode tree with a private identity, even when its argv names no trial path.
+      const record = join(jcodeSeat(work), "cotal-launch.json");
+      const identity = existsSync(record) ? json(readFileSync(record, "utf8"))?.identity : undefined;
+      if (typeof identity === "string" && /^[A-Za-z0-9_-]{32}$/.test(identity)) jcodeIdentity = identity;
+    }
+    const running = row ? await appProcesses(processScope, app === "claude" && !windows, jcodeIdentity) : [];
     const stop = await run(["stop", name, "--space", space, "--json"], 35_000);
     const stopped = running.length && stop.code === 0 && await until(async ms => {
       const read = await rows(Math.min(ms, 10_000));
-      return read && !read.some(item => item.name === name && item.status === "running") && !(await appProcesses(processScope)).length;
+      return read && !read.some(item => item.name === name && item.status === "running") && !(await appProcesses(processScope, false, jcodeIdentity)).length;
     }, 30_000);
     record(Boolean(stopped), running.length ? "the stop or process exit could not be verified" : "no real agent app process was identified before Stop");
   } finally {
@@ -402,6 +465,10 @@ async function roundTrip({ run, decode, model, markers, record }) {
 
 let ok = 0, bad = 0, notOffered = 0;
 function record(passed, reason) {
+  if (codexHomeCase) {
+    if (!passed) { console.log(`BAD Codex home ${codexHomeCase}: not checked | ${reason}`); process.exitCode = 1; }
+    return;
+  }
   const check = checks[ok + bad + notOffered];
   if (passed) { ok++; console.log(`ok ${check}${check === checks[3] ? `: ${reason}` : ""}`); }
   else { bad++; console.log(`BAD ${check}: ${reason}`); }
@@ -417,9 +484,11 @@ if (spec) {
     }
     if (!unmanaged) await trial(record, external);
   } catch { if (ok + bad + notOffered < checks.length) record(false, "trial could not complete this check"); }
-  while (ok + bad + notOffered < checks.length) record(false, "an earlier check prevented this check");
+  while (!codexHomeCase && ok + bad + notOffered < checks.length) record(false, "an earlier check prevented this check");
 } else {
   while (bad < checks.length) record(false, "unknown app");
 }
-console.log(`RESULT ${app} ${system} ok=${ok} bad=${bad} notOffered=${notOffered}${app === "hermes" && !windows ? " model=spawn.env" : ""}`);
-process.exitCode = bad ? 1 : 0;
+if (!codexHomeCase) {
+  console.log(`RESULT ${app} ${system} ok=${ok} bad=${bad} notOffered=${notOffered}${app === "hermes" && !windows ? " model=spawn.env" : ""}`);
+  process.exitCode = bad ? 1 : 0;
+}
