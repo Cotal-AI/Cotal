@@ -41,6 +41,7 @@ import {
   fetchIdpJwt,
   generateSigningKey,
   IdpDeviceAuthorizationRefusedError,
+  isNotCotal,
   IdpLoginCancelled,
   IdpTokenServerError,
   IdpUnreachableError,
@@ -1620,6 +1621,7 @@ console.log("Z) the token and device routes refuse a redirect");
     check(`device code route ${status}: the redirect's target gets no request`, second.hits === 0, second);
     check(`device code route ${status}: refused by name, as a refused device authorization`, refusal(code.error, status, "/device/code") &&
       code.error instanceof IdpDeviceAuthorizationRefusedError && first.poll === 0, String(code.error));
+    check(`device code route ${status}: known as an answer that isn't Cotal's`, isNotCotal(code.error), String(code.error));
   }
   for (const status of [307, 308, 302]) {
     const poll = await attempt("device token route", "poll", status, () => deviceLogin({ idpUrl: base, clientId: CLIENT_ID, onPrompt: () => {} }));

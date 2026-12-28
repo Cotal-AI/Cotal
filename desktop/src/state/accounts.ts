@@ -1,7 +1,7 @@
 import { codeOf, uncertain } from "../lib/bridge";
 import { Store } from "../lib/store";
 import { accessChanged, accessFailureCopy, accessMore, accessResultCopy, accessRestored, accessTargets, ACCESS_QUESTION, accessTargetCopy, changedLogoutAccount, logoutOutcome, logoutRequest, logoutReviewCopy, logoutReviewRequest, reviewedLogout, reviewFor, reviewRequired, type LogoutReview } from "../logout-review";
-import { canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
+import { canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, isCotalCloudIdp, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, type DisconnectReview } from "../removal";
 import type { SpaceRow } from "../space-rows";
 import { ACCOUNT_SPACES_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
@@ -51,8 +51,9 @@ export class Accounts extends Store<AccountsState> {
         return this.approvals.during(provider, handle, (signal, show) => this.app.bridge.request({ op: "login", idp: provider }, { signal, onEvent: show }));
       });
       if (result.outcome !== "signed-in") {
-        const reason = String(result.reason ?? "refused");
-        throw new DaemonRefusal(reason === "unreachable" ? "SIGN_IN_UNREACHABLE" : reason.toUpperCase().replaceAll("-", "_"), String(result.message ?? "Sign-in was not completed."));
+        // Only another server's address was typed, so only there can it be the wrong one.
+        const reason = String(result.reason ?? "refused"), typed = !isCotalCloudIdp(provider);
+        throw new DaemonRefusal(typed && result.notCotal === true ? "NOT_COTAL" : reason === "unreachable" ? typed ? "ADDRESS_UNREACHABLE" : "SIGN_IN_UNREACHABLE" : reason.toUpperCase().replaceAll("-", "_"), String(result.message ?? "Sign-in was not completed."));
       }
       update({ line: "Reading your spaces…", way: "leave" });
       // The service names the account first, so that the list counts as its own.

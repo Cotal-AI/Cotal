@@ -180,6 +180,10 @@ export class IdpTokenServerError extends Error {}
 /** The provider refused the initial device-code request, before approval or persistence. */
 export class IdpDeviceAuthorizationRefusedError extends Error {}
 
+const NOT_COTAL = "not-cotal";
+/** Whether the address did answer a sign-in, but not the way a Cotal server does: with a redirect, another page or no such route. */
+export const isNotCotal = (error: unknown): boolean => error instanceof Error && error.cause === NOT_COTAL;
+
 /** The provider explicitly denied this device approval. */
 export class IdpDeviceApprovalDeniedError extends Error {}
 
@@ -269,7 +273,7 @@ async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal): Pro
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
       throw new IdpUnreachableError(`idp request to ${url} timed out reading the response body - the IdP flushed headers then stalled`);
-    throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`);
+    throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`, e instanceof SyntaxError ? { cause: NOT_COTAL } : undefined);
   }
 }
 
@@ -331,7 +335,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: opts.clientId }),
   }, opts.signal);
-  await refuseRedirect(res, `${base}/device/code`, (message) => new IdpDeviceAuthorizationRefusedError(message));
+  await refuseRedirect(res, `${base}/device/code`, (message) => new IdpDeviceAuthorizationRefusedError(message, { cause: NOT_COTAL }));
   if (res.status >= 500) {
     await res.body?.cancel().catch(() => {});
     throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
@@ -340,6 +344,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     const e = await oauthError(res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
       `idp login: ${base} refused the device authorization (${e.error ?? `HTTP ${res.status}`}: ${e.error_description ?? "no detail"})`,
+      // A sign-in server names its error. Whatever stands before it may ask to wait.
+      e.error === undefined && res.status !== 408 && res.status !== 429 ? { cause: NOT_COTAL } : undefined,
     );
   }
   const grant = await idpJson<{
@@ -357,14 +363,14 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   // is not a sane grant — refuse, don't clamp.
   const sane = (v: unknown, max: number): v is number => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= max;
   if (
-    typeof grant.device_code !== "string" || !grant.device_code ||
+    !grant || typeof grant.device_code !== "string" || !grant.device_code ||
     typeof grant.user_code !== "string" || !grant.user_code ||
     typeof grant.verification_uri !== "string" || !grant.verification_uri ||
     typeof grant.verification_uri_complete !== "string" || !grant.verification_uri_complete ||
     !sane(grant.expires_in, 86_400) ||
     (grant.interval !== undefined && !sane(grant.interval, 300))
   )
-    throw new Error(`idp login: ${base} returned a malformed device grant - refusing to poll on it`);
+    throw new Error(`idp login: ${base} returned a malformed device grant - refusing to poll on it`, { cause: NOT_COTAL });
   const retry = opts.migrationFrom === undefined ? "repeat your original login command with the same provider and options" : `run \`cotal login --migrate-from ${normalizeIdpUrl(opts.migrationFrom)}\` again`;
   const expired = `idp login: the device code expired after ${grant.expires_in}s without approval - ${retry}`;
   // The code's lifetime runs from the grant, so a prompt that never settles fails the login at

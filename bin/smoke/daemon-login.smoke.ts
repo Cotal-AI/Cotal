@@ -39,6 +39,7 @@
  *  L18 initial refusals stay typed when the optional error body is null or has non-string fields.
  *  L19 replacing an account names the previous subject in human and plain reports, and in JSON;
  *      first sign-ins and same-subject repeats report no replacement.
+ *  L20 an address that answers with a page or without a sign-in is told apart from a refusal, a request to wait and a server in trouble.
  *
  * Run: tsx bin/smoke/daemon-login.smoke.ts   (Linux only)
  */
@@ -671,6 +672,33 @@ try {
   });
 
   // ---- L16: a sign-in denied at the verification page reaches the terminal as a typed refusal ----
+  await cell("L20 an address that answers, but not as Cotal", async () => {
+    const { paths, home } = fresh();
+    const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
+    const page = "<!doctype html><title>Sign in first</title>", named = JSON.stringify({ error: "invalid_client", error_description: "no such client" });
+    try {
+      for (const [name, override, reason, notCotal] of [
+        ["another page", { status: 200, body: page }, "refused", true],
+        ["JSON that is no answer to a sign-in", { status: 200, body: "null" }, "refused", true],
+        ["no such page", { status: 404, body: page }, "authorization-refused", true],
+        ["a gate that refuses", { status: 403, body: page }, "authorization-refused", true],
+        ["Cotal's own refusal", { status: 400, body: named }, "authorization-refused", undefined],
+        ["a request to wait", { status: 429, body: page }, "authorization-refused", undefined],
+        ["a server in trouble", { status: 503, body: page }, "unreachable", undefined],
+      ] as const) {
+        resetScripted();
+        codeOverride = override;
+        const w = await wire(paths.socket);
+        w.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
+        const r = resultOf(await w.next(isResult, 10000));
+        check(`L20 ${name}: ${reason}${notCotal ? ", and not Cotal's" : ""}`, r.outcome === "failed" && r.reason === reason && r.notCotal === notCotal, r);
+        check(`L20 ${name}: the answer isn't passed on, and nothing is asked again`, !JSON.stringify(w.frames).includes("Sign in first") && totalHits() === 1, { frames: w.frames, hits });
+        w.end();
+        await w.closed;
+      }
+    } finally { codeOverride = undefined; await d.close(); }
+  });
+
   await cell("L16 a denied sign-in through the CLI", async () => {
     resetScripted();
     const { paths, rt, home } = fresh();

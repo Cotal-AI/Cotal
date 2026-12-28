@@ -97,6 +97,7 @@ export {
   IdpLoginCancelled,
   IdpUnreachableError,
   IdpDeviceAuthorizationRefusedError,
+  isNotCotal,
   IdpSessionRejectedError,
   SavedAccountsUnreadableError,
   IdpRateLimitedError,

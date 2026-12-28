@@ -172,6 +172,20 @@ export function canonicalProvider(value: string): string {
   return url.origin + (path || "/api/auth");
 }
 
+/** The sign-in address for what a person types: a server with or without https://, or any of its pages as the browser shows it. An address
+ *  that ends in "auth" is the sign-in address itself. */
+export function typedProvider(value: string): string {
+  const text = value.trim();
+  if (!text) throw new Error("Enter a web address, such as cotal.example.com.");
+  let url: URL;
+  try { url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`); }
+  catch { throw new Error("That isn't a web address. It should look like cotal.example.com."); }
+  url.search = url.hash = "";
+  if (!/\/auth\/*$/.test(url.pathname)) url.pathname = "/";
+  try { return canonicalProvider(url.href); }
+  catch { throw new Error("Use an address that starts with https:// and has no name or password in it."); }
+}
+
 export function sameProvider(left: string | undefined, right: string | undefined): boolean {
   if (!left || !right) return false;
   try { return canonicalProvider(left) === canonicalProvider(right); } catch { return false; }
