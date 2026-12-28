@@ -36,6 +36,17 @@ function readTranscript(store: ClaudeLocalStore, directory: string, session: str
   }
 }
 
+type ForkSourceRequest = { directory: string; revision?: string; file?: true | string };
+
+function validRequest(frame: unknown, cwd: string): frame is ForkSourceRequest {
+  if (!frame || typeof frame !== "object") return false;
+  const { directory, revision, file } = frame as Record<string, unknown>;
+  return directory === cwd &&
+    (revision === undefined || (typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision))) &&
+    (file === undefined || (revision === undefined ? file === true : typeof file === "string")) &&
+    Object.keys(frame).every((key) => key === "op" || key === "directory" || key === "revision" || key === "file");
+}
+
 /** Prove the idle seat's exact transcript twice. The revision-free request offers proof, and a
  *  matching revision authorizes the legacy inline reply or publication in the Manager's private
  *  staging directory. A refusal carries no transcript or filesystem diagnostics. */
@@ -49,20 +60,18 @@ export function claudeForkSource(deps: {
   runtimeId(): string;
 }) {
   let reading = false;
-  return async (frame: unknown, signal: AbortSignal): Promise<Record<string, unknown>> => {
-    const request = (frame ?? {}) as Record<string, unknown>;
-    const { directory, revision, file } = request;
-    if (typeof directory !== "string" || directory !== deps.directory ||
-      (revision !== undefined && (typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision))) ||
-      (file !== undefined && (revision === undefined ? file !== true : typeof file !== "string")) ||
-      Object.keys(request).some((key) => key !== "op" && key !== "directory" && key !== "revision" && key !== "file")) return { ok: false };
-    const unavailable = () => file === true ? { ok: false, runtimeId: deps.runtimeId(), fileUnavailable: true } : { ok: false };
-    if (reading) return unavailable();
+  const unavailable = (file: ForkSourceRequest["file"]) => file === true ? { ok: false, runtimeId: deps.runtimeId(), fileUnavailable: true } : { ok: false };
+  const onQuiescedForkSource = (frame: unknown): Record<string, unknown> =>
+    validRequest(frame, deps.directory) ? unavailable(frame.file) : { ok: false };
+  const onForkSource = async (frame: unknown, signal: AbortSignal): Promise<Record<string, unknown>> => {
+    if (!validRequest(frame, deps.directory)) return { ok: false };
+    const { directory, revision, file } = frame;
+    if (reading) return unavailable(file);
     reading = true;
     try {
       const first = await deps.state();
       const store = deps.store();
-      if (!first || first.running || !store || signal.aborted) return unavailable();
+      if (!first || first.running || !store || signal.aborted) return unavailable(file);
       if (file !== undefined) {
         const exportFile = async (output?: ReturnType<typeof createPrivateFileParts>, assertCurrent?: () => void) => {
           const sameIdle = (state: ClaudeTurnState | undefined) => state && !state.running &&
@@ -70,8 +79,8 @@ export function claudeForkSource(deps: {
           const before = scanLiveClaudeSource(store, directory, first.session, output);
           if (revision !== undefined && revision !== before.revision) return { ok: false };
           if (!sameIdle(await deps.state()) ||
-            scanLiveClaudeSource(store, directory, first.session).revision !== before.revision) return unavailable();
-          if (!sameIdle(await deps.state())) return unavailable();
+            scanLiveClaudeSource(store, directory, first.session).revision !== before.revision) return unavailable(file);
+          if (!sameIdle(await deps.state())) return unavailable(file);
           assertCurrent?.();
           output?.publish();
           return { ok: true, revision: before.revision, sessionId: first.session, runtimeId: deps.runtimeId(), fileBytes: before.size };
@@ -94,9 +103,10 @@ export function claudeForkSource(deps: {
       }
       if (error instanceof ClaudeTranscriptRowSizeError) return { ok: false, runtimeId: deps.runtimeId(), rowTooLarge: error.bytes };
       // Neither native diagnostics nor partial transcript bytes belong in a refusal.
-      return unavailable();
+      return unavailable(file);
     } finally {
       reading = false;
     }
   };
+  return { onForkSource, onQuiescedForkSource };
 }

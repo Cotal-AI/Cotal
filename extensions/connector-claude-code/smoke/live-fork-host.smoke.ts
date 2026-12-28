@@ -176,6 +176,7 @@ try {
     return reply.ok === true ? reply : undefined;
   });
   const sourceSession = String(proof.sessionId);
+  const runtimeId = String(proof.runtimeId);
   check("the source seat answers a revision for its own session", /^[0-9a-f-]{36}$/.test(sourceSession) &&
     /^[a-f0-9]{64}$/.test(String(proof.revision)) && proof.snapshot === undefined, proof);
   check("another directory is refused", JSON.stringify(await exchange(a.control, { op: "fork-source", directory: dir })) === '{"ok":false}');
@@ -202,7 +203,6 @@ try {
   let large: Awaited<ReturnType<typeof readLocalForkSource>>;
   try {
     writeFileSync(livePath, padded);
-    const runtimeId = String(proof.runtimeId);
     const largeProof = await readLocalForkSource(a.control, work, runtimeId, undefined, true);
     const revision = createHash("sha256").update(padded).digest("hex");
     check("a live Claude seat offers the whole 33 MiB conversation with its exact revision",
@@ -229,6 +229,12 @@ try {
   await waitFor("the slow turn to reach the model", () => seen("busy-000") || undefined);
   check("a seat running a turn refuses a fork source", (await forkSource(a.control)).ok === false);
   await waitFor("the slow turn to end", async () => ((await forkSource(a.control)).ok === true) || undefined);
+
+  await waitFor("the seat to quiesce", async () => (await exchange(a.control, { op: "quiesce" })).ok === true || undefined);
+  try {
+    const paused = await listLocalForkSource(a.control, work, runtimeId, true);
+    check("a quiesced native seat asks the Manager to retry", "refusal" in paused && /retry/.test(paused.refusal), paused);
+  } finally { await exchange(a.control, { op: "unquiesce" }); }
 
   const b = (() => {
     try { return launch({

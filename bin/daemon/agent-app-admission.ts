@@ -42,6 +42,12 @@ async function takeLock(file: string, waitMs: number, signal?: AbortSignal): Pro
   }
 }
 
+/** A local repair that cannot safely place its lock inside the folder it repairs. */
+export async function withPrivateRepairLock<T>(file: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const release = await takeLock(file, SERVICE_CHANGE_WAIT_MS, signal);
+  try { return await run(); } finally { release(); }
+}
+
 function locked(file: string): boolean {
   const release = tryLock(file);
   release?.();

@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { EpEnvelopeError, isIssuedCaller, principalKey, type EpEffectOutcome, type EpErrorCode, type EpServeContext } from "@cotal-ai/core";
 import { onlyTakesAway, type SelectionChange, type SelectionRefusal } from "@cotal-ai/core/agent-selection";
-import { changeSeatSkillsGuarded, libraryPackages, ownedSeatSkillsDir, readRemoteSelection, skillsConsent } from "@cotal-ai/workspace";
+import { changeSeatSkillsGuarded, isCommandFailure, libraryPackages, ownedSeatSkillsDir, readRemoteSelection, skillsConsent } from "@cotal-ai/workspace";
 import type { ManagerConfig } from "./manager-config.js";
 import { MAX_SKILL_REQUEST_BYTES, SKILLS_REFUSED_KIND } from "./manager-skills-contract.js";
 import { skillSelectionReply } from "./manager-skill-report.js";
@@ -157,6 +157,8 @@ export class ManagerSkills {
 
   private hostError(error: unknown, writing: boolean): never {
     if (error instanceof EpEnvelopeError) throw error;
+    if (isCommandFailure(error) && error.native?.code === "HOME_WRITE_PROTECTION")
+      return refuse("internal", "The computer's Cotal folder needs repair before it can save skill changes.", undefined, writing ? "unknown" : "not-executed");
     console.error("The computer could not complete a skills request:", error);
     return refuse("internal", writing ? "The skill change could not be confirmed." : "The computer could not read the skill list or library.",
       undefined, writing ? "unknown" : "not-executed");

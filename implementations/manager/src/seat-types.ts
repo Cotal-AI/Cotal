@@ -181,7 +181,7 @@ export interface ManagedLaunch {
   resumeRecordPath?: string;
   sessionId?: string;
   /** The explicit, non-secret structured Claude seat selector. */
-  seatMode?: "structured";
+  seatMode?: NonNullable<import("@cotal-ai/core").LaunchSpec["claudeSeatMode"]>;
   /** Other imperative option values are opaque and may be secrets. */
   unresolvedLaunchOptionKeys?: string[];
 }

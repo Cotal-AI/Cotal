@@ -443,7 +443,8 @@ subagent in the background stays open after the agent's own turn.
 ## Startup diagnostics
 
 The launcher waits 120 seconds for the plugin's session handshake and keeps poking the server throughout that window.
-The manager waits 125 seconds so a timed-out launcher can stop its server and report the failure.
+On 1.x it waits longer while the server answers its health check: until 10 seconds after the last answer, and at most 400 seconds.
+The manager waits 405 seconds so a timed-out launcher can stop its server and report the failure.
 OpenCode 1.19.5 may spend about 60 seconds recovering dependency-install locks left by a first model-catalog lookup before loading the plugin.
 Cotal does not modify those locks.
 
@@ -495,10 +496,14 @@ For an explicit model pin, the connector checks the running OpenCode server's `/
 listing before joining the mesh. If that server does not list the model, launch refuses with
 the id and names both the server listing and the `opencode models --pure --verbose` CLI catalog.
 The CLI catalog alone does not prove that the server serving this session has the model.
+OpenCode 1 also refuses a model of a provider that OpenCode isn't signed in to. Run `opencode auth login`, then start the agent again.
+A provider key from your own shell, such as `GEMINI_API_KEY`, reaches an agent only when Cotal passes that name by default or
+[`spawn.env`](config-reference.mdx#launcher-variables) lists it.
 On 2.x the check reads `GET /api/model` once the server's plugins have loaded, and refuses when
 they have not loaded within 10 seconds, because the list is incomplete until then.
 OpenCode's cold server bootstrap can take longer than the generic 30-second manager check;
-the connector declares a two-minute readiness window for this check and the mesh join.
+the connector declares a longer readiness window for this check and the mesh join:
+two minutes on 2.x and 405 seconds on 1.x.
 
 On 2.x the connector stores the pinned model and variant on a new session. It also restores that
 pin when it continues, reopens, or forks a session that stores no model. A plugin reload that ends
