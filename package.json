@@ -229,6 +229,7 @@
     "smoke:codex-host": "tsx extensions/connector-codex/smoke/codex-host.smoke.ts",
     "smoke:codex-sent-run": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/sent-run.smoke.ts",
     "smoke:opencode-sent-run": "pnpm --filter @cotal-ai/connector-opencode... build && tsx extensions/connector-opencode/smoke/sent-run.smoke.ts",
+    "smoke:opencode-shared-wake": "pnpm --filter @cotal-ai/connector-opencode... build && tsx extensions/connector-opencode/smoke/shared-wake-role.smoke.ts",
     "smoke:opencode-session-steer": "pnpm --filter @cotal-ai/connector-opencode... build && tsx extensions/connector-opencode/smoke/session-steer2.smoke.ts",
     "smoke:codex-steer": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer.smoke.ts",
     "smoke:codex-native": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/native.smoke.ts",
