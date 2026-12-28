@@ -74,13 +74,14 @@ export async function modelServer(protocol, markers, { app, model }) {
       const toolResult = item => item.role === "tool" || item.type === "function_call_output" || item.content?.some?.(part => part.type === "tool_result");
       const continuation = (Array.isArray(input) && input.at(-1) && toolResult(input.at(-1))) || app === "hermes" && afterUser.some(toolResult);
       const hasMarker = JSON.stringify(last ?? "").includes(markers.dm);
-      const dm = !continuation && hasMarker;
+      const offered = Array.isArray(body.tools) ? body.tools : [];
+      // Hermes also asks for a title or summary without tools, using the same message history.
+      const dm = !continuation && hasMarker && (app !== "hermes" || offered.length > 0);
       if (app === "hermes" && hasMarker) {
         const users = input.filter(item => item.role === "user").length;
         const roles = afterUser.map(item => ["assistant", "tool", "system", "developer", "user"].includes(item.role) ? item.role : "other");
         console.log(`info Hermes DM request at=${new Date().toISOString()} userMessages=${users} afterUser=${roles.join(",") || "none"} toolContinuation=${continuation ? "yes" : "no"} stream=${body.stream ? "yes" : "no"} tools=${body.tools?.length ?? 0}`);
       }
-      const offered = Array.isArray(body.tools) ? body.tools : [];
       if (app === "codex" && dm && !listed) {
         listed = true;
         const label = value => typeof value === "string" && /^[a-z0-9_.-]{1,120}$/i.test(value) ? value : "?";
@@ -91,14 +92,23 @@ export async function modelServer(protocol, markers, { app, model }) {
         ? item.tools.map(inner => ({ name: inner.name ?? inner.function?.name, namespace: item.name }))
         : [{ name: item.name ?? item.function?.name }]);
       const tool = tools.find(({ name }) => typeof name === "string" && /(?:^|[_\.])cotal_dm$/.test(name));
-      if (tools.length || dm) seen.push({ persona: raw.includes(markers.persona), dm, tool: Boolean(tool) });
+      const wrapper = app === "jcode" && tools.find(({ name }) => name === "mcp" || name === "mcp_call");
+      const deferred = (name, args) => ({ tool: wrapper.name, args: { ...(wrapper.name === "mcp" ? { action: "call" } : {}), server: "cotal", tool: name, arguments: args } });
       let instruction = { text: "The local model answered." };
-      if (app === "hermes" && dm) {
+      const readiness = app === "jcode" && JSON.stringify(last ?? "").includes("Call the cotal_orientation tool exactly once now");
+      if (tools.length || dm || readiness) seen.push({ persona: raw.includes(markers.persona), dm, tool: Boolean(tool || wrapper) });
+      if (readiness && !afterUser.some(toolResult)) {
+        const direct = tools.find(({ name }) => typeof name === "string" && /(?:^|__)cotal_orientation$/.test(name));
+        if (direct) instruction = { tool: direct.name, args: {} };
+        else if (wrapper) instruction = deferred("cotal_orientation", {});
+      } else if (app === "hermes" && dm) {
         // Hermes returns its final text to the DM sender through the gateway adapter.
         instruction = { text: markers.reply };
       } else if ((dm || searched && raw.includes(markers.dm)) && tool && sender) {
         instruction = { tool: tool.name, namespace: tool.namespace, args: { to: sender, text: markers.reply } };
         searched = false;
+      } else if (dm && wrapper && sender) {
+        instruction = deferred("cotal_dm", { to: sender, text: markers.reply });
       } else if (dm && !tool && tools.some(({ name }) => name === "ToolSearch")) {
         instruction = { tool: "ToolSearch", args: { query: "select:mcp__cotal__cotal_dm", max_results: 3 } };
         searched = true;
