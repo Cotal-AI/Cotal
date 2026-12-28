@@ -4,7 +4,8 @@
  * partial (exit 4). `cotal sync` then finishes the work without another device approval. A sign-in
  * that was rejected or signed out meanwhile fails with that reason. Files of a previous account that
  * login could not delete are named also when the refresh fails, and a sync goes on past an account
- * that is signed out while it runs. Runs the real command against a loopback provider; broker-free.
+ * that is signed out while it runs. A sign-in of another account says what that changes for MCP servers
+ * from Cloud. Runs the real command against a loopback provider; broker-free.
  *
  * Run: pnpm smoke:login-spaces-not-refreshed
  */
@@ -127,6 +128,7 @@ try {
       const login = await signIn(home, at.idp);
       check("a switch of accounts whose refresh fails still names the previous account's file that login could not delete",
         existsSync(link) && login.status === 4 && login.err.includes(saved) && login.err.includes(link) && login.err.includes("delete each file named"), login);
+      check("  and still says what the replaced sign-in changes for MCP servers from Cloud", /replaced another account's\. .* don't accept MCP servers from Cloud/.test(login.err.replace(/\s+/g, " ")), login);
     } finally { at.close(); }
   };
   const signedOutDuringSync = async () => {
@@ -142,7 +144,19 @@ try {
         sync.status === 0 && !loadIdpSession(home, second.idp) && loadedSpaces(home).join() === "alpha,beta" && !sync.err.includes("undefined"), sync);
     } finally { for (const at of both) at.close(); }
   };
-  await Promise.all([failing(), rejected(), held(), changed(), switched(), signedOutDuringSync()]);
+  const mcpNote = async () => {
+    const at = await provider(200), elsewhere = await provider(200), home = homeOf("mcp-note");
+    try {
+      const first = await signIn(home, at.idp), again = await signIn(home, at.idp);
+      check("a first sign-in, and the same account again, say nothing about MCP servers from Cloud", [first, again].every((login) => login.status === 0 && !login.out.includes("MCP servers from Cloud")), { first, again });
+      at.state.sub = "other-user";
+      const replaced = await signIn(home, at.idp);
+      check("a sign-in that replaces another account's says what it changes for them", replaced.status === 0 && /replaced another account's\. .* don't accept MCP servers from Cloud/.test(replaced.out), replaced);
+      const second = await signIn(home, elsewhere.idp);
+      check("and so does a second account at another server", second.status === 0 && /More than one account is signed in .* don't accept MCP servers from Cloud/.test(second.out), second);
+    } finally { at.close(); elsewhere.close(); }
+  };
+  await Promise.all([failing(), rejected(), held(), changed(), switched(), signedOutDuringSync(), mcpNote()]);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

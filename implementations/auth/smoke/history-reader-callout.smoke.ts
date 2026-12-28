@@ -22,6 +22,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync
 import { createServer as createTcpServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { AckPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
@@ -38,7 +39,7 @@ import { PLUGIN_CHANNEL_ROOT, pluginChannelStream, pluginChannelFilter, pluginCh
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { authDir, meshFile, recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
 import { authServiceKeysKey, createCalloutAuth, calloutPermissions, cotalAuthProvider, deriveOwnerToken, ensureCalloutAuth, saveServiceKeys, startAuthCallout, USER_TOKEN_VER } from "../dist/index.js";
-import { findManagedActor, grantActor, grantManagedActor, ledgerAclResolver, ledgerAuthorizeConnect, ledgerRowFilename, managedActorLedgerDir, newActorToken, type ActorRow } from "../dist/ledger.js";
+import { findManagedActor, grantActor, grantManagedActor, hashActorToken, ledgerAclResolver, ledgerAuthorizeConnect, ledgerRowFilename, managedActorLedgerDir, newActorToken, type ActorRow } from "../dist/ledger.js";
 import { NO_AGENT_LINKS } from "../dist/agent-link-reader.js";
 import { pluginChannelStateResolver } from "../dist/callout-authority.js";
 import { managedAgentAuthority } from "../dist/service-managed-agents.js";
@@ -366,30 +367,53 @@ async function exchangePayloadFixture(row: ActorRow, actorToken: string): Promis
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 }
 
-async function checkStartedPayloadReaders(payloadWriter: CotalEndpoint, lastPayloadSeq: number, control: NatsConnection) {
+async function checkStartGrantNotices() {
   const channel = eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR });
   const patternParent = grantActor(dir, { owner: FOREIGN, actor: "payload_pattern_parent", scope: ["spawn"], allowSubscribe: [">"], allowPublish: [] });
   const { args } = await localSpawnFixture();
   const start = { ...args("payload_started_agent"), owner: FOREIGN, parent: `${FOREIGN}.${patternParent.actor}`,
     allowSubscribe: [channel], allowPublish: [], broker: { server: SERVERS } };
-  await cotalAuthProvider.grantAgent(start);
+  const patternGrant = await cotalAuthProvider.grantAgent(start);
+  assert.deepEqual(patternGrant.activityOnlySubscribe, [channel]);
   const started = findManagedActor(dir, FOREIGN, start.actor);
   assert.ok(started);
-  assert.deepEqual(started.allowSubscribe, [channel]);
+  const filename = join(managedActorLedgerDir(dir), ledgerRowFilename(start.owner, start.actor));
+  const bytes = readFileSync(filename);
+  mock.timers.enable({ apis: ["Date"], now: Date.parse(started.grantedAt) });
+  try {
+    grantManagedActor(dir, {
+      owner: start.owner, actor: start.actor, scope: start.scope, allowSubscribe: start.allowSubscribe,
+      allowPublish: start.allowPublish, parent: start.parent, tokenHash: hashActorToken(patternGrant.actorToken),
+      lifecycleUid: start.lifecycleUid, custody: start.custody,
+    }, routed);
+  } finally { mock.timers.reset(); }
+  assert.deepEqual(readFileSync(filename), bytes);
 
   const ownParent = grantActor(dir, { owner: OWNER, actor: "payload_own_parent", scope: ["spawn"], allowSubscribe: [">"], allowPublish: [] });
   const ownStart = { ...start, owner: OWNER, actor: "payload_own_child", parent: `${OWNER}.${ownParent.actor}`, lifecycleUid: mintLifecycleUid() };
-  await cotalAuthProvider.grantAgent(ownStart);
+  assert.equal(Object.hasOwn(await cotalAuthProvider.grantAgent(ownStart), "activityOnlySubscribe"), false);
   const own = findManagedActor(dir, OWNER, ownStart.actor);
   assert.ok(own);
   assert.deepEqual(own.allowSubscribe, [channel]);
 
   const exactParent = grantActor(dir, { owner: FOREIGN, actor: "payload_exact_parent", scope: ["spawn"], allowSubscribe: [channel, "events.>"], allowPublish: [] });
   const exactStart = { ...start, actor: "payload_exact_child", parent: `${FOREIGN}.${exactParent.actor}`, lifecycleUid: mintLifecycleUid() };
-  await cotalAuthProvider.grantAgent(exactStart);
+  assert.equal(Object.hasOwn(await cotalAuthProvider.grantAgent(exactStart), "activityOnlySubscribe"), false);
   const exact = findManagedActor(dir, FOREIGN, exactStart.actor);
   assert.ok(exact);
 
+  const admin = grantActor(dir, { owner: FOREIGN, actor: "payload_admin_parent", scope: ["admin"], allowSubscribe: [], allowPublish: [] });
+  const adminStart = { ...start, actor: "payload_admin_child", parent: `${FOREIGN}.${admin.actor}`, lifecycleUid: mintLifecycleUid() };
+  assert.equal(Object.hasOwn(await cotalAuthProvider.grantAgent(adminStart), "activityOnlySubscribe"), false);
+  const adminChild = findManagedActor(dir, FOREIGN, adminStart.actor);
+  assert.ok(adminChild);
+  check("start reports only the pattern-backed activity read and writes the same grant bytes", true);
+  return { start, started, own, exactParent, exact, adminChild };
+}
+
+async function checkStartedPayloadReaders(payloadWriter: CotalEndpoint, lastPayloadSeq: number, control: NatsConnection) {
+  const channel = eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR });
+  const { start, started, own, exactParent, exact, adminChild } = await checkStartGrantNotices();
   const secret = newActorToken();
   const legacyInput = { owner: FOREIGN, actor: `pa_${"p".repeat(26)}`, lifecycleUid: mintLifecycleUid(), tokenHash: secret.tokenHash,
     scope: [], allowSubscribe: [channel], allowPublish: [], custody: start.custody, parent: start.parent };
@@ -406,8 +430,6 @@ async function checkStartedPayloadReaders(payloadWriter: CotalEndpoint, lastPayl
   const child = (actor: string, parent: string | undefined, allowSubscribe: string[], scope: string[] = []) =>
     grantManagedActor(dir, { owner: FOREIGN, actor, parent, allowSubscribe, allowPublish: [], scope, custody: { kind: "foreground" },
       lifecycleUid: mintLifecycleUid(), tokenHash: newActorToken().tokenHash });
-  const admin = grantActor(dir, { owner: FOREIGN, actor: "payload_admin_parent", scope: ["admin"], allowSubscribe: [], allowPublish: [] });
-  const adminChild = child("payload_admin_child", `${FOREIGN}.${admin.actor}`, [channel]);
   const parentless = child("payload_operator_child", undefined, [channel]);
   const middle = child("payload_middle", `${FOREIGN}.${exactParent.actor}`, ["events.>"], ["spawn"]);
   const leaf = child("payload_leaf", `${FOREIGN}.${middle.actor}`, [channel]);

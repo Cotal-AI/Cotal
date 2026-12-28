@@ -144,17 +144,17 @@ try {
   // The failed end carries the error as OpenCode 2.2.5 sends it for a provider 401 (measured live:
   // `session.execution.failed` data `{ sessionID, error: { type, message, status, response } }`).
   await grow(first, sid, [failedTurn], "session.execution.failed", {
-    error: { type: "provider.auth", message: "Missing API key", status: 401, response: { body: "{\"error\":\"upstream echoed: secret-detail\"}" } },
+    error: { type: "provider.auth", message: "Missing API key, upstream echoed: secret-detail", status: 401, response: { body: "{\"error\":\"upstream echoed: secret-detail\"}" } },
   });
   const readsFirst = reads;
   const otto = () => observer.getRoster().find((p) => p.card.name === "Otto");
   let failedPresence = otto();
   for (let i = 0; i < 25 && !failedPresence?.condition; i++, await sleep(200)) failedPresence = otto();
   const { since, ...failure } = failedPresence?.condition ?? { since: undefined };
-  check("condition:the failed turn reads idle with OpenCode's own error kind and message as its condition, so no observer sees a bare idle",
-    failedPresence?.status === "idle" && JSON.stringify(failure) === JSON.stringify({ code: "auth", source: "provider.auth", message: "Missing API key" }) && typeof since === "number",
+  check("condition:the failed turn reads idle with OpenCode's own error kind and HTTP status as its condition, so no observer sees a bare idle",
+    failedPresence?.status === "idle" && JSON.stringify(failure) === JSON.stringify({ code: "auth", source: "provider.auth", message: "The model provider refused the sign-in (401)." }) && typeof since === "number",
     { status: failedPresence?.status, condition: failedPresence?.condition });
-  check("withheld:the provider's response body does not reach presence", !JSON.stringify(failedPresence ?? {}).includes("secret-detail"));
+  check("withheld:neither the provider's message nor its response body reaches presence", !JSON.stringify(failedPresence ?? {}).includes("secret-detail"));
 
   first.end();
   await stopFirst?.();
@@ -191,11 +191,11 @@ try {
   lists.set(SESSIONS[1]!, [...stopped, held]);
   const fed = (type: string, data: Record<string, unknown>) => second.feed({ type, durable: { aggregateID: SESSIONS[1]!, seq: seq++ }, data });
   fed("session.execution.started", { sessionID: SESSIONS[1]! });
-  second.feed({ type: "form.created", data: { form: { id: "frm_1", sessionID: SESSIONS[1]!, title: "Questions", metadata: { kind: "question" }, fields: [] } } });
+  second.feed({ type: "form.created", data: { form: { id: "frm_1", sessionID: SESSIONS[1]!, title: "private-canary", metadata: { kind: "question" }, fields: [] } } });
   let asking = otto();
   for (let i = 0; i < 25 && asking?.status !== "waiting"; i++, await sleep(200)) asking = otto();
-  check("waiting:an open question form reads waiting, with the form's title as the activity",
-    asking?.status === "waiting" && asking.activity === "Questions", { status: asking?.status, activity: asking?.activity });
+  check("waiting:an open question form reads waiting, and its activity carries nothing of the form",
+    asking?.status === "waiting" && asking.activity === "question", { status: asking?.status, activity: asking?.activity });
   const heldEvents = () => seen.filter((e) => typeof e.timestamp === "number" && e.timestamp >= held.time.created);
   for (let i = 0; i < 25 && heldEvents().length === 0; i++, await sleep(200)) {}
   check("start:an execution waiting on a question before any assistant output publishes just its run start",

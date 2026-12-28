@@ -14,7 +14,7 @@ import { parseRemoteEndpointDeregisterRequest } from "@cotal-ai/core";
 import { parseServiceHostRequest } from "./service-host-contract.js";
 import { S2A_INVOCATION_MS } from "./service-host-kernel.js";
 import { openServiceHostEffect } from "./service-host-ops.js";
-import { answerServiceAuthority, serviceAuthorityDenied, serviceAuthorityInfo, serviceHostGranterFor, type ServiceAuthorityCaller } from "./service-endpoint-authority.js";
+import { answerServiceAuthority, answerServiceRequestAdmission, serviceAuthorityDenied, serviceAuthorityInfo, serviceHostGranterFor, type ServiceAuthorityCaller, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
 import { validateServiceRenewalProof } from "./service-renewal.js";
 import { findInteractiveActor } from "./ledger.js";
 import type { HandlerCtx } from "./service.js";
@@ -195,7 +195,18 @@ export async function handleServiceEndpointAuthority(req: IncomingMessage, res: 
   const peer = policy.peerKey(req);
   const peerThrottled = policy.throttled(ctx, peer);
   let envelope: ReturnType<typeof parseServiceAuthorityEnvelope>;
-  try { envelope = parseServiceAuthorityEnvelope(await readJsonBody(req, SERVICE_AUTHORITY_MAX_BYTES)); }
+  try {
+    const raw = await readJsonBody(req, SERVICE_AUTHORITY_MAX_BYTES);
+    if ((raw as { request?: { operation?: unknown } } | null)?.request?.operation === "admit-request") {
+      if (!policy.requireCapability || !door.admitRequest) return send(res, 422, { error: "unsupported" }, noStore);
+      return await handlePrivateRequestAdmission(raw, res, door, ctx.issuer, noStore, (subject) => {
+        policy.recordFailure(ctx, peer);
+        return peerThrottled ? send(res, 429, { error: "rate-limited" }, noStore)
+          : send(res, 403, { decision: "refused", subject }, noStore);
+      });
+    }
+    envelope = parseServiceAuthorityEnvelope(raw);
+  }
   catch (e) {
     // The parser's bad-request names the caller's own malformed envelope, so it stays a named 400.
     if (e instanceof EpEnvelopeError && e.code === "bad-request") return send(res, 400, { error: e.message });
@@ -221,6 +232,20 @@ export async function handleServiceEndpointAuthority(req: IncomingMessage, res: 
     console.error(`auth-service: service endpoint authority ${request.operation} failed: ${e instanceof Error ? e.message : String(e)}`);
     return send(res, 503, { error: "service endpoint authority did not complete; the request may be bound, so retain its request identity" }, noStore);
   }
+}
+
+async function handlePrivateRequestAdmission(raw: unknown, res: ServerResponse, door: ServiceAuthorityDoor,
+   issuer: UserTokenIssuer, noStore: Record<string, string>, refuseProof: (subject: string) => void): Promise<void> {
+  const { request, proof } = raw as { request?: Record<string, unknown>; proof?: Record<string, unknown> };
+  if (Object.keys(raw as object).sort().join() !== "proof,request" || !request || Object.keys(request).sort().join() !== "operation,subject" ||
+    typeof request.subject !== "string" || request.subject.length > 1024 || !proof || Object.keys(proof).sort().join() !== "kind,token" ||
+    proof.kind !== "service-access" || typeof proof.token !== "string" || !proof.token || proof.token.length > 64 * 1024)
+    return send(res, 400, { error: "invalid admit-request envelope" }, noStore);
+  const token = await validateUserToken(proof.token, { issuer: issuer.issuer, audience: door.space, key: issuer.localKeySet() }).catch(() => undefined);
+  if (!token) return refuseProof(request.subject);
+  const reply = await answerServiceRequestAdmission(door, request.subject, token);
+  if (reply.status === 403) return refuseProof(request.subject);
+  return send(res, reply.status, reply.body, noStore);
 }
 
 /** Same-account human removal. Operator authority exists only on the trusted in-process door. */

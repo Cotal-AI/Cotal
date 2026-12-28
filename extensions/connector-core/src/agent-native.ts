@@ -18,12 +18,12 @@ const lanes = new Map<string, NativeLane>();
 const mcpLanes = new Map<string, McpLane>();
 
 /** The MCP change lane of runtime `runtimeId`, made on first use beside its native lane. `consent` is
- *  the connector's value for this launch; the lane reads no env. */
-export function mcpLaneFor(runtimeId: string, native: NativeLane, o: { warn(m: string): void; consent: McpConsent }): McpLane {
+ *  the connector's value for this launch, and `denied` looks at the setting again; the lane reads no env. */
+export function mcpLaneFor(runtimeId: string, native: NativeLane, o: { warn(m: string): void; consent: McpConsent; denied?: () => boolean }): McpLane {
   let lane = mcpLanes.get(runtimeId);
   if (!lane) {
     const consent = o.consent;
-    lane = new McpLane(native, { warn: o.warn, consent: () => consent });
+    lane = new McpLane(native, { warn: o.warn, consent: () => consent, denied: o.denied });
     mcpLanes.set(runtimeId, lane);
   }
   return lane;

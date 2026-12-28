@@ -625,8 +625,8 @@ export async function runJcodeHost(): Promise<void> {
   hostState.lastTurnError = undefined;
   /** Relay a failed turn's Harness error as the presence condition, or clear a relayed one. The next
    *  turn clears it when it starts, whether this host or the TUI owns that turn. */
-  const relayTurnCondition = (condition: PresenceCondition | null): void => {
-    if (condition) hostState.lastTurnError = condition.message;
+  const relayTurnCondition = (condition: PresenceCondition | null, error?: string): void => {
+    if (condition) hostState.lastTurnError = error;
     if (!condition && !hostState.turnConditionPublished) return;
     hostState.turnConditionPublished = condition !== null;
     void agent.setCondition(condition).catch(() => {});

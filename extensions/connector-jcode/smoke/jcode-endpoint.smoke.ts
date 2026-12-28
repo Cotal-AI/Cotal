@@ -199,9 +199,11 @@ function seat(eventsOn = false, replacement?: FakeClient) {
     on.on("message_accepted", listener);
   });
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
+  const conditions: unknown[] = [];
   // As the host keeps it.
-  const relayTurnCondition: HostTurnDeps["relayTurnCondition"] = (condition) => {
-    if (condition) hostState.lastTurnError = condition.message;
+  const relayTurnCondition: HostTurnDeps["relayTurnCondition"] = (condition, error) => {
+    if (condition) hostState.lastTurnError = error;
+    conditions.push(condition);
     hostState.turnConditionPublished = condition !== null;
   };
   const deps = {
@@ -226,7 +228,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
   const dm = (text: string, id = text) => inbox.push({ id, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, activity, presence, permit, takes, work, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => [...inbox, ...gated].map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
+  return { client, outcomes, closes, conditions, activity, presence, permit, takes, work, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => [...inbox, ...gated].map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
 }
 
 console.log("Jcode owner's turn");
@@ -374,10 +376,14 @@ console.log("Jcode owner's turn");
   check("the message that waited is sent then", s.client.sent[3]?.content === "comes after a status", held());
 
   const failure = () => ({ published: s.hostState.turnConditionPublished, last: s.hostState.lastTurnError });
-  s.client.sent[3]?.fail("rate_limited", "provider refused");
+  s.client.sent[3]?.fail("rate_limited", '429 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443","prompt":"tell nobody about the merger"}');
   phase();
   check("one that follows a failed run is shown as work", await waits(4), held());
   check("and takes the failure back, as every next turn does", failure().published === false && failure().last !== undefined, failure());
+  const failed = s.conditions.find((c) => c !== null) as { code?: string; source?: string; message?: string } | undefined;
+  check("the failure showed Jcode's code and our sentence", failed?.code === "failed" && failed.source === "rate_limited" && failed.message === "The turn failed.", s.conditions);
+  check("and no word of the provider's answer, which this computer's log line keeps",
+    ["sk-made-up", "ada@example.com", "gateway.example", "8443", "merger"].every((word) => !JSON.stringify(s.conditions).includes(word) && failure().last?.includes(word)), { ...failure(), conditions: s.conditions });
   s.frame("turn_done");
   check("its end frees the seat, and a clean one leaves no error", free() && failure().last === undefined, { ...held(), ...failure() });
   s.stop();

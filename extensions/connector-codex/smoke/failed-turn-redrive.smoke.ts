@@ -152,7 +152,9 @@ try {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.ok(completed, "fresh work can still complete while the failed batch stays paused");
-    const latest = await consumer();
+    // The stand-in writes its log line before the host has acknowledged the fresh message.
+    let latest = await consumer();
+    for (const end = Date.now() + 10_000; latest.num_ack_pending !== 1 && Date.now() < end; latest = await consumer()) await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(latest.num_ack_pending, 1, "fresh completion does not acknowledge the unrelated paused message");
   } else {
     assert.equal(turns.length, 1, "completed control is not reinjected during broker acknowledgement window");
