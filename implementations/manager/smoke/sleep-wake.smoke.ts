@@ -2839,13 +2839,13 @@ try {
     const userRoot = realpathSync(mkdtempSync(join(scratch, "ws-user-")));
     const controlRoot = realpathSync(mkdtempSync(join(scratch, "ws-user-ctl-")));
     for (const alias of ["user_short", "user_unknown_exp", "user_wakeby", "user_regrant", "user_lifecycle"]) {
-      writePersona(userRoot, alias);
+      writePersona(userRoot, alias, alias === "user_lifecycle" ? "capabilities: [artifacts]\n" : "");
     }
 
     const ownerSecret = (await authPkg.loadOwnerSecret(acc.store, acc.space))!;
     const owner = authPkg.deriveOwnerForIdpSubject(ownerSecret, origin, "owner");
     authPkg.grantActor(acc.stateDir, { owner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["supervise"], allowSubscribe: ["general"], allowPublish: ["general"] });
-    authPkg.grantActor(acc.stateDir, { owner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"] });
+    authPkg.grantActor(acc.stateDir, { owner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn", "artifacts"], allowSubscribe: ["general"], allowPublish: ["general"] });
     const idpToken = await signIdp("owner");
     const otherOwner = authPkg.deriveOwnerForIdpSubject(ownerSecret, origin, "other");
     const otherUid = mintLifecycleUid();
@@ -2992,11 +2992,16 @@ try {
           !reply.ok && reply.error?.code === "unavailable" && reply.error.outcome === "not-executed" &&
           reply.error.message.includes("cannot reopen the recorded conversation") && !JSON.stringify(reply).includes(retainedSession), reply);
       } finally { userMgr.remote.validateRetainedAgent = baseValidateRetained; }
+      const currentGrant = authPkg.findManagedActor(acc.stateDir, owner, "user_lifecycle");
+      assert.ok(currentGrant && currentGrant.scope.includes("artifacts"));
+      authPkg.narrowAttestedManagedChild(acc.stateDir, lifecycleTarget, currentGrant, { scope: [] });
       const woke = await invokeCommand(callerNc, acc.space, svc, "wake", {}, { target: lifecycleTarget, deadlineMs: 45_000 });
       const wakeReceipt = woke.reply.data as { lifecycleUid?: string; conversation?: string } | undefined;
       check("the owner wakes the same lifecycle into a fresh conversation when Pi never saved one", woke.reply.ok && wakeReceipt?.lifecycleUid === lifecycleUid &&
         wakeReceipt.conversation === "fresh" && !Object.hasOwn(wakeReceipt, "sessionId") &&
         userMgr.manager["agents"].get("user_lifecycle")?.launch.sessionId !== retainedSession, woke.reply);
+      check("wake does not restore a capability removed while the agent slept",
+        isDeepStrictEqual(userMgr.manager["agents"].get("user_lifecycle")?.launch.capabilities, []), woke.reply);
 
       const { createServer: createNetServer } = await import("node:net");
       const unknownUid = await spawnUserSeat("user_unknown_exp");
@@ -3283,7 +3288,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 158;
+const EXPECTED_CHECKS = 159;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

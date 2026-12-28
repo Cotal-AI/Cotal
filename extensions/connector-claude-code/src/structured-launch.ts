@@ -207,7 +207,7 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
       [STRUCTURED_PLAN_ENV]: writeLaunchArtifact(artifacts, "cotal-claude-structured-", "plan.json", JSON.stringify({ ...plan, ...(persona ? { persona } : {}) })),
       COTAL_CONTROL_SOCKET: control.path,
       COTAL_SPACE: opts.space,
-      ...(opts.role ? { COTAL_ROLE: opts.role } : {}),
+      ...(opts.role === undefined ? {} : { COTAL_ROLE: opts.role }),
       ...(opts.id ? { COTAL_ID: opts.id } : {}),
       ...(opts.lifecycleUid ? { COTAL_LIFECYCLE_UID: opts.lifecycleUid } : {}),
       ...(opts.managerInstanceId ? { COTAL_MANAGER_INSTANCE: opts.managerInstanceId } : {}),

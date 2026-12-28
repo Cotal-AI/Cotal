@@ -28,19 +28,43 @@ export async function settleRetainedAgentValidation(
       return refusal;
     }
   }
-  const authority = await validateRetainedManagedAgent({
+  const input = {
     store: deps.store,
     dir: deps.dir,
     space: deps.space,
     owner: retained.target.owner,
     actor: retained.target.actor,
+    lifecycleUid: retained.target.lifecycleUid,
     actorToken: retained.actorToken,
     sentinelCreds: retained.sentinelCreds,
-  });
-  const answer = completeRemoteRetainedAgentValidation(retained, owner, authority);
-  if (retained.includeRootExpiresAt !== true) return answer;
-  const rootExpiresAt = await retainedRootExpiry(deps.dir, retained, "remote-manager", deps.readRootExpiry);
-  return rootExpiresAt === undefined ? answer : { ...answer, authority: { ...authority, rootExpiresAt } };
+  };
+  const authority = await validateRetainedManagedAgent(input);
+  if (!deps.readRootExpiry && retained.includeRootExpiresAt !== true)
+    return completeRemoteRetainedAgentValidation(retained, owner, authority);
+  let rootExpiresAt: number | undefined;
+  if (retained.includeRootExpiresAt === true) rootExpiresAt = await retainedRootExpiry(deps.dir, retained, "remote-manager", deps.readRootExpiry);
+  else await checkRetainedRootExpiry(retained.target, deps.readRootExpiry);
+  const current = await validateRetainedManagedAgent(input);
+  const verified = completeRemoteRetainedAgentValidation(retained, owner, current);
+  return rootExpiresAt !== undefined
+    ? { ...verified, authority: { ...current, rootExpiresAt } }
+    : verified;
+}
+
+/** Ordinary validation checks for a known expiry without requiring sleep custody or disclosing the deadline. */
+export async function checkRetainedRootExpiry(target: RetainedTarget, read?: (target: RetainedTarget) => Promise<number | undefined>): Promise<void> {
+  let expiry: number | undefined;
+  try { expiry = await read?.(target); }
+  catch (error) {
+    if (error instanceof EpEnvelopeError && (error.code === "expired" || error.code === "permission-denied" || error.code === "unavailable"))
+      throw new EpEnvelopeError(error.code, error.message, undefined, "not-executed");
+  }
+  assertRetainedRootLive(expiry);
+}
+
+function assertRetainedRootLive(expiry: number | undefined): void {
+  if (expiry !== undefined && expiry <= Date.now())
+    throw new EpEnvelopeError("expired", "the retained agent grant expired", undefined, "not-executed");
 }
 
 export async function retainedRootExpiry(
@@ -58,7 +82,12 @@ export async function retainedRootExpiry(
   checkCustody();
   let expiry: number | undefined;
   try { expiry = await read?.(request.target); }
-  catch { throw new EpEnvelopeError("unavailable", "the retained agent's credential expiry could not be read", undefined, "not-executed"); }
+  catch (error) {
+    if (error instanceof EpEnvelopeError && (error.code === "expired" || error.code === "permission-denied"))
+      throw new EpEnvelopeError(error.code, error.message, undefined, "not-executed");
+    throw new EpEnvelopeError("unavailable", "the retained agent's credential expiry could not be read", undefined, "not-executed");
+  }
   checkCustody();
+  assertRetainedRootLive(expiry);
   return expiry;
 }
