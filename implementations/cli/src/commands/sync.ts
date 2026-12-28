@@ -276,7 +276,9 @@ export async function sync(args: ParsedArgs): Promise<void> {
     const action = rejected ? signIn : `check the IdP is reachable and you are signed in (${codeSpan(`${launcher} whoami`)})`;
     throw new CommandFailure("refused", rejected === failed.length ? "AUTH_REQUIRED" : "DEPENDENCY_UNAVAILABLE", failure, { remedy: `${action}, then run ${codeSpan(retry)} again` });
   }
-  const warnings: OutputWarning[] = failed.map((a) => ({ code: "CATALOG_UNAVAILABLE", target: { idp: a.idp }, message: `space catalog for ${a.idp} failed: ${a.error}; its last snapshot stays applied` }));
+  // A sign-in whose account isn't known has no stored list, so its warning names none.
+  const warnings: OutputWarning[] = accounts.flatMap((a, i) => a.error === null ? [] : [{ code: "CATALOG_UNAVAILABLE", target: { idp: a.idp },
+    message: `space catalog for ${a.idp} failed: ${a.error}${results[i]!.account.sub ? "; its last snapshot stays applied" : ""}` }]);
   const result: SyncResult = { kind: "sync", accounts };
   writeResult(
     presentation,

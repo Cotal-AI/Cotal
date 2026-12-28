@@ -1133,6 +1133,17 @@ try {
     both.env?.warnings?.length === 1 && both.env.warnings[0].code === "CATALOG_UNAVAILABLE" && both.env.warnings[0].target.idp === deadIdp &&
       both.env.result.accounts.some((a: { idp: string; error: unknown }) => a.idp === deadIdp && a.error === deadResult.error),
     both.env?.warnings);
+  const syncFailure = `space catalog for ${deadIdp} failed: ${deadResult.error}`;
+  check("a proved account's sync warning says its last snapshot stays applied", both.env?.warnings?.[0]?.message === `${syncFailure}; its last snapshot stays applied`, both.env?.warnings);
+  deadResult.account.sub = "";
+  try {
+    const unproved = await synced({});
+    check("the sync warning of a sign-in without a proved account names no snapshot",
+      unproved.env?.outcome === "partial" && unproved.env.warnings.length === 1 && unproved.env.warnings[0].target.idp === deadIdp && unproved.env.warnings[0].message === syncFailure,
+      unproved.env?.warnings);
+  } finally {
+    deadResult.account.sub = provedSub;
+  }
   const one = await synced({ idp: liveIdp });
   check("sync --idp refreshes that account alone: ok, exit 0, its IdP the target",
     one.env?.outcome === "ok" && (one.exitCode ?? 0) === 0 && one.env.target?.idp === liveIdp && one.env.result.accounts.length === 1, one);
