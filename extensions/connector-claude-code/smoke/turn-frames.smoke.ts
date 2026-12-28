@@ -37,11 +37,12 @@ const cfg: AgentConfig = {
 
 const yields: Record<string, unknown>[] = [];
 const conditions: unknown[] = [];
+const statuses: { status: string; activity?: string }[] = [];
 let pending = [{ goalId: "g1", payload: JSON.stringify({ run: "r1", step: "/turn#0", context: "fix the flaky test", noticeIds: [] }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
 const agent = new MeshAgent(cfg);
 (agent as unknown as { ep: unknown }).ep = {
   principal: { owner: "local", actor: "seat" },
-  setStatus: async () => {},
+  setStatus: async (status: string, activity?: string) => { statuses.push({ status, activity }); },
   noteActivity() {},
   setActivity: async () => {},
   setAttention: async () => {},
@@ -97,6 +98,16 @@ console.log("3 — tool and notification frames leave ordinary run turns pending
   check("PreToolUse and Notification return no turn context",
     contextOf(pre) === "" && contextOf(note) === "", { pre, note });
   check("the turn is still waiting for an injectable frame", agent.peekPendingTurns()?.goalIds[0] === "g2");
+  check("a waiting seat's activity is the pending tool's name", statuses.at(-1)?.status === "waiting" && statuses.at(-1)?.activity === "Bash", statuses.at(-1));
+  const kinds: [string, string][] = [["permission_prompt", "permission"], ["agent_needs_input", "input"], ["elicitation_dialog", "input"]];
+  for (const [type, kind] of kinds) {
+    const fresh = createClaudeHandle();
+    await fresh.handle(agent, { hook_event_name: "Notification", notification_type: type, message: "private-canary touch /private-canary/key" });
+    check(`with no pending tool, ${type} reads ${kind} and carries none of the notification's text`,
+      statuses.at(-1)?.status === "waiting" && statuses.at(-1)?.activity === kind, statuses.at(-1));
+  }
+  check("a permission prompt and a wait for input publish a condition each, with none of the notification's text",
+    JSON.stringify(conditions.filter((c) => c !== null).map((c) => (c as { code?: string }).code)) === '["approval","input"]' && !JSON.stringify(conditions).includes("private-canary"), conditions);
   const boot = frame("SessionStart");
   const r = await claude.handle(agent, boot);
   claude.onReply(boot, true);
@@ -159,7 +170,7 @@ console.log("4 — a turn that ends on StopFailure yields blocked with claude's 
   rmSync(dir, { recursive: true, force: true });
 }
 
-const EXPECTED_CELLS = 14;
+const EXPECTED_CELLS = 19;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
