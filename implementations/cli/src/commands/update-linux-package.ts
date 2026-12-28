@@ -5,7 +5,7 @@ import { CommandFailure, writeResult, type Presentation } from "@cotal-ai/worksp
 import { cliPackageRoot } from "../seed/paths.js";
 import type { CommandResult } from "./update-process.js";
 import { readPointer, readText } from "./update-linux-pointer.js";
-import { attributeStart, LINUX_UPDATE_ADMINISTRATOR_REMEDIES, reconcileRun, resultOf, unitStopped, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
+import { attributeStart, LINUX_UPDATE_ADMINISTRATOR_REMEDIES, LINUX_UPDATE_REFUSAL_SENTENCES, reconcileRun, resultOf, unitStopped, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
 import { parseRunFile, readingOf, type RunFile } from "./update-linux-runs.js";
 import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from "./update-linux-unit.js";
 
@@ -61,6 +61,7 @@ export function workerOf(shown: string): string | undefined {
 
 interface UpdaterRuntime {
   spawn(file: string, args: string[], env: NodeJS.ProcessEnv, inherit?: boolean): CommandResult;
+  out(line: string): void;
   readonly env: NodeJS.ProcessEnv;
 }
 
@@ -89,10 +90,18 @@ function notStarted(): CommandFailure {
   return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the system updater did not start", { remedy: noUpdateStarted });
 }
 
-/** The start itself failed with nothing started. The likely cause is named, not claimed: systemctl gives one status for many. */
-function startFailed(): CommandFailure {
-  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the system updater did not start",
-    { remedy: "No update was started. If an administrator must approve updates on this computer, run it from the desktop session or as an administrator." });
+/** What to run after a start that the system refused. `asked`: it could already ask for a password. */
+function refusedRemedy(request: "self" | "check", asked: boolean): string {
+  const terminal = `Run \`cotal update --${request}\` in a terminal, where it can ask for an administrator's password.`;
+  if (request === "check") return `No update was started. ${asked ? "The check needs an administrator's password." : terminal}`;
+  return `No update was started. ${asked ? "" : `${terminal} `}An administrator can install it with \`sudo systemctl start cotal-package-update@admin-install.service\`.`;
+}
+
+/** The start itself failed with nothing started. Only a refusal by the system is claimed: systemctl gives one status for all other causes. */
+function startFailed(request: "self" | "check", asked: boolean, denied: boolean): CommandFailure {
+  const remedy = refusedRemedy(request, asked);
+  return denied ? new CommandFailure("refused", "PERMISSION_DENIED", LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!, { remedy })
+    : new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the system updater did not start", { remedy });
 }
 
 /** A package that has the runtime and its format marker but not its updater is damaged. */
@@ -284,18 +293,13 @@ async function report(presentation: Presentation, mode: PackageUpdateMode, readi
   }, () => ({ sections: [{ blocks: [{ kind: "lines", lines }] }] }));
 }
 
-/**
- * Update through the system updater the desktop's Update button uses, and report the run it produced. A check starts the check unit;
- * an update starts the unit the machine's automatic-install setting picks, and none while the setting is unread. The selected unit's
- * own definition is read before any start, and a unit already running is joined rather than started. Only the administrator unit
- * may ask for approval. The start's exit status is not the result: the run record is, attributed by name, read with the
- * pointers and the automatic-install setting. The run files and pointers use the same bounded reader (update-linux-pointer.ts).
- * Every systemctl read is bounded; one that fails before the start starts nothing. Nothing is written, and
- * none of the CLI's locks is taken.
- */
-export async function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" | "check", worker: string, presentation: Presentation): Promise<void> {
-  const mode = request === "check" ? "check" : installMode(installPolicy(STATE));
-  if (mode === undefined) throw settingUnread();
+interface Started extends ReturnType<typeof attributed> {
+  /** Nothing ran: the system refused the start, or it failed and left nothing. */
+  readonly refused?: true;
+}
+
+/** Start one unit, or join it while it runs, and read the run it left. `asks` lets the system ask for a password in this terminal. */
+function startUnit(rt: UpdaterRuntime, mode: PackageUpdateMode, worker: string, asks: boolean): Started {
   const owner = unitOwner(rt, worker, mode);
   if (owner === "other") throw notThisInstallation();
   if (owner === "unreadable") throw notStarted();
@@ -304,19 +308,44 @@ export async function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "s
   const names = runNames();
   // An unread listing before a fresh start refuses with nothing started; while a run of this unit is already in progress, the
   // reading of that run is unknown, never a refusal.
-  if (names === undefined && unit.activeState === "activating")
-    return report(presentation, mode, { reading: "unknown" }, resultOf({ reading: "unknown" }, undefined, undefined, mode), worker, rt.env);
+  if (names === undefined && unit.activeState === "activating") return { reading: { reading: "unknown" }, runMode: mode };
   if (names === undefined) throw notStarted();
   // A run of this unit is already in progress: it is joined and reported, and nothing is started (v8 §9 B).
-  const prompts = mayPrompt(mode);
   const startExit = unit.activeState === "activating" ? 0
-    : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
+    : rt.spawn("systemctl", ["--system", ...(asks ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, asks).status ?? -1;
   const observed = attributed(mode, { names, unit }, startExit, {
     runs: runsNow, unit: unitMode => unitState(rt, unitMode), pointers,
     wait: () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000); },
   });
+  const { reading } = observed.reading;
+  return reading === "administrator-refused" || reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)
+    ? { ...observed, refused: true } : observed;
+}
+
+/**
+ * Update through the system updater the desktop's Update button uses, and report the run it produced. A check starts the check unit;
+ * an update starts the unit the machine's automatic-install setting picks, and none while the setting is unread. The selected unit's
+ * own definition is read before any start, and a unit already running is joined rather than started. The first start asks for a
+ * password only for the administrator unit. When the system refuses another one and a person is at a terminal, the command starts the
+ * check, or the administrator install, once more and lets the system ask there. The start's exit status is not the result: the run
+ * record is, attributed by name, read with the pointers and the automatic-install setting. The run files and pointers use the same
+ * bounded reader (update-linux-pointer.ts). Every systemctl read is bounded; one that fails before the start starts nothing. Nothing
+ * is written, and none of the CLI's locks is taken.
+ */
+export async function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" | "check", worker: string, presentation: Presentation): Promise<void> {
+  let mode = request === "check" ? "check" : installMode(installPolicy(STATE));
+  if (mode === undefined) throw settingUnread();
+  let asked = mayPrompt(mode);
+  let observed = startUnit(rt, mode, worker, asked);
+  if (observed.refused && !asked && presentation !== "json" && process.stdin.isTTY && process.stdout.isTTY) {
+    rt.out(request === "check" ? "This computer wants an administrator's password for the check." : "This computer wants an administrator's password for the update.");
+    mode = request === "check" ? "check" : "admin-install";
+    asked = true;
+    observed = startUnit(rt, mode, worker, asked);
+  }
   const { reading, file, runMode } = observed;
-  if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
+  const denied = reading.reading === "administrator-refused";
+  if (observed.refused && (!denied || asked && presentation !== "json")) throw startFailed(request, asked, denied);
   await report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode), worker, rt.env);
 }
 

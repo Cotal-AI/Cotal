@@ -1,13 +1,17 @@
 polkit.addRule(function (action, subject) {
-    if (action.id !== "org.freedesktop.systemd1.manage-units" || action.lookup("verb") !== "start" || !subject.local || !subject.active) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" || action.lookup("verb") !== "start") {
         return;
     }
     var unit = action.lookup("unit");
-    if (unit === "cotal-package-update@check.service" || unit === "cotal-package-update@install.service") {
+    var present = subject.local && subject.active;
+    // An administrator who is signed in another way, as over SSH. A service or a job has no session.
+    var administrator = subject.session && (subject.isInGroup("sudo") || subject.isInGroup("wheel"));
+    // Both units do only what the daily run does: they take a newer package that Cotal signed, and nothing from the caller.
+    if ((present || administrator) && (unit === "cotal-package-update@check.service" || unit === "cotal-package-update@install.service")) {
         return polkit.Result.YES;
     }
-    if (unit === "cotal-package-update@admin-install.service" || unit === "cotal-package-update@enable.service" ||
-        unit === "cotal-package-update@disable.service") {
+    if (present && (unit === "cotal-package-update@admin-install.service" ||
+        unit === "cotal-package-update@enable.service" || unit === "cotal-package-update@disable.service")) {
         return polkit.Result.AUTH_ADMIN;
     }
 });
