@@ -16,6 +16,7 @@ const suite = createSuite();
 const spec = JSON.parse(readFileSync(new URL("../openapi.json", import.meta.url), "utf8"));
 const schema = spec.components.schemas.ChannelDeleted;
 const valid = validator({ $schema: "http://json-schema.org/draft-07/schema#", ...schema }, { includeErrors: true });
+const conforms = (body: unknown): boolean => valid(JSON.parse(JSON.stringify(body)));
 const labelStates = ["cleared", "not-present", "checked", "restored-empty"];
 
 const port = await freePort();
@@ -48,7 +49,7 @@ try {
   for (const [name, expectedPurged] of [["a channel with a retained message", 1], ["a channel that is already gone", 0]] as const) {
     const { status, body } = await remove("doomed");
     suite.check(`${name}: the 200 reply reports not-present and conforms to ChannelDeleted`,
-      status === 200 && body.purged === expectedPurged && body.displayLabels === "not-present" && valid(body),
+      status === 200 && body.purged === expectedPurged && body.displayLabels === "not-present" && conforms(body),
       { status, body, errors: valid.errors });
   }
 
@@ -60,7 +61,7 @@ try {
     const missing = await readDisplayLabels(labels, space, unknownChannel);
     suite.check("an unknown channel reports checked and leaves no label row",
       unknown.status === 200 && unknown.body.purged === 0 && unknown.body.removed === false &&
-      unknown.body.displayLabels === "checked" && valid(unknown.body) && typeof missing !== "string" && missing.revision === 0,
+      unknown.body.displayLabels === "checked" && conforms(unknown.body) && typeof missing !== "string" && missing.revision === 0,
       { ...unknown, labelRow: missing, errors: valid.errors });
 
     const labelledChannel = "labels-only";
@@ -71,7 +72,7 @@ try {
     const labelled = await remove(labelledChannel);
     const cleared = await readDisplayLabels(labels, space, labelledChannel);
     suite.check("a channel with saved labels reports cleared and keeps an empty label row",
-      labelled.status === 200 && labelled.body.displayLabels === "cleared" && valid(labelled.body) &&
+      labelled.status === 200 && labelled.body.displayLabels === "cleared" && conforms(labelled.body) &&
       typeof cleared !== "string" && cleared.revision > 0 && cleared.labels.length === 0,
       { ...labelled, labelRow: cleared, errors: valid.errors });
   } finally { await nc.close(); }
