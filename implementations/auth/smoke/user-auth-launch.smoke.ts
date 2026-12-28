@@ -209,6 +209,7 @@ async function defaultPersonaScenario(): Promise<void> {
   const manager = await cotal(["manager", "start", "--space", SPACE]);
   if (manager.status !== 0) throw new Error(manager.out);
   await checkDefaultPersonaLaunches({ cotal, check, home, root, space: SPACE, grantFull: () => grant([]),
+    grantScope: scope => grant(["--scope", scope, "--allow-subscribe", "general", "--allow-publish", "general"]),
     readGrant: actor => loadActorLedger(userAuthStateDir(root, SPACE)).find(row => row.actor === actor),
   });
   await cotal(["down", "--yes"]);
@@ -220,7 +221,7 @@ async function defaultPersonaScenario(): Promise<void> {
     } finally { rmSync(localRoot, { recursive: true, force: true }); }
   }
   console.log(`DEFAULT PERSONA LAUNCH: ${pass} passed, ${fail} failed`);
-  process.exitCode = fail || pass !== 16 ? 1 : 0;
+  process.exitCode = fail || pass !== 22 ? 1 : 0;
 }
 
 try {

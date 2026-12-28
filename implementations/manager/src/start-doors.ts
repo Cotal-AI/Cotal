@@ -129,6 +129,7 @@ export class StartDoors {
         join: args.join as string[] | undefined,
         callerAcl,
         callerCapabilities: args.callerCapabilities as string[] | undefined,
+        files: args.files as boolean | undefined,
         shareTools: args.shareTools as string[] | undefined,
         ...(supervise !== undefined ? { supervise } : {}),
         ...(once !== undefined ? { once } : {}),

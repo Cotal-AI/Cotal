@@ -1,4 +1,4 @@
-import { assertSubscribeWithin, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, intersectReadLists, parsePrincipalKey, patternInAllow, rejectionText, resolveAuthProvider, type AgentDef, type EpCaller, type RunAdmission } from "@cotal-ai/core";
+import { assertSubscribeWithin, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, intersectReadLists, parsePrincipalKey, patternInAllow, rejectionText, resolveAuthProvider, type AgentDef, type UserAuthGrant, type EpCaller, type RunAdmission } from "@cotal-ai/core";
 import { CLI_USER_ACTOR, findMesh, userAuthStateDir, workspaceSecretStore, type CredentialFailure } from "@cotal-ai/workspace";
 import type { StartAgentOpts } from "./seat-types.js";
 import type { StaticSpawnBound } from "./seat-launch.js";
@@ -35,7 +35,7 @@ async function starterChannelAccess(opts: StartAgentOpts, input: LaunchChannelAu
     channels = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(root, space), owner: starter.owner, actor: starter.actor });
   } else if (hosted && starter?.owner === hosted.owner && caller?.owner === hosted.owner && opts.served !== undefined) {
     if (starter.actor === CLI_USER_ACTOR && (admission !== undefined || caller.actor === CLI_USER_ACTOR)) {
-      channels = await hostedInteractiveChannels(space, hosted);
+      channels = await hostedInteractiveGrant(space, hosted);
     } else if (!admission && caller.actor === starter.actor && caller.actor !== CLI_USER_ACTOR && opts.callerAcl !== undefined) {
       const admin = await input.adminReach(caller).catch((error: unknown) => { throw launchCredentialRefusal(error); });
       // The host checks the report against the observed non-admin parent before enrolling.
@@ -58,7 +58,8 @@ async function starterChannelAccess(opts: StartAgentOpts, input: LaunchChannelAu
   };
 }
 
-async function hostedInteractiveChannels(space: string, hosted: NonNullable<LaunchChannelAuthority["hosted"]>): Promise<ChannelLists | undefined> {
+/** The current grant of the person who owns this hosted Manager, read with their own sign-in. */
+export async function hostedInteractiveGrant(space: string, hosted: NonNullable<LaunchChannelAuthority["hosted"]>): Promise<UserAuthGrant | undefined> {
   // The daemon's persona catalog can live outside the mesh registration's credential root.
   const mesh = findMesh(space);
   if (!mesh || mesh.mode !== "user" || !mesh.userAuth?.remote || mesh.userAuth.endpoints?.url !== hosted.agentBearerExchangeUrl)
