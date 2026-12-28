@@ -173,7 +173,7 @@ function AppUpdates() {
           {check && <Button id="check-updates" size="sm" variant="outline" onClick={() => void app.updates.check()}>{check}</Button>}
         </>}
         below={asking ? <RestartQuestion /> : detail && quiet ? <Details id="update-result-text">{detail}</Details> : undefined}>
-        {before && <span className="block">{before}</span>}{pause && <span className="block">{pause}</span>}<span id="settings-last-check">{lastCheck || "Not checked yet"}</span>
+        {before && <span className="block">{before}</span>}{pause && <span className="block">{pause}</span>}{state !== "reopen-app" && <span id="settings-last-check">{lastCheck || "Not checked yet"}</span>}
       </Row>
       {older && !progress && <Row name="Background service" title={older.text} actions={older.action && !changing && <Button key={older.action.step} size="sm" variant="outline" onClick={() => app.updateStep(older.action!.step)}>{older.action.label}</Button>} />}
       <Row name="Automatic updates" title={policy.label} operation={saving}
