@@ -271,10 +271,13 @@ const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   return acceptance;
 };
 
+/** Every relay the stand-in Manager ended by a cancel, with the state it ended in. */
+const withdrawn = new Map<string, string>();
 const cancelHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const { goalId, mode = "graceful" } = (ctx.request.args ?? {}) as { goalId: string; mode?: "graceful" | "terminate" };
   await requestGoalCancel(goalCtx, { request: ctx.subject, goalId, mode });
   const { fact } = await commitGoalResult(goalCtx, { ref: goalRefOf(ctx.subject, goalId), now: Date.now(), cause: "cancel", committer: { instanceId: MGR_IID, epoch: EXEC_EPOCH } });
+  withdrawn.set(goalId, fact.state);
   return { goalId, state: fact.state };
 };
 
@@ -904,11 +907,12 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   const got = await withDeadline(asked, 15_000, "the cancelled ask") as { name?: string; code?: string } | undefined;
   c("the ask unwinds as Cancelled, not as its own deadline",
     got?.name === "Cancelled" && turnInvokes.some(({ goalId }) => goalId === token("dueAndCancelled")), JSON.stringify(got));
+  c("and the agent is no longer asked: its relay is withdrawn before the ask ends", withdrawn.get(token("dueAndCancelled")) === "cancelled", [...withdrawn]);
 }
 
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
-const EXPECTED_CELLS = 57;
+const EXPECTED_CELLS = 58;
 const ran = ok + fail;
 console.log(`mesh-ask.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

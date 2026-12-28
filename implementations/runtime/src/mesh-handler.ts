@@ -265,8 +265,8 @@ export class MeshHandler {
 
   /** The most recent unhonored handoff yield per SCOPE (lang §5.3): the goal-chain linkage memo.
    *  `"ambiguous"` when two pending handoffs in one scope named the same agent — ambiguity records
-   *  no linkage at all. Spent (deleted) by the next `turn` recorded in the scope, honored or not:
-   *  honoring is immediate-only. Rebuilt at adoption by replaying the same two rules over the journal. */
+   *  no linkage at all. Spent (deleted) by the next `turn` in the scope, honored or not: honoring
+   *  is immediate-only. Rebuilt at adoption by replaying the same two rules over the journal. */
   private readonly handoffMemos = new Map<string, { to: string; fromGoalId: string } | "ambiguous">();
 
   /** This run's turn goals per handle composite ("name#uid") — the observable `wait(replied)`
@@ -335,7 +335,7 @@ export class MeshHandler {
    * (from every settled ok `spawn`, its result the handle and its bound floor the address), the
    * worktree holders (a settled spawn holds its tree by identity, a spawn still in flight by the
    * reservation its bound request took) and the handoff memos (replaying, in journal order, the
-   * same two rules the live path applies — a recorded turn spends its scope's memo, a settled
+   * same two rules the live path applies — a turn's begin spends its scope's memo, a settled
    * handoff yield writes one, a second pending handoff to the same name in one scope makes it
    * ambiguous). Deterministic from the journal alone.
    */
@@ -387,7 +387,9 @@ export class MeshHandler {
         this.turnsTaken.set(`${x.name}#${x.uid}`, (this.turnsTaken.get(`${x.name}#${x.uid}`) ?? 0) + 1);
       if (typeof x?.name === "string" && typeof x?.uid === "string" && typeof x?.goalId === "string" && (e.state === "pending" || e.status === "ok"))
         this.recordTurnGoal(`${x.name}#${x.uid}`, x.goalId);
-      if (typeof x?.goalId === "string") this.handoffMemos.delete(e.scope); // a recorded turn spent it, honored or not
+      // Its begin spent whatever was pending, honored or not. A turn that is not bound yet begins again,
+      // and it has to send what it sent before: the Manager may hold its goal.
+      if (e.state === "settled" || typeof x?.goalId === "string") this.handoffMemos.delete(e.scope);
       if (e.state !== "settled" || e.status !== "ok" || e.result === undefined) continue;
       const r = e.result as TurnResultValue;
       if (r.status !== "handoff" || r.to === undefined || typeof r.to.agent !== "string") continue;

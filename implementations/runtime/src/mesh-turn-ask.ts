@@ -163,11 +163,9 @@ export class TurnAsk {
    * once, a lapsed row only once it has stayed absent for {@link LAPSE_CONFIRM_MS} and its manager
    * no longer runs the seat.
    *
-   * Handoff honoring (lang §5.3) happens HERE: the scope's pending memo is spent by the next turn
-   * that is recorded, whoever it addresses. When that turn targets its `to`, the link rides the
-   * submission (`handoffFrom`, the manager mirrors it into the terminal) and the bound external
-   * state. A turn that is refused spends nothing, and one submitted again after a crash carries
-   * the same link, because the same goal id has to come with the same content. A handoff YIELD is
+   * Handoff honoring (lang §5.3) happens HERE: the scope's pending memo is spent at every turn's
+   * begin, and when this turn targets its `to`, the link rides the submission (`handoffFrom`, the
+   * manager mirrors it into the terminal) and the bound external state. A handoff YIELD is
    * validated against the run roster: an addressee outside it is L4005, one in a different
    * worktree is L4004.
    */
@@ -193,7 +191,9 @@ export class TurnAsk {
       // The permits are the roster entry's, not the address's: a budget is spent per spawn, and
       // the address is only where this turn is sent.
       const entry = this.roster.get(name)!;
+      // Spend the scope's handoff memo at BEGIN, honored or not — honoring is immediate-only.
       const memo = this.handoffMemos.get(scope);
+      this.handoffMemos.delete(scope);
       const handoffFrom = memo !== undefined && memo !== "ambiguous" && memo.to === name ? memo.fromGoalId : undefined;
       // Render the seat's context: every unconsumed notice addressed to it, as one durable payload.
       const step = stepKeyString(ctx.key);
@@ -285,7 +285,6 @@ export class TurnAsk {
       // an endpoint refusal), and a recovering run would then read a different number off the
       // journal than the live one held.
       this.turnsTaken.set(`${name}#${uid}`, taken + 1);
-      this.handoffMemos.delete(scope);
     }
     this.recordTurnGoal(`${name}#${uid}`, goalId);
     const deadlineAt = ext.deadlineAt;
@@ -517,8 +516,9 @@ export class TurnAsk {
         await this.arm(ref, deadlineAt);
       } catch (e) {
         if (!(e instanceof PauseOverdue)) throw e;
-        if (ctx.signal.cancelled) throw new Cancelled(ctx.signal.reason ?? "cancelled");
-        throw expired();
+        if (!ctx.signal.cancelled) throw expired();
+        await this.withdrawCancelledRelay(token);
+        throw new Cancelled(ctx.signal.reason ?? "cancelled");
       }
       const settled = await this.settle(ref, ctx.signal, true);
       if (settled.settle === "expired") throw expired();

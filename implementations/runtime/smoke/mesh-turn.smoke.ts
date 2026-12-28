@@ -1002,30 +1002,17 @@ if (!placedHostOnly) {
   c("a deadline the remaining wall clock holds proceeds", isTurnResult(within) && within.status === "done", JSON.stringify(within));
 }
 
-// ── 17b) a handoff is spent by the turn that is recorded ──────────────────────────────────────
+// ── 17b) a turn the host died under is submitted again with its handoff ───────────────────────
 {
-  console.log("• 17b — a handoff waits for a turn that is recorded: not a refused one, and not one the host died under");
+  console.log("• 17b — a successor submits a turn that was accepted and not yet recorded with the same handoff");
   const handler = mk("tn-17b");
   const a = await spawnSeat(handler, "hoA");
-  const b = await withDeadline(safe(handler.spawn({ persona: "reviewer", permits: { wallClock: "60s" } }, stepCtx(token("hoB")).ctx)), 20_000, "the clocked spawn") as { agent: string; persona: string };
-  const bName = b.agent.split("#")[0]!;
-  const handTo = async (tag: string): Promise<unknown> => {
-    turnEndings.push({ state: "succeeded", status: "handoff", to: bName, delayMs: 100 });
-    return await withDeadline(safe(handler.turn({ agent: a!, deadline: "5m" }, stepCtx(token(tag)).ctx)), 20_000, "the handoff");
-  };
+  const b = await withDeadline(safe(handler.spawn({ persona: "reviewer" }, stepCtx(token("hoB")).ctx)), 20_000, "the second spawn") as { agent: string; persona: string };
   const sent = (tag: string) => turnInvokes.filter((i) => i.goalId === token(tag));
-  const handed = await handTo("hoC");
-  const over = await withDeadline(safe(handler.turn({ agent: b, deadline: "5m" }, stepCtx(token("hoD")).ctx)), 10_000, "the over-clock turn");
-  turnEndings.push({ state: "succeeded", status: "done", delayMs: 100 });
-  const next = await withDeadline(safe(handler.turn({ agent: b, deadline: "5s" }, stepCtx(token("hoE")).ctx)), 20_000, "the turn after the refused one");
-  c("a turn refused by its permit leaves the handoff to the next turn",
-    isTurnResult(handed) && handed.status === "handoff" && (over as { code?: string })?.code === "L4001"
-      && isTurnResult(next) && next.status === "done" && sent("hoE")[0]?.handoffFrom === token("hoC"),
-    JSON.stringify({ handed, over, next, sent: sent("hoE") }));
-
   // The host dies after the Manager accepted the turn and before the turn is bound to its entry.
   // Its successor submits the turn again, and only the same content is the same request.
-  await handTo("hoF");
+  turnEndings.push({ state: "succeeded", status: "handoff", to: b.agent.split("#")[0]!, delayMs: 100 });
+  await withDeadline(safe(handler.turn({ agent: a!, deadline: "5m" }, stepCtx(token("hoF")).ctx)), 20_000, "the handoff");
   const dying = stepCtx(token("hoG"));
   (dying.ctx as unknown as { bind: () => Promise<void> }).bind = async () => { throw new Error("the host died here"); };
   turnEndings.push({ state: "succeeded", status: "done", delayMs: 100 });
@@ -1615,7 +1602,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 21 : 131;
+const EXPECTED_CELLS = placedHostOnly ? 21 : 130;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
