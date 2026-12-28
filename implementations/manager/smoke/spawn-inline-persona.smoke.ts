@@ -42,6 +42,7 @@ import {
   type LaunchOpts,
   type ControlReply,
   type EpCaller,
+  type RunAdmission,
   type IssuedCaller,
   type LaunchSpec,
 } from "@cotal-ai/core";
@@ -1010,6 +1011,15 @@ try {
     const unread = await starts(person);
     (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
     check("where a hosted Manager cannot read the person's grant, the agent starts without files", unread === undefined, unread);
+    // A workflow's helper: the lesser of what the run's admission records and what the starter holds now.
+    const inRun = (actor: string, scope?: string[]) => launch.runFileCapability({ caller: { owner, actor, uid: mintLifecycleUid() }, ...(scope ? { delegation: { scope, allowSubscribe: [], allowPublish: [] } } : {}) } as RunAdmission, { kind: "exempt" }, { enabled: false });
+    const run = { both: await inRun("files_all", report), admittedLess: await inRun("files_all", open), holdsLess: await inRun("files_open", report), lost: await inRun("files_none", report), never: await inRun("files_all", ["spawn"]), unrecorded: await inRun("files_all"), person: await inRun("cli", report) };
+    check("a workflow's helper on a signed-in mesh gets what its run's starter held at the start and still holds",
+      run.both === "artifacts" && run.person === "artifacts" && run.admittedLess === "artifacts-read" && run.holdsLess === "artifacts-read" && [run.lost, run.never, run.unrecorded].every((r) => r === undefined), run);
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = { owner, agentBearerExchangeUrl: "https://nowhere.example.test" };
+    const hostedRun = { agent: await inRun("files_unknown", open), person: await inRun("cli", report) };
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
+    check("on a hosted one it asks for what the admission records of an agent, and gives a person's helper none where their grant cannot be read", hostedRun.agent === "artifacts-read" && hostedRun.person === undefined, hostedRun);
     // A run spawns under its own derived driver, and saves for the caller it was admitted for, so the
     // copy belongs to the run's starter, whose catalog reads then find it. The host stands in for a
     // run this manager drives: it maps the driver to the starter and holds no admission, which a

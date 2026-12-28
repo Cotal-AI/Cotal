@@ -112,6 +112,7 @@ export interface SeatStartLaunch {
   spawnBoundRefusal: (...args: Parameters<SeatLaunch["spawnBoundRefusal"]>) => ReturnType<SeatLaunch["spawnBoundRefusal"]>;
   managedStaticInstanceReads: (...args: Parameters<SeatLaunch["managedStaticInstanceReads"]>) => ReturnType<SeatLaunch["managedStaticInstanceReads"]>;
   defaultCapabilities: (...args: Parameters<SeatLaunch["defaultCapabilities"]>) => ReturnType<SeatLaunch["defaultCapabilities"]>;
+  runFileCapability: (...args: Parameters<SeatLaunch["runFileCapability"]>) => ReturnType<SeatLaunch["runFileCapability"]>;
 }
 
 /** The agent-start path: admission, grant, launch, readiness and the rollback of a failed start. */
@@ -624,14 +625,15 @@ export class SeatStart {
       return { ok: false, error: opts.resolved ? `launch agent: ${rejectionText(e)}` : `persona ${where}: ${rejectionText(e)}` };
     }
     // A persona that names no capabilities, or asks with `fileAccess: starter`, gets its starter's file permission.
-    // A list it does name, `[]` included, otherwise stands as it is. A manifest is its own authority, and a
-    // workflow's helper is not a direct start.
-    const filesByDefault = def !== undefined && !opts.resolved && takesStarterFiles(def) && run === undefined && opts.files !== false;
+    // A list it does name, `[]` included, otherwise stands as it is. A manifest is its own authority, and the
+    // starter of a workflow's helper is the run's.
+    const filesByDefault = def !== undefined && !opts.resolved && takesStarterFiles(def) && opts.files !== false;
     try {
       if (opts.files === false) capabilities = capabilities?.filter((c) => !mayFetchArtifacts([c]));
       else if (filesByDefault) {
-        const files = await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode, authenticatedCaller);
-        if (files) capabilities = [...new Set([...(capabilities ?? []), ...files])];
+        const files = run === undefined ? await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode, authenticatedCaller)
+          : [await this.launch.runFileCapability(run.admission, bound, channelMode)].filter((token) => token !== undefined);
+        if (files?.length) capabilities = [...new Set([...(capabilities ?? []), ...files])];
       }
     } catch (e) {
       return { ok: false, code: "unavailable", outcome: "not-executed", error: `spawn: the spawner's grant could not be read: ${rejectionText(e)}` };

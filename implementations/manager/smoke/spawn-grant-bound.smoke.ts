@@ -16,6 +16,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Manager } from "../src/manager.js";
+import type { SeatLaunch } from "../src/seat-launch.js";
 import {
   createSpaceAuth,
   eventChannel,
@@ -26,6 +27,7 @@ import {
   newIdentity,
   principalKey,
   registry,
+  runDriverCaller,
   setupSpaceStreams,
   DEV_OWNER,
   STANDING_RENEWABLE_TTL_SEC,
@@ -324,6 +326,21 @@ try {
     const off = holds(await spawnAs(sender, "inside", { ...own, files: false })), offListed = holds(await spawnAs(sender, "sender", { ...own, files: false }));
     check("files: false starts a helper without a file permission, also where its persona lists one (controls: both had it above)", nothing(off)
       && JSON.stringify(offListed) === JSON.stringify({ seat: ["spawn"], commands: [] }), { off, offListed });
+    // The helper of a workflow run. The host stands in for a run this Manager drives, admitted with the evidence
+    // of `starter`.
+    const hosting = mgr as unknown as { runHosting?: unknown };
+    const { seatLaunch } = (mgr as unknown as { parts: { seatLaunch: SeatLaunch } }).parts;
+    const inRun = async (starter: IssuedCaller, name: string, extra: Record<string, unknown> = {}) => {
+      const bound = await seatLaunch.staticSpawnBound(starter, undefined);
+      const admission = { runId: "filesrun", caller: starter, ceiling: bound.kind === "bounded" ? bound.ceiling : undefined };
+      hosting.runHosting = { admittedCaller: () => starter, runAdmission: () => admission, admission: async () => ({ admission, revoked: undefined }) };
+      try { return holds(await spawnAs(runDriverCaller("filesrun", starter.owner), name, extra)); }
+      finally { hosting.runHosting = undefined; }
+    };
+    const run = { sends: await inRun(sender, "inside"), opens: await inRun(issuedCallerOf("opener"), "inside"), without: await inRun(caller, "inside") };
+    check("a workflow's helper takes the file permission of the run's starter: sending, only opening, or none", sendsToo(run.sends) && opensOnly(run.opens) && nothing(run.without), run);
+    const standing = { closed: await inRun(sender, "closed"), listed: await inRun(sender, "listed"), off: await inRun(sender, "inside", { files: false }) };
+    check("and none beside a list of its own or with files: false", JSON.stringify(standing.closed) === JSON.stringify({ seat: [], commands: [] }) && JSON.stringify(standing.listed) === JSON.stringify({ seat: ["spawn"], commands: [] }) && nothing(standing.off), standing);
     const root = holds(await spawnAs(undefined, "inside"));
     check("the composition root reports nothing, so its seats get nothing", nothing(root), root);
   }

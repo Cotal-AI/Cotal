@@ -13,6 +13,8 @@ The same holds for an agent that you start with `cotal spawn`: it gets your own 
 
 An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. Write `capabilities: []` for that agent to start it without. A team that already runs keeps what it has, and this makes none of its agents stale.
 
+A helper that a [workflow](workflows.mdx) starts gets the file permission that the run's starter held when the run began and still holds, under the same condition. Write `capabilities: []` in its persona to start it without.
+
 ## The default persona's channel access
 
 Setup, local `up`, and a default launch update an untouched copy of either older shipped template. Edited files stay as written. The new file uses `channelAccess: starter` and starts with `subscribe: []`.

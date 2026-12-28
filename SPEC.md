@@ -9601,7 +9601,9 @@ One name is the exception: where an earlier enrollment under it went unanswered,
 request as it was sent, and it then refuses a request for the same name that asks for anything else.
 When a person starts an agent directly or in a team file, the launcher adds the token that the person's
 own current grant covers, when the persona omits `capabilities` or asks for its starter's file permission; where the
-launcher cannot read that grant, it adds none. An explicit list, an empty one included, otherwise stands
+launcher cannot read that grant, it adds none. For a workflow run's spawn it adds, under the same condition on the
+persona, the token that the run's admission (§14.8) covers and, on a user-auth mesh, the starter's current grant
+covers as well. An explicit list, an empty one included, otherwise stands
 unchanged. No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
 Neither token decides which files its holder can open: the server checks each fetch against what the

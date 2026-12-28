@@ -309,6 +309,7 @@ export class SeatLaunch {
       spawnBoundRefusal: (...args) => this.spawnBoundRefusal(...args),
       managedStaticInstanceReads: (...args) => this.managedStaticInstanceReads(...args),
       defaultCapabilities: (...args) => this.defaultCapabilities(...args),
+      runFileCapability: (...args) => this.runFileCapability(...args),
     }, state);
   }
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
@@ -734,18 +735,41 @@ export class SeatLaunch {
     return most((token) => ["admin", ARTIFACTS_CAPABILITY, token].some((scope) => held.includes(scope)));
   }
 
+  /** The file permission a workflow's helper takes from the run's starter: what the starter held when the run was
+   *  admitted and, where this Manager can read it, still holds. On a hosted space only the host can read an agent's
+   *  grant, and it checks both when it enrolls the helper. A person's grant that cannot be read gives none. */
+  async runFileCapability({ caller, delegation }: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode): Promise<string | undefined> {
+    const mode = this.deps.meshMode(), hosted = this.config.remoteAuthority;
+    if (mode === "static") {
+      if (bound.kind === "exempt") return ARTIFACTS_CAPABILITY;
+      return bound.kind !== "bounded" ? undefined : [ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY].find((token) =>
+        grantOverreach(this.config.space, bound.caller, bound.ceiling, { capabilities: [token] }, channelMode.enabled).length === 0);
+    }
+    const admitted = mode === "open" ? undefined : heldFileCapability(delegation?.scope ?? []);
+    if (admitted === undefined || (hosted && caller.actor !== CLI_USER_ACTOR)) return admitted;
+    const now = await this.currentFileCapability(caller);
+    return now === ARTIFACTS_CAPABILITY ? admitted : now;
+  }
+
+  /** The file permission in the current grant of `starter`, a person on a hosted space and anyone on another
+   *  signed-in one. Undefined where it holds none and where the grant cannot be read. */
+  private async currentFileCapability(starter: { owner: string; actor: string }): Promise<string | undefined> {
+    const hosted = this.config.remoteAuthority, { space } = this.config;
+    if (hosted && starter.owner !== hosted.owner) return undefined;
+    try {
+      const grant = hosted ? await hostedInteractiveGrant(space, hosted)
+        : await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor });
+      return heldFileCapability(grant?.scope ?? []);
+    } catch { return undefined; }
+  }
+
   /** What a person who starts an agent holds: the operator of a static mesh everything, anyone else what their
    *  current grant says. Undefined for every other starter, and where the grant cannot be read. */
   private async personFileCapability(bound: StaticSpawnBound, spawner: string | undefined, caller: EpCaller | undefined): Promise<string | undefined> {
     if (this.deps.meshMode() === "static") return bound.kind === "exempt" && bound.issued ? ARTIFACTS_CAPABILITY : undefined;
-    const p = spawner === undefined ? null : parsePrincipalKey(spawner), hosted = this.config.remoteAuthority, { space } = this.config;
+    const p = spawner === undefined ? null : parsePrincipalKey(spawner);
     if (bound.kind !== "exempt" || p?.actor !== CLI_USER_ACTOR || caller?.actor !== CLI_USER_ACTOR || caller.owner !== p.owner) return undefined;
-    if (hosted && p.owner !== hosted.owner) return undefined;
-    try {
-      const grant = hosted ? await hostedInteractiveGrant(space, hosted)
-        : await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: p.owner, actor: p.actor });
-      return heldFileCapability(grant?.scope ?? []);
-    } catch { return undefined; }
+    return await this.currentFileCapability(p);
   }
 
   /** Spawn a teammate by persona ref (`name` loads `.cotal/agents/<name>.md`; the peer presents
