@@ -1726,11 +1726,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        format: [deb, rpm]
+        system: [ubuntu, fedora, enterprise-linux]
         route: [timer, cli, app]
     env:
       COTAL_TELEMETRY: 'off'
-      PROOF_FORMAT: ${{ matrix.format }}
+      PROOF_SYSTEM: ${{ matrix.system }}
+      PROOF_FORMAT: ${{ matrix.system == 'ubuntu' && 'deb' || 'rpm' }}
       PROOF_ROUTE: ${{ matrix.route }}
       PROOF_SOURCE: ${{ needs.package-update-build.outputs.source }}
       PROOF_TARGET: ${{ needs.package-update-build.outputs.target }}
@@ -1764,7 +1765,7 @@ jobs:
           pnpm install --frozen-lockfile --child-concurrency=2
           pnpm --filter @cotal-ai/auth... --workspace-concurrency 3 build
       - name: Prepare the disposable user manager and package dependencies
-        if: matrix.format == 'deb'
+        if: matrix.system == 'ubuntu'
         run: |
           set -euo pipefail
           sudo loginctl enable-linger "$USER"
@@ -1773,26 +1774,37 @@ jobs:
           sudo apt-get -qq update
           dependencies=$(dpkg-deb -f "$RUNNER_TEMP/proof/packages/Cotal_${PROOF_SOURCE}_amd64.deb" Depends)
           if [[ -n "$dependencies" ]]; then sudo env DO_NOT_TRACK=1 COTAL_TELEMETRY=off apt-get -qy satisfy "$dependencies"; fi
-      # The .rpm is installed and moved on Fedora, in a container whose PID 1 is systemd, with the runner's own user (same uid)
-      # and its user manager. The checkout, the inputs, Node and the broker are the runner's, mounted at the same paths.
-      - name: Start a Fedora container with systemd as PID 1, its user manager and package dependencies
-        if: matrix.format == 'rpm'
+      # The .rpm is installed and moved on Fedora (DNF5) and on Enterprise Linux 10 (DNF4), in a container whose PID 1 is systemd,
+      # with the runner's own user (same uid) and its user manager. The checkout, the inputs, Node and the broker are the runner's,
+      # mounted at the same paths. Enterprise Linux needs EPEL and CRB for the app's WebKitGTK and tray library. Its image has the
+      # login service switched off. Its systemd can't start polkit as another user in a container, so polkitd changes to that user itself.
+      - name: Start a container with systemd as PID 1, its user manager and package dependencies
+        if: matrix.system != 'ubuntu'
         run: |
           set -euo pipefail
           uid=$(id -u)
           node_bin=$(dirname "$(readlink -f "$(command -v node)")")
           nats_bin=$(dirname "$(command -v nats-server)")
+          case $PROOF_SYSTEM in
+            fedora) image=docker.io/library/fedora:44 repositories=true ;;
+            enterprise-linux)
+              image=docker.io/library/almalinux:10
+              repositories='dnf install -y epel-release dnf-plugins-core && dnf config-manager --set-enabled crb'
+              repositories+=' && rm /etc/systemd/system/systemd-logind.service && mkdir -p /etc/systemd/system/polkit.service.d'
+              repositories+=' && printf "[Service]\nUser=\n" > /etc/systemd/system/polkit.service.d/container.conf' ;;
+          esac
           cat > "$RUNNER_TEMP/Containerfile" <<EOF
-          FROM docker.io/library/fedora:44
+          FROM $image
+          RUN $repositories
           RUN dnf install -y systemd dbus-broker polkit sudo python3 procps-ng util-linux && dnf clean all
           RUN useradd --uid $uid --create-home --groups systemd-journal $USER \
             && printf '%s ALL=(ALL) NOPASSWD: ALL\n' $USER > /etc/sudoers.d/proof && chmod 440 /etc/sudoers.d/proof
           CMD ["/sbin/init"]
           EOF
-          sudo podman build -q -t cotal-proof-fedora -f "$RUNNER_TEMP/Containerfile" "$RUNNER_TEMP"
+          sudo podman build -q -t cotal-proof-system -f "$RUNNER_TEMP/Containerfile" "$RUNNER_TEMP"
           sudo podman run -d --name proof --systemd=always \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -v "$(dirname "$node_bin"):$(dirname "$node_bin"):ro" \
-            cotal-proof-fedora
+            cotal-proof-system
           sudo timeout 60 podman exec proof sh -c 'until [ -S /run/systemd/private ]; do sleep 0.1; done' || { echo "the container's systemd did not start" >&2; exit 1; }
           state=$(sudo timeout 180 podman exec proof systemctl is-system-running --wait || true)
           [[ $state == running || $state == degraded ]] || { echo "the container's systemd did not start" >&2; exit 1; }
@@ -1819,7 +1831,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: package-update-proof-${{ matrix.route }}${{ matrix.format == 'rpm' && '-rpm' || '' }}
+          name: package-update-proof-${{ matrix.route }}-${{ matrix.system }}
           path: ${{ runner.temp }}/package-update-evidence/
           if-no-files-found: warn
           retention-days: 7
