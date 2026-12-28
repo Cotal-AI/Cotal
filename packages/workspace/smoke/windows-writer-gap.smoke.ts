@@ -2,10 +2,13 @@
  *  fixtures follow Windows' documented defaults but were written by hand, not recorded from a
  *  machine; the real-ACL cells are win32-writer-native.smoke.ts, which runs only on Windows. */
 import { strict as assert } from "node:assert";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
 import { writerGapThrough } from "../src/windows-writer-check.js";
-import { exactlyPrivateDir } from "../src/private-dir.js";
+import { assertWindowsHomeWriters, exactlyPrivateDir } from "../src/private-dir.js";
 
 const SELF = "S-1-5-21-1-2-3-1001";
 const OTHER = "S-1-5-21-1-2-3-1002";
@@ -50,6 +53,53 @@ const root = dir(TRUSTED_INSTALLER, [
 const users = dir(SYSTEM, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(USERS, READ_EXECUTE, CI_OI), allow(EVERYONE, READ_EXECUTE)]);
 const profile = dir(SELF, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(SELF, FULL, CI_OI)]);
 const inherited = (owner = SELF) => dir(owner, [allow(SYSTEM, FULL, CI_OI | INHERITED), allow(ADMINS, FULL, CI_OI | INHERITED), allow(SELF, FULL, CI_OI | INHERITED)]);
+{
+  const home = "C:\\Users\\me\\AppData\\Local\\Cotal";
+  const inspect = (security: WindowsSecurity) => assertWindowsHomeWriters(home, () => ({ self: SELF, security }));
+  check(inspect(inherited()) === undefined, "a Windows home accepts an ordinary inherited list");
+  check(inspect(dir(SELF, [allow(USERS, READ_EXECUTE)])) === undefined, "a read-only grant does not stop a Windows home write");
+  const command = `icacls '${resolve(home)}'`;
+  const reset = `${command} /reset; ${command} /inheritance:r /grant:r '*${SELF}:(OI)(CI)F' '*${SYSTEM}:(OI)(CI)F' '*${ADMINS}:(OI)(CI)F'`;
+  for (const type of [5, 9]) {
+    assert.throws(() => inspect(dir(SELF, [{ ...allow(USERS, MODIFY), type }])), {
+      code: "PERMISSION_DENIED", message: /has an access entry Cotal can't read/, remedy: reset,
+    });
+    checks++;
+  }
+  for (const mask of [ADD_FILE, DELETE, DELETE_CHILD, WRITE_DAC]) {
+    assert.throws(() => inspect(dir(SELF, [allow(OTHER, mask, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
+    checks++;
+  }
+  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(OTHER, MODIFY, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
+  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(USERS, MODIFY)])), { code: "PERMISSION_DENIED", remedy: reset });
+  checks += 2;
+  assert.throws(() => inspect(dir(SELF, [], true)), /junction.*nothing was written/);
+  assert.throws(() => inspect(dir(OTHER, [])), {
+    code: "PERMISSION_DENIED", message: /owned by another account.*An administrator must run/, remedy: `${command} /setowner '*${SELF}'; ${reset}`,
+  });
+  const writableHome = dir(ADMINS, [allow(OTHER, MODIFY)]);
+  assert.throws(() => inspect({ ...writableHome, canChangePermissions: false }), {
+    code: "PERMISSION_DENIED", message: /nothing was written\. An administrator must run/, remedy: reset,
+  });
+  assert.throws(() => inspect({ ...writableHome, canChangePermissions: true }), {
+    code: "PERMISSION_DENIED", message: /Run the command in PowerShell.*only this account, Windows itself and administrators have access/, remedy: reset,
+  });
+  assert.throws(() => inspect(dir(SELF, [allow(TRUSTED_INSTALLER, ADD_FILE)])), { code: "PERMISSION_DENIED", remedy: reset });
+  assert.throws(() => inspect(dir(SELF, null)), { code: "PERMISSION_DENIED", message: /Everyone.*nothing was written/, remedy: reset });
+  checks += 6;
+  const unreadable = () => { throw new Error("ACL could not be read"); };
+  const folder = mkdtempSync(join(tmpdir(), "cotal-home-"));
+  const link = `${folder}-link`;
+  try {
+    check(assertWindowsHomeWriters(folder, unreadable) === undefined, "an unreadable Windows list leaves hardening to the writer");
+    symlinkSync(folder, link, "junction");
+    assert.throws(() => assertWindowsHomeWriters(link, unreadable), /junction.*nothing was written/);
+    checks++;
+  } finally {
+    rmSync(link, { force: true });
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
 const chain = (entry: WindowsSecurity, ...above: WindowsSecurity[]) => [
   { path: "C:\\Users\\me\\.codex\\packages\\standalone\\releases\\0.172.0\\bin\\codex.exe", security: entry },
   ...above.map((security, index) => ({ path: `ancestor-${index}`, security })),

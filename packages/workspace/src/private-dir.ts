@@ -1,8 +1,9 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { resolve, toNamespacedPath } from "node:path";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { installedBindingMayLoad, win32ProcessBinding } from "./win32-process.js";
-import type { WindowsSecurity } from "./windows-writer-gap.js";
+import { installedBindingMayLoad, readWindowsBinding, win32ProcessBinding } from "./win32-process.js";
+import { windowsHomeWriter, type WindowsSecurity } from "./windows-writer-gap.js";
+import { CommandFailure, type OutputWarning } from "./output.js";
 
 const SYSTEM = "S-1-5-18";
 const ADMINISTRATORS = "S-1-5-32-544";
@@ -25,6 +26,59 @@ function onlyForThese({ reparse, owner, inherits, dacl }: WindowsSecurity, self:
   const all = [...new Set([self, SYSTEM, ADMINISTRATORS])];
   return reparse === false && inherits === false && all.includes(owner) && dacl !== null && dacl.length === all.length
     && all.every(sid => dacl.some(ace => ace.sid === sid && ace.type === 0 && ace.mask === FILE_ALL_ACCESS && ace.flags === flags));
+}
+
+/** Refuse an observed unsafe Windows home. A failed read leaves the caller's hardening in place. */
+export function assertWindowsHomeWriters(path: string, look = readHomeSecurity): void {
+  let observed: ReturnType<typeof look>;
+  try {
+    observed = look(path);
+  } catch {
+    let entry;
+    try { entry = lstatSync(path, { throwIfNoEntry: false }); } catch { return; }
+    if (entry?.isSymbolicLink()) refuseHomeKind(path, true);
+    if (entry && !entry.isDirectory()) refuseHomeKind(path, false);
+    return;
+  }
+  const { security, self } = observed;
+  if (security.reparse || !security.directory) refuseHomeKind(path, security.reparse);
+  if (!self) return;
+  const foreignOwner = ![self, SYSTEM, ADMINISTRATORS].includes(security.owner);
+  const reason = foreignOwner ? `is owned by another account (${security.owner})` : windowsHomeWriter(security, self);
+  if (!reason) return;
+  const quoted = `'${resolve(path).replace(/['‘’‚‛]/g, "$&$&")}'`;
+  const owner = foreignOwner ? `icacls ${quoted} /setowner '*${self}'; ` : "";
+  const remedy = `${owner}icacls ${quoted} /reset; icacls ${quoted} /inheritance:r /grant:r '*${self}:(OI)(CI)F' '*${SYSTEM}:(OI)(CI)F' '*${ADMINISTRATORS}:(OI)(CI)F'`;
+  const instruction = foreignOwner || security.canChangePermissions === false
+    ? "An administrator must run the command in elevated PowerShell." : "Run the command in PowerShell.";
+  throw new CommandFailure("refused", "PERMISSION_DENIED",
+    `the Cotal home ${path} ${reason}; nothing was written. ${instruction} Afterwards only this account, Windows itself and administrators have access.`,
+    { remedy, remedyIsCommand: true, target: { path }, native: { code: "HOME_WRITE_PROTECTION" } });
+}
+
+function refuseHomeKind(path: string, link: boolean): never {
+  const reason = link ? "is a link, junction or other reparse point" : "is not a folder";
+  throw new CommandFailure("refused", "PERMISSION_DENIED", `the Cotal home ${path} ${reason}; nothing was written`, {
+    remedy: "Choose a real Cotal folder that you own, then try again.", target: { path },
+    native: { code: "HOME_WRITE_PROTECTION" },
+  });
+}
+
+function readHomeSecurity(path: string): { security: WindowsSecurity; self: string } {
+  return readWindowsBinding((binding, target) => ({ security: binding.securityInfo(target, true), self: binding.userSid() }), toNamespacedPath(resolve(path)));
+}
+
+/** The current Windows home refusal, if any, without attempting to write or repair the folder. */
+export function windowsHomeWriteProblem(path: string): OutputWarning | undefined {
+  if (process.platform !== "win32") return;
+  try { assertWindowsHomeWriters(path); }
+  catch (error) {
+    if (error instanceof CommandFailure && error.code === "PERMISSION_DENIED") {
+      const { remedy, message } = error;
+      return { code: "HOME_WRITE_PROTECTION", target: { path }, message: `Cotal's folder needs repair: ${message}${remedy ? `\n${remedy}` : ""}` };
+    }
+    throw error;
+  }
 }
 
 let looksFirst = false;

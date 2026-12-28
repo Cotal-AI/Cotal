@@ -1,5 +1,9 @@
 # Upgrading a running deployment
 
+## Write access to the Cotal folder on Windows
+
+If another account or a company group can write to `%LOCALAPPDATA%\Cotal`, Cotal leaves the folder as it is and shows the repair command when it refuses to save the space list or selection, skills or their settings, trusted projects, prepared spaces, remembered chats, or other protected records. Other writers still remove grants to Everyone, Authenticated Users and Users when they secure their files and folders, as before. Agents that already run go on.
+
 ## The file permission of a helper
 
 After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.

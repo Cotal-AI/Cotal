@@ -23,6 +23,10 @@ export interface WindowsSecurity {
   readonly reparse: boolean;
   /** Whether the list takes on entries of the folder above, also while it holds none. */
   readonly inherits?: boolean;
+  /** Whether this process could open the entry with WRITE_DAC, when requested and known. */
+  readonly canChangePermissions?: boolean;
+  /** Win32 error from the optional WRITE_DAC probe, when the open failed. */
+  readonly changePermissionsError?: number;
 }
 
 /** A path another account could write or replace, and why. `wayOut` is the rest of the sentence when the cause
@@ -106,14 +110,16 @@ function names(mask: number): string {
  *  ACE is not credited: a broader allow for a group the account is also in, or a later ACE order,
  *  can still grant the right, and proving otherwise needs the account's tokens. An ACE type this
  *  check does not understand (object, callback, conditional) is reported as `unknown`. */
-function untrustedRights(security: WindowsSecurity, self: string, rights: number): { sid: string; mask: number; unknown?: true } | undefined {
+function untrustedRights(security: WindowsSecurity, self: string, rights: number, home = false): { sid: string; mask: number; unknown?: true } | undefined {
   if (security.dacl === null) return { sid: "everyone (no access list)", mask: rights };
   for (const ace of security.dacl) {
     if (ace.flags & INHERIT_ONLY) continue;
     if (ace.sid === CREATOR_OWNER) continue;
     if (ace.type === DENIED) continue;
-    if (ace.type !== ALLOWED) return { sid: ace.sid, mask: rights, unknown: true };
-    if (trusted(ace.sid, self)) continue;
+    if (ace.type !== ALLOWED) {
+      return { sid: ace.sid, mask: rights, unknown: true };
+    }
+    if (home ? privateOwner(ace.sid, self) : trusted(ace.sid, self)) continue;
     const granted = mapGeneric(ace.mask) & rights;
     if (granted) return { sid: ace.sid, mask: granted };
   }
@@ -164,4 +170,14 @@ export function windowsWriterGap(chain: readonly { path: string; security: Windo
     }
   }
   return undefined;
+}
+
+/** A write grant or an unreadable access entry on the home itself. */
+export function windowsHomeWriter(security: WindowsSecurity, self: string): string | undefined {
+  const found = untrustedRights(security, self, ENTRY_RIGHTS | FILE_DELETE_CHILD, true);
+  if (!found) return undefined;
+  if (found.unknown) return "has an access entry Cotal can't read";
+  const sid = security.dacl === null ? "S-1-1-0" : found.sid;
+  const group = GROUPS.get(sid);
+  return `lets ${group ? `${group} (${sid})` : sid} ${names(found.mask)}`;
 }

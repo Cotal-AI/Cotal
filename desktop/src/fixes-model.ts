@@ -75,7 +75,7 @@ export function findings(steps: readonly PlanStep[], name = asIs): string[] {
 
 /** Something else changes the service now, so nothing could be checked. The check says what it waits for, and nothing is wrong yet. */
 export function waitsFor({ steps }: Plan): string | undefined {
-  const checks = steps.filter(step => step.step !== "folder-permissions");
+  const checks = steps.filter(step => step.step !== "cotal-home" && step.step !== "folder-permissions");
   return checks.length === 1 && checks[0]!.outcome === "unchecked" ? checks[0]!.found : undefined;
 }
 

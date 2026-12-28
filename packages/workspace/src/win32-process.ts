@@ -40,7 +40,7 @@ export interface Win32ProcessBinding {
   processTree(pid: number, token: string): Win32TreePin[];
   userSid(): string;
   /** One path's owner and access list, read on the entry itself without following a link. */
-  securityInfo(path: string): import("./windows-writer-gap.js").WindowsSecurity;
+  securityInfo(path: string, checkChangePermissions?: boolean): import("./windows-writer-gap.js").WindowsSecurity;
   /** The PATH Windows keeps for the computer and for this account, read where it is stored. */
   accountPath(): { machine?: string; user?: string };
   /** Windows' system ID for this app's publisher, as hex, and its SystemIdentificationSource:
