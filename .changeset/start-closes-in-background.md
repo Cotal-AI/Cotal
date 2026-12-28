@@ -1,6 +1,5 @@
 ---
 "@cotal-ai/manager": patch
-"@cotal-ai/workspace": patch
 ---
 
-An agent starts and stops with fewer waits for the broker. The manager no longer waits for its short-lived connections to close, which took two extra round trips for each.
+An agent starts with fewer waits for the broker. The manager opens a connection of its own for the record of a started agent and for each step with its credential issuer. It no longer waits for these two to close, which took two extra round trips each time, and it no longer asks before a step with the issuer whether JetStream is there.

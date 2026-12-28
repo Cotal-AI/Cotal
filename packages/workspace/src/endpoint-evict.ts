@@ -85,8 +85,8 @@ export async function untilDeliveryAdminAnswers<T>(
 /** Run `work` on a short-lived, non-participating endpoint holding one `profile` credential: the one
  *  place the evictors, the liveness probe and spawn onboarding decide how they connect. The lifetime
  *  is 60s, which bounds a copied credential to a minute, unless the caller names a longer window; the
- *  profile default is never used because `observer` has none. The endpoint's stop neither replaces
- *  nor delays the outcome. Only an `observer` takes the space's plugin channel mode. */
+ *  profile default is never used because `observer` has none. A failed stop never replaces the
+ *  outcome. Only an `observer` takes the space's plugin channel mode. */
 export function withScopedEndpoint<T>(
   opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
   profile: "observer",
@@ -129,7 +129,7 @@ export async function withScopedEndpoint<T>(
     await ep.start();
     return await work(ep);
   } finally {
-    void ep?.stop().catch(() => {});
+    await ep?.stop().catch(() => {});
   }
 }
 
@@ -137,7 +137,7 @@ export async function withScopedEndpoint<T>(
 export type ScopedPluginChannelState = PluginChannelSpaceSnapshot & { readonly space: string };
 
 /** Read the space's plugin channel record on a `provisioner` credential that lives 60s. Only this
- *  function sees the connection, and it stops the endpoint without waiting for that. The connect and the read
+ *  function sees the connection, and the endpoint stops before it returns. The connect and the read
  *  each give up after 5s. A failed read throws; it never reads as a space with plugin channels off. */
 export async function readScopedPluginChannelState(
   opts: { space: string; servers: string; auth: SpaceAuth; tlsRequired?: boolean },
@@ -168,7 +168,7 @@ export async function readScopedPluginChannelState(
   } catch (error) {
     throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error });
   } finally {
-    void ep?.stop().catch(() => {});
+    await ep?.stop().catch(() => {});
   }
 }
 
