@@ -22,14 +22,15 @@ export type { CodexPersonalEvents } from "@cotal-ai/connector-core";
 /** The turn a rollout record starts or ends, read from the run events the mapper made of it, so presence and
  *  the published activity agree on which turn runs. The rollout names an error's kind in snake case, where
  *  the app-server uses camel case. */
-function turnEdge(mapped: ReturnType<CodexMapper["map"]> | undefined): ConnectedTurnEdge | undefined {
+function turnEdge(record: CodexRecord, mapped: ReturnType<CodexMapper["map"]> | undefined): ConnectedTurnEdge | undefined {
   for (const event of mapped?.events ?? []) {
     const at = event.timestamp ?? NaN;
     if (event.type === "RUN_STARTED") return { at, ended: false };
     if (event.type === "RUN_FINISHED") return { at, ended: true };
     if (event.type === "RUN_ERROR") {
-      const codexErrorInfo = event.code?.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-      return { at, ended: true, failure: codexCondition({ codexErrorInfo }) };
+      const { error } = record.payload as { error?: { codex_error_info?: unknown } };
+      const kind = JSON.stringify(error?.codex_error_info ?? null).replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+      return { at, ended: true, failure: codexCondition({ codexErrorInfo: JSON.parse(kind) as unknown }) };
     }
   }
   return undefined;
@@ -60,7 +61,7 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
       endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source,
       map: (record) => {
         const mapped = map(record);
-        const turn = turnEdge(mapped) ?? turnEdge(connecting?.map(record));
+        const turn = turnEdge(record, mapped) ?? turnEdge(record, connecting?.map(record));
         if (turn) {
           connecting = undefined;
           show(turn);

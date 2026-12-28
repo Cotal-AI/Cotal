@@ -96,6 +96,8 @@ try {
   add(started() + ended({ error: { message: "You've hit your usage limit. made-up-words", codex_error_info: "usage_limit_exceeded" } }));
   await shows("a turn stopped by the quota says so", { status: "idle", code: "billing", source: "usageLimitExceeded" });
   check("Codex's own error text is not in presence", !JSON.stringify(observer.getRoster()).includes("made-up-words"), observer.getRoster());
+  add(started() + ended({ error: { message: "made-up-words", codex_error_info: { http_connection_failed: { http_status_code: 401 } } } }));
+  await shows("a refused sign-in is named by its HTTP status", { status: "idle", code: "auth", source: "httpConnectionFailed" });
   add(started());
   await shows("the next turn clears it", { status: "working" });
   add(record({ type: "turn_aborted", turn_id: `turn-${turn}`, reason: "interrupted" }));
@@ -103,10 +105,12 @@ try {
 
   add(started());
   await reads({ status: "working" });
-  const gone = new Promise((resolve) => broker.once("exit", resolve));
+  // A client tries for about 20 seconds to reach the mesh again before it says that the mesh is gone.
+  const gone = new Promise<void>((resolve) => observer.on("connection", (e: { connected: boolean }) => { if (!e.connected) resolve(); }));
   broker.kill("SIGKILL");
   await gone;
   release();
+  await new Promise((r) => setTimeout(r, 2_000));
   add(`${JSON.stringify({ timestamp: new Date().toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "one moment" }] } })}\n`);
   add(ended({ error: { codex_error_info: "unauthorized" } }));
   await new Promise((r) => setTimeout(r, 12_000)); // A presence write waits 10 seconds for the mesh.
