@@ -51,9 +51,10 @@ async function startupFailureDetail(a: ManagedAgent, outcome: "failed" | "exited
 }
 
 function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
-  if (launchOpts.resumeSource?.snapshot !== undefined) {
+  if (launchOpts.resumeSource?.snapshot !== undefined || launchOpts.resumeSource?.snapshotFile !== undefined) {
     // The connector has staged its one-shot launch artifact. Recovery reopens the new native
     // session using the destination checkpoint; it must never replay or retain the source.
+    launchOpts.resumeSource.snapshotFile?.close();
     delete launchOpts.resumeSource;
     delete launchOpts.resumeFromHandle;
     delete launchOpts.resume;
@@ -511,6 +512,7 @@ export class SeatStart {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", error, undefined, "not-executed");
       return { ok: false, error };
     }
+    using _liveFork = { [Symbol.dispose]: () => hostFields.resumeSource?.snapshotFile?.close() };
     const delegatedRefused = runtime.spawnDelegated ? this.delegatedRefusal(runtime, opts, hostFields) : undefined;
     if (delegatedRefused) return { ok: false, error: delegatedRefused };
 
