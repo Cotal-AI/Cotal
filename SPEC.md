@@ -9618,7 +9618,7 @@ carries only the file requests its side makes. It has no channel, no role, no ta
 messages or to start agents, and it runs no agent. It MUST NOT appear in the roster or count as an agent.
 The Manager keeps its secret and its credential in memory and MUST NOT write either to disk or hand it to
 a seat. The host issues the name only for a `chat-receive` or `chat-send` request that it observed from a
-person of that owner, and only while that person's own grant holds the capability. For it the target of
+person of that owner, and only while that person's own grant holds the capability, or `admin`, which covers it. For it the target of
 the enrollment MUST carry that one capability, no channel, no role and no other field. The host MUST
 refuse a name of either form for every other enrollment and for a person's own grant. For each transfer
 it keeps the transfer id, the owner, the side, the Manager's instance, the `lifecycleUid` and its own
@@ -9655,7 +9655,7 @@ carries a line, a title or a folder of the session.
 | Case | Result |
 | --- | --- |
 | The caller is another owner, or an agent | `permission-denied`, `not-executed` |
-| The person has no file permission in the space | `permission-denied`, `not-executed`: no name is issued |
+| The person's grant holds neither the file permission nor `admin` | `permission-denied`, `not-executed`: no name is issued |
 | The handle is unknown, taken, lapsed, or its session changed | `failed-precondition`, `not-executed` |
 | The receiver is of another owner, or was not opened for this transfer | `permission-denied`, `not-executed` |
 | The target runs a transfer already, or has no room, or the source sends as many as it takes at once | `resource-exhausted`, `not-executed`, with the transfer id when it is the caller's own |

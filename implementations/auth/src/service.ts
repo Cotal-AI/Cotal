@@ -1044,9 +1044,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   const scheduleChatSweep = (): void => {
     if (closing || fatalReason !== undefined) return;
     chatSweepTimer = setTimeout(() => {
-      chatSweepFlight = Promise.all([chat.sweepPass(), managedRetirement.retireEndedSessionTransfers()].map((pass) => pass.catch((e: unknown) => {
-        if (!closing) log(`auth-plane: chat sweep pass failed: ${e instanceof Error ? e.message : String(e)}`);
-      }))).then(scheduleChatSweep);
+      const failed = (what: string) => (e: unknown): void => { if (!closing) log(`auth-plane: ${what}: ${e instanceof Error ? e.message : String(e)}`); };
+      chatSweepFlight = Promise.all([
+        chat.sweepPass().catch(failed("chat sweep pass failed")),
+        managedRetirement.retireEndedSessionTransfers().catch(failed("cleanup of ended session transfers failed")),
+      ]).then(scheduleChatSweep);
     }, chatSweepMs);
   };
   const stopChatSweep = async (): Promise<void> => { clearTimeout(chatSweepTimer); await chatSweepFlight; };
