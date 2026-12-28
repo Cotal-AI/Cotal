@@ -581,9 +581,9 @@ class CotalSeat {
       }
     }
 
-  private async safeStatus(status: PresenceStatus, activity?: string): Promise<void> {
+  private async safeStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> {
       try {
-        if (this.agent.connected) await this.track(this.agent.setStatus(status, activity));
+        if (this.agent.connected) await this.track(this.agent.setStatus(status, activity, failure));
       } catch {
         /* presence is best-effort — never throw into opencode */
       }
@@ -716,8 +716,9 @@ class CotalSeat {
           }
           // A failed turn says why before it reads idle (a Stop is not a failure). The next turn's
           // `working` clears it (connector-core).
-          if (!interrupted) await this.safeCondition(opencode1FailureCondition(event.properties.error));
-          await this.safeStatus("idle");
+          const failure = interrupted ? undefined : opencode1FailureCondition(event.properties.error);
+          if (failure) await this.safeCondition(failure);
+          await this.safeStatus("idle", undefined, failure?.message);
           if (!interrupted) this.scheduleErrorRetry();
           else {
             this.clearErrorRetry(true);

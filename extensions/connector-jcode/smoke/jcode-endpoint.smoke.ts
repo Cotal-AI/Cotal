@@ -176,7 +176,7 @@ function seat(eventsOn = false) {
     releaseTurns: () => {},
     commitSurfacedTurns: () => {},
     unsurfaceTurns: () => {},
-    setStatus: async () => {},
+    setStatus: async (...write: unknown[]) => { statuses.push(write); },
     noteActivity: () => {},
   } as unknown as MeshAgent;
   const onceAccepted = (on: JcodeClient, session: string): Promise<void> => new Promise<void>((resolve) => {
@@ -188,6 +188,7 @@ function seat(eventsOn = false) {
   });
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
   const conditions: unknown[] = [];
+  const statuses: unknown[][] = [];
   // As the host keeps it.
   const relayTurnCondition: HostTurnDeps["relayTurnCondition"] = (condition, error) => {
     if (condition) hostState.lastTurnError = error;
@@ -216,7 +217,7 @@ function seat(eventsOn = false) {
   const dm = (text: string, id = text) => inbox.push({ id, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, conditions, activity, presence, permit, takes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => [...inbox, ...gated].map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
+  return { client, outcomes, closes, conditions, statuses, activity, presence, permit, takes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => [...inbox, ...gated].map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
 }
 
 console.log("Jcode owner's turn");
@@ -387,6 +388,7 @@ console.log("Jcode owner's turn");
   s.client.sent[0]?.fail("internal", "provider refused", false);
   await tick(50);
   check("a run that fails without a turn_done frees the session", !s.hostState.driving && !s.hostState.turnActive, s.hostState.turnActive);
+  check("the end of a failed run says why it failed", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["waiting", undefined, "The turn failed."]), s.statuses);
   s.permit.given = false;
   s.queue({ text: "is not sent", images: [] });
   await s.drive();

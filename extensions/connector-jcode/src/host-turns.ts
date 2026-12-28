@@ -367,6 +367,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     publishInboundHealth();
     let turnClient: JcodeClient | undefined;
     let ownSend = 0;
+    let failure: string | undefined;
     try {
       turnClient = hostState.client;
       // This is the dispatch boundary. A drive that returns before it leaves the kickoff owned and
@@ -417,12 +418,13 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.consecutiveFailures++;
       const condition = jcodeTurnCondition(error);
       if (condition) relayTurnCondition(condition, (error as Error).message);
+      failure = condition?.message;
       writeJcodeDiagnostic(
         `[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`,
       );
     } finally {
       hostState.hostRun = false;
-      await endHostTurn(turnClient);
+      await endHostTurn(turnClient, failure);
     }
   };
 
@@ -452,8 +454,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     });
   };
 
-  /** The end of a host-owned turn: its presence, then the next drive or the paced retry. */
-  const endHostTurn = async (turnClient: JcodeClient | undefined): Promise<void> => {
+  /** The end of a host-owned turn: its presence, with why it failed, then the next drive or the paced retry. */
+  const endHostTurn = async (turnClient: JcodeClient | undefined, failure?: string): Promise<void> => {
     // Keep dispatch owned until the terminal presence write has selected this turn's yields.
     // Otherwise the next message can be accepted before that queued idle settles its goals.
     // The recovering client owns the one post-close redrive. An old turn that finishes after replacement
@@ -469,7 +471,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         // "waiting", not "idle": PresenceStatus has no degraded state, and idle is a lie here - the
         // seat is not ready for work, it is holding an un-acked batch and pacing a retry. An idle
         // label is exactly what made a hot-looping seat look healthy in the roster.
-        await agent.setStatus("waiting").catch(() => {});
+        await agent.setStatus("waiting", undefined, failure).catch(() => {});
         hostState.driving = false;
         scheduleErrorRetry();
       } else {
