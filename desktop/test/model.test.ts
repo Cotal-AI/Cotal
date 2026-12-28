@@ -153,8 +153,12 @@ test("a server is taken the way a person has its address", () => {
   assert.equal(typedProvider("cloud.example.com:8443/spaces"), "https://cloud.example.com:8443/api/auth");
   assert.equal(typedProvider("https://example.com/cotal/auth"), "https://example.com/cotal/auth", "a sign-in address stays as it is");
   assert.equal(typedProvider("http://127.0.0.1:4000"), "http://127.0.0.1:4000/api/auth");
+  assert.equal(typedProvider("https://example.com/oauth"), "https://example.com/api/auth", "a page whose name only ends in auth");
   for (const [typed, said] of [["", /: Enter a web address/], ["my server", /isn't a web address/], ["mailto:ada", /isn't a web address/], ["http://cloud.example.com", /starts with https/], ["ada@cloud.example.com", /no name or password/], ["ftp://cloud.example.com", /starts with https/]] as const)
     assert.throws(() => typedProvider(typed), said, typed);
+  // A URL parser takes each of these, with "https", "mailto" or "api" as the server.
+  for (const typed of ["https:/cotal.example.com", "http:/cotal.example.com", "https:cotal.example.com", "https:\\\\cotal.example.com", "https:///cotal.example.com", "ftp:/cotal.example.com", "file:/etc/passwd", "mailto:", "mailto:/ada", "javascript:/alert(1)", "/api/auth", "/machines", "//cotal.example.com"])
+    assert.throws(() => typedProvider(typed), /isn't a web address/, typed);
 });
 
 test("a list that was refreshed in part names the host that failed", () => {

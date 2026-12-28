@@ -1203,7 +1203,12 @@ console.log("E) hostile-IdP responses");
 {
   // A subtler hang: headers flushed, then the BODY stalls — the abort fires inside res.json(),
   // outside idpFetch's catch. It must still surface the legible "idp request to …" sentence.
-  const stall = createServer((_req, res) => {
+  const stall = createServer((req, res) => {
+    if (req.url?.endsWith("/device/code")) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.write('{"error":');
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
     res.write('{"token":"eyJ'); // partial JSON, deliberately never ended
   });
@@ -1213,6 +1218,8 @@ console.log("E) hostile-IdP responses");
   process.env.COTAL_IDP_TIMEOUT_MS = "300";
   await rejects("an IdP that stalls mid-body is a legible timeout, not a raw body-read error",
     () => fetchIdpJwt(stallBase, "sess"), "idp request to");
+  const cut = await deviceLogin({ idpUrl: stallBase, clientId: CLIENT_ID, onPrompt: () => {} }).catch((error: unknown) => error);
+  check("a refusal that stalls mid-body doesn't say what answers there", cut instanceof IdpDeviceAuthorizationRefusedError && !isNotCotal(cut), String(cut));
   if (prev === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
   else process.env.COTAL_IDP_TIMEOUT_MS = prev;
   stall.closeAllConnections();

@@ -132,20 +132,25 @@ export function conversationAccountKey(idp: string, subject: string | undefined)
 interface OAuthError {
   error?: string;
   error_description?: string;
+  /** The answer was read, and it names no reason the way a sign-in server does. */
+  unnamed?: true;
 }
 async function oauthError(res: Response, cancel?: AbortSignal): Promise<OAuthError> {
   try {
     const body: unknown = await res.json();
-    if (body === null || typeof body !== "object" || Array.isArray(body)) return {};
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return { unnamed: true };
     const fields = body as Record<string, unknown>;
+    // OAuth names a reason in `error`, the sign-in library beside it in `code`.
+    const named = [fields.error, fields.code].some(reason => typeof reason === "string" && reason);
     return {
-      ...(typeof fields.error === "string" ? { error: fields.error } : {}),
+      ...(typeof fields.error === "string" && fields.error ? { error: fields.error } : {}),
       ...(typeof fields.error_description === "string" ? { error_description: fields.error_description } : {}),
+      ...(named ? {} : { unnamed: true }),
     };
-  } catch {
+  } catch (error) {
     // An unreadable error body is treated as "no detail", unless the caller cancelled mid-read.
     throwIfCancelled(cancel);
-    return {};
+    return error instanceof SyntaxError ? { unnamed: true } : {};
   }
 }
 
@@ -265,15 +270,16 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
 /** Read a JSON body under the SAME normalization as {@link idpFetch}. The request timeout can fire
  *  DURING the body read (an IdP that flushes headers then stalls or truncates the body), and that
  *  abort is raised from `res.json()` — outside idpFetch's catch — so without this it would leak a
- *  raw DOMException/parse error instead of the legible "idp request to …" sentence. */
-async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal): Promise<T> {
+ *  raw DOMException/parse error instead of the legible "idp request to …" sentence. `notJson` marks
+ *  the error for an answer that is complete and isn't JSON. */
+async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal, notJson?: typeof NOT_COTAL): Promise<T> {
   try {
     return (await res.json()) as T;
   } catch (e) {
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
       throw new IdpUnreachableError(`idp request to ${url} timed out reading the response body - the IdP flushed headers then stalled`);
-    throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`, e instanceof SyntaxError ? { cause: NOT_COTAL } : undefined);
+    throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`, notJson && e instanceof SyntaxError ? { cause: notJson } : undefined);
   }
 }
 
@@ -344,8 +350,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     const e = await oauthError(res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
       `idp login: ${base} refused the device authorization (${e.error ?? `HTTP ${res.status}`}: ${e.error_description ?? "no detail"})`,
-      // A sign-in server names its error. Whatever stands before it may ask to wait.
-      e.error === undefined && res.status !== 408 && res.status !== 429 ? { cause: NOT_COTAL } : undefined,
+      // A Cotal server has this route and names its reason. Whatever stands before it may ask to wait.
+      res.status === 404 || res.status === 405 || (e.unnamed && res.status !== 408 && res.status !== 429) ? { cause: NOT_COTAL } : undefined,
     );
   }
   const grant = await idpJson<{
@@ -355,7 +361,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     verification_uri_complete: string;
     expires_in: number;
     interval: number;
-  }>(`${base}/device/code`, res, opts.signal);
+  }>(`${base}/device/code`, res, opts.signal, NOT_COTAL);
   // The WHOLE grant is shape-checked before anything is shown or polled — the timing fields
   // especially: a malicious IdP handing back `interval: "abc"` or a non-finite/absurd
   // `expires_in` would otherwise turn the poll loop into a tight (setTimeout coerces garbage to
