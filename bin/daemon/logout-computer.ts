@@ -15,6 +15,7 @@ import {
 } from "@cotal-ai/auth";
 import {
   acquireLock,
+  CommandFailure,
   COTAL_CLOUD_IDP,
   isCommandFailure,
   readMeshRegistry,
@@ -24,7 +25,7 @@ import {
   spaceSegment,
   type MeshEntry,
 } from "@cotal-ai/workspace";
-import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
+import { clearSignedOutIdp, saveSignedOutIdp, type createAccountComputer } from "./account.js";
 import { recordLogoutCleanup } from "./logout-cleanup.js";
 import { createAccountReconciler, DamagedAccountSpaceState, holdOfflineAccountWithdrawal, readSavedSpaces } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
@@ -969,6 +970,8 @@ async function finalizeDaemonIdpSignOut(opts: {
   owner: string | undefined;
   sub?: string;
   finishHere?: AbortSignal;
+  /** A Manager of this sign-in may go on in a space nobody was asked about, so only the server's word makes this sign-out whole. */
+  managerLeft: boolean;
   onConversationCleanup?: () => void;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
@@ -983,10 +986,12 @@ async function finalizeDaemonIdpSignOut(opts: {
   try {
     if (!local) registerConversationSignOut();
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
+    if (opts.managerLeft && "skippedServices" in result && !result.serverRevoked && result.localLoginCleared)
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
     if ("localLogin" in result) account.signedIn();
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
-      account.signedIn(normalized);
+      account.signedIn(normalized, !local && !result.serverRevoked);
     }
     notifyStatusWatchers();
     if ("skippedServices" in result) {
@@ -1023,7 +1028,7 @@ async function finalizeDaemonIdpSignOut(opts: {
           catch { /* The sign-in is already cleared even if the repair record cannot be written. */ }
         }
         if (owner) reconciler.logoutOwner(owner);
-        account.signedIn(normalized);
+        account.signedIn(normalized, !local && !changed.some(change => change.kind === "idp-session"));
       }
       notifyStatusWatchers();
       return {
@@ -1100,10 +1105,9 @@ export async function runDaemonLogout(opts: {
     const limit = opts.finishHere && !local ? AbortSignal.timeout(SPACES_LIMIT_MS) : undefined;
     const finish = async () => {
       const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
-      // A Manager of this sign-in in a space that nobody was asked about needs the server's word, as it does for `--local`.
-      const asked = limit && await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)
-        .then(left => left.every(space => disconnectedSpaces.includes(space)), () => false);
-      return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, finishHere: asked ? limit : undefined, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
+      const managerLeft = limit !== undefined && await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)
+        .then(spaces => spaces.some(space => !disconnectedSpaces.includes(space)), () => true);
+      return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, finishHere: limit, managerLeft, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
     };
     if (!spaces.length && reviewed) return await reconciler.serial(async () => {
       const fresh = await compareLogoutReview(scope, reviewed);
@@ -1322,7 +1326,7 @@ export async function runStoppedDaemonLogout(opts: {
       const reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers));
       const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {
         beginLogout: async () => () => {},
-        signedIn: (signedOutIdp?: string) => { if (signedOutIdp) { try { saveSignedOutIdp(home, signedOutIdp); } catch {} } },
+        signedIn: (signedOutIdp, forget) => { if (signedOutIdp) { try { if (forget) clearSignedOutIdp(home); else saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
       return await runDaemonLogout({ home, idp: normalized, local, stopAgents, reviewed, finishHere: opts.finishHere, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
     } finally {

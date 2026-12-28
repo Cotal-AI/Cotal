@@ -15,12 +15,14 @@ test("sign-out identifies one or several unconfirmed conversations and an unavai
 test("a sign-out that the account's server didn't confirm says so first, and what else is left", () => {
   const said = "You're signed out on this computer. 127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.";
   assert.equal(conversationLogoutNotice({ serverRevoked: false }, "127.0.0.1:4780"), said);
-  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} Your spaces may still list this computer.`);
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), said);
   assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedConversationCount: 2, conversationCleanupRetried: true }, "127.0.0.1:4780"), `${said} Cotal couldn't confirm yet that 2 saved conversations ended. It checks again the next time you sign in to 127.0.0.1:4780.`);
   assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), "");
   assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme", "team"], unconfirmedSpaces: ["acme"] }, "Cotal Cloud"), "You're signed out. The space acme didn't confirm it, so it may still list this computer.");
-  assert.equal(conversationLogoutNotice({ serverRevoked: true, unconfirmedSpaces: ["acme", "team"] }, "Cotal Cloud"), "You're signed out. 2 spaces didn't confirm it, so they may still list this computer.");
-  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"], unconfirmedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} Your spaces may still list this computer.`);
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, unconfirmedSpaces: ["acme", "team"] }, "Cotal Cloud"), "You're signed out. The spaces acme and team didn't confirm it, so they may still list this computer.");
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme", "team"], unconfirmedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} The space acme didn't confirm it either, so it may still list this computer.`);
+  const labels: Record<string, string> = { acme: "Acme Inc.", team: "Team" };
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedSpaces: ["acme", "team"] }, "127.0.0.1:4780", space => labels[space]!), `${said} The spaces Acme Inc. and Team didn't confirm it either, so they may still list this computer.`);
 });
 
 test("a blank space label is the space id and a label with a character stays", () => {

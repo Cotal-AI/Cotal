@@ -708,7 +708,8 @@ partial progress. With `finishHere: true`, which the desktop app sends, the serv
 conversations for at most 15 seconds, then the provider for at most 5, and finishes on this computer whatever they
 answer. The result says `serverRevoked: false` where the provider didn't confirm, and `unconfirmedSpaces` names the
 spaces that may still list this computer's Manager. A Manager that can't be confirmed stopped still
-keeps the sign-in. A service from before this field refuses it with `UNKNOWN_FIELD` and changes nothing, and
+keeps the sign-in. If a Manager of this sign-in may run in a space the review didn't list, and the provider didn't confirm
+either, the sign-in is cleared and the answer is `OPERATION_PARTIAL`. A service from before this field refuses it with `UNKNOWN_FIELD` and changes nothing, and
 the app asks once more without it. The desktop's separate disconnect action uses `service-disconnect` for each
 named space and reports incomplete outcomes per space without signing out. **Turn off spaces** beside an
 account sends one such request after another with that account's `provider` and the reviewed `custody`. A space

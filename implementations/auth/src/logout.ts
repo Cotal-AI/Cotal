@@ -84,10 +84,11 @@ export async function signOutIdpSession({ dir, idp, local, finishHere, onCredent
   if (!local) {
     let reported = false;
     const onProgress = () => { if (!reported) { reported = true; onConversationCleanup?.(); } };
-    const signal = AbortSignal.any([AbortSignal.timeout(12_000), ...(finishHere ? [finishHere] : [])]);
-    conversations = await retireConversations(dir, idp, session, { onProgress, signal });
+    // Each pass has its own time, so a space that doesn't answer in the first one is asked again in the second.
+    const pass = () => retireConversations(dir, idp, session!, { onProgress, signal: AbortSignal.any([AbortSignal.timeout(12_000), ...(finishHere ? [finishHere] : [])]) });
+    conversations = await pass();
     if (conversations.unconfirmedConversations?.length || conversations.conversationCheck) {
-      conversations = await retireConversations(dir, idp, session, { onProgress, signal });
+      if (!finishHere?.aborted) conversations = await pass();
       const pending = conversations.unconfirmedConversations;
       if (pending?.length && pending.every(item => item.retryAtSignIn)) conversations.conversationCleanupRetried = true;
     }

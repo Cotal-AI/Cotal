@@ -34,8 +34,10 @@ export function saveSignedOutIdp(home: string, idpUrl: string): string {
   writeSecretFileAtomic(file, JSON.stringify({ v: 1, idpUrl: normalized }));
   return normalized;
 }
-function clearSignedOutIdp(home: string): void {
+/** Also where a server didn't answer the sign-out: it isn't offered for the next sign-in then. */
+export function clearSignedOutIdp(home: string): undefined {
   rmSync(join(home, "daemon", "signed-out-account.json"), { force: true });
+  return undefined;
 }
 
 async function pauseAccountLogout(
@@ -398,11 +400,11 @@ export function createAccountComputer(home: string, version: string, reconciler:
       return name;
     },
     beginLogout: (idpUrl: string) => pauseAccountLogout(idpUrl, pausedLogoutIdps, contexts, async () => { await work; await Promise.all([...tasks]); await reconciler.settled(); }, run),
-    signedIn(idpUrl?: string) {
+    signedIn(idpUrl?: string, forget = false) {
       if (idpUrl) {
-        signedOutIdp = saveSignedOutIdp(home, idpUrl);
+        signedOutIdp = forget ? clearSignedOutIdp(home) : saveSignedOutIdp(home, idpUrl);
         for (const [key, context] of contexts) {
-          if (context.state.idpUrl !== signedOutIdp) continue;
+          if (context.state.idpUrl !== normalizeIdpUrl(idpUrl)) continue;
           context.abort.abort(); contexts.delete(key);
         }
       } else {
