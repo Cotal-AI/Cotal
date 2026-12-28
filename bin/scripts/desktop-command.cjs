@@ -2,12 +2,12 @@
 // On a computer that has the Cotal app, a global install is refused: the app brings the cotal command. On Linux only a first install is, so an npm
 // copy that is already there can still be updated.
 const { lstatSync, readdirSync } = require("node:fs");
-const { basename, dirname, isAbsolute, join } = require("node:path");
+const { dirname, isAbsolute, join } = require("node:path");
 
 const MESSAGE = "The cotal command already comes from the Cotal app. Nothing else is needed. If you meant to update it, the Cotal app updates it.";
-const LINUX_MESSAGE = "The cotal command already comes from the Cotal app. Nothing else is needed. If you meant to update it, run `cotal update --self`.";
+const LINUX_MESSAGE = "The cotal command already comes from the Cotal app. Nothing else is needed.";
 
-const isFile = path => lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+const isFile = path => { try { return lstatSync(path, { throwIfNoEntry: false })?.isFile() === true; } catch { return false; } };
 
 /** Whether the Cotal app's Linux package is installed under `root`: its runtime marker and its cotal command. A folder that can't be read is not "installed". */
 function appInstalledOnLinux(root = "/usr/lib/Cotal") {
@@ -15,12 +15,11 @@ function appInstalledOnLinux(root = "/usr/lib/Cotal") {
   catch { return false; }
 }
 
-/** Whether npm is replacing a package that was there: while it does, the old copy stands beside the new folder as `.cotal-ai-<random>`. Where the
+/** Whether npm is replacing a package that was there: while it does, the old copy stands beside the new folder as `.cotal-ai-<8 alphanumeric characters>`. Where the
  *  folder can't be read this says yes, so nothing is refused that can't be told. */
 function replacingPackage(packageRoot) {
   try {
-    const name = basename(packageRoot), holder = dirname(packageRoot);
-    return readdirSync(holder).some(entry => entry.startsWith(`.${name}-`));
+    return readdirSync(dirname(packageRoot), { withFileTypes: true }).some(entry => entry.isDirectory() && /^\.cotal-ai-[A-Za-z0-9]{8}$/.test(entry.name));
   } catch { return true; }
 }
 

@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
@@ -20,7 +20,8 @@ function cell(name: string, run: () => void): void {
   try { run(); console.log(`PASS ${name}`); } catch (error) { failed.push(name); console.log(`FAIL ${name}: ${(error as Error).message.split("\n")[0]}`); }
 }
 
-const WORDS = "The cotal command already comes from the Cotal app. Nothing else is needed. If you meant to update it, run `cotal update --self`.";
+const WORDS = "The cotal command already comes from the Cotal app. Nothing else is needed.";
+const canCheckPermissions = process.platform !== "win32" && process.getuid?.() !== 0;
 const fixture = (name: string, { runtime = true, command = true } = {}) => {
   const app = join(root, name, "Cotal");
   mkdirSync(join(app, "runtime"), { recursive: true }); mkdirSync(join(app, "bin"), { recursive: true });
@@ -47,26 +48,38 @@ cell("the app is not there: nothing is said", () => {
   assert.equal(linux(fixture("half-b", { runtime: false }), modules("half-b")), undefined, "a command without the runtime marker is not the app");
 });
 
-cell("the app's folder can't be read: nothing is said, because can't be read is not installed", () => {
-  if (process.platform === "win32" || process.getuid?.() === 0) return;
+if (canCheckPermissions) cell("the app's folder can't be read: nothing is said, because can't be read is not installed", () => {
   const app = fixture("locked");
   chmodSync(join(app, ".."), 0o000);
   try { assert.equal(linux(app, modules("locked-modules")), undefined); } finally { chmodSync(join(app, ".."), 0o700); }
 });
+else console.log("NOT RUN unreadable app folder: requires an ordinary user on a system with POSIX permissions");
 
 cell("an older npm copy that npm put aside means a replacement, which is let through", () => {
   const app = fixture("replacing");
   assert.equal(linux(app, modules("replacing", [".cotal-ai-RFM14Axh"])), undefined, "the old copy stands beside the new folder");
   assert.equal(linux(app, modules("first", [".another-AAAAAAAA"])), WORDS, "a hidden folder of another package is not the old copy of this one");
+  assert.equal(linux(app, modules("short", [".cotal-ai-AAAAAAA"])), WORDS, "npm's suffix is eight characters");
+  assert.equal(linux(app, modules("punctuation", [".cotal-ai-AAAAAAA_"])), WORDS, "npm's suffix contains only letters and digits");
 });
 
-cell("the folder that holds the package can't be read: nothing is said", () => {
-  if (process.platform === "win32" || process.getuid?.() === 0) return;
+cell("a hidden folder of cotal-ai-foo does not allow a first install", () => {
+  assert.equal(linux(fixture("similar"), modules("similar", [".cotal-ai-foo-AAAAAAAA"])), WORDS);
+});
+
+cell("a file with the retired package name does not allow a first install", () => {
+  const packageRoot = modules("file");
+  writeFileSync(join(dirname(packageRoot), ".cotal-ai-RFM14Axh"), "");
+  assert.equal(linux(fixture("file"), packageRoot), WORDS);
+});
+
+if (canCheckPermissions) cell("the folder that holds the package can't be read: nothing is said", () => {
   const app = fixture("holder"), packageRoot = modules("holder");
   const holder = join(packageRoot, "..");
   chmodSync(holder, 0o000);
   try { assert.equal(linux(app, packageRoot), undefined); } finally { chmodSync(holder, 0o700); }
 });
+else console.log("NOT RUN unreadable package folder: requires an ordinary user on a system with POSIX permissions");
 
 cell("not a global install: nothing is said, whether the app is there or not", () => {
   const app = fixture("local");
@@ -85,13 +98,14 @@ cell("Windows keeps its words and its rule: refused where the app is installed, 
   assert.equal(refusal({ platform: "win32", global: false, windowsAppInstalled: () => true }), undefined);
 });
 
-cell("run as npm runs it: a local install is never refused, and a global one that the real folders do not refuse exits 0 and says nothing", () => {
-  // The run reads the fixed /usr/lib/Cotal and the folder this script sits in, so it proves the exit code and the words, not which side of the rule the machine is on.
+cell("run as npm runs it: the installed app on this computer determines the global exit and message", () => {
   const ambient = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
-  const local = spawnSync(process.execPath, [script], { env: { ...ambient, npm_config_global: "false" }, encoding: "utf8" });
+  const local = spawnSync(process.execPath, [script], { env: { ...ambient, npm_config_global: "false" }, encoding: "utf8", windowsHide: true });
   assert.equal(local.status, 0); assert.equal(local.stderr, "");
-  const global = spawnSync(process.execPath, [script], { env: { ...ambient, npm_config_global: "true" }, encoding: "utf8" });
-  assert.ok(global.status === 0 && global.stderr === "" || global.status === 1 && /already comes from the Cotal app/.test(global.stderr), `${global.status}: ${global.stderr}`);
+  const global = spawnSync(process.execPath, [script], { env: { ...ambient, npm_config_global: "true" }, encoding: "utf8", windowsHide: true });
+  const expected = refusal({ global: true });
+  assert.equal(global.status, expected === undefined ? 0 : 1);
+  assert.equal(global.stderr.replace(/\r\n/g, "\n"), expected === undefined ? "" : `${expected}\n`);
 });
 
 rmSync(root, { recursive: true, force: true });
