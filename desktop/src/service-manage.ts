@@ -60,29 +60,26 @@ function shownLabel(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && !value.includes("\n");
 }
 
-/** Whether a Restart or Stop list warns that conversation history can be lost: any list with an agent, since nothing yet
- *  reports that an agent's recovery is verified. */
-function warnsOfHistory(lines: readonly Pick<ServiceLine, "kind">[]): boolean {
-  return lines.some(line => line.kind !== "host");
-}
-
-/** What Restart says. An agent host starts again with the service; an agent may lose its conversation history. */
-function restartAsk(lines: readonly ServiceLine[]): string {
-  const hosts = lines.some(line => line.kind === "host");
-  if (!warnsOfHistory(lines)) return "These agent hosts stop, and they start again with the background service:";
-  if (hosts) return "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:";
-  return "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:";
-}
-
-/** What Stop says, for the same lists. */
-function stopAsk(lines: readonly ServiceLine[]): string {
-  const hosts = lines.some(line => line.kind === "host");
-  if (!warnsOfHistory(lines)) return "These agent hosts will stop:";
-  if (hosts) return "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents and hosts:";
-  return "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:";
-}
-
 export type ServiceAction = "stop" | "restart" | "remove";
+/** What a question says before it names the agents. Nothing yet reports that an agent gets its conversation back. */
+const AGENTS = {
+  stop: "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:",
+  restart: "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:",
+  remove: "Running now:",
+};
+/** The service names a space's agent host only while the space still connects. */
+const CONNECTING = {
+  stop: "These spaces are still connecting, and that stops:",
+  restart: "These spaces are still connecting. They start over with the background service:",
+  remove: "Still connecting:",
+};
+
+/** The agents by name, then the spaces that still connect. */
+function named(lines: readonly ServiceLine[], agents: string, connecting: string): Part[] {
+  const of = (kind: ServiceLine["kind"]) => lines.filter(line => line.kind === kind).map(line => kind === "host" ? line.label.replace(/'s agent host$/, "") || line.label : line.label);
+  return [{ text: agents, items: of("agent") }, { text: connecting, items: of("host") }].filter(part => part.items.length);
+}
+
 const REMOVE = "The background service and the agents it runs on this computer stop. The app and Cotal in the terminal stay available. Agents on other computers keep running, and your sign-in and spaces stay in Cotal.";
 
 /** What the person reads before Stop, Restart or Remove, wherever they chose it: the agents by name, or that they could not be read. It
@@ -94,7 +91,7 @@ export function serviceQuestion(what: ServiceAction, portrait: ServicePortrait |
   const { lines, heldAgents: held } = portrait, more: Part[] = heldCount(portrait);
   if (held?.state === "unknown") more.push({ text: `Cotal couldn\u2019t check whether ${lines.length ? "other " : ""}agents are running. Any that are will stop.` });
   if (!lines.length) return say(...more.length ? more : [{ text: "No agents are running." }]);
-  return say({ text: what === "stop" ? stopAsk(lines) : what === "restart" ? restartAsk(lines) : "Running now:", items: lines.map(line => line.label) }, ...more);
+  return say(...named(lines, AGENTS[what], CONNECTING[what]), ...more);
 }
 
 /** Agents that go on without the service being able to say more about them than how many they are. */
@@ -111,7 +108,7 @@ export function serviceRuns(portrait: ServicePortrait): Part[] {
   const unread = "Cotal couldn\u2019t check which agents are running.";
   if (!lines) return [...availability === "running" || held?.state === "unknown" ? [{ text: unread }] : [], ...heldCount(portrait)];
   const parts: Part[] = [
-    ...lines.length ? [{ text: "Running now:", items: lines.map(line => line.label) }] : [], ...heldCount(portrait),
+    ...named(lines, "Running now:", "Still connecting:"), ...heldCount(portrait),
     ...held?.state === "unknown" ? [{ text: lines.length ? "Cotal couldn\u2019t check whether other agents are running." : unread }] : [],
   ];
   return parts.length || availability === "stopped" ? parts : [{ text: "No agents are running." }];

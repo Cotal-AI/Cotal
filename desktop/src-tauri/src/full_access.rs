@@ -116,7 +116,7 @@ pub(crate) mod review {
         let (mut says, program) = app::packaged_node(&app)?
             .args([entry.to_string_lossy().as_ref(), choice, record.as_str()])
             .spawn()
-            .map_err(|_| "The packaged daemon client could not start.")?;
+            .map_err(|_| "Part of Cotal couldn't start. Quit Cotal and open it again.")?;
         #[cfg(windows)]
         app::bridge_job::adopt(program.pid());
         // Before it has an answer the program saves nothing, so stopping it here changes nothing.
