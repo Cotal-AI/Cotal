@@ -20,7 +20,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  renameSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -28,6 +27,7 @@ import {
 import { randomBytes } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { dirname, join, resolve, toNamespacedPath } from "node:path";
+import { fileReplacer } from "./replace-file.js";
 
 const isWin = process.platform === "win32";
 
@@ -228,6 +228,10 @@ function writeBytes(path: string, data: string | Buffer, exclusive: boolean): vo
   }
 }
 
+/** How long a save may wait on Windows for another process to close the file it replaces. The wait blocks this process,
+ *  and a reader of a small record has it open for a few milliseconds. */
+const HELD_FILE_BUDGET_MS = 1_000;
+
 /** A private file that is written in pieces and appears under its name only once it is whole. */
 export interface PrivateFileParts {
   write(bytes: Uint8Array): void;
@@ -262,7 +266,7 @@ export function createPrivateFileParts(path: string): PrivateFileParts {
       try { closeSync(openPrivate(path, constants.O_RDONLY)); }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
       close();
-      renameSync(tmp, path);
+      fileReplacer(HELD_FILE_BUDGET_MS)(tmp, path);
       state = "done";
     }),
     discard,
@@ -288,8 +292,9 @@ function writePrivate(path: string, data: string | Buffer, exclusive: boolean): 
 
 /**
  * Like {@link writeSecretFile} but ATOMIC: write a private temp sibling (same 0o600 + win32-ACL
- * hardening), then rename it over the target. `renameSync` is an atomic replace on POSIX and via
- * `MoveFileEx(REPLACE_EXISTING)` on Windows, so a concurrent reader never sees a torn/partial file and
+ * hardening), then rename it over the target. The rename is an atomic replace on POSIX and via
+ * `MoveFileEx(REPLACE_EXISTING)` on Windows, where it waits up to {@link HELD_FILE_BUDGET_MS} while another
+ * process has the target open, so a concurrent reader never sees a torn/partial file and
  * a crash mid-write leaves the previous file intact. Use this for a read-modify-write of a shared secret
  * file (e.g. the IdP session cache). NB: this closes torn-file/partial-write hazards; a lost update
  * under two truly-concurrent writers to the same file is a rarer residual that would need file locking.
@@ -307,7 +312,7 @@ export function writeSecretFileAtomic(path: string, data: string | Buffer): void
   try {
     writeSecretFile(tmp, data); // 0o600 at create + win32 ACL harden on the TEMP; the ACL rides the rename
     flushFile(tmp);
-    renameSync(tmp, path);
+    fileReplacer(HELD_FILE_BUDGET_MS)(tmp, path);
   } catch (e) {
     try {
       unlinkSync(tmp); // best-effort cleanup of the temp on any failure
