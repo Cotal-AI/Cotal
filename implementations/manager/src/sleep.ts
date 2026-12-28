@@ -138,14 +138,16 @@ export class ManagerSleep {
     const integrity = this.m["inventoryReferenceError"](agent);
     if (integrity) throw new NotStartableAgain(integrity);
     try {
-      const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, "keep-stopped"), 8_000, "the authority did not answer");
+      const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, stopped.reason === "requested" ? "stop" : "keep-stopped"), 8_000, "the authority did not answer");
+      agent = { ...agent, role: (authority.role || undefined) === agent.role ? agent.role : undefined, launch: { ...agent.launch, ...authority.access } };
       const expiry = authority.rootExpiresAt;
-      if (wakeBy === undefined && agent.identity.mode === "user" && expiry !== undefined && Number.isSafeInteger(expiry)) {
+      if (agent.identity.mode === "user" && expiry !== undefined && Number.isSafeInteger(expiry)) {
         const deadline = Math.min(stopped.at + this.config.sleepMaxDurationMs, expiry - USER_SLEEP_WAKE_BY_MARGIN_MS);
-        if (deadline > Date.now()) wakeBy = deadline;
+        if (wakeBy !== undefined) wakeBy = Math.min(wakeBy, deadline);
+        else if (deadline > Date.now()) wakeBy = deadline;
       }
     } catch (error) {
-      if (retainedAuthorityChanged(error)) throw error;
+      if (retainedAuthorityChanged(error) || (agent.identity.mode === "user" && stopped.reason === "requested")) throw error;
       console.error(`! ${agent.name}: wake must verify retained authority (${rejectionText(error)})`);
     }
     return {
@@ -615,7 +617,8 @@ export class ManagerSleep {
     }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.
-    if (!connector.supportsSleep || !connector.supportsSessionReopen || !a.restart?.sessionStatePath || !a.restart.armed) {
+    const provedSession = (a.restart?.armed && a.restart.sessionStatePath) || a.adoptedSessionStatePath;
+    if (!connector.supportsSleep || !connector.supportsSessionReopen || !provedSession) {
       return {
         ok: false,
         code: "UNSUPPORTED",
@@ -676,7 +679,7 @@ export class ManagerSleep {
       sessionId = record.sleep.sessionId;
       if (this.m["agents"].get(a.name) !== a || a.terminalizing || a.handle.status() !== "running")
         throw new Error("the process ended before the requested stop");
-      if (wakeBy !== undefined && Date.now() >= wakeBy) {
+      if (record.sleep.wakeBy !== undefined && Date.now() >= record.sleep.wakeBy) {
         if (a.control) await callControlUnquiesce(a.control);
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: its credential expires too soon; try again or remove the agent`, outcome: "not-executed" };
       }
@@ -719,6 +722,11 @@ export class ManagerSleep {
       baseEntry = this.m["resumeEntryOf"](a);
       const referenceError = this.m["inventoryReferenceError"](baseEntry);
       if (referenceError) throw new Error(referenceError);
+      if (baseEntry.identity.mode === "user") {
+        const { access, role } = await withTimeout(this.m["validateRetainedAuthority"](baseEntry, "stop"), 8_000, "the authority did not answer");
+        Object.assign(baseEntry.launch, access);
+        if ((role || undefined) !== baseEntry.role) baseEntry.role = undefined;
+      }
       if (!quiesced.sessionFile && a.agent === "pi") throw new Error("Pi did not report its conversation file");
       if (quiesced.sessionFile) {
         const path = canonicalSleepSessionFile(quiesced.sessionFile);
@@ -1216,7 +1224,7 @@ function retainedAuthorityEnded(error: unknown): boolean {
     (value instanceof EpEnvelopeError && value.code === "expired" && value.outcome === "not-executed"));
 }
 
-/** Also when the lifecycle goes on with other rights than the record has. Its owner can change those back. */
+/** A different role, starter or principal also prevents using the retained record. */
 function retainedAuthorityChanged(error: unknown): boolean {
   return retainedAuthorityEnded(error) || withCause(error).some((value) => value instanceof ChangedRetainedAuthority);
 }

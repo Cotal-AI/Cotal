@@ -82,6 +82,8 @@ persona("silent", "allowSubscribe: []\n");
 persona("sender", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn, artifacts]\n");
 persona("opener", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn, artifacts-read]\n");
 persona("closed", "allowSubscribe: [review]\ncapabilities: []\n");
+persona("closedasks", "capabilities: []\nfileAccess: starter\n");
+persona("listedasks", "capabilities: [spawn]\nfileAccess: starter\n");
 persona("listed", "allowSubscribe: [review]\ncapabilities: [spawn]\n");
 
 const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot });
@@ -298,6 +300,7 @@ try {
       check(`a helper of the ${who} ${does}, in its credential and its seat`, gets(h), h);
     }
     const sender = issuedCallerOf("sender"), own = { callerCapabilities: ["spawn", "artifacts"] };
+    const sent = { seat: ["artifacts"], commands: ["fetch-begin", "fetch-chunk", "put-begin", "confirm-attach"] };
     const unreported = holds(await spawnAs(sender, "inside"));
     check("a spawner that reports nothing hands on nothing", nothing(unreported), unreported);
     const beyond = holds(await spawnAs(issuedCallerOf("opener"), "inside", own));
@@ -320,7 +323,10 @@ try {
     const scoped = holds(await spawnAs(sender, "helper", { ...own, callerAcl: { allowSubscribe: ["review"], allowPublish: [] } }));
     check("and one that takes its channels from its spawner", sendsToo(scoped), scoped);
     const closed = holds(await spawnAs(sender, "closed", own));
-    check("capabilities: [] stays empty", closed !== undefined && JSON.stringify(closed) === JSON.stringify({ seat: [], commands: [] }), closed);
+    const closedAsks = holds(await spawnAs(sender, "closedasks", own));
+    check("capabilities: [] stays empty, also beside fileAccess: starter", [closed, closedAsks].every((h) => JSON.stringify(h) === JSON.stringify({ seat: [], commands: [] })), { closed, closedAsks });
+    const listedAsks = holds(await spawnAs(sender, "listedasks", own));
+    check("fileAccess: starter beside another list adds the spawner's own permission to it", JSON.stringify(listedAsks) === JSON.stringify({ ...sent, seat: ["spawn", "artifacts"] }), listedAsks);
     const listed = holds(await spawnAs(sender, "listed", own));
     check("a list that names something else is not added to", listed !== undefined && JSON.stringify(listed) === JSON.stringify({ seat: ["spawn"], commands: [] }), listed);
     const off = holds(await spawnAs(sender, "inside", { ...own, files: false })), offListed = holds(await spawnAs(sender, "sender", { ...own, files: false }));

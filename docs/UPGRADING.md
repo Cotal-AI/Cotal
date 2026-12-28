@@ -3,7 +3,7 @@
 ## The file permission of a new agent
 
 After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.
-To start a helper without it, write `capabilities: []` in its persona. A persona that lists capabilities gets the same as before.
+To start a helper without it, write `capabilities: []` in its persona. A persona that lists capabilities gets the same as before, unless it has `fileAccess: starter`, as the shipped default persona now does.
 Earlier releases did not keep an empty list when `cotal_persona` or `save: true` wrote the file, so such a persona has no list on disk. Write `capabilities: []` in it again to keep its helpers without files.
 Where a mesh refuses to hand the permission on and the helper starts with less, `cotal_spawn` says so in its answer.
 Agents that already run keep what they have. With an older Manager or an older connector the helper gets no file permission, and the start still works.
@@ -11,9 +11,9 @@ Agents that already run keep what they have. With an older Manager or an older c
 The same holds for an agent that you start with `cotal spawn`: it gets your own file permission when its persona names no `capabilities`, and with the shipped default persona, which now has `fileAccess: starter`. An untouched copy of the earlier default persona is updated. An edited one stays as it is; add the line to it if you want the same.
 `cotal spawn --no-files` starts an agent without the permission. A Manager of an earlier release refuses that switch, and it ignores `fileAccess`.
 
-An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. Write `capabilities: []` for that agent to start it without. A team that already runs keeps what it has, and this makes none of its agents stale.
+An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, a persona with `fileAccess: starter`, as the shipped default persona now has, gets it as well. Write `capabilities: []` for that agent to start it without. A team that already runs keeps what it has, and this makes none of its agents stale.
 
-A helper that a [workflow](workflows.mdx) starts gets the file permission that the run's starter held when the run began and still holds, under the same condition. Write `capabilities: []` in its persona to start it without.
+A helper that a [workflow](workflows.mdx) starts gets the file permission that the run's starter held when the run began, under the same condition. On a mesh with sign-in the starter must still hold it. Write `capabilities: []` in its persona to start it without.
 
 ## The default persona's channel access
 
@@ -354,19 +354,34 @@ the authorization URL printed by that login and finish there.
 
 `define-persona` refuses channel lists outside the definer's grant before writing, even if a later
 spawner holds those channels. This applies to prompt frontmatter, explicit arguments and lists kept
-on redefine. Replace `subscribe`, `allowSubscribe` and `allowPublish` with channels the definer
-holds. To save without channels, pass `subscribe: []`, `allowSubscribe: []` and `allowPublish: []`.
+on redefine. A static definer without issued evidence cannot include any channels, even channels
+its credential can read or post to. Start the definer with `cotal spawn --detach` so it has issued
+evidence, or save without channels. Replace `subscribe`, `allowSubscribe` and `allowPublish` with
+channels the definer holds. To save without channels, pass `subscribe: []`, `allowSubscribe: []`
+and `allowPublish: []`.
 For a hosted user-auth manager, also pass `capabilities: []` to save without granting capabilities.
 If saved `quiet` or `muted` entries name a channel you remove, have the operator remove those entries
 with `cotal persona edit <name>` on the manager host.
 
-A wire save drops `launchOptions` from the prompt and from a file it redefines. Pass options with
-`cotal spawn <name> --opt key=value`, or set `launchOptions` with `cotal persona edit <name>` on the
-manager host and edit that file locally to keep the options.
+A redefine that omits `capabilities` or `endpoints` keeps the saved list and checks it against the
+definer's grant. A CLI invocation that receives a `define-persona` grant refusal exits with status
+2. JSON reports `refused` with `PERMISSION_DENIED`.
+
+Upgrading does not rewrite previously saved files. On the manager host, use `cotal persona` to
+list the catalog and `cotal persona show <name> --json` to check existing definitions for channel
+grants and `launchOptions`. Correct entries that should not be there with `cotal persona edit <name>`.
+
+A wire save drops `launchOptions` from the prompt and from a file it redefines. This includes
+options an operator added to an agent-owned persona with `cotal persona edit <name>`. If the owner
+redefines that persona over the wire, the options are removed without a warning in the reply.
+Use `cotal spawn <name> --opt key=value` for options that must survive a redefine, or edit and maintain
+the definition locally on the manager host.
 
 Third-party `AuthProvider` implementations must add `actorGrant({ dir, owner, actor })`. Read the
 current principal row and return `{ scope, allowSubscribe, allowPublish }`, or return `undefined`
-if the principal has no grant. Update the provider together with the manager.
+if the principal has no grant. A manager using a provider without the method refuses definitions
+that grant capabilities or channels before writing. It can still save content without grants.
+Update the provider together with the manager.
 
 ## The agent endpoint on every space
 

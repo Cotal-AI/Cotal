@@ -417,6 +417,8 @@ for (const personaPermissions of ["include", "reject"] as const)
     assert.deepEqual(granted({}, undefined, files), [files]);
     assert.deepEqual(granted({}, {}, files), [files]);
     assert.deepEqual(granted({ personaPermissions: "include" }, { capabilities: ["spawn"], fileAccess: "starter" }, files), ["spawn", files]);
+    assert.equal(granted({ personaPermissions: "reject" }, { capabilities: ["spawn"], fileAccess: "starter" }, files), undefined); // a permission of the persona, rejected
+    assert.equal(granted({ personaPermissions: "include" }, { capabilities: [], fileAccess: "starter" }, files), undefined); // an empty list always wins
     assert.deepEqual(granted({ capabilities: ["spawn"] }, {}, files), ["spawn"]); // a list stands as it is
     assert.equal(granted({ capabilities: [] }, {}, files), undefined); // the opt-out in the team file
     assert.equal(granted({ capabilities: [] }, { fileAccess: "starter" }, files), undefined);

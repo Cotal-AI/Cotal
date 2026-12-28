@@ -617,12 +617,18 @@ function staleRevisionInstance(definition: ServiceDefinitionSnapshot, selected: 
 }
 
 type DefinitionHold = ReturnType<ReturnType<typeof serviceDefinitionStore>["pin"]>;
+
+export function processServiceIdleExitRefusal(launch: ServiceDefinitionSnapshot["record"]["value"]["launch"]): string | undefined {
+  if (launch.type !== "adapter" || launch.adapter !== STACK_ADAPTER.manager) return "--idle-exit belongs to the manager";
+}
+
 export async function startProcessService(definition: ServiceDefinitionSnapshot, options: { instance?: string; newInstance?: boolean; foreground?: boolean; keepScope?: boolean; attempt?: ServiceAdapterAttempt; brokerInstance?: { instanceId: string; launchRequestId: string }; replacement?: { instanceId: string; launchRequestId: string }; managerSeatCap?: SeatCap; managerMaxAgents?: number; managerIdleExit?: number }, held?: DefinitionHold) {
   const value = definition.record.value;
   if (options.attempt && (value.launch.type !== "adapter" || options.foreground)) throw new CommandFailure("refused", "UNSUPPORTED", "a maintenance attempt reaches only an adapter launch in the background; no launch was allocated");
   // Only the broker and manager adapters read an attempt; every other adapter refuses it.
   if (options.attempt && value.launch.type === "adapter" && !["nats-broker", "manager-service"].includes(value.launch.adapter)) throw new CommandFailure("refused", "UNSUPPORTED", "this adapter accepts no maintenance attempt; no launch was allocated");
-  if (options.managerIdleExit !== undefined && (value.launch.type !== "adapter" || value.launch.adapter !== "manager-service")) throw new CommandFailure("refused", "USAGE_INVALID", "--idle-exit belongs to the manager; no launch was allocated");
+  const idleExitRefusal = options.managerIdleExit === undefined ? undefined : processServiceIdleExitRefusal(value.launch);
+  if (idleExitRefusal) throw new CommandFailure("refused", "USAGE_INVALID", `${idleExitRefusal}; no launch was allocated`);
   // A controller attempt whose cut broker is retired starts the new broker
   // instance its maintenance journal names, with the journal's own IDs. The broker adapter admits
   // only that exact pair, and only while every other record of the definition is retired.

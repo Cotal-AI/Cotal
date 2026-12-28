@@ -27,7 +27,7 @@
  */
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
-import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from "yaml";
+import { LineCounter, isMap, isNode, isScalar, parseDocument, stringify as stringifyYaml } from "yaml";
 import type { EndpointKind } from "./types.js";
 import { assertValidName } from "./resolve.js";
 import { createPrivateRecord, writePrivateRecord } from "./secret-fs.js";
@@ -154,7 +154,26 @@ function parseSkillRefs(key: "stacks" | "skills", path: string, entries: string[
 function parseFrontmatter(src: string, path: string): Record<string, unknown> {
   let doc: unknown;
   try {
-    doc = parseYaml(src);
+    const lines = new LineCounter();
+    const yaml = parseDocument(src, { lineCounter: lines });
+    for (const warning of yaml.warnings) {
+      if (warning.code !== "TAG_RESOLVE_FAILED") {
+        process.emitWarning(warning);
+        continue;
+      }
+      const [start, end] = warning.pos;
+      const { line, col } = lines.linePos(start);
+      const key = isMap(yaml.contents) ? yaml.contents.items.find(({ key, value }) => {
+        if (!isScalar(key) || !key.range) return false;
+        const keyStart = key.range[0];
+        if (key.tag && end <= keyStart && /^\s*$/.test(src.slice(end, keyStart))) return true;
+        return keyStart <= start && isNode(value) && value.range && start < value.range[2];
+      })?.key : undefined;
+      const field = isScalar(key) && typeof key.value === "string" ? ` in ${JSON.stringify(key.value)}` : "";
+      console.warn(`Warning: agent file ${JSON.stringify(path)}:${line + 1}:${col}: unresolved YAML tag ${JSON.stringify(src.slice(start, end))}${field}. Remove the tag if the value is meant to be a plain string.`);
+    }
+    if (yaml.errors.length > 0) throw yaml.errors[0];
+    doc = yaml.toJS();
   } catch (e) {
     throw new Error(`agent file ${path}: invalid YAML frontmatter; ${(e as Error).message}`);
   }
@@ -183,9 +202,10 @@ function parseStarterAccess(fm: Record<string, unknown>, path: string): Pick<Age
   return { ...(Object.hasOwn(fm, "channelAccess") ? { channelAccess: "starter" } : {}), ...(Object.hasOwn(fm, "fileAccess") ? { fileAccess: "starter" } : {}) };
 }
 
-/** Whether a launch of `def` adds the starter's own file permission. An empty list of capabilities is a list. */
+/** Whether a launch of `def` adds the starter's own file permission. An empty list of capabilities switches it off,
+ *  also beside `fileAccess: starter`. */
 export function takesStarterFiles(def: Pick<AgentDef, "capabilities" | "fileAccess">): boolean {
-  return def.fileAccess === "starter" || def.capabilities === undefined;
+  return def.capabilities === undefined || (def.fileAccess === "starter" && def.capabilities.length > 0);
 }
 
 /** Pre-ACL field names the parser refuses outright, so the writer must never emit them from `meta`. */

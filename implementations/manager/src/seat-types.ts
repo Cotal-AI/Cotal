@@ -237,6 +237,8 @@ export interface ManagedAgent {
    *  runtime (ConPTY/Windows) can send a cooperative `{op:"shutdown"}` over it instead of a hard
    *  kill that would deny the agent its clean mesh-leave. */
   control?: ControlEndpoint;
+  /** Session pointer from an adopted seat that proved its retained control endpoint. */
+  adoptedSessionStatePath?: string;
   /** Set when `Runtime.spawnDelegated` started this seat outside the manager's filesystem. Its
    *  handle's `stop()` is the fenced close by lifecycle key, which retirement runs only after the
    *  host revoked the grant, never from the stop door. */

@@ -501,6 +501,7 @@ ok("the refusal reads as the rule the file broke",
   ok("fileAccess: starter stays beside the list after a save", kept.fileAccess === "starter" && JSON.stringify(kept.capabilities) === '["spawn"]', kept);
   ok("a persona takes its starter's files when it names no capabilities or asks for them, and never beside another list, an empty one included",
     takesStarterFiles({}) && takesStarterFiles(kept) && !takesStarterFiles({ capabilities: [] }) && !takesStarterFiles({ capabilities: ["spawn", "run"] }));
+  ok("an empty list switches the starter's files off, also beside fileAccess: starter", !takesStarterFiles({ capabilities: [], fileAccess: "starter" }));
   const redefined = composeWirePersona({ name: "asks", prompt: "New.", capabilities: ["spawn"] }, kept), sameList = composeWirePersona({ name: "asks", prompt: "New." }, kept);
   ok("a redefinition that names capabilities stops asking for the starter's files (control: one that names none keeps it)", redefined.fileAccess === undefined && sameList.fileAccess === "starter");
   const refusal = (work: () => unknown): string => { try { work(); return ""; } catch (e) { return (e as Error).message; } };

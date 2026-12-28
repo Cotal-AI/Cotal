@@ -1,5 +1,11 @@
 # @cotal-ai/connector-codex
 
+## 0.241.0
+
+### Patch Changes
+
+- 929af5a: You can stop and take over a retained agent after its capabilities or channel permissions change. A new process starts with the lifecycle's current grant. Seats on a shared host that pins launch permissions still require a matching grant to start again.
+
 ## 0.240.0
 
 ### Patch Changes

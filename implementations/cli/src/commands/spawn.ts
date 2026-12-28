@@ -427,6 +427,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     stderrLine("✗ ", `${ENROLLMENT_URL_ENV}/${ENROLLMENT_FILE_ENV} apply only to a foreground persona spawn`, c.red);
     process.exit(1);
   }
+  if (values["no-files"] && (enrollmentUrl || handoffText !== undefined)) throw noFilesElsewhere();
   if (enrollmentUrl && !values.space) {
     stderrLine("✗ ", `${ENROLLMENT_URL_ENV}/${ENROLLMENT_FILE_ENV} require --space <s>`, c.red);
     process.exit(1);
@@ -762,6 +763,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     console.error(c.dim(`  a user-mode agent's credentials are granted where the mesh's signer lives; ask the mesh operator to advertise one (\`cotal up --agent-provisioning-url …\`), run the agent there, or add -d to launch it through one of your managers`));
     process.exit(1);
   }
+  if (values["no-files"] && remoteProvisioningUrl) throw noFilesElsewhere({ space, path });
   // The persona's endpoint commands (SPEC 13.15). A user-auth mesh grants endpoint access through the
   // service owner's records, so a persona that names the field is refused there, `[]` included. On a
   // static mesh the operator's own spawn mints them; an open mesh mints nothing.
@@ -1081,6 +1083,13 @@ function hostedForegroundChannels(material: RemoteAgentMaterial, starterAccess: 
     allowSubscribe: material.allowSubscribe ?? (starterAccess ? subscribe : local.allowSubscribe),
     allowPublish: material.allowPublish ?? (starterAccess ? [] : local.allowPublish),
   };
+}
+
+/** A foreground start on a mesh that runs elsewhere sends that mesh the agent's name only, so nothing here can keep a
+ *  file permission from the agent. */
+function noFilesElsewhere(target?: { space: string; path: string }): CommandFailure {
+  return new CommandFailure("refused", "UNSUPPORTED", "--no-files has no effect on this start: the mesh runs elsewhere, and it alone decides what an agent started in this terminal may do", {
+    ...(target ? { target } : {}), remedy: "add --detach to start the agent through one of your managers, or leave --no-files out" });
 }
 
 function foregroundChildSignals(child: ReturnType<typeof spawnProcess>, agentType: string) {
