@@ -10,7 +10,8 @@
  *
  * Run: pnpm smoke:hermes-lifecycle-idle
  */
-import { hermesHookHandle } from "../src/hermes-hooks.js";
+import type { PresenceCondition } from "@cotal-ai/core";
+import { gatewayIdle, hermesHookHandle } from "../src/hermes-hooks.js";
 
 let pass = 0, fail = 0;
 const check = (name: string, ok: boolean, detail?: unknown): void => {
@@ -19,9 +20,19 @@ const check = (name: string, ok: boolean, detail?: unknown): void => {
 
 /** The two doors a hook may write presence through, recorded by name. */
 const calls: string[] = [];
+const conditions: (PresenceCondition | null)[] = [];
+let failure: string | undefined;
+let current = "idle";
 const agent = {
+  get status() { return current; },
   noteActivity() {},
-  async setStatus(status: string, activity?: string) { calls.push(`set:${status}${activity !== undefined ? `:${activity}` : ""}`); },
+  pendingWake: () => 0,
+  async setStatus(status: string, activity?: string, failed?: string) {
+    current = status;
+    failure = failed;
+    calls.push(`set:${status}${activity !== undefined ? `:${activity}` : ""}`);
+  },
+  async setCondition(condition: PresenceCondition | null) { conditions.push(condition); },
   async resetStatus(status: string, activity?: string) { calls.push(`reset:${status}${activity !== undefined ? `:${activity}` : ""}`); },
   async setActivity() { /* not a status write */ },
 } as unknown as Parameters<typeof hermesHookHandle>[0];
@@ -62,7 +73,38 @@ await hermesHookHandle(agent, { hook_event_name: "pre_tool_call", tool_name: "te
 await hermesHookHandle(agent, { hook_event_name: "approval_wait", detail: "private-tool-input-canary" });
 check("an approval wait names the tool, never what waits for approval", calls.at(-1) === "set:waiting:terminal", calls.at(-1));
 
-const EXPECTED_CELLS = 19;
+// A model request that fails (`api_request_error`), with the reason and the status Hermes reports.
+const shown = () => { const c = conditions.at(-1); return c && `${c.code}/${c.source}/${c.message}`; };
+const refuse = (reason: unknown, status: unknown, retry = false) => hermesHookHandle(agent, { hook_event_name: "api_request_error", reason, status, retry });
+await hermesHookHandle(agent, { hook_event_name: "pre_llm_call" });
+check("a turn whose requests are answered writes no condition", conditions.length === 0, conditions);
+await refuse("rate_limit", 429, true);
+check("a request Hermes sends again by itself shows retrying, with Hermes's reason", shown() === "retrying/rate_limit/HTTP 429", shown());
+await hermesHookHandle(agent, { hook_event_name: "api_request_answered" });
+check("the next answer clears it", conditions.at(-1) === null, conditions);
+await hermesHookHandle(agent, { hook_event_name: "post_llm_call" });
+check("and the turn then ends as done", calls.at(-1) === "set:idle" && failure === undefined && conditions.at(-1) === null, { failure, conditions });
+
+await hermesHookHandle(agent, { hook_event_name: "pre_llm_call" });
+await refuse("auth", 401);
+check("a refused request shows its cause while the turn still runs", shown() === "auth/auth/HTTP 401" && agent.status === "working", shown());
+await gatewayIdle(agent, { idle: () => true });
+check("a run Hermes gave up on ends idle, with the cause still shown", calls.at(-1) === "set:idle" && shown() === "auth/auth/HTTP 401", shown());
+check("and its run turns yield blocked with that cause", failure === "auth, HTTP 401", failure);
+await hermesHookHandle(agent, { hook_event_name: "pre_llm_call" });
+check("the next turn starts without it", conditions.at(-1) === null, conditions.at(-1));
+
+await refuse("server_error", 500, true);
+await gatewayIdle(agent, { idle: () => true });
+check("a turn that ends between two attempts shows the cause, not retrying", shown() === "server/server_error/HTTP 500", shown());
+for (const [reason, code] of [["timeout", "failed"], ["constructor", "failed"], ["No such: key-canary", "failed"], [undefined, "failed"], ["model_not_found", "model"]] as const) {
+  await hermesHookHandle(agent, { hook_event_name: "pre_llm_call" });
+  await refuse(reason, undefined);
+  const c = conditions.at(-1);
+  check(`the reason ${JSON.stringify(reason)} reads ${code}`, c?.code === code && c.message === undefined && c.source === (reason?.includes(" ") ? undefined : reason), c);
+}
+
+const EXPECTED_CELLS = 33;
 console.log(`hermes-lifecycle-idle.smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED_CELLS) { console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells`); process.exit(1); }
 process.exit(fail === 0 ? 0 : 1);

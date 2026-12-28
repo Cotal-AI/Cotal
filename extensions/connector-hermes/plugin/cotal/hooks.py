@@ -134,6 +134,26 @@ def on_session_end(*args: Any, **kwargs: Any) -> None:
     relay("on_session_end")
 
 
+_request_failed = False
+
+
+def api_request_error(*args: Any, **kwargs: Any) -> None:
+    """A model request failed, once per attempt. Relays why, and whether Hermes sends it again."""
+    global _request_failed
+    _request_failed = True
+    status, tried, limit = (kwargs.get(k) for k in ("status_code", "retry_count", "max_retries"))
+    retry = bool(kwargs.get("retryable")) and isinstance(tried, int) and isinstance(limit, int) and tried + 1 < limit
+    relay("api_request_error", reason=str(kwargs.get("reason") or ""), status=status if isinstance(status, int) else None, retry=retry)
+
+
+def api_request_answered(*args: Any, **kwargs: Any) -> None:
+    """The model answered a request. Relayed only for the first answer after a failed one."""
+    global _request_failed
+    if _request_failed:
+        _request_failed = False
+        relay("api_request_answered")
+
+
 # ---- event journal (see journal.py); each record wakes the sidecar's reader -----------------
 
 def journal_wake() -> None:
