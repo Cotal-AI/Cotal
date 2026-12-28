@@ -450,7 +450,7 @@ async function provisionRequest(
         throw new Error("this conversation has a saved identity with a different selection; connect with that selection to resume it, then disconnect before choosing another");
       if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && suggestionDiffers(record, expected))
         throw new Error("this conversation has a saved identity with a different suggestion; connect with that suggestion to resume it, then disconnect before choosing another");
-      if (record.state === "retiring") throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
+      if (ending(record)) throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
       if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
         throw new Error("this native conversation still has a live inbox consumer; no identity was reissued");
       record.consumer = { pid: process.ppid, start: processStartToken(process.ppid) };
@@ -626,7 +626,7 @@ async function prepareReadyApproval(dir: string, previous: SavedIdentity, author
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
     const current = read(dir);
-    if (current.state !== "ready" || current.requestId !== previous.requestId) return {};
+    if (current.state !== "ready" || ending(current) || current.requestId !== previous.requestId) return {};
     if (authority?.approval && matchesSavedAuthority(current, authority)) {
       checkedSavedMaterial(current, authority, "retire");
       if (mismatch) return replacementApproval("This request differs from the saved approval.");
@@ -865,7 +865,7 @@ export const conversationSignOut: ConversationSignOut = {
     const wanted = (entry: string) => (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey)
       && (!pendingOnly || Boolean(accountKey && r.accountKey === accountKey && ending(r)));
     // All of them are marked before the first space is asked, so one that isn't reached in time ends later and doesn't connect again.
-    for (const entry of entries) try { markSignedOut(join(root, entry), wanted(entry)); } catch { /* Reported below. */ }
+    await Promise.all(entries.map(entry => markSignedOut(join(root, entry), wanted(entry), signal).catch(() => { /* Reported below. */ })));
     for (const entry of entries) {
       const dir = join(root, entry);
       let failure: UnconfirmedConversation = {};
@@ -954,11 +954,20 @@ function setAside(dir: string, record: SavedIdentity, suffix = ""): void {
   if (process.platform !== "win32") syncFile(identityRoot());
 }
 
-function markSignedOut(dir: string, when: (record: SavedIdentity) => boolean): void {
-  const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
+/** How long a sign-out waits for a chat that is connecting right then and so holds its record. */
+const CONNECTING_MS = 5_000;
+
+async function markSignedOut(dir: string, when: (record: SavedIdentity) => boolean, signal?: AbortSignal): Promise<void> {
+  const unmarked = (record: SavedIdentity): boolean => !!record.accountKey && !record.signOutCleanup && when(record);
+  if (!unmarked(read(dir))) return;
+  let lock: ReturnType<typeof acquireLock> | undefined;
+  for (const end = Date.now() + CONNECTING_MS; !lock;) {
+    try { lock = acquireLock(`${dir}.lock`, { waitMs: 0 }); }
+    catch (error) { if (signal?.aborted || Date.now() >= end) throw error; await wait(100); }
+  }
   try {
     const record = read(dir);
-    if (!record.accountKey || record.signOutCleanup || !when(record)) return;
+    if (!unmarked(record)) return;
     record.signOutCleanup = true;
     save(dir, record);
   } finally { lock.release(); }

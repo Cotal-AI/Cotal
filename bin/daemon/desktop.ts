@@ -496,6 +496,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: Readonl
       ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     };
   }
+  const unconfirmedSpaces = Array.isArray(r.unconfirmedSpaces) ? r.unconfirmedSpaces.filter((s): s is string => typeof s === "string") : [];
   const unconfirmed: unknown[] = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations : [];
   const allMemberSpaces = unconfirmed.length > 0 && memberSpaces
     && unconfirmed.every(item => item && typeof item === "object" && "space" in item && typeof item.space === "string" && memberSpaces.has(item.space));
@@ -505,6 +506,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: Readonl
     ...(typeof r.localLoginCleared === "boolean" ? { localLoginCleared: r.localLoginCleared } : {}),
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    ...(unconfirmedSpaces.length ? { unconfirmedSpaces } : {}),
     ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
     ...(unconfirmed.length ? { unconfirmedConversationCount: unconfirmed.length } : {}),
     ...(r.conversationCleanupRetried === true ? { conversationCleanupRetried: true } : {}),

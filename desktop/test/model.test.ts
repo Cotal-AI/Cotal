@@ -18,6 +18,9 @@ test("a sign-out that the account's server didn't confirm says so first, and wha
   assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} Your spaces may still list this computer.`);
   assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedConversationCount: 2, conversationCleanupRetried: true }, "127.0.0.1:4780"), `${said} Cotal couldn't confirm yet that 2 saved conversations ended. It checks again the next time you sign in to 127.0.0.1:4780.`);
   assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), "");
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme", "team"], unconfirmedSpaces: ["acme"] }, "Cotal Cloud"), "You're signed out. The space acme didn't confirm it, so it may still list this computer.");
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, unconfirmedSpaces: ["acme", "team"] }, "Cotal Cloud"), "You're signed out. 2 spaces didn't confirm it, so they may still list this computer.");
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"], unconfirmedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} Your spaces may still list this computer.`);
 });
 
 test("a blank space label is the space id and a label with a character stays", () => {

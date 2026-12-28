@@ -39,7 +39,7 @@ cotal logout [--idp <auth base URL>] [--stop-agents] [--local] [--json|--plain]
 | `--stop-agents` | Stop running agents on this computer for this account's spaces without prompting. |
 | `--local` | Disconnect spaces and forget the cached login on this machine without contacting the provider. |
 
-Sign-out leaves saved conversations at their space authorities. If a newer login replaces the cached session while `logout` runs, `logout` keeps it and reports `localLoginCleared: false`. `serverRevoked` then refers to the previous session. After an ordinary sign-out, the spaces enabled for this computer reconnect when you sign in again. After `--local`, enable a space again to resume hosting its Manager.
+Sign-out ends the account's saved conversations at their spaces and names any it couldn't confirm. `--local` leaves them there. If a newer login replaces the cached session while `logout` runs, `logout` keeps it and reports `localLoginCleared: false`. `serverRevoked` then refers to the previous session. After an ordinary sign-out, the spaces enabled for this computer reconnect when you sign in again. After `--local`, enable a space again to resume hosting its Manager.
 
 ## Project trust
 

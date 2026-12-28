@@ -536,7 +536,7 @@ if (process.argv[2] === "child-renewal") {
     }
     check("real broker, auth-service exchange and isolated HTTPS authority are live", broker.exitCode === null && authService.exitCode === null);
 
-    // The account's server had no time left to be asked, so the sign-in ended on this computer only.
+    // No time was left to ask the spaces. The account's server has its own.
     if (mode === "signed-out") {
       retirement.driverRan = true;
       const { signOutIdpSession } = await import("../src/logout.js");
@@ -547,13 +547,14 @@ if (process.argv[2] === "child-renewal") {
       const actor = actorOf(session)!, login = loadIdpSession(home, idpUrl)!, attempts = counts.retirementAttempts, posts = counts.posts;
       const left = () => record(session) as { state: string; signOutCleanup?: boolean } | undefined;
       const ended = await signOutIdpSession({ dir: home, idp: idpUrl, local: false, finishHere: AbortSignal.abort() });
-      check("a sign-out without time for the server ends the sign-in here and marks the conversation",
-        "skippedServices" in ended && !ended.serverRevoked && ended.localLoginCleared && !loadIdpSession(home, idpUrl) && ended.unconfirmedConversations?.length === 1 &&
-        left()?.state === "ready" && left()?.signOutCleanup === true && counts.retirementAttempts === attempts && idpSignOuts === 0 && await granted(actor), ended);
+      check("a sign-out without time for the spaces still ends the sign-in at its server and marks the conversation",
+        "skippedServices" in ended && ended.serverRevoked && ended.localLoginCleared && !loadIdpSession(home, idpUrl) && ended.unconfirmedConversations?.length === 1 &&
+        left()?.state === "ready" && left()?.signOutCleanup === true && counts.retirementAttempts === attempts && idpSignOuts === 1 && await granted(actor), ended);
       const second = await gateway([session]);
       const signedOut = await second.call("cotal_connect", { name, context: session });
       check("signed out, the marked conversation doesn't connect", signedOut.error && !/connection_id:/.test(signedOut.text) && await granted(actor), signedOut.text);
       saveIdpSession(home, idpUrl, login);
+      authority.availability.humanSession = true;
       const asked = await second.call("cotal_connect", { name, context: session });
       const request = pendingOf(asked.text);
       check("signed in again, it is ended first and asks for a new approval", request && !/connection_id:/.test(asked.text) &&
@@ -573,6 +574,19 @@ if (process.argv[2] === "child-renewal") {
           marked ? pendingOf(moved.text) && left()?.signOutCleanup === true : moved.error && !pendingOf(moved.text), moved.text);
         await stopped(other.child);
       }
+      // A chat that is connecting right then holds its record for a moment. The other conversation is marked meanwhile.
+      const connecting = "recovery-session-2", beside = "recovery-session-3", label = "signed_out_connecting", third = await gateway([connecting, beside]);
+      for (const [wanted, id] of [[label, connecting], ["signed_out_beside", beside]] as const) assert((await third.connect(wanted, id)).id);
+      await stopped(third.child);
+      const marked = (id: string) => (record(id) as { signOutCleanup?: boolean } | undefined)?.signOutCleanup;
+      const actors = [actorOf(connecting)!, actorOf(beside)!], busy = acquireLock(`${recordDir(connecting)}.lock`, { waitMs: 0 }), ending = signOut();
+      await until(() => marked(beside) === true, "the sign-out didn't mark the other conversation");
+      await wait(500);
+      const waited = marked(connecting) === undefined;
+      busy.release();
+      const last = await ending;
+      check("a conversation that is connecting right then is ended once it lets go of its record", waited && last.includes('"serverRevoked":true') &&
+        !last.includes(label) && !record(connecting) && !record(beside) && actors.every(actor => footprint(actor) === "terminal") && !await granted(actors[0]!), last);
       restartChecks += checks;
       continue;
     }

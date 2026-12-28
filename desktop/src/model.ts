@@ -216,10 +216,14 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
   return `Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`;
 }
 
-/** What a sign-out left open: where the account's server didn't confirm it, and conversations nobody saw the end of. */
+/** What a sign-out left open: where the account's server or a space didn't confirm it, and conversations nobody saw the end of. */
 export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string): string {
   const unconfirmed = result.serverRevoked === false && provider
     ? `You're signed out on this computer. ${provider} didn't confirm it, so this sign-in may stay valid there until it expires.${Array.isArray(result.disconnectedSpaces) && result.disconnectedSpaces.length ? " Your spaces may still list this computer." : ""}`
+    : Array.isArray(result.unconfirmedSpaces) && result.unconfirmedSpaces.length
+    ? result.unconfirmedSpaces.length === 1
+      ? `You're signed out. The space ${String(result.unconfirmedSpaces[0])} didn't confirm it, so it may still list this computer.`
+      : `You're signed out. ${result.unconfirmedSpaces.length} spaces didn't confirm it, so they may still list this computer.`
     : "";
   const count = result.unconfirmedConversationCount;
   const ownersCanHelp = result.unconfirmedConversationsAllMemberSpaces === true;

@@ -633,8 +633,12 @@ function adaptRemedyForDaemonState(remedy: string | undefined, normalized: strin
     .replace(/cotal daemon (?:service-disconnect|setup|status)(?: --daemon-home (?:"[^"]*"|\S+))? --space \S+/g, retryCmd);
 }
 
-/** How long an account's server is asked before a sign-out that ends here goes on without it. */
-const SERVER_LIMIT_MS = 20_000;
+/** How long an account's spaces and saved conversations are asked before a sign-out that ends here goes on without them. The
+ *  account's own server has its time after that, so a space that hangs doesn't use it up. */
+const SPACES_LIMIT_MS = 15_000;
+
+/** A space whose server may still list this computer's Manager. */
+interface SkippedManager { readonly space: string; readonly text: string }
 
 /** With `limit`, a space whose server doesn't confirm the withdrawal is left as `--local` leaves it. */
 async function disconnectSpacesForLogout(
@@ -645,7 +649,7 @@ async function disconnectSpacesForLogout(
   spaces: readonly string[],
   disconnectedSpaces: string[],
   stoppedAgents: LogoutRunningAgent[],
-  skippedManagerServices: string[],
+  skippedManagerServices: SkippedManager[],
   managers: ReturnType<typeof createHostedManagers>,
   services: ReturnType<typeof createServiceConnections>,
   compareReview?: () => Promise<LogoutReviewObservation>,
@@ -721,9 +725,9 @@ async function disconnectSpacesForLogout(
     const afterManager = managers.status(space);
     if (afterManager.state === "stopped" && spaceAgents.length) stoppedAgents.push(...spaceAgents);
     if (mgrOut?.skippedRemoteInstanceId) {
-      skippedManagerServices.push(`${space}: local Manager stopped; remote registration ${mgrOut.skippedRemoteInstanceId} stays at the space authority (--local)`);
+      skippedManagerServices.push({ space, text: `${space}: local Manager stopped; remote registration ${mgrOut.skippedRemoteInstanceId} stays at the space authority (--local)` });
     } else if (mgrOut?.registrationMayStay) {
-      skippedManagerServices.push(`${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)`);
+      skippedManagerServices.push({ space, text: `${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)` });
     }
     if (afterManager.state !== "stopped" || afterManager.registrationCleanup !== undefined) {
       const raw = afterManager.reason ?? `Manager cleanup ${afterManager.registrationCleanup ?? afterManager.state}`;
@@ -968,12 +972,14 @@ async function finalizeDaemonIdpSignOut(opts: {
   onConversationCleanup?: () => void;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
-  skippedManagerServices: readonly string[];
+  skippedManagerServices: readonly SkippedManager[];
   reconciler: ReturnType<typeof createAccountReconciler>;
   account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn">;
   notifyStatusWatchers: () => void;
 }): Promise<DaemonLogoutOutcome> {
-  const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers } = opts;
+  const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, reconciler, account, notifyStatusWatchers } = opts;
+  const skippedManagerServices = opts.skippedManagerServices.map(row => row.text);
+  const unconfirmed = !local && opts.skippedManagerServices.length ? { unconfirmedSpaces: opts.skippedManagerServices.map(row => row.space) } : {};
   try {
     if (!local) registerConversationSignOut();
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
@@ -989,6 +995,7 @@ async function finalizeDaemonIdpSignOut(opts: {
         result: {
           ...result,
           skippedServices: [...result.skippedServices, ...skippedManagerServices],
+          ...unconfirmed,
           ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
         },
       };
@@ -1089,8 +1096,8 @@ export async function runDaemonLogout(opts: {
     }
     const disconnectedSpaces: string[] = [];
     const stoppedAgents: LogoutRunningAgent[] = [];
-    const skippedManagerServices: string[] = [];
-    const limit = opts.finishHere && !local ? AbortSignal.timeout(SERVER_LIMIT_MS) : undefined;
+    const skippedManagerServices: SkippedManager[] = [];
+    const limit = opts.finishHere && !local ? AbortSignal.timeout(SPACES_LIMIT_MS) : undefined;
     const finish = async () => {
       const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
       // A Manager of this sign-in in a space that nobody was asked about needs the server's word, as it does for `--local`.

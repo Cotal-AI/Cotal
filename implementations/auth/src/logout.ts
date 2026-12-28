@@ -62,8 +62,12 @@ export function conversationLogoutWarnings(result: ConversationCleanupResult): s
   ];
 }
 
-/** Revoke or locally forget one provider session and remove its discovered spaces. With `finishHere` the provider is asked first,
- *  until that signal, and the sign-in ends on this computer also where the provider doesn't confirm it. */
+/** How long the provider is asked to end a sign-in that ends on this computer in any case. */
+const PROVIDER_LIMIT_MS = 5_000;
+
+/** Revoke or locally forget one provider session and remove its discovered spaces. With `finishHere` the saved conversations are
+ *  asked until that signal and the provider for its own time after them, and the sign-in ends on this computer also where the
+ *  provider doesn't confirm it. */
 export async function signOutIdpSession({ dir, idp, local, finishHere, onCredentialKept, onConversationCleanup }: {
   dir: string;
   idp: string;
@@ -90,7 +94,7 @@ export async function signOutIdpSession({ dir, idp, local, finishHere, onCredent
   }
   let revoked = false;
   if (!local) {
-    try { await revokeIdpSession(idp, session.token, finishHere); revoked = true; }
+    try { await revokeIdpSession(idp, session.token, finishHere && AbortSignal.timeout(PROVIDER_LIMIT_MS)); revoked = true; }
     catch { if (!finishHere) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ["server-side session revocation was not confirmed; the local login is kept so it can be retried", ...conversationLogoutWarnings(conversations)].join("\n"), { target: { idp }, remedy: `retry logout for this provider, or revoke the session at the provider; to forget the login on this machine only, run \`cotal logout --idp ${idp} --local\`` }); }
   }
   const provider = local ? "the provider was not contacted" : "the provider did not confirm the sign-out";
