@@ -32,7 +32,7 @@ export const FULL_ACCESS_TEXT: readonly string[] = [
   "Cotal doesn't isolate these agents. Trusting a folder doesn't limit them either. Your answer is kept in a file that other programs you run could change.",
 ];
 /** What a person reads before agents may start with it again, where the choice was Never or couldn't be read. */
-export const FULL_ACCESS_RESET_TEXT = "Agents and workflow runs of this computer can then start Claude Code with Full access again, without asking you.";
+export const FULL_ACCESS_RESET_TEXT = "Agents and workflow runs that Cotal started on this computer can then start Claude Code with Full access again, without asking you.";
 const TEXT = createHash("sha256").update(FULL_ACCESS_TEXT.join("\n")).digest("hex");
 
 export function fullAccessPath(home: string = homeCotalDir()): string {

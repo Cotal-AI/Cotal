@@ -167,8 +167,8 @@ export function planQuestion(plan: Plan, { name = asIs, pressed }: { name?: Name
 
 const REMOVAL_REASONS: Record<string, string> = {
   authority: "Cotal couldn't confirm that registration belongs to this computer, so it left it in place.",
-  "still-running": "The old agent host is still running, so Cotal left its registration in place.",
-  "liveness-uncertain": "Cotal couldn't confirm that the old agent host stopped, so it left the registration in place.",
+  "still-running": "The old connection still answers, so Cotal left its registration in place.",
+  "liveness-uncertain": "Cotal couldn't confirm that the old connection ended, so it left the registration in place.",
   "registration-changing": "The registration was changing while Cotal checked it, so it stays in place.",
   unsupported: "This space doesn't support removing the old registration from here.",
   unconfirmed: "The space didn't confirm whether the registration was removed.",
@@ -178,7 +178,7 @@ function stepFailure(failed: PlanStep, name: Name): string {
   const reason = failed.failureReason ? REMOVAL_REASONS[failed.failureReason] : undefined, space = name(failed.space ?? ""), said = ownWords(failed.detail ?? "");
   // The old registration is called removed only where the service says that it is.
   if (failed.afterRemoval === "disconnect") return `Cotal removed the old registration in ${space}, but couldn't finish disconnecting the space.`;
-  if (failed.afterRemoval === "start") return [`Cotal removed the old registration in ${space}, but its agent host didn't start again.`, said].filter(Boolean).join(" ");
+  if (failed.afterRemoval === "start") return [`Cotal removed the old registration in ${space}, but the space didn't connect again.`, said].filter(Boolean).join(" ");
   if (failed.failureReason === "unfinished" && failed.disconnected) return `Cotal couldn't finish disconnecting ${space}, so its old registration may still be there.`;
   return reason ?? [failed.failed, said].filter(Boolean).join(" ");
 }

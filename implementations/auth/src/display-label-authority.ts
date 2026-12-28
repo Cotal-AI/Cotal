@@ -1,7 +1,7 @@
 import {
-  AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_READ_FAILED_DETAIL, DISPLAY_LABEL_SEAL_OWED_DETAIL, EpEnvelopeError, TAGS_CAPABILITY,
+  DISPLAY_LABEL_READ_FAILED_DETAIL, DISPLAY_LABEL_SEAL_OWED_DETAIL, EpEnvelopeError, TAGS_CAPABILITY,
   actorLedgerSource, assertCredentialIdTail, channelInAllow, channelRoute, credRowKey,
-  epAuthBucket, epRequestGrantRows, isIssuedCaller, issuedPermitsPattern, issuedPermitsSubject, patternInAllow,
+  epAuthBucket, isIssuedCaller, issuedPermitsPattern, issuedPermitsSubject,
   readPluginChannelSpaceState, type EpServeContext, type HeldIssuerSession, type IssuedCaller, type IssuedSourceRef,
 } from "@cotal-ai/core";
 import type { JetStreamManager } from "@nats-io/jetstream";
@@ -70,48 +70,41 @@ export async function resolveDisplayLabelCaller(deps: DisplayLabelAuthorityDeps,
   if (sawActor && sawRoot) return evidence.permissions;
 }
 
-/** `admitsStartedAgent` is set by the edit handler alone, as a constant in its code: only then can a started agent hold the grant for the channel. */
-export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, request?: { subject?: string; channel: string },
-  admitsStartedAgent = false): Promise<DisplayLabelAccess> {
+export async function readDisplayLabelGrant(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, subject: string | undefined) {
   const { space, dir } = deps;
-  const { uid } = caller;
-  const denied = { authenticated: true, tags: false, read: null } as const;
   deps.refuse();
   const { state: { enabled } } = await readPluginChannelSpaceState(deps.records, space);
   const permissions = await resolveDisplayLabelCaller(deps, caller);
-  if (!permissions) return denied;
-  if (request) {
-    if (!request.subject || !issuedPermitsSubject(permissions.publish, request.subject)) return denied;
-  } else if (![...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY].every(command =>
-    epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, caller).every(pattern =>
-      issuedPermitsPattern(permissions.publish, pattern)))) return denied;
-  const canRead = (name: string) => issuedPermitsPattern(permissions.subscribe,
-    channelRoute(space, "*", "*", name, "legacy").subject);
-  const eligible = currentDisplayLabelGrant(space, dir, caller, enabled, canRead, request?.channel, admitsStartedAgent);
+  if (!permissions || !subject || !issuedPermitsSubject(permissions.publish, subject)) return undefined;
+  const eligible = currentDisplayLabelGrant(space, dir, caller, enabled);
   deps.refuse();
-  if (!eligible) return denied;
-  const read = request && canRead(request.channel) && channelInAllow(eligible.allowSubscribe, request.channel, enabled) ? { lifecycleUid: uid, current: eligible.allowSubscribe, issued: [request.channel], pluginChannelsEnabled: enabled } : null;
-  return { authenticated: true, tags: true, read, principalKind: eligible.kind === "interactive" ? "person" : "agent" };
+  return eligible && { ...eligible, pluginChannelsEnabled: enabled, canRead: (name: string) =>
+    issuedPermitsPattern(permissions.subscribe, channelRoute(space, "*", "*", name, "legacy").subject) && eligible.canRead(name) };
+}
+
+export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller,
+  request: { subject?: string; channel: string }): Promise<DisplayLabelAccess> {
+  const grant = await readDisplayLabelGrant(deps, caller, request.subject);
+  if (!grant) return { authenticated: true, tags: false, read: null };
+  const { channel } = request;
+  const read = grant.canRead(channel) ? { lifecycleUid: caller.uid, current: grant.allowSubscribe, issued: [channel],
+    pluginChannelsEnabled: grant.pluginChannelsEnabled } : null;
+  return { authenticated: true, tags: true, read, principalKind: grant.principalKind };
 }
 
 /** A grant that is read and lacks the right is absent. A record that cannot be read throws. */
-function currentDisplayLabelGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean,
-  canRead: (channel: string) => boolean, channel: string | undefined, admitsStartedAgent: boolean) {
+export function currentDisplayLabelGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean) {
   const row = findActorUnified(dir, caller.owner, caller.actor);
   if (row?.lifecycleUid !== caller.uid) return undefined;
-  if (admitsStartedAgent && channel !== undefined && row.kind === "managed-agent") assertGrantRowAsRead(row);
+  if (row.kind === "managed-agent") return startedAgentGrant(space, dir, caller, enabled);
   if (!row.scope.includes(TAGS_CAPABILITY)) return undefined;
-  if (!captureGrantOccurrence(dir, caller)) return undefined;
-  if (channel === undefined && !row.allowSubscribe.some(name => patternInAllow(row.allowSubscribe, name, enabled) && canRead(name))) return undefined;
-  if (isIndependentDelegationRoot(row)) return row;
-  return !admitsStartedAgent || channel === undefined ? undefined : startedAgentGrant(space, dir, caller, enabled, channel);
+  if (!captureGrantOccurrence(dir, caller) || !isIndependentDelegationRoot(row)) return undefined;
+  const { allowSubscribe } = row;
+  return { principalKind: "person" as const, allowSubscribe, canRead: (name: string) => channelInAllow(allowSubscribe, name, enabled) };
 }
 
-const holdsTagsOn = (grant: { scope: readonly string[]; allowSubscribe: readonly string[] }, channel: string, enabled: boolean) =>
-  grant.scope.includes(TAGS_CAPABILITY) && channelInAllow(grant.allowSubscribe, channel, enabled);
-
-/** A started agent edits one channel's labels while every start in its chain is an issued spawn and each parent's current row and recorded ceiling hold tags and the channel, up to an independent root of the caller's own owner. */
-function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean, channel: string) {
+/** Prove the same-owner issued-spawn chain and its tags once, then check names against the grants and ceilings it read. */
+function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean) {
   const refusal = () => new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, "not-executed");
   return withManagedGrantTransaction(dir, tx => {
     const read: typeof tx.read = (owner, actor) => {
@@ -122,14 +115,17 @@ function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, ena
     };
     const row = read(caller.owner, caller.actor);
     const edge = row?.originalDelegation;
-    if (row?.kind !== "managed-agent" || !edge || row.lifecycleUid !== caller.uid || !holdsTagsOn(row, channel, enabled) ||
+    if (row?.kind !== "managed-agent" || !edge || row.lifecycleUid !== caller.uid || !row.scope.includes(TAGS_CAPABILITY) ||
       captureGrantOccurrence(dir, caller)?.grantOccurrence !== edge.grantOccurrence) return undefined;
+    const readGrants: (readonly string[])[] = [row.allowSubscribe];
     assertManagedParentContinuity(read, space, edge, enabled, (grantOccurrence, starter, parent, child, pluginChannelsEnabled) => {
       if (starter.owner !== caller.owner) throw refusal();
       try { assertWithinRunDelegation(grantOccurrence, starter, parent, child, pluginChannelsEnabled); }
       catch (error) { throw error instanceof SpawnerGrantRefusal ? refusal() : error; }
-      if (!holdsTagsOn(parent, channel, enabled) || !holdsTagsOn(child, channel, enabled)) throw refusal();
+      if (!parent.scope.includes(TAGS_CAPABILITY) || !child.scope.includes(TAGS_CAPABILITY)) throw refusal();
+      readGrants.push(parent.allowSubscribe, child.allowSubscribe);
     }, dir);
-    return row;
+    return { principalKind: "agent" as const, allowSubscribe: row.allowSubscribe,
+      canRead: (name: string) => readGrants.every(allow => channelInAllow(allow, name, enabled)) };
   });
 }

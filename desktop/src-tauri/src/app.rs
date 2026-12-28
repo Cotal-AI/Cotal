@@ -243,7 +243,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
         .args([entry.to_string_lossy().as_ref(), "daemon", "desktop"]);
     let (mut events, mut child) = command
         .spawn()
-        .map_err(|_| "The packaged daemon client could not start.")?;
+        .map_err(|_| "Part of Cotal couldn't start. Quit Cotal and open it again.")?;
     let watch_pid = child.pid();
     #[cfg(windows)]
     let mut activity = _activity;

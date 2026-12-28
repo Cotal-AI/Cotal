@@ -22,6 +22,7 @@ import { readSeatRecord } from "../src/resume.js";
 import type { SeatLaunch } from "../src/seat-launch.js";
 import {
   createSpaceAuth,
+  credsClaims,
   eventChannel,
   loadAgentFile,
   mintCreds,
@@ -45,6 +46,7 @@ import {
   type LaunchSpec,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { configFromEnv, MeshAgent } from "@cotal-ai/connector-core";
 import { connect } from "@nats-io/transport-node";
 import { bootBroker } from "./_boot-broker.js";
 import { credAcl } from "./_cred-acl.js";
@@ -209,11 +211,72 @@ const linkedInlineDir = (root: string, target: string) => {
   return () => { rmSync(dir); renameSync(`${dir}.real`, dir); };
 };
 
+async function checkInlineTags(lead: EpCaller) {
+  const before = snapshots(workspaceRoot);
+  const maximum = ["area:billing", "area:reviews", ...Array.from({ length: 30 }, (_, index) => `tag${index}`)];
+  const name = "tagged_helper";
+  const launch = (tags: string[]) => spawnAs(lead, name, {
+    persona: { prompt: "Check the change.", subscribe: [], allowPublish: [], tags, save: true },
+  });
+  const refusedTags = [];
+  for (const tags of [[...maximum, "over"], ["Capital"], [""], ["a:b:c"], ["code", "code"]]) {
+    const reply = await launch(tags);
+    refusedTags.push({ tags, reply, unchanged: !seatOf(S.M, name) && !existsSync(catalog(name)) &&
+      JSON.stringify(snapshots(workspaceRoot)) === JSON.stringify(before) && !S.spawned.has(name) });
+  }
+  const accepted = await launch(maximum);
+  check("invalid inline tags refuse before any launch or file write; the same spawn accepts 32 distinct tags",
+    accepted.ok && refusedTags.every(({ reply, unchanged }) => !reply.ok && reply.code === "bad-request" && /tags/.test(reply.error ?? "") && unchanged),
+    { accepted, refusedTags });
+  const options = launched.get(name);
+  const seat = seatOf(S.M, name);
+  const snapshot = seat === undefined ? undefined : inlineSnapshotPath(workspaceRoot, seat.lifecycleUid);
+  const onCard = options?.configPath === undefined ? undefined :
+    new MeshAgent(configFromEnv({ COTAL_AGENT_FILE: options.configPath, COTAL_SPACE: space })).ep.card.tags;
+  const expected = JSON.stringify(maximum);
+  check("inline tags reach the private snapshot, the saved persona and the connector card built from the launch file",
+    accepted.ok && !!snapshot && options?.configPath === snapshot && JSON.stringify(loadAgentFile(snapshot).tags) === expected &&
+    JSON.stringify(loadAgentFile(catalog(name)).tags) === expected && JSON.stringify(onCard) === expected, { snapshot, onCard });
+  if (seat) await retire(S.M, S.seats, name);
+}
+
+async function checkTagsDoNotGrant(lead: EpCaller) {
+  const name = "tags_are_content";
+  const permissions = async (tags?: string[], capabilities?: string[]) => {
+    const reply = await spawnAs(lead, name, { persona: { prompt: "Same helper.", subscribe: [], allowPublish: [], tags, capabilities } });
+    const seat = okData(reply);
+    if (!seat) throw new Error(reply.error ?? "fixture: helper did not start");
+    const path = agentLifecycleSecretFilePaths(workspaceRoot, space, seat.name, seat.lifecycleUid).creds;
+    const nats = credsClaims(readFileSync(path, "utf8")).nats;
+    if (!nats) throw new Error("fixture: helper has no JWT claims");
+    const held = seatOf(S.M, name);
+    const natsPrincipal = held?.id;
+    const generation = held?.issued?.generation;
+    const acceptedToken = launched.get(name)?.acceptedToken;
+    if (!natsPrincipal || !generation || !acceptedToken) throw new Error("fixture: missing issued identity");
+    // Repeated starts pin their own actor and lifecycle in their permissions.
+    const normalize = (rows: string[] | undefined) => rows?.map(row => row.replaceAll(natsPrincipal, "<actor>")
+      .replaceAll(seat.lifecycleUid, "<lifecycle>").replaceAll(generation, "<generation>").replaceAll(acceptedToken, "<accepted>")).sort();
+    const result = { pub: normalize(nats.pub?.allow), sub: normalize(nats.sub?.allow),
+      deniedPub: normalize(nats.pub?.deny), deniedSub: normalize(nats.sub?.deny) };
+    await retire(S.M, S.seats, name);
+    return result;
+  };
+  const plain = await permissions();
+  const labelled = await permissions(["spawn", "admin", "role:manager"]);
+  const spawn = await permissions(undefined, ["spawn"]);
+  check("persona tags give no permission; the actual spawn capability adds a spawn request grant",
+    JSON.stringify(labelled) === JSON.stringify(plain) && !plain.pub?.some(row => row.includes(".manager.spawn.")) &&
+    !!spawn.pub?.some(row => row.includes(".manager.spawn.")), { plain, labelled, spawn });
+}
+
 try {
   await setupSpaceStreams({ servers: SERVERS, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   check("control: the composition root spawns the spawners", (await spawnAs(undefined, "lead")).ok && (await spawnAs(undefined, "narrow")).ok);
   const lead = issuedCallerOf("lead");
   const narrow = issuedCallerOf("narrow");
+  await checkInlineTags(lead);
+  await checkTagsDoNotGrant(lead);
 
   console.log("the record");
   {

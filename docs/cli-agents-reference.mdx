@@ -49,9 +49,9 @@ has a choice of its own there.
 
 | Choice | Who can start such an agent |
 | --- | --- |
-| **Not decided** | An agent or a workflow run of this computer. A start by a person, or by anyone Cotal can't place, is refused with the command that allows it. This is how every computer begins. |
+| **Not decided** | An agent or a workflow run that Cotal started on this computer. A start by you, by anyone else, or by an agent Cotal can't check is refused with the command that allows it. This is how every computer begins. |
 | **Allowed** | Everyone who may start agents on this computer. That includes people in your spaces who have that right, their agents, workflow runs and schedules. |
-| **Never** | Nobody. |
+| **Never** | Nobody. A start that is under way and not yet through its last check is refused too. |
 
 `allow` shows the whole text and needs a yes that you type in a terminal on this computer. There is no
 flag for that yes, and an agent can't give it. In the app, **Review and allow** shows the same text, and
@@ -893,10 +893,11 @@ If the manager instance ID is invalid, use the suggested roster lookup. It keeps
 space, broker and output format. If the broker address contains private details, use the original
 broker options yourself. Replace only the `--on` value and pipe any standard input again.
 
-The remote wire accepts name, body, model, role, application, initial read channels and read/post
-ACLs. `--harness`, `--subscribe`, `--allow-subscribe` and `--allow-publish` name those fields.
-Other frontmatter, including kind, tags, description, attention settings, variant, launch options,
-capabilities and owner, refuses as unsupported instead of being silently discarded. Remote edit
+The remote wire accepts name, body, model, role, application, tags, initial read channels and
+read/post ACLs. `--harness`, `--subscribe`, `--allow-subscribe` and `--allow-publish` name those
+fields; tags come from the file's frontmatter. Other frontmatter, including kind, description,
+attention settings, variant, launch options, capabilities and owner, refuses as unsupported instead
+of being silently discarded. Remote edit
 and removal are not native wire operations and refuse; no local file is changed instead.
 
 Creation is silent unless `--announce <concrete-channel>` is supplied. Announcement preparation

@@ -24,7 +24,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MeshAgent } from "../src/agent.js";
 import { SPAWN_TIMEOUT_MS } from "../src/agent-supervision.js";
-import { cotalToolSpecs } from "../src/tool-specs.js";
+import { cotalToolSpecs, parseToolArgs } from "../src/tool-specs.js";
 import { registerCotalTools } from "../src/tools.js";
 import type { AgentConfig } from "../src/config.js";
 import { compileContract, declaredChannelAccess, describeEndpoint, epCast, EpEnvelopeError, EP_UNANSWERED, EP_UNDECLARED_ARG, VOID_SCHEMA, type ChannelAccess } from "@cotal-ai/core";
@@ -588,6 +588,48 @@ await personaTool?.run(definer, cfg, { name: "probe", prompt: "You probe.", endp
 const recDefineEp = callsDefineEp.find((c) => c.command === "define-persona");
 check("and endpoints the same way", JSON.stringify(recDefineEp?.args?.endpoints) === JSON.stringify([{ endpoint: "com.example.orders", commands: ["list"] }]), recDefineEp?.args);
 
+{
+  const tags = ["code", "area:billing"];
+  const definition = { name: "probe", prompt: "You probe." };
+  const define = cotalToolSpecs(cfg).find(spec => spec.name === "cotal_persona");
+  const spawn = cotalToolSpecs(reader).find(spec => spec.name === "cotal_spawn");
+  if (!define || !spawn) throw new Error("fixture: persona definition and spawn tools must be available");
+  const sent = record(definer);
+  for (const args of [definition, { ...definition, tags }, { ...definition, tags: [] }])
+    await define.run(definer, cfg, parseToolArgs(define, args));
+  const calls = sent.filter(call => call.command === "define-persona");
+  check("cotal_persona sends the author's tags, preserves an empty list and keeps omission", calls.length === 3 &&
+    !Object.hasOwn(calls[0]?.args ?? {}, "tags") && JSON.stringify(calls[1]?.args?.tags) === JSON.stringify(tags) &&
+    JSON.stringify(calls[2]?.args?.tags) === "[]", calls);
+
+  const sentSpawns = record(inlineAgent);
+  const inline = { prompt: definition.prompt };
+  for (const persona of [inline, { ...inline, tags }, { ...inline, tags: [] }])
+    await spawn.run(inlineAgent, reader, parseToolArgs(spawn, { name: "helper", persona }));
+  const spawns = sentSpawns.filter(call => call.command === "spawn");
+  check("cotal_spawn sends the author's tags, preserves an empty list and keeps omission", spawns.length === 3 &&
+    JSON.stringify(spawns[0]?.args?.persona) === JSON.stringify({ prompt: definition.prompt }) &&
+    JSON.stringify(spawns[1]?.args?.persona) === JSON.stringify({ prompt: definition.prompt, tags }) &&
+    JSON.stringify(spawns[2]?.args?.persona) === JSON.stringify({ prompt: definition.prompt, tags: [] }), spawns);
+
+  const readerAgent = new MeshAgent(cfg);
+  const row = { name: "probe", tags };
+  (readerAgent as unknown as InvokeEp).ep = {
+    ...fixtureChannelAccess(readerAgent.config),
+    invokeService: (endpoint, command) => Promise.resolve({ reply: { ok: true, data: command === "show-persona" ? row : { personas: [row, { name: "other" }] } },
+      responder: { endpoint, instanceId: "i", epoch: 0 } }),
+    principal: { owner: "local", actor: "caller" },
+  };
+  (readerAgent as unknown as { invokeEndpointRaw: typeof readerAgent.ep.invokeService }).invokeEndpointRaw = readerAgent.ep.invokeService.bind(readerAgent.ep);
+  Object.assign(readerAgent, { _connected: true, _transportConnected: true });
+  const tool = cotalToolSpecs(cfg).find(spec => spec.name === "cotal_personas");
+  const shown = await tool?.run(readerAgent, cfg, { name: row.name });
+  const listed = await tool?.run(readerAgent, cfg, {});
+  const origin = "tags, as its author wrote them: code, area:billing";
+  check("cotal_personas prints the author as the origin on show and list", shown?.text.includes(origin) === true &&
+    listed?.text.includes(`probe\n  ${origin}\nother`) === true, { shown, listed });
+}
+
 // #5490: the result of a started seat says where it is and the next move. It names only the join the
 // caller passed: the reply carries no channel list, and a persona may list channels the caller
 // cannot read. The run path is the tool's own, over a manager reply shaped as the manager sends it.
@@ -648,7 +690,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 102;
+const EXPECTED_CHECKS = 105;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);
