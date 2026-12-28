@@ -360,19 +360,48 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
 async function toAnOfflinePeer(sender: MeshAgent, gone: MeshAgent, workspace: string): Promise<void> {
   const env = { COTAL_WORKSPACE_ROOT: workspace };
   writeFileSync(join(workspace, "later.bin"), Buffer.from([1, 2, 3]));
+  const send = toolFor(sender, env, "cotal_artifact_send"), invoke = sender.invokeEndpoint.bind(sender);
   const status = async () => (await sender.readRoster()).roster.find((p) => p.card.name === "gone")?.status;
-  await gone.stop();
-  for (let i = 0; i < 100 && await status() !== "offline"; i++) await new Promise((r) => setTimeout(r, 100));
+  // It is there when the file is picked up, and stops once the file is shared with it.
+  sender.invokeEndpoint = async (endpoint, command, input, opts) => {
+    const answer = await invoke(endpoint, command, input, opts);
+    if (command !== ARTIFACTS_SHARE_COMMAND) return answer;
+    assert.notEqual(await status(), "offline");
+    await gone.stop();
+    for (let i = 0; i < 100 && await status() !== "offline"; i++) await new Promise((r) => setTimeout(r, 100));
+    return answer;
+  };
+  const stopped = await send({ to: "gone", path: "later.bin" });
+  sender.invokeEndpoint = invoke;
   assert.equal(await status(), "offline");
   const message = await toolFor(sender, env, "cotal_dm")({ to: "gone", text: "Read this later." });
-  const file = await toolFor(sender, env, "cotal_artifact_send")({ to: "gone", path: "later.bin" });
-  const there = await toolFor(sender, env, "cotal_artifact_send")({ to: "reader", path: "later.bin" });
+  const file = await send({ to: "gone", path: "later.bin" });
+  const there = await send({ to: "reader", path: "later.bin" });
   const notice = /gone is offline\. The message is stored, but delivery is not confirmed\./;
   const told = (result: { structured?: Record<string, unknown> }) => String(result.structured?.notice ?? "");
   check("a file sent to a peer that is offline says so, as a direct message to it does",
     !message.isError && notice.test(message.text) && !file.isError && notice.test(file.text) && notice.test(told(file)), { message, file });
   check("a file sent to a peer that is there says nothing about delivery",
     !there.isError && !/delivery is not confirmed/.test(there.text) && told(there) === "", there);
+  check("a peer that stops while the file is uploaded counts as offline",
+    !stopped.isError && notice.test(stopped.text) && notice.test(told(stopped)), stopped);
+
+  // Presence as it was when the peer was picked, and as it is when the message goes out.
+  const read = sender.readRoster.bind(sender), resolve = sender.resolvePeer.bind(sender);
+  const sendWhile = async (picked: "asleep" | undefined, later: (now: Awaited<ReturnType<typeof read>>) => Awaited<ReturnType<typeof read>>) => {
+    let reads = 0;
+    sender.resolvePeer = (target) => { const p = resolve(target); return p && picked ? { ...p, status: picked } : p; };
+    sender.readRoster = async () => { const now = await read(); return ++reads === 1 ? now : later(now); };
+    try { return await send({ to: "reader", path: "later.bin" }); } finally { sender.resolvePeer = resolve; sender.readRoster = read; }
+  };
+  const asleep = await sendWhile("asleep", (now) => ({ ...now, roster: now.roster.map((p) => p.card.name === "reader" ? { ...p, status: "asleep" } : p) }));
+  const woken = await sendWhile("asleep", (now) => now);
+  check("a peer that wakes while the file is uploaded gets no notice, and one that sleeps on does",
+    !asleep.isError && /asleep\. Delivery is not confirmed\./.test(told(asleep)) && !woken.isError && told(woken) === "" && !/not confirmed/.test(woken.text), { asleep, woken });
+  const unread = await sendWhile(undefined, (now) => ({ ...now, failure: new Error("no answer") }));
+  const left = await sendWhile(undefined, (now) => ({ ...now, roster: now.roster.filter((p) => p.card.name !== "reader") }));
+  check("when presence can't be read after the upload, or no longer shows the peer, the reply says that delivery is not confirmed",
+    [unread, left].every((r) => !r.isError && told(r) === "The message is stored; delivery is not confirmed."), { unread, left });
 }
 
 /** An app conversation's own route: a real MCP client calls the gateway, which runs the tool on the
