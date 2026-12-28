@@ -41,7 +41,7 @@ try {
   const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
   const rights = calloutPermissions(ledgerAclResolver(dir, NO_AGENT_LINKS));
   const signIn = async (who: { actor: string; lifecycleUid: string }, scope: string[]) => rights(
-    { owner, space, act: { actor: who.actor, lifecycleUid: who.lifecycleUid, scope } } as never, "connid0000000000000", "readerid00000000000") as { pub: { allow: string[] }; sub: { allow: string[] } };
+    { owner, space, scope: [], act: { actor: who.actor, lifecycleUid: who.lifecycleUid, scope } } as never, "connid0000000000000", "readerid00000000000") as { pub: { allow: string[] }; sub: { allow: string[] } };
 
   const id = "0123456789abcdef0123456789abcdef";
   check("a name of that form is refused to an agent's grant without the record, to a person's grant, and to a record of another transfer or side",
