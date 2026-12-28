@@ -13,10 +13,14 @@ type AwaitableHooks<T> = {
  * owns admission and waits for each result before it publishes dependent state. */
 export type ExecutionConnector = Omit<Connector, ExecutionHooks> & AwaitableHooks<Pick<Connector, ExecutionHooks>>;
 
+export function buildManagedLaunch(connector: ExecutionConnector, opts: LaunchOpts): LaunchSpec | Promise<LaunchSpec> {
+  return connector.buildManagedLaunch ? connector.buildManagedLaunch(opts) : connector.buildLaunch(opts);
+}
+
 /** The launch of an agent that comes back. A new agent is checked before its start is accepted (`SeatStart.prepareResume`). */
 export async function buildExecutionLaunch(connector: ExecutionConnector, opts: LaunchOpts & { cwd: string }): Promise<LaunchSpec> {
   await connector.preflightLaunch?.(opts, opts.cwd);
-  return connector.buildLaunch(opts);
+  return buildManagedLaunch(connector, opts);
 }
 
 export interface ConnectorExecution {

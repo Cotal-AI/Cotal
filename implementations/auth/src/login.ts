@@ -132,20 +132,25 @@ export function conversationAccountKey(idp: string, subject: string | undefined)
 interface OAuthError {
   error?: string;
   error_description?: string;
+  /** The answer was read, and it names no reason the way a sign-in server does. */
+  unnamed?: true;
 }
 async function oauthError(res: Response, cancel?: AbortSignal): Promise<OAuthError> {
   try {
     const body: unknown = await res.json();
-    if (body === null || typeof body !== "object" || Array.isArray(body)) return {};
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return { unnamed: true };
     const fields = body as Record<string, unknown>;
+    // OAuth names a reason in `error`, the sign-in library beside it in `code`.
+    const named = [fields.error, fields.code].some(reason => typeof reason === "string" && reason);
     return {
-      ...(typeof fields.error === "string" ? { error: fields.error } : {}),
+      ...(typeof fields.error === "string" && fields.error ? { error: fields.error } : {}),
       ...(typeof fields.error_description === "string" ? { error_description: fields.error_description } : {}),
+      ...(named ? {} : { unnamed: true }),
     };
-  } catch {
+  } catch (error) {
     // An unreadable error body is treated as "no detail", unless the caller cancelled mid-read.
     throwIfCancelled(cancel);
-    return {};
+    return error instanceof SyntaxError ? { unnamed: true } : {};
   }
 }
 
@@ -179,6 +184,10 @@ export class IdpTokenServerError extends Error {}
 
 /** The provider refused the initial device-code request, before approval or persistence. */
 export class IdpDeviceAuthorizationRefusedError extends Error {}
+
+const NOT_COTAL = "not-cotal";
+/** Whether the address did answer a sign-in, but not the way a Cotal server does: with a redirect, another page or no such route. */
+export const isNotCotal = (error: unknown): boolean => error instanceof Error && error.cause === NOT_COTAL;
 
 /** The provider explicitly denied this device approval. */
 export class IdpDeviceApprovalDeniedError extends Error {}
@@ -261,15 +270,16 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
 /** Read a JSON body under the SAME normalization as {@link idpFetch}. The request timeout can fire
  *  DURING the body read (an IdP that flushes headers then stalls or truncates the body), and that
  *  abort is raised from `res.json()` — outside idpFetch's catch — so without this it would leak a
- *  raw DOMException/parse error instead of the legible "idp request to …" sentence. */
-async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal): Promise<T> {
+ *  raw DOMException/parse error instead of the legible "idp request to …" sentence. `notJson` marks
+ *  the error for an answer that is complete and isn't JSON. */
+async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal, notJson?: typeof NOT_COTAL): Promise<T> {
   try {
     return (await res.json()) as T;
   } catch (e) {
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
       throw new IdpUnreachableError(`idp request to ${url} timed out reading the response body - the IdP flushed headers then stalled`);
-    throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`);
+    throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`, notJson && e instanceof SyntaxError ? { cause: notJson } : undefined);
   }
 }
 
@@ -331,7 +341,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: opts.clientId }),
   }, opts.signal);
-  await refuseRedirect(res, `${base}/device/code`, (message) => new IdpDeviceAuthorizationRefusedError(message));
+  await refuseRedirect(res, `${base}/device/code`, (message) => new IdpDeviceAuthorizationRefusedError(message, { cause: NOT_COTAL }));
   if (res.status >= 500) {
     await res.body?.cancel().catch(() => {});
     throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
@@ -340,6 +350,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     const e = await oauthError(res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
       `idp login: ${base} refused the device authorization (${e.error ?? `HTTP ${res.status}`}: ${e.error_description ?? "no detail"})`,
+      // A Cotal server has this route and names its reason. Whatever stands before it may ask to wait.
+      res.status === 404 || res.status === 405 || (e.unnamed && res.status !== 408 && res.status !== 429) ? { cause: NOT_COTAL } : undefined,
     );
   }
   const grant = await idpJson<{
@@ -349,7 +361,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     verification_uri_complete: string;
     expires_in: number;
     interval: number;
-  }>(`${base}/device/code`, res, opts.signal);
+  }>(`${base}/device/code`, res, opts.signal, NOT_COTAL);
   // The WHOLE grant is shape-checked before anything is shown or polled — the timing fields
   // especially: a malicious IdP handing back `interval: "abc"` or a non-finite/absurd
   // `expires_in` would otherwise turn the poll loop into a tight (setTimeout coerces garbage to
@@ -357,14 +369,14 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   // is not a sane grant — refuse, don't clamp.
   const sane = (v: unknown, max: number): v is number => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= max;
   if (
-    typeof grant.device_code !== "string" || !grant.device_code ||
+    !grant || typeof grant.device_code !== "string" || !grant.device_code ||
     typeof grant.user_code !== "string" || !grant.user_code ||
     typeof grant.verification_uri !== "string" || !grant.verification_uri ||
     typeof grant.verification_uri_complete !== "string" || !grant.verification_uri_complete ||
     !sane(grant.expires_in, 86_400) ||
     (grant.interval !== undefined && !sane(grant.interval, 300))
   )
-    throw new Error(`idp login: ${base} returned a malformed device grant - refusing to poll on it`);
+    throw new Error(`idp login: ${base} returned a malformed device grant - refusing to poll on it`, { cause: NOT_COTAL });
   const retry = opts.migrationFrom === undefined ? "repeat your original login command with the same provider and options" : `run \`cotal login --migrate-from ${normalizeIdpUrl(opts.migrationFrom)}\` again`;
   const expired = `idp login: the device code expired after ${grant.expires_in}s without approval - ${retry}`;
   // The code's lifetime runs from the grant, so a prompt that never settles fails the login at
@@ -1137,7 +1149,7 @@ export function hasIdpSpaceCatalog(dir: string, idpUrl: string, sub: string): bo
 /** Revoke the session server-side (sign out). A 401 back means the session is already dead —
  *  the goal state, treated as success; any other failure is thrown because a still-live
  *  server-side session is a real leak the operator must hear about. */
-export async function revokeIdpSession(idpUrl: string, sessionToken: string): Promise<void> {
+export async function revokeIdpSession(idpUrl: string, sessionToken: string, cancel?: AbortSignal): Promise<void> {
   const base = normalizeIdpUrl(idpUrl);
   jwtCache.delete(`${base}\0${sessionToken}`); // this process stops minting from it now, not within the hold
   const res = await idpFetch(`${base}/sign-out`, {
@@ -1145,7 +1157,7 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
     redirect: "manual",
     headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
     body: "{}",
-  });
+  }, cancel);
   if (!res.ok && res.status !== 401) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`idp logout: ${base}/sign-out failed (HTTP ${res.status}) - the server-side session may still be alive`);

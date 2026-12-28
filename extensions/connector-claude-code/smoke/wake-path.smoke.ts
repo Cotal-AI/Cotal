@@ -373,7 +373,7 @@ try {
   const permissionRow = presence();
   check("permission waiting retains the native approval condition",
     permissionRow?.condition?.code === "approval" && permissionRow.condition.source === "permission_prompt" &&
-    permissionRow.condition.message === undefined);
+    permissionRow.condition.message === "The agent waits for an approval.");
   await fireHookViaRealRelay({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: "private-path-marker" } });
   check("another tool in the open turn does not clear an unresolved permission wait", agent.status === "waiting");
   await fireHook({ hook_event_name: "PostToolBatch" });

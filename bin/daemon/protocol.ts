@@ -70,7 +70,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "login-start": { required: ["idp"], optional: ["clientId", "discoveryPins"] },
   "logout-review": { required: ["idp"], optional: ["local", "localOnly"] },
   "logout-repair": { required: ["idp", "targets"], optional: [] },
-  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "cleanupProgress", "reviewed"] },
+  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "finishHere", "cleanupProgress", "reviewed"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: ["hosting"] },
   register: { required: ["space"], optional: ["repair"] },
@@ -107,7 +107,7 @@ export interface LogoutRunningAgent {
 
 export type LogoutResult =
   | { readonly kind: "logout"; readonly localLogin: "absent"; readonly serverRevoked: null; readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[] }
-  | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: boolean; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable" };
+  | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: boolean; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable" };
 
 export type AgentRowRequest = { readonly space: string; readonly lifecycleUid: string } & (
   { readonly op: "agent-stop" } | { readonly op: "agent-terminal" }
@@ -184,7 +184,7 @@ export type DaemonRequest =
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-review"; readonly idp: string; readonly local?: boolean; readonly localOnly?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly finishHere?: true; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
@@ -375,7 +375,9 @@ export type LoginResult =
       readonly mcpNotice?: string }
   | { readonly outcome: "cancelled" }
   | { readonly outcome: "failed"; readonly reason: "local-state-error"; readonly message: string; readonly remedy?: string }
-  | { readonly outcome: "failed"; readonly reason: "denied" | "expired" | "unreachable" | "authorization-refused" | "refused"; readonly message: string };
+  | { readonly outcome: "failed"; readonly reason: "denied" | "expired" | "unreachable" | "authorization-refused" | "refused"; readonly message: string;
+      /** The address answered, but not the way a Cotal server does: a redirect, another page or no such route. */
+      readonly notCotal?: true };
 
 /** The answer to `login-cancel` and to `agent-app-sign-in-cancel`: `cancelled`, `completed` or `not-found`, with the attempt it
  *  names. It is sent only after the named attempt has settled, and a cancel naming an attempt that isn't running stops nothing. */
@@ -651,7 +653,7 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   }
   if (op === "logout") {
     if (obj.fixPermissions === true) return { ok: true, request: { v, id, op, idp, fixPermissions: true } };
-    if (obj.cleanupProgress !== undefined && obj.cleanupProgress !== true) return bad(id, "cleanupProgress must be true when supplied");
+    if ([obj.cleanupProgress, obj.finishHere].some(value => value !== undefined && value !== true)) return bad(id, "cleanupProgress and finishHere must be true when supplied");
     if ([obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "local, stopAgents, fixPermissions, and localOnly must be booleans");
     let reviewed: ReviewedLogout | undefined;
     if (obj.reviewed !== undefined) {
@@ -670,6 +672,7 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
         ...(obj.fixPermissions !== undefined ? { fixPermissions: obj.fixPermissions as boolean } : {}),
         ...(obj.localOnly !== undefined ? { localOnly: obj.localOnly as boolean } : {}),
         ...(reviewed ? { reviewed } : {}),
+        ...(obj.finishHere === true ? { finishHere: true as const } : {}),
         ...(obj.cleanupProgress === true ? { cleanupProgress: true as const } : {}),
       },
     };

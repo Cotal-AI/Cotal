@@ -37,7 +37,7 @@ import {
   artifactAttachBucket, artifactBucket, composeSpaceAuth, confirmAttach,
   CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable,
   listArtifacts, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity,
-  LEASE_TTL_MS, objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, EP_REQUEST_HEADER_ALLOWANCE, beginPut, commitPut, type SecretStore,
+  LEASE_TTL_MS, objectStoreStream, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams, fitPutChunk, fetchArtifactTo, EP_REQUEST_HEADER_ALLOWANCE, beginPut, commitPut, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey,
@@ -53,7 +53,7 @@ import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 33;
+const EXPECTED_CELLS = 34;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -237,15 +237,33 @@ try {
     refusal(ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "x", mediaType: "x/y", size, digest: d }).then((r) => { if (!r.reply.ok) throw r.reply.error; }));
   const firstHalf = await begin(carol, ARTIFACT_MAX_BYTES, unknownDigest);
   const secondHalf = await begin(carol, ARTIFACT_MAX_BYTES, unknownDigest);
-  const tooBig = await begin(carol, 1, unknownDigest);
-  check("put-begin refuses past the staged-bytes bound before staging anything",
-    firstHalf === "ok" && secondHalf === "ok" && /resource-exhausted/.test(tooBig) && /not-executed/.test(tooBig), { firstHalf, secondHalf, tooBig });
+  const small = [await begin(carol, 1, unknownDigest), await begin(carol, 1, unknownDigest)];
+  const fifth = await begin(carol, 1, unknownDigest);
+  check("uploads that do not fit in memory together are taken, and put-begin refuses an agent's fifth one before staging anything",
+    firstHalf === "ok" && secondHalf === "ok" && small.every((r) => r === "ok") && /resource-exhausted/.test(fifth) && /not-executed/.test(fifth), { firstHalf, secondHalf, small, fifth });
   const dave = await agentOf("dave", [channel], [channel]);
   const begun = await dave.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "y", mediaType: "x/y", size: 4, digest: sha(new Uint8Array([1, 2, 3, 4])) });
   const uploadId = (begun.reply.data as { uploadId: string }).uploadId;
   const outOfOrder = await refusal(dave.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_CHUNK_COMMAND, { uploadId, seq: 1, data: "AQID" }).then((r) => { if (!r.reply.ok) throw r.reply.error; }));
   const afterDead = await refusal(dave.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_CHUNK_COMMAND, { uploadId, seq: 0, data: "AQID" }).then((r) => { if (!r.reply.ok) throw r.reply.error; }));
   check("a chunk out of order kills the upload, and the next chunk finds no upload", /the upload is dead/.test(outOfOrder) && /no upload/.test(afterDead), { outOfOrder, afterDead });
+
+  // ---- a file larger than the daemon holds in memory, through the default store ----
+  const erin = await agentOf("erin", [channel], [channel]);
+  const largeSize = ARTIFACT_MAX_BYTES + 1024 * 1024 + 5;
+  // Every 4 KiB block starts with its own number, so a piece out of place changes the digest.
+  const pieceOf = (offset: number, length: number) => {
+    const b = Buffer.alloc(length, 0xa5);
+    for (let block = Math.ceil(offset / 4096); block * 4096 + 8 <= offset + length; block++) b.writeBigUInt64LE(BigInt(block), block * 4096 - offset);
+    return b;
+  };
+  const large = await putArtifact(erin, { size: largeSize, read: async (offset, length) => pieceOf(offset, length) }, { name: "large.bin", mediaType: "application/octet-stream" });
+  const largePost = await erin.multicastWithAck("large", { channel, parts: [{ ...part, name: "large.bin", digest: large.digest, size: large.size }] });
+  await confirmAttach(erin, { digest: large.digest, channel, seq: largePost.seq });
+  let taken = 0;
+  const gotLarge = await fetchArtifactTo(bob, large.digest, channel, () => (piece) => { taken += piece.length; });
+  check("a file of more than 256 MiB goes through the default store, and a reader gets it back with its digest verified",
+    large.size === largeSize && gotLarge.size === largeSize && taken === largeSize, { size: large.size, taken });
 
   // ---- S10: a sequence-addressed direct get yields nothing on artifact-data ----
   const dataNc = await dial(servers, (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_DATA_CREDS_KIND)))!);

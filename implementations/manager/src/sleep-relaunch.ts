@@ -559,6 +559,7 @@ async function prepareWakeStart(
     const built = await resolveWakeLaunchSpec(deps, record, wakeEntry);
     if (!built.ok) return wakeDidNotStart(wakeEntry.name, hideWakeFile(built.error, record.sleep.sessionFile), record.sleep.sessionId);
     spec = built.spec;
+    deps.m["seatCustody"].assertPlacementAllowed();
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname(), ...built.consentEnv };
     const principal = principalKey(seatOwnerOf(record), seatActorOf(record)).key;
     const joinedAfter = deps.m["ep"].getRoster()

@@ -1451,7 +1451,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 72. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 73. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1521,6 +1521,11 @@ file permission of a helper whose persona takes its starter's (§13.23). From a 
 run asks for, and it only narrows what the run's admission covers. It grants nothing by itself.
 Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
 it. `false` starts the agent without a file permission, also when its persona lists one.
+Revision 73 changes the `vitals` output to report the computer's aggregate CPU utilisation as a
+percentage from 0 to 100 and the measurement interval in milliseconds. Each reading MUST either
+be present or have a corresponding reason in `unavailable`, never both. A reply with all readings
+present MUST omit `unavailable`. Windows MUST omit its load averages and report
+`loadAverage: "unsupported"`. The command's input and grant are unchanged.
 
 Revision 68 adds `sleep` and `wake`. Both are targeted ephemeral commands with capability
 `manager.lifecycle` in `owner` and `any` modes. They use the same authorization as `despawn`.
@@ -9704,7 +9709,7 @@ caller check in this section still applies.
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
 
-**Put.** `put-begin` stages an upload in the server's memory and refuses before any byte past the
+**Put.** `put-begin` stages an upload at the server and refuses before any byte past the
 per-artifact limit or the per-lifecycle staging bounds (`resource-exhausted`, `not-executed`), and when
 the broker's payload limit cannot carry the artifact's largest stored chunk (the smaller of its size
 and 64 KiB, plus 1 KiB of headers in the reference); `put-commit` checks that limit again before its
@@ -9728,6 +9733,18 @@ or the retry of a commit that stopped part way, never changes bytes already stor
 visible to anyone until attached. A client MUST size each `put-chunk` inside the attempt that sends
 it, from that attempt's own serialized request and the connection's current limit, and MUST refuse
 before publishing when one raw byte cannot fit.
+
+A server MAY write the chunks of an upload to the store as they arrive, instead of holding the upload in
+memory until `put-commit`. It keeps them apart from the chunks of every other upload, and no command reads
+them before the commit. `put-commit` checks the whole upload against the declared digest as above, then
+writes, in this order, the reservation row, the meta record, which names the upload, and the caller's
+possession row. A meta record the digest already has stays as it is. The server removes the chunks of an
+ended upload that no meta record names, and MAY keep them until it removes the digest's bytes. The
+per-lifecycle bound on staged bytes does not count such an upload; the bound on the number of staged
+uploads does. The server MAY refuse a `put-chunk` while too many bytes of the same upload wait for the
+store (`failed-precondition`, `not-executed`), but never one sent after the answers to all chunks before
+it. That refusal ends the upload. A chunk the store does not take ends it too (`unavailable`), with
+`outcome: unknown` once the first write of that chunk was sent.
 
 **Attach.** A publisher posts an `artifact` part on a channel, learns the chat sequence the broker
 acknowledged for that post, and calls `confirm-attach` with it. The server reads that one chat entry
@@ -9864,6 +9881,10 @@ direct store:
   current epoch. `confirm-attach` consumes the caller's reservation only when it is the one written
   with the possession that authorized it. A lapsed reservation is deleted only if it has not changed
   since it was read.
+
+**Host-set artifact serving deadline.** `epdeadline.artifacts` is a closed per-space record in the auth bucket. First registration creates it with explicit `none`; stock never deletes or purges it. An unmarked legacy registration with no deadline record is unbounded; a marked registration refuses a missing, deleted or unreadable record. A policy-changing issuance requires an explicit deadline or `none` and releases only after the existing instance-gate CAS and a CAS on the observed deadline revision. An ordinary mint rechecks that revision after its instance-gate CAS; it cannot change the deadline. The native `exp` cannot exceed the active deadline. The marker on a bounded instance carries no deadline; it makes a closed-schema old Manager refuse. Before setting an end in a space, every host MUST ensure that every process that registers its artifact service runs a version that understands the deadline compatibility marker. A trusted host that uses a hard UTC cutoff must qualify the participating clocks and subtract its safety margin. Both GET and PUT authorizations issued on a bounded generation end by that generation's native expiry. Renewing does not re-sign previously issued links; an HTTP request already accepted at the store can finish.
+
+Every credential with `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>` can read `epdeadline.artifacts`: NATS selects the key in the request body, so the existing read is stream-scoped. The row contains no secret. The host holding the space data-account signing key mints the policy-changing `artifacts` endpoint-serve executor with the exact write `$KV.cotal_auth_<space>.epdeadline.artifacts`; the ordinary registration and renewal executors cannot publish to it. Only the policy-changing executor can set the initial `none`, request a later deadline, or clear one with explicit `none`. The broker enforces the subject, not the value: the deadline limits ordinary issuers and bounded serving generations, not the host signer or a compromised policy-changing executor. Such a writer can delete or purge the row and stop issuance. Auth buckets have no bucket-wide age or message cap that evicts the latest value, but do allow per-message TTL and expire deletion markers after one hour. A live instance that observed the row and a persisted marked gate refuse its later absence. These checks do not protect a restarted instance without that evidence: after the marker expires, it can read absence as no end. That residual requires the space host's write authority.
 
 **Store ownership.** A space's artifact index belongs to one store. The direct path's generation
 marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
@@ -13103,9 +13124,11 @@ single-function profiles, each granting only the verbs its function needs and no
   bucket, provided that read began after each of them arrived. Before it asks for that inventory,
   the manager MUST fence the lifecycle: it narrows the lifecycle's read-ACL row to an empty
   `allowSubscribe` with a compare-and-set update of the existing row, keeping its ceiling and never
-  creating a row, under a deprovisioner credential pinned to that lifecycle. In a policy-enabled
-  space (§15) the same update also sets the explicit marker `retiring: true` on the row, and the
-  marker, not the empty `allowSubscribe`, is the fence: a row without it is not fenced (§7.1).
+  creating a row, under a deprovisioner credential pinned to that lifecycle. The same update also
+  sets the explicit marker `retiring: true` on the row, also when `allowSubscribe` is already empty.
+  A write that gives a running lifecycle a channel back MUST refuse a row that carries the marker.
+  In a policy-enabled space (§15) the marker, not the empty `allowSubscribe`, is the fence: a row
+  without it is not fenced (§7.1).
   The daemon MUST read the lifecycle's exact ACL row immediately before a `durableJoin` writes the row that creates or reopens
   its membership, and again after that write. It MUST refuse the join when the channel is not within
   that row, and after the write it MUST first remove the row by its exact key. In a policy-enabled
@@ -13335,6 +13358,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-28 | **A retiring lifecycle's read row carries `retiring: true` in every space (Appendix B), additive.** The fence sets the marker with its own update, also on a row that is already empty. A write that gives a channel back refuses a marked row. Readers in a space without access rules decide as before. |
 | 2026-12-28 | **A credential for a service that gives files to agents (§9, §13.23, Appendix B), additive, draft name.** The profile `file-sharer` holds the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and no other. Its access ends when the read-ACL row of its lifecycle is removed, and that lifecycle is never opened again. No capability token gives it, no existing credential changes, and no command, schema or service revision changes. |
 | 2026-12-28 | **A run starts helpers only while its starter may start agents (§14.8), a narrowing.** On a user-auth mesh the issuing host refuses to enroll a further helper of a run once the starter's current row holds none of `spawn`, `run` and `admin`. The run's step fails with that refusal. The host does not end a helper enrolled before that; a run that fails on the refusal ends its own as §14.8 says. Before, only the rights handed to the helper were compared with that row. |
 | 2026-12-27 | **MCP servers from Cloud are on from the start for one's own agents (§13.22).** An agent that a Manager registered for one owner launches for that owner accepts `mcp-change` without `cotal host mcp allow`. `cotal host mcp deny` stays the way to switch it off. Where another person's account is signed in on the same computer account it is off, also after `allow` and also for an agent that already runs. No schema or digest changes. |
@@ -13345,6 +13369,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-12-27 | **A Manager-started agent can list channel display labels (§13.24), additive.** The same issued-spawn chain that authorizes edits authorizes `label-list` and `label-list-many`. A batch omits names outside any link's channel read grant and refuses the whole call if the chain fails or a link lacks `tags`. No subject, schema, digest or service revision changes. |
 | 2026-12-27 | **The owner reads and changes the skills of their own agents through a Manager (§13.22), additive.** Manager revision 69 adds `skill-packages`, `add-skill-package`, `agent-skills` and `change-agent-skills`, minted only from an explicit `agent-skills` scope on an interactive row's `manager-caller` view. A row that holds nothing else reaches nothing else. |
 | 2026-12-25 | **A managed agent can sleep and wake (§9, §13.21, Appendix B), additive.** Manager revision 68 adds `sleep` and `wake` with the same authority as `despawn`. Sleep keeps the lifecycle so its owner can start it again. Despawn ends it for good. A forced sleep fails the interrupted turn without replaying it or undoing its effects. The `ps` and `inspect` rows carry `stopped` when the Manager keeps the agent after a forced sleep or unexpected exit. Retained-agent validation can opt in to a checked root-expiry read. |
+| 2026-12-24 | **An upload's chunks may go to the store as they arrive (§13.23), additive.** `put-begin` stages an upload at the server, and no longer says in its memory. A server may write the chunks of an upload before `put-commit`, which then writes the reservation row, the meta record and the possession row. The per-lifecycle bound on staged bytes does not count such an upload. While too many bytes of an upload wait for the store, a server may refuse a chunk whose sender did not wait for the answers to the chunks before it. No command, subject, schema or digest changes. |
 | 2026-12-23 | **A file for one agent (§5, §13.23), additive, draft names.** The `artifacts` cluster advances to revision 5. `share` gives a file the caller possesses to one agent's exact lifecycle, under a `ref` the caller makes; `fetch-begin` and `fetch-chunk` take that `ref` in place of `channel`, for the recipient's lifecycle and the sharing one only; `unshare` ends the share, for either of the two. The same request again answers the same share. A share lapses after 14 days and outlives the lifecycle that made it. The `artifact` part gains the optional `ref`. The capability token `artifacts` covers both commands and `artifacts-read` neither; a credential minted before needs a new mint to use them. |
 | 2026-12-23 | **A capability that only opens files (§13.23), additive, draft name.** The token `artifacts-read` adds the request rows of `fetch-begin` and `fetch-chunk` and no other row of the `artifacts` endpoint. An `artifacts` holder may hand it on (§13.15). The token `artifacts`, the commands and the server's check of each fetch are unchanged. |
 | 2026-12-23 | **An artifact as large as the store takes (§13.23), additive.** The `artifacts` cluster advances to revision 4, which bounds `size` and `offset` only as integers of at most 2^53 - 1. On a store that takes bytes directly, the per-artifact limit is the store's own, and the per-lifecycle bound on staged bytes does not apply. A server that holds an upload itself keeps both of its limits. |

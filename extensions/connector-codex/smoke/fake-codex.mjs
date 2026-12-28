@@ -449,7 +449,7 @@ async function runTurn(text) {
           method: "turn/completed",
           params: {
             threadId: THREAD,
-            turn: { id: turnId, status: "failed", error: { message: "fake rate limit", codexErrorInfo: "rateLimitExceeded", willRetry: false } },
+            turn: { id: turnId, status: "failed", error: { message: '429 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443"}', codexErrorInfo: "rateLimitExceeded", willRetry: false } },
           },
         }) +
         "\n",

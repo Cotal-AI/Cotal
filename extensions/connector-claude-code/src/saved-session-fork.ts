@@ -51,7 +51,9 @@ export function captureClaudeSavedSessionFork(opts: LaunchOpts): string | { fd: 
   if (opts.validateOnly) return undefined;
   if (resumeSource.snapshotFile !== undefined) return approvedLiveFile(resumeSource.snapshotFile, resumeSource.revision, cwd);
   if (resumeSource.snapshot !== undefined) {
-    const text = realpathSync(cwd) === cwd ? approvedLiveSnapshot(resumeSource.snapshot, resumeSource.revision, cwd, resume) : undefined;
+    let text: string | undefined;
+    try { if (realpathSync(cwd) === cwd) text = approvedLiveSnapshot(resumeSource.snapshot, resumeSource.revision, cwd, resume); }
+    catch { /* use the same refusal for an unavailable working directory */ }
     if (text === undefined) throw new Error("The approved live Claude session does not match this launch; open the source session again.");
     return text;
   }

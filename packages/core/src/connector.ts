@@ -676,6 +676,9 @@ export interface Connector extends Extension {
    *  in the way. It is no permission, and {@link launchUnavailable} still decides. */
   launchObstacle?(): LaunchObstacle | undefined;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
+  /** Optional nonblocking builder for a Manager. It receives the same trusted input and honors
+   *  `validateOnly`; direct launchers still use {@link buildLaunch}. */
+  buildManagedLaunch?(opts: LaunchOpts): LaunchSpec | Promise<LaunchSpec>;
   /** Check a dependency on the execution host before a real launch builds, reserves or accepts anything. It leaves nothing behind, and a
    *  refusal is an {@link EpEnvelopeError} that says `not-executed`. Never used for previews. */
   preflightLaunch?(opts: LaunchOpts, cwd: string): Promise<void>;
