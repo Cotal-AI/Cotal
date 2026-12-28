@@ -81,6 +81,14 @@ export const scenes = [
   // Using it
   { name: "connected", native: working, expect: waitForText("This computer is") },
   { name: "connected-two-hosts", native: { ...working, spaces: [...catalog, listed("lab", "The lab with a name that is a good deal longer than a row is wide", "team", SELF)], status: { ...working.status, account: { ...account([connected]), accounts: [account([connected]), account([{ space: "lab", desired: true, observed: "unreachable" }], { idpUrl: SELF, label: "ada" })] }, managers: [host("acme"), starting("lab", { connection: { state: "unreachable" } })] } }, expect: waitForText("Can't reach one of your spaces") },
+  { name: "space-hidden", native: working, act: press("button", "Hide: Launch week"), expect: async page => {
+    await waitForText("1 hidden space")(page);
+    if (await page.getByRole("switch", { name: "Use Launch week on this computer" }).count()) throw new Error("the hidden space is still on the list");
+  } },
+  { name: "spaces-hidden-shown", native: working, act: steps(press("button", "Hide: Launch week"), press("button", "Hide: Ada's space"), press("button", "Show hidden spaces")), expect: async page => {
+    await waitForText("2 hidden spaces")(page);
+    if (await page.getByRole("button", { name: /^Show again: / }).count() !== 2) throw new Error("both hidden spaces can be put back");
+  } },
   { name: "no-agent-app", native: { ...working, apps: none, status: { state: "ready", account: account([connected]), managers: [host("acme", [])], agents: [] } }, expect: waitForText("Install an") },
   { name: "no-space-yet", native: { ...working, status: { account: account(), managers: [], agents: [] } } },
   { name: "no-spaces-at-all", native: { ...working, spaces: [], status: { account: account(), managers: [], agents: [] } } },
