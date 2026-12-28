@@ -629,7 +629,8 @@ export class SeatStart {
     // starter of a workflow's helper is the run's.
     const filesByDefault = def !== undefined && !opts.resolved && takesStarterFiles(def) && opts.files !== false;
     try {
-      if (opts.files === false) capabilities = capabilities?.filter((c) => !mayFetchArtifacts([c]));
+      // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
+      if (opts.files === false) capabilities = (capabilities ?? []).filter((c) => !mayFetchArtifacts([c]));
       else if (filesByDefault) {
         const files = run === undefined ? await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode, authenticatedCaller)
           : [await this.launch.runFileCapability(run.admission, bound, channelMode, opts.callerCapabilities)].filter((token) => token !== undefined);
