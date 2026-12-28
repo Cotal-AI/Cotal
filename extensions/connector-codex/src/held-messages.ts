@@ -14,7 +14,7 @@ type Turns = { data?: { items?: { type?: string; content?: { type?: string; text
 /** The receive keys of those `items` that a turn of the thread holds. Reads the newest turns first, and goes on until
  *  each one is found or the thread ends. Throws when Codex does not answer with its turns. */
 export async function heldByThread(driver: Pick<AppServerDriver, "thread" | "nativeRequest">, items: readonly InboxItem[]): Promise<Set<string>> {
-  const held = new Set<string>();
+  const held = new Set<string>(), read = new Set<string>();
   let cursor: string | null | undefined;
   do {
     let page: Turns;
@@ -31,8 +31,9 @@ export async function heldByThread(driver: Pick<AppServerDriver, "thread" | "nat
     const said = page.data.flatMap((turn) => turn.items ?? []).filter((item) => item.type === "userMessage")
       .map((item) => (item.content ?? []).map((part) => part.text ?? "").join("\n"));
     for (const key of heldAmong(items, said)) held.add(key);
-    if (page.nextCursor && page.nextCursor === cursor) throw new Error("Codex listed the same turns again");
     cursor = page.nextCursor;
+    if (cursor && read.has(cursor)) throw new Error("Codex listed the same turns again");
+    if (cursor) read.add(cursor);
   } while (cursor && held.size < items.length);
   return held;
 }

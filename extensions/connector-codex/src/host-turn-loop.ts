@@ -1,4 +1,4 @@
-import { fmtChannel, fmtFrom, formatInjection, formatUnheld, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
+import { fmtChannel, fmtFrom, formatInjection, formatUnheld, takeShowable, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 import { heldByThread } from "./held-messages.js";
 import type { hostPresence } from "./host-presence.js";
 import type { CodexHandoffState, CodexSupervisorSurface } from "./host-surface.js";
@@ -36,8 +36,8 @@ export class CodexTurnLoop {
   private lastTurnWasCommand = false;
   private commandInFlight = false;
   private readonly failedTurns: Map<string, number>;
-  /** The waiting messages Codex was given in a turn that did not complete. The thread may hold them, so none is sent
-   *  again before {@link lookUpHeld} has looked. */
+  /** The messages Codex was given in a turn that did not complete. The thread may hold them, so none is sent again
+   *  before {@link lookUpHeld} has looked, also when it left the inbox meanwhile and the broker delivers it again. */
   private readonly given: Set<string>;
 
   constructor(deps: TurnLoopDeps) {
@@ -57,18 +57,10 @@ export class CodexTurnLoop {
 
   private paused = (item: InboxItem): boolean => (this.failedTurns.get(item.recvKey) ?? 0) >= MAX_BATCH_TURNS;
 
-  private pruneFailedTurns(): void {
-    const pending = new Set(this.agent.inboxKeys());
-    for (const key of this.failedTurns.keys()) if (!pending.has(key)) this.failedTurns.delete(key);
-    for (const key of this.given) if (!pending.has(key)) this.given.delete(key);
-  }
-
-  /** Those of `items` that the thread holds already. One it does not hold is an ordinary message again. */
-  private async lookUpHeld(items: readonly InboxItem[]): Promise<ReadonlySet<string>> {
-    const owed = items.filter((item) => item.id && this.given.has(item.recvKey));
-    if (!owed.length) return new Set();
-    const held = await heldByThread(this.surface.driver, owed);
-    for (const { recvKey } of owed) if (!held.has(recvKey)) this.given.delete(recvKey);
+  /** Those of `asked` that the thread holds already. One it does not hold is an ordinary message again. */
+  private async lookUpHeld(asked: readonly InboxItem[]): Promise<ReadonlySet<string>> {
+    const held = await heldByThread(this.surface.driver, asked);
+    for (const { recvKey } of asked) if (!held.has(recvKey)) this.given.delete(recvKey);
     return held;
   }
 
@@ -150,7 +142,6 @@ export class CodexTurnLoop {
     try {
       await driver.prepareTurn?.();
       if (this.surface.isStopping() || this.swapDraining || driver.busy || this.awaitingTurnEnd) return;
-      this.pruneFailedTurns();
       const parts: string[] = [];
       let ids: string[] = [];
       let hasEmptyId = false;
@@ -159,9 +150,12 @@ export class CodexTurnLoop {
       if (override) {
         parts.push(override);
       } else {
-        const items = await this.agent.takeChosen("automatic", (preview) => preview.filter((item) => !this.paused(item)));
-        const held = await this.lookUpHeld(items);
-        if (this.surface.isStopping() || this.swapDraining || driver.busy || this.awaitingTurnEnd) return;
+        const closed = (): boolean => this.surface.isStopping() || this.swapDraining || driver.busy || this.awaitingTurnEnd;
+        const shown = await takeShowable(this.agent, {
+          wanted: (item) => !this.paused(item), given: (item) => this.given.has(item.recvKey), read: (asked) => this.lookUpHeld(asked), closed,
+        });
+        if (!shown || closed()) return;
+        const { items, held } = shown;
         if (items.length === 0 && !turnPeek) {
           await this.reportPaused();
           if (this.agent.queuedCommands > 0) setImmediate(() => void this.drive());
