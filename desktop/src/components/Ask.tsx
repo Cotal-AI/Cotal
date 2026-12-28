@@ -13,7 +13,7 @@ export function Ask({ lead, items, parts, choices, confirm, cancel = "Cancel", h
   const ref = useRef<HTMLDivElement>(null), text = useId(), said: readonly { text: ReactNode; items?: readonly string[] }[] = parts ?? [{ text: children, items }];
   // An answer that is taken off the list while the question is open leaves none chosen, and never another one than the person saw.
   const [picked, setPicked] = useState(choices?.[0]?.value), chosen = choices?.find(({ value }) => value === picked)?.value ?? "";
-  // Before the row looks for a button to give the focus to, so a key that is still held down reaches none.
+  // Give the question's text focus before the row can restore it to the title.
   useLayoutEffect(() => { ref.current?.focus(); ref.current?.scrollIntoView({ block: "nearest" }); }, []);
   return (
     <div ref={ref} role="group" tabIndex={-1} aria-labelledby={text} onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onCancel(); } }}
