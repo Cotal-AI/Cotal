@@ -1081,8 +1081,8 @@ try {
     free.ctx.feed({ type: "session.execution.failed", durable: { aggregateID: SID2, seq: ++pinSeq }, data: { sessionID: SID2, error: { type: "provider.free-limit", message: FREE_SENTENCE, status: 429 } } });
     const freeCondition = await awaitCondition("Free2");
     const { since: freeSince, ...freeRead } = freeCondition ?? { since: undefined };
-    check("condition:a turn that hit OpenCode's free limit reads as `failed` with its own kind and sentence",
-      JSON.stringify(freeRead) === JSON.stringify({ code: "failed", source: "provider.free-limit", message: FREE_SENTENCE }) && typeof freeSince === "number",
+    check("condition:a turn that hit OpenCode's free limit reads as `failed` with its own kind and the fixed sentence",
+      JSON.stringify(freeRead) === JSON.stringify({ code: "failed", source: "provider.free-limit", message: "The turn failed (429)." }) && typeof freeSince === "number",
       { condition: freeCondition ?? null });
     await dispose2?.();
     dispose2 = undefined;
@@ -1103,7 +1103,7 @@ try {
     await dispose2?.();
     dispose2 = undefined;
 
-    // CELL D2: the pin leaves the list after the seat joined. OpenCode fails the turn, the owner reads why, and
+    // CELL D2: the pin leaves the list after the seat joined. OpenCode fails the turn, peers read the cause, and
     // nothing runs on another model.
     const gone = await launchSeat("Gone2", { model: "prov/m" });
     dispose2 = gone.dispose;
@@ -1111,8 +1111,8 @@ try {
     await dmTurn(gone, "a DM after the pin left the list");
     const goneCondition = await awaitCondition("Gone2");
     const { since: goneSince, ...goneRead } = goneCondition ?? { since: undefined };
-    check("D2: a pinned seat whose model left the list reads `model` from provider.no-route with OpenCode's own sentence",
-      JSON.stringify(goneRead) === JSON.stringify({ code: "model", source: "provider.no-route", message: "Model unavailable: prov/m" }) && typeof goneSince === "number",
+    check("D2: a pinned seat whose model left the list reads `model` from provider.no-route with the fixed sentence",
+      JSON.stringify(goneRead) === JSON.stringify({ code: "model", source: "provider.no-route", message: "The model was not found." }) && typeof goneSince === "number",
       { condition: goneCondition ?? null, ran });
     check("D2: no turn of that seat ran on another model", !ran.includes(FALLBACK_MODEL), { ran });
     await dispose2?.();

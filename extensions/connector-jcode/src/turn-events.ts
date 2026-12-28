@@ -88,7 +88,7 @@ export function watchTurnEvents(
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
     const condition = jcodeTurnCondition(error);
-    if (condition) relayTurnCondition(condition);
+    if (condition) relayTurnCondition(condition, error.message);
   });
   connected.on("turn_done", (event: ApiEvent) => {
     if ("session_id" in event && event.session_id === hostState.sessionId && !replaced()) {
