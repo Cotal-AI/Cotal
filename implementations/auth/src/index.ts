@@ -149,6 +149,7 @@ export {
   findActorUnified,
   grantActor,
   grantManagedActor,
+  narrowManagedActor,
   narrowAttestedManagedChild,
   restoreAttestedManagedChannels,
   StoredGrantChanged,

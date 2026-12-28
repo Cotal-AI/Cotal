@@ -1,4 +1,4 @@
-import { EpEnvelopeError, patternInAllow } from "@cotal-ai/core";
+import { capabilityWithin, EpEnvelopeError, eventChannelPrincipal, patternInAllow } from "@cotal-ai/core";
 import type { ActorRow } from "./ledger.js";
 
 /** Only these grant fields can change. Omission retains a field; null removes the role. */
@@ -40,15 +40,36 @@ export function restrictAttestedGrant(row: ActorRow, restriction: AttestedGrantR
   return next;
 }
 
-export function attestedGrantWithin(current: Grant, proposed: Grant): boolean {
-  return proposed.scope.every(scope => current.scope.includes(scope)) &&
-    proposed.allowSubscribe.every(channel => attestedChannelWithin(current.allowSubscribe, channel)) &&
-    proposed.allowPublish.every(channel => attestedChannelWithin(current.allowPublish, channel)) &&
+export function grantWithin(current: Grant, proposed: Grant, pluginChannelsEnabled = true): boolean {
+  return proposed.scope.every(scope => capabilityWithin(current.scope, scope)) && grantFieldsWithin(current, proposed, pluginChannelsEnabled);
+}
+
+/** A stored scope word can lower to distinct broker rows even when admission treats it as implied. */
+export function grantCutWithin(current: Grant, proposed: Grant & Pick<ActorRow, "owner">, pluginChannelsEnabled = true): boolean {
+  return proposed.scope.every(scope => current.scope.includes(scope) || (scope === "artifacts-read" && current.scope.includes("artifacts"))) &&
+    grantFieldsWithin(current, proposed, pluginChannelsEnabled) && keepsForeignEventReads(current, proposed);
+}
+
+function grantFieldsWithin(current: Grant, proposed: Grant, pluginChannelsEnabled: boolean): boolean {
+  return proposed.allowSubscribe.every(channel => attestedChannelWithin(current.allowSubscribe, channel, pluginChannelsEnabled)) &&
+    proposed.allowPublish.every(channel => attestedChannelWithin(current.allowPublish, channel, pluginChannelsEnabled)) &&
     (proposed.role === undefined || proposed.role === current.role) &&
     (current.eventPayloads !== false || proposed.eventPayloads === false);
 }
 
+export function attestedGrantWithin(current: Grant, proposed: Grant & Pick<ActorRow, "owner">, pluginChannelsEnabled = true): boolean {
+  return grantWithin(current, proposed, pluginChannelsEnabled) && keepsForeignEventReads(current, proposed);
+}
+
+function keepsForeignEventReads(current: Grant, proposed: Grant & Pick<ActorRow, "owner">): boolean {
+  return proposed.allowSubscribe.every(channel => {
+    const event = eventChannelPrincipal(channel);
+    // Only a literal foreign event channel grants access to its structured payloads.
+    return !event || event.owner === proposed.owner || current.allowSubscribe.includes(channel);
+  });
+}
+
 /** An unchanged legacy channel remains valid even when it cannot be classified on split rails. */
-export function attestedChannelWithin(current: readonly string[], channel: string): boolean {
-  return current.includes(channel) || patternInAllow(current, channel, true);
+function attestedChannelWithin(current: readonly string[], channel: string, pluginChannelsEnabled: boolean): boolean {
+  return current.includes(channel) || patternInAllow(current, channel, pluginChannelsEnabled);
 }
