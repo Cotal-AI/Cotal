@@ -1,7 +1,7 @@
 import { copyPersonaEndpoints, describeCleanupFailures, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CleanupFailure, CotalEndpoint, RemoteRetainedAgentRefusalReason, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, identityVerdict, readRecord, recordPath, socketPath } from "@cotal-ai/seat";
-import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS, shippedPersonaReplaced } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
@@ -625,7 +625,9 @@ export class Preservation {
         if ((lstatSync(path).mode & 0o077) !== 0) return `retained identity file is not private (expected 0600): ${path}`;
     }
     try {
-      if (this.fileDigest(entry.launch.source.configPath) !== entry.launch.source.configSha256)
+      // An update replaces an untouched shipped persona. The agent keeps what its launch and its grant record, so that is no change to it.
+      const started = entry.launch.source.configSha256, now = this.fileDigest(entry.launch.source.configPath);
+      if (now !== started && !shippedPersonaReplaced(started, now))
         return `launch config changed since it became effective: ${entry.launch.source.configPath}`;
       if (entry.identity.mode === "static" && this.fileDigest(entry.identity.credential.path) !== entry.identity.credential.sha256)
         return `retained credential changed after the cut: ${entry.identity.credential.path}`;

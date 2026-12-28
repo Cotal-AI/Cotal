@@ -1060,6 +1060,7 @@ export class SeatStart {
         // between activation and provisioning still drives the exact-op static terminal (the
         // finally's deprovision tolerates absent files; the broker teardown is idempotent).
         provisioned = { id: identity.id, name, lifecycleUid, ...(custody ? { runtime: custody } : {}) };
+        hooks?.onRegistered?.();
         // Pre-create the agent's bind-only chat (+ DM + role TASK) durables and mint its scoped creds
         // — the shared onboarding step (provisionAgent). It runs on a short-lived PROVISIONER connection
         // (NOT the supervisor's long-lived endpoint), so the DM/DLV consumer-create surface exists only

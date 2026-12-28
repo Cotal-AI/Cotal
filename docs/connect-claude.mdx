@@ -242,7 +242,7 @@ Use `--file <persona-file>` for a persona on the execution host.
 See [Launch agents](launch-agents.mdx) for persona lookup, manager selection, launch options, and runtime choices.
 
 Ask the agent to call `cotal_orientation` to see its identity, channels, peers, capabilities, and unread counts.
-The session-start hook hands the agent that orientation at startup, resume, fork, clear and compaction (or with the next prompt when the seat was not bound yet), and the server's instructions are the shared [agent briefing](agent-briefing.mdx).
+The session-start hook hands the agent that orientation at startup, resume, fork, clear and compaction (or with the next prompt when the seat was not bound yet), and the server's instructions are the first part of the shared [agent briefing](agent-briefing.mdx).
 On an authenticated mesh, team tools require `capabilities: [spawn]` in its persona.
 Workflow tools separately require `run`. Use `capabilities: [spawn, run]` for both.
 Fresh setup defaults include both capabilities.
@@ -488,6 +488,10 @@ cotal spawn --harness claude --resume <session-id> --detach --on <instance>
 The transcript carry and transfer authorization use the space and broker already selected for the launch.
 They do not select another mesh or repeat the registry liveness scan.
 
+For a managed launch without `--on`, Cotal uses the saved conversation directly when it can confirm
+that the selected manager runs on this computer. If it can't confirm that, pass `--on` to choose
+where to carry the conversation.
+
 Before carrying a session:
 
 - Install Claude Code 2.1.234 or later on the manager host.
@@ -564,6 +568,7 @@ After the owner revokes access, an existing connection can keep it for up to 60 
 
 In a supported Code host, the installed native hooks module binds the conversation's own session first, and follows a pending decision to tell the conversation to finish connecting.
 It can deliver complete short messages at idle or supported busy boundaries. Larger messages retain a preview and the inbox path.
+An unread preview leaves later short messages eligible for automatic delivery. Ask the same conversation to read its inbox for any messages that remain pending.
 If the module is unavailable or blocked, use `cotal_wait`; an attached reader does not prove the host can start a turn.
 
 Apps that run Claude Code for you, such as T3 Code and Orca, stop an idle session's process unless it has a background task running. That disconnects Cotal, ends the watch on a request you have yet to approve, and leaves nothing to wake. When each app does so depends on the app and its settings.
