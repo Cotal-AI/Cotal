@@ -118,9 +118,9 @@ function inAcceptedRepository(folder: string, accepted: (path: string) => boolea
   } catch { return false; }
 }
 
-/** Whether one settings file forbids something, has Claude Code ask first, runs a hook or sets the sandbox. Most hooks can stop a tool or a
- *  turn, so any of them counts. A file that cannot be read may do any of these. */
-function restricts(file: string): boolean {
+/** Whether one settings file forbids something, has Claude Code ask first, has a hook that decides about tools or sets the sandbox. For Full
+ *  access any hook counts, since most of them can stop a tool or a turn. A file that cannot be read may do any of these. */
+function restricts(file: string, anyHook: boolean): boolean {
   try {
     if (statSync(file).size > MAX_CONFIG_BYTES) return true;
     const settings = record(JSON.parse(readFileSync(file, "utf8"))), rules = record(settings?.permissions), hooks = record(settings?.hooks);
@@ -128,7 +128,7 @@ function restricts(file: string): boolean {
     // Its other values count beside `enabled: false` too: the person's or the organization's settings can turn the sandbox on.
     const sandbox = settings.sandbox === undefined ? {} : record(settings.sandbox);
     if (!sandbox || Object.entries(sandbox).some(([key, value]) => key !== "enabled" || value !== false)) return true;
-    return rules?.disableBypassPermissionsMode !== undefined || [rules?.deny, rules?.ask, ...Object.values(hooks ?? {})].some((list) => list !== undefined && !(Array.isArray(list) && list.length === 0));
+    return rules?.disableBypassPermissionsMode !== undefined || [rules?.deny, rules?.ask, ...(anyHook ? Object.values(hooks ?? {}) : [hooks?.PreToolUse, hooks?.PermissionRequest])].some((list) => list !== undefined && !(Array.isArray(list) && list.length === 0));
   } catch (error) { return !["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException).code)); }
 }
 
@@ -140,12 +140,12 @@ function onDisk(path: string): string {
 /** Whether the folder brings limits of its own for what an agent may do, there or higher up in its checkout. A seat that starts without
  *  the folder's settings leaves them out. The person's own settings file is never among them, because every seat has that one. A
  *  `settings.local.json` beside it is no such file: Claude Code reads it only for that folder. */
-export function folderRestricts(cwd: string, env: Record<string, string>): boolean {
+export function folderRestricts(cwd: string, env: Record<string, string>, anyHook: boolean): boolean {
   const own = onDisk(join(variable(env, "CLAUDE_CONFIG_DIR") || join(variable(env, process.platform === "win32" ? "USERPROFILE" : "HOME") ?? homedir(), ".claude"), "settings.json"));
   const upward = (dir: string): string[] => dirname(dir) === dir ? [dir] : [dir, ...upward(dirname(dir))];
   const folders = upward(realpathSync.native(cwd)), top = folders.findIndex((dir) => existsSync(join(dir, ".git")));
   return folders.slice(0, Math.max(top, 0) + 1).flatMap((dir) => ["settings.json", "settings.local.json"].map((name) => join(dir, ".claude", name)))
-    .some((file) => onDisk(file) !== own && restricts(file));
+    .some((file) => onDisk(file) !== own && restricts(file, anyHook));
 }
 
 export function folderTrust(cwd: string, env: Record<string, string>): FolderTrust {

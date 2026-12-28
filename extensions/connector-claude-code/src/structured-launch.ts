@@ -159,10 +159,10 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   const { bin } = qualified;
   const folderSettings = takesFolderSettings(opts.cwd, nativeEnv);
   const { permissionMode, permissionFallback } = permission(opts);
-  if (opts.claudeSeatMode === "first-run-structured" && !folderSettings && folderRestricts(opts.cwd, nativeEnv)) {
+  if (opts.claudeSeatMode === "first-run-structured" && !folderSettings && folderRestricts(opts.cwd, nativeEnv, false)) {
     throw new Error("This folder has Claude Code settings that limit what an agent may do. Open this folder in Claude Code and accept it before starting this agent.");
   }
-  if (permissionMode === FULL_ACCESS_MODE && !folderSettings && folderRestricts(opts.cwd, nativeEnv)) {
+  if (permissionMode === FULL_ACCESS_MODE && !folderSettings && folderRestricts(opts.cwd, nativeEnv, true)) {
     throw new Error("This folder has Claude Code settings that limit what an agent may do. Cotal applies them only after you accept the folder in Claude Code, and Full access doesn't start without them. Open the folder once in Claude Code and accept it, or choose another permission mode.");
   }
   const args = [...structuredArgs(), "--permission-mode", permissionMode, "--allowedTools", "mcp__cotal__*", "--disallowedTools", "EnterPlanMode,ExitPlanMode",
