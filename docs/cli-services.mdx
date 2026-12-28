@@ -97,6 +97,8 @@ it before adding the missing flags. If the space lacks a preset file such as the
 space's one service built on that preset, so after `cotal up` the name `delivery` reaches
 `stack-delivery`. The manager has its own [`manager`](cli-maintenance.mdx#manager) commands.
 A foreground start with `--dry-run --json` writes one preview envelope without launching a process.
+A process service start preview with `--idle-exit` exits 0, predicts no new instance, and warns you
+to remove `--idle-exit` and its value. The real start refuses with `USAGE_INVALID`.
 Other commands that take `--json` write one envelope, except `logs --follow --json`, which writes
 one record per line once it selects an instance. Without `--json`, a follow's last line says why
 it ended. If a saved service has no recorded instance, `logs` refuses
