@@ -1,4 +1,4 @@
-import { agentFilePath, capabilityWithin, composeWirePersona, copyPersonaEndpoints, EpEnvelopeError, listPersonaCatalog, loadAgentFile, lowerPersonaEndpoints, parsePersonaEndpoints, parsePrincipalKey, patternInAllow, personaCatalogDescription, personaCatalogReadable, readPluginChannelSpaceState, rejectionText, resolveAuthProvider, resolveReadAcl, saveAgentFile } from "@cotal-ai/core";
+import { agentFilePath, capabilityWithin, composeWirePersona, copyPersonaEndpoints, EpEnvelopeError, listPersonaCatalog, loadAgentFile, lowerPersonaEndpoints, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, patternInAllow, personaCatalogDescription, personaCatalogReadable, readPluginChannelSpaceState, rejectionText, resolveAuthProvider, resolveReadAcl, saveAgentFile } from "@cotal-ai/core";
 import type { AgentDef, ControlReply, EpCaller, EpCapability, PersonaEndpoint } from "@cotal-ai/core";
 import { userAuthStateDir } from "@cotal-ai/workspace";
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -115,6 +115,9 @@ export class PersonaCatalog {
     if (nameErr) return { ok: false, error: nameErr };
     const persona = String(args.persona ?? "").trim();
     if (!persona) return { ok: false, error: "persona required" };
+    let tags: string[] | undefined;
+    try { tags = parsePersonaTags(args.tags); }
+    catch (e) { return { ok: false, code: "bad-request", error: rejectionText(e), outcome: "not-executed" }; }
     const path = agentFilePath(this.config.workspaceRoot, name);
     const strList = (v: unknown): string[] | undefined => {
       if (v === undefined || v === null) return undefined;
@@ -162,6 +165,7 @@ export class PersonaCatalog {
               allowPublish: strList(args.allowPublish),
               capabilities,
               endpoints: copyPersonaEndpoints(endpointArg),
+              tags,
             },
             existing,
           ),
@@ -322,7 +326,7 @@ export class PersonaCatalog {
     return undefined;
   }
 
-  /** Whether this caller may READ a catalog card's details (role/model/description/body). Same
+  /** Whether this caller may READ a catalog card's details (role/model/description/tags/body). Same
    *  ownership rule as redefine: owner == caller, or admin. Ownerless / operator-written files are
    *  admin-only. Names of parseable files still appear on the list so a definer can see a taken
    *  spawn name; details stay off the wire unless this is true. */
@@ -331,7 +335,7 @@ export class PersonaCatalog {
   }
 
   /** Mesh-side catalog list (#402). Every parseable name is returned so a definer can see a taken
-   *  spawn name. Role / model / description / owner ride only when the caller could redefine the
+   *  spawn name. Role / model / description / tags / owner ride only when the caller could redefine the
    *  file (same ownership as `definePersona`); other cards are name-only, so a peer cannot read a
    *  prompt it does not own. Unparseable files are omitted for non-admin (no existence leak of a
    *  broken card). */
@@ -354,6 +358,7 @@ export class PersonaCatalog {
         ...(def.role ? { role: def.role } : {}),
         ...(def.model ? { model: def.model } : {}),
         ...(description ? { description } : {}),
+        ...(def.tags?.length ? { tags: def.tags } : {}),
         ...(def.owner ? { owner: def.owner } : {}),
       });
     }
@@ -387,6 +392,7 @@ export class PersonaCatalog {
         ...(def.model ? { model: def.model } : {}),
         ...(def.variant === undefined ? {} : { variant: def.variant }),
         ...(description ? { description } : {}),
+        ...(def.tags?.length ? { tags: def.tags } : {}),
         ...(def.owner ? { owner: def.owner } : {}),
         ...(def.persona ? { persona: def.persona } : {}),
       },

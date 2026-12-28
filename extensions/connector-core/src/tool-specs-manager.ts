@@ -269,11 +269,12 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             allowPublish: z.array(z.string()).optional().describe("Channels the helper may post to. Each must be one you may post to."),
             capabilities: z.array(z.string()).optional().describe("Capabilities to hand on, such as spawn, run or artifacts. Each must be one you hold."),
             endpoints: z.array(z.object({ endpoint: z.string(), commands: z.array(z.string()).min(1), instanceId: z.string().optional() }).strict()).optional().describe("Endpoint commands to hand on, as { endpoint, commands } entries such as { endpoint: \"com.example.orders\", commands: [\"list\"] }. Each must be one you hold. Add instanceId to hand on a command you hold on one instance of the endpoint."),
+            tags: z.array(z.string()).optional().describe("Up to 32 distinct persona tags, such as code or area:billing. They are the author's own words and grant no access."),
             save: z.boolean().optional().describe("Also save this persona to the catalog under `name`, for a broad persona worth reusing. A name already in the catalog is refused before anything starts."),
           })
           .strict()
           .optional()
-          .describe("Define the helper on this spawn instead of from a catalog file: `prompt` (who it is), with optional `role`, `model`, `variant`, `description`, `subscribe`, `allowSubscribe`, `allowPublish`, `capabilities`, `endpoints` and `save`. Not saved unless `save` is true."),
+          .describe("Define the helper on this spawn instead of from a catalog file: `prompt` (who it is), with optional `role`, `model`, `variant`, `description`, `subscribe`, `allowSubscribe`, `allowPublish`, `capabilities`, `endpoints`, `tags` and `save`. Not saved unless `save` is true."),
         join: z
           .array(z.string())
           .optional()
@@ -601,6 +602,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         allowPublish: z.array(z.string()).optional().describe("Optional post ACL written into the persona file. Wins over allowPublish: in the prompt's frontmatter."),
         capabilities: z.array(z.string()).optional().describe("Optional capabilities written into the persona file, such as spawn, run or artifacts. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass [] to clear it. Capabilities in the prompt's frontmatter are dropped."),
         endpoints: z.array(z.object({ endpoint: z.string(), commands: z.array(z.string()).min(1), instanceId: z.string().optional() }).strict()).optional().describe("Optional endpoint commands written into the persona file, as { endpoint, commands } entries, with instanceId for a command held on one instance. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass [] to clear it. Endpoints in the prompt's frontmatter are dropped."),
+        tags: z.array(z.string()).optional().describe("Up to 32 distinct persona tags, such as code or area:billing. They are the author's own words and grant no access. Explicit tags win over prompt frontmatter. Frontmatter alone sets tags only on a new definition. On a redefine, omit tags to keep the saved list or pass [] to clear it."),
         announce: z
           .string()
           .optional()
@@ -611,7 +613,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       async run(
         agent,
         _config,
-        { name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, announce }: {
+        { name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, tags, announce }: {
           name: string;
           prompt: string;
           instance?: string;
@@ -623,11 +625,14 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           allowPublish?: string[];
           capabilities?: string[];
           endpoints?: PersonaEndpoint[];
+          tags?: string[];
           announce?: string;
         },
       ) {
         try {
-          const reply = await agent.definePersona({ name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, announce });
+          const definition = { name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, announce,
+            ...(tags !== undefined ? { tags } : {}) };
+          const reply = await agent.definePersona(definition);
           const target = `\`name\` set to \`${name}\`${instance === undefined ? "" : ` and \`instance\` set to \`${instance}\``}`;
           if (reply.definitionOutcome === "unknown") {
             const readback = `Read back with \`cotal_personas\` on the same manager before acting. Pass ${target}.`;
@@ -677,7 +682,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       name: "cotal_personas",
       title: "Cotal: list or show personas",
       description:
-        "Read the workspace persona catalog the manager owns (.cotal/agents). Omit `name` to list spawnable persona names (role, model, and a one-line description when you own the file). Pass `name` to show one card you own, including the persona body. Same ownership as cotal_persona: a file you do not own lists as a name only, while unauthorized, unknown, and unparseable shows are all not-found. Use this to see whether a name is taken before cotal_persona, or what a teammate's persona says, without shelling out. Pass `instance` to read one manager's catalog when the owner has several managers.",
+        "Read the workspace persona catalog the manager owns (.cotal/agents). Omit `name` to list spawnable persona names (role, model, a one-line description and the author's tags when you own the file). Pass `name` to show one card you own, including the persona body. Same ownership as cotal_persona: a file you do not own lists as a name only, while unauthorized, unknown, and unparseable shows are all not-found. Use this to see whether a name is taken before cotal_persona, or what a teammate's persona says, without shelling out. Pass `instance` to read one manager's catalog when the owner has several managers.",
       schema: {
         name: z
           .string()
@@ -696,6 +701,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
               role?: string;
               model?: string;
               description?: string;
+              tags?: string[];
               owner?: string;
               persona?: string;
               error?: string;
@@ -710,6 +716,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
               .join("  ");
             const lines = [`Persona \`${row.name ?? name}\`${meta ? `  ${meta}` : ""}`];
             if (row.description) lines.push(row.description);
+            if (row.tags?.length) lines.push(`tags, as its author wrote them: ${row.tags.join(", ")}`);
             if (row.persona) lines.push("", row.persona);
             return ok(lines.join("\n"));
           }
@@ -720,6 +727,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             role?: string;
             model?: string;
             description?: string;
+            tags?: string[];
             owner?: string;
             error?: string;
           }> })?.personas) ?? [];
@@ -728,7 +736,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             if (p.error) return `${p.name}  ⨯ unparseable`;
             const meta = [p.role, p.model && `model=${p.model}`, p.owner && `owner=${p.owner}`].filter(Boolean).join("  ");
             const head = meta ? `${p.name}  ${meta}` : p.name;
-            return p.description ? `${head}\n  ${p.description}` : head;
+            return [head, p.description, p.tags?.length ? `tags, as its author wrote them: ${p.tags.join(", ")}` : undefined].filter(Boolean).join("\n  ");
           });
           return ok(`Personas in the manager catalog (${personas.length}):\n${lines.join("\n")}`);
         } catch (e) {

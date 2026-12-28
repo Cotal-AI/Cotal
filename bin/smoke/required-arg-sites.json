@@ -179,7 +179,7 @@
   "implementations/manager/smoke/manager-scatter.smoke.ts": 1,
   "implementations/manager/smoke/manager-seat-load.smoke.ts": 1,
   "implementations/manager/smoke/manager-selection-refusals.smoke.ts": 3,
-  "implementations/manager/smoke/manager-service-invoke.smoke.ts": 4,
+  "implementations/manager/smoke/manager-service-invoke.smoke.ts": 5,
   "implementations/manager/smoke/manager-service-ops.smoke.ts": 4,
   "implementations/manager/smoke/manager-service.smoke.ts": 3,
   "implementations/manager/smoke/named-read-owner.smoke.ts": 1,

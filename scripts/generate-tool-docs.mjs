@@ -147,14 +147,14 @@ const ANNOTATIONS = {
     effect: "writes a persona file via the manager (becomes spawnable); posts one message ONLY if you pass `announce`",
     availability: "capability-gated like cotal_spawn",
     notes:
-      "Writes content (`prompt`, `model`, role, agent and channel lists) and `capabilities`, which the manager checks against what you hold before it writes; ownership has no slot. A definition that would not load back is refused before anything is written, with `Couldn't define <name>: it would not load: <reason>`. " +
+      "Writes content (`prompt`, `model`, role, agent, channel lists and the author's tags) and `capabilities`, which the manager checks against what you hold before it writes; ownership has no slot. A definition that would not load back is refused before anything is written, with `Couldn't define <name>: it would not load: <reason>`. " +
       "Defining is silent by default. `announce` is the only way it emits, and then only to the channel you name.",
   },
   cotal_personas: {
     effect: "read-only",
     availability: "capability-gated like cotal_spawn",
     notes:
-      "Omit `name` to list spawnable names; pass `name` to show one card you own. Role, model, and description ride only on files you own; show of a name you do not own is not-found.",
+      "Omit `name` to list spawnable names; pass `name` to show one card you own. Role, model, description and the author's tags ride only on files you own; show of a name you do not own is not-found.",
   },
   cotal_endpoints: {
     effect: "none; asks the space's registry which endpoints and commands your recorded grants cover",
