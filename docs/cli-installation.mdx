@@ -660,6 +660,9 @@ On Linux, the service can also move a Manager whose terminal seats are held by s
 After a staged update, it verifies the package selected by the CLI bootstrap, even if npm still lists
 the earlier version. If that check fails, the old Manager keeps answering and the service retries
 after five minutes. A pending start, a seat held in the Manager process or unreadable work delays the move.
+When a move attempt cannot finish, the background service logs the reason. Status shows the reason
+during the retry window while the same Manager can still move. If its stop has not confirmed exit,
+status instead says it is waiting for the old Manager to exit.
 
 An agent start sent to the Manager while it is fenced is refused as not executed, and nothing ran.
 After the old Manager has left and before the new one has registered, a start pinned to its instance
