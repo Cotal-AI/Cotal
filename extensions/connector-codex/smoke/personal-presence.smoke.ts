@@ -31,7 +31,7 @@ const add = (line: string) => appendFileSync(rollout, line);
 
 const env = { COTAL_ID: "coder", COTAL_NAME: "coder", COTAL_SPACE: space, COTAL_SERVERS: servers, COTAL_WORKSPACE_ROOT: home, COTAL_EVENTS: "1" };
 writeFileSync(cli, `console.log(JSON.stringify({ ok: true, env: ${JSON.stringify(env)} }));\n`);
-writeFileSync(rollout, record({ type: "session_meta" }) + started() + ended({ error: { message: "from before the connection", codex_error_info: "unauthorized" } }));
+writeFileSync(rollout, record({ type: "session_meta" }) + started() + ended({ error: { message: "from before the connection", codex_error_info: "unauthorized" } }) + started());
 const host = createCodexPersonalHost({
   cotal: () => [process.execPath, cli], env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH },
   thread: async (id) => ({ id, cwd: project, path: rollout }),
@@ -56,7 +56,9 @@ try {
   await observer.start();
   host.account(undefined, { threadId: THREAD });
   await host.open(THREAD, "coder");
-  await shows("a conversation that just connected is idle, and an earlier failure is not shown", { status: "idle" });
+  await shows("the turn that connects a conversation shows as working, and an earlier failure is not shown", { status: "working" });
+  add(ended());
+  await shows("it is idle when that turn ends", { status: "idle" });
   add(started());
   await shows("a turn shows as working", { status: "working" });
   add(ended());

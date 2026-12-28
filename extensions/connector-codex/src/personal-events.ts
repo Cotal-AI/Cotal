@@ -7,10 +7,11 @@
  */
 import { randomUUID } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
-import { principalKey, type PresenceCondition } from "@cotal-ai/core";
+import { principalKey } from "@cotal-ai/core";
 import {
   AguiEmitter, AguiEmitterHolder, BoundStartSource, EventWal, FileSubjectFrontier, JsonlFileSource, ensureEventWalDir,
-  eventPlaneStopped, presenceFromRuns, resolveEventsStateRoot, type AgentConfig, type CodexPersonalEvents, type MeshAgent,
+  eventPlaneStopped, resolveEventsStateRoot, showConnectedTurns, type AgentConfig, type CodexPersonalEvents, type ConnectedTurnEdge,
+  type MeshAgent,
 } from "@cotal-ai/connector-core";
 import { codexCondition, createCodexMapper, type CodexMapper, type CodexRecord } from "./agui-map.js";
 
@@ -18,13 +19,15 @@ const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 
 export type { CodexPersonalEvents } from "@cotal-ai/connector-core";
 
-/** The condition of the failed turn a rollout record ends, or undefined for any other record. The
- *  rollout names the error's kind in snake case, where the app-server uses camel case. */
-export function rolloutFailure(record: CodexRecord): PresenceCondition | undefined {
-  const error = (record?.payload as { error?: { codex_error_info?: unknown } } | undefined)?.error;
-  if (error === undefined || error === null) return undefined;
+/** The turn a rollout record starts or ends, or undefined for any other record. The rollout names an
+ *  error's kind in snake case, where the app-server uses camel case. */
+function rolloutTurn(record: CodexRecord): ConnectedTurnEdge | undefined {
+  const { type, error } = (record.payload ?? {}) as { type?: string; error?: { codex_error_info?: unknown } | null };
+  if (record.type !== "event_msg" || (type !== "task_started" && type !== "task_complete" && type !== "turn_aborted")) return undefined;
+  const at = Date.parse(record.timestamp ?? "");
+  if (type === "task_started" || !error) return { at, ended: type !== "task_started" };
   const kind = JSON.stringify(error.codex_error_info ?? null).replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-  return codexCondition({ codexErrorInfo: JSON.parse(kind) as unknown });
+  return { at, ended: true, failure: codexCondition({ codexErrorInfo: JSON.parse(kind) as unknown }) };
 }
 
 /** Publish the thread's rollout from `start`, a position taken from the file itself. Codex appends
@@ -32,7 +35,7 @@ export function rolloutFailure(record: CodexRecord): PresenceCondition | undefin
 export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, env: NodeJS.ProcessEnv,
   threadId: string, rollout: string, start: string): CodexPersonalEvents {
   let mapper: CodexMapper | undefined;
-  const presence = presenceFromRuns(agent);
+  const show = showConnectedTurns(agent);
   const events = new AguiEmitterHolder<CodexRecord>(async (path: string) => {
     await agent.whenConnected(20_000);
     const workspaceRoot = resolveEventsStateRoot(env);
@@ -48,9 +51,9 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
     const emitter = await AguiEmitter.start<CodexRecord>({
       endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source,
       map: (record) => {
-        const mapped = map(record);
-        if (mapped) presence(mapped.events, rolloutFailure(record));
-        return mapped;
+        const turn = rolloutTurn(record);
+        if (turn) show(turn);
+        return map(record);
       },
       onUnreadable: (gap) => log(`AG-UI source: skipped an unreadable rollout record at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
     });
