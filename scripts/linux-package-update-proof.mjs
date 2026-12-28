@@ -1,5 +1,5 @@
 // Moves an installed Linux .deb or .rpm, as PROOF_FORMAT names, from N to N+1 through the package's own system worker on a
-// disposable hosted runner (the .rpm inside a Fedora container whose PID 1 is systemd),
+// disposable hosted runner (the .rpm inside a Fedora or an Enterprise Linux container whose PID 1 is systemd),
 // with the desktop's user service and a hosted Manager running and the app closed, and writes one receipt in three
 // parts: who started the install, which versions then run, and whether the seat and its conversation carried across.
 // Each receipt line is appended as it is said, so a run that is cancelled or killed leaves every line said before it.
@@ -105,12 +105,20 @@ async function installedVersion(call) {
   return version(packaged.installed(result)) ?? null;
 }
 
-/** The DNF the rpm worker requires (package-update :259-266): `dnf` resolves to dnf5 and reports a DNF5 version. */
+/** The DNF the rpm worker requires (package-update's rpm_dnf): `dnf` resolves to dnf5 and reports a DNF5 version, or to dnf-3 from
+ *  a package of 4.20 or newer. */
 async function dnfVersion(call) {
   const resolved = await call('readlink', ['-f', '/usr/bin/dnf']);
-  if (resolved.exit !== 0 || basename(resolved.stdout.trim()) !== 'dnf5') return null;
-  const report = await call(resolved.stdout.trim(), ['--version'], 30_000);
-  return report.exit === 0 ? /^dnf5 version (5\.\d+\.\d+\.\d+)$/.exec(report.stdout.split('\n', 1)[0])?.[1] ?? null : null;
+  const binary = resolved.exit === 0 ? resolved.stdout.trim() : '';
+  if (basename(binary) === 'dnf-3') {
+    const { exit, stdout } = await call('rpm', ['-qf', '--queryformat', '%{VERSION}', binary]);
+    const minor = exit === 0 ? /^4\.(\d+)\.\d+$/.exec(stdout.trim())?.[1] : undefined;
+    return Number(minor) >= 20 ? `dnf-3 ${stdout.trim()}` : null;
+  }
+  if (basename(binary) !== 'dnf5') return null;
+  const report = await call(binary, ['--version'], 30_000);
+  const reported = report.exit === 0 ? /^dnf5 version (5\.\d+\.\d+\.\d+)$/.exec(report.stdout.split('\n', 1)[0])?.[1] : undefined;
+  return reported ? `dnf5 ${reported}` : null;
 }
 
 function readReceipt(name) {
@@ -432,8 +440,8 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   if (format === 'rpm') {
     setStage('check dnf');
     const dnf = await dnfVersion(call);
-    say(`dnf: ${dnf ? `dnf5 ${dnf}` : 'not DNF5'}`);
-    assertRehearsal(dnf, 'dnf is not DNF5');
+    say(`dnf: ${dnf ?? 'not supported'}`);
+    assertRehearsal(dnf, 'the updater does not support this dnf');
   }
   setStage('install N');
   const packages = join(process.env.RUNNER_TEMP, 'proof/packages');
