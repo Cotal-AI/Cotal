@@ -119,24 +119,6 @@ function reportInstaller(error, frames) {
   for (const line of installerLines(lines)) console.log(`info Pi installer output: ${line}`);
 }
 
-async function standalonePi() {
-  const script = "irm 'https://pi.dev/install.ps1' | iex";
-  try {
-    const result = await execute("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; ${script}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`], { timeout: 900_000, maxBuffer: 2_000_000, windowsHide: true });
-    const shim = join(homedir(), ".pi", "agent", "bin", "pi.cmd");
-    const installed = existsSync(shim) || existsSync(join(dirname(shim), "pi.exe"));
-    console.log(`${installed ? "ok" : "BAD"} standalone Pi installer: declared install folder ${installed ? "contains Pi" : "has no Pi command"}`);
-    for (const line of installerLines(result.stdout.split(/\r?\n/))) console.log(`info Pi installer output: ${line}`);
-    if (!installed) process.exitCode = 1;
-  } catch (error) {
-    const code = typeof error.code === "number" || /^[A-Z0-9_]{1,60}$/.test(error.code ?? "") ? error.code : "unknown";
-    console.log(`BAD standalone Pi installer: exit=${code}`);
-    for (const line of installerLines(`${error.stdout ?? ""}\n${error.stderr ?? ""}`.split(/\r?\n/))) console.log(`info Pi installer output: ${line}`);
-    process.exitCode = 1;
-  }
-  console.log(`RESULT pi Windows standaloneInstaller=${process.exitCode ? "failed" : "installed"}`);
-}
-
 /** Probe the Windows npm shim using the same shell-free operation setup uses. */
 function probeOpenCode(bin, env) {
   const shim = join(bin, "opencode.cmd");
@@ -257,11 +239,15 @@ async function trial(record, external) {
   if (windows) {
     await execute("icacls.exe", [root, "/inheritance:r", "/grant:r", `${userInfo().username}:(OI)(CI)F`, "*S-1-5-18:(OI)(CI)F"], { timeout: 10_000, windowsHide: true });
   }
-  const home = join(root, "h"), work = join(root, "w");
-  for (const dir of [home, work, join(root, "t"), join(home, "AppData", "Local"), join(home, "AppData", "Roaming")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const privateHome = join(root, "h"), work = join(root, "w"), realPiProfile = windows && app === "pi";
+  for (const dir of [privateHome, work, join(root, "t"), join(privateHome, "AppData", "Local"), join(privateHome, "AppData", "Roaming")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Pi's Windows installer asks the OS for the profile; Cotal must name that same profile on this disposable runner.
+  const home = realPiProfile ? process.env.USERPROFILE : privateHome;
+  if (!home || realPiProfile && (!process.env.LOCALAPPDATA || !process.env.APPDATA)) throw new Error("runner profile unavailable");
   const parts = external ? ["npm"] : windows && app === "codex" ? ["AppData", "Local", "Programs", "OpenAI", "Codex", "bin"] : spec.bin ?? [".local", "bin"];
   const bin = join(home, ...parts);
-  const env = environment(root, home, bin);
+  const env = environment(root, privateHome, bin);
+  if (realPiProfile) Object.assign(env, { HOME: home, USERPROFILE: home, LOCALAPPDATA: process.env.LOCALAPPDATA, APPDATA: process.env.APPDATA });
   const run = (args, ms = 20_000, input) => cli(args, env, work, ms, input);
   const decode = reply => reply.code === 0 ? json(reply.output)?.result : undefined;
   let installerProgress = [];
@@ -328,11 +314,12 @@ async function trial(record, external) {
     if (row) await roundTrip({ run, decode, model, markers, record });
     else record(false, "no running agent to address");
 
-    const running = row ? await appProcesses(root, app === "claude" && !windows) : [];
+    const processScope = realPiProfile ? join(home, ".pi", "agent") : root;
+    const running = row ? await appProcesses(processScope, app === "claude" && !windows) : [];
     const stop = await run(["stop", name, "--space", space, "--json"], 35_000);
     const stopped = running.length && stop.code === 0 && await until(async ms => {
       const read = await rows(Math.min(ms, 10_000));
-      return read && !read.some(item => item.name === name && item.status === "running") && !(await appProcesses(root)).length;
+      return read && !read.some(item => item.name === name && item.status === "running") && !(await appProcesses(processScope)).length;
     }, 30_000);
     record(Boolean(stopped), running.length ? "the stop or process exit could not be verified" : "no real agent app process was identified before Stop");
   } finally {
@@ -362,9 +349,7 @@ function record(passed, reason) {
   if (passed) { ok++; console.log(`ok ${check}${check === checks[3] ? `: ${reason}` : ""}`); }
   else { bad++; console.log(`BAD ${check}: ${reason}`); }
 }
-if (windows && app === "pi" && process.argv[3] === "--standalone-installer") {
-  await standalonePi();
-} else if (spec) {
+if (spec) {
   try {
     const declaration = releaseApp(), unmanaged = windows && declaration.unmanagedOn?.win32;
     const external = windows && app === "opencode" && !declaration.install?.installers?.win32;
@@ -379,7 +364,5 @@ if (windows && app === "pi" && process.argv[3] === "--standalone-installer") {
 } else {
   while (bad < checks.length) record(false, "unknown app");
 }
-if (ok + bad + notOffered) {
-  console.log(`RESULT ${app} ${system} ok=${ok} bad=${bad} notOffered=${notOffered}${app === "hermes" && !windows ? " model=spawn.env" : ""}`);
-  process.exitCode = bad ? 1 : 0;
-}
+console.log(`RESULT ${app} ${system} ok=${ok} bad=${bad} notOffered=${notOffered}${app === "hermes" && !windows ? " model=spawn.env" : ""}`);
+process.exitCode = bad ? 1 : 0;
