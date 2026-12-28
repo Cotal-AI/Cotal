@@ -98,7 +98,7 @@ cell("Windows keeps its words and its rule: refused where the app is installed, 
   assert.equal(refusal({ platform: "win32", global: false, windowsAppInstalled: () => true }), undefined);
 });
 
-cell("run as npm runs it: the installed app on this computer determines the global exit and message", () => {
+cell("run as npm runs it: the script ends as its own rule says for this computer, and a local install always goes on", () => {
   const ambient = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
   const local = spawnSync(process.execPath, [script], { env: { ...ambient, npm_config_global: "false" }, encoding: "utf8", windowsHide: true });
   assert.equal(local.status, 0); assert.equal(local.stderr, "");
