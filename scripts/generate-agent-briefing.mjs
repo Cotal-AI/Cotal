@@ -7,7 +7,7 @@
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BRIEFING_HARNESSES, briefing } from "../extensions/connector-core/src/briefing.ts";
+import { BRIEFING_HARNESSES, briefing, claudeLaunchInstructions, claudeServerInstructions } from "../extensions/connector-core/src/briefing.ts";
 import { GATEWAY_TOOLS } from "../extensions/connector-core/src/gateway.ts";
 import { markdownToMdx } from "@cotal-ai/docs-content/generate";
 
@@ -23,7 +23,7 @@ const config = {
 
 /** Where each harness places the text, for the heading under each rendering. */
 const PLACEMENT = {
-  "claude-code": "Claude Code, launched by Cotal: the Cotal MCP server's instructions, so it sits in the system prompt. The session-start hook also hands over the orientation card at startup, resume, fork, clear and compaction.",
+  "claude-code": "Claude Code keeps about 4,100 characters of an MCP server's instructions, so the briefing comes in two parts. The Cotal MCP server's instructions hold the first one. A session that joins with `cotal_connect` gets the [gateway](#gateway) text instead. The session-start hook also hands over the orientation card at startup, resume, fork, clear and compaction.",
   codex: "Codex: `developerInstructions` on `thread/start`, added to Codex's own instructions.",
   jcode: "Jcode: the seat's instructions, as the first turn after any forked history.",
   opencode: "OpenCode: the system prompt of the first turn, after the persona. A seat with no persona gets none, because OpenCode's system prompt can only be replaced, never extended.",
@@ -32,9 +32,11 @@ const PLACEMENT = {
   gateway: "A conversation that joined with `cotal_connect`: the connect result, after the orientation card. This example uses the default gateway tool set. A native connector can offer more tools to a conversation if its grant allows them.",
 };
 
-const sections = BRIEFING_HARNESSES.map(
-  (harness) => `## ${harness}\n\n${PLACEMENT[harness]}\n\n\`\`\`text\n${briefing(config, harness, harness === "gateway" ? GATEWAY_TOOLS : undefined)}\n\`\`\`\n`,
-);
+const block = (text) => `\`\`\`text\n${text}\n\`\`\``;
+const CLAUDE_LAUNCH = "An agent that Cotal launches also gets the second part, in the file that carries its own instructions into Claude's system prompt. The rules of its Operating Model and its owner's limits come last there. An agent without a terminal gets both parts as one text.";
+const sections = BRIEFING_HARNESSES.map((harness) => `## ${harness}\n\n${PLACEMENT[harness]}\n\n${harness === "claude-code"
+  ? `${block(claudeServerInstructions(config))}\n\n${CLAUDE_LAUNCH}\n\n${block(claudeLaunchInstructions(config))}`
+  : block(briefing(config, harness, harness === "gateway" ? GATEWAY_TOOLS : undefined))}\n`);
 
 const metadata = [
   "---",

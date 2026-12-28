@@ -1,5 +1,13 @@
 # @cotal-ai/connector-codex
 
+## 0.242.0
+
+### Patch Changes
+
+- 342f474: After a lost network comes back, agents on your computer reconnect as soon as the Manager that started them is connected again. Before, an agent could wait up to a minute more.
+- 3ef65fb: A direct message that an agent read with `cotal_inbox` and `peek` and then answered by its id is not given to it again. Until now it came once more when the running turn was over, marked as an earlier handoff that was not confirmed, and the agent could do the work twice. A message that was only peeked at, or answered without `replyTo`, still comes.
+- b1f990c: A Cotal tool that Codex calls in the same response as a shell command runs at once. Codex held the call back until the command returned, so an agent's direct message or status check could hang for as long as the command ran. This holds for agents Cotal starts and for the Codex plugin. To refresh the plugin, run `cotal update` or `cotal setup`.
+
 ## 0.241.0
 
 ### Patch Changes

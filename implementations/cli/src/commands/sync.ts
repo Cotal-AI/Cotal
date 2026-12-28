@@ -210,8 +210,14 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   if (command === "app-identity" && requested && failures.length && !readMesh(requested)) throw targetCatalogRefreshFailure(failures);
   // One warning per outage: a failure that continues one an earlier command already warned about
   // stays quiet until the catalog answers again. A failing target still refuses above.
-  for (const failure of failures.filter((r) => !r.ongoing))
-    console.error(c.yellow(`space catalog for ${failure.account.idpUrl} failed: ${failure.error}; its last snapshot stays in use, and this warning is not repeated while it keeps failing`));
+  for (const failure of failures.filter((r) => !r.ongoing)) {
+    const notes = [
+      ...(failure.snapshot !== undefined ? ["its last snapshot stays in use"] : []),
+      // Only a sign-in with a proved account has a record that remembers the outage.
+      ...(failure.account.sub ? ["this warning is not repeated while it keeps failing"] : []),
+    ];
+    console.error(c.yellow(`space catalog for ${failure.account.idpUrl} failed: ${failure.error}${notes.length ? `; ${notes.join(", and ")}` : ""}`));
+  }
 }
 
 /** One signed-in account's refresh, as `cotal sync` reports it. */
@@ -274,7 +280,9 @@ export async function sync(args: ParsedArgs): Promise<void> {
     const action = rejected ? signIn : `check the IdP is reachable and you are signed in (${codeSpan(`${launcher} whoami`)})`;
     throw new CommandFailure("refused", rejected === failed.length ? "AUTH_REQUIRED" : "DEPENDENCY_UNAVAILABLE", failure, { remedy: `${action}, then run ${codeSpan(retry)} again` });
   }
-  const warnings: OutputWarning[] = failed.map((a) => ({ code: "CATALOG_UNAVAILABLE", target: { idp: a.idp }, message: `space catalog for ${a.idp} failed: ${a.error}; its last snapshot stays applied` }));
+  // An account that never had a list has no snapshot to keep, so its warning names none.
+  const warnings: OutputWarning[] = accounts.flatMap((a, i) => a.error === null ? [] : [{ code: "CATALOG_UNAVAILABLE", target: { idp: a.idp },
+    message: `space catalog for ${a.idp} failed: ${a.error}${results[i]!.snapshot !== undefined ? "; its last snapshot stays applied" : ""}` }]);
   const result: SyncResult = { kind: "sync", accounts };
   writeResult(
     presentation,

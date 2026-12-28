@@ -192,10 +192,10 @@ export class MeshSpawn {
     for (let attempt = 1; ; attempt += 1) {
       if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
       try {
-        reply = await invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
+        reply = await whenServed(() => invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
           deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
           signal: request.signal,
-        });
+        }), { nc: this.nc, own: this.binding.instanceId, host: instanceId, accepted: async () => undefined, signal, now: () => this.now() });
       } catch (err) {
         if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
         // Repeat only a lookup that reached its deadline without a reply for this request.
@@ -410,7 +410,7 @@ export class MeshSpawn {
         // resolve recorded and cannot drift under a re-resolve. A spawn naming no cwd has nothing
         // to resolve and skips both the invoke and the bind, so its behaviour is unchanged.
         let resolution = readCwdResolution(recorded?.resolution);
-        const served = { own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() };
+        const served = { nc: this.nc, own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() };
         // PERSIST BEFORE SUBMITTING, as the resolution below is: the definition a resume submits is
         // the one this bind recorded.
         if (inline !== undefined && recordedInline === undefined) await ctx.bind({ inline });

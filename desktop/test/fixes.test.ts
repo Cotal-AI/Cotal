@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, planOutcome, planQuestion, readPlan, readSteps, type PlanStep } from "../src/fixes-model.ts";
-import { account, CLOUD, connected, refused, settle, started, working } from "./stage.ts";
+import { account, CLOUD, connected, isRead, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
 
 const DIGEST = "a".repeat(64);
 const FOLDER = "/home/operator/.config";
@@ -506,4 +506,78 @@ test("a row's button that finds nothing to change says so", async context => {
   await it.app.fixes.settle("acme", "Register again", "Registering this computer again…");
   assert.equal(it.state("space:acme"), "failed");
   assert.match((it.app.operations.of("space:acme")!.error as Error).message, /found nothing it can change here/);
+});
+
+/** What the plan says for a service that is down, whose program is gone, and that moves to this app at once. */
+const REMOVED: Partial<PlanStep> = { consent: "takeover", removed: true, owner: { kind: "cli" }, agents: [], found: "The background service points at a copy of Cotal that can't run from where it is now." };
+const movedBy = (it: Awaited<ReturnType<typeof started>>) => it.sent("repair-apply");
+
+test("a service that is down with a package that was removed moves to this app by itself, once, and says so in one sentence", async context => {
+  const it = await started(context, programRemoved(), it => { it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED, change: "Use this app for the background service." })); it.replies["repair-apply"] = applied(step({ step: "service-owner", changed: "The copy of Cotal that ran the background service was removed, so this app runs it now. 1 space was kept. Your settings stay as they were. If you don't want that, choose Remove under Background service in Settings." })); });
+  assert.deepEqual(movedBy(it), [{ op: "repair-apply", digest: DIGEST, consent: ["takeover"] }], "it sent the plan it read, with the one approval that plan names");
+  assert.deepEqual(it.app.window.get().notices.map(({ text }) => text), ["The copy of Cotal that ran the background service was removed, so this app runs it now. 1 space was kept. Your settings stay as they were. If you don't want that, choose Remove under Background service in Settings."]);
+  await it.pass(60_000);
+  assert.equal(movedBy(it).length, 1, "it is not tried again while this window stays open");
+});
+
+test("a stopped service stays stopped: the person's stop is not undone by a package that was removed", async context => {
+  const status = stoppedByYou();
+  const it = await started(context, status, it => { it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED })); });
+  const error = it.app.service.get().error as { code?: string; detail?: unknown };
+  assert.deepEqual([error?.code, error?.detail], ["NOT_RUNNING", status.error.detail]);
+  assert.equal(it.app.service.get().phase, "stopped");
+  assert.deepEqual(movedBy(it), []);
+});
+
+for (const [name, found, button = "Use this app"] of [
+  ["a program that is there and belongs to somebody else", step({ step: "service-owner", consent: "takeover", owner: { kind: "cli" }, agents: [], found: "A command-line install of Cotal runs the background service." })],
+  ["a program that can't be read", step({ step: "service-owner", outcome: "cannot", action: "update", found: "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then check again." }), "Check for updates"],
+  ["a copy of this app that is temporary", step({ step: "service-owner", ...REMOVED, outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder." }), "Move to Applications"],
+  ["a service change that has not finished", step({ step: "service-running", outcome: "unchecked", found: "Another change to the background service is still running." }), null],
+  ["agents that would stop", step({ step: "service-owner", ...REMOVED, agents: [{ space: "acme", name: "writer", application: "Claude Code" }] })],
+  ["agents that can't be listed", step({ step: "service-owner", ...REMOVED, agentsUnknown: true })],
+  ["another thing that is wrong too", [step({ step: "service-owner", ...REMOVED }), step({ step: "spaces", spaces: ["acme"], found: "1 space has stopped.", change: "Start it again." })], "Review changes"],
+] as const) {
+  test(`${name} is not moved by itself, and ${button === null ? "the waiting card has no button" : "the card keeps its button"}`, async context => {
+    const steps = Array.isArray(found) ? found : [found];
+    const it = await started(context, programRemoved(), it => { it.replies["repair-plan"] = plan(...steps); });
+    assert.deepEqual(movedBy(it), [], "nothing was sent");
+    const shown = it.app.fixes.of();
+    assert.deepEqual(shown?.plan.steps, steps, "the exact reason remains on the card");
+    assert.equal(shown?.button?.label ?? null, button);
+    if (button === "Use this app") assert.ok(shown?.question?.length, "manual takeover still asks");
+  });
+}
+
+test("a move that fails shows the card with its button, and is not tried again until the window is opened anew", async context => {
+  const it = await started(context, programRemoved(), it => {
+    it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED, change: "Use this app for the background service." }));
+    it.replies["repair-apply"] = { steps: [step({ step: "service-owner", failed: "This app's service did not start." })], repaired: false, remaining: [step({ step: "service-owner", ...REMOVED })] };
+  });
+  assert.equal(movedBy(it).length, 1);
+  assert.equal(it.state("fix"), "failed");
+  await it.pass(5 * 60_000);
+  assert.equal(movedBy(it).length, 1, "not again");
+  assert.equal(it.app.fixes.of()?.button?.label, "Use this app", "the button the person has today");
+});
+
+test("the choices about MCP servers, skills and updates are not touched by the move: it sends the plan and nothing else", async context => {
+  let finishPreparing!: (value: null) => void;
+  const preparing = new Promise<null>(resolve => { finishPreparing = resolve; });
+  const it = await started(context, programRemoved(), it => {
+    // The separate startup command that can adopt terminal launchers is not part of service repair.
+    it.commands.prepare_command_line = () => preparing;
+    it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED, change: "Use this app for the background service." }));
+    it.replies["repair-apply"] = applied(step({ step: "service-owner", changed: "Moved." }));
+  });
+  context.after(async () => { finishPreparing(null); await settle(); });
+  assert.deepEqual(it.asked.map(item => item.body).filter(body => !isRead(body)),
+    [{ op: "repair-apply", digest: DIGEST, consent: ["takeover"] }], "the only non-read request applies the plan with its named consent");
+});
+
+test("the sentence after the move names what was done and where to change it back", async context => {
+  const said = "The copy of Cotal that ran the background service was removed, so this app runs it now. 1 space was kept. Your settings stay as they were. If you don't want that, choose Remove under Background service in Settings.";
+  const it = await started(context, programRemoved(), it => { it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED })); it.replies["repair-apply"] = applied(step({ step: "service-owner", changed: said })); });
+  const notice = it.app.window.get().notices.at(-1)?.text ?? "";
+  assert.match(notice, /was removed/); assert.match(notice, /choose Remove under Background service in Settings/);
 });
