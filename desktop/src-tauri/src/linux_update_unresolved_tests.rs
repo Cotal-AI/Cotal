@@ -213,6 +213,69 @@ fn finishing_during_the_unit_read_still_checks_the_full_run_set() {
     assert_eq!((view.phase, view.reason.as_deref()), ("failed", Some("unreadable-result")));
 }
 
+#[test]
+fn finishing_during_the_unit_query_does_not_add_a_pause_to_a_newer_run() {
+    let state = state();
+    let file = format!("runs/{U}.json");
+    put(&state, &file, &running(U, 2000, "install"));
+    put(&state, "last-install.json", &pointer(U));
+    put(&state, "last-installed.json", &pointer(U));
+    assert_eq!(unresolved(&view(&state)), Some(true), "the worker still has a pending install");
+    let after = read_view(&state.0, WINDOW, || true, || false, |_| {
+        put(&state, &file, &proven(U, 2000));
+        put(&state, &format!("runs/{P}.json"), &running(P, 3000, "download"));
+        UnitAnswer::Read { active_state: "inactive".into(), invocation_id: U.into() }
+    });
+    assert_eq!((after.phase, unresolved(&after)), ("unconfirmed", None));
+}
+
+#[test]
+fn only_the_matching_stopped_unit_proves_a_run_stopped_on_reread() {
+    for (answer, expected) in [(UnitAnswer::Failed, ("unconfirmed", None)),
+        (UnitAnswer::Read { active_state: "inactive".into(), invocation_id: P.into() }, ("unconfirmed", None)),
+        (UnitAnswer::Read { active_state: "inactive".into(), invocation_id: U.into() }, ("failed", Some("stopped")))] {
+        let state = state();
+        put(&state, &format!("runs/{U}.json"), &running(U, 2000, "download"));
+        put(&state, "last-install.json", &pointer(U));
+        let after = read_view(&state.0, WINDOW, || true, || false, |_| {
+            fs::remove_file(state.0.join("last-install.json")).unwrap();
+            answer.clone()
+        });
+        assert_eq!((after.phase, after.reason.as_deref()), expected);
+    }
+}
+
+#[test]
+fn an_uncommitted_proof_without_an_attempt_pointer_is_unreadable() {
+    let state = state();
+    put(&state, &format!("runs/{U}.json"), &running(U, 2000, "install"));
+    put(&state, "last-installed.json", &pointer(U));
+    let damaged = view(&state);
+    assert_eq!((damaged.phase, damaged.reason.as_deref()), ("failed", Some("unreadable-result")));
+    assert!(crate::linux_update_read::read_applied(&state.0).is_err());
+    put(&state, "last-install.json", &pointer(U));
+    assert_eq!(unresolved(&view(&state)), Some(true));
+    assert!(crate::linux_update_read::read_applied(&state.0).unwrap().is_none());
+}
+
+#[test]
+fn an_uncommitted_install_is_visible_beside_a_newer_or_tied_check() {
+    let state = state();
+    put(&state, &format!("runs/{U}.json"), &running(U, 2000, "install"));
+    put(&state, "last-install.json", &pointer(U));
+    put(&state, "last-installed.json", &pointer(U));
+    let shown = || read_view(&state.0, WINDOW, || true, || false, |_| {
+        UnitAnswer::Read { active_state: "activating".into(), invocation_id: U.into() }
+    });
+    assert_eq!(shown().phase, "installing", "control without a waiter");
+    for started in [3000, 2000] {
+        let waiter = running(P, started, "check").replace("\"scheduled\"", "\"check\"");
+        put(&state, &format!("runs/{P}.json"), &waiter);
+        let active = shown();
+        assert_eq!((active.phase, unresolved(&active)), ("installing", None), "check start {started}");
+    }
+}
+
 /// The worker pauses when either pointer file does not read as one pointer (a symlink, malformed or not a file), and only the
 /// administrator's install passes, so the window offers it. A pointer that reads but names a missing run is the landed reader
 /// tests' unreadable result and is not touched here. Controls: equal readable pointers, and a pending install still running.

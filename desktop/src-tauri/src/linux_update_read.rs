@@ -76,15 +76,16 @@ fn has_record(state: &Path) -> bool {
 
 /// A pointer can name a verified install before its ended record is committed. Until then there is no applied receipt.
 fn last_installed(state: &Path) -> Result<Option<Run>, ()> {
-    installed_named_by(state, read_pointer(&state.join("last-installed.json")))
+    let attempt = read_pointer(&state.join("last-install.json"));
+    installed_named_by(state, read_pointer(&state.join("last-installed.json")), &attempt)
 }
 
-fn installed_named_by(state: &Path, pointer: Pointer) -> Result<Option<Run>, ()> {
+fn installed_named_by(state: &Path, pointer: Pointer, attempt: &Pointer) -> Result<Option<Run>, ()> {
     match pointer {
         Pointer::Absent => Ok(None),
         Pointer::Names(run) => match read_run(state, &run) {
             Ok(run) if run.installed() => Ok(Some(run)),
-            Ok(run) if run.ended.is_none() && run.at_install() => Ok(None),
+            Ok(run) if run.ended.is_none() && run.at_install() && matches!(attempt, Pointer::Names(_)) => Ok(None),
             _ => Err(()),
         },
         Pointer::Invalid | Pointer::Unknown => Err(()),
@@ -98,6 +99,12 @@ fn proven(run: &Run) -> Receipt {
 }
 
 fn unreadable() -> UpdateView { phase_view("failed", None, Some(UNREADABLE)) }
+
+fn paused() -> UpdateView {
+    let mut view = phase_view("unconfirmed", None, None);
+    view.unresolved = Some(true);
+    view
+}
 
 fn phase_view(phase: &'static str, version: Option<String>, reason: Option<&str>) -> UpdateView {
     let mut view = UpdateView::disabled();
@@ -122,18 +129,17 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl Fn(&str) 
 
 /// A stopped unit answer only applies to the run and mode it named. A lock waiter gets one more pass after checking the other units.
 fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAnswer, read: &impl Fn(&Path) -> Pointer,
-    stopped: Option<(&Run, Option<bool>)>) -> UpdateView {
+    reread: Option<(&Run, bool, Option<bool>)>) -> UpdateView {
     // The window shows the pause only when it can see the worker's own reason itself: a pointer file present and not one exact
     // pointer. A pointer the app could not read is unknown and shows the unreadable result below, never a pause; so does a
     // pointer that reads but names a run that does not.
     let last_install = read(&state.join("last-install.json"));
     let last_installed = read(&state.join("last-installed.json"));
     if matches!(last_install, Pointer::Invalid) || matches!(last_installed, Pointer::Invalid) {
-        let mut view = phase_view("unconfirmed", None, None);
-        view.unresolved = Some(true);
-        return view;
+        return paused();
     }
-    let Ok(proven) = installed_named_by(state, last_installed) else { return unreadable() };
+    let matching_pointers = matches!((&last_install, &last_installed), (Pointer::Names(attempt), Pointer::Names(proof)) if attempt == proof);
+    let Ok(proven) = installed_named_by(state, last_installed, &last_install) else { return unreadable() };
     let pending = match last_install {
         Pointer::Absent => None,
         Pointer::Names(run) if proven.as_ref().is_some_and(|proven| proven.run == run) => None,
@@ -141,37 +147,36 @@ fn record_view_from(state: &Path, current: &str, unit: &impl Fn(&str) -> UnitAns
         Pointer::Invalid | Pointer::Unknown => return unreadable(),
     };
     let Ok(runs) = read_runs(state) else { return unreadable() };
-    // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one, even
-    // when its run ended installed), so installs pause until an administrator's verified install.
-    let paused = |mut view: UpdateView| { if view.phase == "unconfirmed" { view.unresolved = Some(true); } view };
-    // A run that ended installed is found by the pointer's id, so another run with the same start cannot hide it.
-    let ended_installed = pending.as_ref().and_then(|run| runs.iter().find(|file| &file.run == run && file.ended.is_some() && file.installed()));
-    if let Some(installed) = ended_installed {
-        return paused(if stopped.is_none() { active_view(installed, &installed.unit_answer(unit)) } else { phase_view("unconfirmed", None, None) });
+    if let Some(id) = pending {
+        let run = runs.iter().find(|run| run.run == id);
+        if let Some(run) = run.filter(|run| run.ended.is_none() || run.installed()) {
+            // Only a matching uncommitted proof identifies the commit window independent of a later waiter.
+            if run.ended.is_none() && !matching_pointers {
+                let Ok(newest) = latest(&runs) else { return unreadable() };
+                if newest.is_some_and(|newest| newest.run != id) { return paused(); }
+            }
+            if reread.is_none() { return unended_view(state, current, run, unit, read, true); }
+        }
+        return paused();
     }
     let Ok(latest) = latest(&runs) else {
-        return if stopped.is_some() && pending.is_none() { phase_view("unconfirmed", None, None) } else { unreadable() };
+        return if matches!(reread, Some((_, true, _))) { phase_view("unconfirmed", None, None) } else { unreadable() };
     };
-    if let Some(run) = pending {
-        return paused(match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
-            Some(latest) if stopped.is_none() => unended_view(state, current, latest, unit, read, true),
-            _ => phase_view("unconfirmed", None, None),
-        });
-    }
-    let Some(latest) = latest else { return phase_view(if stopped.is_some() { "unconfirmed" } else { "idle" }, None, None) };
-    if let Some((original, _)) = stopped {
+    let Some(latest) = latest else { return phase_view(if reread.is_some() { "unconfirmed" } else { "idle" }, None, None) };
+    if let Some((original, _, _)) = reread {
         if latest.run != original.run || latest.mode() != original.mode() || latest.started != original.started {
             return phase_view("unconfirmed", None, None);
         }
     }
     if latest.ended.is_none() {
-        return match stopped {
-            Some((original, other_can_run)) if latest.waiting() && other_can_run.is_none() => {
+        return match reread {
+            Some((original, true, None)) if latest.waiting() => {
                 let other_can_run = ["check", "install", "admin-install", "scheduled"].iter()
                     .any(|mode| *mode != latest.mode() && !unit(&unit_name(mode)).stopped());
-                record_view_from(state, current, unit, read, Some((original, Some(other_can_run))))
+                record_view_from(state, current, unit, read, Some((original, true, Some(other_can_run))))
             }
-            Some((_, other_can_run)) => stopped_view(latest, &runs, other_can_run.unwrap_or(false)),
+            Some((_, true, other_can_run)) => stopped_view(latest, &runs, other_can_run.unwrap_or(false)),
+            Some((_, false, _)) => phase_view("unconfirmed", None, None),
             None => unended_view(state, current, latest, unit, read, false),
         };
     }
@@ -192,9 +197,10 @@ fn unended_view(state: &Path, current: &str, run: &Run, unit: &impl Fn(&str) -> 
     pending: bool) -> UpdateView {
     let answer = run.unit_answer(unit);
     let active = active_view(run, &answer);
-    if active.phase == "installing" || !pending && !answer.stopped_run(&run.run) { return active; }
+    let stopped = answer.stopped_run(&run.run);
+    if active.phase == "installing" || !pending && !stopped { return active; }
     // The final write can race the unit read. Reread the full record before interpreting the answer.
-    record_view_from(state, current, unit, read, Some((run, None)))
+    record_view_from(state, current, unit, read, Some((run, stopped, None)))
 }
 
 fn stopped_view(run: &Run, runs: &[Run], other_can_run: bool) -> UpdateView {
