@@ -81,7 +81,7 @@ client can verify the listing generation's resolve permission from its own crede
 `cotal_invoke` still requires a supported instance that answers a pinned `describe`.
 Explicit instance routes and reserved endpoints keep their direct discovery paths.
 
-## Switching service request admission on or off
+## Changing the service request admission setting
 
 When a host enables service request admission, an existing connection keeps its listing and its
 recorded permissions until the caller obtains a new generation. When the host switches it off or
