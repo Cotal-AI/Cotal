@@ -451,6 +451,14 @@ console.log("\nthe structured Claude stream");
   check("structured stream and canonical assistant text merge exactly once", emitted.filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta).join("") === "one two", emitted);
   check("structured subagents, unarmed reasoning and duplicate terminals publish nothing", !JSON.stringify(emitted).includes("private reasoning") && !JSON.stringify(emitted).includes("child output") && emitted.filter((e) => e.type === "RUN_FINISHED").length === 1, emitted);
   check("the structured journal keeps Cotal tool markers but no private payload", emitted.some((e) => e.type === "TOOL_CALL_START") && !JSON.stringify(emitted).includes("hidden"), emitted);
+  // Claude Code 2.1.358 writes a refused model call as an answer of its own before the failed result.
+  const refused: AguiEvent[] = [];
+  const failing = new StructuredRunEvents("native-thread", "failing-run", (frames) => refused.push(...frames));
+  failing.start();
+  failing.frame({ type: "assistant", error: "unknown", parent_tool_use_id: null, message: { id: "refusal", model: "<synthetic>", content: [{ type: "text", text: "API Error: 400 made-up cause" }] } }, false);
+  failing.close("failed");
+  check("a structured turn the provider refused keeps Claude Code's words for it in the agent's activity",
+    refused.some((e) => e.type === "TEXT_MESSAGE_CONTENT" && e.delta === "API Error: 400 made-up cause") && refused.at(-1)?.type === "RUN_ERROR", refused);
 }
 
 console.log("\nthe structured Claude compaction");

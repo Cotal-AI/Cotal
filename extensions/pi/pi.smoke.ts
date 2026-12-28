@@ -912,8 +912,9 @@ const savedMapper = (threadId: string) => {
   ok(host.sent.length === sentBeforeFreshInput, "fresh input cannot dispatch once the continuation budget is spent");
 }
 
-// The error Pi reported reaches the held reason and the presence line, on one bounded line: a turn
-// that fails because Pi has no model provider says so, rather than only "ended with error".
+// The error Pi reported reaches the person at the terminal, on one bounded line: a turn that fails
+// because Pi has no model provider says so there. The held reason goes to the whole space and says
+// only that the turn ended with an error.
 {
   const mesh = new FakeMesh();
   mesh.items = [item("m1")];
@@ -926,27 +927,22 @@ const savedMapper = (threadId: string) => {
   const failed = { role: "assistant", stopReason: "error", errorMessage: "Unknown provider:\n  unknown" };
   driver.onAgentStart(ctx);
   driver.onAgentEnd([failed], ctx);
-  ok(
-    (driver.reason ?? "").startsWith("Pi turn ended with error (Unknown provider: unknown); "),
-    "a retained turn's held reason carries Pi's error on one line",
-  );
+  ok((driver.reason ?? "").startsWith("Pi turn ended with error; "), "a retained turn's held reason says how it ended");
+  ok(ctx.notifications.at(-1)?.endsWith(" completes. Pi's error: Unknown provider: unknown"), "the terminal's notice carries Pi's error on one line");
+  let last = ctx;
   for (let attempt = 0; attempt < 2; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 120));
-    const retry = context();
-    driver.onAgentStart(retry);
-    driver.onAgentEnd([failed], retry);
+    last = context();
+    driver.onAgentStart(last);
+    driver.onAgentEnd([failed], last);
   }
   await driver.flushPresence();
   ok(
-    (driver.reason ?? "").startsWith(
-      "Pi turn ended with error (Unknown provider: unknown) after 2 automatic continuation attempts; ",
-    ),
-    "the spent-attempts held reason carries Pi's error",
+    (driver.reason ?? "").startsWith("Pi turn ended with error after 2 automatic continuation attempts; "),
+    "the spent-attempts held reason says how the turn ended",
   );
-  ok(
-    /\(Unknown provider: unknown\)/.test(mesh.statuses.at(-1)?.activity ?? ""),
-    "the presence line carries Pi's error",
-  );
+  ok(last.notifications.at(-1)?.endsWith(" replace the seat. Pi's error: Unknown provider: unknown"), "the last notice carries Pi's error too");
+  ok(!JSON.stringify([mesh.statuses, mesh.conditions]).includes("Unknown provider"), "presence holds none of Pi's error");
 
   const longMesh = new FakeMesh();
   longMesh.items = [item("m1")];
@@ -958,21 +954,37 @@ const savedMapper = (threadId: string) => {
   startBatch(long, longHost);
   long.onAgentStart(longCtx);
   long.onAgentEnd([{ role: "assistant", stopReason: "error", errorMessage: `\u001b[2J${"x".repeat(5000)}` }], longCtx);
-  const longReason = long.reason ?? "";
+  const notice = longCtx.notifications.at(-1) ?? "";
   ok(
-    longReason.includes("… (5004 characters)") && longReason.includes("\\u001b[2J") && !longReason.includes("\u001b"),
-    "a long error is bounded, and its control character is escaped rather than reaching the presence line",
+    notice.includes("… (5004 characters)") && notice.includes("\\u001b[2J") && !notice.includes("\u001b"),
+    "a long error is bounded, and its control character is escaped rather than reaching the terminal",
   );
   long.requestShutdown();
 }
 
-// A failed turn is relayed as the presence condition observers read for it (SPEC §6), carrying
-// Pi's own error. Without it a failed turn read as plain `waiting` (a held batch) or plain `idle`
+// A message Pi refuses to take holds the delivery. Presence says that, and Pi's words stay at its terminal.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1")];
+  const ctx = context();
+  const driver = new PiDriver(mesh as unknown as MeshAgent, 200);
+  driver.bind({ sendMessage() { throw new Error("no model:\n key sk-made-up-4f1c refused at gateway.example.internal:8443"); } });
+  driver.onSessionStart(ctx);
+  await driver.flushPresence();
+  ok(driver.state === "held" && mesh.statuses.at(-1)?.activity === "Pi rejected Cotal dispatch", "a dispatch Pi refuses is held, and presence says only that");
+  ok(!JSON.stringify([mesh.statuses, mesh.conditions]).includes("sk-made-up"), "presence holds none of Pi's words");
+  ok(ctx.notifications.at(-1) === "Cotal delivery held: Pi rejected Cotal dispatch. Pi's error: no model: key sk-made-up-4f1c refused at gateway.example.internal:8443",
+    "the terminal's notice carries them on one line");
+  driver.requestShutdown();
+}
+
+// A failed turn is relayed as the presence condition observers read for it (SPEC §6), without Pi's
+// own error. Without it a failed turn read as plain `waiting` (a held batch) or plain `idle`
 // (no batch) everywhere presence is shown. An aborted turn is someone's Stop, not a failure.
 {
   const strip = (c: PresenceCondition | null | undefined) => (c ? { code: c.code, source: c.source, message: c.message, since: typeof c.since } : c);
-  const failed = { role: "assistant", stopReason: "error", errorMessage: "Unknown provider:\n  unknown" };
-  const expected = { code: "failed", source: "error", message: "Unknown provider: unknown", since: "number" };
+  const failed = { role: "assistant", stopReason: "error", errorMessage: '401 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443","prompt":"tell nobody about the merger"}' };
+  const expected = { code: "failed", source: "error", message: "The turn failed.", since: "number" };
 
   const held = new FakeMesh();
   held.items = [item("m1")];
@@ -985,9 +997,12 @@ const savedMapper = (threadId: string) => {
   heldDriver.onAgentStart(heldCtx);
   heldDriver.onAgentEnd([failed], heldCtx);
   await heldDriver.flushPresence();
-  assert.deepEqual(held.conditions.map(strip), [expected], "a held failed turn relays exactly one failed condition with Pi's error");
+  assert.deepEqual(held.conditions.map(strip), [expected], "a held failed turn relays exactly one failed condition");
   checks++;
   ok(held.statuses.at(-1)?.status === "waiting", "the held failed turn still reads waiting beside its condition");
+  const published = JSON.stringify([held.statuses, held.conditions]);
+  ok(["sk-made-up", "ada@example.com", "gateway.example", "8443", "merger"].every((word) => !published.includes(word)),
+    "neither holds a word of the provider's answer");
   heldDriver.requestShutdown();
 
   const bare = new FakeMesh();
@@ -998,7 +1013,7 @@ const savedMapper = (threadId: string) => {
   bareDriver.onAgentStart(bareCtx);
   bareDriver.onAgentEnd([{ role: "assistant", stopReason: "error" }], bareCtx);
   await bareDriver.flushPresence();
-  assert.deepEqual(bare.conditions.map(strip), [{ code: "failed", source: "error", message: undefined, since: "number" }], "a failed turn with no batch and no error text still relays failed, with no invented message");
+  assert.deepEqual(bare.conditions.map(strip), [expected], "a failed turn with no batch and no error text relays the same condition");
   checks++;
   bareDriver.requestShutdown();
 

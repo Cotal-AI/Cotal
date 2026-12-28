@@ -7,7 +7,7 @@ import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError } from "@1jehuang/jcode-sdk";
-import { hardenPrivate, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
+import { hardenPrivate, reportedCondition, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
 import { jcodeSeatHome } from "./session-fork.js";
 import { JcodeProjectMcpConfig, PROJECT_MCP_FILES, writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
@@ -107,14 +107,15 @@ const PRESENCE_CONDITION_CODES: ReadonlySet<string> = new Set<PresenceConditionC
 ]);
 
 /** A failed turn's condition, relayed from the Harness's own error code. Only a `HarnessError` is
- *  relayed: it is what the Harness reported. A code outside the closed set reads `failed`, with
- *  the native code kept as `source`. Without this the seat read `waiting` with the error only in
+ *  relayed: it is what the Harness reported. Its message holds the provider's whole answer and stays
+ *  in this computer's log. A code outside the closed set reads `failed`, with the native code kept as
+ *  `source`. Without this the seat read `waiting` with the error only in
  *  its private log (#618). */
 export function jcodeTurnCondition(error: unknown, since = Date.now()): PresenceCondition | undefined {
   if (!(error instanceof HarnessError)) return undefined;
   const source = String(error.code);
   const code = (PRESENCE_CONDITION_CODES.has(source) ? source : "failed") as PresenceConditionCode;
-  return { code, source, message: error.message, since };
+  return reportedCondition(code, { source, since });
 }
 
 /** The activity line for a non-empty automatic queue. It names when the oldest item arrived, a fixed

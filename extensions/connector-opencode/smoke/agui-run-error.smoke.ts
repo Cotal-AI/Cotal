@@ -191,7 +191,7 @@ try {
   holdReads();
   const errored = fire({
     type: "session.error",
-    properties: { sessionID: A, error: { name: "APIError", data: { message: "upstream returned 500", statusCode: 500, isRetryable: true } } },
+    properties: { sessionID: A, error: { name: "APIError", data: { message: '500 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443"}', statusCode: 500, isRetryable: true } } },
   }).then(() => "returned" as const);
   const errorArm = await Promise.race([errored, sleep(600).then(() => "in flight" as const)]);
   check("barrier:the error arm is still in flight while the terminal's position read is held", errorArm === "in flight", errorArm);
@@ -209,8 +209,8 @@ try {
   // The failed turn says why in presence (SPEC §6), so no observer sees a bare idle for it.
   const failedPresence = otto();
   const { since: failedSince, ...failure } = failedPresence?.condition ?? { since: undefined };
-  check("condition:the failed turn reads idle with OpenCode's own error name and message as its condition",
-    failedPresence?.status === "idle" && JSON.stringify(failure) === JSON.stringify({ code: "failed", source: "APIError", message: "upstream returned 500" }) && typeof failedSince === "number",
+  check("condition:the failed turn reads idle with OpenCode's own error name and HTTP status as its condition",
+    failedPresence?.status === "idle" && JSON.stringify(failure) === JSON.stringify({ code: "failed", source: "APIError", message: "The turn failed (500)." }) && typeof failedSince === "number",
     { status: failedPresence?.status, condition: failedPresence?.condition });
 
   // ---- Turn 2: a real turn, then a USER ABORT. Not a failure, and the control that says so.
@@ -219,6 +219,10 @@ try {
   await sleep(2_000);
 
   await busy(A);
+  await fire({ type: "session.status", properties: { sessionID: A, status: { type: "retry", attempt: 1, message: "key sk-made-up-4f1c refused", next: Date.now() + 1_000 } } });
+  let retrying = otto();
+  for (let i = 0; i < 25 && !retrying?.activity?.startsWith("retrying"); i++, await sleep(200)) retrying = otto();
+  check("retrying:a call OpenCode tries again shows only that", retrying?.status === "working" && retrying.activity === "retrying", retrying);
   await fire({
     type: "session.error",
     properties: { sessionID: A, error: { name: "MessageAbortedError", data: { message: "The operation was aborted" } } },
@@ -461,7 +465,7 @@ try {
   check("empty:the turn after it closed exactly once, as a finish", a9i >= 0 && closesBetween(a9i, -1).length === 1 && closesBetween(a9i, -1)[0]?.type === "RUN_FINISHED", closesBetween(a9i, -1));
 
   // ---- Cell count, because a harness that threw early would DELETE cells rather than fail them.
-  const EXPECTED = 31;
+  const EXPECTED = 32;
   check(`every cell ran - ${EXPECTED} expected, a cell that vanishes is invisible without this`,
     pass + fail === EXPECTED, `${pass + fail} cells reported`);
 

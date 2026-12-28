@@ -488,10 +488,12 @@ try {
   const boundary = presenceLog.filter((e) => e.at >= failSentAt && e.at < failSeenAt + 600);
   const standing = boundary.at(-1)?.condition;
   check(
-    "failed turn relays Codex's native error as a rate-limit condition",
-    standing?.code === "rate_limit" && standing.source === "rateLimitExceeded" && standing.message === "fake rate limit",
+    "failed turn relays Codex's kind of error as a rate-limit condition",
+    standing?.code === "rate_limit" && standing.source === "rateLimitExceeded" && standing.message === "The model provider limits the number of requests.",
     boundary,
   );
+  check("and nothing the host published holds a word of the provider's answer",
+    ["sk-made-up", "ada@example.com", "gateway.example", "8443"].every((word) => !JSON.stringify(presenceLog).includes(word)), boundary);
   await dm("after-fail");
   const t6 = await waitFor("post-fail turn", () => turnStarts().find((t) => t.includes("after-fail")));
   check("loop released after the failed batch settled", !t6.includes("FAIL this"), t6);
