@@ -3,11 +3,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
-import { handOverToApp, npmHandover, selectExecutionProgram, type HandoverIo } from "../cotal.js";
+import { executionDescriptorPath, handOverToApp, npmHandover, selectExecutionProgram, type HandoverIo } from "../cotal.js";
 import { journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } from "../execution-transaction.js";
 import { answeringCopy } from "../../implementations/cli/src/lib/version.js";
 
@@ -177,6 +177,11 @@ cell("a foreground daemon lock without a unit or receipt keeps the npm copy", ()
   const lock = join(m.home, "daemon/daemon.lock");
   write(lock, "{}", 0o600);
   assert.equal(npmHandover(m.io, true), undefined);
+  write(lock, "", 0o600);
+  assert.deepEqual(npmHandover(m.io, true), { command: join(m.appRoot, "bin/cotal") }, "an ended daemon leaves its lock file empty");
+  write(m.io.units[0]!, "[Service]\n");
+  assert.equal(npmHandover(m.io, true), undefined, "a unit beside an empty lock file still counts");
+  rmSync(m.io.units[0]!);
   rmSync(lock);
   assert.deepEqual(npmHandover(m.io, true), { command: join(m.appRoot, "bin/cotal") });
 });
@@ -228,9 +233,14 @@ cell("--version says which copy answered, and only the second place says it", ()
 
 // The hand-over itself, in a process of its own: the driver calls the real handOverToApp with the real process.execve and a stand-in for the app's command.
 const driver = join(import.meta.dirname, "npm-handover-driver.ts");
+const installed = (dir: string): void => {
+  write(join(dir, "dist/cotal.js"), "// fixture bootstrap\n");
+  write(join(dir, "dist/cotal-program.js"), "// fixture program\n");
+};
 function child(name: string, args: string[], extra: Record<string, string> = {}) {
   const m = machine(name, "0.241.0", "0.241.0"), record = join(m.base, "received.txt"), pidFile = join(m.base, "pid.txt");
   write(join(m.appRoot, "bin/cotal"), [`#!/bin/sh`, `echo "$$" > '${pidFile}'`, `{ echo "args: $#"; for a in "$@"; do echo "arg: $a"; done; echo "marker: ${"$"}{COTAL_NPM_COMMAND-unset}"; echo "stdin: $(cat)"; } > '${record}'`, `exit ${"$"}{APP_EXIT:-0}`, ``].join("\n"), 0o755);
+  installed(m.pkg);
   const env = { PATH: process.env.PATH!, COTAL_HOME: m.home, DRIVER_APP_ROOT: m.appRoot, DRIVER_PACKAGE_ROOT: m.pkg, COTAL_NPM_COMMAND: "1", ...extra };
   return { m, record, pidFile, env, args, run: (input = "") => spawnSync(process.execPath, ["--import", "tsx", driver, ...args], { env, input, encoding: "utf8", timeout: 60_000 }) };
 }
@@ -250,6 +260,52 @@ cell("with nothing to hand over to, the npm program runs and its exit code stand
   assert.equal(done.status, 0);
   assert.match(done.stdout, /npm program ran: status/);
   assert.equal(existsSync(c.record), false, "the app's command did not run");
+});
+
+cell("a selection of an older npm install is neither used nor mentioned when the app takes the command", () => {
+  const c = child("exec-superseded", ["status"]), target = machine("superseded-target", undefined, "0.241.0");
+  installed(target.pkg);
+  publishExecutionTransaction(c.m.pkg, journalExecutionTransaction(c.m.pkg, retainExecutionGeneration(c.m.pkg, target.pkg)));
+  // npm put another version over the one that the selection was made for, with a bootstrap of its own.
+  installed(c.m.pkg); write(join(c.m.pkg, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.240.0" }));
+  const taken = c.run();
+  assert.equal(taken.status, 0);
+  assert.equal(taken.stderr, "", "nothing is said about a program that does not run");
+  assert.ok(existsSync(c.record), "the app's command ran");
+  rmSync(join(c.m.appRoot, "runtime/desktop-runtime.json"));
+  const own = c.run();
+  assert.match(own.stderr, /^Ignoring the retained Cotal selection because .*Running the package manager's installed program\.\n$/, "it is said once when this copy runs");
+  assert.match(own.stdout, /npm program ran: status/);
+});
+
+cell("a damaged selection doesn't keep the command from the app, and is an error when nothing else can run", () => {
+  const c = child("exec-damaged", ["status"]);
+  write(executionDescriptorPath(c.m.pkg), "{", 0o600);
+  const taken = c.run();
+  assert.equal(taken.status, 0, taken.stderr);
+  assert.equal(taken.stderr, "");
+  assert.ok(existsSync(c.record), "the app's command ran");
+  rmSync(join(c.m.appRoot, "runtime/desktop-runtime.json"));
+  const own = c.run();
+  assert.equal(own.status, 1);
+  assert.match(own.stderr, /; reinstall with npm install -g cotal-ai@latest\n$/);
+  assert.equal(own.stdout, "", "the npm program did not run");
+});
+
+cell("an account without a home folder starts the command, with the marker and without", () => {
+  const { pkg, home, base } = machine("no-home", "0.241.0", "0.241.0");
+  installed(pkg);
+  write(join(pkg, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.241.0", type: "module" }));
+  // The bootstrap itself, beside a program that says that it ran.
+  copyFileSync(join(import.meta.dirname, "../cotal.ts"), join(pkg, "cotal.ts"));
+  write(join(pkg, "cotal-program.ts"), 'console.log(`program ran, marker ${process.env.COTAL_NPM_COMMAND ?? "unset"}`);\n');
+  const unmapped = 'import os from "node:os"; import { syncBuiltinESMExports } from "node:module"; os.homedir = () => { throw new Error("no home folder"); }; syncBuiltinESMExports();';
+  for (const marker of [{}, { COTAL_NPM_COMMAND: "1" }]) {
+    const done = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", `data:text/javascript,${encodeURIComponent(unmapped)}`, join(pkg, "cotal.ts"), "status"],
+      { env: { PATH: process.env.PATH!, COTAL_HOME: home, XDG_CONFIG_HOME: base, ...marker }, encoding: "utf8", timeout: 60_000 });
+    assert.equal(done.stdout, "program ran, marker unset\n", done.stderr);
+    assert.equal(done.status, 0);
+  }
 });
 
 await cell2("the same process takes the signals: the app's command has this process's id, and SIGTERM ends it", async () => {

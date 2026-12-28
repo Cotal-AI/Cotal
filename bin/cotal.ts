@@ -742,7 +742,11 @@ function serviceKeepsNpm({ home, uid, units }: HandoverIo, lib: string): boolean
     names = readdirSync(state);
   } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT" || unitThere(); }
   if (SERVICE_BUSY.some(name => names.indexOf(name) >= 0)) return true;
-  if (names.indexOf("service-unit.json") < 0) return names.indexOf("daemon.lock") >= 0 || unitThere();
+  if (names.indexOf("service-unit.json") < 0) {
+    // The lock file stays after a daemon ended or was removed. Only an empty one says that nothing holds it.
+    try { if (names.indexOf("daemon.lock") >= 0 && lstatSync(join(state, "daemon.lock")).size > 0) return true; } catch { return true; }
+    return unitThere();
+  }
   let receipt: Record<string, unknown>, unit: Buffer | undefined;
   try {
     receipt = JSON.parse(String(readPrivateServiceFile(join(state, "service-unit.json"), uid)));
@@ -794,13 +798,25 @@ export function handOverToApp(io: HandoverIo): void {
   try { io.execve!(decision.command, [decision.command].concat(io.args), io.env); } catch { /* the npm copy runs as before */ }
 }
 
-function handoverIo(packageRoot: string, selectedRoot: string): HandoverIo {
+/** The program of this copy that runs, after `handOver` had its turn: what the choice has to say, and an error in it, matter only when nothing took this start over. */
+export function chooseExecutionProgram(root: string, handOver: ((selectedRoot: string, runs: boolean) => void) | undefined, say: (line: string) => void): ReturnType<typeof selectExecutionProgram> | undefined {
+  const lines: string[] = [];
+  let selected: ReturnType<typeof selectExecutionProgram> | undefined;
+  try { selected = executionProgram(root, true, line => lines.push(line)); }
+  catch (error) { lines.push(`${error instanceof Error ? error.message : String(error)}; reinstall with npm install -g cotal-ai@latest`); }
+  if (handOver) handOver(selected ? selected.root : root, Boolean(selected));
+  lines.forEach(say);
+  return selected;
+}
+
+function handoverIo(packageRoot: string, selectedRoot: string, runs: boolean): HandoverIo {
   const replace = (process as NodeJS.Process & { execve?: HandoverIo["execve"] }).execve;
   return {
     platform: process.platform, env: process.env, args: process.argv.slice(2), packageRoot, selectedRoot, appRoot: APP_ROOT,
     appParents: ["/", "/usr", "/usr/lib"], nodeVersion: process.versions.node,
     home: process.env.COTAL_HOME || join(homedir(), ".cotal"), units: [process.env.XDG_CONFIG_HOME, join(homedir(), ".config")].filter(Boolean).map(dir => join(dir!, "systemd", "user", "cotal-daemon.service")), owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
-    tty: isatty(2), execve: typeof replace === "function" ? replace.bind(process) : undefined, write: line => { fs.writeSync(2, `${line}\n`); },
+    // The line for an older app says that this copy runs.
+    tty: runs && isatty(2), execve: typeof replace === "function" ? replace.bind(process) : undefined, write: line => { fs.writeSync(2, `${line}\n`); },
   };
 }
 
@@ -809,18 +825,19 @@ export function startExecutionProgram(): void {
   if (Reflect.get(globalThis, executionStarted)) return;
   Object.defineProperty(globalThis, executionStarted, { value: true });
   ensureSupportedNode();
-  let selected: ReturnType<typeof selectExecutionProgram> | undefined;
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : "..");
   const direct = startedHere();
   if (direct && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
-  try { selected = executionProgram(packageRoot, true, message => process.stderr.write(`${message}\n`)); }
-  catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}; reinstall with npm install -g cotal-ai@latest\n`);
-    process.exitCode = 1;
-  }
-  if (selected) {
-    // Before the guard, which counts a start of this copy that the hand-over ends here.
-    if (direct) handOverToApp(handoverIo(packageRoot, selected.root));
+  const handOver = (selectedRoot: string, runs: boolean): void => {
+    // Looking up this account's home folder can fail, so only a start that npm's command marked does it.
+    try { if (process.platform === "linux" && process.env.COTAL_NPM_COMMAND === "1") handOverToApp(handoverIo(packageRoot, selectedRoot, runs)); }
+    catch { /* this copy runs as before */ }
+    delete process.env.COTAL_NPM_COMMAND;
+  };
+  // Before the guard, which counts a start of this copy that the hand-over ends here.
+  let selected = chooseExecutionProgram(packageRoot, direct ? handOver : undefined, line => process.stderr.write(`${line}\n`));
+  if (!selected) process.exitCode = 1;
+  else {
     selected = guardExecutionStart(packageRoot, selected);
     if (!import.meta.url.endsWith(".ts")) {
       const logicalEntry = realpathSync.native(fileURLToPath(import.meta.url));
