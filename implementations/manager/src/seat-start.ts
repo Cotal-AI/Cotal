@@ -43,7 +43,7 @@ async function startupFailureDetail(a: ManagedAgent, outcome: "failed" | "exited
     if (a.handle.waitForExit)
       await withTimeout(a.handle.waitForExit(), 10_000, "seat exit was not confirmed within 10000ms");
     const diagnostic = a.handle.exitInfo?.()?.diagnostic?.replace(/\p{Cs}/gu, "\uFFFD");
-    if (diagnostic) return `${a.name}: ${diagnostic}`;
+    if (diagnostic) return outcome === "failed" ? `${a.name}: ${diagnostic}` : `${a.name}: ${failure}. Its last output: ${diagnostic}`;
   } catch (error) {
     return `${a.name}: ${failure}; ${rejectionText(error).replace(/\p{Cs}/gu, "\uFFFD")}. See the manager log.`;
   }

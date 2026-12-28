@@ -191,8 +191,8 @@ try {
           }
           for (const isOnce of [true, false]) {
             const end = await stoppedWake(standIn.endpoint, "program", isOnce, 700);
-            assert.deepEqual([end.reply, end.done], [{ ok: false, error: "stand-in: the program's last words" }, ["exit watched", ...(isOnce ? ["task ended"] : []), "outcome failed startup-not-confirmed"]],
-              `a ${isOnce ? "once" : "standing"} seat whose program ends while its reader is awaited says what the program said`);
+            assert.deepEqual([end.reply, end.done], [{ ok: false, error: "stand-in: the seat exited before startup confirmation completed. Its last output: the program's last words" }, ["exit watched", ...(isOnce ? ["task ended"] : []), "outcome failed startup-not-confirmed"]],
+              `a ${isOnce ? "once" : "standing"} seat whose program ends while its reader is awaited says so and what the program said`);
             assert.ok(end.tookMs < 5_000, `the program's end ends the wait: ${end.tookMs} ms`);
           }
         }
@@ -352,7 +352,7 @@ try {
       process.kill((agent as unknown as { handle: { pid: number } }).handle.pid, "SIGTERM");
       const endedAt = Date.now(), ended = await resultOf(goal);
       assert.equal(ended?.state, "failed", `the start of an agent whose program ended fails: ${JSON.stringify(ended)}`);
-      assert.match(ended?.data?.error ?? "", /the seat exited before startup confirmation completed/, "and names the program's end");
+      assert.match(ended?.data?.error ?? "", /: the seat exited before startup confirmation completed\. Its last output: /, "and names the program's end");
       assert.ok(Date.now() - endedAt < 8_000, `soon after it: ${Date.now() - endedAt} ms`);
       assert.ok(await until(() => !liveAgents.has(name), 20_000), `${name} is gone`);
       if (agent.once) assert.equal((await resultOf(agent.once.ref.goalId))?.state, "cancelled", "its task has ended too");
