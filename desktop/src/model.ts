@@ -195,6 +195,18 @@ export function sameProvider(left: string | undefined, right: string | undefined
   try { return canonicalProvider(left) === canonicalProvider(right); } catch { return false; }
 }
 
+/** One text for the different ways to write the same web address: scheme and host in lower case, without the default port and the slash at the end,
+ *  and with the service's default path. An address with a user name, a password, a query or a fragment, or one that is not http or https, stays as
+ *  it is written. */
+export const plain = (address: string): string => {
+  try {
+    const { protocol, origin, pathname, username, password, search, hash } = new URL(address);
+    return /^https?:$/.test(protocol) && !(username || password || search || hash) ? origin + (pathname.replace(/\/+$/, "") || "/api/auth") : address;
+  } catch { return address; }
+};
+/** The sign-in service behind an address. Cotal Cloud has two addresses for one. */
+export const signInService = (address: string): string => { const written = plain(address); return isCotalCloudIdp(written) ? COTAL_CLOUD_IDP : written; };
+
 /** What a person calls the place they sign in to. */
 export const hostOf = (provider: string): string => isCotalCloudIdp(provider) ? "Cotal Cloud" : new URL(provider).host;
 /** The same for what may be no address, which has none. */
