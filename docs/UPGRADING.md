@@ -11,11 +11,11 @@ Agents that already run keep what they have. With an older Manager or an older c
 The same holds for an agent that you start with `cotal spawn`: it gets your own file permission when its persona names no `capabilities`, and with the shipped default persona, which now has `fileAccess: starter`. An untouched copy of the earlier default persona is updated. An edited one stays as it is; add the line to it if you want the same.
 `cotal spawn --no-files` starts an agent without the permission. A Manager of an earlier release refuses that switch, and it ignores `fileAccess`.
 
-An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, a persona with `fileAccess: starter`, as the shipped default persona now has, gets it as well. Write `capabilities: []` for that agent to start it without. A team that already runs keeps what it has, and this makes none of its agents stale.
+An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the team file lists `capabilities` for it. Write `capabilities: []` for that agent to start it without. The team keeps what it got until you stop it and start it again, also when your own permission is taken away in between. A team that already runs keeps what it has, and this makes none of its agents stale.
 
 A helper that a [workflow](workflows.mdx) starts gets the file permission that the run's starter held when the run began, under the same condition. On a mesh with sign-in the starter must still hold it, except an agent with `admin` on a hosted space. Where a person's grant cannot be read, the helper gets none. Write `capabilities: []` in its persona to start it without.
 
-A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts on a mesh with sign-in gets no file permission from that person.
+A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
 
 ## The default persona's channel access
 
