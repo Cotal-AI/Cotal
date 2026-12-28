@@ -135,7 +135,7 @@ interface OAuthError {
   /** The answer was read, and it names no reason the way a sign-in server does. */
   unnamed?: true;
 }
-async function oauthError(res: Response, cancel?: AbortSignal): Promise<OAuthError> {
+async function oauthError(url: string, res: Response, cancel?: AbortSignal): Promise<OAuthError> {
   try {
     const body: unknown = await res.json();
     if (body === null || typeof body !== "object" || Array.isArray(body)) return { unnamed: true };
@@ -148,8 +148,9 @@ async function oauthError(res: Response, cancel?: AbortSignal): Promise<OAuthErr
       ...(named ? {} : { unnamed: true }),
     };
   } catch (error) {
-    // An unreadable error body is treated as "no detail", unless the caller cancelled mid-read.
+    // An unreadable error body is treated as "no detail", unless the caller cancelled mid-read. One that never ends is no answer.
     throwIfCancelled(cancel);
+    if (error instanceof DOMException && error.name === "TimeoutError") throw new IdpRequestTimeoutError(stalledBody(url));
     return error instanceof SyntaxError ? { unnamed: true } : {};
   }
 }
@@ -176,7 +177,7 @@ export class IdpUnreachableError extends Error {
   readonly remedy = "check that this computer can reach the identity provider, then retry the original command";
 }
 
-/** The HTTP request deadline elapsed before the provider sent response headers. */
+/** The HTTP request deadline elapsed before the provider's answer was complete. */
 class IdpRequestTimeoutError extends IdpUnreachableError {}
 
 /** The IdP answered a token request with a server error. */
@@ -267,6 +268,8 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
   }
 }
 
+const stalledBody = (url: string): string => `idp request to ${url} timed out reading the response body - the IdP flushed headers then stalled`;
+
 /** Read a JSON body under the SAME normalization as {@link idpFetch}. The request timeout can fire
  *  DURING the body read (an IdP that flushes headers then stalls or truncates the body), and that
  *  abort is raised from `res.json()` — outside idpFetch's catch — so without this it would leak a
@@ -278,7 +281,7 @@ async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal, notJ
   } catch (e) {
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
-      throw new IdpUnreachableError(`idp request to ${url} timed out reading the response body - the IdP flushed headers then stalled`);
+      throw new IdpUnreachableError(stalledBody(url));
     throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`, notJson && e instanceof SyntaxError ? { cause: notJson } : undefined);
   }
 }
@@ -347,7 +350,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
   }
   if (!res.ok) {
-    const e = await oauthError(res, opts.signal);
+    const e = await oauthError(`${base}/device/code`, res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
       `idp login: ${base} refused the device authorization (${e.error ?? `HTTP ${res.status}`}: ${e.error_description ?? "no detail"})`,
       // A Cotal server has this route and names its reason. Whatever stands before it may ask to wait.
@@ -406,6 +409,12 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   // still unreachable then, that is the refusal, not an expiry the person could not have caused.
   let intervalSec = Math.max(1, grant.interval || 5);
   let unanswered: IdpUnreachableError | undefined;
+  const noAnswer = (error: unknown): void => {
+    if (!(error instanceof IdpUnreachableError)) throw error;
+    // RFC 8628 §3.5 requires slower polling after a connection timeout.
+    if (error instanceof IdpRequestTimeoutError) intervalSec *= 2;
+    unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${error.message}`);
+  };
   for (;;) {
     const remaining = Math.max(0, deadline - Date.now());
     const interval = intervalSec * 1000;
@@ -424,13 +433,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
           client_id: opts.clientId,
         }),
       }, opts.signal, Math.min(idpTimeoutMs(), Math.ceil(remainingForPoll)));
-    } catch (e) {
-      if (!(e instanceof IdpUnreachableError)) throw e;
-      // RFC 8628 §3.5 requires slower polling after a connection timeout.
-      if (e instanceof IdpRequestTimeoutError) intervalSec *= 2;
-      unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);
-      continue;
-    }
+    } catch (error) { noAnswer(error); continue; }
     await refuseRedirect(poll, `${base}/device/token`);
     if (poll.status >= 500) {
       await poll.body?.cancel().catch(() => {});
@@ -445,12 +448,12 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       continue;
     }
     if (poll.ok) {
-      const tok = await idpJson<{ access_token: string; expires_in: number }>(`${base}/device/token`, poll, opts.signal);
+      const tok = await idpJson<{ access_token: string; expires_in: number } | null>(`${base}/device/token`, poll, opts.signal);
       // Bound the session lifetime like the device grant's timing fields above (finite, positive,
       // not past a year). `expiresAt` is advisory only — the server is the revocation authority —
       // so this is a legibility/symmetry guard, not a security boundary: it refuses a hostile
       // `expires_in: 1e12` rather than caching it and printing "Session cached … until <year 33000>".
-      if (typeof tok.access_token !== "string" || !tok.access_token || !sane(tok.expires_in, 31_536_000))
+      if (!tok || typeof tok.access_token !== "string" || !tok.access_token || !sane(tok.expires_in, 31_536_000))
         throw new Error(`idp login: ${base} returned a malformed token response`);
       // Defense-in-depth for the revocation model: we cache the OPAQUE session handle precisely so
       // that IdP revocation bites at the next /token fetch. A JWT outlives its session, so if a
@@ -460,7 +463,9 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
         throw new Error(`idp login: ${base} returned a JWT as the device access token - the session token must be an opaque revocable handle, refusing to cache it; re-run \`cotal login\` after fixing the IdP`);
       return { token: tok.access_token, expiresAt: Math.floor(Date.now() / 1000) + tok.expires_in };
     }
-    const e = await oauthError(poll, opts.signal);
+    let e: OAuthError;
+    try { e = await oauthError(`${base}/device/token`, poll, opts.signal); }
+    catch (error) { noAnswer(error); continue; }
     if (e.error === "authorization_pending") continue;
     if (e.error === "slow_down") {
       intervalSec += 5;

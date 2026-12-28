@@ -457,7 +457,7 @@ export function moveFailure(error: unknown, previous?: string): unknown {
 export function approvalUrl(value: unknown): string {
   if (typeof value !== "string") throw new Error("No approval URL was provided.");
   const url = new URL(value);
-  if (url.username || url.password || (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname)))) throw new Error("The approval page must use HTTPS or a loopback address.");
+  if (url.username || url.password || (url.protocol !== "https:" && !(url.protocol === "http:" && /^(?:127(?:\.\d{1,3}){3}|\[::1\])$/.test(url.hostname)))) throw new Error("The approval page must use HTTPS or a loopback address.");
   return url.href;
 }
 

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 use url::{Host, Url};
 
 #[cfg(feature = "desktop")]
@@ -699,7 +699,7 @@ pub fn browser_url(value: &str) -> Result<Url, String> {
         return Err("The browser URL is too long.".into());
     }
     let u = Url::parse(value).map_err(|_| "Invalid browser URL.".to_string())?;
-    let loopback = matches!(u.host(), Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST)
+    let loopback = matches!(u.host(), Some(Host::Ipv4(ip)) if ip.is_loopback())
         || matches!(u.host(), Some(Host::Ipv6(ip)) if ip == Ipv6Addr::LOCALHOST);
     if !u.username().is_empty()
         || u.password().is_some()
@@ -1186,6 +1186,7 @@ mod tests {
         for input in [
             "https://example.com/approve?code=ABC",
             "http://127.0.0.1:8080/approve",
+            "http://127.0.0.2:8080/approve",
             "http://[::1]:8080/approve",
         ] {
             assert!(browser_url(input).is_ok());
