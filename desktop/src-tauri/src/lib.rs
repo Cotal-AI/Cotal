@@ -48,6 +48,8 @@ pub mod update_receipt;
 pub mod presence;
 pub mod first_paint;
 pub mod setup_state;
+#[cfg(any(test, windows))]
+pub mod started_by;
 #[cfg(all(windows, feature = "desktop"))]
 mod setup_finish;
 
