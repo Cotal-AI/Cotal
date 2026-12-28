@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { decodeJwt } from "jose";
 import { assertLifecycleToken, contractDigest, parseServiceRegistrationWitness, resolveAuthProvider, serviceWitnessDigest, ServiceAuthorityTransportError, singleDocumentClosure, VOID_SCHEMA_DIGEST, writeSecretFileAtomic, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
-import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, homeCotalDir, isDiskFull, readLocalRecordSource, SKILLS_FROM_CLOUD_NOTICE, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { claimIdentityRecord, codeSpan, findMesh, FROM_CLOUD_NOTICE, FsSecretStore, homeCotalDir, isDiskFull, readLocalRecordSource, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { ACCOUNT_MISMATCH_MESSAGE, connectCheck, readDaemonServiceIdentity } from "./connect.js";
 import type { RegisterResult } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
@@ -287,7 +287,7 @@ export function registerAnswer(result: ServiceAuthorityResult, ids: Ids): Regist
       const w = result.witness;
       return { outcome: "registered", ...ids,
         witness: { accountPublicKey: w.accountPublicKey, space: w.space, endpoint: w.endpoint, instanceId: w.instanceId, registrationRevision: w.registrationRevision, processEpoch: w.processEpoch },
-        message: `Registered with the space; this computer is not connected yet. ${SKILLS_FROM_CLOUD_NOTICE}` };
+        message: `Registered with the space; this computer is not connected yet. ${FROM_CLOUD_NOTICE}` };
     }
     case "denied": {
       const known = Object.hasOwn(DENIED, result.reason);

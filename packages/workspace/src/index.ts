@@ -35,6 +35,7 @@ export * from "./manager-shutdown.js";
 export * from "./manager-name.js";
 export { loadRoster } from "./manager-roster.js";
 export * from "./seat-cap.js";
+export * from "./serve-choice.js";
 export * from "./manager-max-agents.js";
 export * from "./flags.js";
 // Lifted to @cotal-ai/core so the connector roster escapes presence text by the same rule;
@@ -64,6 +65,7 @@ export * from "./prompt-input.js";
 export * from "./provenance.js";
 export * from "./mesh-registry.js";
 export * from "./cotal-home.js";
+export * from "./from-cloud-notice.js";
 export * from "./mcp-consent.js";
 export * from "./skills-consent.js";
 export * from "./full-access.js";
@@ -135,14 +137,15 @@ export {
   LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, unsearchableFolder, shellPath,
   localRecordName, protectedFileAccessAvailable, assertProtectedFileAccess, prepareCotalHomeForWrite,
   assertCotalHomeWriteProtection, localRecordObject, localRecordText, privateGroupGap, protectedPathPolicy,
-  localWriterGap, openFolderWriterGap, assertProtectedEntry, protectedLocalDirectory, protectedResolvedDirectory,
+  localWriterGap, openFolderWriterGap, assertProtectedEntry, protectedLocalDirectory, protectedResolvedDirectory, directoryWriteRepair,
   protectedLocalEntry, protectedLocalEntries, protectedCredentialReference, credentialFileExposure,
   assertExternalCredentialExport, decodeLocalJson, ProtectedRecordStore,
   type LocalRecordAccess, type SavedLocalRecord, type LocalRecordSnapshot, type AccountDatabase, type ProtectedPathPolicy,
 } from "./protected-records.js";
 export { windowsWriterGap, type WindowsAce, type WindowsSecurity } from "./windows-writer-gap.js";
 export { localWriterGapWin32 } from "./windows-writer-check.js";
-export { keepPrivateDir, keepSecretFile, lookBeforeHardening } from "./private-dir.js";
+export { keepPrivateDir, keepSecretFile, lookBeforeHardening, windowsHomeAcl, windowsHomeWriteProblem } from "./private-dir.js";
+export { windowsFolderPermissions, windowsFolderReviewFile } from "./folder-permissions-win32.js";
 export * from "./agent-grants.js";
 export * from "./signer-export.js";
 export * from "./credential-actions.js";

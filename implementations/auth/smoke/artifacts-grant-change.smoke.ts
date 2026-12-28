@@ -1,10 +1,10 @@
 /**
  * What an agent may open follows its grant, with the shipped auth service, callout and delivery daemon on a
- * real nats-server. The grant of a living agent is edited, its lifecycle stays, and whoever edits it calls
- * `narrowGrantedReads`:
+ * real nats-server. The grant of a living agent is edited while its lifecycle stays the same:
  *  - a channel that is taken away: files, durable joins and mediated history refuse it from then on, on the
  *    connection the agent already has and in the middle of a download. The broker follows at the next connect;
- *  - a channel that is added, or given back: that call never opens it. Provisioning does.
+ *  - `restoreGrantedReads` gives a channel back within the mint-time ceiling, and files and mediated
+ *    history serve it on the same connection. Adding a channel above the ceiling still takes provisioning.
  *
  * Run: pnpm smoke:artifacts-grant-change   (needs nats-server on PATH)
  */
@@ -26,7 +26,7 @@ import { deriveOwnerForIdpSubject, findManagedActor, grantActor, grantManagedAct
 import { startDeliveryService, type DeliveryServiceHandle } from "../../delivery/src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
-const EXPECTED_CELLS = 34;
+const EXPECTED_CELLS = 43;
 const { check, finish, passed, failed } = createSuite();
 /** "ok" with the right content, or the exact refusal. Anything else, a timeout too, is neither. */
 const outcome = async (p: Promise<boolean>): Promise<string> => p.then((right) => right ? "ok" : "wrong content", (e: Error) =>
@@ -85,7 +85,7 @@ try {
   /** The committed row, read again on every call. */
   const committed = async (g: Agent) => {
     const row = findManagedActor(a.stateDir, owner, g.actor);
-    if (!row?.lifecycleUid) throw new Error(`no grant for ${g.actor}`);
+    if (row?.lifecycleUid !== g.uid) throw new Error(`no current grant for ${g.actor} at ${g.uid}`);
     return { owner, actor: g.actor, lifecycleUid: row.lifecycleUid, allowSubscribe: row.allowSubscribe };
   };
   const target = (g: Agent) => ({ owner, actor: g.actor, lifecycleUid: g.uid });
@@ -99,9 +99,10 @@ try {
     await provision(g, read, durableMembership);
     return g;
   };
-  const connectAs = async (g: Agent): Promise<CotalEndpoint> => {
+  const connectAs = async (g: Agent, onConnection?: () => void): Promise<CotalEndpoint> => {
     const ep = new CotalEndpoint({ space: a.space, servers: fx.servers, bearer: await exchange({ owner, actor: g.actor, actorToken: g.actorToken }), sentinelCreds: a.sentinelCreds,
-      lifecycleUid: g.uid, card: { owner, actor: g.actor, name: g.actor, kind: "agent" }, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false });
+      lifecycleUid: g.uid, card: { owner, actor: g.actor, name: g.actor, kind: "agent" }, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, onConnection });
+    if (onConnection) ep.on("transport", onConnection);
     ep.on("error", () => {});
     endpoints.push(ep);
     await ep.start();
@@ -160,6 +161,22 @@ try {
   is("given back: narrowing does not open it again", await opens(ep), refused("fetch-begin"));
   await provision(worker, [channel, other]);
   is("provisioning does", await opens(ep), "ok");
+
+  const restoredWorker = await enroll("restored", [channel, other]);
+  let connections = 0;
+  const staying = await connectAs(restoredWorker, () => { connections++; });
+  const atStart = connections;
+  is("before the cut the file opens", await opens(staying), "ok");
+  is("before the cut mediated history serves the post", await mediated(staying), "ok");
+  grant(restoredWorker, [other]);
+  is("the cut is confirmed", await narrow(restoredWorker), "narrowed");
+  is("after the cut the file is refused", await opens(staying), refused("fetch-begin"));
+  is("after the cut mediated history is refused", await mediated(staying), `Error: readHistory: channel "${channel}" is not within your read ACL [${other}] - refused`);
+  grant(restoredWorker, [channel, other]);
+  is("the restored reads are confirmed", await provisioner.restoreGrantedReads(target(restoredWorker), () => committed(restoredWorker)), "restored");
+  is("after restoration the file opens with the original bytes", await opens(staying), "ok");
+  is("after restoration mediated history serves the original post", await mediated(staying), "ok");
+  check("cut and restoration used the same broker connection without a transport change", atStart > 0 && connections === atStart, { atStart, connections });
 
   grant(worker, [other]);
   is("provisioning that asks for more than the grant returns what it recorded", `${await provision(worker, [channel, other])}, record ${await recorded(worker)}`, `${other}, record ${JSON.stringify([other])}`);

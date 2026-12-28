@@ -27,6 +27,7 @@ import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-op
 import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
 import { signInLinkObstacle, signInLinkRefusal } from "./sign-in-link.js";
 import { linkCodexSkills } from "./seat-skills.js";
+import { checkLinuxSandbox } from "./linux-sandbox.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -222,6 +223,7 @@ export const codexConnector: Connector = {
   fixedOptions: CODEX_FIXED_OPTIONS,
 
   supportsLaunchValidation: true,
+  preflightLaunch: (opts, cwd) => checkLinuxSandbox(opts, cwd, () => codexConnector.buildLaunch({ ...opts, validateOnly: true }).env ?? {}),
   // `cotal setup` asks without a launch. It sets up the plugin for the person's own conversations, which need no link.
   launchUnavailable: (opts) => opts && signInLinkRefusal(),
   launchObstacle: signInLinkObstacle,
@@ -239,7 +241,8 @@ export const codexConnector: Connector = {
     // child has exited.
     const artifacts: string[] = [];
     const env: Record<string, string> = {
-      ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow }),
+      // The Linux sandbox check needs the refreshed PATH that custody gives the seat at spawn.
+      ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow, ...(process.platform === "linux" && { path: opts.resolvedPath }) }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts), ...skillsEnv(opts.skills),
@@ -354,7 +357,7 @@ export const codexConnector: Connector = {
     if (tier && "service_tier" in overrides) throw new Error(TIER_CONFLICT);
     if (hasOverrides) env.COTAL_CODEX_CONFIG = JSON.stringify(overrides);
 
-    if (opts.validateOnly) return { command: "", args: [] };
+    if (opts.validateOnly) return { command: "", args: [], env };
     if (opts.skills) linkCodexSkills(opts, opts.skills.view);
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
     // signal-less runtime. Minted here, after every refusal, because minting makes its socket

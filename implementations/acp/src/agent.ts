@@ -83,7 +83,7 @@ export const SETTLE_MS = 2_000;
 /** How long a prompt's answer waits for the seat's usage after its turn. A client such as T3 Code
  *  files a turn's usage only when it arrives before the prompt answers; a later one still goes. */
 const USAGE_MS = 3_000;
-/** How long a failed run waits for the seat's presence condition, which carries the harness's text
+/** How long a failed run waits for the seat's presence condition, which names the reason
  *  and travels apart from the run's `RUN_ERROR`. */
 const CONDITION_MS = 2_000;
 const CONDITION_POLL_MS = 50;
@@ -315,7 +315,7 @@ interface Bridge {
   readonly close: () => Promise<void>;
 }
 
-/** Why a run of the turn failed: the harness's text and kind from the seat's presence condition, which
+/** Why a run of the turn failed: the sentence and kind from the seat's presence condition, which
  *  a connector writes apart from the run's `RUN_ERROR` and may write after it. */
 async function runFailure(opened: Promise<Mesh> | undefined, session: Session, turn: Turn, said: string | undefined): Promise<RequestError> {
   const seat = session.seat;

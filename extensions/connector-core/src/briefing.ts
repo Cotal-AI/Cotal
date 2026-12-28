@@ -52,30 +52,63 @@ export const REPLY_ETIQUETTE =
   "Every message can wake its receiver. Cotal requires no reply, so a message that needs no answer " +
   "can stay unanswered, and two agents that only confirm or thank each other can keep waking each other.";
 
-/** The briefing for one agent, using the same gated catalog as tool registration. A gateway
- *  passes the tools its server offers and its connection grants. */
-export function briefing(config: AgentConfig, harness: BriefingHarness, offered?: ReadonlySet<string>): string {
+/** What decides an agent's briefing. A launcher knows it before the seat has a configuration. */
+export type BriefingConfig = Pick<AgentConfig, "name" | "displayName" | "role" | "space" | "capabilities" | "feedbackKey" | "guidance"> & { readonly creds?: unknown; readonly userAuth?: unknown };
+type Part = "orientation" | "tools" | "feedback" | "peers" | "workflows" | "channels" | "reply" | "attention" | "etiquette";
+
+const identity = (config: BriefingConfig): string =>
+  `You are connected to the Cotal mesh as "${config.displayName ?? config.name}"${config.role ? ` (role: ${config.role})` : ""} in space "${config.space}".`;
+
+/** Every paragraph after the identity line, with only the sentences whose tools this agent has. */
+function paragraphs(config: BriefingConfig, harness: BriefingHarness, offered?: ReadonlySet<string>): [Part, string][] {
   const arrives = ARRIVES[harness];
-  const tools = new Set(cotalToolSpecs(config, harness, undefined, offered).map((spec) => spec.name));
+  // The catalog's list of tools depends on nothing else in the configuration.
+  const tools = new Set(cotalToolSpecs(config as AgentConfig, harness, undefined, offered).map((spec) => spec.name));
   const meshFirst = tools.has("cotal_spawn") ? MESH_FIRST_STEER :
     DELEGATION_GUIDANCE;
-  const guidance = [
-    ORIENTATION_BOOTSTRAP,
-    TOOL_STEER,
-    tools.has("cotal_feedback") ? feedbackLine(config).trim() : "Feedback is not available through this connection.",
-    meshFirst,
-    tools.has("cotal_run") ? WORKFLOW_STEER : "Durable workflow runs are not available through this connection.",
-    CHANNEL_GUIDANCE,
-    `Other agents here can message you. ${arrives ? `${arrives} ` : ""}${REPLY_GUIDANCE}`,
-    ATTENTION_GUIDANCE,
-    REPLY_ETIQUETTE,
-  ].map((paragraph) => paragraph.split(/(?<=[.!?]) +/).filter((sentence) =>
+  const all: [Part, string][] = [
+    ["orientation", ORIENTATION_BOOTSTRAP],
+    ["tools", TOOL_STEER],
+    ["feedback", tools.has("cotal_feedback") ? feedbackLine(config).trim() : "Feedback is not available through this connection."],
+    ["peers", meshFirst],
+    ["workflows", tools.has("cotal_run") ? WORKFLOW_STEER : "Durable workflow runs are not available through this connection."],
+    ["channels", CHANNEL_GUIDANCE],
+    ["reply", `Other agents here can message you. ${arrives ? `${arrives} ` : ""}${REPLY_GUIDANCE}`],
+    ["attention", ATTENTION_GUIDANCE],
+    ["etiquette", REPLY_ETIQUETTE],
+  ];
+  return all.map(([part, paragraph]): [Part, string] => [part, paragraph.split(/(?<=[.!?]) +/).filter((sentence) =>
     // A gateway can narrow any tool, not just the optional native tools above.
     (sentence.match(/\bcotal_[a-z][a-z_]*\b/g) ?? []).every((name) => tools.has(name)),
-  ).join(" ")).filter(Boolean);
-  return [
-    `You are connected to the Cotal mesh as "${config.displayName ?? config.name}"${config.role ? ` (role: ${config.role})` : ""} in space "${config.space}".`,
-    ...guidance,
-    ...(config.guidance ? [config.guidance] : []),
-  ].join("\n\n");
+  ).join(" ")]).filter(([, paragraph]) => paragraph);
+}
+
+/** The briefing for one agent, using the same gated catalog as tool registration. A gateway
+ *  passes the tools its server offers and its connection grants. */
+export function briefing(config: BriefingConfig, harness: BriefingHarness, offered?: ReadonlySet<string>): string {
+  return [identity(config), ...paragraphs(config, harness, offered).map(([, paragraph]) => paragraph), ...(config.guidance ? [config.guidance] : [])].join("\n\n");
+}
+
+/** Claude Code keeps about 4,100 characters of a tool server's instructions and drops the rest without
+ *  an error (measured with 2.1.358). What the server says stays below that, whatever the agent, its role and its space are called. */
+export const CLAUDE_INSTRUCTIONS_LIMIT = 4_000;
+
+/** What the tool server of a session with its own identity says, in this order. A session that joins with `cotal_connect` gets the
+ *  `gateway` briefing instead. */
+const CLAUDE_SERVER_PARTS: readonly Part[] = ["orientation", "tools", "reply", "channels", "etiquette"];
+
+/** The part of the briefing that Claude Code takes as the instructions of the cotal tool server. */
+export function claudeServerInstructions(config: BriefingConfig): string {
+  const parts = new Map(paragraphs(config, "claude-code"));
+  const said = CLAUDE_SERVER_PARTS.map((part) => parts.get(part)).filter((paragraph) => paragraph !== undefined);
+  const text = [identity(config), ...said].join("\n\n");
+  // A role and a space have no length limit of their own. Both are addresses, so names that don't fit are left out whole, never cut.
+  return text.length <= CLAUDE_INSTRUCTIONS_LIMIT ? text
+    : ["You are connected to the Cotal mesh. cotal_orientation shows your name, your role and your space.", ...said].join("\n\n");
+}
+
+/** The rest of the briefing, and what the agent's owner chose for it. A launch puts it in Claude's system prompt. */
+export function claudeLaunchInstructions(config: BriefingConfig): string {
+  const rest = paragraphs(config, "claude-code").filter(([part]) => !CLAUDE_SERVER_PARTS.includes(part)).map(([, paragraph]) => paragraph);
+  return [...rest, ...(config.guidance ? [config.guidance] : [])].join("\n\n");
 }

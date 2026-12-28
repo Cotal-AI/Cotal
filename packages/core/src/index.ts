@@ -67,6 +67,7 @@ export {
   type EpLedgerAuthority, type EpServeHandle, type EpPrincipalServeContext, type EpPrincipalCommandDef,
   type DescribeView, type DescribeAuthorization, type DescribeAnswer,
 } from "./endpoint-serve.js";
+export { assertServiceRequestAdmitted } from "./service-request-admission.js";
 export { hasStoredOrigin } from "./endpoint-provenance.js";
 export * from "./endpoint-describe-observation.js";
 export * from "./endpoint-verbs.js";
@@ -94,7 +95,7 @@ export * from "./safe-pattern.js";
 export * from "./resolve.js";
 export * from "./presence-ages.js";
 export * from "./process-runtime.js";
-export { AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, freshRelaySleepRefusal, presenceText, sleepingDmNotice } from "./presence-text.js";
+export { AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, freshRelaySleepRefusal, presenceText, reportedCondition, sleepingDmNotice } from "./presence-text.js";
 export * from "./one-line.js";
 export * from "./cleanup.js";
 export * from "./connection-cleanup.js";
@@ -177,6 +178,7 @@ export * from "./artifacts-contract.js";
 export * from "./artifact-store.js";
 export { type ArtifactSource } from "./artifact-source.js";
 export * from "./artifacts-client.js";
+export * from "./file-sharer.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
 export * from "./tool-view.js";

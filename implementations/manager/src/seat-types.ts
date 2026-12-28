@@ -99,11 +99,13 @@ export interface StartAgentOpts {
    *  ignored. The spawner's event channel is never inherited (the seat mints its own below).
    *  Imperative-only, rejected with `resolved`. */
   callerAcl?: { allowSubscribe: string[]; allowPublish: string[] };
-  /** The capabilities the spawner says it holds. Read only when the persona names no `capabilities` at all:
-   *  the helper then takes the file permission named here, `artifacts` or `artifacts-read`, as far as the
-   *  spawner's own authority covers it. A list the persona names, `[]` included, stands and this is ignored.
-   *  Imperative-only, rejected with `resolved`. */
+  /** The capabilities the agent that asks says it holds. Consulted only when the persona names no `capabilities`
+   *  or asks for its starter's files: the new agent then takes that agent's file permission. The report only
+   *  asks, and any other list the persona names, `[]` included, stands. Imperative-only, rejected with `resolved`. */
   callerCapabilities?: string[];
+  /** `false` starts the agent without a file permission, also where its persona lists one. Imperative-only,
+   *  rejected with `resolved`. */
+  files?: boolean;
   /** The request subject the served `spawn` door answered. A hosted enrollment forwards it, and the
    *  issuing host makes the caller it saw publish that subject the helper's parent (SPEC 13.6).
    *  Set by the served door only. */
@@ -178,6 +180,9 @@ export interface ManagedLaunch {
   /** The connector's {@link LaunchSpec.resumeRecordPath} for this seat's fork. */
   resumeRecordPath?: string;
   sessionId?: string;
+  /** The explicit, non-secret structured Claude seat selector. */
+  seatMode?: NonNullable<import("@cotal-ai/core").LaunchSpec["claudeSeatMode"]>;
+  /** Other imperative option values are opaque and may be secrets. */
   unresolvedLaunchOptionKeys?: string[];
 }
 
@@ -312,6 +317,9 @@ export interface SpawnHooks {
    *  On the hosted enrollment arm it fires right after the host enrolls the agent, because the host
    *  picks the uid; a throw there rolls that enrollment back. */
   onAccepted?: (allocated: { name: string; identity: Identity; lifecycleUid: string; agentTriple: { owner: string; actor: string; uid: string } }) => Promise<void> | void;
+  /** Fires once the agent's lifecycle is on record (the "registered" progress edge of a static mesh). A throw here
+   *  aborts the spawn and rolls that record back. */
+  onRegistered?: () => void;
   /** Fires once the child process has been launched (the "launched" progress edge). A THROW here
    *  aborts the spawn with the seat already running and the handle held only in a local, so the
    *  finally's orphan rollback reaps it by the reference the spawn reserved. */

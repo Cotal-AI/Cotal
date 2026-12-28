@@ -319,6 +319,11 @@ export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boo
   return receipt?.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "");
 }
 
+/** Whether the desktop update button downloads the release or starts installing it. */
+export function updateNeedsDownload(app: AppUpdate, receipt: AppUpdateReceipt | undefined): boolean {
+  return app.phase === "download-failed" || app.phase === "available" && !updateStillClosing(receipt) && !updateStoppedPartway(receipt);
+}
+
 const stoppedPartwaySentence = (target: string): string =>
   `Cotal ${target} stopped partway through installing, so its background service is off. Install again finishes the update.`;
 

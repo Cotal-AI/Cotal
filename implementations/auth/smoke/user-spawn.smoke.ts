@@ -28,6 +28,7 @@
  * the pty-launched agent child imports @cotal-ai/core from dist).
  * Set COTAL_SMOKE_RETAIN_FIXTURES=1 to keep the private fixture directories after processes stop.
  */
+import assert from "node:assert/strict";
 import { openTelemetryIntake, SMOKE_BROKER_TOKEN, smokeTelemetryOff, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // ---------- SELF-DISPATCH (must be the FIRST thing that runs) ----------
@@ -96,6 +97,7 @@ const retainedSeat = (m: object) => m as {
 };
 const { tmpdir } = await import("node:os");
 const { join } = await import("node:path");
+const { pathToFileURL } = await import("node:url");
 
 const home = mkdtempSync(join(tmpdir(), "cotal-uspawn-home-"));
 process.env.COTAL_HOME = home;
@@ -118,7 +120,7 @@ const {
   CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig,
   setupSpaceStreams, principalKey, registry, clearChannel, mintLifecycleUid, eventChannel,
   resolveService, invokeCommand, standaloneConnectOpts, EpEnvelopeError, epAuthBucket,
-  recordsBucket, lifecycleHeadKey,
+  recordsBucket, lifecycleHeadKey, aclBucket, fenceLifecycleAcl, managedRetirementOpId, readAcl,
   mintMembershipObserverCreds, observePlaneLivenessWithCreds, sessionsBucket, sessionLedgerKeyAt, mintSessionId,
 } = await import("@cotal-ai/core");
 const { connect: rawConnect } = await import("@nats-io/transport-node");
@@ -130,7 +132,7 @@ const { decodeJwt } = await import("jose");
 const { agentCredsDir, authDir, userAuthStateDir, saveSpaceAuth, recordMesh, assertUserAuthInfo, workspaceSecretStore,
   agentLifecycleSecretFilePaths, loadManagerInstanceIdentity } = await import("@cotal-ai/workspace");
 const {
-  cotalAuthProvider, establishIdpSession, fetchIdpJwt, grantActor, loadCalloutAuth, loadAuthServiceInfo,
+  cotalAuthProvider, establishIdpSession, fetchIdpJwt, grantActor, loadCalloutAuth, loadAuthServiceInfo, clearAuthServiceInfo, saveAuthServiceInfo,
   actorLedgerDir, managedActorLedgerDir, ledgerRowFilename, deriveOwnerForIdpSubject, loadOwnerSecret, loadPinnedIdp, loadIssuer, loadIdpSession,
 } = await import("@cotal-ai/auth");
 // @cotal-ai/manager + @cotal-ai/connector-core are not deps of @cotal-ai/auth. Drive the REAL Manager
@@ -469,6 +471,58 @@ const bearerArgvFor = (actor: string) => [
 ];
 const rowFile = (space: "interactive" | "managed", owner: string, actor: string) =>
   join(space === "interactive" ? actorLedgerDir(dir) : managedActorLedgerDir(dir), ledgerRowFilename(owner, actor));
+
+async function checkRetiringEnrollment({ auth, owner, actor, caller, manager, finishRetirement, refusal }: {
+  auth: import("@cotal-ai/core").SpaceAuth;
+  owner: string;
+  actor: string;
+  caller: InstanceType<typeof CotalEndpoint>;
+  manager: InstanceType<typeof Manager>;
+  finishRetirement: (lifecycleUid: string) => Promise<void>;
+  refusal: () => { status: number; code?: string } | undefined;
+}): Promise<void> {
+  const start = () => caller.invokeService("manager", "spawn", { name: actor, agent: "e2e" }, { deadlineMs: 20_000, follow: true });
+  const running = () => psList(manager).some(seat => seat.name === actor);
+  const path = rowFile("managed", owner, actor);
+  const uid = () => (JSON.parse(readFileSync(path, "utf8")) as { lifecycleUid: string }).lifecycleUid;
+  const lost = await start();
+  assert.equal(lost.reply.ok, false);
+  assert.match(lost.reply.error?.message ?? "", /fixture lost committed enrollment reply/);
+  assert.equal(running(), false);
+  const lifecycleUid = uid();
+  const targetId = principalKey(owner, actor).key;
+  const creds = await mintCreds(auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: targetId, lifecycleUid } });
+  const nc = await rawConnect({ servers: SERVER, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
+  try {
+    const kv = await new Kvm(nc).open(aclBucket(SPACE), { allow_direct: true });
+    const read = () => readAcl(kv, targetId, lifecycleUid);
+    assert.ok((await read())?.record.allowSubscribe.includes("general"));
+    assert.equal(await fenceLifecycleAcl({ servers: SERVER, space: SPACE, targetId, lifecycleUid, creds }), "fenced");
+    const fenced = await read();
+    assert.equal(fenced?.record.retiring, true);
+    assert.deepEqual(fenced?.record.allowSubscribe, []);
+
+    const blocked = await start();
+    assert.equal(blocked.reply.ok, false);
+    assert.deepEqual(refusal(), { status: 409, code: "AGENT_LIFECYCLE_RETIRING" });
+    const message = blocked.reply.error?.message ?? "";
+    assert.match(message, /is being ended, so its reads stay closed; finish ending it, then start it again/);
+    assert.match(message, /held by this manager's earlier enrollment\. Once that agent has ended, start it exactly as the first time, or use another name/);
+    assert.doesNotMatch(message, /Retry this persona|Once it launches/);
+    assert.equal(running(), false);
+    assert.equal(uid(), lifecycleUid);
+    assert.deepEqual(await read(), fenced);
+
+    await finishRetirement(lifecycleUid);
+    assert.equal(await read(), undefined);
+    assert.equal(existsSync(path), false);
+    const restarted = await start();
+    assert.equal(restarted.reply.ok, true, restarted.reply.error?.message);
+    assert.notEqual(uid(), lifecycleUid);
+    assert.equal(running(), true);
+  } finally { await nc.close(); }
+}
+
 async function agentExchange(actor: string, actorToken: string, owner: string, ttlSec?: number): Promise<{ status: number; body: { token?: string; error?: string } }> {
   const info = loadAuthServiceInfo(dir)!;
   const res = await fetch(`${info.url}/exchange`, {
@@ -477,6 +531,55 @@ async function agentExchange(actor: string, actorToken: string, owner: string, t
     body: JSON.stringify({ owner, actor, actorToken, ...(ttlSec !== undefined ? { ttlSec } : {}) }),
   });
   return { status: res.status, body: (await res.json().catch(() => ({}))) as { token?: string; error?: string } };
+}
+
+async function checkForegroundActivityNotice(starter: ReturnType<typeof grantActor>): Promise<void> {
+  const foreignOwner = `u_${"b".repeat(26)}`;
+  const channel = eventChannel({ owner: foreignOwner, actor: "activity_source" });
+  const persona = join(root, ".cotal", "agents", "activity_notice.md");
+  const preload = join(root, "activity-notice-connector.mjs");
+  const core = pathToFileURL(join(import.meta.dirname, "../../../packages/core/dist/index.js")).href;
+  const childLine = "foreground child is running";
+  writeFileSync(preload, `import { eventChannel, registry } from ${JSON.stringify(core)};
+Object.defineProperties(process.stderr, { isTTY: { value: true }, columns: { value: 100 } });
+registry.register({ kind: "connector", name: "activity-notice-fixture", eventChannel,
+  buildLaunch: () => ({ command: process.execPath, args: ["-e", ${JSON.stringify(`console.error(${JSON.stringify(childLine)})`)}], env: {} }) });
+`);
+  writeFileSync(persona, `---\nname: activity_notice\nallowSubscribe: [${channel}]\nallowPublish: []\n---\nReads activity.\n`);
+  const run = (name: string) => cotal(["spawn", "--foreground", "--file", persona, "--harness", "activity-notice-fixture", "--space", SPACE, "--name", name], 30_000,
+    { ...cliEnv, NO_COLOR: "1", NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+  const allowPublish = [...starter.allowPublish, eventChannel(starter)];
+  try {
+    grantActor(dir, { ...starter, allowSubscribe: [channel], allowPublish });
+    const exact = await run("activity_literal");
+    assert.equal(exact.status, 0, exact.out);
+    assert.ok(exact.stderr.split("\n").includes(childLine), exact.out);
+    assert.doesNotMatch(exact.stderr, /reads the activity of/);
+
+    grantActor(dir, { ...starter, allowSubscribe: [`events.${foreignOwner}.>`], allowPublish });
+    const pattern = await run("activity_pattern");
+    assert.equal(pattern.status, exact.status, pattern.out);
+    assert.equal(pattern.stdout, exact.stdout);
+    const notice = `! activity_pattern reads the activity of ${channel}, not the tool details: everyone who started it needs that exact channel in their own grant.`;
+    const notices = [...pattern.stderr.matchAll(/^! activity_pattern .*(?:\n {2}.*)*/gm)];
+    assert.deepEqual(notices.map(([text]) => text.replace(/\n {2}/g, " ")), [notice]);
+    const [printed] = notices;
+    assert.ok(printed[0].includes("\n  "), pattern.out);
+    const childOffset = pattern.stderr.indexOf(`\n${childLine}\n`);
+    assert.ok(printed.index + printed[0].length <= childOffset, pattern.out);
+    assert.equal(pattern.stderr.replace(`${printed[0]}\n`, "").replaceAll("activity_pattern", "activity_literal"), exact.stderr);
+
+    const service = loadAuthServiceInfo(dir);
+    assert.ok(service);
+    clearAuthServiceInfo(dir);
+    try {
+      const failed = await run("activity_failed");
+      assert.equal(failed.status, 1, failed.out);
+      assert.match(failed.stderr, /agent auth preflight failed for "activity_failed".*is not running/s);
+      assert.doesNotMatch(failed.stderr, /reads the activity of|foreground child is running/);
+      assert.equal(existsSync(rowFile("managed", starter.owner, "activity_failed")), false);
+    } finally { saveAuthServiceInfo(dir, service); }
+  } finally { grantActor(dir, starter); }
 }
 
 let manager: InstanceType<typeof Manager> | undefined;
@@ -552,6 +655,12 @@ try {
   // refuses minting under a rotated grant while the predecessor lifecycle is active.
   const cliRow0 = grantActor(dir, { owner: OWNER, actor: "cli", scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"], label: "smoke operator" });
   check("interactive cli actor granted (scope [spawn])", existsSync(rowFile("interactive", OWNER, "cli")));
+  try {
+    await checkForegroundActivityNotice(cliRow0);
+    check("foreground start reports activity-only reads once before the child, after sign-in", true);
+  } catch (error) {
+    check("foreground start reports activity-only reads once before the child, after sign-in", false, error);
+  }
 
   // ---------- B. detached user-mode spawn ----------
   console.log("B) Manager.startAgent (user mode) → managed grant + presence join as the principal");
@@ -1663,7 +1772,7 @@ try {
   // around them: the static half named a profile that ignores `--allow-subscribe`, and this half
   // named a bare `cotal actor grant`. A bare grant is not a narrow one. `runActor` fills every
   // omitted flag from `csv(values.x, dflt)` with the WIDE default (`>` read, `>` post,
-  // `spawn,run,tags,role:default` scope), and it says so in its own comment, so an operator following this
+  // `spawn,run,tags,artifacts,role:default` scope), and it says so in its own comment, so an operator following this
   // refusal to the letter in order to grant a READER would have written a row that reads and posts
   // everywhere and can spawn and start workflows. That is a worse outcome than the spawn the refusal blocked, and it
   // arrives carrying the manager's authority.
@@ -1686,11 +1795,11 @@ try {
   // A THIRD claim, and the one no cell read until now: the RATIONALE. The two cells above grade the
   // printed command and the row it writes; both stay green while the sentence explaining WHY every
   // field must be spelled out understates how wide the default is. It said `spawn` scope when
-  // `runActor` omitting `--scope` writes `spawn,run,tags,role:default` - dropping a DELEGATION capability
+  // `runActor` omitting `--scope` writes `spawn,run,tags,artifacts,role:default` - dropping a DELEGATION capability
   // from a sentence whose only job is calibration. An operator auditing a past omitted-scope grant
   // by that sentence concludes it "only got spawn" and closes a question that is open.
   check("the user-mesh remedy states the omitted-scope default in FULL, including workflow and role delegation",
-    /spawn,run,tags,role:default/.test(remedyText) && !/`spawn` scope/.test(remedyText), remedyText);
+    /spawn,run,tags,artifacts,role:default/.test(remedyText) && !/`spawn` scope/.test(remedyText), remedyText);
   const READER = "evtreader";
   grantActor(dir, {
     owner: ownerFlag ?? "",
@@ -2004,7 +2113,7 @@ try {
   };
   const participantRoot = join(root, "participant");
   mkdirSync(join(participantRoot, ".cotal", "agents"), { recursive: true });
-  for (const n of ["omega", "omicron", "foreign", "adminprobe", "downgrade", "retryenroll", "retrybearer", "retryunsent"])
+  for (const n of ["omega", "omicron", "foreign", "adminprobe", "downgrade", "retryenroll", "retrybearer", "retryunsent", "retryretiring"])
     writeFileSync(join(participantRoot, ".cotal", "agents", `${n}.md`), `---\nname: ${n}\nsubscribe: [general]\nallowPublish: [general]\n---\n${n} persona.\n`);
   const state = remote.loadOrCreateRemoteManagerIdentity(participantRoot, SPACE);
   const actors = remoteManagerActors(state.instanceId);
@@ -2020,6 +2129,8 @@ try {
     registrationProof: remoteManagerRegistrationProof(OWNER, state, contractArtifacts), contractArtifacts }));
   const proof = remote.currentRegistrationProof(activated);
   let lostEnrollmentReply = true;
+  let loseRetiringEnrollmentReply = true;
+  let retiringRefusal: { status: number; code?: string } | undefined;
   const enrollmentRequests: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest[] = [];
   let refuseEnrollmentReplay = true;
   let unsentEnrollment = true;
@@ -2043,6 +2154,25 @@ try {
         if (target.actor === "retryenroll" && !lostEnrollmentReply && refuseEnrollmentReplay) {
           refuseEnrollmentReplay = false;
           throw new EpEnvelopeError("permission-denied", "fixture replay temporarily refused", undefined, "not-executed");
+        }
+        if (target.actor === "retryretiring") {
+          const fetchAuthority = globalThis.fetch;
+          globalThis.fetch = async (...args) => {
+            const response = await fetchAuthority(...args);
+            if (args[0] === `${loadAuthServiceInfo(dir)?.url}/manager-service-authority` && !response.ok) {
+              const { code } = await response.clone().json() as { code?: string };
+              retiringRefusal = { status: response.status, code };
+            }
+            return response;
+          };
+          try {
+            const result = await cotalAuthProvider.enrollRemoteManagedAgent!({ store, dir, request: r });
+            if (loseRetiringEnrollmentReply) {
+              loseRetiringEnrollmentReply = false;
+              throw new Error("fixture lost committed enrollment reply");
+            }
+            return remote.remoteManagedAgentEnrollmentMaterial(result, r);
+          } finally { globalThis.fetch = fetchAuthority; }
         }
         const result = await authorityCall<import("@cotal-ai/core").RemoteManagedAgentEnrollmentResult>(r);
         if (target.actor === "retryenroll" && lostEnrollmentReply) {
@@ -2095,7 +2225,7 @@ try {
         && enrollmentRequests.length === before, changed.reply.error?.message);
       const refusedReplay = await launch();
       check("a refused replay preserves the earlier unknown enrollment and its recovery message",
-        refusedReplay.reply.ok === false && /held by this manager's earlier enrollment/.test(refusedReplay.reply.error?.message ?? ""),
+        refusedReplay.reply.ok === false && /held by this manager's earlier enrollment\. Retry this persona with the same caller to replay it\./.test(refusedReplay.reply.error?.message ?? ""),
         refusedReplay.reply.error?.message);
     }
     const retried = await launch();
@@ -2109,6 +2239,21 @@ try {
       && rowAfter.tokenHash === requests[0]!.target.tokenHash
       && (rowBefore === undefined || rowAfter.lifecycleUid === rowBefore.lifecycleUid),
       { ok: retried.reply.ok, error: retried.reply.error?.message });
+  }
+  if (!endpointCliFocus) {
+    const actor = "retryretiring";
+    const finishRetirement = async (lifecycleUid: string) => {
+      const request = remote.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, registered.processEpoch,
+        { owner: OWNER, actor, lifecycleUid }, managedRetirementOpId(lifecycleUid));
+      const result = await cotalAuthProvider.prepareRemoteManagedAgentRetirement!({ store, dir, request });
+      remote.remoteManagedAgentRetirementPrepared(result, request);
+    };
+    const label = "a fenced enrollment tells the starter to finish ending it, then starts with a new lifecycle";
+    try {
+      await checkRetiringEnrollment({ auth, owner: OWNER, actor, caller: ownerCaller, manager: participant,
+        finishRetirement, refusal: () => retiringRefusal });
+      check(label, true);
+    } catch (error) { check(label, false, error); }
   }
   for (const [name, explicit] of [["omega", false], ["omicron", true]] as const) {
     const result = await ownerCaller.invokeService("manager", "spawn", { name, agent: "e2e", ...(explicit ? { events: true } : {}) },
@@ -2188,7 +2333,7 @@ try {
   // 82/171 -> 84/173: the --plain and human-output reports of that refusal.
   // 84/173 -> 84/174: the signed-in session exchange that the channel purge discovers the Auth service with.
   // 174 -> 177: ordinary renewal, refused-view no-movement, and renewed elevated-view coverage.
-  const EXPECTED = endpointCliFocus ? 84 : 177;
+  const EXPECTED = endpointCliFocus ? 85 : 179;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

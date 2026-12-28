@@ -2,7 +2,8 @@
  * The `-c key=value` overrides the host passes to the codex child: the operator's launch options,
  * the model selectors, the autonomy defaults and the wiring to this host's cotal_* tools.
  */
-import { MCP_SERVER_NAME, MCP_TOKEN_ENV, type CotalMcpEndpoint } from "./mcp.js";
+import { MCP_SERVER_NAME, MCP_TOKEN_ENV } from "./mcp-config.js";
+import type { CotalMcpEndpoint } from "./mcp.js";
 
 /** The `-c key=value` override list for the codex child: the operator's launch options first
  *  (verbatim), then the selectors and autonomy defaults ONLY where the operator didn't set that
@@ -10,9 +11,9 @@ import { MCP_SERVER_NAME, MCP_TOKEN_ENV, type CotalMcpEndpoint } from "./mcp.js"
  *  approval_policy is answered on the agent's prompt desk, which a seat serves on every mesh mode.
  *  `askPermissions` launches the thread with {@link ASKING_THREAD} in place of the autonomy defaults.
  *  A service tier beside an operator `service_tier` is refused, as buildLaunch refuses it. */
-export function configOverrides(model: string | undefined, variant: string | undefined, askPermissions: boolean, serviceTier: string | undefined): [string, string][] {
+export function configOverrides(model: string | undefined, variant: string | undefined, askPermissions: boolean, serviceTier: string | undefined, env: NodeJS.ProcessEnv = process.env): [string, string][] {
   const overrides: [string, string][] = [];
-  const raw = process.env.COTAL_CODEX_CONFIG?.trim();
+  const raw = env.COTAL_CODEX_CONFIG?.trim();
   if (raw) {
     let parsed: unknown;
     try {

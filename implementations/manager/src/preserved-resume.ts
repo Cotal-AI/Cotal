@@ -1,4 +1,4 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildExecutionLaunch, buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, intersectReadLists, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider, SpawnRefused } from "@cotal-ai/core";
 import type { ControlReply, LaunchOpts, LaunchSpec, Presence, RuntimeReference } from "@cotal-ai/core";
 import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, prepareSeatSkills, previewSeatSkills, userAuthStateDir, decideLaunchConsent, type SkillChoice } from "@cotal-ai/workspace";
@@ -7,6 +7,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { decideFullAccess } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
+import { otherPerson } from "./other-person.js";
 import type { Manager, FreeSlotCause, ManagerResumeAgent, ManagerResumeIdentity, ManagerResumeInventory, ManagerResumeResult, SupervisedRestart } from "./manager.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord, writeSeatRecord } from "./resume.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
@@ -89,6 +90,7 @@ export interface PreservedResumeDeps {
   awaitHandleExit: (...args: Parameters<Manager["awaitHandleExit"]>) => ReturnType<Manager["awaitHandleExit"]>;
   awaitReadiness: (...args: Parameters<Manager["awaitReadiness"]>) => ReturnType<Manager["awaitReadiness"]>;
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
+  assertPlacementAllowed: (name: string, spec: LaunchSpec) => void;
   capabilityRefusal: (...args: Parameters<Manager["capabilityRefusal"]>) => ReturnType<Manager["capabilityRefusal"]>;
   commitPreservation: (...args: Parameters<Manager["commitPreservation"]>) => ReturnType<Manager["commitPreservation"]>;
   eventsRefusal: (...args: Parameters<Manager["eventsRefusal"]>) => ReturnType<Manager["eventsRefusal"]>;
@@ -142,6 +144,7 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     awaitHandleExit: (...args) => m["awaitHandleExit"](...args),
     awaitReadiness: (...args) => m["awaitReadiness"](...args),
     beginLifecycle: (...args) => m["beginLifecycle"](...args),
+    assertPlacementAllowed: (name, spec) => m["seatCustody"].assertPlacementAllowed({ name, spec }),
     capabilityRefusal: (...args) => m["capabilityRefusal"](...args),
     commitPreservation: (...args) => m["commitPreservation"](...args),
     eventsRefusal: (...args) => m["eventsRefusal"](...args),
@@ -318,6 +321,7 @@ export class PreservedResume {
         // Additive and only when the connector supplied one. A seat with no pointer records no
         // field, which is what keeps an older inventory and a fresh one the same document shape.
         ...(sessionStatePath ? { sessionStatePath } : {}),
+        seatMode: a.launch.seatMode,
         unresolvedLaunchOptionKeys: a.launch.unresolvedLaunchOptionKeys,
       },
       dependencies,
@@ -981,8 +985,9 @@ export class PreservedResume {
     prepared.launchOpts.fullAccess = await this.deps.fullAccess(connector, prepared.launchOpts);
     prepared.launchOpts.skills = prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid, agent: entry.name, space: entry.space, choice: prepared.skillChoice });
     const opts: LaunchOpts = preservedExit ? { ...prepared.launchOpts, preservedExit: true } : prepared.launchOpts;
-    const consent = decideLaunchConsent(opts);
-    const spec = await connector.buildLaunch(consent.opts);
+    const consent = decideLaunchConsent(opts, otherPerson(this.remoteAuthority));
+    const spec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: entry.launch.cwd });
+    this.deps.assertPlacementAllowed(entry.name, spec);
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, prepared.launchOpts.role), ...consent.env };
     return Object.assign(prepared, { spec });
   }
@@ -1085,6 +1090,7 @@ export class PreservedResume {
           variant: entry.launch.variant,
           modes: entry.launch.modes,
           launchOptions,
+          claudeSeatMode: entry.launch.seatMode,
           resume: retainedSession ? undefined : entry.launch.forkSource,
           continueSession: exact ? undefined : retainedSession,
           reopenSession: exact ? retainedSession : undefined,
@@ -1103,8 +1109,9 @@ export class PreservedResume {
           launchOpts.skills = previewSeatSkills(entry.name, skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid });
           launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, true);
           if (connector.supportsLaunchValidation) {
-            const preflightSpec = await connector.buildLaunch({ ...launchOpts, validateOnly: true });
+            const preflightSpec = await buildManagedLaunch(connector, { ...launchOpts, validateOnly: true });
             discardLaunchArtifacts(preflightSpec.artifacts);
+            this.deps.assertPlacementAllowed(entry.name, preflightSpec);
           }
           // A deferred lookup needs the post-exit pass. Caching now would launch a fresh chat.
           if (!session.deferred) prepared?.set(entry.name, value);
@@ -1236,6 +1243,7 @@ export class PreservedResume {
           ...(entry.launch.resumed ? { resumed: entry.launch.resumed } : {}),
           ...(prepared.launchOpts.resume !== undefined && prepared.spec.resumeRecordPath ? { resumeRecordPath: prepared.spec.resumeRecordPath } : {}),
           sessionId: entry.launch.sessionId,
+          seatMode: entry.launch.seatMode,
         },
         ...(supervised
           ? { restart: { opts: prepared.launchOpts, sessionStatePath: prepared.spec.sessionStatePath, crashes: supervised.crashes, recovering: false, armed: false, policy: supervised.policy } }

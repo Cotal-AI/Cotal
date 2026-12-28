@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { processRuntime, type PresenceCondition } from "@cotal-ai/core";
+import { processRuntime, reportedCondition, type PresenceCondition } from "@cotal-ai/core";
 import {
   connectorVersion,
   eventPlaneArmed,
@@ -167,14 +167,15 @@ function bindDriverListeners(
     events.flushEvents();
     surface.feed(`— turn ${status}`);
     if (status === "failed" && condition) void presence.safeCondition(condition);
-    turnLoop.completeTurn(status, owned);
+    turnLoop.completeTurn(status, owned, status === "failed" ? condition?.message ?? reportedCondition("failed").message : undefined);
   };
   const onItemStarted = (item: ThreadItem) => {
     agent.noteActivity();
     events.started(item);
+    // The feed is this terminal's. Presence is the whole space's, so it names the kind of work alone.
     if (item.type === "commandExecution" && typeof item.command === "string") {
       surface.feed(`$ ${item.command}`);
-      void presence.safeStatus("working", item.command.slice(0, 120));
+      void presence.safeStatus("working", "shell command");
     } else if (item.type === "mcpToolCall") {
       surface.feed(`⚒ ${item.tool ?? "?"}`);
       void presence.safeStatus("working", String(item.tool ?? ""));

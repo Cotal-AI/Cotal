@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import {
-  DEV_OWNER, EpEnvelopeError, invokeCommand, lifecycleBlocked, mintLifecycleUid, newIdentity,
+  DEV_OWNER, EP_LAUNCH_DEPENDENCY, EpEnvelopeError, invokeCommand, lifecycleBlocked, mintLifecycleUid, newIdentity,
   registry, renderLifecycleBlocked, resolveService, type Connector, type ControlReply, type EpErrorCode, type RuntimeProvider,
   isReachable, type RuntimeReference,
 } from "@cotal-ai/core";
@@ -52,6 +52,14 @@ registry.register({
   kind: "connector", name: "refusal-full", requires: ["node"],
   seatModes: () => [{ id: "structured", label: "Structured" }, { id: "interactive", label: "Interactive" }],
   needsFullAccess: (opts) => opts.launchOptions?.["seat-mode"] === "structured" || (opts.launchOptions?.["seat-mode"] === undefined && opts.cwd !== undefined),
+  buildLaunch() { throw new Error("a refused start must not build a launch"); },
+} as Connector);
+// A computer where no command of the agent could run.
+const unable = new EpEnvelopeError("unavailable", "this computer can't run the agent's commands", [{ kind: EP_LAUNCH_DEPENDENCY }], "not-executed");
+let looks = 0;
+registry.register({
+  kind: "connector", name: "refusal-preflight", requires: ["node"],
+  async preflightLaunch(opts, cwd) { looks++; assert.deepEqual([opts.name, opts.workspaceRoot, cwd], ["worker", workspaceRoot, workspaceRoot]); throw unable; },
   buildLaunch() { throw new Error("a refused start must not build a launch"); },
 } as Connector);
 const elsewhere = (): never => { launches++; throw new Error("a refused enrollment must not launch"); };
@@ -127,6 +135,15 @@ try {
       });
     }
   }
+
+  await cell("a computer that can't run the agent refuses it before anything is reserved or accepted", async () => {
+    const before = [reservations, looks], options = { name: "worker", agent: "refusal-preflight", events: false };
+    const reply = await manager.startAgent(options);
+    assert.deepEqual([reply.ok, reply.code, reply.error, reply.outcome, reply.details], [false, "unavailable", unable.message, "not-executed", unable.details]);
+    const spawned = await wire("spawn", options);
+    assert.deepEqual([spawned.ok, spawned.error?.code, spawned.error?.message, spawned.error?.outcome, spawned.error?.details], [false, "unavailable", unable.message, "not-executed", unable.details]);
+    assert.deepEqual([reservations, looks], [before[0], before[1]! + 2]);
+  });
 
   // Exercise the actual enrollment/staged-secret cleanup path without rebuilding a hosted
   // authority stack. This fixture switches only the mode and host callbacks on the already
@@ -221,6 +238,18 @@ try {
         for (const reply of less) assert.match(reply.error ?? "", /earlier enrollment with different launch authority/);
         assert.deepEqual(seen.map((s) => s.capabilities), [["artifacts"], ["artifacts"]]);
         assert.equal(new Set(seen.map((s) => `${s.tokenHash} ${s.requestId}`)).size, 1);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
+
+    await cell("files: false names a list to the host, which would fill in its own defaults for a missing one", async () => {
+      const seen: (string[] | undefined)[] = [], host = hostState.config.remoteAuthority;
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { capabilities?: string[] } }) => {
+        seen.push(request.target.capabilities);
+        throw new EpEnvelopeError("permission-denied", "refused by the stand-in host", undefined, "not-executed");
+      } };
+      try {
+        for (const files of [undefined, false]) await manager.startAgent({ name: freshEnrollmentPersona(), agent: "refusal-code", events: false, ...(files === false ? { files } : {}) });
+        assert.deepEqual(seen, [undefined, []]);
       } finally { hostState.config.remoteAuthority = host; }
     });
 

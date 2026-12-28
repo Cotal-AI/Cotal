@@ -16,14 +16,15 @@ import { Apps } from "./apps";
 import type { Context, Facts } from "./context";
 import { Fixes } from "./fixes";
 import { FullAccess } from "./full-access";
+import { Hidden, type Keeper } from "./hidden";
 import { Home } from "./home";
 import { Logs } from "./logs";
 import { Presence } from "./presence";
-import { askedRun, instanceOf, listing, notRunning, Service } from "./service";
+import { askedRun, instanceOf, listing, notRunning, programRemoved, Service } from "./service";
 import { Spaces } from "./spaces";
 import { Updates } from "./updates";
 
-export interface Notice { readonly id: number; readonly text: string; readonly problem: boolean }
+export interface Notice { readonly id: number; readonly text: string; readonly problem: boolean; /** What the person can run, to copy. */ readonly command?: string }
 export interface WindowState {
   readonly page: Page;
   /** The page was opened by the app and not by a click in the sidebar, so the focus goes to it. */
@@ -62,6 +63,7 @@ export class App implements Context {
   readonly logs: Logs;
   readonly updates: Updates;
   readonly home: Home;
+  readonly hidden: Hidden;
   private ticker: ReturnType<typeof setTimeout> | undefined;
   /** How long the next tick was set to take. There is none while a tick runs, because it sets the next one itself. */
   private pace: number | undefined;
@@ -80,20 +82,22 @@ export class App implements Context {
   /** The app was told whether its window is on the screen. */
   private placed = false;
 
-  constructor(readonly native: Native) {
+  constructor(readonly native: Native, keeper?: Keeper) {
     this.bridge = new Bridge(native);
     this.service = new Service(this);
     this.approvals = new Approvals(this);
     this.fixes = new Fixes(this, this.service);
     this.spaces = new Spaces(this, this.service, this.approvals, this.fixes);
     this.accounts = new Accounts(this, this.service, this.spaces, this.approvals, this.fixes);
-    this.apps = new Apps(this);
+    this.apps = new Apps(this, this.service);
     this.agents = new Agents(this, this.service);
     this.presence = new Presence(this);
     this.fullAccess = new FullAccess(this);
     this.logs = new Logs(this);
     this.updates = new Updates(this, this.service);
     this.home = new Home(this, this.service, this.spaces, () => this.update());
+    this.hidden = new Hidden(this, keeper);
+    this.home.subscribe(() => this.hidden.used(this.home.get().rows));
     this.fixes.handover = () => this.updates.handover();
     this.fixes.label = space => this.spaces.label(space);
     this.fixes.applied = () => void this.apps.load().catch(() => undefined);
@@ -103,13 +107,13 @@ export class App implements Context {
     };
     const draw = () => this.home.refresh(this.operations.busy("spaces"));
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
-    this.service.subscribe(() => { this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); this.askForSpaces(); this.readPresence(); this.countAgents(); });
+    this.service.subscribe(() => { this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); if (programRemoved(this.service.get().error)) void this.fixes.takeOverRemoved(); this.askForSpaces(); this.readPresence(); this.countAgents(); });
     this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });
     // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts, stops or
     // restarts, and that a space is being turned on, while it is.
     let busy = "";
     this.operations.subscribe(() => {
-      const now = [...Object.values(this.operations.get().all).filter(({ key }) => key.startsWith("space:")).map(({ key, state, turns }) => `${key} ${state} ${turns}`), this.service.turns(), this.service.changes()].join();
+      const now = [...Object.values(this.operations.get().all).filter(({ key }) => key.startsWith("space:")).map(({ key, state, turns, retriesApps }) => `${key} ${state} ${turns} ${retriesApps}`), this.service.turns(), this.service.changes()].join();
       if (now !== busy) { busy = now; draw(); }
     });
     this.apps.subscribe(() => this.lookIntoTrouble());
@@ -137,9 +141,9 @@ export class App implements Context {
     return row !== undefined && sameProvider(row.provider ?? COTAL_CLOUD_IDP, link!.provider) && (row.catalogId ?? row.space) === link!.space;
   }
 
-  tell(text: string, problem = false): void {
+  tell(text: string, problem = false, command?: string): void {
     const others = this.window.get().notices.filter(notice => notice.text !== text).slice(-2);
-    this.window.set({ notices: [...others, { id: ++this.notices, text, problem }] });
+    this.window.set({ notices: [...others, { id: ++this.notices, text, problem, ...(command ? { command } : {}) }] });
   }
   untell(id: number): void { this.window.set({ notices: this.window.get().notices.filter(notice => notice.id !== id) }); }
 

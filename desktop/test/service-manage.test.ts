@@ -18,6 +18,11 @@ test("a question names what it stops, and says that conversation history can be 
   assert.deepEqual(serviceRuns(own({ lines: [host] })), [{ text: "Still connecting:", items: ["Acme"] }], "it doesn't say that no agents run while a space connects");
   assert.deepEqual(serviceRuns(own({ lines: [{ ...host, label: "'s agent host" }] })), [{ text: "Still connecting:", items: ["'s agent host"] }], "a space without a name still has a line of its own");
   assert.deepEqual(serviceRuns(own({ lines: [host], heldAgents: { state: "unknown" } })).at(-1), { text: "Cotal couldn\u2019t check whether other agents are running." });
+  // The space's list went with its Manager, and one agent was counted by itself.
+  assert.deepEqual([{ state: "known", count: 1 }, { state: "known", count: 0 }, { state: "unknown" }].map(heldAgents => serviceRuns(own({ lines: null, heldAgents } as Partial<ServicePortrait>)).map(part => part.text)), [
+    ["1 agent is running, but Cotal isn\u2019t managing it right now.", "Cotal couldn\u2019t check whether other agents are running."],
+    ["Cotal couldn\u2019t check which agents are running."], ["Cotal couldn\u2019t check which agents are running."],
+  ]);
 });
 
 test("agents that could not be read are said for Stop, Restart and Remove alike, and never as none", () => {

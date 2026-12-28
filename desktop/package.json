@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test --test-timeout=120000 test/*.test.ts",
     "test:render": "pnpm build && node test/render/run.mjs",
-    "test:control-feedback": "node test/render/clicks.mjs && node test/render/retries.mjs && node test/render/forms.mjs",
+    "test:control-feedback": "node test/render/action-focus.mjs && node test/render/clicks.mjs && node test/render/retries.mjs && node test/render/forms.mjs",
     "tauri": "tauri",
     "prepare:runtime": "node scripts/prepare-runtime.mjs",
     "check:runtime": "node scripts/check-runtime.mjs",

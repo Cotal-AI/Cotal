@@ -43,9 +43,9 @@ function report(name, value) {
   writeFileSync(`${file}.next`, JSON.stringify(value));
   renameSync(`${file}.next`, file);
 }
-const { subscribe, allowSubscribe, allowPublish } = config;
-report(`${config.name}.channels.json`, { subscribe, allowSubscribe, allowPublish });
-if (["foreground_default", "full_default", "local_default", "legacy_full_fg"].includes(config.name)) {
+const { subscribe, allowSubscribe, allowPublish, capabilities } = config;
+report(`${config.name}.channels.json`, { subscribe, allowSubscribe, allowPublish, capabilities });
+if (["foreground_default", "full_default", "local_default", "legacy_full_fg"].includes(config.name) || config.name.startsWith("files_fg_")) {
   await agent.stop();
   process.exit(0);
 }

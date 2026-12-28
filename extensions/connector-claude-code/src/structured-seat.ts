@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { CommandEntry, CommandTarget, ModelChoice, SetModelOutput } from "@cotal-ai/core";
+import { reportedCondition, type CommandEntry, type CommandTarget, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
 import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
 import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
@@ -32,6 +32,14 @@ type Turn = {
   failure?: string;
   stopped?: () => void;
 };
+
+/** Whether this frame says that Claude Code took the message. It reports the message as `started` at once.
+ *  The copy of the message that it writes too comes only when the model's first answer begins, which can
+ *  take minutes. */
+function took(frame: Frame, uuid: string): boolean {
+  return frame.type === "command_lifecycle" ? frame.command_uuid === uuid && frame.state === "started"
+    : frame.type === "user" && frame.uuid === uuid && frame.isReplay === true;
+}
 
 /** Exactly one native foreground turn, including the interval between stop ack and terminal. */
 export class StructuredSeat implements CommandDispatcher {
@@ -69,7 +77,8 @@ export class StructuredSeat implements CommandDispatcher {
     this.models = structuredModelChoices(initialized.models);
     this.options.observe(initialized.current_permission_mode);
     this.ready = true;
-    this.skills = structuredSkills(initialized, this.transport.askSkills, () => !this.dead && !this.turnState && !this.changing && !this.ending, this.invalidateExtensions);
+    this.skills = structuredSkills(initialized, this.transport.askSkills,
+      () => !this.agent.quiesced && !this.dead && !this.turnState && !this.changing && !this.ending, this.invalidateExtensions);
     this.skills?.start();
     this.agent.on("command", this.kick);
     this.agent.on("wake", this.kick);
@@ -84,6 +93,17 @@ export class StructuredSeat implements CommandDispatcher {
     if (!this.ready || this.dead || this.turnState || this.changing) return undefined;
     return this.completedInputs;
   }
+
+  sleepRefusal(): string | undefined {
+    if (!this.ready || this.dead) return "Claude session is not ready";
+    if (this.turnState || this.ending) return "Claude turn is active";
+    if (this.changing) return "an owner's change is in flight";
+    if (this.first !== undefined || this.driving) return "Claude is preparing its next turn";
+    return undefined;
+  }
+
+  /** Recheck work after rollback, including a mention that arrived while the gate was raised. */
+  resumeAfterQuiesce(): void { this.kick(); }
 
   list = async () => this.entries;
   usage = () => structuredUsage(this.transport.ask);
@@ -214,14 +234,14 @@ export class StructuredSeat implements CommandDispatcher {
       target.compact.manual = true;
       return;
     }
-    if (frame.type === "user" && frame.uuid === target.uuid && frame.isReplay === true && !target.acknowledged) {
+    if (!target.acknowledged && took(frame, target.uuid)) {
       this.accept(target);
       return;
     }
     if (!target.acknowledged || target.terminal) return;
     if (frame.type === "user") this.prompts.observed(frame);
     if (frame.type !== "result") { target.event?.frame(frame, this.agent.config.reasoningEvents === true); return; }
-    if (frame.is_error === true && typeof frame.result === "string") target.failure = frame.result.trim() || undefined;
+    if (frame.is_error === true) target.failure = reportedCondition("failed", { status: frame.api_error_status }).message;
     if (target.compact && frame.local_command !== "compact") return;
     if (typeof frame.uuid === "string") {
       if (this.terminals.has(frame.uuid)) return;
@@ -249,7 +269,7 @@ export class StructuredSeat implements CommandDispatcher {
   }
 
   private async submit(turn: AgentTurn, delivered: readonly string[], compact?: Compact, goals: readonly string[] = []): Promise<void> {
-    if (!this.ready || this.dead || this.turnState || this.changing) throw new CommandRefused("failed-precondition", "Claude Code is not ready for a turn.");
+    if (!this.ready || this.dead || this.agent.quiesced || this.turnState || this.changing) throw new CommandRefused("failed-precondition", "Claude Code is not ready for a turn.");
     const uuid = randomUUID();
     let ack!: Turn["ack"];
     const accepted = new Promise<void>((resolve, reject) => { ack = { resolve, reject }; });
@@ -315,7 +335,7 @@ export class StructuredSeat implements CommandDispatcher {
   private readonly mention = (): void => { this.pullHint = true; this.kick(); };
   private readonly kick = (): void => {
     this.woken = this.driving;
-    if (!this.ready || this.dead || this.turnState || this.driving || this.changing || this.ending) return;
+    if (!this.ready || this.dead || this.agent.quiesced || this.turnState || this.driving || this.changing || this.ending) return;
     this.driving = true;
     void this.drive().then((progress) => {
       this.driving = false;

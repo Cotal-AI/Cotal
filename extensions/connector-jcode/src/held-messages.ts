@@ -2,13 +2,9 @@
  * What happens to a message whose turn failed. Jcode keeps a message it took in the session's history, also when
  * the provider then fails every call, so sending the batch again gives the model one more copy per failed turn.
  */
-import { fmtDeliveryItem, formatInjection, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
+import { heldAmong, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 import type { HostTurnState } from "./host-turns.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
-
-/** How a prompt opens this message: at the start of a line, with its sender and its message id. A peer's text
- *  cannot pass for one, because every further line of a body is indented. */
-const opening = (item: InboxItem): string => `\n${fmtDeliveryItem({ ...item, text: "", deliveryCount: undefined })}`;
 
 /** The automatic deliveries among `items` the live session has not accepted yet. `surfacedIds` is the accepted ledger,
  *  so subtracting it is what makes "unserved" mean unserved rather than merely queued. */
@@ -53,8 +49,8 @@ export async function heldBySession(hostState: HostTurnState, agent: MeshAgent):
   const owed = givenKeys.size ? agent.inboxPreview("automatic").filter((item) => given(hostState, item)) : [];
   if (!owed.length || !client || !sessionId) return new Set();
   try {
-    const said = (await client.getHistory(sessionId)).filter((m) => m.role === "user" && typeof m.content === "string").map((m) => `\n${m.content}`);
-    const held = new Set(owed.filter((item) => said.some((text) => text.includes(opening(item)))).map((item) => item.recvKey));
+    const said = (await client.getHistory(sessionId)).filter((m) => m.role === "user" && typeof m.content === "string").map((m) => m.content);
+    const held = heldAmong(owed, said);
     for (const { recvKey } of owed) if (!held.has(recvKey)) givenKeys.delete(recvKey);
     return held;
   } catch (error) {
@@ -62,16 +58,4 @@ export async function heldBySession(hostState: HostTurnState, agent: MeshAgent):
     writeJcodeDiagnostic(`[cotal-jcode] could not read the session's history after a failed turn, so nothing is sent (${hostState.consecutiveFailures} tries failed in a row): ${(error as Error).message}\n`);
     return undefined;
   }
-}
-
-/** The inbox part of a prompt: the messages the session does not hold yet, and for those it does the word to go on. */
-export function formatUnheld(items: InboxItem[], held: ReadonlySet<string>): string | undefined {
-  const fresh = items.filter((item) => !held.has(item.recvKey));
-  const kept = items.length - fresh.length;
-  const injection = formatInjection(fresh);
-  if (!kept) return injection;
-  const goOn = "📨 Cotal — an earlier turn stopped on an error before it was finished. " +
-    (kept === 1 ? "The message it was about is already in this conversation, so it is not repeated. " : `The ${kept} messages it was about are already in this conversation, so they are not repeated. `) +
-    "Go on where it stopped.";
-  return injection ? `${goOn}\n\n${injection}` : goOn;
 }

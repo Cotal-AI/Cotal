@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
 import { systemdUserUnitDirectory } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, inputDisabledByFlag, keptCatalogCredentials, jsonFlag, oneLine, plainFlag, presentationOf, recordOperationContext, renderReport, untilInputEnds, writeResult, type Report } from "@cotal-ai/workspace";
-import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin, SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
+import { cloudAuthUrl, FROM_CLOUD_NOTICE, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, linuxDaemonRuntimeChoice, type DaemonPaths } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
@@ -417,6 +417,7 @@ async function login(args: ParsedArgs): Promise<void> {
   const partial = r.credentialsKept?.length ? keptCatalogCredentials(r.credentialsKept) : undefined;
   writeResult(presentation, { command: "daemon login", target: { idp }, result: { attempt: reply.attempt, ...r }, ...(partial ? { partial } : {}) }, () => ({ sections: [
     { title: "Signed in", blocks: [{ kind: "fields", rows: [["Account", r.label || r.sub], ["Subject", r.sub], ["Provider", r.idp]] }, { kind: "lines", lines: [...(r.previousSub ? [`Replaced account: ${r.previousSub}`] : []), { text: "The daemon holds this session in the machine's Cotal home. No session token is printed. Each space's grants decide access separately.", tone: "hint" }] }] },
+    ...(r.mcpNotice ? [{ title: "MCP servers from Cloud", blocks: [{ kind: "lines" as const, lines: [r.mcpNotice] }] }] : []),
   ] }));
 }
 
@@ -655,6 +656,14 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
 
 const waitingNext = (home: string | undefined): string => `Run ${codeSpan(daemonCommandCopy("status", home))}; when every space answers, run ${codeSpan(daemonCommandCopy("repair", home))} again.`;
 
+/** What was found and what to run about it, which stands on lines of its own there. Such a line is a command to copy, so it is never
+ *  wrapped or respelled. */
+const foundRows = (rows: readonly (readonly [string, string])[]) => {
+  const commands = rows.flatMap(([, text]) => text.split("\n").slice(1));
+  return [{ kind: "fields" as const, rows: rows.map(([name, text]): [string, string] => [name, text.split("\n")[0]!]) },
+    ...(commands.length ? [{ kind: "lines" as const, lines: commands.map(text => ({ text, tone: "command" as const })) }] : [])];
+};
+
 /** `cotal daemon repair`: show what Repair would fix, or run that exact plan with --apply. */
 async function repairCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
@@ -664,7 +673,7 @@ async function repairCommand(args: ParsedArgs): Promise<void> {
   if (values.apply === undefined) {
     const plan = await planRepair(opts);
     writeResult(presentation, { command: "daemon repair", target: null, result: plan }, () => ({ sections: [
-      { title: "Repair", blocks: [{ kind: "fields", rows: plan.steps.map((step): [string, string] => [step.step, step.outcome === "fix" ? [step.found, step.change, ...(step.access ? [fileAccessChangeCopy(step.access)] : [])].join(" ") : step.found]) }] },
+      { title: "Repair", blocks: foundRows(plan.steps.map(step => [step.step, step.outcome === "fix" ? [step.found, step.change, ...(step.access ? [fileAccessChangeCopy(step.access)] : [])].join(" ") : step.found])) },
       ...(() => {
         const next = [
           ...(plan.steps.some(step => step.outcome === "fix") ? [`Run ${codeSpan(daemonCommandCopy("repair", home, [["--apply", plan.digest], ...(plan.steps.some(step => step.consent) ? ["--yes" as const] : [])]))} to fix this.`] : []),
@@ -678,7 +687,7 @@ async function repairCommand(args: ParsedArgs): Promise<void> {
   if (!/^[0-9a-f]{64}$/.test(values.apply)) throw new CommandFailure("refused", "USAGE_INVALID", "--apply needs the 64-character plan digest that `cotal daemon repair` printed");
   const result = await applyRepair({ ...opts, digest: values.apply, consent: values.yes === true ? [...REPAIR_CONSENTS] : [], throwOnFailure: true });
   writeResult(presentation, { command: "daemon repair", target: null, result }, () => ({ sections: [
-    { title: result.repaired ? "Repaired" : "Repaired in part", blocks: [{ kind: "fields", rows: result.steps.map((step): [string, string] => [step.step, step.changed ?? step.found]) }] },
+    { title: result.repaired ? "Repaired" : "Repaired in part", blocks: foundRows(result.steps.map(step => [step.step, step.changed ?? step.found])) },
     ...(result.waiting ? [{ title: "Next", blocks: [{ kind: "lines" as const, lines: [waitingNext(home)] }] }] : []),
   ] }));
 }
@@ -791,12 +800,12 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   }
   const target = { space };
   const warnings = setupAutostartWarnings(paths, home, r.unit, target);
-  writeResult(presentation, { command: "daemon setup", target, result: { ...r, notice: SKILLS_FROM_CLOUD_NOTICE }, warnings }, () => ({ sections: [
+  writeResult(presentation, { command: "daemon setup", target, result: { ...r, notice: FROM_CLOUD_NOTICE }, warnings }, () => ({ sections: [
     { title: setupTitle(r), blocks: [
       { kind: "fields", rows: [["Space", r.space], ...(r.manager?.instanceId ? [["Manager instance", r.manager.instanceId] as [string, string]] : []), ...(r.instanceId ? [["Instance", r.instanceId] as [string, string]] : []), ...(r.unit ? [["Unit", r.unit] as [string, string]] : [])] },
       { kind: "lines", lines: [
         ...r.steps.map((s) => ({ text: `${s.step}: ${s.outcome}`, tone: "hint" as const })),
-        SKILLS_FROM_CLOUD_NOTICE,
+        FROM_CLOUD_NOTICE,
         ...(r.manager ? [{ text: r.launchReady ? `Agents can now be launched on this computer from space ${r.space} through Manager instance ${r.manager.instanceId}.`
           : `Agents can't be launched on this computer yet: ${r.steps.find(s => s.step === (r.manager!.connection ? "manager" : "applications"))?.detail ?? r.manager.reason ?? "no agent app is available"}.`, tone: "hint" as const }] : []),
         { text: `${warnings.length ? "" : "The daemon runs as a user service, restarts on its own and reconnects after a restart. "}Read it with ${codeSpan(daemonCommandCopy("service-status", home, [["--space", space]]))}, and close the connection with ${codeSpan(daemonCommandCopy("service-disconnect", home, [["--space", space]]))}.`, tone: "hint" as const },

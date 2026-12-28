@@ -20,7 +20,8 @@
  * `command-state` reads how far each command got. A listed command and a listed skill each run under
  * that name as an idle turn of their own; the persona is verified on the session before a turn when
  * that turn is a command; a command sent while a turn runs is queued and can be cancelled, and after
- * that turn a waiting message goes before the next queued command, which then runs; an unknown name
+ * that turn a waiting message goes before the next queued command, which then runs, also when a turn's end holds every
+ * prompt back while the session is read for that message; an unknown name
  * ends `refused` with `not-found`, another 4xx `refused` with `failed-precondition` and a 5xx `unknown`
  * with `internal`; a failed list is `unavailable`, never an empty list; a command OpenCode accepts
  * without starting a turn reads `started` and frees the session 5 s after OpenCode answered, and that
@@ -72,7 +73,7 @@ import { forkApprovedOpenCodeSession } from "../src/approved-fork2.js";
 import { nativeShellStop } from "../src/native-shell-stop2.js";
 import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
-import { clearOpencode2Launch, opencode2Launch, resolveOpencode2Root } from "../src/opencode2-launch.js";
+import { clearOpencode2Launch, opencode2Launch, resolveOpencode2Root, type ModelRef } from "../src/opencode2-launch.js";
 import { CommandRefused, NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
 import { bootPlugin2, deliverPrompt, fakeOpenCode2Context } from "./_boot-plugin.js";
 
@@ -118,6 +119,48 @@ async function checkReloadCustody(): Promise<void> {
   }
 }
 await checkReloadCustody();
+
+async function checkReloadModelPin(): Promise<void> {
+  const id = "ses_fixture_reload";
+  const directory = "/fixture/root";
+  const launch = { config: { model: "local/chosen", variant: "high" }, root: Promise.resolve({ id, directory }) } as ReturnType<typeof opencode2Launch>;
+  const calls: string[] = [];
+  let model: ModelRef | undefined;
+  let storedLocation: { directory?: string; workspaceID?: string } = { directory };
+  let storedId: string | undefined = id;
+  const api = async <T>(path: string, init?: RequestInit): Promise<T> => {
+    calls.push(`${init?.method ?? "GET"} ${path}`);
+    if (init?.method === "POST") model = (JSON.parse(String(init.body)) as { model: ModelRef }).model;
+    return { data: model ? { id: storedId, location: storedLocation, model } : { id, location: { directory } } } as T;
+  };
+  const repinCalls = `GET /api/session/${id},POST /api/session/${id}/model,GET /api/session/${id}`;
+  const recovered = await resolveOpencode2Root(launch, api, "fixture");
+  check("a managed reload pins and reads back the model on the same session and directory", recovered.id === id && recovered.directory === directory &&
+    recovered.model?.providerID === "local" && recovered.model.id === "chosen" && recovered.model.variant === "high" &&
+    calls.join(",") === repinCalls);
+  model = { providerID: "local", id: "another" };
+  calls.length = 0;
+  const kept = await resolveOpencode2Root(launch, api, "fixture");
+  check("a managed reload preserves a model choice already stored on the original session", kept.model?.id === "another" &&
+    calls.join(",") === `GET /api/session/${id}`);
+  const moved = "opencode connector: original native session moved to another location";
+  const wrongId = "opencode connector: OpenCode did not confirm the original native session ID";
+  for (const [label, returnedId, location, message] of [
+    ["another directory", id, { directory: "/fixture/other" }, moved],
+    ["no directory", id, {}, moved],
+    ["another workspace", id, { directory, workspaceID: "workspace_other" }, moved],
+    ["another session ID", "ses_fixture_other", { directory }, wrongId],
+    ["no session ID", undefined, { directory }, wrongId],
+  ] as const) {
+    model = undefined;
+    storedId = returnedId;
+    storedLocation = location;
+    calls.length = 0;
+    const outcome = await resolveOpencode2Root(launch, api, "fixture").then(() => "accepted", (error: Error) => error.message);
+    check(`a managed reload refuses a model read-back with ${label}`, outcome === message && calls.join(",") === repinCalls, outcome);
+  }
+}
+await checkReloadModelPin();
 
 /** The consent an OpenCode seat would hand its MCP lane, read the way setupCotal reads its launch. */
 function consentOf(env: Record<string, string>): string {
@@ -607,9 +650,12 @@ async function checkApprovedForkDestination() {
   const directory = "/work/fixture";
   const source = { id, directory, data: { info: { id }, messages: [] } };
   let imported = false, failFork = false, movedFork = false;
+  let forkReads = 0;
+  let movedForkRead: number | undefined;
+  let model: ModelRef | undefined;
   let mutations: string[] = [];
   const session = (sessionId: string, cwd = directory) => ({ data: { id: sessionId, location: { directory: cwd } } });
-  const fork = () => forkApprovedOpenCodeSession(async <T>(path: string, init?: RequestInit) => {
+  const api = async <T>(path: string, init?: RequestInit): Promise<T> => {
     if (init?.method) mutations.push(`${init.method} ${path}`);
     if (path === "/api/experimental/session/import") { imported = true; return session(id) as T; }
     if (path === `/api/session/${id}/fork`) {
@@ -621,9 +667,18 @@ async function checkApprovedForkDestination() {
       if (imported) return session(id) as T;
       throw new OpenCodeHttpError(404, undefined, undefined, "fixture missing session");
     }
-    if (path === "/api/session/ses_forked") return session("ses_forked", movedFork ? "/work/other" : directory) as T;
+    if (path === "/api/session/ses_forked/model" && init?.method === "POST") {
+      model = (JSON.parse(String(init.body)) as { model: ModelRef }).model;
+      return undefined as T;
+    }
+    if (path === "/api/session/ses_forked") {
+      forkReads++;
+      const { data } = session("ses_forked", movedFork || forkReads === movedForkRead ? "/work/other" : directory);
+      return { data: { ...data, ...(model && { model }) } } as T;
+    }
     throw new Error("unexpected fork destination route");
-  }, source);
+  };
+  const fork = () => forkApprovedOpenCodeSession(api, source);
   check("approved fork adopts the verified new native ID after deleting the import", (await fork()).id === "ses_forked" && !imported && mutations.length === 3);
   const refused = () => fork().then(() => false, () => true);
   mutations = []; imported = true;
@@ -632,6 +687,18 @@ async function checkApprovedForkDestination() {
   check("approved fork removes its temporary import on native fork refusal without creating a fallback session", await refused() && !imported && mutations.length === 3);
   failFork = false; movedFork = true;
   check("approved fork refuses a new ID at a different native location", await refused() && !imported);
+  movedFork = false;
+  for (const [read, pinWrites] of [[2, 0], [3, 1]] as const) {
+    mutations = [];
+    forkReads = 0;
+    movedForkRead = read;
+    model = undefined;
+    const launch = { config: { model: "local/chosen" }, forkSource: source } as unknown as ReturnType<typeof opencode2Launch>;
+    const outcome = await resolveOpencode2Root(launch, api, "fixture").then(() => "accepted", (error: Error) => error.message);
+    check(`a pinned fork refuses a directory change ${pinWrites ? "after" : "before"} writing the model`,
+      outcome === "opencode connector: original native session moved to another location" && !imported &&
+      mutations.filter(call => call === "POST /api/session/ses_forked/model").length === pinWrites, outcome);
+  }
 }
 await checkApprovedForkDestination();
 
@@ -779,6 +846,9 @@ const MODELS = [
 let sessionModel: unknown; // what `POST /api/session/:id/model` last set
 let ranOn: unknown; // the session model when the last prompt came in, which its turn runs on
 let refuseModel = false;
+let refuseMessages = false; // the session's messages cannot be read
+/** Each held answer to a read of the session's messages, and to an owner's `session-steer`, until it is let go. */
+let heldReads: (() => void)[] | undefined, heldSteers: (() => void)[] | undefined;
 let turnRunning = false; // a turn the fake holds open, which only an interrupt ends
 const calls: string[] = [];
 const bodies: Record<string, unknown>[] = [];
@@ -810,7 +880,7 @@ const oc = createServer((req, res) => {
       if (failSkills) return json(res, 500, { _tag: "UnknownError", message: "skill index unavailable" });
       return json(res, 200, { location, data: answerList(req.url, SKILLS) });
     }
-    const body = (raw ? JSON.parse(raw) : {}) as { name?: string; text?: string; skills?: { id: string }[]; model?: unknown };
+    const body = (raw ? JSON.parse(raw) : {}) as { id?: string; name?: string; text?: string; delivery?: string; skills?: { id: string }[]; model?: unknown };
     if (req.method === "POST" && req.url === `/api/session/${SID}/command`) {
       calls.push(`command ${body.name}`);
       bodies.push(body);
@@ -840,6 +910,11 @@ const oc = createServer((req, res) => {
     }
     if (req.method === "POST" && req.url === `/api/session/${SID}/prompt`) {
       const skill = body.skills?.[0]?.id;
+      if (body.delivery === "steer" && heldSteers) {
+        calls.push("steer");
+        bodies.push(body);
+        return void heldSteers.push(() => json(res, 200, { data: { id: body.id, sessionID: SID, type: "user", delivery: "steer", payload: { text: body.text } } }));
+      }
       calls.push(skill === undefined ? "prompt" : `skill ${skill}`);
       bodies.push(body);
       ranOn = sessionModel;
@@ -856,7 +931,10 @@ const oc = createServer((req, res) => {
       return void res.writeHead(204).end();
     }
     if (req.method === "GET" && req.url === `/api/session/${SID}`) return json(res, 200, { data: { id: SID, cost: sessionCost } });
-    if (req.method === "GET" && req.url === `/api/session/${SID}/message?limit=200&order=desc`) return json(res, 200, { data: records, cursor: null });
+    if (req.method === "GET" && req.url === `/api/session/${SID}/message?limit=200&order=desc`) {
+      const answer = (): void => refuseMessages ? json(res, 500, { message: "the session cannot be read" }) : json(res, 200, { data: records, cursor: { next: null } });
+      return heldReads ? void heldReads.push(answer) : answer();
+    }
     if (req.method === "GET" && req.url === "/api/model") {
       calls.push("models");
       return json(res, 200, { data: MODELS });
@@ -873,6 +951,7 @@ const ctx = fakeOpenCode2Context();
 let dispose: (() => Promise<void>) | void = undefined;
 let seq = 0;
 const feed = (type: string) => ctx.feed({ type, durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: SID } } as never);
+const failTurn = () => ctx.feed({ type: "session.execution.failed", durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: SID, error: { type: "unknown", message: "stand-in failure" } } } as never);
 const runAndEndTurn = async () => { feed("session.execution.started"); feed("session.execution.succeeded"); await sleep(300); };
 /** A DM turn replies before it ends, as a model would, so its clean end drives no reply reminder. */
 const replyAndEndTurn = async () => {
@@ -1176,6 +1255,67 @@ try {
   await replyAndEndTurn();
   await until(() => calls.length > held + 1);
   await replyAndEndTurn();
+
+  {
+    // A message whose turn failed waits while the session cannot be read. An owner's command does not wait behind it.
+    const from = calls.length;
+    refuseMessages = true;
+    await webEp.unicast(`${A}.cody`, "a turn that fails");
+    await until(() => calls.length > from);
+    feed("session.execution.started");
+    failTurn();
+    await sleep(300);
+    const commands: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      commands.push((await run({ target: "command", name: "review" })).label);
+      await runAndEndTurn();
+    }
+    check("an owner's commands run while a failed turn's message waits for a session that cannot be read",
+      same(commands, ["started", "started"]) && same(calls.slice(from), ["prompt", "command review", "command review"]), { commands, calls: calls.slice(from) });
+    refuseMessages = false;
+    await webEp.unicast(`${A}.cody`, "sent after it could be read");
+    await until(() => calls.length > from + 3);
+    const carried = String((bodies.at(-1) as { text?: string }).text);
+    check("the message goes out once the session can be read", calls.at(-1) === "prompt" && carried.includes("a turn that fails") && carried.includes("sent after it could be read"), carried);
+    await replyAndEndTurn();
+  }
+
+  {
+    // The session can be read here. While it is, a turn OpenCode ran for somebody else ends, with the owner's words on
+    // their way into the session: no prompt may go out until OpenCode answered those.
+    const from = calls.length;
+    await webEp.unicast(`${A}.cody`, "another turn that fails");
+    await until(() => calls.length > from);
+    feed("session.execution.started");
+    failTurn();
+    await sleep(300);
+    await run({ target: "command", name: "review" });
+    feed("session.execution.started");
+    const second = await queue({ target: "command", name: "review" });
+    const reads: (() => void)[] = heldReads = [], steers: (() => void)[] = heldSteers = [];
+    feed("session.execution.succeeded");
+    const reading = await until(() => reads.length > 0);
+    feed("session.execution.started");
+    const steer = call(webEp, "session-steer", { text: "the owner's words", key: "steer-during-a-read" });
+    const steering = await until(() => steers.length > 0);
+    feed("session.execution.succeeded");
+    await sleep(100);
+    heldReads = heldSteers = undefined;
+    for (const answer of reads) answer();
+    await sleep(300);
+    const meanwhile = calls.slice(from);
+    for (const answer of steers) answer();
+    const told = verdict(await steer);
+    await until(() => calls.length > from + 3);
+    check("no prompt goes out while a turn's end waits for the owner's words, also when it began to wait during the read",
+      reading && steering && told === "ok" && same(meanwhile, ["prompt", "command review", "steer"]), { reading, steering, told, meanwhile });
+    check("then the waiting message still goes before the next queued command",
+      calls[from + 3] === "prompt" && String((bodies[from + 3] as { text?: string }).text).includes("another turn that fails"), calls.slice(from));
+    await replyAndEndTurn();
+    const last = await settle(second.id);
+    check("and that command runs after it", last.label === "started" && same(calls.slice(from + 4), ["command review"]), [last.label, calls.slice(from)]);
+    await runAndEndTurn();
+  }
 
   {
     const beforeHang = calls.length;

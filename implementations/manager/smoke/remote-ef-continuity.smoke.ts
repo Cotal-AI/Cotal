@@ -47,6 +47,7 @@ import {
   serverConfig,
   setupSpaceStreams,
   standaloneConnectOpts,
+  type RunStatusView,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir as workspaceAuthDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
@@ -338,7 +339,7 @@ try {
       managerProc!.stdin!.write(`PROBE ${runId}\n`);
     });
 
-  const witnessOp = (op: "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUME_RENEWALS" | "PREPARE_RECOVERY", runId: string) =>
+  const witnessOp = (op: "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUME_RENEWALS" | "PREPARE_RECOVERY" | "RELEASE", runId: string) =>
     new Promise<any>((resolve, reject) => {
       const t = setTimeout(() => reject(new Error("witness timed out")), 10_000);
       witnessWaiters.push((r) => { clearTimeout(t); resolve(r); });
@@ -551,6 +552,9 @@ try {
 
   let answeredWhileExpired = false;
   let answerWhileExpiredWhy = "";
+  const checkpointStep = "/checkpoint:review#0";
+  const completeBeforeProbe = process.env.EF_COMPLETE_BEFORE_PROBE === "1";
+  let expiredAttempt: { holder: string; epoch: number; fencingToken: number } | undefined;
   let lastGoodWitness: { sub: string; exp: number; account: string } | undefined;
   let lastGoodServeConnectionId: number | undefined;
   await cell("4a. Refused renewRunDriver keeps the held last-good driver/mediator (same nkey and exp) and records debt", async () => {
@@ -622,27 +626,21 @@ try {
       }
 
       // Attempt real progress through the original parked run while its driver is expired.
-      const ans = await runCli(["answer", activeRunId, "/checkpoint:review#0", "--value", '"approved"']);
+      const ans = await runCli(["answer", activeRunId, checkpointStep, "--value", '"approved"']);
       answeredWhileExpired = ans.code === 0;
-      // Keep the reason. Cell 6 tolerates this answer failing and answers again, but under
-      // EF_COMPLETE_BEFORE_PROBE cell 5 REQUIRES this one to have landed and asserts on nothing but
-      // the flag, 57 lines below. Shard 0 reddened there on 2026-10-01 (299e302bc) and read as a
-      // completion-control defect when the fact in evidence was this command's exit code. Cell 6
-      // already records its stderr this way.
-      if (!answeredWhileExpired) answerWhileExpiredWhy = `exit=${ans.code} err=${ans.stderr.trim().split("\n")[0]?.slice(0, 200)}`;
+      if (!answeredWhileExpired) answerWhileExpiredWhy = `exit=${ans.code} err=${ans.stderr.trim().slice(0, 600)}`;
       console.log(`    evidence: answerWhileExpired exit=${ans.code}${answeredWhileExpired ? "" : ` ${answerWhileExpiredWhy}`}`);
       await wait(6_000);
-      const rec = await readRunRecord(recordsKv, "manager", activeRunId);
-      assert.notEqual(rec?.status?.value.state, "completed", "parked run progressed to completion with an expired driver");
-      assert.equal(rec?.status?.value.state, "running");
+      const status = (await readRunRecord(recordsKv, "manager", activeRunId))?.status?.value;
+      assert.equal(status?.state, "running", "parked run must not finish with an expired driver");
+      expiredAttempt = { holder: status.holder, epoch: status.epoch, fencingToken: status.fencingToken };
     } finally {
       refuseHttpRenewals = false;
     }
   });
 
-  // Post-expiry recovery through the SHIPPED contract. A drive whose driver expired is released
-  // (fail closed); the supported way back is stock `cotal run resume <runId>` on the same run id,
-  // under its original admission, never an auto-revival by `run answer`.
+  // Keep the Manager's serve connection stable for each CLI request. The original run attempt
+  // can independently renew its driver and mediator once the issuer answers again.
   const runRecoveredCli = async (args: string[]) => {
     try {
       // Each call holds the 10s standing family, so a call that outlasts it under load lets it
@@ -661,8 +659,15 @@ try {
       assert.equal(renewal.paused, false, "normal renewal scheduling must resume after the recovery call");
     }
   };
-  let resumed = false;
-  await cell("5. Post-expiry recovery: standing duties re-adopted (actual held objects, same nkeys/account), then stock `run resume` retakes the same run", async () => {
+  const runStatus = async () => (await readRunRecord(recordsKv, "manager", activeRunId))?.status?.value;
+  const journalView = async (): Promise<RunStatusView> => {
+    const reply = await runRecoveredCli(["journal", activeRunId, "--json"]);
+    assert.equal(reply.code, 0, `run journal failed: ${reply.stderr}`);
+    return (JSON.parse(reply.stdout) as { result: { view: RunStatusView } }).result.view;
+  };
+  let recoveredAttempt = false;
+  let completedView: RunStatusView | undefined;
+  await cell("5. Post-expiry recovery: standing duties are live and the same run continues", async () => {
     const heldBefore = await probeHeld(activeRunId);
     console.log(`    evidence: after-clear slotHeld=${heldBefore.held} standingDebt=${JSON.stringify(heldBefore.standing.debt)}`);
     const names = ["supervisor", "executor", "serve", "goalWriter", "sessionLedger"] as const;
@@ -687,59 +692,83 @@ try {
       assert.equal(p.standing.serveConnClosed, false, "the adopted service connection must be open");
       console.log(`    evidence: adopted service connection ${lastGoodServeConnectionId}->${p.standing.serveConnectionId} closed=${p.standing.serveConnClosed}`);
     }
-    const recBefore = await readRunRecord(recordsKv, "manager", activeRunId);
-    const r = await runRecoveredCli(["resume", activeRunId]);
-    console.log(`    evidence: run resume exit=${r.code} out=${r.stdout.trim().slice(0, 120)} err=${r.stderr.trim().split("\n")[0]?.slice(0, 200)}`);
-    assert.equal(r.code, 0, "stock run resume failed after the issuer resumed");
-    resumed = true;
-    if (process.env.EF_COMPLETE_BEFORE_PROBE === "1") {
+    assert.ok(expiredAttempt, "recovery requires the parked attempt observed during refusal");
+    if (completeBeforeProbe) {
       assert.equal(answeredWhileExpired, true,
         "completion control requires the real answer recorded while the driver was expired, and cell 4b's "
         + `\`run answer\` did not land: ${answerWhileExpiredWhy || "no exit code was recorded"}`);
-      const finished = await until(async () => (await readRunRecord(recordsKv, "manager", activeRunId))?.status?.value.state === "completed", 15_000);
-      assert.ok(finished, "completion control requires the resumed workflow to finish before probing its slot");
-      console.log("    evidence: actual resumed workflow completed before the held-slot probe");
-    }
-    // A resumed drive can finish before the CLI returns when its answer was already recorded.
-    // Keep the successful held observation; a second probe can legitimately see a freed slot.
-    let h: Awaited<ReturnType<typeof probeHeld>>;
-    const retaken = await until(async () => {
-      h = await probeHeld(activeRunId);
-      return h.held === true || (await readRunRecord(recordsKv, "manager", activeRunId))?.status?.value.state === "completed";
-    }, 15_000);
-    assert.ok(retaken, "resumed run must be held or durably completed");
-    const recAfter = await readRunRecord(recordsKv, "manager", activeRunId);
-    console.log(`    evidence: resumed epoch ${recBefore?.status?.value.epoch}->${recAfter?.status?.value.epoch} holder ${recBefore?.status?.value.holder?.slice(-12)}->${recAfter?.status?.value.holder?.slice(-12)} state=${recAfter?.status?.value.state} held=${h.held} driverExp=${h.driver?.exp} dialRefused=${h.dialRefused}`);
-    if (h.held) {
-      assert.equal(h.dialRefused, false, "resumed driver must be broker-accepted");
-      assert.ok(h.driver.exp > now - 1, "resumed driver credential must be fresh");
+      assert.ok(await until(async () => (await runStatus())?.state === "completed", 20_000),
+        "the original workflow must finish once its issuer answers again");
+      const completed = await runStatus();
+      assert.deepEqual({ holder: completed?.holder, epoch: completed?.epoch, fencingToken: completed?.fencingToken }, expiredAttempt,
+        "the original attempt must complete without a second activation");
+      assert.ok(await until(async () => !(await probeHeld(activeRunId)).held, 5_000), "a completed run must free its slot");
+      completedView = await journalView();
+      console.log(`    evidence: no manual resume needed; the original attempt completed at epoch ${completed?.epoch}`);
     } else {
-      assert.equal(recAfter?.status?.value.state, "completed", "a released resumed slot requires durable completion, never failed or released state");
+      // Reconnect keeps the original attempt alive. Do not send resume while an expired but
+      // reconnecting driver owns the slot.
+      const available = await until(async () => {
+        const status = await runStatus();
+        const held = await probeHeld(activeRunId);
+        return status?.state === "completed" || (!held.held && status?.state !== "failed")
+          || (held.held && held.dialRefused === false && held.driver?.exp > Math.floor(Date.now() / 1000));
+      }, 20_000);
+      assert.ok(available, "the run must reconnect, release its slot, or durably complete after issuance recovers");
+      // Where the question is still open, let go of the run: a released one needs a manual takeover.
+      if (REFUSE_SCOPE === "all" && !answeredWhileExpired) {
+        assert.equal((await witnessOp("RELEASE", activeRunId)).released, true, "the Manager must still hold the parked run");
+        assert.ok(await until(async () => !(await probeHeld(activeRunId)).held, 15_000), "a released run must free its slot");
+      }
+      const before = await runStatus();
+      if (before?.state !== "completed" && !(await probeHeld(activeRunId)).held) {
+        const r = await runRecoveredCli(["resume", activeRunId]);
+        assert.equal(r.code, 0, `stock run resume failed: ${r.stderr}`);
+        const resumed = await runStatus();
+        assert.ok(resumed && resumed.epoch > expiredAttempt.epoch, "manual resume must fence with a new epoch");
+      }
+      const recovered = await runStatus();
+      assert.ok(recovered?.state === "running" || recovered?.state === "completed", `unexpected run state: ${recovered?.state}`);
+      console.log(`    evidence: recovery state=${recovered.state} epoch=${expiredAttempt.epoch}->${recovered.epoch}`);
     }
-    assert.ok((recAfter?.status?.value.epoch ?? 0) > (recBefore?.status?.value.epoch ?? 0), "resume must fence with a new epoch");
-    const j = await runRecoveredCli(["journal", activeRunId]);
-    assert.ok(j.stdout.includes("/sleep") || j.stdout.includes("sleep"),
-      `resumed run must keep its native journal (journal exit=${j.code} err=${j.stderr.trim().split("\n")[0]?.slice(0, 200)})`);
+    recoveredAttempt = true;
   });
 
-  await cell("6. Resumed run (same run id) completes; the checkpoint answer is recorded once (before or after resume)", async () => {
-    assert.ok(resumed, "run was not resumed");
+  await cell("6. The same run completes and consumes the checkpoint answer once", async () => {
+    assert.ok(recoveredAttempt, "cell 5 did not verify recovery");
     // An operator answer recorded while the driver was expired settles the checkpoint durably but
-    // must not have advanced the run (4b); only the resumed drive may consume it.
+    // must not have advanced the run (4b); only the recovered drive may consume it.
     if (!answeredWhileExpired) {
-      const res = await runRecoveredCli(["answer", activeRunId, "/checkpoint:review#0", "--value", '"approved"']);
+      const res = await runRecoveredCli(["answer", activeRunId, checkpointStep, "--value", '"approved"']);
       console.log(`    evidence: answer exit=${res.code} err=${res.stderr.trim().split("\n")[0]?.slice(0, 200)}`);
       // 4b's answer can time out with its outcome unknown and still land. Its step is then
       // settled, this second answer is refused, and the run must still complete on that one answer.
       const earlierLanded = res.code !== 0 && /that step has already settled/.test(res.stderr);
-      if (earlierLanded) console.log("    evidence: 4b's timed-out answer had landed; the resumed drive consumes it");
+      if (earlierLanded) console.log("    evidence: 4b's timed-out answer had landed; the recovered drive consumes it");
       else assert.equal(res.code, 0, `run-answer failed: ${res.stderr}`);
-    } else console.log("    evidence: answer was recorded while expired; resumed drive consumes it");
-    const completed = await until(async () => {
-      const rec = await readRunRecord(recordsKv, "manager", activeRunId);
-      return rec?.status?.value.state === "completed";
-    }, 15_000);
-    assert.ok(completed, "workflow did not complete after checkpoint answer");
+    } else console.log("    evidence: answer was recorded while expired; recovered drive consumes it");
+    assert.ok(await until(async () => (await runStatus())?.state === "completed", 15_000), "workflow did not complete after checkpoint answer");
+    let resumeRefusal: string | undefined;
+    if (completeBeforeProbe) {
+      assert.ok(completedView);
+      const refusal = await runRecoveredCli(["resume", activeRunId, "--json"]);
+      assert.equal(refusal.code, 2, `resuming a completed workflow should refuse: ${refusal.stdout} ${refusal.stderr}`);
+      const { error } = JSON.parse(refusal.stdout || refusal.stderr) as { error: { code: string; message: string } };
+      assert.equal(error.code, "LIFECYCLE_BLOCKED");
+      assert.match(error.message, /is already completed/);
+      resumeRefusal = error.message;
+    }
+    const view = await journalView();
+    assert.ok(view.journal.some(row => row.kind === "step" && row.effect === "sleep"), "recovery must keep the original timer journal");
+    const answers = view.journal.filter(row => row.kind === "step" && row.step === checkpointStep && row.state === "settled");
+    assert.equal(answers.length, 1, `expected exactly one settled checkpoint row: ${JSON.stringify(answers)}`);
+    const [answer] = answers;
+    assert.ok(answer?.kind === "step" && answer.outcome === "resolved" && answer.answer?.value === "approved", JSON.stringify(answer));
+    if (completedView) {
+      assert.deepEqual(view.status, completedView.status, "refused resume must leave the completed status unchanged");
+      assert.deepEqual(view.journal, completedView.journal, "refused resume must not append a second activation");
+      console.log(`    evidence: manual resume after completion was refused without changing the journal: ${resumeRefusal?.replace(/\s+/g, " ")}`);
+    }
   });
   // The stock authority route enrolls the managed agent itself. 8b keeps the fixture host's
   // interception path, which a platform that owns its own writers still uses.

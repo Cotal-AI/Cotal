@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile, realpath, stat } from "node:fs/promises";
-import { dirname, parse } from "node:path";
+import { dirname, win32 } from "node:path";
 import { homedir, uptime } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { cpus, freemem, loadavg, platform, totalmem } from "node:os";
@@ -13,9 +13,10 @@ export const MANAGER_VITALS_MAX_MOUNT_BYTES = 1024;
 
 export interface ManagerVitals {
   sampledAt: string;
-  cpu: { logicalCount: number; load1: number; load5: number; load15: number };
-  memory: { totalBytes: number; availableBytes: number };
-  filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>;
+  cpu: { logicalCount?: number; load1?: number; load5?: number; load15?: number; utilisationPercent?: number; intervalMs?: number };
+  memory?: { totalBytes: number; availableBytes: number };
+  filesystems?: Array<{ mount: string; totalBytes: number; freeBytes: number }>;
+  unavailable?: Partial<Record<"cpuCount" | "cpuUtilisation" | "loadAverage" | "memory" | "filesystems", "unsupported" | "unmeasurable">>;
 }
 
 export interface ManagerVitalsDeps {
@@ -28,6 +29,9 @@ export interface ManagerVitalsDeps {
   mounts(platform: NodeJS.Platform): Promise<string[]>;
   filesystem(mount: string): Promise<{ bsize: number | bigint; blocks: number | bigint; bavail: number | bigint }>;
   now(): Date;
+  cpuTimes?(): CpuTimes[];
+  wait?(): Promise<void>;
+  clock?(): number;
 }
 
 const refusal = (message: string, code: "unimplemented" | "resource-exhausted" = "unimplemented"): never => {
@@ -77,16 +81,6 @@ async function linuxMounts(): Promise<string[]> {
 async function darwinMounts(): Promise<string[]> {
   return ["/"];
 }
-async function windowsMounts(): Promise<string[]> {
-  const rows: string[] = [];
-  for (let code = 65; code <= 90; code++) {
-    const root = `${String.fromCharCode(code)}:\\`;
-    try { await statfs(root); rows.push(root); }
-    catch (error) { if (!["ENOENT", "ENODEV", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
-  }
-  return rows;
-}
-
 const systemDeps: ManagerVitalsDeps = {
   platform,
   logicalCount: () => cpus().length,
@@ -94,23 +88,57 @@ const systemDeps: ManagerVitalsDeps = {
   totalMemory: totalmem,
   freeMemory: freemem,
   linuxMeminfo: () => readFile("/proc/meminfo", "utf8"),
-  mounts: (os) => os === "linux" ? linuxMounts() : os === "darwin" ? darwinMounts() : os === "win32" ? windowsMounts() : Promise.resolve([]),
+  mounts: (os) => os === "linux" ? linuxMounts() : os === "darwin" ? darwinMounts() : windowsMounts(),
   filesystem: (mount) => statfs(mount, { bigint: true }),
   now: () => new Date(),
 };
 
+const systemCpu = {
+  cpuTimes: () => cpus().map(cpu => cpu.times),
+  wait: async () => { await delay(250); },
+  clock: () => performance.now(),
+};
+type CpuTimes = ReturnType<typeof cpus>[number]["times"];
+
 export async function measureManagerVitals(deps: ManagerVitalsDeps = systemDeps): Promise<ManagerVitals> {
   const os = deps.platform();
-  if (!(["linux", "darwin", "win32"] as NodeJS.Platform[]).includes(os)) refusal(`manager vitals is unsupported on ${os}`);
-  if (os === "win32") refusal("manager vitals cannot report CPU load on Windows because Node returns unsupported zero load averages");
-
-  return measureResources(deps, os);
+  if (os !== "linux" && os !== "darwin" && os !== "win32") refusal(`manager vitals is unsupported on ${os}`);
+  // Start the counter window concurrently with capacity reads. No timers run between requests.
+  const cpu = measureCpu({ cpuTimes: deps.cpuTimes ?? systemCpu.cpuTimes, clock: deps.clock ?? systemCpu.clock, wait: deps.wait ?? systemCpu.wait });
+  const resources: Promise<Omit<ManagerVitals, "sampledAt">> = os === "win32" ? readWindowsVitals(deps) : measureResources(deps, os);
+  const [usage, value] = await Promise.all([cpu.catch(() => undefined), resources]);
+  if (usage) {
+    value.cpu = { ...value.cpu, ...usage };
+  } else {
+    const unavailable = value.unavailable ??= {};
+    unavailable.cpuUtilisation = "unmeasurable";
+    try {
+      const count = integer(deps.logicalCount(), "CPU count");
+      if (count < 1) refusal("manager vitals found no logical CPUs");
+      value.cpu.logicalCount = count;
+    } catch {
+      unavailable.cpuCount = "unmeasurable";
+    }
+  }
+  return { sampledAt: deps.now().toISOString(), ...value };
 }
 
-async function measureResources(deps: ManagerVitalsDeps, os: NodeJS.Platform): Promise<ManagerVitals> {
-  const logicalCount = integer(deps.logicalCount(), "CPU count");
-  if (logicalCount < 1) refusal("manager vitals found no logical CPUs");
-  const [load1, load5, load15] = deps.load().map((value, i) => finite(value, `CPU load${[1, 5, 15][i]}`)) as [number, number, number];
+type Resources = Required<Pick<ManagerVitals, "memory" | "filesystems">>;
+type LoadAverages = { load1: number; load5: number; load15: number };
+
+async function measureResources(deps: ManagerVitalsDeps, os: NodeJS.Platform): Promise<Resources & { cpu: LoadAverages }> {
+  const cpu = readLoad(deps);
+  const memory = await measureMemory(deps, os);
+  const filesystems = await measureFilesystems(deps, os);
+  return { cpu, memory, filesystems };
+}
+
+function readLoad(deps: ManagerVitalsDeps): LoadAverages {
+  const [load1, load5, load15] = deps.load();
+  return { load1: finite(load1, "CPU load1"), load5: finite(load5, "CPU load5"), load15: finite(load15, "CPU load15") };
+}
+
+async function measureMemory(deps: ManagerVitalsDeps, os: NodeJS.Platform): Promise<Resources["memory"]> {
   const totalBytes = integer(deps.totalMemory(), "total memory");
   let availableBytes = integer(deps.freeMemory(), "available memory");
   if (os === "linux") {
@@ -120,28 +148,45 @@ async function measureResources(deps: ManagerVitalsDeps, os: NodeJS.Platform): P
     availableBytes = integer(Number(kb) * 1024, "available memory");
   }
   if (availableBytes > totalBytes) refusal("manager vitals available memory exceeds total memory");
+  return { totalBytes, availableBytes };
+}
 
+async function measureFilesystems(deps: ManagerVitalsDeps, os: NodeJS.Platform): Promise<Resources["filesystems"]> {
   const mounts = [...new Set((await deps.mounts(os)).map(safeMount))].sort();
   if (mounts.length > MANAGER_VITALS_MAX_MOUNTS) refusal(`manager vitals found ${mounts.length} mounts (maximum ${MANAGER_VITALS_MAX_MOUNTS})`, "resource-exhausted");
-  const filesystems = [] as ManagerVitals["filesystems"];
+  const filesystems: Resources["filesystems"] = [];
   for (const mount of mounts) {
     const fs = await deps.filesystem(mount);
-    const total = bytes(fs.blocks, fs.bsize, `${mount} total bytes`);
-    const free = bytes(fs.bavail, fs.bsize, `${mount} free bytes`);
+    const bsize = integer(fs.bsize, "filesystem block size");
+    const total = bytes(integer(fs.blocks, "filesystem blocks"), bsize, `${mount} total bytes`);
+    const free = bytes(integer(fs.bavail, "filesystem available blocks"), bsize, `${mount} free bytes`);
     if (free > total) refusal(`manager vitals free bytes exceed total bytes at ${mount}`);
     filesystems.push({ mount, totalBytes: total, freeBytes: free });
   }
-  return { sampledAt: deps.now().toISOString(), cpu: { logicalCount, load1, load5, load15 }, memory: { totalBytes, availableBytes }, filesystems };
+  return filesystems;
 }
 
-export interface ComputerVitals extends Omit<ManagerVitals, "cpu"> {
+async function readWindowsVitals(deps: ManagerVitalsDeps): Promise<Omit<ManagerVitals, "sampledAt">> {
+  const [memory, filesystems] = await Promise.allSettled([measureMemory(deps, "win32"), measureFilesystems(deps, "win32")]);
+  const unavailable: NonNullable<ManagerVitals["unavailable"]> = { loadAverage: "unsupported" };
+  if (memory.status === "rejected") unavailable.memory = "unmeasurable";
+  if (filesystems.status === "rejected") unavailable.filesystems = "unmeasurable";
+  return {
+    cpu: {}, unavailable,
+    ...(memory.status === "fulfilled" ? { memory: memory.value } : {}),
+    ...(filesystems.status === "fulfilled" ? { filesystems: filesystems.value } : {}),
+  };
+}
+
+export interface ComputerVitals extends Resources {
+  sampledAt: string;
   cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number };
   uptimeSeconds: number;
 }
 
 export interface ComputerVitalsDeps {
   resources: ManagerVitalsDeps;
-  cpuTimes(): Array<{ user: number; nice: number; sys: number; idle: number; irq: number }>;
+  cpuTimes(): CpuTimes[];
   wait(): Promise<void>;
   clock(): number;
   uptime(): number;
@@ -155,24 +200,25 @@ async function requireFixedWindowsRoot(root: string): Promise<void> {
     check = (async () => {
       const { stdout } = await promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[int]([System.IO.DriveInfo]::new('${root}').DriveType)`], { timeout: 5000, maxBuffer: 1024, windowsHide: true });
       if (stdout.trim() !== "3") refusal("computer vitals excludes non-fixed Windows volumes");
-    })();
+    })().catch((error: unknown) => { fixedWindowsRoots.delete(key); throw error; });
     fixedWindowsRoots.set(key, check);
   }
   await check;
 }
 
-async function homeMount(): Promise<string[]> {
+async function windowsMounts(): Promise<string[]> {
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot) return refusal("computer vitals cannot locate the Windows system volume");
   const home = await realpath(homedir());
-  if (process.platform === "win32") {
-    const systemRoot = process.env.SystemRoot;
-    if (!systemRoot) return refusal("computer vitals cannot locate the Windows system volume");
-    const roots = [...new Set([safeMount(parse(home).root), safeMount(parse(systemRoot).root)])];
-    for (const root of roots) {
-      if (root.length !== 3 || !/^[A-Za-z]$/.test(root[0]!) || root[1] !== ":" || root[2] !== "\\") refusal("computer vitals requires a local Windows drive root");
-      await requireFixedWindowsRoot(root);
-    }
-    return roots;
-  }
+  const roots = [...new Set([systemRoot, home].map(path => safeMount(win32.parse(path).root).toUpperCase().replaceAll("/", "\\")))];
+  if (roots.some(root => !/^[A-Z]:\\$/.test(root))) refusal("computer vitals requires a local Windows drive root");
+  await Promise.all(roots.map(requireFixedWindowsRoot));
+  return roots;
+}
+
+async function homeMount(): Promise<string[]> {
+  if (process.platform === "win32") return windowsMounts();
+  const home = await realpath(homedir());
   let mount = home;
   const device = (await stat(home)).dev;
   while (dirname(mount) !== mount && (await stat(dirname(mount))).dev === device) mount = dirname(mount);
@@ -196,9 +242,7 @@ async function homeMount(): Promise<string[]> {
 
 const computerDeps: ComputerVitalsDeps = {
   resources: { ...systemDeps, mounts: homeMount, filesystem: mount => systemDeps.filesystem(mount === "~" ? homedir() : mount) },
-  cpuTimes: () => cpus().map(cpu => cpu.times),
-  wait: async () => { await delay(250); },
-  clock: () => performance.now(),
+  ...systemCpu,
   uptime,
 };
 
@@ -206,8 +250,16 @@ const computerDeps: ComputerVitalsDeps = {
 export async function measureComputerVitals(deps: ComputerVitalsDeps = computerDeps): Promise<ComputerVitals> {
   const os = deps.resources.platform();
   if (!(["linux", "darwin", "win32"] as NodeJS.Platform[]).includes(os)) refusal(`computer vitals is unsupported on ${os}`);
-  const before = deps.cpuTimes();
+  const cpu = await measureCpu(deps);
+  const memory = await measureMemory(deps.resources, os);
+  const filesystems = await measureFilesystems(deps.resources, os);
+  return { sampledAt: deps.resources.now().toISOString(), cpu: os === "win32" ? cpu : { ...cpu, ...readLoad(deps.resources) },
+    memory, filesystems, uptimeSeconds: integer(Math.floor(deps.uptime()), "system uptime") };
+}
+
+async function measureCpu(deps: Pick<ComputerVitalsDeps, "cpuTimes" | "wait" | "clock">): Promise<Pick<ComputerVitals["cpu"], "logicalCount" | "utilisationPercent" | "intervalMs">> {
   const start = deps.clock();
+  const before = deps.cpuTimes();
   await deps.wait();
   const after = deps.cpuTimes();
   const intervalMs = integer(Math.round(deps.clock() - start), "CPU interval");
@@ -222,13 +274,5 @@ export async function measureComputerVitals(deps: ComputerVitalsDeps = computerD
     }
   }
   if (!Number.isSafeInteger(total) || total <= 0) refusal("computer vitals CPU counters did not advance");
-  const filesystem: ManagerVitalsDeps["filesystem"] = async mount => {
-    const fs = await deps.resources.filesystem(mount);
-    integer(fs.blocks, "filesystem blocks"); integer(fs.bsize, "filesystem block size"); integer(fs.bavail, "filesystem available blocks");
-    return fs;
-  };
-  const resources = await measureResources({ ...deps.resources, filesystem, logicalCount: () => after.length, ...(os === "win32" ? { load: (): [number, number, number] => [0, 0, 0] } : {}) }, os);
-  const cpu: ComputerVitals["cpu"] = { logicalCount: after.length, utilisationPercent: 100 * (total - idle) / total, intervalMs };
-  if (os !== "win32") Object.assign(cpu, resources.cpu);
-  return { ...resources, cpu, uptimeSeconds: integer(Math.floor(deps.uptime()), "system uptime") };
+  return { logicalCount: after.length, utilisationPercent: ((total - idle) / total) * 100, intervalMs };
 }

@@ -1,5 +1,17 @@
 # Predictions for bin/smoke/update-linux-package.smoke.ts
 
+## A start the system refuses, at a terminal
+
+| Cell | Inputs | Predicted reply |
+|---|---|---|
+| T1 | The quiet install start exits 1 and leaves nothing. The administrator start leaves an ended installed run that the pointer names. | Two starts, `@install` then `@admin-install`; exit 0 with the installed version. |
+| T2 | The quiet install start exits 1, the administrator start 4. | The same two starts; exit 2, not allowed, with the administrator's command. |
+| T3 | The quiet check start exits 1. The second one leaves a check run that found a newer version. | `@check` twice, the second without `--no-ask-password`; exit 0. |
+| T4 | As T1, with `--json`. | One start, exit 2. |
+| T5 | As T1, as root. | One start, exit 2 with the unit to look at. |
+| T6 | The install start exits 1, and the unit reads failed under a new invocation. | One start, exit 2 with the unit to look at. |
+| D2 (changed) | As before, without a terminal. | One start, exit 2, now with the administrator's command. |
+
 ## Incomplete Linux package checks
 
 Every unknown check below still exits 3 (`OPERATION_UNKNOWN`) and says “Cotal couldn’t check for updates.” It does not say
