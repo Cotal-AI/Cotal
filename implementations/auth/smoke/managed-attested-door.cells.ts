@@ -343,6 +343,25 @@ export function managedAttestedDoorCells(r: Rig): Cell[] {
   const fresh = async (over: Parameters<Rig["start"]>[1] = {}) => { const parent = r.parent(), s = await r.start(parent, over); return { parent, s, uid: mintLifecycleUid() }; };
   return [
     ...runEnrollmentCells(r),
+    { id: "D-managed-starter", label: "a hosted request without a spawn uses its manager as starter; an attested write needs a served spawn", run: async () => {
+      // grantActor and grantManagedActor are operator writes. These requests are from the signed-in, non-admin manager actor.
+      const channel = eventChannel({ owner: `u_${"z".repeat(26)}`, actor: "speaker" });
+      const parent = r.parent({ allowSubscribe: ["events.>"] });
+      const target = { subscribe: [], allowSubscribe: [channel], allowPublish: [] };
+      const noSpawn = await r.start(parent, { served: false, target });
+      const uid = mintLifecycleUid();
+      const refused = await r.door(commitBody(r, noSpawn.request, uid));
+      must(refused.status === 412 && String(refused.body.error).includes("needs a served spawn"), JSON.stringify(refused));
+      await untouched(r, noSpawn, uid);
+
+      const manager = grantActor(r.dir, { owner: r.owner, actor: noSpawn.request.actor, scope: ["supervise", ...PARENT_SCOPE],
+        allowSubscribe: [...PARENT_ACL, "events.>"], allowPublish: PARENT_ACL });
+      await r.enroll(noSpawn.request);
+      must(findManagedActor(r.dir, r.owner, noSpawn.actor)?.parent === `${r.owner}.${manager.actor}`, "hosted enrollment did not store its manager as starter");
+      const served = await r.start(parent, { target });
+      answered(await r.door(commitBody(r, served.request, mintLifecycleUid())));
+      must(findManagedActor(r.dir, r.owner, served.actor)?.parent === `${r.owner}.${parent.actor}`, "attested enrollment did not store the observed starter");
+    } },
     ...(["own-event", "admin", "legacy"] as const).map(mode => ({ id: `D19-${mode}`, label: `restore channels under the native ${mode} delegation rules`, run: async () => {
       const actor = r.name();
       let parent = r.parent(mode === "admin" ? { scope: ["admin"], allowSubscribe: [], allowPublish: [] }

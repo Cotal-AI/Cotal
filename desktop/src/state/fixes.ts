@@ -45,6 +45,7 @@ export class Fixes extends Store<FixesState> {
   private readonly taken = new Map<string, number>();
   private later: ReturnType<typeof setTimeout> | undefined;
   private misses = 0;
+  private triedRemoved = false;
   constructor(private readonly app: Context, private readonly service: Service) { super({ all: {} }); }
 
   of(space = HERE): Fix | undefined { return this.get().all[space]; }
@@ -69,6 +70,17 @@ export class Fixes extends Store<FixesState> {
   private lookLater(waits: boolean): void {
     clearTimeout(this.later);
     if (waits) this.later = setTimeout(() => { if (this.of()?.waits) void this.look().catch(() => this.lookLater(true)); }, WAIT_MS);
+  }
+
+  /** The package the service is registered with was removed and nothing runs, so this app takes the service over. It looks once for each opening
+   *  of the window, and goes ahead only where nothing else is changed and no agent stops with it. Anything else is the card, with its button. */
+  async takeOverRemoved(): Promise<void> {
+    if (this.triedRemoved) return;
+    this.triedRemoved = true;
+    const fix = await this.look().catch(() => undefined), owner = fix?.plan.steps.find(step => step.step === "service-owner");
+    if (!fix || fix.button?.act !== "apply" || owner?.removed !== true || owner.consent !== "takeover" || owner.keepsAgents || owner.agentsUnknown || owner.agents?.length) return;
+    if (fix.plan.steps.some(step => step !== owner && step.outcome !== "ok" && step.outcome !== "unchecked")) return;
+    await this.run(HERE, "Moving the background service to this app…", work => this.apply(HERE, fix, work));
   }
 
   /** The look nobody asked for. One that fails is tried a few times more, and after that Settings offers it. */

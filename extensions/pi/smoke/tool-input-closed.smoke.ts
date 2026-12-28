@@ -83,7 +83,7 @@ check(`EVERY pi tool is registered CLOSED, zero-argument ones included (${regist
   const cleared: string[] = [];
   const seen = (scope: InboxScope = "all") => scope === "pull-only" ? [] : items;
   const busy = { attention: "open", connected: true, transportConnected: true, connectionState: "ready", peekInbox: seen, inboxPreview: seen, inboxKeys: (scope?: InboxScope) => seen(scope).map((item) => item.recvKey),
-    takeChosen: async (scope: InboxScope, choose: (preview: InboxItem[]) => readonly InboxItem[]) => choose(seen(scope)), heldTakes: () => ({ count: 0 }), inboxCount: (scope?: InboxScope) => seen(scope).length,
+    takeChosen: async (scope: InboxScope, choose: (preview: InboxItem[]) => readonly InboxItem[]) => choose(seen(scope)), notePeeked: () => {}, heldTakes: () => ({ count: 0 }), inboxCount: (scope?: InboxScope) => seen(scope).length,
     drainInboxDeliveries: (keys: readonly string[]) => { cleared.push(...keys); return { items: [], missingKeys: [] }; }, answersQuestion: () => false } as unknown as MeshAgent;
   const tools: Registered[] = [];
   registerCotalTools({ registerTool: (def: Registered) => { tools.push(def); } } as unknown as ExtensionAPI, busy, configFromEnv());

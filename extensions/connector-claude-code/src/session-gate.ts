@@ -17,6 +17,18 @@ export interface SessionGate {
   exportState(): { session: { id: string; transcript: string } | undefined; turnOpen: boolean };
 }
 
+/** The agent object itself carries its running resume, under a name every bundle knows. A live connector upgrade replaces the worker's bundle and
+ *  not the supervisor's, so a map in this module would exist twice, and the side that is asked to sleep would not see the resume of the other. */
+const RESUMING = Symbol.for("cotal.claude.resuming");
+type Resuming = MeshAgent & { [RESUMING]?: Promise<void> };
+const FILE_UNAVAILABLE = "Claude could not verify its saved conversation file";
+
+/** Hold the fence until replay and any mode-specific resume work have finished. */
+export function unquiesceClaudeSession(agent: MeshAgent, resume?: () => void): Promise<void> {
+  const held: Resuming = agent;
+  return held[RESUMING] ??= Promise.resolve().then(() => agent.unquiesce()).then(resume).finally(() => { delete held[RESUMING]; });
+}
+
 const OPENS_TURN = new Set(["UserPromptSubmit", "PreToolUse"]);
 const ENDS_TURN = new Set(["Stop", "StopFailure", "SessionEnd"]);
 
@@ -38,25 +50,30 @@ export function createSessionGate(
       if (main && ENDS_TURN.has(event)) turnOpen = false;
     }
   };
-  const quiesce = (): QuiesceReply => {
-    const held = current;
-    if (!held) return { ok: false, reason: "Claude session is not ready" };
-    if (!agent.quiesced) {
-      const refused = refusal(agent, turnOpen);
-      if (refused) return { ok: false, reason: refused };
-      agent.quiesce();
-    }
-    // A session that never wrote its transcript has nothing to reopen: the Manager wakes it under the
-    // same id with no transcript named.
-    const file = lstatSync(held.transcript, { throwIfNoEntry: false });
-    return { ok: true, sessionId: held.id, ...(file !== undefined && file.isFile() && file.size > 0 ? { sessionFile: held.transcript } : {}) };
-  };
   return {
     handle,
     session: () => current?.id,
-    quiesce,
+    quiesce: () => quiesceClaudeSession(agent, current, turnOpen ? "Claude turn is active" : undefined),
     exportState: () => ({ session: current ? { ...current } : undefined, turnOpen }),
   };
+}
+
+/** Both Claude seat modes use the same inbox gate and session checkpoint reply. */
+export function quiesceClaudeSession(agent: MeshAgent, session: { id: string; transcript?: string } | (() => { id: string; transcript?: string }) | undefined, busy?: string): QuiesceReply {
+  if ((agent as Resuming)[RESUMING]) return { ok: false, reason: "Claude is resuming its conversation" };
+  if (!session) return { ok: false, reason: "Claude session is not ready" };
+  if (!agent.quiesced) {
+    const refused = refusal(agent, busy);
+    if (refused) return { ok: false, reason: refused };
+  }
+  let held: { id: string; transcript?: string };
+  try {
+    held = typeof session === "function" ? session() : session;
+    const file = held.transcript === undefined ? undefined : lstatSync(held.transcript, { throwIfNoEntry: false });
+    if (!file?.isFile() || file.size === 0) held = { id: held.id };
+  } catch { return { ok: false, reason: FILE_UNAVAILABLE }; }
+  if (!agent.quiesced) agent.quiesce();
+  return { ok: true, sessionId: held.id, ...(held.transcript !== undefined ? { sessionFile: held.transcript } : {}) };
 }
 
 /** The main session a SessionStart names, when its transcript path is that session's own file. */
@@ -68,9 +85,9 @@ function sessionOf(ev: Record<string, unknown>): { id: string; transcript: strin
 }
 
 /** Why the seat cannot be quiesced now. */
-function refusal(agent: MeshAgent, turnOpen: boolean): string | undefined {
+function refusal(agent: MeshAgent, busy?: string): string | undefined {
   if (agent.stopping) return "the seat is stopping";
-  if (turnOpen) return "Claude turn is active";
+  if (busy) return busy;
   const held = agent.quiesceTurnRefusalReason();
   if (held) return held;
   if (agent.queuedCommands > 0) return "owner command is in flight";

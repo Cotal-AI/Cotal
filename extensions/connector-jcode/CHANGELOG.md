@@ -1,5 +1,18 @@
 # @cotal-ai/connector-jcode
 
+## 0.242.0
+
+### Patch Changes
+
+- 3ef65fb: A direct message that an agent read with `cotal_inbox` and `peek` and then answered by its id is not given to it again. Until now it came once more when the running turn was over, marked as an earlier handoff that was not confirmed, and the agent could do the work twice. A message that was only peeked at, or answered without `replyTo`, still comes.
+
+## 0.241.0
+
+### Patch Changes
+
+- 929af5a: You can stop and take over a retained agent after its capabilities or channel permissions change. A new process starts with the lifecycle's current grant. Seats on a shared host that pins launch permissions still require a matching grant to start again.
+- 44c5cd0: A failed turn does not give a Jcode agent its messages again. When the model provider refused or failed a turn, every new try sent the whole message once more, so an agent could hold six copies within half a minute and start the same work again. Now the next try tells the agent to go on, and a message of a failed turn is sent again only when Jcode does not have it. A message could also go to Jcode twice at the same moment, once in the prompt and once beside it. That is closed too.
+
 ## 0.240.0
 
 ### Patch Changes

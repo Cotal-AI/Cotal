@@ -37,10 +37,10 @@ async function result(failure: EpEnvelopeError | undefined, reply?: unknown, pin
 const detail = { kind: EP_UNANSWERED, endpoint: "manager", command: "define-persona" };
 const timedOut = await result(new EpEnvelopeError("deadline-exceeded", "no reply", [detail]));
 check("an unanswered submitted definition is not reported as a failed write", timedOut.r.isError !== true && !timedOut.r.text.includes("Couldn't define"));
-check("the text says the write may still land and forbids a blind repeat", timedOut.r.text.includes("is unknown") && timedOut.r.text.includes("may still be written") && timedOut.r.text.includes("Do not re-run"));
+check("the text says the write may still land, and that only the identical definition may be sent again", timedOut.r.text.includes("is unknown") && timedOut.r.text.includes("may still be written") && timedOut.r.text.includes("do not spawn it on this result") && timedOut.r.text.includes("repeat this call without changing anything"));
 check("the exact deadline diagnosis survives without no-responder advice", timedOut.r.text.includes("deadline-exceeded: no reply") && !timedOut.r.text.includes("no responder answered"));
 const readback = "Read back with `cotal_personas` on the same manager before acting. Pass `name` set to `probe`.";
-check("readback advice does not treat an absent file as final", timedOut.r.text.includes(readback) && timedOut.r.text.includes("missing readback alone"));
+check("the readback comes before a repeat, and a changed definition waits for it", timedOut.r.text.indexOf(readback) !== -1 && timedOut.r.text.indexOf(readback) < timedOut.r.text.indexOf("If the catalog does not show this definition, repeat") && timedOut.r.text.endsWith("Change the definition only once a readback shows it."));
 check("structured next carries the same readback guidance", timedOut.r.structured?.next === readback);
 check("structured content retains the unknown state and identical text", timedOut.r.structured?.status === "unknown" && timedOut.r.structured.message === timedOut.r.text);
 check("a timed-out write is never automatically resubmitted", timedOut.calls === 1);

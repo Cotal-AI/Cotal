@@ -443,6 +443,8 @@ You can grant `tags` to an agent. A Manager-started agent can list and edit disp
 own credential using `cotal_tags`. Every start in its chain must be an issued spawn or a start by a
 workflow run, up to a live, signed-in session of the same owner. The agent and each link need `tags`
 and channel read access.
+A started agent reads the tool details of another person's agent only when every starter, up to an administrator or the top of its chain, holds that exact event channel.
+Where it gets the activity alone, `actor list` and `auth grants` mark the channel `(activity only)`, and JSON names it in `activityOnlySubscribe`.
 `grant --full` includes all channels and scope `spawn,run,tags,role:default`, covering the shipped default persona, which does not itself include `tags`, and workflow runs where the mesh supports them.
 The default persona can also start with narrower channel lists when the starter has the required scope and the launcher can read the grant.
 An explicit `--scope` still overrides that default, including `--scope ''`. Existing grants are unchanged until the operator grants them again. A

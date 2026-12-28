@@ -612,7 +612,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           const readerMaterial = await provider.managerServiceAuthority!({
             ...providerCall,
             request: remoteManagerAuthorityRequest(state, "cli", "transferReader", {
-              registrationProof: remoteManagerRegistrationProof(material.owner, state),
+              registrationProof: retainedRegistrationProof,
               transferReader: { id: identity.id },
             }),
           });

@@ -106,7 +106,7 @@ export interface ActivitySource {
     channels: readonly string[],
     opts: { limit: number; signal?: AbortSignal; batch?: number },
   ): Promise<{ channel: string; msg: CotalMessage }[]>;
-  dmHistory(opts: { limit: number; signal?: AbortSignal }): Promise<CotalMessage[]>;
+  dmHistory(opts: { limit: number; signal?: AbortSignal; throwOnDenied?: boolean }): Promise<CotalMessage[]>;
 }
 
 /** Choose native query routes for one dashboard's fixed static credential. The decoded claims
@@ -559,7 +559,7 @@ export async function activityBackfill(
       },
       {
         name: "direct messages",
-        read: async (signal: AbortSignal) => (await ep.dmHistory({ limit, signal })).map((msg) => ({ mode: "unicast" as const, msg })),
+        read: async (signal: AbortSignal) => (await ep.dmHistory({ limit, signal, throwOnDenied: true })).map((msg) => ({ mode: "unicast" as const, msg })),
       },
     ];
 

@@ -18,7 +18,8 @@ import { readReleasedSeatReference, readSeatRecord, writeReleasedSeatReference, 
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import type { ManagerConfig } from "../src/manager-config.js";
 import type { ManagerStartState } from "../src/manager-start-state.js";
-import type { ManagedAgent } from "../src/manager.js";
+import type { ManagedAgent, ManagerResumeAgent } from "../src/manager.js";
+import { retainedAccess } from "../src/retained-access.js";
 
 if (process.platform !== "linux") skipSuite("linux-only");
 
@@ -150,7 +151,7 @@ try {
       runtimeFor: () => runtime,
       fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
       retirementPending: () => false,
-      validateRetainedAuthority: async () => ({}),
+      validateRetainedAuthority: async (entry: ManagerResumeAgent) => ({ access: retainedAccess(entry.launch) }),
       watchExit: () => { watchCalls++; },
     } as unknown as PreservationDeps;
     const preservation = new Preservation(config, deps, state, { seatStop: {} as never });
@@ -232,7 +233,7 @@ try {
       runtimeFor: () => runtime,
       fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
       retirementPending: () => false,
-      validateRetainedAuthority: async () => ({}),
+      validateRetainedAuthority: async (entry: ManagerResumeAgent) => ({ access: retainedAccess(entry.launch) }),
       watchExit: () => { watchCalls++; },
     } as unknown as PreservationDeps;
     const preservation = new Preservation(config, deps, state, { seatStop: {} as never });

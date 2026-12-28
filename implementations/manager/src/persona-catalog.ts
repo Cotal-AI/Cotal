@@ -247,7 +247,12 @@ export class PersonaCatalog {
           ? "define-persona: this manager's user authority is hosted, so it cannot read the definer's grant and its persona can grant no capabilities or channels. Pass `capabilities: []` to remove all capabilities."
           : undefined;
     const p = parsePrincipalKey(caller);
-    const held = p ? await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, this.config.space), owner: p.owner, actor: p.actor }) : undefined;
+    const provider = p ? resolveAuthProvider() : undefined;
+    if (provider && typeof provider.actorGrant !== "function") {
+      return ({ namesEndpoints }) => namesEndpoints ? userMeshEndpointsRefusal("define-persona")
+        : "define-persona: this manager's auth provider does not implement `actorGrant`. Update the provider on the manager host before saving a persona with capabilities or channels.";
+    }
+    const held = p && provider ? await provider.actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, this.config.space), owner: p.owner, actor: p.actor }) : undefined;
     const channelMode = held !== undefined ? await this.deps.readChannelMode() : { enabled: false };
     if ("refusal" in channelMode) return definerUnreadable(channelMode.refusal);
     const pluginChannelsEnabled = channelMode.enabled;

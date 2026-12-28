@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -705,6 +705,125 @@ try {
   const signedIn = await request(control, "status");
   assert.deepEqual([signedOut, signedIn].map(({ error }) => [error?.code, error?.detail?.account]), [["NOT_RUNNING", undefined], ["NOT_RUNNING", { idpUrl, label: "ada@example.com" }]], "a removed service names the account that is still signed in");
   console.log("remove-service: nothing recorded is left alone; this installation's service is removed");
+}
+
+// A recorded service whose package was removed, as `npm uninstall -g` does: the bridge says so only for a service that is down and that nobody
+// stopped, whose runtime is there and whose package is gone from a folder that is still there. Never for a stopped service, a link, a folder
+// where the program was, a path that can't be searched or a package folder that is not there, and reading changes nothing.
+{
+  const gone = isolated("program-removed");
+  const goneContext = JSON.parse(readFileSync(join(gone.dir, "context.json"), "utf8"));
+  writeFileSync(join(gone.dir, "context.json"), JSON.stringify({ ...goneContext, observeMissingUnit: true }), { mode: 0o600 });
+  const modules = join(gone.dir, "prefix", "lib", "node_modules"), packageDir = join(modules, "cotal-ai"), program = join(packageDir, "dist", "cotal.js"), runtime = join(gone.dir, "prefix", "node");
+  const lay = () => { mkdirSync(dirname(program), { recursive: true }); writeFileSync(program, "x"); writeFileSync(runtime, "x"); };
+  const take = () => rmSync(packageDir, { recursive: true, force: true });
+  lay();
+  const source = `[Service]\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${runtime}" "${program}" daemon serve\nRestart=always\n`;
+  mkdirSync(dirname(gone.unit), { recursive: true, mode: 0o700 });
+  writeFileSync(gone.unit, source, { mode: 0o600 });
+  writeFileSync(gone.receipt, JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath: gone.unit, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+  const detail = async (stopped = false) => {
+    const reply = await request(gone, "status");
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error?.code, "NOT_RUNNING");
+    assert.equal(reply.error?.message, stopped ? "You stopped the background service. Start it to run agents on this computer again."
+      : "The background service is installed but stopped. Choose Start service to start it.");
+    return reply.error?.detail;
+  };
+  const settingsFiles = [join(gone.dir, "cotal", "daemon", "mcp-from-cloud.json"), join(gone.dir, "cotal", "daemon", "skills-from-cloud.json"), join(gone.dir, "cotal", "update-settings.json")];
+  const settings = [{ v: 1, allow: false }, { v: 1, allow: false }, { v: 1, auto: false, notify: false }];
+  settingsFiles.forEach((file, at) => { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileSync(file, `${JSON.stringify(settings[at])}\n`, { mode: 0o600 }); });
+  const kept = settingsFiles.map(file => readFileSync(file, "utf8"));
+  assert.deepEqual(await detail(), { installed: true }, "the program is there: the service is installed and down, and nothing says removed");
+  const before = operations(gone.calls).length;
+  const originalReceipt = readFileSync(gone.receipt, "utf8");
+  const unchanged = () => {
+    assert.deepEqual(operations(gone.calls).slice(before).filter(operation => nativeChanges.has(operation)), []);
+    assert.equal(readFileSync(gone.unit, "utf8"), source);
+    assert.equal(readFileSync(gone.receipt, "utf8"), originalReceipt);
+  };
+
+  take();
+  assert.deepEqual(await detail(), { installed: true, programRemoved: true }, "the package was removed and its folder is still there");
+
+  // A link at the package folder leads nowhere, as `npm link` and pnpm leave it, which a working installation behind a link can also look like.
+  symlinkSync(join(gone.dir, "nowhere"), packageDir);
+  assert.deepEqual(await detail(), { installed: true }, "a link that leads nowhere is not a removed package");
+  unchanged();
+  rmSync(packageDir, { force: true });
+
+  // The package folder is there and its program is not: broken, not removed.
+  mkdirSync(join(packageDir, "dist"), { recursive: true });
+  assert.deepEqual(await detail(), { installed: true }, "a package folder without its program is broken, and the question stays");
+  rmSync(packageDir, { recursive: true, force: true });
+  assert.deepEqual(await detail(), { installed: true, programRemoved: true });
+
+  // The folder that held the package is not there: a volume that is not mounted, a prefix that is not there yet.
+  const held = dirname(modules);
+  renameSync(held, `${held}-away`);
+  assert.ok(existsSync(runtime), "the runtime still exists, so only the missing package ancestor can prevent classification");
+  assert.deepEqual(await detail(), { installed: true }, "a missing volume is not a removed package: its folder is not there either");
+  unchanged();
+  renameSync(`${held}-away`, held);
+  assert.deepEqual(await detail(), { installed: true, programRemoved: true });
+
+  // The folder is there and can't be read.
+  if (process.getuid?.() !== 0) {
+    chmodSync(modules, 0o000);
+    try {
+      assert.deepEqual(await detail(), { installed: true }, "a folder that can't be read is not a removed package");
+      unchanged();
+    } finally { chmodSync(modules, 0o700); }
+  }
+
+  // A folder where the program was, and a program that is there but broken.
+  mkdirSync(program, { recursive: true });
+  assert.deepEqual(await detail(), { installed: true }, "a folder where the program was can't be told");
+  rmSync(packageDir, { recursive: true, force: true });
+  lay();
+  writeFileSync(program, "");
+  assert.deepEqual(await detail(), { installed: true }, "a program that is there but broken is not removed, and the question stays");
+  unchanged();
+
+  // The runtime is gone too: the app's service and a shell installation's go with their runtime, and that is not a removed package.
+  take();
+  rmSync(runtime);
+  assert.deepEqual(await detail(), { installed: true }, "the runtime is gone as well, so nothing here says that a package was removed from a working installation");
+  writeFileSync(runtime, "x");
+  assert.deepEqual(await detail(), { installed: true, programRemoved: true }, "and with the runtime back it is the removed package again, the state the plan below reads");
+
+  const stopMark = join(gone.dir, "cotal", "daemon", "service-stopped-by-you");
+  writeFileSync(stopMark, "stopped\n", { mode: 0o600 });
+  assert.deepEqual(await detail(true), { installed: true, stopped: "by-you" }, "a service the person stopped is never called removed");
+  type OwnerPlan = { digest: string; steps: { step: string; outcome: string; consent?: string; removed?: boolean; found: string }[] };
+  const readPlan = async () => {
+    const reply = await request(gone, "repair-plan");
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    const plan = reply.result as unknown as OwnerPlan;
+    const owner = plan.steps.find(step => step.step === "service-owner")!;
+    assert.ok(owner);
+    return { plan, owner };
+  };
+  const stoppedOwner = (await readPlan()).owner;
+  assert.deepEqual([stoppedOwner.consent, stoppedOwner.removed], ["takeover", undefined], "repair also withholds automatic takeover for a person's stop");
+  unchanged();
+  rmSync(stopMark);
+
+  assert.equal(operations(gone.calls).slice(before).some(operation => nativeChanges.has(operation)), false, "reading changes nothing in the service manager");
+  const { plan, owner } = await readPlan();
+  assert.deepEqual([owner.outcome, owner.consent, owner.removed], ["fix", "takeover", true], JSON.stringify(owner));
+  assert.equal(owner.found, "The background service points at a copy of Cotal that can't run from where it is now.");
+  // Recreating just the package directory changes only removal evidence. The entry is still missing.
+  mkdirSync(packageDir);
+  const changed = await readPlan();
+  assert.equal(changed.owner.removed, undefined);
+  assert.deepEqual({ ...changed.owner, removed: true }, owner);
+  const stale = await request(gone, { op: "repair-apply", digest: plan.digest, consent: ["takeover"] });
+  assert.deepEqual([stale.ok, stale.error?.code, stale.error?.native?.code, stale.error?.message],
+    [false, "CONFLICT", "PLAN_CHANGED", "this computer changed since it was checked; nothing was changed"]);
+  unchanged();
+  assert.deepEqual(settingsFiles.map(file => readFileSync(file, "utf8")), kept, "the choices about MCP servers, skills and updates read the same after");
+  console.log("program-removed: the bridge says removed only for a service that is down, not stopped, whose runtime is there and whose package is gone from a folder that is still there; the plan moves it");
 }
 
 console.log(`daemon-desktop-install: passed; isolated evidence retained at ${root}`);
