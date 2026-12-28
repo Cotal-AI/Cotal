@@ -9595,6 +9595,8 @@ carries any of them. On an agent's direct `spawn` request, a manager adds the ca
 and the authority that bounds the spawn permits that delegation independently of the report (§13.15).
 Where a remote host is that authority, it decides the whole spawn: one that asks for a token the caller no
 longer holds is refused (`permission-denied`, `not-executed`), and the caller may ask again with less.
+One name is the exception: where an earlier enrollment under it went unanswered, the manager MAY keep that
+request as it was sent, and it then refuses a request for the same name that asks for anything else.
 An explicit list, an empty one included, stands unchanged. No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
 Neither token decides which files its holder can open: the server checks each fetch against what the
