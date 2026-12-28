@@ -7,6 +7,7 @@ import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isatty } from "node:tty";
 import { setFlagsFromString } from "node:v8";
 
 const MIN_NODE = "22.10";
@@ -659,6 +660,118 @@ export function confirmExecutionStart(root: string): void {
   writeJsonPrivately(path, { ...record, state: "confirmed", failed: 0 });
 }
 
+const APP_ROOT = "/usr/lib/Cotal";
+const SERVICE_BUSY = ["service-repair.json", "service-policy-repair.json", "service-source-edit.json", "service-startup-recovery.json"];
+
+/** Everything the hand-over to the Cotal app reads, so a suite can give it folders of its own. */
+export type HandoverIo = {
+  platform: string; env: NodeJS.ProcessEnv; args: string[]; packageRoot: string; appRoot: string; home: string;
+  owner: number; uid: number; tty: boolean; execve: ((file: string, args: string[], env: NodeJS.ProcessEnv) => unknown) | undefined; write: (line: string) => void;
+};
+
+/** Whether `path` is a plain file one of `owners` owns. A file others could write is refused unless `shared`: the package manager's own files keep its umask. */
+function plainFile(path: string, owners: number[], shared: boolean, limit = Infinity): boolean {
+  try {
+    const info = lstatSync(path);
+    return info.isFile() && owners.indexOf(info.uid) >= 0 && info.size <= limit && (shared || (info.mode & 0o022) === 0);
+  } catch { return false; }
+}
+
+/** The contents of a small {@link plainFile}. */
+function readOwned(path: string, owners: number[], shared: boolean): Buffer | undefined {
+  try { return plainFile(path, owners, shared, 65536) ? readFileSync(path) : undefined; }
+  catch { return undefined; }
+}
+
+function ownedDirectory(path: string, owner: number): boolean {
+  try { const info = lstatSync(path); return info.isDirectory() && info.uid === owner && (info.mode & 0o022) === 0; }
+  catch { return false; }
+}
+
+function packageVersion(file: Buffer | undefined): number[] | undefined {
+  try {
+    const meta = JSON.parse(String(file));
+    const found = meta.name === "cotal-ai" && typeof meta.version === "string" ? /^(\d+)\.(\d+)\.(\d+)$/.exec(meta.version) : null;
+    return found ? [Number(found[1]), Number(found[2]), Number(found[3])] : undefined;
+  } catch { return undefined; }
+}
+
+function insideFolder(path: string, folder: string): boolean {
+  const real = (value: string): string => { try { return realpathSync.native(value); } catch { return resolve(value); } };
+  return [resolve(path), real(path)].some(a => [resolve(folder), real(folder)].some(b => {
+    const rel = relative(b, a);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  }));
+}
+
+/** Whether the background service runs from `lib` (this npm copy or its retained generations), or this cannot be told: nothing is handed over then.
+ *  It reads what observeService reads: the four record files that mean a change is under way, the receipt, and the unit whose digest the receipt holds. */
+function serviceKeepsNpm(home: string, lib: string, uid: number): boolean {
+  const state = join(home, "daemon");
+  let names: string[];
+  try {
+    const info = lstatSync(state);
+    if (!info.isDirectory() || info.uid !== uid) return true;
+    names = readdirSync(state);
+  } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+  if (SERVICE_BUSY.some(name => names.indexOf(name) >= 0)) return true;
+  if (names.indexOf("service-unit.json") < 0) return false;
+  let receipt: Record<string, unknown>, unit: Buffer | undefined;
+  try {
+    receipt = JSON.parse(String(readOwned(join(state, "service-unit.json"), [uid], true)));
+    if (receipt.v !== 1 || typeof receipt.unitPath !== "string" || !isAbsolute(receipt.unitPath) || typeof receipt.unitSha256 !== "string" ||
+        (receipt.mechanism !== undefined && receipt.mechanism !== "systemd-user")) return true;
+    unit = readOwned(receipt.unitPath, [uid], true);
+  } catch { return true; }
+  if (!unit || createHash("sha256").update(unit).digest("hex") !== receipt.unitSha256) return true;
+  const lines = Array.from(unit.toString("utf8").matchAll(/^ExecStart=(.*)$/gm));
+  if (lines.length !== 1 || !lines[0]![1]) return true;
+  const argv = Array.from(lines[0]![1]!.matchAll(/"((?:\\.|[^"\\])*)"|([^\s"]+)/g)).map(m => (m[1] !== undefined ? m[1] : m[2]!).replace(/\\([\\"])/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$"));
+  const daemon = argv.indexOf("daemon"), entry = daemon >= 2 ? argv[daemon - 1] : argv[0];
+  return entry === undefined || !isAbsolute(entry) || insideFolder(entry, lib);
+}
+
+/** The app's command this npm copy hands over to, a line to say why it does not, or nothing. Only a start a person made through npm's `cotal` command
+ *  carries the marker; every doubt (an odd file, an odd version, an unreadable record) ends with the npm copy running, as before. */
+export function npmHandover(io: HandoverIo, marked: boolean): { command: string } | { note: string } | undefined {
+  const { packageRoot, appRoot, owner } = io;
+  const modules = dirname(packageRoot), lib = dirname(modules);
+  if (io.platform !== "linux" || !marked || typeof io.execve !== "function" || existsSync(join(packageRoot, "desktop-runtime.json"))) return undefined;
+  if (basename(packageRoot) !== "cotal-ai" || basename(modules) !== "node_modules" || basename(lib) !== "lib") return undefined;
+  if (io.env.COTAL_DAEMON_HOME || io.args.some(arg => arg === "--daemon-home" || arg.startsWith("--daemon-home="))) return undefined;
+  const command = join(appRoot, "bin", "cotal"), runtime = join(appRoot, "runtime");
+  if (![appRoot, join(appRoot, "bin"), runtime].every(folder => ownedDirectory(folder, owner))) return undefined;
+  if (!plainFile(join(runtime, "desktop-runtime.json"), [owner], false) || !plainFile(command, [owner], false)) return undefined;
+  const app = packageVersion(readOwned(join(runtime, "package.json"), [owner], false)), npm = packageVersion(readOwned(join(packageRoot, "package.json"), [io.uid, 0], true));
+  if (!app || !npm || serviceKeepsNpm(io.home, lib, io.uid)) return undefined;
+  const older = app[0]! !== npm[0]! ? app[0]! < npm[0]! : app[1]! !== npm[1]! ? app[1]! < npm[1]! : app[2]! < npm[2]!;
+  return older ? { note: `The Cotal app (${app.join(".")}) is older than this npm copy (${npm.join(".")}), so the npm copy runs.` } : { command };
+}
+
+/** Run the app's command in place of this process when {@link npmHandover} says so: the same process id, terminal, input and arguments, and the
+ *  app's exit code. The marker is removed first, so nothing this process starts, and not the app either, can hand over again. */
+export function handOverToApp(io: HandoverIo = handoverIo()): void {
+  const marked = io.env.COTAL_NPM_COMMAND === "1";
+  delete io.env.COTAL_NPM_COMMAND;
+  let decision: ReturnType<typeof npmHandover>;
+  try { decision = npmHandover(io, marked); } catch { return; }
+  if (!decision) return;
+  if ("note" in decision) {
+    if (io.tty && !io.args.some(arg => arg === "--json" || arg === "-j" || arg.startsWith("--json="))) io.write(decision.note);
+    return;
+  }
+  try { io.execve!(decision.command, [decision.command].concat(io.args), io.env); } catch { /* the npm copy runs as before */ }
+}
+
+function handoverIo(): HandoverIo {
+  const replace = (process as NodeJS.Process & { execve?: HandoverIo["execve"] }).execve;
+  return {
+    platform: process.platform, env: process.env, args: process.argv.slice(2), packageRoot: resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : ".."), appRoot: APP_ROOT,
+    home: process.env.COTAL_HOME || join(homedir(), ".cotal"), owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
+    tty: isatty(2), execve: typeof replace === "function" ? replace.bind(process) : undefined, write: line => { fs.writeSync(2, `${line}\n`); },
+  };
+}
+
 /** Explicit CLI delegation for a wrapper that imports the bootstrap rather than launching it. */
 export function startExecutionProgram(): void {
   if (Reflect.get(globalThis, executionStarted)) return;
@@ -666,6 +779,7 @@ export function startExecutionProgram(): void {
   ensureSupportedNode();
   let selected: ReturnType<typeof selectExecutionProgram> | undefined;
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : "..");
+  if (startedHere()) handOverToApp();
   if (startedHere() && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
   try { selected = executionProgram(packageRoot, true, message => process.stderr.write(`${message}\n`)); }
   catch (error) {

@@ -98,7 +98,7 @@ entry=$(resolve_entry "$0") || {
   printf 'cotal: cannot resolve the JavaScript entry from launcher %s\\n' "$0" >&2
   exit 1
 }
-exec "$node" "$entry" "$@"
+COTAL_NPM_COMMAND=1 exec "$node" "$entry" "$@"
 `;
       if (refreshing) {
         if (previous !== contents) {
