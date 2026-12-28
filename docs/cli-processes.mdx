@@ -661,7 +661,8 @@ automatic updates.
 
 `cotal daemon status` includes an Updates section in human output and an optional `update`
 object in JSON and desktop status replies. Its fields are `current`, `latest`, `lastCheck`,
-`lastResult`, `nextAttempt`, `automatic`, `notify`, `failures` and `channel`. On Windows, `windowsPause`
+`lastResult`, `nextAttempt`, `automatic`, `notify`, `failures` and `channel`. `nextAttempt` is there
+only while automatic updates are on. On Windows, `windowsPause`
 is there while an interrupted update pauses automatic updates, with that update's `version`. The channel is `npm` for
 standalone installations and `desktop` for the app's bundled runtime. Desktop runtimes keep registry
 checks, report `automatic` as false and say in `lastResult` that Cotal Desktop updates the service.

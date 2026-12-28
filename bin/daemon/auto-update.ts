@@ -100,7 +100,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
     if (automatic && eligibility === "pending") reason = "verifying native service ownership";
     const recoveryState = readUpdateRecoveryState();
     const recovery = recoveryState.kind === "valid" ? recoveryState.record : undefined;
-    if (isDamagedUpdateRecord(recoveryState)) { automatic = false; paused = true; reason = unverifiedUpdateRecord; }
+    if (isDamagedUpdateRecord(recoveryState)) { automatic = false; reason = unverifiedUpdateRecord; }
     const decision = recovery && recoveryDisposition(recovery);
     if (recovery && decision && !state.linuxInterrupted) {
       const waiting = decision.action === "restore" && isWaitingRestore(recovery);
@@ -137,7 +137,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
   }
   if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
   if (desktop) reason = "Cotal Desktop updates this service";
-  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!desktop && paused ? { windowsPause: { version: state.version } } : {}), ...(cached?.error ? { checkFailed: true } : {}), ...(installResult ? { installResult } : {}), ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && !paused && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!desktop && paused ? { windowsPause: { version: state.version } } : {}), ...(cached?.error ? { checkFailed: true } : {}), ...(installResult ? { installResult } : {}), ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(automatic && !capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
 }
 
 function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore: boolean, observe?: ObserveWrite) {
