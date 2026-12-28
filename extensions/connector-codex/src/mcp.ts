@@ -82,7 +82,7 @@ const CODEX_INBOX_DESCRIPTION =
   "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
   "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, " +
   "also shows the queued automatic messages without clearing anything; they still arrive " +
-  "at the end of your turn.";
+  "at the end of your turn, except one you answer with cotal_dm and its message_id as replyTo.";
 
 function toMcpContent(r: ToolResult) {
   const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];

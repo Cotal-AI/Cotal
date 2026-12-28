@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { npmProgram } from "@cotal-ai/connector-core";
 import { writePrivateRecord, type ResumeTranscriptLocator, type McpServerSpec } from "@cotal-ai/core";
 
@@ -72,7 +72,7 @@ function sha256(path: string): string {
 export const claudeResumeTranscript: ResumeTranscriptLocator = {
   find(id, env) {
     const all = transcripts(env);
-    const held = all.filter((p) => p.endsWith(`/${id}.jsonl`));
+    const held = all.filter((p) => basename(p) === `${id}.jsonl`);
     if (held.length > 0) {
       const digests = new Set(held.map(sha256));
       if (digests.size > 1)
@@ -85,7 +85,7 @@ export const claudeResumeTranscript: ResumeTranscriptLocator = {
     const named = all.filter((p) => unlessDenied(undefined, () => titleOf(p)) === id);
     if (named.length === 0) return undefined;
     const rows = named.map((p) => {
-      const sid = p.slice(p.lastIndexOf("/") + 1, -".jsonl".length);
+      const sid = basename(p, ".jsonl");
       return `  ${hostname()} ${sid} sha256:${sha256(p)} ${lstatSync(p).mtime.toISOString()}`;
     });
     throw new Error(`"${id}" is a session name, not a session id; resume by id:\n${rows.join("\n")}`);

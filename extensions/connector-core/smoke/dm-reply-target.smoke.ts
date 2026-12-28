@@ -22,11 +22,13 @@ interface Published { to?: string; replyTo?: string; contextId?: string }
 function session(present: [id: string, name: string][] = [["bridge", "bridge"], ["other", "other"]], failure?: Error, self = "me") {
   const unanswered: AgentRestoreTargets["unanswered"] = new Map();
   const published: Published[] = [];
+  const repliedTo: string[] = [];
   const peers = present.map(([id, name]) => ({ card: { id, name }, status: "idle" }));
   const messaging = new AgentMessaging({
     config: () => ({ space: "s" }),
     id: () => self,
     unanswered: () => unanswered,
+    repliedTo: (id: string) => { repliedTo.push(id); },
     requireConnected: async () => {},
     readRoster: async () => ({ roster: peers, failure }),
     port: () => ({
@@ -50,7 +52,7 @@ function session(present: [id: string, name: string][] = [["bridge", "bridge"], 
       return (e as Error).message;
     }
   };
-  return { messaging, unanswered, published, hear, dm };
+  return { messaging, unanswered, published, repliedTo, hear, dm };
 }
 const same = (got: Published | string, want: Published) => typeof got !== "string" && got.replyTo === want.replyTo && got.contextId === want.contextId;
 
@@ -63,6 +65,7 @@ const same = (got: Published | string, want: Published) => typeof got !== "strin
   check("they answer nothing else", [...s.unanswered.keys()].join() === "unrelated", [...s.unanswered.keys()]);
   const guess = await s.dm();
   check("a later DM that names nothing answers the message that still waits", same(guess, { replyTo: "unrelated", contextId: "thread-2" }), guess);
+  check("the inbox is told only of a message a DM named by its id", s.repliedTo.length === 3 && s.repliedTo.every((id) => id === "ask"), s.repliedTo);
 }
 {
   const s = session();

@@ -296,7 +296,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     if (hostExe !== undefined) env[HOST_EXE_ENV] = hostExe;
     const binary = hostExe ?? named;
     if (opts.carried) refuseCarriedLaunch(binary, env);
-    if (opts.role) env.COTAL_ROLE = opts.role;
+    if (opts.role !== undefined) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
     if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
