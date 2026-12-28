@@ -4,7 +4,7 @@ import {
   copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat, windowsAgentPath } from "@cotal-ai/workspace";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
@@ -42,9 +42,12 @@ function inProcessSeat(runtime: ExecutionRuntime, spec: LaunchSpec, once: boolea
 
 /** Use the copied environment's spelling so Windows receives only one PATH entry. */
 function withLaunchPath(spec: LaunchSpec, path: string | undefined): LaunchSpec {
-  if (path === undefined || !spec.env) return spec;
+  if (!spec.env) return spec;
   const key = Object.keys(spec.env).find(name => name.toLowerCase() === "path" && spec.env?.[name] !== undefined);
-  return key === undefined ? spec : { ...spec, env: { ...spec.env, [key]: path } };
+  if (key === undefined) return spec;
+  const value = spec.env[key]!;
+  const launch = windowsAgentPath(path ?? value);
+  return launch === value ? spec : { ...spec, env: { ...spec.env, [key]: launch } };
 }
 
 /** Keep launch provenance independent of status and runtime wire contracts. */

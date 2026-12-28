@@ -11,12 +11,14 @@ const readText = path => readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
 
 // `harness` names the connector. A Manager keeps the first connector it loaded under a name, so a second fixture seat
 // with another launch command on the same running Manager needs its own name.
-export async function installFixtureSeat({ root, runtime, node, env: callerEnv, cwd, space, managerInstanceId, echo = false, seatBearerUrl, harness = 'fixture-seat' }) {
+export async function installFixtureSeat({ root, runtime, node, env: callerEnv, cwd, space, managerInstanceId, echo = false, seatBearerUrl, harness = 'fixture-seat', bareNode = false }) {
   const env = smokeTelemetryEnv(callerEnv);
   const cli = join(runtime, 'dist', 'cotal.js');
   const connector = join(root, 'fixture-seat-connector');
   const ready = join(root, 'fixture-seat-ready.json');
   const release = join(root, 'fixture-seat-release');
+  const nodeCheck = join(root, 'fixture-seat-check-node');
+  const nodeResult = join(root, 'fixture-seat-node-result');
   const launchOutput = join(root, 'fixture-seat-output.log');
   const transport = join(root, 'fixture-seat-transport.log');
   const seatEnvironmentNames = join(root, 'fixture-seat-environment-names.txt');
@@ -40,8 +42,14 @@ const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.CO
 ${echo ? `ep.on('transport',state=>{appendFileSync(${JSON.stringify(transport)},JSON.stringify({at:Date.now(),...state})+'\\n');});
 ep.on('error',error=>{appendFileSync(${JSON.stringify(transport)},JSON.stringify({at:Date.now(),error:error.message})+'\\n');});
 ep.on('message',(message,delivery)=>{const text=partsToText(message.parts);if(!text.startsWith('hosted-update:')){delivery.ack();return;}void ep.unicast(message.from.id,process.pid+':'+text,{replyTo:message.id}).then(()=>delivery.ack());});` : ''}
-await ep.start();writeFileSync(${JSON.stringify(ready)},JSON.stringify({pid:process.pid,name:process.env.COTAL_NAME,version:JSON.parse(readText(${JSON.stringify(join(runtime, 'package.json'))})).version,startedAt:new Date().toISOString()}));while(!existsSync(${JSON.stringify(release)}))await delay(100);await ep.close();`);
-  if (process.platform === 'win32') writeFileSync(launchCommand, `@echo off\r\necho Cotal fixture terminal ready\r\n(for /f "tokens=1 delims==" %%N in ('set') do @echo %%N) > "${seatEnvironmentNames}"\r\nset "SEAT_SUFFIX="\r\nif not "%COTAL_NAME%"=="upgrade_fixture" set "SEAT_SUFFIX=.%COTAL_NAME%"\r\n"${node}" "${join(connector, 'seat.mjs')}" > "${launchOutput}%SEAT_SUFFIX%" 2>&1\r\nexit /b %errorlevel%\r\n`);
+await ep.start();writeFileSync(${JSON.stringify(ready)},JSON.stringify({pid:process.pid,${bareNode ? 'execPath:process.execPath,' : ''}name:process.env.COTAL_NAME,version:JSON.parse(readText(${JSON.stringify(join(runtime, 'package.json'))})).version,startedAt:new Date().toISOString()}));
+while(!existsSync(${JSON.stringify(release)})){
+  ${bareNode ? `if(existsSync(${JSON.stringify(nodeCheck)})&&!existsSync(${JSON.stringify(nodeResult)})){
+    await new Promise(resolve=>execFile('node.exe',['-p','process.execPath'],{windowsHide:true},(error,out)=>{writeFileSync(${JSON.stringify(nodeResult)},JSON.stringify({pid:process.pid,execPath:out.trim(),error:error?.message}));resolve();}));
+  }` : ''}
+  await delay(100);
+}await ep.close();`);
+  if (process.platform === 'win32') writeFileSync(launchCommand, `@echo off\r\necho Cotal fixture terminal ready\r\n(for /f "tokens=1 delims==" %%N in ('set') do @echo %%N) > "${seatEnvironmentNames}"\r\nset "SEAT_SUFFIX="\r\nif not "%COTAL_NAME%"=="upgrade_fixture" set "SEAT_SUFFIX=.%COTAL_NAME%"\r\n"${bareNode ? 'node.exe' : node}" "${join(connector, 'seat.mjs')}" > "${launchOutput}%SEAT_SUFFIX%" 2>&1\r\nexit /b %errorlevel%\r\n`);
   writeFileSync(join(connector, 'index.js'), `import {registry} from '@cotal-ai/core';import {launchEnv} from ${JSON.stringify(connectorCore)};import {writeFileSync} from 'node:fs';registry.register({kind:'connector',name:${JSON.stringify(harness)},requires:['node'],buildLaunch:o=>{writeFileSync(${JSON.stringify(managerEnvironmentNames)},JSON.stringify(Object.keys(process.env).sort()));return ({command:${JSON.stringify(launchCommand)},args:${JSON.stringify(launchArgs)},env:{...launchEnv(),COTAL_SKIP_CONNECTOR_SEED:'1',COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}});}});`);
   const call = args => new Promise((resolve, reject) => execFile(node, [cli, ...args], { env, cwd, windowsHide: true, timeout: 120_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
     if (error) {
@@ -63,6 +71,18 @@ await ep.start();writeFileSync(${JSON.stringify(ready)},JSON.stringify({pid:proc
       return { ...JSON.parse(readText(ready)), spawnResult: result };
     },
     release() { writeFileSync(release, 'release\n'); },
+    async checkNode() {
+      assert.ok(bareNode, 'This seat does not measure bare Node');
+      writeFileSync(nodeCheck, 'check\n');
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        if (existsSync(nodeResult)) {
+          try { return JSON.parse(readText(nodeResult)); } catch { /* The seat is writing the result. */ }
+        }
+        await delay(100);
+      }
+      throw new Error('The original seat did not answer the post-update Node check');
+    },
     ready,
     launchOutput,
     transport,

@@ -52,6 +52,7 @@ export * from "./update-windows-state.js";
 export * from "./update-recovery.js";
 export * from "./execution-identity.js";
 export { chatNode, ChatNodeRefused } from "./chat-node.js";
+export { windowsAgentPath } from "./windows-agent-path.js";
 export {
   claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter,
   linuxUpdateActivationFenced, liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
