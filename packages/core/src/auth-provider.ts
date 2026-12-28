@@ -512,7 +512,12 @@ export interface AuthProvider extends Extension {
      *  logical instance id; a foreground spawn passes `foreground`. A remote-manager row is written
      *  only by the auth service's enrollment, never through this method. */
     custody: Exclude<ManagedGrantCustody, { kind: "remote-manager" }>;
-  }): Promise<{ actorToken: string; sentinelCreds: string }>;
+  }): Promise<{
+    actorToken: string;
+    sentinelCreds: string;
+    /** Requested event channels from other owners that grant activity without tool details. */
+    activityOnlySubscribe?: string[];
+  }>;
   /** Revoke an agent grant. False when there was nothing to revoke. New exchanges and new
    *  connects die immediately (both boundaries read the ledger fresh); an already-live
    *  connection dies at its bearer-bound JWT expiry (live eviction is a separate lever).

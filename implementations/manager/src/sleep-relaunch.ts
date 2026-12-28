@@ -693,6 +693,7 @@ async function spawnWokenProcess(
       forkSource: record.agent.launch.forkSource,
       ...(record.agent.launch.resumed ? { resumed: record.agent.launch.resumed } : {}),
       sessionId: retainedSession,
+      seatMode: wakeEntry.launch.seatMode,
     },
     ...(record.supervise || spec.sessionStatePath
       ? {

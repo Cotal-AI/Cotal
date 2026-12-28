@@ -46,6 +46,11 @@ const step = (name, space, consent, found, change) => ({ step: name, outcome: "f
 const oldRegistration = space => step("stale-registration", space, "remove-old-registration", `This computer still has an old registration in ${space}.`, "Remove the old registration and start the space again.");
 const newRegistration = space => step("service-registration", space, "replace-service-registration", `This computer needs a new registration in ${space}.`, "Close the old request and send a new one. The space owner will be asked to approve this computer again.");
 const plan = (...all) => ({ "repair-plan": { digest: "1".repeat(64), steps: all } });
+/** What the service says when it is down, nobody stopped it, and the package it is registered with was removed from a folder that is still there. */
+const removedPackage = silent("NOT_RUNNING", { installed: true, programRemoved: true, account: { idpUrl: CLOUD, label: "ada@example.com" } });
+/** The one step of the plan for it, as the service words it. Agents that stop keep the window from moving the service by itself. */
+const removedStep = more => ({ step: "service-owner", outcome: "fix", consent: "takeover", removed: true, owner: { kind: "cli" }, agents: [], found: "The background service points at a copy of Cotal that can't run from where it is now.", change: "Use this app for the background service.", ...more });
+const MOVED_SAID = "The copy of Cotal that ran the background service was removed, so this app runs it now. 1 space was kept. Your settings stay as they were. If you don't want that, choose Remove under Background service in Settings.";
 const prompt = { event: "login-prompt", prompt: { verificationUriComplete: "https://cotal.cloud/device?user_code=WDJB-MJHT", userCode: "WDJB-MJHT", expiresAt: new Date(Date.now() + 580_000).toISOString() } };
 
 const press = (role, name) => page => page.getByRole(role, { name }).first().click();
@@ -112,6 +117,11 @@ export const scenes = [
   { name: "service-starting", native: { ...working, hold: ["start"] }, act: steps(stopped, press("button", "Start background service")), expect: waitForText("Waiting for the background service") },
   { name: "service-not-running", native: { ...silent("NOT_RUNNING", { account: { idpUrl: CLOUD, label: "ada@example.com" } }), platform: "win32" }, expect: waitForText("The background service") },
   { name: "service-not-running-settings", native: { ...silent("NOT_RUNNING", { account: { idpUrl: CLOUD, label: "ada@example.com" } }), platform: "win32", replies: { service: { ...portrait, availability: "unknown", version: null, location: null, kind: null, own: false, identityKnown: false, agents: null, lines: null } } }, act: settings, expect: waitForText("ada@example.com") },
+  // The npm copy that ran the service was removed. Agents that would stop keep the window from moving it, so it asks, with the one button.
+  { name: "service-removed", native: { ...removedPackage, replies: plan(removedStep({ agents: [{ space: "acme", name: "reviewer", application: "Claude Code" }] })) }, expect: waitForText("The background service's program was removed") },
+  { name: "service-removed-asks", native: { ...removedPackage, replies: plan(removedStep({ agents: [{ space: "acme", name: "reviewer", application: "Claude Code" }] })) }, act: press("button", "Use this app"), expect: waitForText("This moves it to this app"), waits: true },
+  // Nothing stops with it, so the window moves it by itself, once, and says what it did and the way back.
+  { name: "service-removed-moved", native: { ...removedPackage, replies: { ...plan(removedStep()), "repair-apply": { steps: [{ ...removedStep(), changed: MOVED_SAID }], repaired: true, remaining: [] } } }, expect: waitForText("If you don't want that, choose Remove under Background service in Settings.") },
   { name: "service-disk-full", native: silent("DISK_FULL"), expect: waitForText("Your disk is full") },
   { name: "service-found-other-copy", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: { "repair-plan": { digest: "1".repeat(64), steps: [{ step: "service-owner", outcome: "fix", consent: "takeover", found: "Another copy of Cotal runs the background service.", change: "", owner: { kind: "cli" }, agents: [{ space: "acme", name: "reviewer", application: "Claude Code" }] }] } } }, act: press("button", "Use this app"), expect: waitForText("This moves it to this app") },
   { name: "older-service-restarting", native: { ...working, hold: ["restart"] }, act: steps(settings, press("button", "Restart the background service"), press("button", /^Restart$/), press("button", "Home")) },

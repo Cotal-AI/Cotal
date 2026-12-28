@@ -997,7 +997,7 @@ try {
   const catalogCalls: Array<string | undefined> = [];
   const account = (idpUrl: string, ownerKey: string) => ({ idpUrl, issuer: new URL(idpUrl).origin, sub: ownerKey, ownerKey, catalogUrl: `${new URL(idpUrl).origin}/spaces` });
   const liveResult = { account: account(liveIdp, "live-owner"), state: "not-modified" as const, fetchedAt: new Date().toISOString(), snapshot: { v: 1, account: { idpUrl: liveIdp, issuer: "https://live.example", sub: "live-owner" }, spaces: [] } };
-  const deadResult = { account: account(deadIdp, "dead-owner"), state: "failed" as const, error: `idp request to ${deadIdp}/spaces failed: fetch failed` };
+  const deadResult = { account: account(deadIdp, "dead-owner"), state: "failed" as const, snapshot: {} as unknown, error: `idp request to ${deadIdp}/spaces failed: fetch failed` };
   let unscopedResults = [liveResult, deadResult];
   registry.register({
     kind: "auth-provider",
@@ -1076,6 +1076,33 @@ try {
       flat(detailed.out).includes(flat(`${liveIdp}  not-modified`)) && flat(detailed.out).includes(flat(`${deadIdp}  failed: ${deadResult.error}`)) &&
       (process.exitCode === undefined || process.exitCode === 0),
     { catalogCalls, out: diagnostic.out, verbose: detailed.out, exitCode: process.exitCode });
+  const provedWarning = `space catalog for ${deadIdp} failed: ${deadResult.error}; its last snapshot stays in use, and this warning is not repeated while it keeps failing`;
+  check("an account with a stored list keeps the existing refresh warning", flat(useRefresh.err).includes(provedWarning), useRefresh.err);
+  const provedSub = deadResult.account.sub, storedList = deadResult.snapshot;
+  try {
+    deadResult.snapshot = undefined;
+    setCurrent("local-selected");
+    const short = `space catalog for ${deadIdp} failed: ${deadResult.error}`;
+    const noList = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
+    check("a proved account that never had a list names no snapshot and says that the warning is not repeated",
+      flat(noList.err).trim() === `${short}; this warning is not repeated while it keeps failing`, noList.err);
+    deadResult.account.sub = "";
+    const warning = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
+    check("a sign-in without a proved account reports only its provider and error", flat(warning.err).trim() === short, warning.err);
+    await prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, true);
+    const text = await capture(() => status({ positionals: [], values: {}, raw: [] }));
+    const written: string[] = [], write = process.stdout.write;
+    process.stdout.write = ((chunk: string | Uint8Array) => (written.push(String(chunk)), true)) as typeof process.stdout.write;
+    try { await status({ positionals: [], values: { json: true }, raw: [] }); }
+    finally { process.stdout.write = write; }
+    const catalog = JSON.parse(written.join("")).result.meshes.catalogs.find((row: { idp: string }) => row.idp === deadIdp);
+    check("status uses the provider address when there is no proved account",
+      flat(text.out).includes(`Space catalog for ${deadIdp} could not be refreshed:`) && catalog && !Object.hasOwn(catalog, "account"), { out: text.out, catalog });
+  } finally {
+    deadResult.account.sub = provedSub;
+    deadResult.snapshot = storedList;
+    setCurrent("catalog-selected");
+  }
   // `cotal sync` on the envelope: each account's refresh, a failed account named in a warning with
   // the result partial, and a refusal when no account could be refreshed.
   const { sync } = await import("../src/commands/sync.js");
@@ -1111,6 +1138,23 @@ try {
     both.env?.warnings?.length === 1 && both.env.warnings[0].code === "CATALOG_UNAVAILABLE" && both.env.warnings[0].target.idp === deadIdp &&
       both.env.result.accounts.some((a: { idp: string; error: unknown }) => a.idp === deadIdp && a.error === deadResult.error),
     both.env?.warnings);
+  const syncFailure = `space catalog for ${deadIdp} failed: ${deadResult.error}`;
+  check("the sync warning of an account with a stored list says its last snapshot stays applied", both.env?.warnings?.[0]?.message === `${syncFailure}; its last snapshot stays applied`, both.env?.warnings);
+  deadResult.snapshot = undefined;
+  try {
+    const noList = await synced({});
+    check("the sync warning of a proved account that never had a list names no snapshot",
+      noList.env?.outcome === "partial" && noList.env.warnings.length === 1 && noList.env.warnings[0].target.idp === deadIdp && noList.env.warnings[0].message === syncFailure,
+      noList.env?.warnings);
+    deadResult.account.sub = "";
+    const unproved = await synced({});
+    check("the sync warning of a sign-in without a proved account names no snapshot",
+      unproved.env?.outcome === "partial" && unproved.env.warnings.length === 1 && unproved.env.warnings[0].target.idp === deadIdp && unproved.env.warnings[0].message === syncFailure,
+      unproved.env?.warnings);
+  } finally {
+    deadResult.account.sub = provedSub;
+    deadResult.snapshot = storedList;
+  }
   const one = await synced({ idp: liveIdp });
   check("sync --idp refreshes that account alone: ok, exit 0, its IdP the target",
     one.env?.outcome === "ok" && (one.exitCode ?? 0) === 0 && one.env.target?.idp === liveIdp && one.env.result.accounts.length === 1, one);

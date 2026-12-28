@@ -2,7 +2,7 @@ import type { AttentionMode } from "@cotal-ai/core";
 import { wakesForAttention } from "./agent-inbox-model.js";
 import type { InboxItem, MeshAgent } from "./agent.js";
 import { formatInjection } from "./control.js";
-import { fmtDeliveryItem } from "./framing.js";
+import { fmtDeliveryItem, injectedItem } from "./framing.js";
 
 /** Whole messages for a host that can confirm native admission. No receive keys cross the host API. */
 export interface InlineDeliveryPayload {
@@ -57,7 +57,7 @@ export function prepareInlineDelivery(agent: Source, options: {
   for (const item of pending) {
     if (selected.length >= maxItems) break;
     if (options.wakeAttention !== undefined && !wakesForAttention(item, options.wakeAttention)) continue;
-    if (agent.isInFlight(item.recvKey) || Array.from(fmtDeliveryItem(item)).length > maxItem) continue;
+    if (agent.isInFlight(item.recvKey) || Array.from(fmtDeliveryItem(injectedItem(item))).length > maxItem) continue;
     const candidate = [...selected, { ...item }];
     if (options.fits(render(candidate))) selected.push(candidate[candidate.length - 1]!);
   }
