@@ -13,7 +13,8 @@ export function npmProgram(named: string, env: NodeJS.ProcessEnv, executable = (
     const file = commandFileTarget(commandFile), program = file && executable(file);
     return program && /\.exe$/i.test(program) && existsSync(program) ? program : undefined;
   };
-  if (/[\\/]/.test(named)) return behind(named) ?? named;
+  // A name with a folder or a drive says where the file is, so PATH has no part in it.
+  if (/[\\/]|^[a-z]:/i.test(named)) return behind(named) ?? named;
   const path = env[Object.keys(env).find(key => key.toLowerCase() === "path") ?? "PATH"] ?? "";
   const files = /\.(?:exe|cmd)$/i.test(named) ? [named] : [`${named}.exe`, `${named}.cmd`];
   for (const folder of path.split(";").filter(Boolean)) {

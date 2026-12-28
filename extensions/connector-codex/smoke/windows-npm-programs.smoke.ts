@@ -76,6 +76,7 @@ try {
     const found = claude("claude", "empty", "native");
     check("a relative folder on PATH gives an absolute path, never one the child's own folder would complete", isAbsolute(found) && found === join(process.cwd(), "native", "claude.exe") && claude("claude", ".") === "claude", found);
   } finally { process.chdir(here); }
+  check("a name with a drive is not looked for on PATH", ["C:claude", "C:claude.exe", "c:claude.cmd"].every(name => claude(name, native, npm) === name));
   check("nothing on PATH leaves the name as it is", claude("claude", empty) === "claude" && npmProgram("claude", {}, undefined, "win32") === "claude");
   check("other systems keep the name", npmProgram(join(npm, "claude.cmd"), env(npm), undefined, "linux") === join(npm, "claude.cmd") && codexProgram("codex", env(npm), "darwin") === "codex");
   const runs = [claude("claude", npm), codex("codex", npm)].map(program => spawnSync(program, ["--version"], { encoding: "utf8", timeout: 30_000 }));

@@ -32,31 +32,16 @@ try {
     /unsupported OpenCode version/, "the setup version probe ran the program behind the shim");
   console.log("ok OpenCode uses the native executable behind the npm shim for launch and setup");
 
-  // Another OpenCode is on PATH the whole time and must not stand in for a pin.
-  const beside = join(root, "beside"), path = process.env.PATH;
-  mkdirSync(beside);
-  for (const name of ["opencode.exe", "opencode-beta.exe"]) copyFileSync(process.execPath, join(beside, name));
-  process.env.PATH = `${beside};${path}`;
-  const pins = (pin: string) => {
-    process.env.cotal_opencode_bin = pin;
-    try {
-      const spec = buildLaunch({ name: "pinned", space: "trial", servers: "nats://127.0.0.1:1", workspaceRoot: root, events: false, resolvedBinaries: { opencode: shim } });
-      for (const artifact of spec.artifacts ?? []) rmSync(artifact, { recursive: true, force: true });
-      return Object.entries(spec.env ?? {}).filter(([key]) => key.toUpperCase() === "COTAL_OPENCODE_BIN").map(([key, value]) => [key, value.toLowerCase()]);
-    } finally { delete process.env.cotal_opencode_bin; }
-  };
-  const beta = [["COTAL_OPENCODE_BIN", join(beside, "opencode-beta.exe").toLowerCase()]];
-  assert.deepEqual(pins("opencode-beta"), beta, "a pin by name becomes the full path of that program, under one name");
-  assert.deepEqual(pins("opencode-beta.exe"), beta, "also when it says its ending");
-  assert.deepEqual(pins(shim), [["COTAL_OPENCODE_BIN", exe.toLowerCase()]]);
-  const missing = /COTAL_OPENCODE_BIN names "opencode-betta", which is not on PATH/;
-  assert.throws(() => pins("opencode-betta"), missing, "a pin that isn't there is refused");
-  const direct = spawnSync(process.execPath, ["--import", "tsx", "-e", 'await import("./extensions/connector-opencode/src/launch.ts")'],
-    { env: { ...process.env, COTAL_OPENCODE_BIN: "opencode-betta" }, encoding: "utf8", timeout: 60_000, windowsHide: true });
-  assert.notEqual(direct.status, 0);
-  assert.match(direct.stderr, missing, "the launcher itself starts no other program for it either");
-  process.env.PATH = path;
-  console.log("ok a pinned OpenCode is never replaced by another one on PATH");
+  // A pin is the operator's own choice: what it names is handed over as it stands, beside the program that was found.
+  const own = join(root, "own-opencode.exe");
+  copyFileSync(process.execPath, own);
+  process.env.COTAL_OPENCODE_BIN = own;
+  const chosen = buildLaunch({ name: "pinned", space: "trial", servers: "nats://127.0.0.1:1", workspaceRoot: root, events: false, resolvedBinaries: { opencode: shim } });
+  delete process.env.COTAL_OPENCODE_BIN;
+  for (const artifact of chosen.artifacts ?? []) rmSync(artifact, { recursive: true, force: true });
+  assert.equal(chosen.env?.COTAL_OPENCODE_BIN, own);
+  assert.equal(chosen.env?.COTAL_OPENCODE_RESOLVED_BIN?.toLowerCase(), exe.toLowerCase());
+  console.log("ok a pinned OpenCode is handed over unchanged");
 
   // Windows looks in the child's own folder before it reads PATH, and an agent's folder is a project.
   const project = join(root, "project"), installed = join(root, "installed");

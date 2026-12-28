@@ -182,8 +182,8 @@ function discovery() {
 }
 
 /** A service probe alone misses independent servers, including managed launches. Read process names only. */
-function requireStopped(bin: string, resolvedPath?: string): void {
-  const env = setupCommandEnv(resolvedPath), program = npmProgram(bin, env);
+function requireStopped(bin: string | undefined, resolved: string | undefined, resolvedPath?: string): void {
+  const env = setupCommandEnv(resolvedPath), program = bin ?? npmProgram(resolved ?? "opencode", env);
   const run = (command: string, args: string[], childEnv = process.env) => {
     const result = spawnSync(command, args, { env: childEnv, encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     if (result.status !== 0) throw new Error("Could not check whether OpenCode 2 is stopped. Close OpenCode and run setup again.");
@@ -200,7 +200,7 @@ function requireStopped(bin: string, resolvedPath?: string): void {
 function install({ cotal, machineHost, resolvedBinaries, resolvedPath, wrote }: ConnectorSetupInput): string {
   if (machineHost) return "Personal OpenCode setup is for local chats only";
   const entry = discovery();
-  if (!entry.enabled) requireStopped(process.env.COTAL_OPENCODE_BIN?.trim() || resolvedBinaries?.opencode || "opencode", resolvedPath);
+  if (!entry.enabled) requireStopped(process.env.COTAL_OPENCODE_BIN?.trim() || undefined, resolvedBinaries?.opencode, resolvedPath);
   const placed = place(cotal, wrote);
   if (!entry.enabled) {
     mkdirSync(dirname(entry.path), { recursive: true, mode: 0o700 });

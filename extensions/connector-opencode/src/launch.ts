@@ -31,7 +31,7 @@ import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV
 import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
-import { OPENCODE_MODEL_MISSING, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs, opencodePinMissing } from "./startup.js";
+import { OPENCODE_MODEL_MISSING, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { requirePrivateSeat } from './shared-store.js';
@@ -47,11 +47,11 @@ import { sessionStatePathFromEnv, sessionWasQuiesced } from "./session-continuat
  *  (`<bindir>/node_modules/opencode-ai/bin/opencode.exe`) isn't itself on PATH — resolve and spawn
  *  it directly, so there's no `cmd.exe` wrapper to orphan the server on kill. */
 function resolveOpencodeBin(): string {
-  const pinned = process.env.COTAL_OPENCODE_BIN?.trim(), override = pinned || process.env.COTAL_OPENCODE_RESOLVED_BIN?.trim();
-  if (process.platform !== "win32") return located(override || "opencode");
+  const pinned = process.env.COTAL_OPENCODE_BIN?.trim(), found = process.env.COTAL_OPENCODE_RESOLVED_BIN?.trim();
+  if (process.platform !== "win32") return located(pinned || found || "opencode");
+  if (pinned) return pinned;
   // A bare name is no file: Windows would look for it in the project folder first, so only a path ends the search here.
-  if (override && /[\\/]/.test(override)) return override;
-  if (pinned) throw new Error(opencodePinMissing(pinned));
+  if (found && /[\\/]/.test(found)) return found;
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     for (const exe of [join(dir, "opencode.exe"), join(dir, "node_modules", "opencode-ai", "bin", "opencode.exe")]) {
