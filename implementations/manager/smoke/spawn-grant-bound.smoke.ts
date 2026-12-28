@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { Manager } from "../src/manager.js";
 import type { SeatLaunch } from "../src/seat-launch.js";
 import {
+  channelCeiling,
   createSpaceAuth,
   eventChannel,
   mintAcceptedToken,
@@ -336,17 +337,27 @@ try {
     // of `starter`.
     const hosting = mgr as unknown as { runHosting?: unknown };
     const { seatLaunch } = (mgr as unknown as { parts: { seatLaunch: SeatLaunch } }).parts;
-    const inRun = async (starter: IssuedCaller, name: string, extra: Record<string, unknown> = {}) => {
-      const bound = await seatLaunch.staticSpawnBound(starter, undefined);
-      const admission = { runId: "filesrun", caller: starter, ceiling: bound.kind === "bounded" ? bound.ceiling : undefined };
+    const runHelper = async (starter: EpCaller, admitted: { ceiling?: unknown; spawnExempt?: true }, name: string, extra: Record<string, unknown> = {}) => {
+      const admission = { runId: "filesrun", caller: starter, ...admitted };
       hosting.runHosting = { admittedCaller: () => starter, runAdmission: () => admission, admission: async () => ({ admission, revoked: undefined }) };
       try { return holds(await spawnAs(runDriverCaller("filesrun", starter.owner), name, extra)); }
       finally { hosting.runHosting = undefined; }
+    };
+    const inRun = async (starter: IssuedCaller, name: string, extra?: Record<string, unknown>) => {
+      const bound = await seatLaunch.staticSpawnBound(starter, undefined);
+      return runHelper(starter, bound.kind === "bounded" ? { ceiling: bound.ceiling } : {}, name, extra);
     };
     const run = { sends: await inRun(sender, "inside"), opens: await inRun(issuedCallerOf("opener"), "inside"), without: await inRun(caller, "inside") };
     check("a workflow's helper takes the file permission of the run's starter: sending, only opening, or none", sendsToo(run.sends) && opensOnly(run.opens) && nothing(run.without), run);
     const standing = { closed: await inRun(sender, "closed"), listed: await inRun(sender, "listed"), off: await inRun(sender, "inside", { files: false }) };
     check("and none beside a list of its own or with files: false", JSON.stringify(standing.closed) === JSON.stringify({ seat: [], commands: [] }) && JSON.stringify(standing.listed) === JSON.stringify({ seat: ["spawn"], commands: [] }) && JSON.stringify(standing.off) === JSON.stringify({ seat: [], commands: [] }), standing);
+    // `cotal run start --local` admits its run with nothing but the channels it names.
+    const local: EpCaller = { owner: sender.owner, actor: newIdentity().id, uid: mintLifecycleUid() };
+    const locally = await runHelper(local, { ceiling: channelCeiling(space, local, [">"], [">"]) }, "inside");
+    check("a helper of a local run takes none, however wide the channels of that run", nothing(locally), locally);
+    const { epCaller: operator } = await mintControlInstrument({ server: SERVERS, space, tlsRequired: false, auth }, "privileged");
+    const operated = await runHelper(operator, { spawnExempt: true }, "inside");
+    check("a helper of a run that the operator started sends and opens files, as the operator may", sendsToo(operated), operated);
     const root = holds(await spawnAs(undefined, "inside"));
     check("the composition root reports nothing, so its seats get nothing", nothing(root), root);
   }
