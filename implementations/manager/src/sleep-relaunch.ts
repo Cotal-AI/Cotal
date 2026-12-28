@@ -525,6 +525,7 @@ async function resolveWakeLaunchSpec(
     modes: wakeEntry.launch.modes,
     skills: prepareSeatSkills({ workspaceRoot: deps.config.workspaceRoot, lifecycleUid: wakeEntry.identity.lifecycleUid, agent: wakeEntry.name, space: wakeEntry.space, choice: skillChoice }),
     launchOptions,
+    claudeSeatMode: wakeEntry.launch.seatMode,
     reopenSession: retainedSession,
     subscribe: wakeEntry.launch.subscribe,
     allowSubscribe: wakeEntry.launch.allowSubscribe,

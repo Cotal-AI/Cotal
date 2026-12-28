@@ -274,6 +274,7 @@ function Agent({ agent, space, runs, terminal }: { agent: LocalAgent; space: str
       </>}
       below={asking && runs && <Ask lead={`Stop ${name}?`} confirm="Stop" onConfirm={() => { setAsking(false); void app.agents.stop(agent); }} onCancel={() => setAsking(false)}>It ends what it is working on now.</Ask>}>
       <span className="block">{agent.application}{agent.model ? ` (${agent.model})` : ""} in {space}{agent.state === "exited" ? ", ended" : !runs ? "" : time === "Just started" ? ", just started" : `, running for ${time}`}</span>
+      {agent.terminalReason === "claude-first-run" && <span className="block">This agent runs without Claude Code's screen because its first setup isn't finished. Run claude once in a terminal and finish setup to give new agents a terminal.</span>}
       <span title={agent.cwd} className="flex max-w-full font-mono text-xs"><span className="truncate">{folder}</span><span className="max-w-full shrink-0 truncate">{last}</span></span>
     </Row>
   );

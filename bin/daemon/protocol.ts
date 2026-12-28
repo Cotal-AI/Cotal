@@ -299,6 +299,7 @@ export interface HostedAgent {
   readonly state: "running" | "exited";
   /** Present for an agent that runs without a terminal, so there is none to open. */
   readonly terminal?: false;
+  readonly terminalReason?: "claude-first-run";
 }
 
 export type HostedAgents = { readonly space: string; readonly observedAt: string } & (
