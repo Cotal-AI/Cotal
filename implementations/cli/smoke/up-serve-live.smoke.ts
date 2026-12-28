@@ -10,7 +10,8 @@
  * JWT has expired, the next takeover prunes its entry and does not add it back. On a root that retained no system
  * seed nothing can end the request credential issued before, so the same bare up refuses to register it, names
  * the rotation, and leaves the rest of the mesh up; after that rotation it is served again. On a prepared root the controller-owned stack takes the same flag:
- * its delivery member's saved definition carries it, and up returns only after the endpoint bound.
+ * its delivery member's saved definition carries it, and up returns only after the endpoint bound. What an earlier start
+ * served because nobody chose does not become a choice there: a later start that cannot serve files goes on without them.
  *
  * On a mesh that is already up, another set than the running daemon serves is refused, with the restart named.
  *
@@ -29,13 +30,13 @@ import {
   type SecretStore,
 } from "@cotal-ai/core";
 import {
-  bootstrapDaemonEndpoint, canonicalLocalProcessPath, DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, daemonEndpointKey, DELIVERY_PIDFILE, ensureDaemonEndpoint, findMesh, getSpaceAuth, parsePid, readProcessCommand, recordMesh, renewDaemonEndpoint, REVOCATION_PRUNE_MARGIN_SEC, SERVE_CHOICE_RECORD, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
+  bootstrapDaemonEndpoint, canonicalLocalProcessPath, DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_INSTANCE_KIND, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, daemonEndpointKey, DELIVERY_PIDFILE, ensureDaemonEndpoint, findMesh, getSpaceAuth, parsePid, readProcessCommand, recordMesh, renewDaemonEndpoint, REVOCATION_PRUNE_MARGIN_SEC, SERVE_CHOICE_RECORD, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { servedOrWithout } from "../src/lib/delivery-proc.js";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 31;
+const EXPECTED = 33;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -278,14 +279,15 @@ try {
   started = true;
   const fourth = await serveState();
   check("after that rotation artifacts is served again, at a later epoch", rotated.code === 0 && fourth.bound === true && fourth.state!.epoch > afterSpent.state!.epoch, { err: rotated.err, fourth });
+  const lastServed = findMesh(space)!;
   assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
   logs.downLegacy = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 60_000);
   started = false;
 
   // ---- nobody chose, on a root that retained no system seed: messages come up, files do not ----
+  // The entry is what a computer leaves that went off without `cotal down`: an earlier start served files, which is no choice.
   rmSync(canonicalLocalProcessPath(SERVE_CHOICE_RECORD, { root: mesh, space }));
-  const kept = findMesh(space);
-  if (kept) recordMesh({ ...kept, serve: undefined });
+  recordMesh({ ...lastServed, serve: ["artifacts"] });
   await workspaceSecretStore(mesh).delete(systemSigningSeedKey(space));
   const without = await cli("without", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
   started = true;
@@ -324,6 +326,25 @@ try {
   check("the delivery member's saved definition carries the decision, and its process runs with --serve artifacts",
     deliveryDefinition.code === 0 && /"optionCount":4/.test(deliveryDefinition.out) && ctlPid !== undefined && /__service-delivery .*--serve artifacts/.test(daemonArgv(ctlPid)),
     { show: deliveryDefinition.out.slice(0, 800), argv: ctlPid === undefined ? "(no pid)" : daemonArgv(ctlPid) });
+
+  // ---- nobody chose there either, and files cannot be registered: a damaged entry stands in for any such cause ----
+  assertSmokeSandboxDown(ctlSandbox, ["down", "--yes"], { cwd: ctlRoot, env });
+  logs.ctlStop = await foregroundCliProbe(cliEntry, tsx, ctlRoot, env, ["down", "--yes"], 60_000);
+  const ctlStore = workspaceSecretStore(ctlRoot), instanceKey = daemonEndpointKey(ctlSpace, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_INSTANCE_KIND);
+  const instance = (await ctlStore.get(instanceKey))!;
+  await ctlStore.put(instanceKey, "not an instance id");
+  const ctlUpAgain = (name: string) => foregroundCliProbe(cliEntry, tsx, ctlRoot, env, ["up", "--detach", "--no-manager", "--server", ctlServer, "--space", ctlSpace], 180_000).then((r) => (logs[name] = r));
+  const ctlOff = await ctlUpAgain("ctlOff");
+  const ctlUnserved = await serveState(ctlRoot, ctlSpace, ctlServer);
+  check("a later start of that root that cannot serve files goes on without them and says why, since what an earlier start served is no choice",
+    ctlOff.code === 0 && /runs without files: /.test(ctlOff.err) && ctlUnserved.bound !== true && await isReachable(ctlServer)
+      && !existsSync(canonicalLocalProcessPath(SERVE_CHOICE_RECORD, { root: ctlRoot, space: ctlSpace })), { code: ctlOff.code, err: ctlOff.err, ctlUnserved });
+  const ctlStillOff = await ctlUpAgain("ctlStillOff");
+  await ctlStore.put(instanceKey, instance);
+  const ctlOn = await ctlUpAgain("ctlOn");
+  const ctlServed = await serveState(ctlRoot, ctlSpace, ctlServer);
+  check("a cotal up over that running stack tries again: it says the same while the cause lasts, and serves files once it is gone",
+    ctlStillOff.code === 0 && /runs without files: /.test(ctlStillOff.err) && ctlOn.code === 0 && ctlServed.bound === true, { stillOff: { code: ctlStillOff.code, err: ctlStillOff.err }, on: { code: ctlOn.code, err: ctlOn.err }, ctlServed });
 } finally {
   try {
     if (started) {
