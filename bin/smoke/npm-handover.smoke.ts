@@ -31,7 +31,7 @@ function machine(name: string, app: string | undefined, npm: string) {
   mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
   const notes: string[] = [];
   let handed: { file: string; args: string[]; env: NodeJS.ProcessEnv } | undefined;
-  const io: HandoverIo = { platform: "linux", env: {}, args: ["status", "--space", "a b"], packageRoot: pkg, appRoot, home, owner: uid, uid, tty: true,
+  const io: HandoverIo = { platform: "linux", env: {}, args: ["status", "--space", "a b"], packageRoot: pkg, appRoot, home, unit: join(base, "config/systemd/user/cotal-daemon.service"), owner: uid, uid, tty: true,
     execve: (file, args, env) => { handed = { file, args, env }; }, write: line => notes.push(line) };
   return { base, appRoot, pkg, home, io, notes, handed: () => handed };
 }
@@ -102,6 +102,8 @@ cell("a record that cannot be read, or that is changing, keeps the npm copy", ()
     ["a repair is under way", (m: ReturnType<typeof machine>) => write(join(m.home, "daemon/service-repair.json"), "{}")],
     ["a startup recovery is parked", (m: ReturnType<typeof machine>) => write(join(m.home, "daemon/service-startup-recovery.json"), "{}")],
     ["the unit file is gone", (m: ReturnType<typeof machine>) => { unit(m.home, join(m.appRoot, "runtime/dist/cotal.js")); rmSync(join(m.home, "unit.service")); }],
+    ["a unit whose receipt is gone", (m: ReturnType<typeof machine>) => write(m.io.unit, "[Service]\n")],
+    ["a unit without any record", (m: ReturnType<typeof machine>) => { rmSync(join(m.home, "daemon"), { recursive: true }); write(m.io.unit, "[Service]\n"); }],
     ["the state folder is not a folder", (m: ReturnType<typeof machine>) => { rmSync(join(m.home, "daemon"), { recursive: true }); write(join(m.home, "daemon"), "x"); }],
   ] as const) {
     const m = machine(`rec-${name.replace(/ /g, "-")}`, "0.241.0", "0.241.0"); change(m);

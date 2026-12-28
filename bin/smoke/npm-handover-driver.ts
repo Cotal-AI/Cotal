@@ -5,7 +5,7 @@ import { handOverToApp } from "../cotal.js";
 const uid = process.getuid!();
 handOverToApp({
   platform: "linux", env: process.env, args: process.argv.slice(2), packageRoot: process.env.DRIVER_PACKAGE_ROOT!, appRoot: process.env.DRIVER_APP_ROOT!,
-  home: process.env.COTAL_HOME!, owner: uid, uid, tty: false,
+  home: process.env.COTAL_HOME!, unit: `${process.env.COTAL_HOME!}/cotal-daemon.service`, owner: uid, uid, tty: false,
   execve: (process as NodeJS.Process & { execve?: (file: string, args: string[], env: NodeJS.ProcessEnv) => never }).execve?.bind(process), write: line => { process.stderr.write(`${line}\n`); },
 });
 console.log(`npm program ran: ${process.argv.slice(2).join("|")}`);

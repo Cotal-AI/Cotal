@@ -666,6 +666,8 @@ const SERVICE_BUSY = ["service-repair.json", "service-policy-repair.json", "serv
 /** Everything the hand-over to the Cotal app reads, so a suite can give it folders of its own. */
 export type HandoverIo = {
   platform: string; env: NodeJS.ProcessEnv; args: string[]; packageRoot: string; appRoot: string; home: string;
+  /** Where systemd reads the service's unit, for a service whose receipt is gone. */
+  unit: string;
   owner: number; uid: number; tty: boolean; execve: ((file: string, args: string[], env: NodeJS.ProcessEnv) => unknown) | undefined; write: (line: string) => void;
 };
 
@@ -705,17 +707,18 @@ function insideFolder(path: string, folder: string): boolean {
 }
 
 /** Whether the background service runs from `lib` (this npm copy or its retained generations), or this cannot be told: nothing is handed over then.
- *  It reads what observeService reads: the four record files that mean a change is under way, the receipt, and the unit whose digest the receipt holds. */
-function serviceKeepsNpm(home: string, lib: string, uid: number): boolean {
+ *  It reads what observeService reads: the four record files that mean a change is under way, the receipt, and the unit whose digest the receipt holds.
+ *  A unit without its receipt says nothing about the program it runs, so it counts as one that can't be told. */
+function serviceKeepsNpm({ home, uid, unit: installed }: HandoverIo, lib: string): boolean {
   const state = join(home, "daemon");
   let names: string[];
   try {
     const info = lstatSync(state);
     if (!info.isDirectory() || info.uid !== uid) return true;
     names = readdirSync(state);
-  } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+  } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT" || existsSync(installed); }
   if (SERVICE_BUSY.some(name => names.indexOf(name) >= 0)) return true;
-  if (names.indexOf("service-unit.json") < 0) return false;
+  if (names.indexOf("service-unit.json") < 0) return existsSync(installed);
   let receipt: Record<string, unknown>, unit: Buffer | undefined;
   try {
     receipt = JSON.parse(String(readOwned(join(state, "service-unit.json"), [uid], true)));
@@ -743,7 +746,7 @@ export function npmHandover(io: HandoverIo, marked: boolean): { command: string 
   if (![appRoot, join(appRoot, "bin"), runtime].every(folder => ownedDirectory(folder, owner))) return undefined;
   if (!plainFile(join(runtime, "desktop-runtime.json"), [owner], false) || !plainFile(command, [owner], false)) return undefined;
   const app = packageVersion(readOwned(join(runtime, "package.json"), [owner], false)), npm = packageVersion(readOwned(join(packageRoot, "package.json"), [io.uid, 0], true));
-  if (!app || !npm || serviceKeepsNpm(io.home, lib, io.uid)) return undefined;
+  if (!app || !npm || serviceKeepsNpm(io, lib)) return undefined;
   const older = app[0]! !== npm[0]! ? app[0]! < npm[0]! : app[1]! !== npm[1]! ? app[1]! < npm[1]! : app[2]! < npm[2]!;
   return older ? { note: `The Cotal app (${app.join(".")}) is older than this npm copy (${npm.join(".")}), so the npm copy runs.` } : { command };
 }
@@ -767,7 +770,7 @@ function handoverIo(): HandoverIo {
   const replace = (process as NodeJS.Process & { execve?: HandoverIo["execve"] }).execve;
   return {
     platform: process.platform, env: process.env, args: process.argv.slice(2), packageRoot: resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : ".."), appRoot: APP_ROOT,
-    home: process.env.COTAL_HOME || join(homedir(), ".cotal"), owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
+    home: process.env.COTAL_HOME || join(homedir(), ".cotal"), unit: join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user", "cotal-daemon.service"), owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
     tty: isatty(2), execve: typeof replace === "function" ? replace.bind(process) : undefined, write: line => { fs.writeSync(2, `${line}\n`); },
   };
 }

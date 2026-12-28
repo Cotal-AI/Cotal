@@ -170,7 +170,7 @@ If you have the Cotal app, it already supplies `cotal` and updates it with the a
 On Windows, if you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
 If the background service still runs from the npm installation, the launchers stay where they are.
 
-On Linux, with the app and an npm copy side by side, `cotal` typed in a terminal runs the app's command when the app is the same version as the npm copy or newer, the background service does not run from the npm copy, and Node is 22.15 or newer. Otherwise the npm copy runs, and when the app is older it says so on the terminal. After the hand-over, `cotal update` updates the app, not the npm copy. To update the npm copy, run `npm install -g cotal-ai@latest`. On a terminal, `cotal --version` says which copy answered. The hand-over does not apply to a program the background service, a manager or an agent starts, or to a command with `--daemon-home`.
+On Linux, with the app and an npm copy side by side, `cotal` typed in a terminal runs the app's command when the app is the same version as the npm copy or newer, the background service does not run from the npm copy, and Node is 22.15 or newer. Otherwise the npm copy runs, and when the app is older it says so on the terminal. After the hand-over, `cotal update --self` updates the app, and plain `cotal update` reconciles connectors and extensions with the app's version. To update the npm copy, run `npm install -g cotal-ai@latest`. On a terminal, `cotal --version` says which copy answered. The hand-over does not apply to a program the background service, a manager or an agent starts, or to a command with `--daemon-home`.
 
 ### Switch from a shell installation
 
