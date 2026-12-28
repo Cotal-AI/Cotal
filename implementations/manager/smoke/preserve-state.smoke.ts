@@ -2113,22 +2113,26 @@ let openInventory: ManagerResumeAgent;
     !uidMismatch.ok && uidDriftSpawns === 0 && /not the inventory's/.test(JSON.stringify(uidMismatch)), JSON.stringify(uidMismatch));
   retainedAuthority = { ...retainedAuthority, lifecycleUid: uidFor("userworker") };
 
-  retainedAuthority = { ...retainedAuthority, allowSubscribe: ["other"] };
+  retainedAuthority = { ...retainedAuthority, scope: ["artifacts"], allowSubscribe: ["other"], allowPublish: ["other"] };
   const mismatchManager = managerWith((name) => fakeHandle(name));
   (mismatchManager as unknown as { userMode: boolean }).userMode = true;
+  resetCapturedLaunch();
   const mismatch = await mismatchManager.resumePreserved(inventoryOf(entry));
-  check("user authority drift fails before launch", !mismatch.ok && /failed preflight/.test(mismatch.error ?? ""), mismatch);
-  retainedAuthority = { ...retainedAuthority, allowSubscribe: ["general"] };
+  check("user resume launches with current capabilities and channel permissions",
+    mismatch.ok && isDeepStrictEqual([capturedLaunch?.capabilities, capturedLaunch?.allowSubscribe, capturedLaunch?.allowPublish], [["artifacts"], ["other"], ["other"]]), mismatch);
+  retainedAuthority = { ...retainedAuthority, scope: [], allowSubscribe: ["general"], allowPublish: [] };
 
   let userDriftSpawns = 0;
   const userSpawnDriftManager = managerWith((name) => { userDriftSpawns++; return fakeHandle(name); });
   (userSpawnDriftManager as unknown as { userMode: boolean }).userMode = true;
   afterRetainedValidation = () => {
     afterRetainedValidation = undefined;
-    retainedAuthority = { ...retainedAuthority, allowSubscribe: ["other"] };
+    retainedAuthority = { ...retainedAuthority, allowSubscribe: [], allowPublish: [] };
   };
-  const userSpawnDrift = await userSpawnDriftManager.resumePreserved(inventoryOf(entry));
-  check("user ledger/token authority drift after batch preflight is caught before spawn", !userSpawnDrift.ok && userDriftSpawns === 0 && /no longer matches/.test(userSpawnDrift.error ?? ""), userSpawnDrift);
+  resetCapturedLaunch();
+  const userSpawnDrift = await userSpawnDriftManager.resumePreserved(inventoryOf({ ...entry, launch: { ...entry.launch, capabilities: ["artifacts"], subscribe: ["general"] } }));
+  check("user resume uses the grant read after preflight and does not restore a narrower grant",
+    userSpawnDrift.ok && userDriftSpawns === 1 && isDeepStrictEqual([capturedLaunch?.capabilities, capturedLaunch?.subscribe, capturedLaunch?.allowSubscribe, capturedLaunch?.allowPublish], [[], [], [], []]), userSpawnDrift);
   retainedAuthority = { ...retainedAuthority, allowSubscribe: ["general"] };
 
   const userCommitDriftManager = managerWith((name) => fakeHandle(name), {
@@ -2140,12 +2144,12 @@ let openInventory: ManagerResumeAgent;
     attemptId: "user_commit_drift",
     inventory: inventoryOf(entry),
   });
-  retainedAuthority = { ...retainedAuthority, allowSubscribe: ["other"] };
+  retainedAuthority = { ...retainedAuthority, parent: "u_aaaaaaaaaaaaaaaaaaaaaaaaaa.starter" };
   const commitDrift = await control(userCommitDriftManager, "admin", "commitResume", { attemptId: "user_commit_drift" });
-  check("replacement recommit revalidates every user authority row and refuses drift", resumed.ok && !commitDrift.ok && /retained authority changed/.test(commitDrift.error ?? ""), commitDrift.error);
+  check("replacement recommit revalidates every user authority row and refuses a different starter", resumed.ok && !commitDrift.ok && /retained authority changed/.test(commitDrift.error ?? ""), commitDrift.error);
   const cannotFinalize = await control(userCommitDriftManager, "admin", "finalizeResume", { attemptId: "user_commit_drift", durableCommitToken: "0".repeat(64) });
   check("a failed user authority commit cannot be finalized", !cannotFinalize.ok && /no successful commit/.test(cannotFinalize.error ?? ""), cannotFinalize.error);
-  retainedAuthority = { ...retainedAuthority, allowSubscribe: ["general"] };
+  retainedAuthority = { ...retainedAuthority, parent: undefined };
 
   // SPEC 13.22 `set-name`: the seat keeps the display name it shows in its own presence, the cut
   // carries it beside the alias, and the relaunch starts with it under the same alias and actor.

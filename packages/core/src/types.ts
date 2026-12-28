@@ -36,7 +36,7 @@ export interface AgentCard {
   role?: string;
   /** A2A-style one-line summary of what this agent does (discovery / observability). */
   description?: string;
-  /** Cotal: free-form "what it can do" tags (A2A skill-tags, flattened) — discovery only. */
+  /** Self-reported tags, normally those of the persona the agent runs: a claim by whoever wrote it, for discovery only. Never an access tag. */
   tags?: string[];
   skills?: AgentSkill[];
   /** Free-form advisory display metadata. Reserved flat string keys are `connector`, `model`,

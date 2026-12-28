@@ -14,7 +14,7 @@
  * 13.15), so a peer puts only what it holds into a persona. `endpoints` lowers only to untargeted
  * request rows and refuses a reference endpoint by name. `owner` still has no slot. Channel grants, role, and agent
  * are content (#1351 / #395): a peer may name them, or they may arrive in a leading frontmatter block
- * inside `persona`. The manager still sets `owner`.
+ * inside `persona`. Persona tags are content and grant no authority. The manager still sets `owner`.
  *
  * WHY THIS IS A SUITE AND NOT A NOTE IN A REVIEW. The non-blocking status of the cell-4 residual rests
  * on that closure, and **nothing anywhere tells the next person editing this schema what it protects.**
@@ -28,7 +28,7 @@
  *   1. exactly ONE published document is the persona input (identification is unambiguous)
  *   2. it is `additionalProperties: false`            <- the closure itself
  *   3. its property set is exactly the content fields (name, persona, model, role, agent,
- *      subscribe, allowSubscribe, allowPublish) plus the bounded `capabilities` and `endpoints`,
+ *      subscribe, allowSubscribe, allowPublish, tags) plus the bounded `capabilities` and `endpoints`,
  *      never owner
  *
  * (1) is a control, not decoration: if the finder matched zero documents every later assertion would
@@ -79,7 +79,7 @@ if (personaInputs.length !== 1) {
 
 const schema = personaInputs[0]!;
 const props = isDoc(schema.properties) ? Object.keys(schema.properties).sort() : [];
-const EXPECTED = ["agent", "allowPublish", "allowSubscribe", "capabilities", "endpoints", "model", "name", "persona", "role", "subscribe"];
+const EXPECTED = ["agent", "allowPublish", "allowSubscribe", "capabilities", "endpoints", "model", "name", "persona", "role", "subscribe", "tags"];
 
 check("the define-persona input schema is `additionalProperties: false` (a planted persona cannot carry policy)",
   schema.additionalProperties === false, { additionalProperties: schema.additionalProperties });

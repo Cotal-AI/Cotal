@@ -30,13 +30,12 @@ import {
   type CotalMessage,
   type Part,
   type InlinePersona,
-  type PersonaEndpoint,
   type SentRun,
 } from "@cotal-ai/core";
 import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
 import { claimOnceHandoff } from "./once.js";
-import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
+import { AgentManagerCalls, invokeUserManager, type ManagerReply } from "./manager-call.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 import { AutoNaming } from "./agent-naming.js";
 import { takeFirstCommand } from "./first-command.js";
@@ -66,7 +65,7 @@ import {
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
   notConnectedText,
-  pauseAnswerCandidate,
+  pauseAnswerCandidate, retryAfterManagerRecovery,
   sleep,
   waitForStop,
   type ConnectionState,
@@ -424,10 +423,9 @@ export class MeshAgent extends EventEmitter {
     return this._stopping;
   }
 
-  /** Whether the cooperative sleep quiesce gate is currently raised. */
-  get quiesced(): boolean {
-    return this.quiesceGate.quiesced;
-  }
+  get quiesced(): boolean { return this.quiesceGate.quiesced; }
+
+  retryAfterManagerRecovery(): boolean { return retryAfterManagerRecovery(this, this.settledTurns.values()); }
 
   /** Raise the sleep quiesce gate: hold incoming deliveries unacked and block presence writes. */
   quiesce(): void {
@@ -863,9 +861,9 @@ export class MeshAgent extends EventEmitter {
   }
 
   /** How many role requests are held because their take is pending or could not be decided, and why. */
-  heldTakes(): { count: number; detail?: string } {
-    return this.inboxState.heldTakes();
-  }
+  heldTakes(): { count: number; detail?: string } { return this.inboxState.heldTakes(); }
+  /** Record that a peek showed these messages in full, so that an answer naming one by its id settles it. */
+  notePeeked(ids: readonly string[]): void { this.inboxState.notePeeked(ids); }
 
   /** Mark a surfaced batch as mid-delivery, so the overflow valve will not evict it out from under
    *  the host. Pair with {@link releaseInFlight} on the delivery verdict, whichever way it goes.
@@ -1188,7 +1186,7 @@ export class MeshAgent extends EventEmitter {
     command: string,
     args: Record<string, unknown> | undefined,
     opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; instanceId?: string } = {},
-  ): Promise<ControlReply & { instanceId?: string; outcome?: "executed" | "not-executed" | "unknown" }> {
+  ): Promise<ManagerReply> {
     return this.managerCalls.managerInvoke(command, args, opts);
   }
 
@@ -1338,7 +1336,7 @@ export class MeshAgent extends EventEmitter {
     send: (...args) => this.send(...args),
   });
 
-  async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ControlReply & { instanceId?: string }> { return this.supervision.spawn(name, role, opts); }
+  async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ManagerReply> { return this.supervision.spawn(name, role, opts); }
   async inspectModel(name: string, instance?: string): Promise<{ ok: true; model?: string } | { ok: false; error: string; unreported?: true }> { return this.supervision.inspectModel(name, instance); }
   async listManagerEndpoints(input: RegistryEndpointsInput, instance?: string): Promise<
     | { none: string }
@@ -1347,20 +1345,7 @@ export class MeshAgent extends EventEmitter {
   > { return this.supervision.listManagerEndpoints(input, instance); }
   async despawn(name?: string, opts?: { graceful?: boolean; instance?: string }): Promise<ControlReply> { return this.supervision.despawn(name, opts); }
   async run(verb: "start" | "resume" | "answer" | "status" | "ps", args: Record<string, unknown>, instance?: string): Promise<ControlReply> { return this.supervision.run(verb, args, instance); }
-  async definePersona(def: {
-    name: string;
-    prompt: string;
-    instance?: string;
-    model?: string;
-    role?: string;
-    agent?: string;
-    subscribe?: string[];
-    allowSubscribe?: string[];
-    allowPublish?: string[];
-    capabilities?: string[];
-    endpoints?: PersonaEndpoint[];
-    announce?: string;
-  }): Promise<ControlReply & { definitionOutcome?: "unknown"; announceError?: string; announceOutcome?: "denied" | "unknown" }> { return this.supervision.definePersona(def); }
+  async definePersona(def: Parameters<AgentSupervision["definePersona"]>[0]): Promise<ControlReply & { definitionOutcome?: "unknown"; announceError?: string; announceOutcome?: "denied" | "unknown" }> { return this.supervision.definePersona(def); }
   async listPersonas(instance?: string): Promise<ControlReply> { return this.supervision.listPersonas(instance); }
   async showPersona(name: string, instance?: string): Promise<ControlReply> { return this.supervision.showPersona(name, instance); }
   async purgeHistory(opts?: { includeDms?: boolean }): Promise<ControlReply> { return this.supervision.purgeHistory(opts); }
@@ -1406,7 +1391,7 @@ export class MeshAgent extends EventEmitter {
     requireConnected: (...args) => this.requireConnected(...args),
     settledChannelAccess: () => this.settledChannelAccess(),
     roleHolders: (...args) => this.roleHolders(...args),
-    unanswered: () => this.unanswered,
+    unanswered: () => this.unanswered, repliedTo: (id) => { if (!this.quiesced) this.inboxState.commitAnswered(id); },
   });
   setContextId(contextId: string | undefined): void { return this.messaging.setContextId(contextId); }
   withCorrelation<T>(correlation: Correlation, fn: () => T): T { return this.messaging.withCorrelation(correlation, fn); }

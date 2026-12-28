@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
 import { createPrivateFileParts } from "@cotal-ai/core";
 
@@ -76,3 +77,11 @@ export function migrateDefaultPersonaFile(path: string, { keepExistingOnWriteFai
 }
 
 const LEGACY_DEFAULTS = [Buffer.from(LEGACY_DEFAULT_AGENT), Buffer.from(LEGACY_WILDCARD_DEFAULT_AGENT)];
+
+/** Whether a persona file differs from the one an agent started from only because {@link migrateDefaultPersonaFile}
+ *  replaced an untouched shipped template with the current one. `before` and `now` are SHA-256 hex digests of the
+ *  whole file, so an edited copy of either template never matches. */
+export function shippedPersonaReplaced(before: string, now: string): boolean {
+  const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+  return now === digest(DEFAULT_AGENT) && LEGACY_DEFAULTS.some((bytes) => digest(bytes) === before);
+}

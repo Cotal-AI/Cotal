@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 69. 55 commands.
+Cluster `ai.cotal.manager`, revision 71. 55 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -2875,7 +2875,7 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.spawn",
-  "inputDigest": "sha256:5e9e02eceb581747bc7f14825a533baf2d6b177fc6edfacabedb7ee0eb1e03aa",
+  "inputDigest": "sha256:6f4398d716a0a158689df461b4643f8fcc558115305e46076d4f566645d57781",
   "outputDigest": "sha256:8db6027204c85b301a3fb109d3fd53dac815204b55d433824cff566d8b766154"
 }
 ```
@@ -3080,6 +3080,25 @@ Input schema:
             }
           }
         },
+        "tags": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              {
+                "type": "string",
+                "maxLength": 129,
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+              }
+            ]
+          }
+        },
         "save": {
           "type": "boolean"
         }
@@ -3133,6 +3152,12 @@ Input schema:
             "type": "string"
           }
         }
+      }
+    },
+    "callerCapabilities": {
+      "type": "array",
+      "items": {
+        "type": "string"
       }
     },
     "shareTools": {
@@ -5416,7 +5441,7 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.persona",
-  "inputDigest": "sha256:b1aa72d7b2aa88cde94bde2e97e3fd612dfada752b52e8c9b0acbae5f528dea4",
+  "inputDigest": "sha256:f79d3540bffa6f5c8933a1949d06a2fe78037afed887f1f311e8beb3c355a775",
   "outputDigest": "sha256:a121baba27357c3710b20023422927b0c11d4d1d58a542f909efd7ad1152751c"
 }
 ```
@@ -5499,6 +5524,25 @@ Input schema:
             "type": "string"
           }
         }
+      }
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "anyOf": [
+          {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          {
+            "type": "string",
+            "maxLength": 129,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        ]
       }
     }
   }
@@ -5769,7 +5813,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:bb37634698c67b4468dd1c85dfbcfa0c13125f91aed9fd0769ee813438048c49"
+  "outputDigest": "sha256:44f01a2c5df7daf0426f4ac0ec89f0f63357f89231f54530f0cef314b36f2679"
 }
 ```
 
@@ -5812,6 +5856,12 @@ Output schema:
           "description": {
             "type": "string"
           },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "owner": {
             "type": "string"
           },
@@ -5836,7 +5886,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:c74bfe6c0426cf31f56796a48992639eb08a46c36f7dd7205b497cf2c83a8382",
-  "outputDigest": "sha256:90a358835b8b107a34372d2d45f8bb0b9cc8aa808c9a88025cb00a1ee7e1d9e0"
+  "outputDigest": "sha256:1393fa6858c36b444ef5096989b1c854c6a6460545b06eeed22649cde201d783"
 }
 ```
 
@@ -5882,6 +5932,12 @@ Output schema:
     },
     "description": {
       "type": "string"
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     },
     "owner": {
       "type": "string"

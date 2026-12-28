@@ -1,5 +1,63 @@
 # cotal-ai
 
+## 0.241.0
+
+### Patch Changes
+
+- dc6b34f: When you cancel turning a space on and it is on already, the app asks whether to turn it off again. Before, you had to find the switch.
+- dc6b34f: While you restart the background service, Home no longer says for a moment that your spaces can't connect and need you.
+- 1970632: The SPEC now says how one agent's access is cut, how you read who has access to what, and how old access ends when access rules are switched on in a space. This is text only. No server offers it yet.
+- 87226fc: A Claude Code agent that runs without Claude's own terminal now gets the instructions written in its agent file. Before, it joined without them. If the file holds a rule, like asking you before it publishes something, the agent didn't have that rule. On Windows, Claude Code agents that a Manager starts run this way unless you choose Interactive. Agents started before this update get the instructions when they are started again.
+- 8013f29: JSON history includes the original message ID when a message is a reply.
+- 8013f29: The npm install guide explains why older Node.js versions can select legacy Cotal releases and shows how to request the latest release explicitly.
+- b02cfd2: The app says some things in plainer words. Before you sign in, the sidebar says Not connected. The button beside a change that can't be stopped is called Finish in background. The app and `cotal host full-access` now describe the choice about Full access in the same words, and `cotal daemon repair` names what it changes in plainer words too.
+- 638843b: Choose skills for your own agents from a signed-in client on another computer. The client needs the explicit skills scope, and `cotal host skills deny` blocks adding and changing on the computer that runs the agents.
+- 8013f29: The dashboard and command line report when direct-message history is unreadable. SDK callers can opt in to a rejected read with `throwOnDenied`.
+- dc6b34f: When the app doesn't know why something failed, it says so in plain words and names the log that may say more.
+- 3b6f5d7: Turning a space off right after it began to start takes effect at once. Before, it could take more than a minute, or fail and start the space's agent host again later.
+- e8f7224: Stopping an agent on Windows works again when Windows gave the agent's program a number that an older process of the system still names as the one that started it. Cotal couldn't open that process, so it ended nothing and said that it didn't know the outcome, each time.
+- 503fb9e: If you stop the background service while a space connects, the space's row now says so in plain words. When the service runs again and the space connects by itself, the row doesn't also say that it failed.
+- fbff164: On Windows, Stop, Start and Restart of the background service are faster, and so is starting the agent host of a space. Each of them checks Cotal's scheduled tasks several times, and every check used to start PowerShell.
+- 142ef0e: The desktop app answers sooner, most of all on Windows, because its programs come in far fewer files. In a test on Windows, a request of the window took 0.9 seconds instead of 1.9.
+- e397ff0: On Linux and macOS, `cotal update` looks at the background service before it says that it waits for it. If the service restarts while that line comes out, the update leaves the start to the service instead of starting it once more.
+- 8013f29: The upgrade guide explains why Volta can list an older version after a Cotal self-update and how to update through Volta.
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [8013f29]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [929af5a]
+- Updated dependencies [8013f29]
+- Updated dependencies [23d118a]
+- Updated dependencies [21eff9d]
+- Updated dependencies [8013f29]
+- Updated dependencies [8013f29]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [b02cfd2]
+- Updated dependencies [8013f29]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+- Updated dependencies [8013f29]
+- Updated dependencies [8013f29]
+- Updated dependencies [f6f99e0]
+- Updated dependencies [959d254]
+- Updated dependencies [3b6f5d7]
+- Updated dependencies [e8f7224]
+- Updated dependencies [fbff164]
+- Updated dependencies [142ef0e]
+- Updated dependencies [e5103d0]
+  - @cotal-ai/core@0.241.0
+  - @cotal-ai/delivery@0.241.0
+  - @cotal-ai/connector-core@0.241.0
+  - @cotal-ai/auth@0.241.0
+  - @cotal-ai/manager@0.241.0
+  - @cotal-ai/cli@0.241.0
+  - @cotal-ai/workspace@0.241.0
+  - @cotal-ai/runtime@0.241.0
+  - @cotal-ai/seat@0.241.0
+  - @cotal-ai/registry@0.241.0
+  - @cotal-ai/owner-session@0.241.0
+
 ## 0.240.0
 
 ### Patch Changes
