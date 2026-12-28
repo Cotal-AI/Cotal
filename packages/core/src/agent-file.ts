@@ -202,9 +202,10 @@ function parseStarterAccess(fm: Record<string, unknown>, path: string): Pick<Age
   return { ...(Object.hasOwn(fm, "channelAccess") ? { channelAccess: "starter" } : {}), ...(Object.hasOwn(fm, "fileAccess") ? { fileAccess: "starter" } : {}) };
 }
 
-/** Whether a launch of `def` adds the starter's own file permission. An empty list of capabilities is a list. */
+/** Whether a launch of `def` adds the starter's own file permission. An empty list of capabilities switches it off,
+ *  also beside `fileAccess: starter`. */
 export function takesStarterFiles(def: Pick<AgentDef, "capabilities" | "fileAccess">): boolean {
-  return def.fileAccess === "starter" || def.capabilities === undefined;
+  return def.capabilities === undefined || (def.fileAccess === "starter" && def.capabilities.length > 0);
 }
 
 /** Pre-ACL field names the parser refuses outright, so the writer must never emit them from `meta`. */
