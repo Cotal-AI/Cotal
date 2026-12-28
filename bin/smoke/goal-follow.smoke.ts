@@ -153,6 +153,34 @@ console.log("E. the accepted readiness budget, not a shorter generic caller wait
   ok("a terminal inside the accepted readiness budget outlives the shorter generic caller wait", r.reply.ok === true, r.reply);
 }
 
+console.log("E2. a goal that still reports steps is waited for anew, because its owner counts the window from the launch");
+{
+  /** Delivers each event at its time: `[ms after the subscribe, phase, publisher]`. */
+  const connAt = (events: [number, string, string?][]) => ({
+    flush: async () => {},
+    subscribe: (_subject: string, opts: { callback: (err: Error | null, m: { subject: string; data: Uint8Array }) => void }) => {
+      const timers = events.map(([ms, phase, by = "i1"]) => setTimeout(() => opts.callback(null, {
+        subject: progressSubject(by, 0, GOAL),
+        data: new TextEncoder().encode(JSON.stringify({ goalId: GOAL, phase, ...(phase === "terminal" ? { state: "succeeded", data: { name: "late" } } : {}) })),
+      }), ms));
+      return { unsubscribe: () => timers.forEach(clearTimeout) };
+    },
+  });
+  // A window of zero still has the ten-second margin, so these four run side by side for twelve seconds.
+  const windowed = () => Promise.resolve({ reply: { ok: true as const, data: { goalId: GOAL, readinessDeadlineMs: 0 } }, responder: RESPONDER });
+  const follow = (conn: unknown, accept: unknown, ms: number) => submitAndFollowGoal(conn as never, "s", "manager", CALLER, ms, accept as never);
+  const [moved, still, foreign, unwindowed] = await Promise.all([
+    follow(connAt([[6_000, "launched"], [12_000, "terminal"]]), windowed, 100),
+    follow(connAt([[12_000, "terminal"]]), windowed, 100),
+    follow(connAt([[6_000, "launched", "i2"], [12_000, "terminal"]]), windowed, 100),
+    follow(connAt([[300, "launched"], [600, "terminal"]]), acceptance, 400),
+  ]);
+  ok("a start whose launch came late is waited for from the launch", moved.reply.ok === true, moved.reply);
+  ok("...while one that reports no step ends the wait as before", still.reply.error?.code === "deadline-exceeded", still.reply);
+  ok("...a step from an instance that did not accept the goal extends nothing", foreign.reply.error?.code === "deadline-exceeded", foreign.reply);
+  ok("...and a goal that names no window keeps the caller's own limit", unwindowed.reply.error?.code === "deadline-exceeded", unwindowed.reply);
+}
+
 console.log("F. only the instance and epoch that accepted the goal settle it from live progress");
 {
   // Each publisher below may be a real one (the broker vouches for a subject's instance and epoch),

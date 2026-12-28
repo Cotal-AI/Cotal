@@ -33,7 +33,7 @@ import {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
   mintLifecycleUid, standaloneConnectOpts, DEV_OWNER, EpEnvelopeError, loadAgentFile,
   MANAGER_VITALS_SCOPE,
-  resolveService, invokeCommand, registry, parseGoalResultFact, goalResultSubject, epfStreamName,
+  resolveService, invokeCommand, registry, parseGoalResultFact, goalResultSubject, epGoalProgressGrantRow, epfStreamName,
   parseEpSubject, deriveReplySubject, epCallerReplyFilter, epReplySubject, epRequestSubject, parseEndpointReply,
   type Connector, type EpCaller, type EpAttributedReply, type LaunchOpts, type LaunchSpec, type ResolvedService,
 } from "@cotal-ai/core";
@@ -282,6 +282,8 @@ try {
   catch (e) { badCode = e instanceof EpEnvelopeError ? e.code : (e as Error).message; }
   check("a bad spawn field is bad-request at the FETCHED-then-recompiled input contract (not a hand-written schema)", badCode === "bad-request", badCode);
   // P2 item 2: spawn is an ACTION - invoke returns the acceptance floor (before the agent is live).
+  const steps: { goalId?: string; phase?: string }[] = [];
+  nc.subscribe(epGoalProgressGrantRow(space, MANAGER_ENDPOINT, caller), { callback: (err, m) => { if (!err) steps.push(m.json()); } });
   const rSpawn = await invokeCommand(nc, space, service, "spawn", { name: "w1", agent: "e2e-stub", cwd: repoRoot, events: false }, { currentEpoch, deadlineMs: 30_000 });
   const acc = (rSpawn.reply.data ?? {}) as { name?: string; goalId?: string; fingerprint?: string; readinessDeadlineMs?: number };
   check("invoke spawn accepts the goal with the exact connector readiness budget a follower must outlive",
@@ -314,6 +316,11 @@ try {
   check("goal-result reads the real manager's committed terminal for its authenticated caller", terminal !== undefined, terminal);
   const fact = terminal === undefined ? undefined : parseGoalResultFact(terminal, goalResultSubject(space, ref), ref);
   check("the mediated terminal matches the accepted goal and fingerprint", fact?.state === "succeeded" && fact.fingerprint === acc.fingerprint && (fact.data as { name?: string })?.name === "w1", fact);
+
+  // A caller waits from the last of these, so the setup before the launch must not be one silent stretch. The terminal
+  // event follows the recorded result, so it may still be on its way here.
+  const phases = steps.filter((step) => step.goalId === goalId && step.phase !== "terminal").map((step) => step.phase);
+  check("the start reports each of its steps, the agent's registration among them", phases.join() === "handoff,registered,launched,presence", phases);
 
   const otherCallers = [
     { label: "actor", caller: { ...caller, actor: newIdentity().id } },
@@ -423,7 +430,7 @@ try {
   }
 }
 
-const EXPECTED = 53;
+const EXPECTED = 54;
 const totalWithCountCheck = pass + fail + 1;
 check("every declared manager service invoke cell ran", totalWithCountCheck === EXPECTED, { ran: totalWithCountCheck, expected: EXPECTED });
 console.log(`\n${fail === 0 ? "MANAGER SERVICE INVOKE SMOKE OK ✅" : "MANAGER SERVICE INVOKE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);

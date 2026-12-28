@@ -50,6 +50,32 @@ function goalProgressOrigin(space: string, endpoint: string, caller: EpCaller, s
  *  `parseGoalResultFact`, returned synchronously or as a promise. */
 export type GoalResultFactVerifier = (raw: unknown, subject: string, ref: GoalRef) => GoalResultFact | Promise<GoalResultFact>;
 
+/** How long the outcome of an accepted goal is waited for. The owner counts a readiness window from the launch, which over
+ *  a slow line to the broker comes long after the acceptance. So each step that a goal with such a window reports starts
+ *  the wait again. */
+class AcceptedWait {
+  readonly ms: number;
+  private readonly windowed: boolean;
+  private from = Date.now();
+
+  constructor(private readonly deadlineMs: number, readinessDeadlineMs: unknown) {
+    this.windowed = typeof readinessDeadlineMs === "number" && Number.isSafeInteger(readinessDeadlineMs) && readinessDeadlineMs >= 0;
+    this.ms = this.windowed ? Math.max(deadlineMs, readinessDeadlineMs as number + GOAL_FOLLOW_MARGIN_MS) : deadlineMs;
+  }
+
+  get until(): number { return this.from + this.ms; }
+
+  /** When the goal's record is read once before the wait ends. */
+  get readAt(): number { return this.until - Math.min(this.deadlineMs, this.ms / 2); }
+
+  /** Whether a step reported `at` started the wait again. */
+  step(at: number | undefined): boolean {
+    if (!this.windowed || at === undefined || at <= this.from) return false;
+    this.from = at;
+    return true;
+  }
+}
+
 /** Subscribe before a single submission, then observe its accepted goal through live progress and
  *  mediated canonical reads. Local failures before an attributed reply throw; they never invent a
  *  responder. Once accepted, observation failures retain that responder and never authorize retry.
@@ -74,6 +100,8 @@ export async function submitAndFollowGoalWith(
   const terminals = new Map<string, { state: string; data?: unknown }>();
   const terminalKey = (goalId: string, instanceId: string, epoch: string | number) => `${goalId}\0${instanceId}\0${epoch}`;
   let terminalPromptedRead = false;
+  /** When each publisher last reported a step of a goal that still runs, by the same key. */
+  const stepped = new Map<string, number>();
   const progressSubject = epGoalProgressGrantRow(space, endpoint, acceptingCaller);
   const work = new AbortController();
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -140,11 +168,13 @@ export async function submitAndFollowGoalWith(
         let ev: { goalId?: unknown; phase?: unknown; state?: unknown; data?: unknown };
         try { ev = JSON.parse(dec.decode(msg.data)); } catch { return; }
         // The body must name the goal its subject names; a disagreeing event is garbled.
-        if (ev?.phase === "terminal" && ev.goalId === origin.goalId) {
-          terminals.set(terminalKey(origin.goalId, origin.instanceId, origin.epoch), { state: String(ev.state), data: ev.data });
+        if (typeof ev?.phase !== "string" || ev.goalId !== origin.goalId) return;
+        const key = terminalKey(origin.goalId, origin.instanceId, origin.epoch);
+        if (ev.phase === "terminal") {
+          terminals.set(key, { state: String(ev.state), data: ev.data });
           if (!terminalPromptedRead) { terminalPromptedRead = true; needsReconcile = true; }
-          wake?.();
-        }
+        } else stepped.set(key, Date.now());
+        wake?.();
       },
     });
   };
@@ -227,12 +257,8 @@ export async function submitAndFollowGoalWith(
     const acceptedFingerprint = typeof acceptance?.fingerprint === "string" ? acceptance.fingerprint : undefined;
     const acceptedBy = attributed.responder;
     const acceptedKey = terminalKey(goalId, acceptedBy.instanceId, acceptedBy.epoch);
-    const readinessDeadlineMs = acceptance?.readinessDeadlineMs;
-    const followDeadlineMs = typeof readinessDeadlineMs === "number"
-      && Number.isSafeInteger(readinessDeadlineMs) && readinessDeadlineMs >= 0
-      ? Math.max(deadlineMs, readinessDeadlineMs + GOAL_FOLLOW_MARGIN_MS) : deadlineMs;
-    deadline = Date.now() + followDeadlineMs;
-    const reconcileAt = deadline - Math.min(deadlineMs, followDeadlineMs / 2);
+    const wait = new AcceptedWait(deadlineMs, acceptance?.readinessDeadlineMs);
+    deadline = wait.until;
     let finalReadRequested = false;
     const reconcile = async () => {
       if (!opts?.reconcile || completed || stopped || reading || !progressReady) return;
@@ -273,7 +299,8 @@ export async function submitAndFollowGoalWith(
     if (current && current !== activeNc && !stopped) replaceConnection(current);
     needsReconcile = true; // Also covers a terminal lost before the acceptance arrived.
     while (!terminals.has(acceptedKey) && !stopped && !observationError && !subError && Date.now() < deadline) {
-      if (!finalReadRequested && Date.now() >= reconcileAt) {
+      if (wait.step(stepped.get(acceptedKey))) { deadline = wait.until; finalReadRequested = false; }
+      if (!finalReadRequested && Date.now() >= wait.readAt) {
         finalReadRequested = true;
         needsReconcile = true;
       }
@@ -284,7 +311,7 @@ export async function submitAndFollowGoalWith(
       if (needsReconcile && !reading) void reconcile();
       if (terminals.has(acceptedKey) || stopped || observationError || subError) break;
       await new Promise<void>((resolve) => {
-        const until = Math.min(finalReadRequested ? deadline : reconcileAt, readRetryAt ?? Infinity);
+        const until = Math.min(finalReadRequested ? deadline : wait.readAt, readRetryAt ?? Infinity);
         const timer = setTimeout(() => { timers.delete(timer); wake = undefined; resolve(); }, Math.max(0, Math.min(until - Date.now(), 2_147_483_647)));
         timers.add(timer);
         wake = () => { clearTimeout(timer); timers.delete(timer); wake = undefined; resolve(); };
@@ -303,7 +330,7 @@ export async function submitAndFollowGoalWith(
     if (!terminal && subError) return subError instanceof PermissionViolationError
       ? observationFailure("permission-denied", `this caller is NOT PERMITTED to hear its outcome: the broker refused the per-goal progress subscription \"${progressSubject}\" (${subError.message}); grant this caller the per-goal progress read row`)
       : observationFailure("unavailable", `the per-goal progress subscription \"${progressSubject}\" FAILED (${subError.name}: ${subError.message}); this is NOT a grant refusal, so changing ACLs is the wrong remedy`);
-    if (!terminal) return observationFailure("deadline-exceeded", `no terminal arrived within ${followDeadlineMs}ms; this is a timeout on the WAIT${unansweredRead ? `, and the last result read was not answered (${unansweredRead.message})` : ""}`);
+    if (!terminal) return observationFailure("deadline-exceeded", `no terminal arrived within ${wait.ms}ms; this is a timeout on the WAIT${unansweredRead ? `, and the last result read was not answered (${unansweredRead.message})` : ""}`);
     if (terminal.state === "succeeded")
       return { ...attributed, reply: { ...attributed.reply, ok: true, data: terminal.data, error: undefined } };
     const d = (terminal.data ?? {}) as { error?: unknown; reason?: unknown; details?: unknown };
