@@ -35,7 +35,7 @@ const SESSION = "session_owner";
 const PNG = "iVBORw0KGgo=";
 
 type Answer = "ack" | "refuse" | "silent";
-interface Sent { content: string; options: RunOptions | undefined; finish(): void; fail(code: string, message: string, ended?: boolean): void }
+interface Sent { content: string; options: RunOptions | undefined; finish(): void; cut(): void; fail(code: string, message: string, ended?: boolean): void }
 
 /** Answers each run() as told: acknowledged then held until ended, refused before any
  *  acknowledgement, or never acknowledged and held until ended. `finish` and `fail` end the turn as
@@ -52,6 +52,14 @@ class FakeClient extends EventEmitter {
   async setReasoningEffort(): Promise<void> {}
   /** The capabilities the bridge advertised. Jcode 0.99.0's lists `runtime_commands` (measured). */
   capabilities = ["sessions", "streaming", "runtime_info", "runtime_commands"];
+  /** The connection is lost: the SDK ends the open run without an error, and tells the host. */
+  lose(): void {
+    for (const { cut } of this.sent) cut();
+    this.emit("close");
+  }
+  async attachSession(sessionId: string): Promise<{ session_id: string; status: string }> {
+    return { session_id: sessionId, status: "idle" };
+  }
   supports(capability: string): boolean {
     return this.capabilities.includes(capability);
   }
@@ -95,13 +103,14 @@ class FakeClient extends EventEmitter {
     if (answer === "ack") this.history.push({ role: "user", content: `[2026-12-27T15:27:49.650Z] ${content}` });
     return new Promise((resolve, reject) => {
       const done = () => this.emit("turn_done", { ev: "turn_done", session_id: sessionId });
-      const finish = () => { done(); resolve({ text: "", reasoning: "", toolCalls: [] }); };
+      const cut = () => resolve({ text: "", reasoning: "", toolCalls: [] });
+      const finish = () => { done(); cut(); };
       const fail = (code: string, message: string, ended = true) => {
         this.emit("harness_error", { ev: "error", session_id: sessionId, code, message });
         if (ended) done();
         reject(new HarnessError(code, message));
       };
-      this.sent.push({ content, options, finish, fail });
+      this.sent.push({ content, options, finish, cut, fail });
       if (answer === "refuse") reject(new HarnessError("invalid_request", "the model takes no images"));
       else if (answer === "ack") setTimeout(() => this.emit("message_accepted", { ev: "message_accepted", session_id: sessionId }), 5);
     });
@@ -109,8 +118,9 @@ class FakeClient extends EventEmitter {
 }
 
 /** A seat over the shipped turn closures. `eventsOn` gives it an event holder that settles a moment
- *  later, as the real host's does, so `drive()` awaits it before it claims the session. */
-function seat(eventsOn = false) {
+ *  later, as the real host's does, so `drive()` awaits it before it claims the session. `replacement`
+ *  is the client the shipped recovery launches when the first one is lost. */
+function seat(eventsOn = false, replacement?: FakeClient) {
   const client = new FakeClient();
   const outcomes: string[] = [];
   const closes: string[] = [];
@@ -202,7 +212,7 @@ function seat(eventsOn = false) {
     withExclusiveDispatch: (operation: () => Promise<unknown>) => operation(), onceAccepted,
     heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: () => {},
     reserveForHandover: (keys: string[]) => { handovers.push(keys.join()); return () => {}; },
-    stopPrivateJcode: refuseCall, launchPrivateJcode: refuseCall, shutdown: refuseCall,
+    stopPrivateJcode: replacement ? async () => {} : refuseCall, launchPrivateJcode: replacement ? async () => replacement : refuseCall, shutdown: refuseCall,
     ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition, BRIDGE_RECOVERY_RETRY_MS: 1_000,
     sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0, scheduleErrorRetry: () => { retries.push(hostState.consecutiveFailures); },
     sessionBusy: () => hostState.driving || hostState.turnActive,
@@ -413,6 +423,33 @@ console.log("Jcode owner's turn");
   s.frame("turn_done");
   check("nor do its later events", s.hostState.turnActive);
   s.stop();
+}
+
+{
+  // Jcode reports most failures with a code. The SDK also rejects with an ordinary Error.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.client.run = async () => { throw new Error("no code"); };
+  s.dm("fails without a code");
+  await s.drive();
+  check("a failed run without Jcode's code says that it failed too", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["waiting", undefined, "The turn failed."]), s.statuses);
+  s.stop();
+}
+
+{
+  const replacement = new FakeClient();
+  const s = seat(false, replacement);
+  s.hostState.briefed = true;
+  s.dm("is cut off");
+  void s.drive();
+  await tick();
+  s.client.lose();
+  check("a turn that ends with its connection says that it failed", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["waiting", undefined, "The turn failed."]), s.statuses);
+  await tick(50);
+  check("and the new connection gets its message", replacement.sent.length === 1 && replacement.sent[0]!.content.includes("is cut off"), replacement.sent.map((x) => x.content));
+  s.stop();
+  replacement.sent[0]?.finish();
+  await tick();
 }
 
 {
