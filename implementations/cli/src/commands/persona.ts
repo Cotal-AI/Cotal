@@ -88,7 +88,7 @@ export async function persona(args: ParsedArgs): Promise<void> {
         ["Operating Model", result.definition.operatingModel ? `${result.definition.operatingModel.use} (${result.definition.operatingModel.role})` : "None"],
         ["Read", result.definition.channelAccess === "starter" ? "from the starter" : resolveReadAcl(result.definition.subscribe ?? [], result.definition.allowSubscribe).join(", ") || "no channels"],
         ["Post", result.definition.channelAccess === "starter" ? "from the starter" : (result.definition.allowPublish ?? []).join(", ") || "no channels"],
-        ["Files", takesStarterFiles(result.definition) ? "from the starter" : result.definition.capabilities!.includes(ARTIFACTS_CAPABILITY) ? "send and open" : mayFetchArtifacts(result.definition.capabilities) ? "open only" : "none"],
+        ["Files", takesStarterFiles(result.definition) ? "from the starter, if it has one" : result.definition.capabilities!.includes(ARTIFACTS_CAPABILITY) ? "send and open" : mayFetchArtifacts(result.definition.capabilities) ? "open only" : "none"],
         ["File", result.path],
       ] }] },
       { title: "Instructions", blocks: [{ kind: "lines", lines: result.definition.persona?.trim() ? result.definition.persona.split(/\r?\n/) : [{ text: "No instructions in this definition.", tone: "hint" }] }] },
