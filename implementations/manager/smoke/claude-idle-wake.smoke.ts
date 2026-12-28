@@ -54,7 +54,10 @@ async function until(probe: () => boolean | Promise<boolean>, ms: number): Promi
   return false;
 }
 
-function wakeControlStandIn(root: string, name: string, mode: "refused" | "lost"): { endpoint: ControlEndpoint; server: Server; dropReader(): void } {
+type WakeStandIn = { endpoint: ControlEndpoint; server: Server; dropReader(): void; beforeStatus?: () => void };
+
+/** `beforeStatus` runs inside the handler of every status request, before its reply is sealed, so a flag it sets is set before the caller can read that reply. */
+function wakeControlStandIn(root: string, name: string, mode: "refused" | "lost"): WakeStandIn {
   const endpoint = { path: join(root, `${name}.sock`), token: randomUUID().replaceAll("-", "").repeat(2), version: CONTROL_PROTOCOL_VERSION };
   let active = true;
   let reader = true;
@@ -66,12 +69,16 @@ function wakeControlStandIn(root: string, name: string, mode: "refused" | "lost"
       active = false;
       return void socket.destroy();
     }
-    if (frame.op === "wake-status") return void socket.end(seal(JSON.stringify({ ok: true, connectorVersion: "stand-in", channelActive: active,
-      commandReaderAttached: reader, commandReaderAwaiting: false })).line);
+    if (frame.op === "wake-status") {
+      standIn.beforeStatus?.();
+      return void socket.end(seal(JSON.stringify({ ok: true, connectorVersion: "stand-in", channelActive: active,
+        commandReaderAttached: reader, commandReaderAwaiting: false })).line);
+    }
     socket.end(seal(JSON.stringify({ ok: false })).line);
   }));
+  const standIn: WakeStandIn = { endpoint, server, dropReader: () => { reader = false; } };
   server.listen(endpoint.path);
-  return { endpoint, server, dropReader: () => { reader = false; } };
+  return standIn;
 }
 
 type WakeCheck = { recordIdleWake(managed: unknown, startup: "ready", launchedAt: number, readinessTimeoutMs: number, hooks: SpawnHooks): Promise<{ ok: boolean; error?: string } | undefined> };
@@ -94,19 +101,24 @@ async function olderRuleOnce(): Promise<SpawnOutcome | undefined> {
   return outcome;
 }
 
-/** The same check, stopped `afterMs` into it by a despawn of the seat or by the manager's own stop,
- *  with about ten seconds of its bound left. */
-async function stoppedWake(control: ControlEndpoint, by: "despawn" | "manager", once: boolean, afterMs: number): Promise<{ reply: unknown; tookMs: number; done: string[] }> {
+/** The same check, stopped by a despawn of the seat or by the manager's own stop, with about ten seconds of its bound left.
+ *  A number stops it that many ms into the check, for a reader that is awaited. `"reading"` stops it as the first status
+ *  request is answered, so the stop is in place before any read of the seat's state ends. */
+async function stoppedWake(standIn: WakeStandIn, by: "despawn" | "manager", once: boolean, stopAt: number | "reading"): Promise<{ reply: unknown; tookMs: number; done: string[] }> {
   const done: string[] = [];
   let leaseStopping = false;
-  const managed: { name: string; control: ControlEndpoint; once?: object; terminalizing?: boolean; startupDiagnostics?: unknown } = { name: "stand-in", control, ...(once ? { once: {} } : {}) };
+  const managed: { name: string; control: ControlEndpoint; once?: object; terminalizing?: boolean; startupDiagnostics?: unknown } = { name: "stand-in", control: standIn.endpoint, ...(once ? { once: {} } : {}) };
+  const stop = () => { if (by === "despawn") managed.terminalizing = true; else leaseStopping = true; };
   const seat = Object.assign(Object.create(SeatStart.prototype), { watchExit() {}, stopAndTrack() { done.push("stopped again"); },
     endOnceBeforeServe() { done.push("task ended"); }, deps: { leaseStopping: () => leaseStopping } }) as WakeCheck;
   const began = Date.now();
-  setTimeout(() => { if (by === "despawn") managed.terminalizing = true; else leaseStopping = true; }, afterMs);
-  const reply = await seat.recordIdleWake(managed, "ready", began - 25_000, 0, { onOutcome: (o) => { done.push(`outcome ${o.kind}`); }, onTerminalDeferred: () => { done.push("terminal left to the stop"); } });
-  if (managed.startupDiagnostics !== undefined) done.push("startup recorded");
-  return { reply, tookMs: Date.now() - began, done };
+  if (stopAt === "reading") standIn.beforeStatus = stop;
+  const timer = stopAt === "reading" ? undefined : setTimeout(stop, stopAt);
+  try {
+    const reply = await seat.recordIdleWake(managed, "ready", began - 25_000, 0, { onOutcome: (o) => { done.push(`outcome ${o.kind}`); }, onTerminalDeferred: () => { done.push("terminal left to the stop"); } });
+    if (managed.startupDiagnostics !== undefined) done.push("startup recorded");
+    return { reply, tookMs: Date.now() - began, done };
+  } finally { clearTimeout(timer); standIn.beforeStatus = undefined; }
 }
 
 try {
@@ -183,7 +195,7 @@ try {
           assert.equal(after.channelActive, false);
           assert.equal(after.commandReaderAttached, false, "an applied update remains proved after the reader leaves");
           for (const [by, isOnce] of [["despawn", true], ["despawn", false], ["manager", true], ["manager", false]] as const) {
-            const stop = await stoppedWake(standIn.endpoint, by, isOnce, 700);
+            const stop = await stoppedWake(standIn, by, isOnce, 700);
             assert.deepEqual([stop.reply, stop.done], [{ ok: false, error: "stand-in was stopped before its startup ended" }, ["terminal left to the stop"]],
               `a ${isOnce ? "once" : "standing"} seat stopped by a ${by} stop while its reader is awaited says so and nothing else`);
             assert.ok(stop.tookMs < 5_000, `the stop ends the wait: ${stop.tookMs} ms`);
@@ -197,7 +209,7 @@ try {
     await new Promise<void>((resolve) => attached.server.once("listening", resolve));
     try {
       for (const isOnce of [true, false]) {
-        const stop = await stoppedWake(attached.endpoint, "despawn", isOnce, 0);
+        const stop = await stoppedWake(attached, "despawn", isOnce, "reading");
         assert.deepEqual([stop.reply, stop.done], [{ ok: false, error: "stand-in was stopped before its startup ended" }, ["terminal left to the stop"]],
           `a ${isOnce ? "once" : "standing"} seat stopped while its attached reader is read is not a successful start`);
       }
