@@ -688,7 +688,7 @@ const proto = MeshAgent.prototype as unknown as {
   );
   check(
     "the cotal_spawn description delegates capabilities without a named list",
-    spawn.description.includes("It gets one of your capabilities only if its persona lists it in capabilities.") &&
+    spawn.description.includes("It gets one of your capabilities only if its persona lists it in capabilities, with one exception: when the persona names no capabilities, the helper gets your file permission") &&
       !spawn.description.includes("It can spawn agents or run workflows only if its persona lists spawn or run."),
     spawn.description,
   );
