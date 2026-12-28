@@ -1206,16 +1206,15 @@ Manager, and name it on `spawn.env` ([Launcher variables](config-reference.mdx#l
 seat's task tool calls, such as `TaskCreate` and `TaskUpdate`, then publish as tool calls, and an
 ACP client shows them as the thread's plan.
 
-If the event plane stops, the seat keeps running and its mesh connection, on every connector and
-on every space. The connector log records `AG-UI emitter stopped` with the reason and the delay
-before it re-establishes the plane: at once after a failure, then every second while the plane
-stays down, so the plane is back within a second of the fault clearing. A halt is a refusal that a
-retry cannot clear by itself, such as a channel tip another writer moved. After a halt the wait
-starts at one second and doubles while the cause is unchanged, up to five minutes. The halt backoff
-resets when the cause changes, the emitter recovers, or a failure is not a halt. A moving subject
-tip does not change the cause of a refusal to publish the same frame. At the ceiling the emitter
-retries at most once every five minutes, and restarting the connector retries at once. The log
-records the full cause once, then summarizes unchanged retries at most once a minute.
+If the event plane stops, the seat keeps running and keeps its mesh connection. The connector log
+records `AG-UI emitter stopped` with the reason and retry delay. A transient failure gets one
+immediate retry and then one retry per second. A halt, such as a channel tip another writer moved,
+starts at one second and doubles up to five minutes while the cause stays the same. A refusal of
+the same record backs off the same way. The delay resets when the cause changes, the refused record
+is at a different position, or publication recovers. A moving channel tip does not change the
+cause of a refusal to publish the same frame. The log gives the full cause once, then summarizes
+unchanged refusals at most once a minute. [`cotal_connection_status`](mcp-tools.mdx#cotal_connection_status) reports the
+outage in `eventChannelIssue` until publication recovers, even when the mesh is `ready`.
 Re-establishing the plane reopens the write-ahead log, settles any frame it left pending, builds
 the mapper from the run the log has open, and reads on from the stored cursor. Restarting the
 connector uses the same recovery. A pending frame that the broker stored before its acknowledgement
