@@ -38,13 +38,14 @@ const REASON_CODES = new Map<unknown, PresenceConditionCode>([
 /** The model request that failed last. Unset once the model answers one, or a turn starts. */
 let failedRequest: PresenceCondition | undefined;
 
-function requestFailure(ev: HookEvent): PresenceCondition {
+/** Why Hermes says a model request failed. */
+export function requestFailure(ev: Record<string, unknown>, since: number): PresenceCondition {
   const reason = typeof ev.reason === "string" && /^[a-z_]{1,64}$/.test(ev.reason) ? ev.reason : undefined;
   return {
     code: REASON_CODES.get(reason) ?? "failed",
     ...(reason && { source: reason }),
     ...(Number.isInteger(ev.status) && { message: `HTTP ${ev.status}` }),
-    since: failedRequest?.since ?? Date.now(),
+    since,
   };
 }
 
@@ -101,7 +102,7 @@ export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent): Promise
         await agent.setStatus("working", pendingTool);
         return {};
       case "api_request_error": // a model request failed; Hermes may send it again by itself
-        failedRequest = requestFailure(ev);
+        failedRequest = requestFailure(ev, failedRequest?.since ?? Date.now());
         await agent.setCondition(ev.retry === true ? { ...failedRequest, code: "retrying" } : failedRequest);
         return {};
       case "api_request_answered": // the first answer after a failed request

@@ -3,15 +3,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 import { accessSync, constants, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { z } from "zod";
-import { createCodexPersonalHost, inProcessGatewayTools, type CommandDispatcher } from "@cotal-ai/connector-core";
+import { createCodexPersonalHost, inProcessGatewayTools, showConnectedTurns, type CommandDispatcher } from "@cotal-ai/connector-core";
 import { hermesNative } from "./native.js";
 import { startHermesEvents } from "./events.js";
+import { requestFailure } from "./hermes-hooks.js";
 import type { BridgeRequest } from "./bridge.js";
 
 const configuration = z.object({ home: z.string().refine(isAbsolute), journalDir: z.string().refine(isAbsolute), argv: z.array(z.string().min(1)).min(2), release: z.string().min(1) });
 const sessionId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const call = z.object({ session: sessionId, tool: z.string(), args: z.unknown() });
 const answer = z.object({ reply: z.string(), data: z.record(z.string(), z.unknown()).optional() });
+const turnEdge = z.object({ turn: sessionId, at: z.number(), ended: z.boolean(), reason: z.string().optional(), status: z.number().nullish() });
 type Row = Record<string, unknown>;
 type ReadNative = (session: string, request: Row) => Promise<Row>;
 
@@ -30,7 +32,7 @@ export async function serveConnected(input: unknown): Promise<void> {
     });
     send({ read: id, session, request });
   });
-  const { host, current, close } = connectedHermesHost(config, readNative);
+  const { host, current, showTurn, close } = connectedHermesHost(config, readNative);
   const tools = inProcessGatewayTools(host, "hermes-local", { space: true, selection: true, approvalResume: true });
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   async function toolCall(request: z.infer<typeof call>) {
@@ -46,7 +48,9 @@ export async function serveConnected(input: unknown): Promise<void> {
         if (Buffer.byteLength(line) > 256 * 1024) throw new Error("Hermes tool request is too large");
         const frame: unknown = JSON.parse(line);
         const reply = answer.safeParse(frame);
-        if (reply.success) {
+        const edge = turnEdge.safeParse(frame);
+        if (edge.success) showTurn(edge.data);
+        else if (reply.success) {
           const settle = pending.get(reply.data.reply);
           pending.delete(reply.data.reply);
           settle?.(reply.data.data);
@@ -68,6 +72,7 @@ export function connectedHermesHost(config: z.infer<typeof configuration>, readN
   accessSync(config.journalDir, constants.W_OK | constants.X_OK);
   const revoked = new Set<string>();
   const pinned = new Map<string, unknown>();
+  const turns = new Map<string, ReturnType<typeof showConnectedTurns>>();
   async function current(id: string) {
     if (revoked.has(id)) throw new Error("This Hermes connection lost its native session. Disconnect and reconnect the chat.");
     try {
@@ -118,12 +123,17 @@ export function connectedHermesHost(config: z.infer<typeof configuration>, readN
       const events = startHermesEvents(agent, agentConfig, journal, env, agentConfig.eventPayloadsWithheld === true);
       const wake = setInterval(() => events.holder.flush(journal), 250);
       wake.unref();
+      turns.set(thread, showConnectedTurns(agent));
       return { async stop() {
         clearInterval(wake);
+        turns.delete(thread);
         rmSync(marker, { force: true });
         try { await events.close(); } finally { rmSync(journal, { force: true }); }
       } };
     },
   });
-  return { host, current, close: () => host.closeAll() };
+  /** A turn the plugin saw start or end in a chat. One of a chat that is not connected changes nothing. */
+  const showTurn = ({ turn, at, ended, reason, status }: z.infer<typeof turnEdge>) =>
+    turns.get(turn)?.({ at, ended, ...(reason !== undefined && { failure: requestFailure({ reason, status }, at) }) });
+  return { host, current, showTurn, close: () => host.closeAll() };
 }
