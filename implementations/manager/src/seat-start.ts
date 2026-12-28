@@ -1,13 +1,14 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { CLAUDE_FIRST_RUN_NOTICE, agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, mayFetchArtifacts, takesStarterFiles, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import type { LaunchCaller } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
+import { otherPerson } from "./other-person.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
 import { removeSeatStore } from "@cotal-ai/core/seat-store";
 import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
@@ -51,9 +52,10 @@ async function startupFailureDetail(a: ManagedAgent, outcome: "failed" | "exited
 }
 
 function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
-  if (launchOpts.resumeSource?.snapshot !== undefined) {
+  if (launchOpts.resumeSource?.snapshot !== undefined || launchOpts.resumeSource?.snapshotFile !== undefined) {
     // The connector has staged its one-shot launch artifact. Recovery reopens the new native
     // session using the destination checkpoint; it must never replay or retain the source.
+    launchOpts.resumeSource.snapshotFile?.close();
     delete launchOpts.resumeSource;
     delete launchOpts.resumeFromHandle;
     delete launchOpts.resume;
@@ -62,7 +64,7 @@ function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOp
   }
 }
 
-type PersonaGrant = Pick<AgentDef, "subscribe" | "allowSubscribe" | "allowPublish" | "capabilities" | "endpoints">;
+type PersonaGrant = Pick<AgentDef, "subscribe" | "allowSubscribe" | "allowPublish" | "endpoints">;
 
 function makeCatalogCopy(def: AgentDef | undefined, fields: AgentDef, grant: PersonaGrant): AgentDef {
   return {
@@ -76,7 +78,7 @@ function makeCatalogCopy(def: AgentDef | undefined, fields: AgentDef, grant: Per
     subscribe: [...(grant.subscribe ?? [])],
     allowSubscribe: [...(grant.allowSubscribe ?? [])],
     allowPublish: [...(grant.allowPublish ?? [])],
-    capabilities: grant.capabilities?.length ? [...grant.capabilities] : undefined,
+    capabilities: def?.capabilities && [...def.capabilities],
     endpoints: copyPersonaEndpoints(grant.endpoints?.length ? grant.endpoints : undefined),
   };
 }
@@ -111,6 +113,8 @@ export interface SeatStartLaunch {
   staticSpawnBound: (...args: Parameters<SeatLaunch["staticSpawnBound"]>) => ReturnType<SeatLaunch["staticSpawnBound"]>;
   spawnBoundRefusal: (...args: Parameters<SeatLaunch["spawnBoundRefusal"]>) => ReturnType<SeatLaunch["spawnBoundRefusal"]>;
   managedStaticInstanceReads: (...args: Parameters<SeatLaunch["managedStaticInstanceReads"]>) => ReturnType<SeatLaunch["managedStaticInstanceReads"]>;
+  defaultCapabilities: (...args: Parameters<SeatLaunch["defaultCapabilities"]>) => ReturnType<SeatLaunch["defaultCapabilities"]>;
+  runFileCapability: (...args: Parameters<SeatLaunch["runFileCapability"]>) => ReturnType<SeatLaunch["runFileCapability"]>;
 }
 
 /** The agent-start path: admission, grant, launch, readiness and the rollback of a failed start. */
@@ -368,8 +372,9 @@ export class SeatStart {
         { ...launch, ...(start.carried && { carried: { transcript: start.carried.path, cwd: launch.cwd } }) }, { caller: start.caller, preflight: true });
     }
     if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
-      await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
+      await buildManagedLaunch(connector, { ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
         prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
+      this.seatCustody.assertPlacementAllowed();
     }
     return reopenSession;
   }
@@ -509,6 +514,7 @@ export class SeatStart {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", error, undefined, "not-executed");
       return { ok: false, error };
     }
+    using _liveFork = { [Symbol.dispose]: () => hostFields.resumeSource?.snapshotFile?.close() };
     const delegatedRefused = runtime.spawnDelegated ? this.delegatedRefusal(runtime, opts, hostFields) : undefined;
     if (delegatedRefused) return { ok: false, error: delegatedRefused };
 
@@ -556,8 +562,8 @@ export class SeatStart {
     if (opts.resolved) {
       // A manifest launch is the access + identity authority: imperative overrides arriving
       // alongside `resolved` are a caller contract error, not something to merge (no fallbacks).
-      if (opts.subscribe || opts.allowSubscribe || opts.allowPublish || opts.join || opts.callerAcl || opts.prompt || opts.shareTools || opts.identity)
-        return { ok: false, error: "a manifest launch (resolved) rejects imperative overrides (identity/subscribe/allow*/join/callerAcl/prompt/shareTools)" };
+      if (opts.subscribe || opts.allowSubscribe || opts.allowPublish || opts.join || opts.callerAcl || opts.callerCapabilities || opts.files !== undefined || opts.prompt || opts.shareTools || opts.identity)
+        return { ok: false, error: "a manifest launch (resolved) rejects imperative overrides (identity/subscribe/allow*/join/callerAcl/callerCapabilities/files/prompt/shareTools)" };
       const r = opts.resolved;
       skillChoice = personaSkillChoice(r);
       identityName = r.name;
@@ -622,6 +628,11 @@ export class SeatStart {
     } catch (e) {
       return { ok: false, error: opts.resolved ? `launch agent: ${rejectionText(e)}` : `persona ${where}: ${rejectionText(e)}` };
     }
+    try {
+      capabilities = await this.withFilePermission(capabilities, def, opts, run, opts.callerCapabilities, bound, spawner, channelMode, authenticatedCaller);
+    } catch (e) {
+      return { ok: false, code: "unavailable", outcome: "not-executed", error: `spawn: the spawner's grant could not be read: ${rejectionText(e)}` };
+    }
     // Default events on where the connector supports them, unless the launch explicitly opts out.
     if (!mayDelegateEvents && (this.config.eventsRequired || opts.events === true))
       return { ok: false, error: "channelAccess: starter cannot arm events because the starter cannot post its own events.", code: "permission-denied", outcome: "not-executed" };
@@ -652,13 +663,14 @@ export class SeatStart {
     const savedBy = authenticatedCaller === undefined ? undefined : this.runHosting?.admittedCaller(authenticatedCaller);
     // What a saved copy keeps: the grant just checked, without the helper's own event row, which each
     // later spawn derives for its own helper. The file names every channel field, so no later caller's
-    // default fills one, and each later spawn of it is still bounded against that caller.
+    // default fills one, and each later spawn of it is still bounded against that caller. Its capabilities are the
+    // persona's own words, so a later spawn takes the default from its own spawner.
     const catalogCopy: AgentDef | undefined = inline?.save
       ? makeCatalogCopy(def, {
           name: ref,
           owner: savedBy !== undefined ? this.parts.personaCatalog.personaOwner(principalKey(savedBy.owner, savedBy.actor).key) : spawner === undefined ? undefined : this.parts.personaCatalog.personaOwner(spawner),
           role, model, variant,
-        }, { subscribe: ownSubscribe, allowSubscribe, allowPublish, capabilities, endpoints: personaEndpoints })
+        }, { subscribe: ownSubscribe, allowSubscribe, allowPublish, endpoints: personaEndpoints })
       : undefined;
     // Checked after every path has resolved its selectors: a direct `startAgent` call skips the
     // `start` op's checks, and no connector may receive a blank one (#2862).
@@ -1051,6 +1063,7 @@ export class SeatStart {
         // between activation and provisioning still drives the exact-op static terminal (the
         // finally's deprovision tolerates absent files; the broker teardown is idempotent).
         provisioned = { id: identity.id, name, lifecycleUid, ...(custody ? { runtime: custody } : {}) };
+        hooks?.onRegistered?.();
         // Pre-create the agent's bind-only chat (+ DM + role TASK) durables and mint its scoped creds
         // — the shared onboarding step (provisionAgent). It runs on a short-lived PROVISIONER connection
         // (NOT the supervisor's long-lived endpoint), so the DM/DLV consumer-create surface exists only
@@ -1181,8 +1194,10 @@ export class SeatStart {
           throw new Error(`lifecycle ${lifecycleUid} was already handed to runtime "${runtime.kind}"; a lifecycle is handed off at most once`);
         this.delegatedLaunched.add(lifecycleUid);
         const holder = await retainConnectorSeat(this.managerInstanceId, name);
+        // The child offers its tools from the text it gets, so the text carries the list that was granted.
+        const personaText = readFileSync(configPath, "utf8");
         handle = await runtime.spawnDelegated(
-          { agent, persona: readFileSync(configPath, "utf8"), managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
+          { agent, persona: capabilities ? withCapabilities(personaText, configPath, capabilities) : personaText, managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
           handoff,
         );
         watchConnectorHolder(handle, holder);
@@ -1193,17 +1208,23 @@ export class SeatStart {
           launchOpts.carried = { home: seatHome, transcript: carried.path, cwd };
         }
         // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
-        const consent = decideLaunchConsent(launchOpts);
+        const consent = decideLaunchConsent(launchOpts, otherPerson(this.config.remoteAuthority));
         launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
+        if (connector.chooseClaudeSeatMode && runtime.kind === "pty" && !reopenSession && !opts.resume && !carried) {
+          launchOpts.claudeSeatMode = connector.chooseClaudeSeatMode({ ...launchOpts, claudeSeatMode: "choose-first-run" });
+        }
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         buildingLaunch = true;
-        spec = await connector.buildLaunch(launchOpts);
+        spec = await buildManagedLaunch(connector, launchOpts);
         buildingLaunch = false;
-        clearStagedForkSource(launchOpts, hostFields, opts);
+        this.finishBuiltLaunch(name, spec, launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
       }
       const controlPath = this.retainControlRecord(name, lifecycleUid, spec?.control, provisioned);
+      // Keep only this known non-secret selector. Other imperative options remain opaque.
+      const structuredClaude = connector.name === "claude" && opts.launchOptions?.["seat-mode"] === "structured";
+      const unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
       const starting: Omit<ManagedAgent, "handle"> = {
         name,
         role,
@@ -1259,10 +1280,8 @@ export class SeatStart {
           forkSource: opts.resume === undefined ? undefined : spec?.resumeRecordSource ?? opts.resume,
           ...(opts.resume !== undefined && spec?.resumeRecordPath ? { resumeRecordPath: spec.resumeRecordPath } : {}),
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
-          unresolvedLaunchOptionKeys:
-            opts.launchOptions && Object.keys(opts.launchOptions).length
-              ? Object.keys(opts.launchOptions).sort()
-              : undefined,
+          ...(spec?.claudeSeatMode === "first-run-structured" ? { seatMode: "first-run-structured" as const } : structuredClaude ? { seatMode: "structured" as const } : {}),
+          unresolvedLaunchOptionKeys: unresolvedLaunchOptionKeys.length ? unresolvedLaunchOptionKeys : undefined,
         },
         // A delegated agent is never restarted (SPEC 13.16), and a once seat never runs its task
         // twice, so neither slot arms recovery.
@@ -1386,7 +1405,7 @@ export class SeatStart {
       // "no role", so dropping the key preserves the reply (surfaced by readiness:live).
       // A host that granted other channels than this spawn asked for: the receipt carries both.
       const acl = enrolled ? enrolledAcl(requestedEnrollmentChannels ?? { allowSubscribe, allowPublish }, enrolled.material) : undefined;
-      const okData = { name, agent, id: managed.id, mode: managed.handle.kind, streamsTerminal: managed.handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
+      const okData = { ...(managed.launch.seatMode === "first-run-structured" ? { terminalNotice: CLAUDE_FIRST_RUN_NOTICE } : {}), name, agent, id: managed.id, mode: managed.handle.kind, streamsTerminal: managed.handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
       // The task is served once the succeeded terminal is written, so a served task always has it
       // and a successor reads it as the readiness verdict. Every failure arm above ran before it. A
       // terminal this call did not commit never served the task: the seat is stopped, which cancels it.
@@ -1437,6 +1456,11 @@ export class SeatStart {
     }
   }
 
+  private finishBuiltLaunch(name: string, spec: LaunchSpec, launch: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
+    this.seatCustody.assertPlacementAllowed({ name, spec });
+    clearStagedForkSource(launch, hostFields, opts);
+  }
+
   private retainControlRecord(name: string, lifecycleUid: string, control: LaunchSpec["control"], provisioned?: TeardownTarget): string | undefined {
     if (!control) return undefined;
     const controlPath = writeRetainedControlRecord(this.config.workspaceRoot, {
@@ -1444,6 +1468,23 @@ export class SeatStart {
     });
     if (provisioned) provisioned.secretPaths = { ...provisioned.secretPaths, control: controlPath };
     return controlPath;
+  }
+
+  /** The capabilities of a new agent once the file permission is settled. A persona that names none, or asks with
+   *  `fileAccess: starter`, gets its starter's file permission. A list it does name, `[]` included, otherwise stands as it is.
+   *  A manifest is its own authority, and the starter of a workflow's helper is the run's. `files: false` takes the permission away. */
+  private async withFilePermission(
+    capabilities: string[] | undefined, def: AgentDef | undefined, opts: StartAgentOpts,
+    run: Extract<Awaited<ReturnType<SeatStartLaunch["spawnRun"]>>, { admission: unknown }> | undefined,
+    ...starter: Parameters<SeatStartLaunch["defaultCapabilities"]>
+  ): Promise<string[] | undefined> {
+    // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
+    if (opts.files === false) return (capabilities ?? []).filter((c) => !mayFetchArtifacts([c]));
+    if (def === undefined || opts.resolved || !takesStarterFiles(def)) return capabilities;
+    const [asked, bound, , channelMode] = starter;
+    const files = run === undefined ? await this.launch.defaultCapabilities(...starter)
+      : [await this.launch.runFileCapability(run.admission, bound, channelMode, asked)].filter((token) => token !== undefined);
+    return files?.length ? [...new Set([...(capabilities ?? []), ...files])] : capabilities;
   }
 
   private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {

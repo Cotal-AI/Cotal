@@ -66,6 +66,7 @@ import {
 } from "./chat-parent-pin.js";
 import { credRowKey, parseLedgerRow, stageIntentKey, type CredentialLedgerRow } from "./credential-ledger.js";
 import { findActorUnified, findInteractiveActor } from "./ledger.js";
+import { eventReadAcl } from "./managed-event-reads.js";
 import {
   createGateFrozen,
   observeGate,
@@ -1079,6 +1080,9 @@ export function chatAwareAclResolver(dir: string, base: AclResolver): AclResolve
       throw new Error(`callout permissions: chat session "${t.owner}.${t.act.actor}" is not active`);
     if (t.act.lifecycleUid !== rec.row.lifecycleUid)
       throw new Error("callout permissions: the bearer's lifecycle is not the chat session's");
-    return projectChatAcl(rec.row);
+    const parent = `${t.owner}.${CHAT_PARENT_ACTOR}`;
+    const reads = eventReadAcl((owner, actor) => owner === t.owner && actor === CHAT_PARENT_ACTOR
+      ? findInteractiveActor(dir, owner, actor) : findActorUnified(dir, owner, actor), { ...rec.row, parent, allowSubscribe: [...rec.row.allowSubscribe] });
+    return { ...projectChatAcl(rec.row), ...reads };
   };
 }

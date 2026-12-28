@@ -10,6 +10,7 @@ import type {
   CardMetaChanges,
   ChannelConfig,
   ChannelMode,
+  ControlReply,
   CotalMessage,
   Delivery,
   DeliveryClass,
@@ -33,6 +34,12 @@ import type {
   SubmitAndFollowGoalOptions,
 } from "@cotal-ai/core";
 import type { EmitterEndpoint } from "./emitter-endpoint.js";
+
+/** What a manager command answered. `unsentArg` names an argument that this process refused itself, with nothing
+ *  sent, because the manager's contract does not declare it. A refusal the manager returned never sets it.
+ *  `fileNotice` says, on a spawn that started or may still be starting, that the spawner's file permission was not
+ *  handed on in full. */
+export type ManagerReply = ControlReply & { instanceId?: string; outcome?: "executed" | "not-executed" | "unknown"; unsentArg?: string; fileNotice?: string };
 
 /** One delivered copy as the logic sees it. Its identity is the reference itself; settling it goes
  *  through {@link LogicPort.receipt} or {@link LogicPort.take}. */

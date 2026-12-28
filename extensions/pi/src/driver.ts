@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { boundedValue, oneLine, type PresenceCondition } from "@cotal-ai/core";
+import { boundedValue, oneLine, reportedCondition, type PresenceCondition } from "@cotal-ai/core";
 import type { InboxItem, MeshAgent } from "@cotal-ai/connector-core";
 import { fmtChannel, fmtFrom, formatInjection } from "@cotal-ai/connector-core";
 import { InboxTurn } from "./inbox-turn.js";
@@ -12,9 +12,14 @@ const DEFAULT_START_TIMEOUT_MS = 5_000;
 // only exit was a turn nothing in the process could start).
 const CONTINUATION_ATTEMPT_LIMIT = 2;
 const CONTINUATION_BACKOFF_MS = 50;
-// The most characters of Pi's error a held reason repeats, so a provider's long error body does not
-// fill the presence line.
+// The most characters of Pi's error a terminal notice repeats, so a provider's long error body does
+// not fill the screen.
 const ERROR_EXCERPT_LIMIT = 300;
+/** Pi's own error text on one bounded line, for the person at its terminal. */
+function errorExcerpt(text: unknown): string {
+  const line = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+  return line ? oneLine(boundedValue(line, ERROR_EXCERPT_LIMIT)) : "";
+}
 // How often a due command checks again whether Pi settled after its last turn.
 const SETTLE_POLL_MS = 10;
 
@@ -349,15 +354,12 @@ export class PiDriver {
         lastAssistant?.stopReason === "toolUse" ||
         (lastAssistant?.stopReason === "length" && (lastAssistant.usage?.output ?? 0) > 0));
 
-    // Pi's own error names the cause, such as a missing model provider. It is relayed as the
-    // presence condition, the field observers read for a failed turn, and also carried in the held
-    // reason below. `failed` is the only code pi's signal supports: its stop reason says the turn
-    // failed, and its error is free text this connector does not classify.
-    const error =
-      typeof lastAssistant?.errorMessage === "string" ? lastAssistant.errorMessage.replace(/\s+/g, " ").trim() : "";
-    const excerpt = error ? oneLine(boundedValue(error, ERROR_EXCERPT_LIMIT)) : "";
+    // Pi's own error names the cause, such as a missing model provider. The person at this terminal
+    // reads it with the held reason below. Presence is the whole space's and says only that the turn
+    // failed: `failed` is the only code pi's stop reason supports.
+    const excerpt = errorExcerpt(lastAssistant?.errorMessage);
     if (!aborted && lastAssistant?.stopReason === "error") {
-      this.enqueueCondition({ code: "failed", source: "error", ...(excerpt ? { message: excerpt } : {}), since: Date.now() });
+      this.enqueueCondition(reportedCondition("failed", { source: "error" }));
     }
 
     if (!terminal) {
@@ -377,17 +379,17 @@ export class PiDriver {
         this.hold("Pi turn was aborted; Cotal delivery is retained until a proven clean continuation completes");
         return;
       }
-      const reasonLabel =
-        `Pi turn ended with ${lastAssistant?.stopReason ?? "an unknown stop reason"}` + (excerpt ? ` (${excerpt})` : "");
+      const reasonLabel = `Pi turn ended with ${lastAssistant?.stopReason ?? "an unknown stop reason"}`;
       if (this.continuationAttempts < CONTINUATION_ATTEMPT_LIMIT) {
         this.continuationAttempts++;
-        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`);
+        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`, excerpt);
         this.scheduleContinuation();
         return;
       }
       this.hold(
         `${reasonLabel} after ${CONTINUATION_ATTEMPT_LIMIT} automatic continuation attempts; Cotal delivery ` +
           "needs intervention: start a new turn in this session, or replace the seat.",
+        excerpt,
       );
       return;
     }
@@ -599,7 +601,7 @@ export class PiDriver {
         batch.watchdog.unref?.();
       }
     } catch (error) {
-      this.hold(`Pi rejected Cotal dispatch: ${error instanceof Error ? error.message : String(error)}`);
+      this.hold("Pi rejected Cotal dispatch", errorExcerpt(error instanceof Error ? error.message : String(error)));
     }
   }
 
@@ -659,7 +661,8 @@ export class PiDriver {
     this.dispatch(batch);
   }
 
-  private hold(reason: string): void {
+  /** `piError` is for the person at this terminal alone: `reason` goes to the whole space. */
+  private hold(reason: string, piError = ""): void {
     if (this._state === "shuttingDown") return;
     this._state = "held";
     this.heldReason = reason;
@@ -668,7 +671,7 @@ export class PiDriver {
     // never dispatched again.
     for (const batch of this.batches) if (!batch.confirmed && batch.turnIds) this.mesh.releaseTurns(batch.turnIds);
     this.enqueuePresence("waiting", reason);
-    if (this.context?.hasUI) this.context.ui.notify(`Cotal delivery held: ${reason}`, "warning");
+    if (this.context?.hasUI) this.context.ui.notify(`Cotal delivery held: ${piError ? `${reason.replace(/\.$/, "")}. Pi's error: ${piError}` : reason}`, "warning");
     // A command queued behind the turn that ended here, such as one its owner interrupted, starts now.
     if (this.mesh.queuedCommands > 0) queueMicrotask(() => this.pump());
   }

@@ -136,6 +136,7 @@ const agent = z.strictObject({
     // continuation has none, and because an inventory written before this field existed must still
     // resume rather than be refused by a stricter reader.
     sessionStatePath: path.optional(),
+    seatMode: z.enum(["structured", "first-run-structured"]).optional(),
     unresolvedLaunchOptionKeys: z.array(label).max(64).optional(),
   }),
   dependencies: z.array(path).max(16),

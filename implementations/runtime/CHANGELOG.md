@@ -1,5 +1,99 @@
 # @cotal-ai/runtime
 
+## 0.245.0
+
+### Minor Changes
+
+- 17fedaa: A helper that a workflow starts normally gets the file permission of the run's starter when its persona names no `capabilities`. Before, it got none. Write `capabilities: []` in the persona to start it without. If the starter loses the permission during the run, the next helper normally starts with what is left, and the run goes on.
+
+### Patch Changes
+
+- Updated dependencies [5863da6]
+- Updated dependencies [74f55da]
+- Updated dependencies [96789c5]
+- Updated dependencies [c392055]
+- Updated dependencies [a3a386a]
+- Updated dependencies [17fedaa]
+- Updated dependencies [9b32152]
+- Updated dependencies [1f36ccc]
+- Updated dependencies [9d07781]
+- Updated dependencies [1299f7e]
+- Updated dependencies [f93b202]
+- Updated dependencies [3d68c98]
+- Updated dependencies [9d07781]
+- Updated dependencies [9d07781]
+  - @cotal-ai/core@0.245.0
+  - @cotal-ai/workspace@0.245.0
+  - @cotal-ai/lang@0.245.0
+
+## 0.244.0
+
+### Patch Changes
+
+- Updated dependencies [a497b36]
+- Updated dependencies [7e9e256]
+  - @cotal-ai/core@0.244.0
+  - @cotal-ai/workspace@0.244.0
+  - @cotal-ai/lang@0.244.0
+
+## 0.243.1
+
+### Patch Changes
+
+- Updated dependencies [f317653]
+  - @cotal-ai/core@0.243.1
+  - @cotal-ai/workspace@0.243.1
+  - @cotal-ai/lang@0.243.1
+
+## 0.243.0
+
+### Patch Changes
+
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+- Updated dependencies [e255f4c]
+  - @cotal-ai/core@0.243.0
+  - @cotal-ai/workspace@0.243.0
+  - @cotal-ai/lang@0.243.0
+
+## 0.242.0
+
+### Patch Changes
+
+- 95582e0: A step of a hosted workflow run outlasts a broker that goes away under it. A `turn`, an `ask`, a `spawn`, a `wait` or a `sleep` whose request or read was under way when the broker stopped failed the whole run with "server shutdown", "timeout" or L4026. The request now waits until the broker answers and is made again, and the step goes on where it was. A turn or a spawn without an answer is submitted again under the same goal id with the same content, so the agent gets it once. A deadline that passes in that time still ends its step.
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+- Updated dependencies [a10c1f3]
+- Updated dependencies [1e5db50]
+- Updated dependencies [d9c6652]
+  - @cotal-ai/core@0.242.0
+  - @cotal-ai/workspace@0.242.0
+  - @cotal-ai/lang@0.242.0
+
+## 0.241.0
+
+### Patch Changes
+
+- f6f99e0: A hosted workflow run goes on after the broker refused its sign-in twice in a row, as can happen while a broker comes back up. The run's own connections were given up for good then, so the run stayed `running` and did nothing more until its Manager was started again. A `spawn`, a `turn` or the notice of a question that starts before the Manager serves again now waits up to a minute for it, where it failed the run at once.
+- Updated dependencies [8104774]
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [23d118a]
+- Updated dependencies [21eff9d]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [b02cfd2]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+- Updated dependencies [e8f7224]
+- Updated dependencies [fbff164]
+- Updated dependencies [142ef0e]
+- Updated dependencies [e5103d0]
+  - @cotal-ai/lang@0.241.0
+  - @cotal-ai/core@0.241.0
+  - @cotal-ai/workspace@0.241.0
+
 ## 0.240.0
 
 ### Patch Changes

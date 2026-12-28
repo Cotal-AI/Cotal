@@ -33,7 +33,7 @@ import {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
   mintLifecycleUid, standaloneConnectOpts, DEV_OWNER, EpEnvelopeError, loadAgentFile,
   MANAGER_VITALS_SCOPE,
-  resolveService, invokeCommand, registry, parseGoalResultFact, goalResultSubject, epfStreamName,
+  resolveService, invokeCommand, registry, parseGoalResultFact, goalResultSubject, epGoalProgressGrantRow, epfStreamName,
   parseEpSubject, deriveReplySubject, epCallerReplyFilter, epReplySubject, epRequestSubject, parseEndpointReply,
   type Connector, type EpCaller, type EpAttributedReply, type LaunchOpts, type LaunchSpec, type ResolvedService,
 } from "@cotal-ai/core";
@@ -177,7 +177,7 @@ try {
   connections.push(adminNc);
   const catalogService = await resolveService(adminNc, space, MANAGER_ENDPOINT, admin, { commands: ["define-persona", "show-persona", "list-personas"], deadlineMs: 10_000 });
   await checkPersonaTags(adminNc, catalogService);
-  check("revision 70 keeps the saved-session read and the existing commands", shipped.revision === 70 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
+  check("revision 73 keeps the saved-session read and the existing commands", shipped.revision === 73 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
   const spawnInput = service.commands.get("spawn")!.contract.input;
   check("resolved spawn contract accepts both payload policies and omission", [undefined, true, false].every((eventPayloads) => spawnInput.validate({ name: "payload-probe", ...(eventPayloads === undefined ? {} : { eventPayloads }) })));
   check("resolved spawn contract refuses a nonboolean payload policy", !spawnInput.validate({ name: "payload-probe", eventPayloads: "false" }));
@@ -185,7 +185,7 @@ try {
     spawnInput.validate({ name: "fields-probe", askPermissions: true, reasoningEvents: false }) === true &&
     !spawnInput.validate({ name: "fields-probe", askPermissions: "true" }) && !spawnInput.validate({ name: "fields-probe", reasoningEvents: 1 }));
   check("the resolved surface matches the shipped cluster document", service.commands.size === shipped.commandCount && shipped.names.every((n) => service.commands.has(n)) && service.commands.has("status") && service.commands.has("spawn") && service.commands.has("despawn"), [...service.commands.keys()].sort());
-  check("revision 70 retains both lifecycle commands", shipped.commandCount === 55 && ["sleep", "wake"].every((name) => {
+  check("revision 73 retains both lifecycle commands", shipped.commandCount === 55 && ["sleep", "wake"].every((name) => {
     const command = service.commands.get(name);
     return command?.capability === "manager.lifecycle" && command.targeted && command.modes.join(",") === "owner,any";
   }));
@@ -249,13 +249,14 @@ try {
   const rVitals = await invokeCommand(vitalsNc, space, vitalsService, "vitals", undefined, { currentEpoch });
   const vitals = rVitals.reply.data as {
     sampledAt: string;
-    cpu: { logicalCount: number; load1: number; load5: number; load15: number };
+    cpu: { logicalCount: number; load1: number; load5: number; load15: number; utilisationPercent: number; intervalMs: number };
     memory: { totalBytes: number; availableBytes: number };
     filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>;
   };
   check("invoke vitals returns a complete live host sample over the public Manager endpoint",
     rVitals.reply.ok === true && Number.isFinite(Date.parse(vitals.sampledAt))
     && vitals.cpu.logicalCount > 0 && [vitals.cpu.load1, vitals.cpu.load5, vitals.cpu.load15].every(Number.isFinite)
+    && vitals.cpu.utilisationPercent >= 0 && vitals.cpu.utilisationPercent <= 100 && vitals.cpu.intervalMs > 0
     && vitals.memory.totalBytes > 0 && vitals.memory.availableBytes >= 0 && vitals.memory.availableBytes <= vitals.memory.totalBytes
     && vitals.filesystems.length > 0 && vitals.filesystems.every((row) => row.mount.startsWith("/") && row.totalBytes > 0 && row.freeBytes >= 0 && row.freeBytes <= row.totalBytes), vitals);
 
@@ -282,6 +283,8 @@ try {
   catch (e) { badCode = e instanceof EpEnvelopeError ? e.code : (e as Error).message; }
   check("a bad spawn field is bad-request at the FETCHED-then-recompiled input contract (not a hand-written schema)", badCode === "bad-request", badCode);
   // P2 item 2: spawn is an ACTION - invoke returns the acceptance floor (before the agent is live).
+  const steps: { goalId?: string; phase?: string }[] = [];
+  nc.subscribe(epGoalProgressGrantRow(space, MANAGER_ENDPOINT, caller), { callback: (err, m) => { if (!err) steps.push(m.json()); } });
   const rSpawn = await invokeCommand(nc, space, service, "spawn", { name: "w1", agent: "e2e-stub", cwd: repoRoot, events: false }, { currentEpoch, deadlineMs: 30_000 });
   const acc = (rSpawn.reply.data ?? {}) as { name?: string; goalId?: string; fingerprint?: string; readinessDeadlineMs?: number };
   check("invoke spawn accepts the goal with the exact connector readiness budget a follower must outlive",
@@ -314,6 +317,11 @@ try {
   check("goal-result reads the real manager's committed terminal for its authenticated caller", terminal !== undefined, terminal);
   const fact = terminal === undefined ? undefined : parseGoalResultFact(terminal, goalResultSubject(space, ref), ref);
   check("the mediated terminal matches the accepted goal and fingerprint", fact?.state === "succeeded" && fact.fingerprint === acc.fingerprint && (fact.data as { name?: string })?.name === "w1", fact);
+
+  // A caller waits from the last of these, so the setup before the launch must not be one silent stretch. The terminal
+  // event follows the recorded result, so it may still be on its way here.
+  const phases = steps.filter((step) => step.goalId === goalId && step.phase !== "terminal").map((step) => step.phase);
+  check("the start reports each of its steps, the agent's registration among them", phases.join() === "handoff,registered,launched,presence", phases);
 
   const otherCallers = [
     { label: "actor", caller: { ...caller, actor: newIdentity().id } },
@@ -423,7 +431,7 @@ try {
   }
 }
 
-const EXPECTED = 53;
+const EXPECTED = 54;
 const totalWithCountCheck = pass + fail + 1;
 check("every declared manager service invoke cell ran", totalWithCountCheck === EXPECTED, { ran: totalWithCountCheck, expected: EXPECTED });
 console.log(`\n${fail === 0 ? "MANAGER SERVICE INVOKE SMOKE OK ✅" : "MANAGER SERVICE INVOKE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);

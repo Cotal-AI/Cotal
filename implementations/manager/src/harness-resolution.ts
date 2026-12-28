@@ -1,8 +1,8 @@
 import { statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
-import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
+import { catalogChoiceRefusal, connectorServers, readModelCatalog, rejectionText, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { desktopAppCopy, openFolderWriterGap, preferredWindowsCodex, resolveOnPath, unreadDesktopApp, type DesktopApp } from "@cotal-ai/workspace";
+import { chatNode, ChatNodeRefused, desktopAppCopy, openFolderWriterGap, preferredWindowsCodex, resolveOnPath, unreadDesktopApp, type DesktopApp } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -190,7 +190,7 @@ export class HarnessResolution {
     agent: string,
     shareTools: readonly string[] | undefined,
     harness: { binaries?: Readonly<Record<string, string>>; path?: string },
-  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "resolvedPath" | "eventsRequired" | "eventPayloads" | "workspaceRoot" | "folderWriterGap"> {
+  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "resolvedPath" | "eventsRequired" | "eventPayloads" | "workspaceRoot" | "folderWriterGap" | "seatNode"> {
     return {
       space: this.config.space,
       servers: this.config.servers,
@@ -203,6 +203,18 @@ export class HarnessResolution {
       // A connector never reads the config itself.
       envAllow: spawnEnvAllow(cotalConfig),
       resolvedBinaries: harness.binaries,
+      ...(process.platform === "win32" && agent === "pi" ? {
+        // A local Manager may still use the desktop app's replaceable Node; hosted Managers already use a retained copy.
+        seatNode: () => {
+          const entry = process.argv[1];
+          try {
+            return (entry ? chatNode(process.execPath, entry) : undefined) ?? process.execPath;
+          } catch (error) {
+            const cause = error instanceof ChatNodeRefused ? error.cause : error;
+            throw new Error(`Cotal couldn't prepare a private copy of Node to run Pi: ${rejectionText(cause).replace(/\.$/, "")}. The agent wasn't started.`, { cause });
+          }
+        },
+      } : {}),
       ...(harness.path !== undefined ? { resolvedPath: harness.path } : {}),
       eventsRequired: this.config.eventsRequired,
       ...(this.config.eventPayloadsWithheld ? { eventPayloads: false } : {}),

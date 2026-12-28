@@ -96,9 +96,12 @@ To start the stack yourself, choose not to start a session at the end of setup. 
 On Linux, use a glibc distribution to start the built-in PTY manager. The default local stack
 uses that manager. Alpine and other musl distributions cannot start it.
 
-If you already have Node.js 22.10 or newer, install as your own user, without sudo.
-With install scripts enabled, the npm postinstall check stops installation on older Node.js versions and reports the running and required versions.
-Install a supported Node.js and retry, or use the [shell installer](#use-the-shell-installer) on macOS or Linux.
+Check `node --version` before installing. If it is older than 22.10, upgrade Node.js or use the
+[shell installer](#use-the-shell-installer) on macOS or Linux. Without `@latest`, npm can select
+an older Cotal release compatible with the Node.js version and report a successful install.
+If that happened, upgrade Node.js and rerun the install command below. With install scripts
+enabled, the current release checks the running Node.js version during installation.
+Install as your own user, without sudo.
 The npm global prefix must be writable by your user, and its executable directory must be on PATH.
 On macOS or Linux with distribution Node, the default prefix may be root-owned.
 Use the [shell installer](#use-the-shell-installer) above, or select a user-owned npm prefix before installing:
@@ -106,7 +109,7 @@ Use the [shell installer](#use-the-shell-installer) above, or select a user-owne
 ```bash
 npm config set prefix "$HOME/.npm-global"
 export PATH="$HOME/.npm-global/bin:$PATH"
-npm install -g cotal-ai
+npm install -g cotal-ai@latest
 ```
 
 The prefix setting applies to all future npm global installs, not just Cotal.
@@ -117,10 +120,10 @@ If an install fails with npm `EACCES`, use one of these routes instead of retryi
 On macOS or Linux, if your existing npm prefix is already user-writable and its executable directory is on PATH, run:
 
 ```bash
-npm install -g cotal-ai
+npm install -g cotal-ai@latest
 ```
 
-By default, npm 12 skips Cotal's install scripts. Cotal still installs and uses the Node.js on PATH. On Linux and macOS, `npm install -g cotal-ai --allow-scripts=cotal-ai` enables Cotal's scripts and adds a launcher that keeps the Node.js used for installation as a fallback.
+By default, npm 12 skips Cotal's install scripts. Cotal still installs and uses the Node.js on PATH. On Linux and macOS, `npm install -g cotal-ai@latest --allow-scripts=cotal-ai` enables Cotal's scripts and adds a launcher that keeps the Node.js used for installation as a fallback.
 
 On Linux and macOS, a global npm install with lifecycle scripts enabled records the Node executable used to install Cotal.
 The `bin/cotal` link in the npm prefix points to a shell launcher. It prefers a supported Node on PATH.
@@ -151,7 +154,7 @@ Use a short, writable npm global prefix and put that directory on PATH. Run `npm
 If the current prefix is suitable, run:
 
 ```powershell
-npm.cmd install -g cotal-ai
+npm.cmd install -g cotal-ai@latest
 ```
 
 A long prefix can stop npm from starting the install script even when Windows long paths are enabled.
@@ -160,15 +163,17 @@ If npm does install successfully, PowerShell, Command Prompt, or Git Bash can st
 To install into a shorter prefix without changing npm's default, open a terminal in a short, writable folder and run:
 
 ```text
-npm.cmd install -g --prefix . cotal-ai
+npm.cmd install -g --prefix . cotal-ai@latest
 ```
 
 Add that folder to your user PATH before the old prefix, then [check the installation](#check-the-installation).
 Use the same prefix for later manual npm installs and removals of this copy.
 
-If you have the Cotal app, it already supplies `cotal` and updates it with the app. A global npm install refuses to add a second copy.
-If you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
+If you have the Cotal app, it already supplies `cotal` and updates it with the app. On Windows and Linux, a global npm install refuses to add a second copy. On Linux, an npm copy that is already there can still be updated. The refusal comes from Cotal's install scripts, which npm 12 skips by default.
+On Windows, if you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
 If the background service still runs from the npm installation, the launchers stay where they are.
+
+On Linux, with the app and an npm copy side by side, `cotal` typed in a terminal runs the app's command when the app is at least as new as the npm copy's selected version, the background service does not use the npm copy, and Node is 22.15 or newer. Cotal keeps the npm copy when it cannot identify the service, including when a foreground daemon has a lock but no service record. If the app is older, the npm copy says so on the terminal. After the hand-over, `cotal update --self` updates the app, and plain `cotal update` reconciles connectors and extensions with the app's version. To update the npm copy, run `npm install -g cotal-ai@latest`. On a terminal, `cotal --version` says whether the Cotal app or another copy answered. The hand-over does not apply to a program the background service, a manager or an agent starts, or to a command with `--daemon-home`.
 
 ### Switch from a shell installation
 

@@ -517,6 +517,8 @@ export interface AuthorityClientOpts {
   onConnection?: (nc: NatsConnection, label: string) => void;
   server: string;
   tlsRequired?: boolean;
+  /** Bounds a one-shot broker handshake. A host invocation uses its own earlier deadline. */
+  connectTimeoutMs?: number;
   space: string;
   dataAccount: ServiceKeys["dataAccount"];
   /** The CONNZ-visible connection name (`cotal:auth-reader:<space>` / `cotal:auth-mint:<space>`). */
@@ -683,6 +685,7 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
   // host effect never outlives its one fixed expiry.
   const remaining = invocation ? invocation.deadlineMs - Date.now() : undefined;
   if (remaining !== undefined && remaining <= 0) refuseServiceHostEffect("its original deadline passed before the connect");
+  const connectTimeout = remaining ?? opts.connectTimeoutMs;
   // The renewal point is drawn from the middle of the JWT's lifetime and spaced from this process's
   // other renewals in the space, and a new JWT moves the live connection onto itself at once. A
   // fixed half-life left every connection opened at boot for the broker to expire at one second,
@@ -750,7 +753,7 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
       // authority connections use stock renewal/reconnect semantics.
       ...(uninterrupted || opts.noReconnect ? { reconnect: false, maxReconnectAttempts: 0 } : { maxReconnectAttempts: -1 }),
       // A service host effect's handshake never outlasts its invocation.
-      ...(remaining !== undefined ? { timeout: remaining } : {}),
+      ...(connectTimeout !== undefined ? { timeout: connectTimeout } : {}),
     });
   } catch (e) {
     stopRenewal();

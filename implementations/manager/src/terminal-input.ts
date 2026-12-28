@@ -1,3 +1,4 @@
+import { CLAUDE_FIRST_RUN_NOTICE } from "@cotal-ai/core";
 import { AGENT_ASLEEP_DETAIL, DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, mintCreds, newIdentity, rejectionText } from "@cotal-ai/core";
 import type { ControlReply } from "@cotal-ai/core";
 import Headless from "@xterm/headless";
@@ -338,6 +339,6 @@ export class TerminalInput {
 }
 
 function requireTerminal(a: ManagedAgent): void {
-  if (a.handle.headless) throw new EpEnvelopeError("unimplemented", "This structured seat has no terminal. Use its agent endpoint to work in the session.",
+  if (a.handle.headless) throw new EpEnvelopeError("unimplemented", a.launch.seatMode === "first-run-structured" ? CLAUDE_FIRST_RUN_NOTICE : "This structured seat has no terminal. Use its agent endpoint to work in the session.",
     [{ kind: RUNTIME_NO_TERMINAL_DETAIL, runtime: a.handle.kind }], "not-executed");
 }

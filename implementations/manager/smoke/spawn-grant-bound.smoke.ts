@@ -17,8 +17,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Manager } from "../src/manager.js";
 import {
+  channelCeiling,
   createSpaceAuth,
   eventChannel,
+  issuedSpawnerStanding,
   mintAcceptedToken,
   mintCreds,
   mintGeneration,
@@ -26,7 +28,9 @@ import {
   newIdentity,
   principalKey,
   registry,
+  runDriverCaller,
   setupSpaceStreams,
+  withIssuerSession,
   DEV_OWNER,
   STANDING_RENEWABLE_TTL_SEC,
   STATIC_GENERATION_HORIZON_SEC,
@@ -66,6 +70,8 @@ persona("herald", "allowSubscribe: [review, ops]\nallowPublish: [review]\ncapabi
 persona("keeper", "allowSubscribe: [access.>, general]\nallowPublish: [general]\ncapabilities: [spawn]\n");
 persona("retiree", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn]\n");
 persona("boss", "capabilities: [admin]\n");
+persona("chief", "capabilities: [admin]\n");
+persona("chiefopener", "capabilities: [admin, artifacts-read]\n");
 persona("inside", "subscribe: [review]\nallowPublish: [review]\n");
 persona("reader", "allowSubscribe: [general]\n");
 persona("poster", "allowSubscribe: [ops]\nallowPublish: [ops]\n");
@@ -77,8 +83,14 @@ persona("worker", "role: worker\n");
 persona("deputy", "capabilities: [role:worker]\n");
 persona("dispatcher", "capabilities: [spawn, role:worker]\n");
 persona("silent", "allowSubscribe: []\n");
+persona("sender", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn, artifacts]\n");
+persona("opener", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn, artifacts-read]\n");
+persona("closed", "allowSubscribe: [review]\ncapabilities: []\n");
+persona("closedasks", "capabilities: []\nfileAccess: starter\n");
+persona("listedasks", "capabilities: [spawn]\nfileAccess: starter\n");
+persona("listed", "allowSubscribe: [review]\ncapabilities: [spawn]\n");
 
-const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot });
+const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot, maxAgents: 100 });
 (mgr as unknown as { auth: unknown }).auth = auth;
 const fakeSession = { cols: 80, rows: 24, backlog: () => Buffer.alloc(0), onData: () => () => {}, onExit: () => () => {}, write: () => {}, resize: () => {} };
 const fakeHandle = (name: string): AgentHandle => ({ name, kind: "fake", status: () => "running", stop: () => {}, interrupt: () => {}, attach: () => fakeSession });
@@ -271,6 +283,91 @@ try {
     check("control: the retirement completed", !M.retirement.retiring.has("retiree"));
     const after = await spawnAs(gone, "inside");
     check("a retired spawner's evidence does not resolve, so it hands on no grant", refused(after, /holds no issued evidence.*does not resolve/), after);
+  }
+
+  console.log("files, when the persona says nothing about capabilities");
+  {
+    const holds = (reply: ControlReply) => {
+      const d = reply.data as { name?: string; lifecycleUid?: string } | undefined;
+      if (!reply.ok || !d?.name || !d.lifecycleUid) return undefined;
+      const jwt = readFileSync(agentLifecycleSecretFilePaths(workspaceRoot, space, d.name, d.lifecycleUid).creds, "utf8").split("\n").find((l) => l && !l.startsWith("-") && l.split(".").length === 3)!;
+      const rows = (JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).nats?.pub?.allow ?? []) as string[];
+      return { seat: seatOf(d.name).launch.capabilities, commands: ["fetch-begin", "fetch-chunk", "put-begin", "confirm-attach"].filter((c) => rows.some((r) => r.includes(`.artifacts.${c}.`))) };
+    };
+    const opensOnly = (h: ReturnType<typeof holds>) => JSON.stringify(h) === JSON.stringify({ seat: ["artifacts-read"], commands: ["fetch-begin", "fetch-chunk"] });
+    const sendsToo = (h: ReturnType<typeof holds>) => JSON.stringify(h) === JSON.stringify({ seat: ["artifacts"], commands: ["fetch-begin", "fetch-chunk", "put-begin", "confirm-attach"] });
+    const nothing = (h: ReturnType<typeof holds>) => h !== undefined && h.seat === undefined && h.commands.length === 0;
+    for (const [who, own, gets, does] of [["sender", ["spawn", "artifacts"], sendsToo, "sends and opens files"], ["opener", ["spawn", "artifacts-read"], opensOnly, "opens files and does nothing else with them"]] as const) {
+      const up = await spawnAs(undefined, who);
+      check(`control: the composition root spawns the ${who}`, up.ok === true, up);
+      const h = holds(await spawnAs(issuedCallerOf(who), "inside", { callerCapabilities: own }));
+      check(`a helper of the ${who} ${does}, in its credential and its seat`, gets(h), h);
+    }
+    const sender = issuedCallerOf("sender"), own = { callerCapabilities: ["spawn", "artifacts"] };
+    const sent = { seat: ["artifacts"], commands: ["fetch-begin", "fetch-chunk", "put-begin", "confirm-attach"] };
+    const unreported = holds(await spawnAs(sender, "inside"));
+    check("a spawner that reports nothing hands on nothing", nothing(unreported), unreported);
+    const beyond = holds(await spawnAs(issuedCallerOf("opener"), "inside", own));
+    check("one that can only open files and reports more hands on just that", opensOnly(beyond), beyond);
+    const claimed = holds(await spawnAs(caller, "inside", own));
+    check("a spawner that reports more than its evidence holds hands on nothing, and its helper starts", nothing(claimed), claimed);
+    const bareCaller: EpCaller = { owner: sender.owner, actor: sender.actor, uid: sender.uid };
+    const unproven = holds(await spawnAs(bareCaller, "helper", { ...own, callerAcl: { allowSubscribe: ["review"], allowPublish: [] } }));
+    check("nor does one without issued evidence", nothing(unproven), unproven);
+    const passed = ["spawn", "artifacts"], admitted = spawnAs(sender, "helper", { callerCapabilities: passed });
+    passed.length = 0;
+    const kept = holds(await admitted);
+    check("the report counts as it was passed, whatever its caller writes into the array afterwards", sendsToo(kept), kept);
+    for (const callerCapabilities of [123, "artifacts"]) {
+      const malformed = await spawnAs(sender, "helper", { callerCapabilities });
+      check(`a report that is no list, ${JSON.stringify(callerCapabilities)}, starts nothing`, !malformed.ok && malformed.code === "unavailable" && malformed.outcome === "not-executed", malformed);
+    }
+    const channelless = holds(await spawnAs(sender, "helper", own));
+    check("so does a helper without a channel", sendsToo(channelless), channelless);
+    const scoped = holds(await spawnAs(sender, "helper", { ...own, callerAcl: { allowSubscribe: ["review"], allowPublish: [] } }));
+    check("and one that takes its channels from its spawner", sendsToo(scoped), scoped);
+    const closed = holds(await spawnAs(sender, "closed", own));
+    const closedAsks = holds(await spawnAs(sender, "closedasks", own));
+    check("capabilities: [] stays empty, also beside fileAccess: starter", [closed, closedAsks].every((h) => JSON.stringify(h) === JSON.stringify({ seat: [], commands: [] })), { closed, closedAsks });
+    const listedAsks = holds(await spawnAs(sender, "listedasks", own));
+    check("fileAccess: starter beside another list adds the spawner's own permission to it", JSON.stringify(listedAsks) === JSON.stringify({ ...sent, seat: ["spawn", "artifacts"] }), listedAsks);
+    const listed = holds(await spawnAs(sender, "listed", own));
+    check("a list that names something else is not added to", listed !== undefined && JSON.stringify(listed) === JSON.stringify({ seat: ["spawn"], commands: [] }), listed);
+    const off = holds(await spawnAs(sender, "inside", { ...own, files: false })), offListed = holds(await spawnAs(sender, "sender", { ...own, files: false }));
+    check("files: false starts a helper without a file permission, also where its persona lists one (controls: both had it above)", JSON.stringify(off) === JSON.stringify({ seat: [], commands: [] })
+      && JSON.stringify(offListed) === JSON.stringify({ seat: ["spawn"], commands: [] }), { off, offListed });
+    // The helper of a workflow run. The host stands in for a run this Manager drives, admitted with the evidence
+    // of `starter`.
+    const hosting = mgr as unknown as { runHosting?: unknown };
+    const runHelper = async (starter: EpCaller, admitted: { ceiling?: unknown; spawnExempt?: true }, name: string, extra: Record<string, unknown> = {}) => {
+      const admission = { runId: "filesrun", caller: starter, ...admitted };
+      hosting.runHosting = { admittedCaller: () => starter, runAdmission: () => admission, admission: async () => ({ admission, revoked: undefined }) };
+      try { return holds(await spawnAs(runDriverCaller("filesrun", starter.owner), name, extra)); }
+      finally { hosting.runHosting = undefined; }
+    };
+    // The admission records the starter's rows, also for one that is exempt from the bound.
+    const inRun = async (starter: IssuedCaller, name: string, extra?: Record<string, unknown>) => {
+      const { evidence } = await withIssuerSession({ servers: SERVERS, space, auth, tls: false }, (s) =>
+        s.store.resolve({ space, owner: starter.owner, actor: starter.actor, uid: starter.uid, generation: starter.generation }, s.sourceIsLive));
+      return runHelper(starter, { ceiling: evidence.permissions, ...(issuedSpawnerStanding(evidence) !== "bounded" ? { spawnExempt: true as const } : {}) }, name, extra);
+    };
+    const run = { sends: await inRun(sender, "inside"), opens: await inRun(issuedCallerOf("opener"), "inside"), without: await inRun(caller, "inside") };
+    check("a workflow's helper takes the file permission of the run's starter: sending, only opening, or none", sendsToo(run.sends) && opensOnly(run.opens) && nothing(run.without), run);
+    const standing = { closed: await inRun(sender, "closed"), listed: await inRun(sender, "listed"), off: await inRun(sender, "inside", { files: false }) };
+    check("and none beside a list of its own or with files: false", JSON.stringify(standing.closed) === JSON.stringify({ seat: [], commands: [] }) && JSON.stringify(standing.listed) === JSON.stringify({ seat: ["spawn"], commands: [] }) && JSON.stringify(standing.off) === JSON.stringify({ seat: [], commands: [] }), standing);
+    // `cotal run start --local` admits its run with nothing but the channels it names.
+    const local: EpCaller = { owner: sender.owner, actor: newIdentity().id, uid: mintLifecycleUid() };
+    const locally = await runHelper(local, { ceiling: channelCeiling(space, local, [">"], [">"]) }, "inside");
+    check("a helper of a local run takes none, however wide the channels of that run", nothing(locally), locally);
+    const { epCaller: operator } = await mintControlInstrument({ server: SERVERS, space, tlsRequired: false, auth }, "privileged");
+    const seated = await spawnAs(undefined, "chief");
+    const [byOperator, byAdmin] = [holds(await spawnAs(operator, "inside")), holds(await spawnAs(issuedCallerOf("chief"), "inside"))];
+    check("the operator hands on sending and opening without a report, an agent with `admin` alone nothing", seated.ok === true && sendsToo(byOperator) && nothing(byAdmin), { byOperator, byAdmin });
+    const adminOpens = await spawnAs(undefined, "chiefopener");
+    const byRun = { operator: await inRun(operator as IssuedCaller, "inside"), admin: await inRun(issuedCallerOf("chief"), "inside"), adminOpens: await inRun(issuedCallerOf("chiefopener"), "inside") };
+    check("in a run too: the operator's helper sends and opens, `admin` alone gives nothing, `admin` with `artifacts-read` opening", adminOpens.ok === true && sendsToo(byRun.operator) && nothing(byRun.admin) && opensOnly(byRun.adminOpens), byRun);
+    const root = holds(await spawnAs(undefined, "inside"));
+    check("the composition root reports nothing, so its seats get nothing", nothing(root), root);
   }
 
   console.log("exempt");

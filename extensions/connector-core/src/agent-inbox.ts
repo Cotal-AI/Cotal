@@ -3,13 +3,14 @@ import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
-import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
+import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey, wakesForAttention } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import { RecallWalk } from "./recall-walk.js";
 import { readCommittedEvent } from "./read-committed-event.js";
 import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
 import type { AgentInboxHandoffState } from "./agent-handoff.js";
 import { hasPluginRoot as reserved, ROUTING_UNKNOWN } from "./agent-channels.js";
+import { MAX_CORRELATIONS } from "./agent-messaging.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice, ReadCommittedEvent } from "./agent-inbox-model.js";
 
@@ -101,6 +102,9 @@ export class AgentInbox {
    *  got wrong (it acked at receive time, before handling). Two rotating windows bound memory. */
   private handledIds = new Set<string>();
   private handledIdsPrev = new Set<string>();
+  /** The messages a peek showed in full that are not handled yet. Kept by id and not on the buffered copy, which can go
+   *  and come back: its take lapses, others push it out, or the connector is swapped. */
+  private peekedIds = new Set<string>();
   /** The acknowledgements of surfaced copies: made, failed, or waiting for the bind. */
   private readonly commits = new InboxCommits({
     deferredCommitted: (p) => this.commitRead([p]),
@@ -708,6 +712,7 @@ export class AgentInbox {
       replyTo: m.replyTo,
       ...(replyExcerpt ? { replyExcerpt } : {}),
       contextId: m.contextId,
+      ...(this.peekedIds.has(m.id) ? { peeked: true as const } : {}),
     };
   }
 
@@ -743,11 +748,13 @@ export class AgentInbox {
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
    *  about to see the request, which ends its sender's chance to cancel it, so call this just before
    *  showing and choose only what will be shown. A request whose take is refused or not yet decided
-   *  is left out. Never throws. */
+   *  is left out. A `peek` shows without handing over: nothing confirms it, so a later copy says nothing
+   *  of a failed handoff. Never throws. */
   async takeChosen(
     scope: InboxScope,
     choose: (preview: InboxItem[]) => readonly InboxItem[],
     waitMs = TAKE_WAIT_MS,
+    peek = false,
   ): Promise<InboxItem[]> {
     const chosen = choose(this.inboxPreview(scope));
     const keys = new Set(chosen.map((i) => i.recvKey));
@@ -764,8 +771,26 @@ export class AgentInbox {
     for (const p of asked) p.awaited = (p.awaited ?? 1) - 1;
     const showable = new Map(this.peekInbox(scope).map((i) => [i.recvKey, i]));
     const shown = chosen.flatMap((i) => showable.get(i.recvKey) ?? []);
-    for (const i of shown) handOver(i);
+    if (!peek) for (const i of shown) handOver(i);
     return shown;
+  }
+
+  /** A peek showed these messages in full. The ones shown last are kept longest. */
+  notePeeked(ids: readonly string[]): void {
+    // The copy waiting here can be a later one than the peek showed: it came while the peek waited for a take.
+    const shown = new Set(ids);
+    for (const { item } of [...this.inbox, ...this.gated]) if (item.id !== "" && shown.has(item.id)) item.peeked = true;
+    for (const id of ids) if (id !== "") { this.peekedIds.delete(id); this.peekedIds.add(id); }
+    while (this.peekedIds.size > MAX_CORRELATIONS) this.peekedIds.delete(this.peekedIds.keys().next().value!);
+  }
+
+  /** The agent answered message `id` by its id. When a peek had shown it in full, it is handled and needs no turn of
+   *  its own. One that a turn carries is left to that turn's end, which can still give it back. */
+  commitAnswered(id: string): void {
+    if (!this.peekedIds.has(id) || this.isInFlight(id)) return;
+    // The peek took and showed an earlier copy of a role request that is held again.
+    for (const p of this.gated) if (p.item.id === id) p.takenOnce = true;
+    this.drainInboxDeliveries([id]);
   }
 
   /** How many role requests are held because their take is pending or could not be decided, and why. */
@@ -1098,6 +1123,7 @@ export class AgentInbox {
       ids.add(id);
       if (ids.size > PROTECTED_DISPOSITION_CAP) ids.delete(ids.values().next().value!);
     }
+    this.peekedIds.delete(id);
     this.handledIds.add(id);
     if (this.handledIds.size >= 4096) {
       this.handledIdsPrev = this.handledIds;
@@ -1176,12 +1202,7 @@ export class AgentInbox {
     this.dropLapsedTakes();
     const held = this.mayAskTakes() ? this.gated.filter((p) =>
       (p.taking === undefined || p.takingDrops !== this.transportDrops) && !skip?.(p.item)).length : 0;
-    return held + this.inbox.filter((p) => {
-      const it = p.item;
-      if (p.pullOnly || (it.kind === "channel" && it.historical) || skip?.(it)) return false;
-      if (it.kind !== "channel" || it.mentionsMe) return true;
-      return this._attention === "open";
-    }).length;
+    return held + this.inbox.filter((p) => !p.pullOnly && wakesForAttention(p.item, this._attention, skip)).length;
   }
 
   // ---- attention ------------------------------------------------------------
@@ -1438,6 +1459,7 @@ export class AgentInbox {
     return {
       handledIds: [...this.handledIds],
       handledIdsPrev: [...this.handledIdsPrev],
+      peekedIds: [...this.peekedIds],
       attention: this._attention,
       channelModes: [...this.channelModes.entries()],
       ...(this.focusSince !== undefined ? { focusSince: this.focusSince, focusRoute: this.focusRoute } : {}),
@@ -1450,6 +1472,8 @@ export class AgentInbox {
   importHandoffState(state: AgentInboxHandoffState): void {
     this.handledIds = new Set(state.handledIds);
     this.handledIdsPrev = new Set(state.handledIdsPrev);
+    this.peekedIds.clear();
+    this.notePeeked(state.peekedIds ?? []);
     this._attention = state.attention;
     this.channelModes = new Map(state.channelModes);
     this.focusSince = state.focusSince;

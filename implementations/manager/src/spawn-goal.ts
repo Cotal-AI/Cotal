@@ -281,6 +281,7 @@ export class SpawnGoal {
         resolveAccept(acceptance);
         this.emitGoalProgress(ref, epoch, { phase: "handoff" });
       },
+      onRegistered: () => this.emitGoalProgress(ref, epoch, { phase: "registered" }),
       onLaunched: () => this.emitGoalProgress(ref, epoch, { phase: "launched" }),
       onReadinessWindow: (value) => { readinessTimeoutMs = value; },
       onOutcome,

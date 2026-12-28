@@ -1,6 +1,7 @@
 // Scratch stand-in for `codex app-server`. Speaks the JSON-RPC the real host expects.
 // A turn whose text contains FAILFOREVER records a final answer, then ends failed.
-// Every later turn of that same text does the same. There is no one-shot latch.
+// Every later turn of that same text does the same, and so does every turn that is told to go on after
+// a failed one. There is no one-shot latch. The thread keeps the words of each turn, as Codex does.
 // A turn whose text contains COMPLETEONCE ends completed.
 import { appendFileSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -45,6 +46,8 @@ const reply = (id, result) => write({ jsonrpc: "2.0", id, result });
 const notify = (method, params) => write({ jsonrpc: "2.0", method, params });
 
 const THREAD = "t_repro";
+const GO_ON = "an earlier turn stopped on an error";
+const held = [];
 let turnSeq = 0;
 let buf = "";
 
@@ -111,6 +114,10 @@ function onLine(line) {
     reply(msg.id, { account: { type: "fake", planType: "test" }, requiresOpenaiAuth: true });
     return;
   }
+  if (msg.method === "thread/turns/list") {
+    reply(msg.id, { data: held.map((text) => ({ items: [{ type: "userMessage", content: [{ type: "text", text }] }] })).reverse(), nextCursor: null });
+    return;
+  }
   if (msg.id !== undefined && msg.method !== "turn/start" && msg.method !== "thread/start") {
     reply(msg.id, {});
     return;
@@ -123,7 +130,8 @@ function onLine(line) {
     const text = textOf(msg.params);
     const turnId = `turn_${++turnSeq}`;
     reply(msg.id, { turn: { id: turnId } });
-    const status = text.includes("FAILFOREVER") ? "failed" : "completed";
+    held.push(text);
+    const status = text.includes("FAILFOREVER") || text.includes(GO_ON) ? "failed" : "completed";
     finish(turnId, text, status);
   }
 }

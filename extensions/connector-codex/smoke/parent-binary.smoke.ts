@@ -56,7 +56,7 @@ async function queueAfterRefusedInitialize(): Promise<void> {
 const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const first = !existsSync('started');
-writeFileSync('started', '');
+writeFileSync('started', process.argv.slice(2).join(' '));
 let initialized = false;
 const failedReads = new Set();
 const queued = [];
@@ -95,6 +95,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     console.log("  ✓ a refused initialize is reported without copying Codex's error text");
     const read = await controller.read("fixture-thread").catch(() => undefined);
     assert.equal(read?.id, "fixture-thread", "a later thread read starts a fresh controller after a refused initialize");
+    assert.equal(readFileSync(join(root, "started"), "utf8"), "-c features.plugins=false");
+    console.log("  ✓ the controller's server runs with plugins off, so it updates none that the person's Codex has loaded");
     await controller.supported("fixture-thread");
     assert.equal(await controller.offer("fixture-thread", "cotal-wake-fixture-", "fixture notice"), true);
     assert.equal(await controller.offer("fixture-thread", "cotal-wake-fixture-", "fixture notice"), false);

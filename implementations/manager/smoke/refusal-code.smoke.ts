@@ -135,7 +135,7 @@ try {
   await import("@cotal-ai/auth"); // register the real provider used by enrollUserAgent
   const hostState = manager as unknown as {
     userMode: boolean;
-    config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(): Promise<never> } | undefined };
+    config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(request: { target: { allowSubscribe?: string[]; capabilities?: string[]; tokenHash: string }; requestId?: string }): Promise<never> } | undefined };
     userProvision: { delegatedMeshRecord(): unknown };
   };
   const savedMode = hostState.userMode;
@@ -204,6 +204,54 @@ try {
         });
       }
     }
+
+    await cell("a file permission lost after an unanswered enrollment: the kept enrollment stays as it was sent, and nothing says that nothing was done", async () => {
+      const name = freshEnrollmentPersona(), seen: { capabilities: string[] | undefined; tokenHash: string; requestId?: string }[] = [];
+      const host = hostState.config.remoteAuthority, answers = [new Error("no answer"), new EpEnvelopeError("permission-denied", "scope [artifacts] beyond [spawn]", undefined, "not-executed")];
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { capabilities?: string[]; tokenHash: string }; requestId?: string }) => {
+        seen.push({ capabilities: request.target.capabilities, tokenHash: request.target.tokenHash, requestId: request.requestId });
+        throw answers[Math.min(seen.length, answers.length) - 1]!;
+      } };
+      try {
+        const asks = (callerCapabilities?: string[]) => manager.startAgent({ name, agent: "refusal-code", events: false, ...(callerCapabilities ? { callerCapabilities } : {}) });
+        const unanswered = await asks(["artifacts"]), refused = await asks(["artifacts"]);
+        const less = [await asks(["artifacts-read"]), await asks()];
+        for (const reply of [unanswered, refused, ...less]) assert.deepEqual([reply.ok, reply.code, reply.outcome], [false, undefined, undefined]);
+        assert.match(refused.error ?? "", /is held by this manager's earlier enrollment/);
+        for (const reply of less) assert.match(reply.error ?? "", /earlier enrollment with different launch authority/);
+        assert.deepEqual(seen.map((s) => s.capabilities), [["artifacts"], ["artifacts"]]);
+        assert.equal(new Set(seen.map((s) => `${s.tokenHash} ${s.requestId}`)).size, 1);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
+
+    await cell("files: false names a list to the host, which would fill in its own defaults for a missing one", async () => {
+      const seen: (string[] | undefined)[] = [], host = hostState.config.remoteAuthority;
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { capabilities?: string[] } }) => {
+        seen.push(request.target.capabilities);
+        throw new EpEnvelopeError("permission-denied", "refused by the stand-in host", undefined, "not-executed");
+      } };
+      try {
+        for (const files of [undefined, false]) await manager.startAgent({ name: freshEnrollmentPersona(), agent: "refusal-code", events: false, ...(files === false ? { files } : {}) });
+        assert.deepEqual(seen, [undefined, []]);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
+
+    await cell("control: the channels that a helper takes from its starter hold the name in the same way", async () => {
+      const name = freshEnrollmentPersona(), seen: string[] = [];
+      const host = hostState.config.remoteAuthority, answers = [new Error("no answer"), new EpEnvelopeError("permission-denied", "allowSubscribe [b] beyond [a]", undefined, "not-executed")];
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { allowSubscribe?: string[] } }) => {
+        seen.push((request.target.allowSubscribe ?? []).join());
+        throw answers[Math.min(seen.length, answers.length) - 1]!;
+      } };
+      try {
+        const asks = (allowSubscribe: string[]) => manager.startAgent({ name, agent: "refusal-code", events: false, callerAcl: { allowSubscribe, allowPublish: [] } });
+        const replies = [await asks(["a", "b"]), await asks(["a", "b"]), await asks(["a"])];
+        for (const reply of replies) assert.deepEqual([reply.ok, reply.code, reply.outcome], [false, undefined, undefined]);
+        assert.match(replies[1]!.error ?? "", /is held by this manager's earlier enrollment/);
+        assert.match(replies[2]!.error ?? "", /earlier enrollment with different launch authority/);
+        assert.deepEqual(seen, ["a,b", "a,b"]);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
 
     // On another computer the seat starts through `cotal spawn`, which names no managed folder and asks
     // nobody about Full access. So one without a terminal can't start there, and one that opens in a

@@ -18,10 +18,11 @@ import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { createServer as createTcpServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { AckPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
@@ -31,17 +32,21 @@ import {
   CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig, setupSpaceStreams,
   seedChannelRegistry, provisionAgent, mintLifecycleUid, chatStream, eventPayloadStream, userInboxConnId, type CotalMessage,
   chatSubject, chatHistDurable, idFromCreds, mintMembershipObserverCreds, provisionAgentDurables, startMembershipFeed,
-  recordsBucket, remoteManagerServePrincipal,
+  calloutReaderId, eventChannel, eventPayloadSubject, historyReaderConsumer, recordsBucket, remoteManagerServePrincipal,
   type RemoteManagedAgentEnrollmentRequest, type SecretStore,
 } from "@cotal-ai/core";
 import { PLUGIN_CHANNEL_ROOT, pluginChannelStream, pluginChannelFilter, pluginChannelSubject } from "../../../packages/core/src/plugin-channel-route.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { authDir, meshFile, recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
 import { authServiceKeysKey, createCalloutAuth, calloutPermissions, cotalAuthProvider, deriveOwnerToken, ensureCalloutAuth, saveServiceKeys, startAuthCallout, USER_TOKEN_VER } from "../dist/index.js";
-import { findManagedActor, grantActor, ledgerAclResolver, ledgerAuthorizeConnect, newActorToken } from "../dist/ledger.js";
+import { findManagedActor, grantActor, grantManagedActor, hashActorToken, ledgerAclResolver, ledgerAuthorizeConnect, ledgerRowFilename, managedActorLedgerDir, newActorToken, type ActorRow } from "../dist/ledger.js";
 import { NO_AGENT_LINKS } from "../dist/agent-link-reader.js";
 import { pluginChannelStateResolver } from "../dist/callout-authority.js";
 import { managedAgentAuthority } from "../dist/service-managed-agents.js";
+import type { UserTokenIssuer } from "../dist/issuer.js";
+import { CHAT_PARENT_ACTOR } from "../dist/chat-parent-pin.js";
+import { chatAwareAclResolver, chatHolderHash } from "../dist/chat-session-authority.js";
+import { advanceChatSessionRow, chatSessionAliasPresent, createPendingChatSessionRow } from "../dist/chat-session-row.js";
 import { handleExchange, LOOPBACK_POLICY } from "../dist/service-exchange-routes.js";
 import { remoteManagerCurrentRegistrationProof } from "../dist/retained-manager-validation.js";
 import type { HandlerCtx } from "../dist/service.js";
@@ -49,8 +54,12 @@ import { pickFreePort } from "./_free-port.js";
 import { runSpawnDnsFixture } from "./_stalled-spawn-dns.js";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { matchesMainPermissions } from "../../../packages/core/smoke/_off-channel-main.js";
+import { assertEventReadMintCensus } from "./_event-read-mint-census.js";
+import { placeLiteralRows } from "../src/access-placement.js";
+import { rowsOf } from "./_access-placement-fixture.js";
 
 const { check, finish } = createSuite();
+check(assertEventReadMintCensus(), true);
 const enc = (s: string) => new TextEncoder().encode(s);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const textOf = (m: CotalMessage) => m.parts.map((p) => (p.kind === "text" ? p.text : "")).join("");
@@ -77,10 +86,11 @@ const OWNER = deriveOwnerToken("s".repeat(32), "better-auth|history-reader");
 const SPAWNER = "routed_parent";
 const localChannel = `${PLUGIN_CHANNEL_ROOT}.linear.inbox`;
 const parityUid = "p".repeat(26), parityScope = ["spawn"], paritySpace = "off-parity";
-const offRows = await calloutPermissions(() => ({
-  lifecycleUid: parityUid, scope: parityScope, kind: "managed-agent",
-  allowSubscribe: ["general", `${PLUGIN_CHANNEL_ROOT}.linear.inbox`], allowPublish: [`${PLUGIN_CHANNEL_ROOT}.linear.inbox`],
-}), undefined, undefined, undefined, undefined, undefined, async () => ({ version: 1, epoch: 0, enabled: false }))({
+const parityDir = join(root, "parity");
+grantManagedActor(parityDir, { owner: OWNER, actor: "worker", lifecycleUid: parityUid, scope: parityScope,
+  allowSubscribe: ["general", localChannel], allowPublish: [localChannel], custody: { kind: "foreground" }, tokenHash: newActorToken().tokenHash });
+const offRows = await calloutPermissions(ledgerAclResolver(parityDir, NO_AGENT_LINKS), undefined, undefined, undefined, undefined, undefined,
+  async () => ({ version: 1, epoch: 0, enabled: false }))({
   owner: OWNER, space: paritySpace, scope: [], ver: USER_TOKEN_VER, exp: 2_000_000_000,
   act: { owner: OWNER, actor: "worker", scope: parityScope, lifecycleUid: parityUid },
 }, "conn0123456789abcdef", "reader0123456789abcdef");
@@ -101,7 +111,7 @@ const participantRows = [
   grantActor(dir, { owner: FOREIGN, actor: "payload_explicit", scope: [], allowSubscribe: [`events.${OWNER}.${PAYLOAD_ACTOR}`], allowPublish: [] }),
   grantActor(dir, { owner: FOREIGN, actor: "payload_broad", scope: [], allowSubscribe: [">", "events.>"], allowPublish: [] }),
 ];
-async function participantBearer(row: typeof participantRows[number]): Promise<string> {
+async function participantBearer(row: Pick<ActorRow, "owner" | "actor" | "lifecycleUid">): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT({ ver: USER_TOKEN_VER, act: { owner: row.owner, actor: row.actor, scope: [], lifecycleUid: row.lifecycleUid } })
     .setProtectedHeader({ alg: "EdDSA" }).setIssuer(ISS).setAudience(space).setSubject(row.owner)
@@ -116,6 +126,11 @@ let readPluginChannelState: ReturnType<typeof pluginChannelStateResolver>;
 const resolveRouting: ReturnType<typeof pluginChannelStateResolver> = requestedSpace => readPluginChannelState(requestedSpace);
 const calloutDenials: string[] = [];
 let feed: Awaited<ReturnType<typeof startMembershipFeed>> | undefined;
+
+function exchangeFixtureContext(issuer: Pick<UserTokenIssuer, "issue">, resolvePluginChannelState = resolveRouting): HandlerCtx {
+  return { cap: "review-fixture", failures: [], badCaps: [], space, dir, resolvePluginChannelState,
+    connectLimiter: { check: () => {} }, mintConnectCredential: async () => mintLifecycleUid(), issuer, log: () => {} } as unknown as HandlerCtx;
+}
 
 async function checkRoutedCallout(control: NatsConnection): Promise<void> {
   const stream = pluginChannelStream(space);
@@ -177,10 +192,11 @@ async function checkDelegationDoors(channel: string, dial: (row: ReturnType<type
     return { ...secret, actor, args };
   };
   let exchangeRoutingReads = 0;
-  const ctx = { cap: "review-fixture", failures: [], badCaps: [], space, dir,
-    resolvePluginChannelState: (requestedSpace: string) => { exchangeRoutingReads++; return resolveRouting(requestedSpace); },
-    connectLimiter: { check: () => {} }, mintConnectCredential: async () => "fixture",
-    issuer: { issue: async ({ actor }: { actor: string }) => participantBearer(findManagedActor(dir, OWNER, actor)!) }, log: () => {} } as unknown as HandlerCtx;
+  const ctx = exchangeFixtureContext({ issue: async ({ actor }) => {
+    const row = findManagedActor(dir, OWNER, actor);
+    assert.ok(row);
+    return participantBearer(row);
+  } }, requestedSpace => { exchangeRoutingReads++; return resolveRouting(requestedSpace); });
   const http = createServer((req, res) => { void handleExchange(req, res, ctx, LOOPBACK_POLICY).catch(e => { res.statusCode = 500; res.end(String(e)); }); });
   await new Promise<void>(resolve => { http.listen(0, "127.0.0.1", resolve); });
   const port = (http.address() as { port: number }).port;
@@ -325,6 +341,238 @@ async function localSpawnFixture() {
     assert.deepEqual(row.allowPublish, input.allowPublish);
   };
   return { args, assertRow, grant, keys: () => Object.fromEntries(values), reads: () => serviceKeyReads };
+}
+
+async function exchangePayloadFixture(row: ActorRow, actorToken: string): Promise<string> {
+  const { owner, actor, lifecycleUid } = row;
+  assert.ok(lifecycleUid);
+  const ctx = exchangeFixtureContext({ issue: async () => participantBearer(row) });
+  const server = createServer((req, res) => { void handleExchange(req, res, ctx, LOOPBACK_POLICY).catch(e => { res.statusCode = 500; res.end(String(e)); }); });
+  await new Promise<void>(resolve => { server.listen(0, "127.0.0.1", resolve); });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const url = `http://127.0.0.1:${address.port}/exchange`;
+    const headers = { "content-type": "application/json", authorization: `Bearer ${ctx.cap}` };
+    const bearer = await fetch(url, { method: "POST", headers, body: JSON.stringify({ owner, actor, actorToken }) });
+    assert.equal(bearer.status, 200);
+    const issued: unknown = await bearer.json();
+    assert.ok(issued && typeof issued === "object" && "token" in issued && typeof issued.token === "string");
+    const grant = { scope: row.scope, role: row.role ?? null, allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish, subscribe: [], endpoints: [] };
+    const resume = await fetch(url, { method: "POST", headers: { ...headers, "cotal-conversation-resume": "1" },
+      body: JSON.stringify({ owner, actor, actorToken, conversationResume: { v: 1, lifecycleUid, grant } }) });
+    assert.equal(resume.status, 200);
+    assert.deepEqual(await resume.json(), { v: 1, lifecycleUid, status: "resumed" });
+    return issued.token;
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+}
+
+async function checkStartGrantNotices() {
+  const channel = eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR });
+  const patternParent = grantActor(dir, { owner: FOREIGN, actor: "payload_pattern_parent", scope: ["spawn"], allowSubscribe: [">"], allowPublish: [] });
+  const { args } = await localSpawnFixture();
+  const start = { ...args("payload_started_agent"), owner: FOREIGN, parent: `${FOREIGN}.${patternParent.actor}`,
+    allowSubscribe: [channel], allowPublish: [], broker: { server: SERVERS } };
+  const patternGrant = await cotalAuthProvider.grantAgent(start);
+  assert.deepEqual(patternGrant.activityOnlySubscribe, [channel]);
+  const started = findManagedActor(dir, FOREIGN, start.actor);
+  assert.ok(started);
+  const filename = join(managedActorLedgerDir(dir), ledgerRowFilename(start.owner, start.actor));
+  const bytes = readFileSync(filename);
+  mock.timers.enable({ apis: ["Date"], now: Date.parse(started.grantedAt) });
+  try {
+    grantManagedActor(dir, {
+      owner: start.owner, actor: start.actor, scope: start.scope, allowSubscribe: start.allowSubscribe,
+      allowPublish: start.allowPublish, parent: start.parent, tokenHash: hashActorToken(patternGrant.actorToken),
+      lifecycleUid: start.lifecycleUid, custody: start.custody,
+    }, routed);
+  } finally { mock.timers.reset(); }
+  assert.deepEqual(readFileSync(filename), bytes);
+
+  const ownParent = grantActor(dir, { owner: OWNER, actor: "payload_own_parent", scope: ["spawn"], allowSubscribe: [">"], allowPublish: [] });
+  const ownStart = { ...start, owner: OWNER, actor: "payload_own_child", parent: `${OWNER}.${ownParent.actor}`, lifecycleUid: mintLifecycleUid() };
+  assert.equal(Object.hasOwn(await cotalAuthProvider.grantAgent(ownStart), "activityOnlySubscribe"), false);
+  const own = findManagedActor(dir, OWNER, ownStart.actor);
+  assert.ok(own);
+  assert.deepEqual(own.allowSubscribe, [channel]);
+
+  const exactParent = grantActor(dir, { owner: FOREIGN, actor: "payload_exact_parent", scope: ["spawn"], allowSubscribe: [channel, "events.>"], allowPublish: [] });
+  const exactStart = { ...start, actor: "payload_exact_child", parent: `${FOREIGN}.${exactParent.actor}`, lifecycleUid: mintLifecycleUid() };
+  assert.equal(Object.hasOwn(await cotalAuthProvider.grantAgent(exactStart), "activityOnlySubscribe"), false);
+  const exact = findManagedActor(dir, FOREIGN, exactStart.actor);
+  assert.ok(exact);
+
+  const admin = grantActor(dir, { owner: FOREIGN, actor: "payload_admin_parent", scope: ["admin"], allowSubscribe: [], allowPublish: [] });
+  const adminStart = { ...start, actor: "payload_admin_child", parent: `${FOREIGN}.${admin.actor}`, lifecycleUid: mintLifecycleUid() };
+  assert.equal(Object.hasOwn(await cotalAuthProvider.grantAgent(adminStart), "activityOnlySubscribe"), false);
+  const adminChild = findManagedActor(dir, FOREIGN, adminStart.actor);
+  assert.ok(adminChild);
+  check("start reports only the pattern-backed activity read and writes the same grant bytes", true);
+  return { start, started, own, exactParent, exact, adminChild };
+}
+
+async function checkStartedPayloadReaders(payloadWriter: CotalEndpoint, lastPayloadSeq: number, control: NatsConnection) {
+  const channel = eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR });
+  const { start, started, own, exactParent, exact, adminChild } = await checkStartGrantNotices();
+  const secret = newActorToken();
+  const legacyInput = { owner: FOREIGN, actor: `pa_${"p".repeat(26)}`, lifecycleUid: mintLifecycleUid(), tokenHash: secret.tokenHash,
+    scope: [], allowSubscribe: [channel], allowPublish: [], custody: start.custody, parent: start.parent };
+  const path = join(managedActorLedgerDir(dir), ledgerRowFilename(FOREIGN, legacyInput.actor));
+  writeFileSync(path, JSON.stringify({ ...legacyInput, ver: 1, grantedAt: new Date().toISOString() }), { mode: 0o600 });
+  const legacy = findManagedActor(dir, FOREIGN, legacyInput.actor);
+  assert.ok(legacy);
+  const rewritten = grantManagedActor(dir, { ...legacyInput, label: "retained" }, false, legacy);
+  assert.equal(findManagedActor(dir, FOREIGN, legacy.actor)?.label, "retained");
+  assert.deepEqual(rewritten.allowSubscribe, [channel]);
+  const person = participantRows.find(row => row.actor === "payload_explicit");
+  assert.ok(person);
+  const before = readFileSync(path, "utf8");
+  const child = (actor: string, parent: string | undefined, allowSubscribe: string[], scope: string[] = []) =>
+    grantManagedActor(dir, { owner: FOREIGN, actor, parent, allowSubscribe, allowPublish: [], scope, custody: { kind: "foreground" },
+      lifecycleUid: mintLifecycleUid(), tokenHash: newActorToken().tokenHash });
+  const parentless = child("payload_operator_child", undefined, [channel]);
+  const middle = child("payload_middle", `${FOREIGN}.${exactParent.actor}`, ["events.>"], ["spawn"]);
+  const leaf = child("payload_leaf", `${FOREIGN}.${middle.actor}`, [channel]);
+  const completeMiddle = child("payload_complete_middle", `${FOREIGN}.${exactParent.actor}`, [channel], ["spawn"]);
+  const completeLeaf = child("payload_complete_leaf", `${FOREIGN}.${completeMiddle.actor}`, [channel]);
+  const patterns = [">", "events.>", `events.${OWNER}.>`].map((pattern, i) => child(`payload_child_pattern_${i}`, start.parent, [pattern]));
+  const readers = await Promise.all([
+    ...[own, exact, person, adminChild, parentless, completeLeaf].map(async row => ({ row, bearer: await participantBearer(row), details: true })),
+    ...[started, leaf, ...patterns].map(async row => ({ row, bearer: await participantBearer(row), details: false })),
+    exchangePayloadFixture(rewritten, secret.actorToken).then(bearer => ({ row: rewritten, bearer, details: false })),
+  ]);
+  const live = await connectPayloadReaders(readers);
+  const seq = await checkPayloadReads(payloadWriter, lastPayloadSeq, "fresh", live);
+  assert.equal(readFileSync(path, "utf8"), before);
+  check("foreign tool details follow exact starter grants while activity follows channel grants", true);
+  check("a rewritten grant still exchanges, resumes and reads activity for the stored name", true);
+
+  const { grantedAt: _grantedAt, ...middleGrant } = middle;
+  assert.ok(middle.lifecycleUid && middle.tokenHash && middle.custody);
+  grantManagedActor(dir, { ...middleGrant, lifecycleUid: middle.lifecycleUid, tokenHash: middle.tokenHash, custody: middle.custody, allowSubscribe: [channel] });
+  const reconnect = live.filter(item => item.details || item.actor === leaf.actor);
+  await Promise.all(reconnect.map(item => item.reader.reconnect()));
+  const reconnected = await checkPayloadReads(payloadWriter, seq, "reconnected", reconnect.map(item => item.actor === leaf.actor ? { ...item, details: true } : item));
+  check("the full starter chain and the own-owner and admin grants retain live and historical reads on reconnect", true);
+
+  const exactReader = reconnect.find(item => item.actor === exact.actor);
+  const info = exactReader?.connection.current?.info;
+  assert.ok(exactReader && info);
+  const stream = eventPayloadStream(space), oldName = historyReaderConsumer(calloutReaderId(info.server_id, info.client_id), 0);
+  const inspector = await jetstreamManager(control);
+  await inspector.consumers.add(stream, { name: oldName, ack_policy: AckPolicy.None, mem_storage: true,
+    filter_subject: eventPayloadSubject(space, OWNER, PAYLOAD_ACTOR), inactive_threshold: 60_000_000_000 });
+  grantActor(dir, { ...exactParent, allowSubscribe: ["events.>"] });
+  const revoked = reconnect.filter(item => item.actor === exact.actor || item.actor === leaf.actor || item.actor === person.actor);
+  await Promise.all(revoked.map(item => item.reader.reconnect()));
+  const next = await checkPayloadReads(payloadWriter, reconnected, "narrowed", revoked.map(item => ({ ...item, details: item.actor === person.actor })));
+  const current = exactReader.connection.current;
+  assert.ok(current?.info && current.info.client_id !== info.client_id);
+  await assert.rejects(() => current.request(`$JS.API.CONSUMER.MSG.NEXT.${stream}.${oldName}`, enc(JSON.stringify({ batch: 1, no_wait: true })), { timeout: 1500 }), /permission/i);
+  assert.equal((await inspector.consumers.info(stream, oldName)).name, oldName);
+  await inspector.consumers.delete(stream, oldName);
+  check("at the next connect a narrowed starter hands on activity only", true);
+  await Promise.all(live.map(item => item.reader.stop()));
+  const afterChat = await checkChatPayloadReaders(payloadWriter, next);
+  await checkOtherPayloadMints(payloadWriter, afterChat);
+}
+
+async function connectPayloadReaders(readers: { row: Pick<ActorRow, "actor" | "lifecycleUid"> & { owner?: string }; bearer?: string; creds?: string; observer?: boolean; details: boolean }[]) {
+  const channel = eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR });
+  return Promise.all(readers.map(async ({ row, bearer, creds, observer, details }) => {
+    const connection: { current?: NatsConnection } = {};
+    const reader = new CotalEndpoint({ space, servers: SERVERS, ...(bearer ? { bearer, sentinelCreds: callout.sentinelCreds } : { creds }),
+      lifecycleUid: row.lifecycleUid, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false,
+      onConnection: nc => { connection.current = nc; },
+      card: { name: row.actor, kind: "endpoint", ...(row.owner !== undefined ? { owner: row.owner, actor: row.actor } : {}) } });
+    endpoints.push(reader);
+    reader.on("error", () => {});
+    const activity = new Set<string>(), payloads = new Set<string>();
+    reader.tap((_subject, message) => { if (message) activity.add(textOf(message)); },
+      { subject: chatSubject(space, OWNER, PAYLOAD_ACTOR, channel) });
+    reader.tap((_subject, message) => { if (message) payloads.add(message.id); },
+      { subject: eventPayloadSubject(space, OWNER, PAYLOAD_ACTOR) });
+    await reader.start();
+    return { reader, connection, activity, payloads, observer, details, actor: row.actor };
+  }));
+}
+
+async function checkPayloadReads(payloadWriter: CotalEndpoint, lastPayloadSeq: number, phase: string,
+  live: Awaited<ReturnType<typeof connectPayloadReaders>>): Promise<number> {
+  const channel = eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR });
+  const activityText = `payload-rule activity ${phase}`, id = `payload-rule-${phase}`;
+  await wait(500);
+  await payloadWriter.multicast(activityText, { channel });
+  const { ack } = await payloadWriter.publishEventPayload({ id, expectedLastSubjectSeq: lastPayloadSeq, parts: [{ kind: "text", text: "live payload" }] });
+  for (let i = 0; i < 100 && !live.every(({ activity, payloads, details }) => activity.has(activityText) && (payloads.has(id) || !details)); i++) await wait(20);
+  for (const { reader, activity, payloads, observer, details, actor } of live) {
+    const options = { limit: 10, signal: AbortSignal.timeout(5000) };
+    const history = observer ? await reader.channelHistory(channel, options) : (await reader.channelHistoryPage(channel, options)).items;
+    assert.ok(history.some(message => textOf(message) === activityText), `${actor} reads retained activity`);
+    const read = () => reader.eventPayloadHistory(OWNER, PAYLOAD_ACTOR, { limit: 10, signal: AbortSignal.timeout(5000) });
+    if (details) assert.ok((await read()).some(message => message.id === id), `${actor} reads retained payload`);
+    else await assert.rejects(read, /permission/i);
+    assert.deepEqual([activity.has(activityText), payloads.has(id)], [true, details], `${actor} live events`);
+  }
+  return ack.seq;
+}
+
+async function checkChatPayloadReaders(payloadWriter: CotalEndpoint, lastPayloadSeq: number) {
+  const channel = eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR });
+  const chat = async (subject: string, allowSubscribe: string[], details: boolean) => {
+    const owner = deriveOwnerToken("s".repeat(32), subject);
+    const parentUid = mintLifecycleUid(), lifecycleUid = mintLifecycleUid(), actor = `chat_${"b".repeat(26)}`;
+    grantActor(dir, { owner, actor: CHAT_PARENT_ACTOR, scope: [], allowSubscribe, allowPublish: [], lifecycleUid: parentUid });
+    const now = Date.now();
+    createPendingChatSessionRow(dir, { owner, actor, lifecycleUid, allowSubscribe: [channel], allowPublish: [], scope: [],
+      holderHash: chatHolderHash(actor), admittedAt: now, expiresAt: now + 60_000, state: "pending",
+      parentPin: { actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid, headRevision: 1, rowDigest: "e".repeat(64) } });
+    advanceChatSessionRow(dir, { owner, actor, lifecycleUid }, { state: "active" });
+    const row = { owner, actor, lifecycleUid };
+    return { row, bearer: await participantBearer(row), details };
+  };
+  // The host-side fixture seeds active chat rows; the broker still mints via the shipped chat resolver.
+  const live = await connectPayloadReaders([
+    await chat("chat-pattern", ["events.>"], false), await chat("chat-exact", [channel], true),
+  ]);
+  const seq = await checkPayloadReads(payloadWriter, lastPayloadSeq, "chat", live);
+  await Promise.all(live.map(item => item.reader.stop()));
+  check("signed-in chats read activity, and only the exact starter grant gives tool details", true);
+  return seq;
+}
+
+async function checkOtherPayloadMints(payloadWriter: CotalEndpoint, lastPayloadSeq: number) {
+  const channel = eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR });
+  const compiled = async (actor: string, exact: boolean) => {
+    const placement = await placeLiteralRows({ rows: rowsOf(exact ? { exact: [channel] } : { literals: [channel] }),
+      previousRead: [], existingChannels: [channel], protectedRead: [], checks: [{ label: "fixture", max: 64_000, measure: lists => JSON.stringify(lists).length }] });
+    if (placement.kind !== "accept") throw new Error("fixture grant did not fit");
+    const lifecycleUid = mintLifecycleUid();
+    const creds = await mintCreds(auth, newIdentity(), "agent", { ...placement.lists, lifecycleUid, principal: { owner: FOREIGN, actor } });
+    return { row: { actor, lifecycleUid, owner: FOREIGN }, creds, details: exact };
+  };
+  const live = await connectPayloadReaders([
+    await compiled("compiled_literal", false), await compiled("compiled_exact", true),
+  ]);
+  const seq = await checkPayloadReads(payloadWriter, lastPayloadSeq, "compiled", live);
+  await Promise.all(live.map(item => item.reader.stop()));
+  check("compiled literal and exact policies mint their recorded event reads", true);
+
+  // Static seats use the default local principal. Elevated views use their own read policy.
+  const staticUid = mintLifecycleUid(), identity = newIdentity();
+  const staticCreds = await mintCreds(auth, identity, "agent", { lifecycleUid: staticUid, allowSubscribe: ["events.>"] });
+  const view = async (profile: "observer" | "admin") => ({ row: { actor: profile, lifecycleUid: mintLifecycleUid() },
+    creds: await mintCreds(auth, newIdentity(), profile), observer: true, details: profile === "admin" });
+  const governed = async (profile: "observer" | "admin") => ({ row: { actor: profile, lifecycleUid: mintLifecycleUid() }, observer: true,
+    creds: await mintCreds(auth, newIdentity(), profile, { governedRead: { allowSubscribe: [channel], literalSubscribe: [], denySubscribe: [], eventActors: [] } }),
+    details: profile === "observer" });
+  const other = await connectPayloadReaders([
+    { row: { actor: identity.id, lifecycleUid: staticUid }, creds: staticCreds, details: false }, await view("observer"), await view("admin"),
+    await governed("observer"), await governed("admin"),
+  ]);
+  await checkPayloadReads(payloadWriter, seq, "profiles", other);
+  await Promise.all(other.map(item => item.reader.stop()));
+  check("static agent, observer and admin mints keep their event read policy", true);
 }
 
 async function withLocalRegistry<T>(fn: () => Promise<T>): Promise<T> {
@@ -481,7 +729,9 @@ try {
   const routingNc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(mgrCreds)), inboxPrefix: `_INBOX_${idFromCreds(mgrCreds)}`, reconnect: false });
   raws.push(routingNc);
   readPluginChannelState = pluginChannelStateResolver(await jetstreamManager(routingNc, { checkAPI: false }), space);
-  await seedChannelRegistry({ servers: SERVERS, space, creds: mgrCreds, file: { defaults: { replay: true }, channels: { general: { replay: true, deliveryClass: "live" } } } });
+  await seedChannelRegistry({ servers: SERVERS, space, creds: mgrCreds, file: { defaults: { replay: true }, channels: {
+    general: { replay: true, deliveryClass: "live" }, [eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR })]: { replay: true, deliveryClass: "live" },
+  } } });
   const mgr = new CotalEndpoint({ space, servers: SERVERS, creds: mgrCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
   mgr.on("error", () => {}); await mgr.start(); endpoints.push(mgr);
   const pId = newIdentity(), uidP = mintLifecycleUid();
@@ -493,6 +743,8 @@ try {
   // The shipped callout and permission builder. The ledger row grants the admin scope the view needs.
   const calloutNc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(callout.calloutCreds)) });
   raws.push(calloutNc);
+  const ledgerAcl = ledgerAclResolver(dir, NO_AGENT_LINKS);
+  const chatAcl = chatAwareAclResolver(dir, ledgerAcl), routedChatAcl = chatAwareAclResolver(dir, token => ledgerAcl(token, true));
   startAuthCallout(calloutNc as never, {
     xkeySeed: callout.xkey.seed,
     authAccount: { pub: callout.account.pub, signingSeed: callout.account.signingSeed },
@@ -500,10 +752,10 @@ try {
     space,
     token: { key: publicKey as never, issuer: ISS },
     recordIssuance: async () => {},
-    authorizeActor: async (t) => { if (!t.act.view) await ledgerAuthorizeConnect(dir, NO_AGENT_LINKS)(t); },
+    authorizeActor: async (t) => { if (!t.act.view && !chatSessionAliasPresent(dir, t.owner, t.act.actor)) await ledgerAuthorizeConnect(dir, NO_AGENT_LINKS)(t); },
     permissionsFor: calloutPermissions((t, enabled) => t.act.view
       ? { allowSubscribe: ["general"], allowPublish: [], lifecycleUid: smokeUid, scope: ["admin"] }
-      : ledgerAclResolver(dir, NO_AGENT_LINKS)(t, enabled), undefined, undefined, undefined, undefined, undefined, resolveRouting),
+      : (enabled ? routedChatAcl : chatAcl)(t), undefined, undefined, undefined, undefined, undefined, resolveRouting),
     log: (l) => {
       if (routed && l.includes("outcome=denied")) calloutDenials.push(l);
       if (/denied|drop|fail/i.test(l)) console.log("  [callout]", l);
@@ -649,13 +901,14 @@ try {
   const payloadUid = mintLifecycleUid();
   const payloadWriter = new CotalEndpoint({
     space, servers: SERVERS, lifecycleUid: payloadUid,
-    creds: await mintCreds(auth, newIdentity(), "agent", { principal: { owner: OWNER, actor: PAYLOAD_ACTOR }, lifecycleUid: payloadUid }),
+    creds: await mintCreds(auth, newIdentity(), "agent", { principal: { owner: OWNER, actor: PAYLOAD_ACTOR }, lifecycleUid: payloadUid,
+      allowPublish: [eventChannel({ owner: OWNER, actor: PAYLOAD_ACTOR })] }),
     channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false,
     card: { name: "payload_writer", kind: "endpoint", owner: OWNER, actor: PAYLOAD_ACTOR },
   });
   endpoints.push(payloadWriter);
   await payloadWriter.start();
-  await payloadWriter.publishEventPayload({ id: "participant-payload-probe", expectedLastSubjectSeq: 0, parts: [{ kind: "text", text: "retained payload" }] });
+  const retainedPayload = await payloadWriter.publishEventPayload({ id: "participant-payload-probe", expectedLastSubjectSeq: 0, parts: [{ kind: "text", text: "retained payload" }] });
   const PAYLOAD = eventPayloadStream(space);
   const payloadBase = (await jsm.streams.info(PAYLOAD)).state.consumer_count;
   for (const row of participantRows) {
@@ -691,6 +944,7 @@ try {
     await participant.stop();
   }
 
+  await checkStartedPayloadReaders(payloadWriter, retainedPayload.ack.seq, control);
   await checkRoutedCallout(control);
   console.log(`  counts ${JSON.stringify({ reads: READS, answered, base, afterReads, outcome, survives, again, afterReconnect })}`);
 } finally {

@@ -957,6 +957,8 @@ rejects it the Next says to run the follow again, which mints one from the curre
 `--json` each line is one record: `{"schemaVersion":1,"stream":"history","type":<type>,"target":…,"receivedAt":…,"data":…}`.
 When the follow starts, it writes a `snapshot` holding the window, then one `event` per message
 that matches the filters. A time-based `--since` applies to both the snapshot and live messages.
+In a finite JSON read, a follow snapshot, or a follow event, a reply includes `replyTo` with the
+original message ID. A message without a reply parent omits `replyTo`.
 A sequence cutoff applies only to the snapshot because live events have no `seq`.
 An `error` record names a failure on the live feed, and a lost
 connection is one `TARGET_UNAVAILABLE` error. A

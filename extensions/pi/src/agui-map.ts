@@ -35,7 +35,7 @@ function resultContent(content: unknown): string {
  * Escape lands during a tool call, Pi 0.84.3 records the next reply as an `error` carrying the
  * platform's AbortError text instead (measured live). A timeout's abort reads differently.
  */
-function stopped(message: NonNullable<PiSessionEntry["message"]>): boolean {
+export function stopped(message: NonNullable<PiSessionEntry["message"]>): boolean {
   return message.stopReason === "aborted" || (message.stopReason === "error" && message.errorMessage === "This operation was aborted");
 }
 

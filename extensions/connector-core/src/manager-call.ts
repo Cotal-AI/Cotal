@@ -9,6 +9,7 @@ import {
   unansweredRequest,
   undeclaredArg,
   undeclaredArgInstance,
+  refusedUnsent,
   type CotalEndpoint,
   type ControlReply,
   type GoalResultFact,
@@ -33,6 +34,7 @@ import {
   type ResolvedService,
 } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
+import type { ManagerReply } from "./agent-port.js";
 import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
 import { invokeWithStaticManagerRoute, staticSelfManagerInstance } from "./static-manager-route.js";
@@ -214,7 +216,7 @@ export class AgentManagerCalls {
     command: string,
     args: Record<string, unknown> | undefined,
     opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; instanceId?: string } = {},
-  ): Promise<ControlReply & { instanceId?: string; outcome?: "executed" | "not-executed" | "unknown" }> {
+  ): Promise<ManagerReply> {
     const clean = args === undefined ? undefined : Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined));
     let r: EpAttributedReply;
     let dropBearer: (() => void) | undefined;
@@ -289,7 +291,7 @@ export class AgentManagerCalls {
         };
         const undeclared = undeclaredArg(e);
         if (undeclared !== undefined && command !== "status")
-          return { ...controlReplyFromThrown(e, await this.undeclaredArgMessage(command, e, undeclared)), ...(e.outcome ? { outcome: e.outcome } : {}) };
+          return { ...controlReplyFromThrown(e, await this.undeclaredArgMessage(command, e, undeclared)), ...(e.outcome ? { outcome: e.outcome } : {}), ...(refusedUnsent(e) ? { unsentArg: undeclared } : {}) };
         const unknownDefinition = command === "define-persona" && e.outcome !== "not-executed" &&
           e.code === "deadline-exceeded" && e.details?.some(d => d.kind === EP_UNANSWERED && d.command === command);
         const unknownYield = command === "turn-yield" && e.code === "deadline-exceeded" && e.outcome === "unknown" &&

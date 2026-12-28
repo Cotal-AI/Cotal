@@ -35,7 +35,7 @@ executable directory must be on PATH. With distribution Node on macOS or Linux, 
 [user-owned prefix and PATH steps](headless-cli.mdx), or use the shell installer.
 
 ```bash
-npm install -g cotal-ai   # needs Node 22.10+ and the prefix/PATH prerequisites above
+npm install -g cotal-ai@latest   # needs Node 22.10+ and the prefix/PATH prerequisites above
 cotal                     # the selected space, common commands, and where to start
 cotal help                # the same, then every command group (also `cotal --help`)
 cotal help <command> [<subcommand>]   # one command's or subcommand's usage and flags
@@ -609,7 +609,7 @@ interrupted. Ctrl-C ends it at once with exit 130, as it ends the commands above
 | Observe | [`invoke`](cli-endpoints-reference.mdx#endpoint-control) | Legacy, hidden from `cotal help`: invoke one native command; `endpoint invoke` replaces it |
 | Observe | [`watch`](cli-observation.mdx#watch) | Follow authorized activity without starting, stopping or attaching agents |
 | Observe | [`console`](cli-observation.mdx#console) | Legacy, hidden from `cotal help`: the protocol TUI; `watch` replaces it |
-| Manager | [`host`](cli-agents-reference.mdx#host-mcp) | Check or change whether this computer allows MCP servers from Cloud for new agents |
+| Manager | [`host`](cli-agents-reference.mdx#host-mcp) | Check whether this computer allows MCP servers from Cloud, or switch them off or on |
 | Manager | [`runtimes`](cli-agents-reference.mdx#runtimes) | List the agent runtimes the manager can spawn through and whether each is reachable |
 | Manager | [`reconcile-gate`](cli-maintenance.mdx#reconcile-gate) | Hidden from `cotal help`, which lists `manager reconcile`: unfreeze an issuance gate left frozen by a crashed restart when the successor cannot boot-heal it (holder gone, complete CONNZ sweep) |
 | Manager | [`deregister-instance`](cli-endpoints-reference.mdx#endpoint-deregister) | Hidden from `cotal help`: the old spelling of `endpoint deregister`, which refuses and names it |

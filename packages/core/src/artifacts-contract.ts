@@ -39,8 +39,9 @@ export const ARTIFACTS_PIN_COMMAND = "pin";
 export const ARTIFACTS_SHARE_COMMAND = "share";
 export const ARTIFACTS_UNSHARE_COMMAND = "unshare";
 
-/** The largest artifact where the server holds the upload in its own memory until the commit, and on a store
- *  that takes bytes directly and does not declare its own limit (`ArtifactStoreDirect.maxObjectBytes`). */
+/** The largest upload that the server holds in its own memory until the commit. It is also the largest artifact
+ *  on a store that takes bytes directly and does not declare its own limit (`ArtifactStoreDirect.maxObjectBytes`),
+ *  and on one that takes no upload block by block (`ArtifactStoreSpace.uploads`). */
 export const ARTIFACT_MAX_BYTES = 256 * 1024 * 1024;
 /** Concurrent staged uploads one caller lifecycle may hold. */
 export const ARTIFACT_MAX_STAGED_UPLOADS = 4;

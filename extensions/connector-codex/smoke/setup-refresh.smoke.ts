@@ -123,6 +123,7 @@ function runSetupCase(root: string, platform: keyof typeof desktopPaths | "path"
     const plugin = join(cotalHome, "codex-plugin/plugins/cotal");
     const mcp = JSON.parse(readFileSync(join(plugin, ".mcp.json"), "utf8"));
     assert.equal(mcp.mcpServers.cotal.command, alias);
+    assert.equal(mcp.mcpServers.cotal.supports_parallel_tool_calls, true);
     const cliRecord = JSON.parse(readFileSync(join(plugin, "dist/cli.json"), "utf8"));
     assert.equal(cliRecord.argv[0], alias);
     if (platform !== "path") {

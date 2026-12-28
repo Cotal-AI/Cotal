@@ -53,7 +53,7 @@ import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js"
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
-import { receiveThrough, type LogicPort } from "./agent-port.js";
+import { receiveThrough, type LogicPort, type ManagerReply } from "./agent-port.js";
 import { holdLogicPort } from "./agent-port-held.js";
 import type { EventPlanePort } from "./agent-owner-events.js";
 import {
@@ -65,7 +65,7 @@ import {
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
   notConnectedText,
-  pauseAnswerCandidate,
+  pauseAnswerCandidate, wakesAfterManagerRecovery,
   sleep,
   waitForStop,
   type ConnectionState,
@@ -423,10 +423,9 @@ export class MeshAgent extends EventEmitter {
     return this._stopping;
   }
 
-  /** Whether the cooperative sleep quiesce gate is currently raised. */
-  get quiesced(): boolean {
-    return this.quiesceGate.quiesced;
-  }
+  get quiesced(): boolean { return this.quiesceGate.quiesced; }
+
+  retryAfterManagerRecovery(): boolean { return wakesAfterManagerRecovery(this, this.settledTurns.values()) && this.ep.retryAfterManagerRecovery(); }
 
   /** Raise the sleep quiesce gate: hold incoming deliveries unacked and block presence writes. */
   quiesce(): void {
@@ -645,7 +644,7 @@ export class MeshAgent extends EventEmitter {
       warn: (msg) => this.log(msg), onNamed: () => this.naming?.end(),
       showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
       policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
-      mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
+      mcpConsent: this.options.mcpConsent ?? "off", mcpLookAgain: this.config.mcpLookAgain, dispatcher: this.options.commands,
       onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(), asleep: () => this.quiesced, watchChanges: (changing) => { this.turns.ownerChanging = changing; },
       onOptionPendingChanged: (pending) => this.emit("option-pending", pending),
     };
@@ -851,20 +850,20 @@ export class MeshAgent extends EventEmitter {
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
    *  about to see the request, which ends its sender's chance to cancel it, so call this just before
    *  showing and choose only what will be shown. A request whose take is refused or not yet decided
-   *  is left out. Never throws. */
+   *  is left out. A `peek` shows without handing over. Never throws. */
   async takeChosen(
     scope: InboxScope,
     choose: (preview: InboxItem[]) => readonly InboxItem[],
-    waitMs?: number,
+    waitMs?: number, peek?: boolean,
   ): Promise<InboxItem[]> {
     if (this.quiesced) return [];
-    return this.inboxState.takeChosen(scope, choose, waitMs);
+    return this.inboxState.takeChosen(scope, choose, waitMs, peek);
   }
 
   /** How many role requests are held because their take is pending or could not be decided, and why. */
-  heldTakes(): { count: number; detail?: string } {
-    return this.inboxState.heldTakes();
-  }
+  heldTakes(): { count: number; detail?: string } { return this.inboxState.heldTakes(); }
+  /** Record that a peek showed these messages in full, so that an answer naming one by its id settles it. */
+  notePeeked(ids: readonly string[]): void { this.inboxState.notePeeked(ids); }
 
   /** Mark a surfaced batch as mid-delivery, so the overflow valve will not evict it out from under
    *  the host. Pair with {@link releaseInFlight} on the delivery verdict, whichever way it goes.
@@ -1187,7 +1186,7 @@ export class MeshAgent extends EventEmitter {
     command: string,
     args: Record<string, unknown> | undefined,
     opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; instanceId?: string } = {},
-  ): Promise<ControlReply & { instanceId?: string; outcome?: "executed" | "not-executed" | "unknown" }> {
+  ): Promise<ManagerReply> {
     return this.managerCalls.managerInvoke(command, args, opts);
   }
 
@@ -1337,7 +1336,7 @@ export class MeshAgent extends EventEmitter {
     send: (...args) => this.send(...args),
   });
 
-  async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ControlReply & { instanceId?: string }> { return this.supervision.spawn(name, role, opts); }
+  async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ManagerReply> { return this.supervision.spawn(name, role, opts); }
   async inspectModel(name: string, instance?: string): Promise<{ ok: true; model?: string } | { ok: false; error: string; unreported?: true }> { return this.supervision.inspectModel(name, instance); }
   async listManagerEndpoints(input: RegistryEndpointsInput, instance?: string): Promise<
     | { none: string }
@@ -1392,7 +1391,7 @@ export class MeshAgent extends EventEmitter {
     requireConnected: (...args) => this.requireConnected(...args),
     settledChannelAccess: () => this.settledChannelAccess(),
     roleHolders: (...args) => this.roleHolders(...args),
-    unanswered: () => this.unanswered,
+    unanswered: () => this.unanswered, repliedTo: (id) => { if (!this.quiesced) this.inboxState.commitAnswered(id); },
   });
   setContextId(contextId: string | undefined): void { return this.messaging.setContextId(contextId); }
   withCorrelation<T>(correlation: Correlation, fn: () => T): T { return this.messaging.withCorrelation(correlation, fn); }

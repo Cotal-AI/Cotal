@@ -41,6 +41,10 @@ Set `supportsLaunchValidation: true` if `buildLaunch` can validate arguments wit
 When `opts.validateOnly` is true, run the same argument checks but create no launch files or session state.
 Return `{ command: "", args: [] }` after validation. The CLI uses this mode before provisioning
 and when previewing a direct launch. The returned spec is not executed.
+For preparation that can block the Manager, such as copying a transcript, provide an optional
+`buildManagedLaunch(opts)` that awaits the work outside the Manager's event loop. It takes the same
+input, honors `validateOnly`, and returns a `LaunchSpec` or a promise for it. Direct launchers still
+call `buildLaunch`.
 The resulting process must connect to the broker with the supplied identity and expose the mesh integration inside the agent application.
 Starting an ordinary application process alone does not join it to the mesh.
 
@@ -146,6 +150,12 @@ Use the flag to reject options that would change the selected session or store o
 Do not accept the flag or source from a caller or persist them in launch state. If the connector declares `supportsLaunchValidation`, the manager checks launch options with `validateOnly` before provisioning the seat.
 A connector that can recover its own fork can return an opaque `resumeRecordSource`. The fork record uses that reference as its `source`. The Manager shows and preserves the reference in place of the original session ID. When it passes the reference back as `resume`, open only the retained copy and refuse if it is gone.
 For a live source, declare `supportsSnapshotFork` and serve `fork-source` on the per-launch authenticated local control socket. Report the exact runtime and native session with the export digest. Return bytes only for a matching digest, and never expose the digest or bytes on the mesh. The destination must check the snapshot and fork it independently. Keep `supportsResume` unset if the connector still refuses raw-ID resumes. Such a connector can still declare `sessions`: the Manager then lists its saved rows, and a launch receives a listed row only through its handle.
+
+A connector supporting the local file form declares `supportsFileSnapshotFork`. With `file: true`
+the seat offers the revision and byte count. With a matching revision and the Manager's local
+capture name it publishes the complete snapshot privately and returns the same proof, without
+inline bytes. The Manager passes the verified open descriptor as `resumeSource.snapshotFile` and
+closes it when the launch finishes. Older peers keep the bounded 2 MiB inline form.
 See [saved sessions before launch](control-discovery.mdx#harness-sessions).
 
 ## Keep launch files private [#private-launch-files]
@@ -228,6 +238,15 @@ reaches the child in `COTAL_CONTROL_SOCKET`. The key and version reach it in the
 (`controlKey` and `controlVersion`), never in command arguments. A connector's `buildLaunch` returns
 the endpoint as `LaunchSpec.control`, and the Manager keeps it in memory for its stop and session
 calls. The Hermes launcher mints its own endpoint for its sidecar and gateway and returns none.
+
+A connector that reports `retryAfterManagerRecovery: true` in its local `version` reply accepts
+`{"op":"retry-after-manager-recovery"}` on that same endpoint. The Manager sends this hint to its
+own local launches when its broker connection returns. The request carries no other fields and
+gives no access. The agent may then try once before its wait is over: its next broker connection, or
+a token renewal that got no answer at all. The waits before later tries stay as long as they were.
+The agent ignores the hint when it is stopped, when its run has ended, after a refused credential,
+and while the exchange has asked it to wait. A connector that does not report the operation keeps
+its own retry schedule.
 
 Off Windows each launch's socket sits in a directory of its own, `cotal-ctl-<id>` under the temp
 directory, where `<id>` is derived from the key. The launcher creates the directory with mode `0700`

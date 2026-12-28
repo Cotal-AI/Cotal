@@ -15,7 +15,7 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath, SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, findMesh, findPreparedSpace, FROM_CLOUD_NOTICE, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
 import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -445,8 +445,8 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
       const spacesPending = restarted === true && spaces.length === 0 && registration.desiredRevision === undefined;
       const result = { account: registration.sub, label: registration.label, computer: registration.computer, machineId: registration.machineId, spaces, spacesPending, steps, ...(unit ? { unit } : {}) };
       if (!pending) {
-        steps.push({ step: "register", outcome: "registered", detail: `This computer is registered with the account. ${SKILLS_FROM_CLOUD_NOTICE}` });
-        opts.report(SKILLS_FROM_CLOUD_NOTICE);
+        steps.push({ step: "register", outcome: "registered", detail: `This computer is registered with the account. ${FROM_CLOUD_NOTICE}` });
+        opts.report(FROM_CLOUD_NOTICE);
       }
       if (!spacesPending) return result;
       if (!pending) opts.report("account: waiting for the account to confirm which spaces use this computer");
@@ -511,6 +511,9 @@ function refuseOtherSpace(opts: SetupOptions, answer: SpaceAnswer): void {
   }
 }
 
+/** Why a sign-in failed, as a native code. One that got no answer has its own, because `UNREACHABLE` says that of the space. */
+const signInFailure = (reason: string): string => reason === "unreachable" ? "SIGN_IN_UNREACHABLE" : reason.toUpperCase().replaceAll("-", "_");
+
 /** Sign in when needed. The answer is what the space said, or undefined where it was asked before the sign-in. */
 async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], ask: SpaceCheck): Promise<SpaceAnswer | undefined> {
   const answer = await askSpace(opts, ask);
@@ -557,7 +560,7 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[], ask: Space
   const r = reply.result;
   if (r.outcome === "failed") {
     if (r.reason === "local-state-error") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", r.message, { native: { code: r.reason.toUpperCase() }, remedy: r.remedy });
-    const native = { native: { code: r.reason.toUpperCase().replaceAll("-", "_") } };
+    const native = { native: { code: signInFailure(r.reason) } };
     if (r.reason === "unreachable" || r.reason === "authorization-refused") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${r.message}; no session was saved and nothing was registered`, native);
     if (r.reason === "denied" || r.reason === "expired") throw new CommandFailure("refused", "PERMISSION_DENIED", `${r.message}; no session was saved and nothing was registered`, native);
     throw new CommandFailure("failed", "OPERATION_FAILED", `${r.message}; a session may have been saved before the failure, so run this again`, native);
@@ -717,7 +720,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       if (signed.result.outcome === "failed") {
         const failed = signed.result;
         if (failed.reason === "local-state-error") throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", failed.message, { native: { code: failed.reason.toUpperCase() }, remedy: failed.remedy });
-        throw new CommandFailure("refused", failed.reason === "unreachable" || failed.reason === "authorization-refused" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED", failed.message, { native: { code: failed.reason.toUpperCase().replaceAll("-", "_") }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });
+        throw new CommandFailure("refused", failed.reason === "unreachable" || failed.reason === "authorization-refused" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED", failed.message, { native: { code: signInFailure(failed.reason) }, remedy: `run ${codeSpan(daemonCommandCopy("login", opts.daemonHome, [["--idp", opts.idp]]))}` });
       }
       credentialsRemoved(signed.result);
       steps.push({ step: "sign-in", outcome: "signed-in", detail: `signed in as ${signed.result.label || signed.result.sub}` });
