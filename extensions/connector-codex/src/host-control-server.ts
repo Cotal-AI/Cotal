@@ -58,12 +58,16 @@ async function handleCodexControlRequest(
   const op = frame.op;
   if (op === "shutdown") { sendSealed(sock, seal, { ok: true }); deps.onShutdown(); return; }
   const worker = deps.getWorker();
+  if (op === "retry-after-manager-recovery") {
+    sendSealed(sock, seal, { ok: Object.keys(frame).length === 1 && (worker.agent.retryAfterManagerRecovery?.() ?? false) });
+    return;
+  }
   if (op === "session") {
     const sessionId = worker.controlOpts().onSession?.();
     sendSealed(sock, seal, sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" });
     return;
   }
-  if (op === "version") { sendSealed(sock, seal, { ok: true, version: worker.version }); return; }
+  if (op === "version") { sendSealed(sock, seal, { ok: true, version: worker.version, retryAfterManagerRecovery: typeof worker.agent.retryAfterManagerRecovery === "function" }); return; }
   if (op === "quiesce") { sendSealed(sock, seal, await runQuiesce(worker)); return; }
   if (op === "unquiesce") { sendSealed(sock, seal, await runUnquiesce(worker)); return; }
   if (op === "upgrade-connector") {

@@ -387,6 +387,8 @@ export class CotalEndpoint extends EventEmitter {
     if (!this.lifecycle.stopped && this.lifecycle.reestablishing && !this.lifecycle.rebuildPromise) this.reconnection.kickBackoff();
   }
 
+  retryAfterManagerRecovery(): boolean { return this.credentials.retryAfterManagerRecovery(() => this.retryNow()); }
+
   /** Manual reconnect: retire the current connection and rebuild without stopping. Only
    *  already-sent endpoint requests can keep their reply waits for up to five seconds. Serialized via
    *  {@link EndpointReconnect.rebuild}, and interruptible — if a backoff is in flight, kick it so the attempt

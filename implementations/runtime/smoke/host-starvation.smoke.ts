@@ -48,10 +48,24 @@ import {
   readCheckpointSettle,
   readCheckpointStatus,
   eptReqStreamName,
+  eptStreamName,
+  eptSubject,
+  recordsBucket,
+  chatSubject,
+  wfjStreamName,
+  EpEnvelopeError,
+  EP_UNANSWERED,
 } from "@cotal-ai/core";
-import { EffectError } from "@cotal-ai/lang";
-import { NoRespondersError, RequestError, TimeoutError } from "@nats-io/transport-node";
+import { Cancelled, EffectError } from "@cotal-ai/lang";
+import { JetStreamError } from "@nats-io/jetstream";
+import { NoRespondersError, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { MeshHandler, EpfSettleWatcher } from "../src/index.js";
+import { outlastOutages, throughOutages } from "../src/broker-away.js";
+import { createRunPauseHost } from "../src/run-pause-host.js";
+import { createRunScopeAuthority, RunScopeDenied } from "../src/run-scope-authority.js";
+import { createRunWaitHost } from "../src/run-wait-host.js";
+import { PauseTimers } from "../src/mesh-pause-timers.js";
+import { StepDue, whenServed } from "../src/when-served.js";
 import {
   classifyPauseFailure,
   isDeadlineShaped,
@@ -563,6 +577,197 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     returned.out instanceof EffectError && returned.out.code === "L4026" && returned.reads === 2 + POLL_ATTEMPTS, `${String(returned.out)} after ${returned.reads} reads`);
 }
 
+// ── 1h) a request that the broker went away under is made again, and only that ────────────────
+{
+  console.log("• 1h: a request is made again when the broker went away under it");
+  type Link = { away: boolean; id: number; closed: boolean };
+  const linked = () => {
+    const link: Link = { away: false, id: 1, closed: false };
+    const nc = {
+      isClosed: () => link.closed, rtt: () => link.away ? Promise.reject(new Error("disconnected")) : Promise.resolve(1),
+      get info() { return { server_id: `S${link.id}`, client_id: 8 }; },
+    } as unknown as NatsConnection;
+    return { link, nc };
+  };
+  /** One attempt that fails with `error`, then one that succeeds, on a connection the case breaks or not. */
+  const through = async (error: unknown, during: (link: Link) => void = () => {}) => {
+    const { link, nc } = linked();
+    let attempts = 0;
+    const out = await withDeadline(throughOutages(nc, async () => {
+      if (++attempts > 1) return "ok";
+      during(link);
+      throw error;
+    }).catch((e: unknown) => e), 20_000, "the outage");
+    return { out, attempts };
+  };
+  const back = (link: { away: boolean; id: number }) => { link.away = false; link.id += 1; };
+  const silent = new RequestError("no responders", { cause: new NoRespondersError("$JS.API.INFO") });
+  const [held, fault, stopping, returned, starting, closed] = await Promise.all([
+    through(new TimeoutError()),
+    through(new Error("refused"), back),
+    // The broker's streams end some moments before its connections do.
+    through(new JetStreamError("server shutdown"), (link) => { setTimeout(() => { link.away = true; }, 300); setTimeout(() => back(link), 2_500); }),
+    through(new TimeoutError(), back),
+    // What the JetStream client makes of a broker that answers pings and does not serve its streams yet.
+    through(new Error("jetstream is not enabled", { cause: silent }), back),
+    through(new TimeoutError(), (link) => { back(link); link.closed = true; }),
+  ]);
+  c("a request that times out on a connection that held is its own failure", held.out instanceof TimeoutError && held.attempts === 1, held);
+  c("so is a refusal, whatever the connection did", (fault.out as Error)?.message === "refused" && fault.attempts === 1, fault);
+  c("a read that hears that the broker stops is made again when the broker answers", stopping.out === "ok" && stopping.attempts === 2, stopping);
+  c("so is a request whose broker was back before it timed out", returned.out === "ok" && returned.attempts === 2, returned);
+  c("and one that finds the broker back without its streams", starting.out === "ok" && starting.attempts === 2, starting);
+  c("a connection that is closed for good is not waited for", closed.out instanceof TimeoutError && closed.attempts === 1, closed);
+
+  // A step whose request fails while the broker stays away, or just after it came back.
+  const lost = (command: string, outcome: "not-executed" | "unknown") =>
+    new EpEnvelopeError(outcome === "unknown" ? "deadline-exceeded" : "unavailable", "no reply", [{ kind: EP_UNANSWERED, endpoint: EP, command, rail: "versioned" }] as never, outcome);
+  const refusal = { reply: { ok: false, error: { code: "internal", message: "timeout" } } } as never;
+  const unrun = { reply: { ok: false, error: { code: "unavailable", message: "not reconciled yet", outcome: "not-executed" } } } as never;
+  const step = async (fail: () => never | Promise<never>, how: { stays?: number; leaves?: number; holds?: boolean; until?: number; cancelAt?: number; accepted?: unknown; host?: string }) => {
+    const { link, nc } = linked(), started = Date.now(), signal = { cancelled: false, reason: "the race was lost", onCancel: () => {} };
+    if (how.cancelAt !== undefined) setTimeout(() => { signal.cancelled = true; }, how.cancelAt);
+    if (how.stays) setTimeout(() => back(link), how.stays);
+    let calls = 0, lastCall = 0, readAway = false;
+    const out = await withDeadline(whenServed(async () => {
+      calls += 1;
+      lastCall = Date.now() - started;
+      // The broker goes away for `leaves` ms under the second request.
+      if (calls === 2 && how.leaves) { link.away = true; setTimeout(() => back(link), how.leaves); }
+      else if (how.stays) link.away = true;
+      else if (!how.holds && calls === 1) back(link);
+      return fail();
+    }, { nc, own: IID, ...(how.host === undefined ? {} : { host: how.host }), accepted: async () => { readAway ||= link.away; return how.accepted; }, signal, ...(how.until === undefined ? {} : { until: started + how.until }), now: () => Date.now() })
+      .catch((e: unknown) => e), 20_000, "the step");
+    return { out, calls, lastCall, readAway, ms: Date.now() - started };
+  };
+  const nobody = lost("turn", "not-executed"), silent2 = lost("turn", "unknown");
+  /** A Manager that refuses the first request and then stops serving. */
+  const refusesThenLeaves = () => { let asked = 0; return () => { if (asked++ > 0) throw nobody; return refusal; }; };
+  const [cancelled, unsure, unsureDue, dueAway, dueRefused, refusedHeld, refusedAway, unreachable, lastWait, refusedThen, placedThen, unknownThen, openThen, openLast, openBack, openOn, openLeft, openAway, openAwayDue] = await Promise.all([
+    step(() => { throw nobody; }, { stays: 6_000, cancelAt: 1_500 }),
+    step(() => { throw silent2; }, { stays: 6_000, cancelAt: 1_500, accepted: {} }),
+    step(() => { throw silent2; }, { stays: 5_500, cancelAt: 1_500, until: 6_900, accepted: {} }),
+    step(() => { throw silent2; }, { stays: 6_000, until: 3_000 }),
+    step(() => refusal, { until: 4_000 }),
+    step(() => refusal, { holds: true, until: -1 }),
+    step(() => refusal, { stays: 6_000, until: -1 }),
+    step(() => { throw nobody; }, { holds: true, until: 800, host: "another" }),
+    step(() => { throw nobody; }, { until: 1_800, cancelAt: 1_300 }),
+    step(() => unrun, { stays: 6_000, until: 3_000, cancelAt: 1_500 }),
+    step(async () => { await new Promise((r) => setTimeout(r, 700)); throw nobody; }, { holds: true, until: 500, cancelAt: 200, host: "another" }),
+    step(() => { throw silent2; }, { stays: 6_000, until: 3_000, cancelAt: 1_500 }),
+    step(() => refusal, { stays: 6_000, until: 3_000, cancelAt: 1_500 }),
+    step(() => refusal, { until: 1_800, cancelAt: 1_300, accepted: {} }),
+    step(() => refusal, { cancelAt: 500, accepted: {} }),
+    step(() => refusal, { until: 4_000, accepted: {} }),
+    step(refusesThenLeaves(), { cancelAt: 1_500, accepted: {} }),
+    step(refusesThenLeaves(), { leaves: 4_000, cancelAt: 1_500, accepted: {} }),
+    step(refusesThenLeaves(), { leaves: 6_000, cancelAt: 1_500, until: 3_500, accepted: {} }),
+  ]);
+  c("a step that nobody received ends as cancelled while the broker is still away", cancelled.out instanceof Cancelled && cancelled.calls === 1 && cancelled.ms < 4_000, cancelled);
+  c("one that may have been received is given back when the broker answers, so that its caller can withdraw it", unsure.out === silent2 && unsure.calls === 1 && unsure.ms >= 6_000, unsure);
+  c("so is one that is cancelled and nearly due", unsureDue.out === silent2 && unsureDue.calls === 1 && unsureDue.ms >= 5_500, unsureDue);
+  c("a step that falls due while the broker is away ends then", dueAway.out instanceof StepDue && dueAway.calls === 1 && dueAway.ms < 4_500, dueAway);
+  c("one whose Manager is not back yet is not asked for again past its deadline", dueRefused.out instanceof StepDue && dueRefused.calls > 1 && dueRefused.lastCall < 4_000 && dueRefused.ms < 5_500, dueRefused);
+  c("a refusal on a connection that held stays a refusal, also past the deadline", refusedHeld.out === refusal && refusedHeld.calls === 1, refusedHeld);
+  c("one that came while the broker went away is the outage's, also past the deadline", refusedAway.out instanceof StepDue && refusedAway.calls === 1, refusedAway);
+  c("a placed host that nobody reaches in the last second before the deadline is reported as unreached", unreachable.out === nobody && unreachable.calls === 1, unreachable);
+  c("a step that is cancelled while it waits out its last second ends as cancelled", lastWait.out instanceof Cancelled && lastWait.calls === 1, lastWait);
+  c("so does one that a Manager refused without running it, when the deadline comes first", refusedThen.out instanceof Cancelled && refusedThen.calls === 1, refusedThen);
+  c("and one that a silent placed host never received", placedThen.out instanceof Cancelled && placedThen.calls === 1, placedThen);
+  c("one that may have been received ends by its deadline, so that its caller can withdraw it", unknownThen.out instanceof StepDue && unknownThen.calls === 1, unknownThen);
+  c("so does one whose refusal does not say whether it ran", openThen.out instanceof StepDue && openThen.calls === 1, openThen);
+  c("and one whose refused request is on record, when it is cancelled in its last second", openLast.out instanceof StepDue && openLast.calls === 1, openLast);
+  c("with time left, a cancelled step whose refused request is on record is given back to its caller", openBack.out instanceof Error && !(openBack.out instanceof Cancelled) && !(openBack.out instanceof StepDue) && openBack.calls === 1, openBack);
+  c("so is one whose Manager then stops serving", openLeft.out === nobody && openLeft.calls === 2, openLeft);
+  c("one whose broker goes away as well is given back when the broker answers, and not read before", openAway.out === nobody && openAway.calls === 2 && !openAway.readAway && openAway.ms >= 4_900, openAway);
+  c("or ends by its deadline, when that comes first", openAwayDue.out instanceof StepDue && openAwayDue.calls === 2 && !openAwayDue.readAway && openAwayDue.ms < 5_000, openAwayDue);
+  c("one that is not cancelled asks its Manager again", openOn.out instanceof StepDue && openOn.calls > 1, openOn);
+
+  // A wait pulls once for each look at its cancel and its deadline.
+  {
+    const { link, nc } = linked();
+    let pulls = 0;
+    const consumer = {
+      info: async () => ({ config: { filter_subject: chatSubject(SPACE, "*", "*", "build") } }),
+      fetch: async () => {
+        pulls += 1;
+        if (pulls === 1) { back(link); throw new JetStreamError("server shutdown"); }
+        const messages = (async function* () { yield { subject: chatSubject(SPACE, "local", "someone", "build"), seq: 7, data: new Uint8Array(), headers: undefined, ack: () => {} }; })();
+        return Object.assign(messages, { stop: () => {} });
+      },
+    };
+    const waits = createRunWaitHost({ nc, js: { consumers: { get: async () => consumer } }, jsm: {}, space: SPACE } as never,
+      { wait: async () => ({ external: { waitChannel: "build" } }) } as never,
+      async () => ({ admission: { space: SPACE, runId: "r", ceiling: { subscribe: { allow: { mode: "all" }, deny: [] } } }, revoked: undefined }) as never);
+    const first = await withDeadline(waits.fetch("w").catch((e: unknown) => e), 20_000, "the pull"), after = pulls;
+    const second = await withDeadline(waits.fetch("w").catch((e: unknown) => e), 20_000, "the next pull") as { sequence: number }[];
+    c("a pull whose broker went away brings nothing, and the wait's next one brings the message", Array.isArray(first) && first.length === 0 && after === 1 && pulls === 2 && second[0]?.sequence === 7, { first, after, pulls, second });
+  }
+
+  // On the real planes: a record write lands, and its answer is lost with the connection.
+  const own = await connect({ servers: `nats://127.0.0.1:${PORT}`, reconnectTimeWait: 100 });
+  try {
+    const raw = own.request.bind(own);
+    let losing = false, lost = 0, replays = 0;
+    own.request = async (subject, ...rest) => {
+      const replay = new RegExp(`^\\$JS\\.API\\.CONSUMER\\.INFO\\.${wfjStreamName(SPACE)}\\.(.+)$`).exec(subject);
+      if (replay && ++replays === 1) {
+        await jsm.consumers.delete(wfjStreamName(SPACE), replay[1]!);
+        await own.reconnect();
+      }
+      const answer = await raw(subject, ...rest);
+      if (!losing || !subject.startsWith(`$KV.${recordsBucket(SPACE)}.`)) return answer;
+      losing = false;
+      lost += 1;
+      await own.reconnect();
+      throw new TimeoutError();
+    };
+    outlastOutages(own);
+    const planes = { nc: own, js: jetstream(own), jsm: await jetstreamManager(own), kv: await openRecordsBucket(own, SPACE), space: SPACE };
+    const pauses = createRunPauseHost(planes, { endpoint: EP, instanceId: IID, epoch: EPOCH, holder: HOLDER }, { pause: async () => ({}) } as never);
+    const ref = { endpoint: EP, token: "h".repeat(43) }, first = Date.now() + 600_000;
+    /** The timer the suite's writer armed for `deadline`. */
+    const timer = async (deadline: number) => {
+      for (let i = 0; i < 5; i += 1) {
+        await armPending(4);
+        const message = await jsm.streams.getMessage(eptStreamName(SPACE), { last_by_subj: eptSubject(SPACE, EP, IID, EPOCH, ref.token, "armed") }).catch(() => null);
+        const body = message ? JSON.parse(new TextDecoder().decode(message.data)) as { generation: number; deadline: number } : undefined;
+        if (body?.deadline === deadline) return body;
+      }
+      return undefined;
+    };
+    losing = true;
+    const armed = await withDeadline(pauses.arm(ref.token, first).then(() => "armed", (e: unknown) => e), 20_000, "the mint");
+    const minted = await readCheckpointStatus(kv, ref);
+    c("a pause whose first write lost its answer is minted and armed once", lost === 1 && armed === "armed" && minted?.value.state === "waiting" && minted.value.deadline === first && await timer(first) !== undefined, { lost, armed, minted: minted?.value });
+    losing = true;
+    const pushed = await withDeadline(pauses.heartbeat(ref.token, first + 60_000).then(() => "pushed", (e: unknown) => e), 20_000, "the push");
+    const now = (await readCheckpointStatus(kv, ref))?.value, schedule = await timer(first + 60_000);
+    c("a deadline that was pushed out once although its answer was lost is recorded once, and its timer is armed",
+      lost === 2 && pushed === "pushed" && now?.deadline === first + 60_000 && now.deadlineGeneration === minted!.value.deadlineGeneration + 1
+        && schedule?.generation === now.deadlineGeneration, { lost, pushed, now, schedule });
+
+    // A push of a window that has ended.
+    const timers = new PauseTimers({ services: () => ({ pauses }), now: () => Date.now(), lag: () => loopLagObserver(50), onStarved: () => {} } as never);
+    const ending = { endpoint: EP, token: "e".repeat(43) };
+    await pauses.arm(ending.token, Date.now() + 1_000);
+    await wait(1_500);
+    const ended = await timers.push(ending, Date.now() + 60_000).then(() => "left to the wait", (e: unknown) => e);
+    const refused = await timers.push(ref, Number.MAX_SAFE_INTEGER).then(() => "pushed", (e: unknown) => e);
+    c("a push that comes after its window has ended leaves the end to the wait's next look, and any other refusal is raised",
+      ended === "left to the wait" && (refused as { code?: string })?.code === "failed-precondition", { ended, refused });
+
+    // The broker keeps the consumer of a journal replay in memory only.
+    const authority = createRunScopeAuthority(planes, "r-replayed", { holder: HOLDER.id, epoch: EPOCH, fencingToken: 1, takeoverId: "a".repeat(16) } as never);
+    const read = await withDeadline(authority.journal().then(() => "read", (e: unknown) => e), 30_000, "the replay");
+    c("a journal read whose consumer went with the broker starts over", replays >= 2 && read instanceof RunScopeDenied, { replays, read: String(read) });
+  } finally {
+    await own.close();
+  }
+}
+
 // ── 2) THE PAIRED CELL: a genuine host fault under the same wait still fails as L4000 ────────
 //
 // A repair that simply swallowed every timeout would pass cell 1 and fail here. The fault is real
@@ -773,7 +978,7 @@ done();
 // from this file produced exactly that, a passing run one cell lighter. An assertion silently
 // stops being paid for the moment nobody counts it, which is the same way a displaced mutation
 // anchor stops grading without anything going red.
-const EXPECTED_CELLS = 67;
+const EXPECTED_CELLS = 97;
 const ran = ok + fail;
 if (ran !== EXPECTED_CELLS) {
   console.error(
