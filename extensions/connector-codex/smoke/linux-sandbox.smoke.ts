@@ -29,10 +29,13 @@ try {
   await check();
   assert.equal(readFileSync(called, "utf8"), "ran", "the launch must run the selected Codex sandbox");
 
-  command("echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1");
-  await assert.rejects(check, (error: unknown) => error instanceof EpEnvelopeError && error.code === "unavailable"
-    && error.outcome === "not-executed" && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY) === true
-    && /user namespaces.*bubblewrap.*bwrap-userns-restrict/.test(error.message));
+  for (const body of ["echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1", "echo 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2; exit 1",
+    "for part in 'bwrap: setting up uid map' ': ' 'Permission denied'; do printf '%s' \"$part\" >&2; /bin/sleep 0.2; done; exit 1"]) {
+    command(body);
+    await assert.rejects(check, (error: unknown) => error instanceof EpEnvelopeError && error.code === "unavailable"
+      && error.outcome === "not-executed" && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY) === true
+      && /user namespaces.*bubblewrap.*bwrap-userns-restrict/.test(error.message), body);
+  }
 
   rmSync(called);
   command("echo 'unrelated error' >&2; exit 17");
@@ -52,7 +55,7 @@ try {
   assert.ok(performance.now() - from >= 9_500 && performance.now() - from < 15_000, "a silent sandbox times out and lets launch continue");
   rmSync(bin);
   await check();
-  console.log("COTAL_SMOKE_SENTINEL cells=7 passed=7 failed=0");
+  console.log("COTAL_SMOKE_SENTINEL cells=9 passed=9 failed=0");
 } finally {
   if (before !== undefined) process.env.COTAL_CODEX_BIN = before;
   rmSync(root, { recursive: true, force: true });

@@ -6,7 +6,8 @@ import { configOverrides } from "./codex-config.js";
 import { codexProgram } from "./codex-program.js";
 import { codexSeatHome } from "./session.js";
 
-const NAMESPACE_FAILURE = /setting up uid map: permission denied|no permissions to create a new namespace/i;
+// What bubblewrap says with network access, on systems without user namespaces, and without network access.
+const NAMESPACE_FAILURE = /setting up uid map: permission denied|no permissions to create a new namespace|loopback: failed rtm_newaddr: operation not permitted/i;
 
 /** Ask the Codex of this launch to run one harmless command in its sandbox. Only its answer that this computer blocks user namespaces refuses
  *  the launch: then no command of the agent could run. Any other outcome says nothing for sure, so the launch goes on. */
@@ -33,8 +34,9 @@ function namespacesBlocked(bin: string, args: string[], cwd: string, env: NodeJS
     const child = spawn(bin, args, { cwd, env, detached: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
     let tail = "", blocked = false;
     child.stderr.setEncoding("utf8").on("data", (text: string) => {
-      blocked ||= NAMESPACE_FAILURE.test(tail + text);
-      tail = text.slice(-128);
+      tail += text;
+      blocked ||= NAMESPACE_FAILURE.test(tail);
+      tail = tail.slice(-128);
     });
     const finish = (answer: boolean) => { clearTimeout(timer); resolve(answer); };
     const timer = setTimeout(() => {
