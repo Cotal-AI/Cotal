@@ -1,5 +1,47 @@
 # cotal-ai
 
+## 0.246.0
+
+### Minor Changes
+
+- ec7fff4: A host can give a channel back to a running agent, up to what the agent was started with (`restoreGrantedReads`).
+  
+  When a Manager or the auth service ends an agent, its read record is marked, and as long as that record exists no write opens it again. A start that is repeated in that time and asks for channels is refused: wait until the agent has ended, then start it again.
+
+### Patch Changes
+
+- 2c195db: On Windows, `cotal setup` and **Set up chats** find the Claude Code inside the current Claude desktop app, where agents already find it. Until now they looked only in the folder that older versions of the app use and said that Claude was unavailable.
+- 466435c: A workflow step whose agent's turn failed, such as one the model provider refused, now ends as `blocked` with the reason for Codex and OpenCode agents too. A Codex or OpenCode agent reported such a step as `done`, so the workflow went on as if the work had happened. The same holds for the one task of a `once` helper.
+- 203d77e: If Cancel can't take a space back while it is turning on, signing out still waits for the start to finish.
+- 203d77e: The Agent apps page clears the sign-in completion message when the person signed in to Cotal changes.
+- 203d77e: When a space's connection on this computer has stopped and one of its agents still runs, Settings now says that one agent is running and that Cotal couldn't check the others.
+- 203d77e: Home says when Cotal is trying to get your agent apps ready again and whether they still need attention afterward.
+- 203d77e: Home says both when an account couldn't refresh its spaces and when some spaces saved on this computer couldn't be read.
+- 203d77e: When Cotal can't confirm that a space turned on, it waits for a fresh answer before saying that it did.
+- 203d77e: When another try at turning on a space is refused, its row shows the new result and clears the old Check again message.
+- Updated dependencies [1a3fa14]
+- Updated dependencies [becdc6d]
+- Updated dependencies [466435c]
+- Updated dependencies [a4d8960]
+- Updated dependencies [26e111f]
+- Updated dependencies [e7600b2]
+- Updated dependencies [0beca26]
+- Updated dependencies [9162bc7]
+- Updated dependencies [da0babf]
+- Updated dependencies [ec7fff4]
+- Updated dependencies [e7600b2]
+  - @cotal-ai/core@0.246.0
+  - @cotal-ai/workspace@0.246.0
+  - @cotal-ai/delivery@0.246.0
+  - @cotal-ai/connector-core@0.246.0
+  - @cotal-ai/manager@0.246.0
+  - @cotal-ai/auth@0.246.0
+  - @cotal-ai/cli@0.246.0
+  - @cotal-ai/registry@0.246.0
+  - @cotal-ai/runtime@0.246.0
+  - @cotal-ai/owner-session@0.246.0
+  - @cotal-ai/seat@0.246.0
+
 ## 0.245.0
 
 ### Minor Changes

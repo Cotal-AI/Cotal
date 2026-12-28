@@ -1,5 +1,20 @@
 # @cotal-ai/workspace
 
+## 0.246.0
+
+### Patch Changes
+
+- 1a3fa14: Let a trusted host set an artifact serving deadline for one space. Renewal inherits the stored deadline. Bound direct download and upload links to the serving credential that signed them.
+- becdc6d: The coding skill "Verify a release" (`coding-skills` 1.0.3) now tells an agent to look for holds a second time, right before the step that makes a version live. Before, it could miss one that was set after its first check.
+- e7600b2: In Lead-run lanes, leads and orchestrators ask the same person the same question at most twice, unless something important for the answer has changed. An answer that leaves the question open is not such a change. The lane record keeps the time of each request, so the limit also holds after a restart or a change of lead. The general skills for unclear results and for handing over work follow the same rule. General-skills has version 1.0.4.
+- e7600b2: In Lead-run lanes, a worker now sets its own reminder for a long test or an answer it waits for, looks at the real result when it is due, and tells the lead at once if it failed or stays silent. Before, only leads and orchestrators were told to do this. The rules for leads and orchestrators now also say that neither of them can drop the check by someone outside the lane, and that a report which mentions an open question does not ask it again. Lead-run lanes has version 1.0.10.
+- Updated dependencies [1a3fa14]
+- Updated dependencies [26e111f]
+- Updated dependencies [da0babf]
+- Updated dependencies [ec7fff4]
+  - @cotal-ai/core@0.246.0
+  - @cotal-ai/owner-session@0.246.0
+
 ## 0.245.0
 
 ### Minor Changes
