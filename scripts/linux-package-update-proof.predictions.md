@@ -22,7 +22,7 @@ finding: quote it, then read the leg's artifact before changing anything.
 
 ## rpm legs only
 
-- `dnf: dnf5 <x.y.z.w>`, printed before N is installed.
+- `dnf: dnf5 <x.y.z.w>` on Fedora and `dnf: dnf-3 4.<20 or more>.<z>` on Enterprise Linux 10, printed before N is installed.
 
 ## timer
 
@@ -43,10 +43,10 @@ finding: quote it, then read the leg's artifact before changing anything.
 
 ## Where an rpm leg stops when one of the two named risks holds
 
-1. **No usable systemd or user manager in the Fedora container.** The prepare step exits non-zero before the proof runs,
+1. **No usable systemd or user manager in the container.** The prepare step exits non-zero before the proof runs,
    so the leg has no receipt. The step's own last line names the wait that failed: `the container's systemd did not
    start`, or `the user manager did not start`.
-2. **DNF5 refuses the signed loopback repository.** The worker ends its run failed: `fail` (package-update :166-173) writes
+2. **DNF refuses the signed loopback repository.** The worker ends its run failed: `fail` (package-update :166-173) writes
    the receipt, then `runs/<id>.json` as failed. The proof does not read that run file. Its run-record line reads only the run
    that `last-installed.json` names (linux-package-update-proof.mjs :537-540), and only a verified install writes that
    pointer (package-update :479). So with no install succeeded, the line reads, word for word:
@@ -80,4 +80,4 @@ finding: quote it, then read the leg's artifact before changing anything.
    to final (300 s): FAIL (package after: N)` while the service stays on N (linux-package-update-grade.mjs :627, :645-648).
    That is a product finding to report with the receipt, not to fix in the proof.
 
-A host where `dnf` is not DNF5 stops before N is installed, with `dnf: not DNF5`, `stopped at: check dnf`.
+A host with another `dnf` stops before N is installed, with `dnf: not supported`, `stopped at: check dnf`.
