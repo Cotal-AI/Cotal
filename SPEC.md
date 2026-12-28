@@ -13103,9 +13103,11 @@ single-function profiles, each granting only the verbs its function needs and no
   bucket, provided that read began after each of them arrived. Before it asks for that inventory,
   the manager MUST fence the lifecycle: it narrows the lifecycle's read-ACL row to an empty
   `allowSubscribe` with a compare-and-set update of the existing row, keeping its ceiling and never
-  creating a row, under a deprovisioner credential pinned to that lifecycle. In a policy-enabled
-  space (§15) the same update also sets the explicit marker `retiring: true` on the row, and the
-  marker, not the empty `allowSubscribe`, is the fence: a row without it is not fenced (§7.1).
+  creating a row, under a deprovisioner credential pinned to that lifecycle. The same update also
+  sets the explicit marker `retiring: true` on the row, also when `allowSubscribe` is already empty.
+  A write that gives a running lifecycle a channel back MUST refuse a row that carries the marker.
+  In a policy-enabled space (§15) the marker, not the empty `allowSubscribe`, is the fence: a row
+  without it is not fenced (§7.1).
   The daemon MUST read the lifecycle's exact ACL row immediately before a `durableJoin` writes the row that creates or reopens
   its membership, and again after that write. It MUST refuse the join when the channel is not within
   that row, and after the write it MUST first remove the row by its exact key. In a policy-enabled
@@ -13335,6 +13337,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-28 | **A retiring lifecycle's read row carries `retiring: true` in every space (Appendix B), additive.** The fence sets the marker with its own update, also on a row that is already empty. A write that gives a channel back refuses a marked row. Readers in a space without access rules decide as before. |
 | 2026-12-28 | **A credential for a service that gives files to agents (§9, §13.23, Appendix B), additive, draft name.** The profile `file-sharer` holds the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and no other. Its access ends when the read-ACL row of its lifecycle is removed, and that lifecycle is never opened again. No capability token gives it, no existing credential changes, and no command, schema or service revision changes. |
 | 2026-12-28 | **A run starts helpers only while its starter may start agents (§14.8), a narrowing.** On a user-auth mesh the issuing host refuses to enroll a further helper of a run once the starter's current row holds none of `spawn`, `run` and `admin`. The run's step fails with that refusal. The host does not end a helper enrolled before that; a run that fails on the refusal ends its own as §14.8 says. Before, only the rights handed to the helper were compared with that row. |
 | 2026-12-27 | **MCP servers from Cloud are on from the start for one's own agents (§13.22).** An agent that a Manager registered for one owner launches for that owner accepts `mcp-change` without `cotal host mcp allow`. `cotal host mcp deny` stays the way to switch it off. Where another person's account is signed in on the same computer account it is off, also after `allow` and also for an agent that already runs. No schema or digest changes. |

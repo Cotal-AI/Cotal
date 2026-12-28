@@ -82,7 +82,7 @@
   "implementations/auth/smoke/_channel-tag-join.ts": 1,
   "implementations/auth/smoke/update-participant.fixture.ts": 1,
   "implementations/auth/smoke/user-inbox-binding.smoke.ts": 2,
-  "implementations/auth/smoke/user-spawn.smoke.ts": 6,
+  "implementations/auth/smoke/user-spawn.smoke.ts": 7,
   "implementations/auth/src/endpoint-deregister.ts": 2,
   "implementations/auth/src/handle-verification.ts": 1,
   "implementations/auth/src/service-manager-issuance.ts": 1,
