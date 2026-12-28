@@ -237,12 +237,16 @@ export class ArtifactVerbs {
       return found;
     };
     const bytes = Buffer.from(args.data, "base64");
-    const first = this.staging.afterFirst(own(), bytes.byteLength);
-    if (first !== undefined) await first;
-    const s = own();
-    // Fenced before anything touches the upload: a stale handler neither appends to it nor ends it (E18).
+    // Fenced before anything touches the upload: a stale handler neither appends to it nor ends it, and takes no
+    // part of its window (E18).
     const fence = writeFence(scope);
     fence.reply("staging the chunk");
+    const first = this.staging.afterFirst(own(), bytes.byteLength);
+    if (first !== undefined) {
+      await first;
+      fence.reply("staging the chunk");
+    }
+    const s = own();
     if (s.streamed?.failure !== undefined) {
       this.staging.drop(args.uploadId);
       throw notExecuted("unavailable", "put-chunk: the store did not take a chunk sent before this one; the upload is dead, begin a new one");
@@ -268,6 +272,7 @@ export class ArtifactVerbs {
         throw new EpEnvelopeError("unavailable", `put-chunk: the store did not take the bytes (${(e as Error).message}); the upload is dead, begin a new one`,
           undefined, fence.wrote() ? "unknown" : "not-executed");
       }
+      fence.reply("the chunk's reply");
     }
     return { received };
   };

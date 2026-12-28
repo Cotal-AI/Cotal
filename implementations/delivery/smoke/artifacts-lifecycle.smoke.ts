@@ -42,7 +42,7 @@ import {
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-index.js";
 import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount, UPLOAD_GROUP_CHUNKS, uploadChunkFilter, uploadChunkSubject } from "../src/stores/jetstream-store.js";
-import { attachmentIndexKey, attachmentKey, principalDigestKey } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestPrincipalFilter, principalDigestKey } from "../src/artifact-keys.js";
 import { type IndexRows } from "../src/artifact-index-rows.js";
 import { STREAM_WINDOW_BYTES } from "../src/artifact-staging.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 50;
+const EXPECTED_CELLS = 54;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -522,12 +522,15 @@ try {
 
   // ---- an upload too large to hold until its commit ----
   {
-    const large = new ArtifactVerbs({
+    const largeDeps: ConstructorParameters<typeof ArtifactVerbs>[0] = {
       space, stores: () => ({ index, objects }), locks, heldBytes: 100_000,
       fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
       mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async (seq) => chat.get(seq), hold: (point) => hold(point),
-    });
-    const sweepLarge = (offsetMs = 0) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, now: () => Date.now() + offsetMs, holdsUpload: (id) => large.staging.holds(id) });
+    };
+    const large = new ArtifactVerbs(largeDeps);
+    /** As when the passes have found every upload that nobody holds for long. */
+    const longAgo = new (class extends Map<string, number> { override get() { return 0; } })();
+    const sweepLarge = (offsetMs = 0, unheld: Map<string, number> = longAgo) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, now: () => Date.now() + offsetMs, holdsUpload: (id) => large.staging.holds(id) }, unheld);
     const beginLarge = async (c: Caller, size: number, digest: string) =>
       (await large.putBegin(s)(ctx(c, { name: "l.bin", mediaType: "x/y", size, digest }))).uploadId;
     const send = async (c: Caller, uploadId: string, bytes: Uint8Array) => {
@@ -594,6 +597,38 @@ try {
     const inside = await stored(cutDigest, gone);
     await sweepLarge(lapse);
     check("blocks without a record stay while a reservation for their digest does, and go once it has lapsed", inside === 3 && (await stored(cutDigest, gone)) === 0, { inside });
+
+    // Another daemon commits an upload while a sweep here looks at it: between the sweep's first read and its second.
+    const elsewhere = new ArtifactVerbs({ ...largeDeps, locks: new DigestLocks() });
+    const crossing = bytesOf(150_000, 76), crossingDigest = sha(crossing);
+    const { uploadId: crossed } = await elsewhere.putBegin(s)(ctx(carol, { name: "l.bin", mediaType: "x/y", size: crossing.byteLength, digest: crossingDigest }));
+    for (let seq = 0; seq * 2 * ARTIFACT_STORE_CHUNK_BYTES < crossing.byteLength; seq++)
+      await elsewhere.putChunk(s)(ctx(carol, { uploadId: crossed, seq, data: Buffer.from(crossing.subarray(seq * 2 * ARTIFACT_STORE_CHUNK_BYTES, (seq + 1) * 2 * ARTIFACT_STORE_CHUNK_BYTES)).toString("base64") }));
+    const readRecord = objects.uploads.record, scanReserve = kv.reserve.scan.bind(kv.reserve);
+    let readsOfIt = 0;
+    const afterRead = async <T>(answer: T): Promise<T> => {
+      // By that daemon alone: the sweep holds this one's lock on the digest.
+      if (++readsOfIt === 1) {
+        await elsewhere.putCommit(s)(ctx(carol, { uploadId: crossed }));
+        await elsewhere.confirmAttach(s)(ctx(carol, { digest: crossingDigest, channel: "team.large", seq: post(carol, "team.large", [crossingDigest]) }));
+      }
+      return answer;
+    };
+    objects.uploads.record = async (digest) => { const answer = await readRecord(digest); return digest === crossingDigest ? afterRead(answer) : answer; };
+    kv.reserve.scan = async (filter) => { const answer = await scanReserve(filter); return filter === digestPrincipalFilter(crossingDigest) ? afterRead(answer) : answer; };
+    const amidCommit = await sweepLarge();
+    objects.uploads.record = readRecord;
+    kv.reserve.scan = scanReserve;
+    check("a file that another daemon commits and attaches while the sweep looks at its upload keeps its blocks and opens",
+      readsOfIt >= 2 && amidCommit.uploadsRemoved === 0 && (await stored(crossingDigest, crossed)) === 3 && sha(await fetchAll(bob, "team.large", crossingDigest)) === crossingDigest, { readsOfIt, amidCommit });
+
+    const alone = randomUUID().replaceAll("-", ""), aloneDigest = sha(bytesOf(10, 77)), seen = new Map<string, number>();
+    await objects.uploads.putBlock(aloneDigest, alone, 0, new Uint8Array(1), () => {});
+    const young: number[] = [];
+    for (const minutes of [0, 59]) { await sweepLarge(minutes * 60_000, seen); young.push(await stored(aloneDigest, alone)); }
+    await sweepLarge(61 * 60_000, seen);
+    check("an upload that this daemon does not hold loses its blocks once the passes have found it so for an hour, and not before",
+      young.join() === "1,1" && (await stored(aloneDigest, alone)) === 0 && !seen.has(alone), { young, seen: [...seen] });
 
     // The sweep finds an upload by its first block, so the writes themselves have to keep that true.
     const { putBlock } = objects.uploads;
@@ -670,6 +705,29 @@ try {
     check("a lease lost between two blocks of one chunk refuses with outcome unknown, writes no block after it and ends the upload, whose blocks the next sweep removes",
       /"unavailable"/.test(half) && /"outcome":"unknown"/.test(half) && landedHalf.first === 1 && landedHalf.all === 1 && over && (await stored(splitDigest, between)) === 0, { half, landedHalf, over });
 
+    const ended2 = bytesOf(250_000, 78), endedDigest = sha(ended2), last = await beginLarge(dave, ended2.byteLength, endedDigest);
+    objects.uploads.putBlock = async (digest, id, index, block, guard) => { await putBlock(digest, id, index, block, guard); if (index === 1) await binder.quiesce("the lease ends after the chunk's last block"); };
+    const unsaid = await refusal(sendPiece(dave, last, ended2, 0));
+    objects.uploads.putBlock = putBlock;
+    check("a lease lost after the last write of a chunk refuses with outcome unknown, and does not say the chunk was taken",
+      /"unavailable"/.test(unsaid) && /"outcome":"unknown"/.test(unsaid) && (await stored(endedDigest, last)) === 2, unsaid);
+    s = scope();
+    large.staging.drop(last);
+
+    let go = (): void => {};
+    const going = new Promise<void>((r) => { go = r; });
+    objects.uploads.putBlock = async (digest, id, index, block, guard) => { if (index === 0) await going; return putBlock(digest, id, index, block, guard); };
+    const stale = bytesOf(250_000, 79), staleUpload = await beginLarge(dave, stale.byteLength, sha(stale)), before = s;
+    const firstPiece = refusal(sendPiece(dave, staleUpload, stale, 0));
+    await binder.quiesce("the lease ends while block 0 is on its way");
+    const refusedAtOnce = await refusal(sendPiece(dave, staleUpload, stale, 1, before)), window = large.staging.own(staleUpload, dave)?.streamed?.waiting;
+    go();
+    await firstPiece;
+    objects.uploads.putBlock = putBlock;
+    s = scope();
+    large.staging.drop(staleUpload);
+    check("a chunk that comes in under an ended lease is refused at once, not after the first block, and takes no part of the window", /not-executed/.test(refusedAtOnce) && window === 0, { refusedAtOnce, window });
+
     let pass = (): void => {};
     const passing = new Promise<void>((r) => { pass = r; });
     objects.uploads.putBlock = async (digest, id, index, block, guard) => { if (index === 0) await passing; return putBlock(digest, id, index, block, guard); };
@@ -741,34 +799,34 @@ try {
       olderGone && underLate.newer === 3 && underLate.dropped === 0 && (await objects.stat(twiceDigest))?.size === twice.byteLength, { olderGone, underLate });
 
     // The broker takes no write to the store while a purge runs, so a removal takes one group of chunks at a time.
-    const wideDigest = sha(bytesOf(10, 75)), wide = randomUUID().replaceAll("-", ""), chunks = 2 * UPLOAD_GROUP_CHUNKS + 2;
+    const wideDigest = sha(bytesOf(10, 75)), wide = randomUUID().replaceAll("-", ""), chunks = 3 * UPLOAD_GROUP_CHUNKS + 2;
     const writeChunk = (i: number) => objects.uploads.putBlock(wideDigest, wide, i, new Uint8Array(1), () => {});
     await writeChunk(0);
-    // The first chunk of the last group never landed, as when its write failed while the next one was on its way.
+    // The first chunks of the last two groups never landed, as when their writes failed while later ones were on their way.
     for (let from = 1; from < chunks; from += 500)
-      await Promise.all(Array.from({ length: Math.min(500, chunks - from) }, (_, k) => from + k).filter((i) => i !== 2 * UPLOAD_GROUP_CHUNKS).map(writeChunk));
+      await Promise.all(Array.from({ length: Math.min(500, chunks - from) }, (_, k) => from + k).filter((i) => i !== 2 * UPLOAD_GROUP_CHUNKS && i !== 3 * UPLOAD_GROUP_CHUNKS).map(writeChunk));
     let purges = 0;
-    const inGroups = () => Promise.all([0, 1, 2].map((group) => subjects(uploadChunkFilter(space, wideDigest, wide, group))));
+    const inGroups = () => Promise.all([0, 1, 2, 3].map((group) => subjects(uploadChunkFilter(space, wideDigest, wide, group))));
     const whole = await inGroups();
     const cutOff = await refusal(objects.uploads.remove(wideDigest, wide, () => { if (++purges === 3) throw new Error("the daemon stopped"); }));
     const afterCut = await inGroups(), found = (await objects.uploads.list()).some((u) => u.uploadId === wide);
     await sweepLarge();
     const none = await inGroups();
     check("a removal takes one group of an upload's chunks at a time, the first group last, so the sweep finds and finishes one that was cut off",
-      whole.join() === [UPLOAD_GROUP_CHUNKS, UPLOAD_GROUP_CHUNKS, 1].join() && /the daemon stopped/.test(cutOff) && afterCut.join() === [UPLOAD_GROUP_CHUNKS, 0, 0].join() && found && none.join() === "0,0,0", { whole, cutOff, afterCut, found, none });
+      whole.join() === [UPLOAD_GROUP_CHUNKS, UPLOAD_GROUP_CHUNKS, UPLOAD_GROUP_CHUNKS - 1, 1].join() && /the daemon stopped/.test(cutOff) && afterCut.join() === [UPLOAD_GROUP_CHUNKS, UPLOAD_GROUP_CHUNKS, 0, 0].join() && found && none.join() === "0,0,0,0", { whole, cutOff, afterCut, found, none });
 
     // An upload of 40 TB has 150,000 groups. The broker's answer is made up here, and the guard stops before any purge.
     const sweeper = (await (objects as unknown as { sweeperManager(): Promise<JetStreamManager> }).sweeperManager()).streams, realInfo = sweeper.info, realPurge = sweeper.purge;
     const manyGroups = Object.fromEntries(Array.from({ length: 150_000 }, (_, g) => [uploadChunkSubject(space, wideDigest, wide, g * UPLOAD_GROUP_CHUNKS), 1]));
     const filters: string[] = [];
-    sweeper.info = async (name, query) => { const i = await realInfo.call(sweeper, name, query); return { ...i, state: { ...i.state, subjects: manyGroups } }; };
+    sweeper.info = async (name, query) => { const i = await realInfo.call(sweeper, name, query); return { ...i, state: { ...i.state, subjects: String((query as { subjects_filter?: string }).subjects_filter).endsWith(".*.0") ? manyGroups : {} } }; };
     sweeper.purge = async (_name, opts) => { filters.push(String(opts?.filter)); return { success: true, purged: 0 }; };
     let asked = 0;
     const huge = await refusal(objects.uploads.remove(wideDigest, wide, () => { if (++asked === 3) throw new Error("the daemon stopped"); }));
     sweeper.info = realInfo;
     sweeper.purge = realPurge;
     check("a removal finds the last group of an upload with 150,000 of them and starts there", /the daemon stopped/.test(huge)
-      && filters.join() === [150_000, 149_999].map((group) => uploadChunkFilter(space, wideDigest, wide, group)).join(), { huge, filters });
+      && filters.join() === [149_999, 149_998].map((group) => uploadChunkFilter(space, wideDigest, wide, group)).join(), { huge, filters });
 
     const many: string[] = [];
     for (let i = 0; i < ARTIFACT_MAX_STAGED_UPLOADS; i++) many.push(await beginLarge(bob, 2 ** 40, sha(bytesOf(10, 70 + i))));

@@ -27,7 +27,8 @@
  *     attachment rows themselves, never from their index rows, which this sweep and others delete. A store that
  *     takes bytes directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *  5. An upload the store took block by block (`ArtifactStoreSpace.uploads`) that this daemon does not hold, and
- *     that is not the one its digest's commit record names, loses its blocks. Without a commit record a stored
+ *     that is not the one its digest's commit record names, loses its blocks once the passes have found it so for an
+ *     hour: until its own serving ends, another daemon may still commit it. Without a commit record a stored
  *     reservation keeps them, because a commit may be between the two. A record the store can't vouch for keeps them too, until the
  *     digest itself is reclaimed.
  *
@@ -93,6 +94,8 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
 /** How old an index row without an attachment has to be before it goes. A daemon of an earlier release may still be
  *  writing the attachment. Where it takes longer only its index row is missing: {@link reclaim} reads the attachments. */
 const ORPHAN_INDEX_ROW_MS = 60 * 60 * 1000;
+/** How long the passes of one daemon have to find an upload that it does not hold before its blocks go. */
+export const UNHELD_UPLOAD_MS = 60 * 60 * 1000;
 
 /** Delete an index row whose attachment is not stored. */
 async function dropOrphanIndexRow(deps: SweepDeps, key: string, now: number): Promise<void> {
@@ -172,8 +175,9 @@ async function reclaim(deps: SweepDeps, report: SweepReport): Promise<void> {
   }
 }
 
-/** One sweep, every pass. */
-export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
+/** One sweep, every pass. `unheld` says since when the passes find each upload that this daemon does not hold. The
+ *  caller keeps it from one pass to the next. Without it no upload is old enough to go. */
+export async function sweepOnce(deps: SweepDeps, unheld = new Map<string, number>()): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
   const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0, uploadsRemoved: 0 };
 
@@ -272,13 +276,21 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   // Pass 5: blocks of uploads that nothing will commit.
   const { uploads } = deps.objects, { holdsUpload } = deps;
   if (uploads === undefined || holdsUpload === undefined) return report;
-  for (const { digest, uploadId } of await uploads.list()) {
+  const listed = await uploads.list(), ids = new Set(listed.map((u) => u.uploadId));
+  for (const id of unheld.keys()) if (!ids.has(id) || holdsUpload(id)) unheld.delete(id);
+  for (const { digest, uploadId } of listed) {
+    if (holdsUpload(uploadId)) continue;
+    const since = unheld.get(uploadId) ?? now;
+    unheld.set(uploadId, since);
+    if (now - since < UNHELD_UPLOAD_MS) continue;
     await deps.locks.run(digest, async () => {
       if (holdsUpload(uploadId)) return;
-      const record = await uploads.record(digest);
+      // The reservation first: it goes only after the commit's record is there, so one of the two is seen.
+      const committing = await reserved(deps, digest), record = await uploads.record(digest);
       if (record === "unknown" || (record !== "absent" && record.uploadId === uploadId)) return;
-      if (record === "absent" && await reserved(deps, digest)) return;
+      if (record === "absent" && committing) return;
       await uploads.remove(digest, uploadId, deps.fence);
+      unheld.delete(uploadId);
       report.uploadsRemoved++;
     });
   }
@@ -305,18 +317,21 @@ export function startSweeps(opts: {
   log: (line: string) => void;
 }): (() => void) & { settled: () => Promise<void> } {
   let pass: Promise<void> | undefined;
+  const unheld = new Map<string, number>();
   const tidied = new WeakMap<IndexSet, number>(), tidyMs = opts.tidyMs ?? ARTIFACT_INDEX_MARKER_TTL_MS;
   const timer = setInterval(() => {
     const deps = opts.current();
+    if (deps === undefined) unheld.clear();
     if (pass !== undefined || deps === undefined) return;
-    pass = sweepOnce(deps)
+    pass = sweepOnce(deps, unheld)
       .then(async () => {
         const last = tidied.get(deps.kv), now = performance.now();
         if (last !== undefined && now - last < tidyMs) return;
         await expireOldMarkers(deps);
         tidied.set(deps.kv, now);
       })
-      .catch((e: unknown) => opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`))
+      // It may have stopped because another daemon serves now, so what was seen before counts no longer.
+      .catch((e: unknown) => { unheld.clear(); opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`); })
       .finally(() => { pass = undefined; });
   }, opts.intervalMs);
   timer.unref?.();

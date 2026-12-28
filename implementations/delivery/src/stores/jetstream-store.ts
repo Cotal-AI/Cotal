@@ -286,13 +286,14 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     },
     remove: async (digest, uploadId, guard) => {
       // The last group first, so what a cut-off removal leaves is still an upload with a block 0, which `list` finds.
-      // Fewer blocks than a group has are on their way at once, so past the last group that has its first chunk,
-      // only the next one can hold any.
       const jsm = await this.sweeperManager(), stream = objectStoreStream(artifactBucket(this.space));
-      const firsts = uploadChunkFilter(this.space, digest, uploadId, "*").slice(0, -1) + "0";
+      const stored = async (filter: string) => Object.keys((await jsm.streams.info(stream, { subjects_filter: filter })).state.subjects ?? {});
       let last = -1;
-      for (const s of Object.keys((await jsm.streams.info(stream, { subjects_filter: firsts })).state.subjects ?? {})) last = Math.max(last, Number(s.split(".").at(-2)));
-      for (let group = last + 1; group >= 0; group--) {
+      for (const s of await stored(uploadChunkFilter(this.space, digest, uploadId, "*").slice(0, -1) + "0")) last = Math.max(last, Number(s.split(".").at(-2)));
+      // Groups whose first chunk never landed can follow that one. Fewer blocks than a group has are on their way at
+      // once, so each group before the last one holds some, and the first empty one ends the upload.
+      while ((await stored(uploadChunkFilter(this.space, digest, uploadId, last + 1))).length > 0) last++;
+      for (let group = last; group >= 0; group--) {
         guard("the upload purge");
         await jsm.streams.purge(stream, { filter: uploadChunkFilter(this.space, digest, uploadId, group) });
       }
