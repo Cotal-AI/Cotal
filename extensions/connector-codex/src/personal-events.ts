@@ -19,20 +19,24 @@ const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 
 export type { CodexPersonalEvents } from "@cotal-ai/connector-core";
 
-/** Reads the turn a rollout record starts or ends, or undefined for any other record and for the end of
- *  a turn other than the running one. A rollout line can hold any JSON value. The rollout names an
- *  error's kind in snake case, where the app-server uses camel case. */
+/** Reads the turn a rollout record starts or ends, or undefined for any other record, for one with no
+ *  readable time, and for an end when that turn is not running. A rollout line can hold any JSON value.
+ *  The rollout names an error's kind in snake case, where the app-server uses camel case. */
 function rolloutTurns(): (record: CodexRecord | null) => ConnectedTurnEdge | undefined {
-  let running: unknown;
+  // The running turn's id, or "" for a turn whose id is not known, as for the one that connects the chat.
+  let running: string | undefined = "";
   return (record) => {
-    const { type, turn_id: turn, error } = (record?.payload ?? {}) as { type?: string; turn_id?: unknown; error?: { codex_error_info?: unknown } | null };
+    const { type, turn_id, error } = (record?.payload ?? {}) as { type?: string; turn_id?: unknown; error?: { codex_error_info?: unknown } | null };
     if (record?.type !== "event_msg" || (type !== "task_started" && type !== "task_complete" && type !== "turn_aborted")) return undefined;
     const at = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
+    if (!Number.isFinite(at)) return undefined;
+    const turn = typeof turn_id === "string" ? turn_id : "";
     if (type === "task_started") {
       running = turn;
       return { at, ended: false };
     }
-    if (running !== undefined && turn !== undefined && turn !== running) return undefined;
+    if (running === undefined || (running && turn && turn !== running)) return undefined;
+    running = undefined;
     if (!error) return { at, ended: true };
     const kind = JSON.stringify(error.codex_error_info ?? null).replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
     return { at, ended: true, failure: codexCondition({ codexErrorInfo: JSON.parse(kind) as unknown }) };

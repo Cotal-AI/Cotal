@@ -69,6 +69,21 @@ try {
   add(`null\n7\n${JSON.stringify({ timestamp: { toString: null, valueOf: null }, type: "event_msg", payload: { type: "task_complete", turn_id: `turn-${turn}` } })}\n`);
   add(ended());
   await shows("a finished turn shows as idle, also after lines that hold no record", { status: "idle" });
+  add(ended({ error: { codex_error_info: "unauthorized" } }) + record({ type: "task_complete", turn_id: "another-turn", error: { codex_error_info: "unauthorized" } }));
+  await new Promise((r) => setTimeout(r, 1_500));
+  check("an end that comes when no turn runs changes nothing", seen()?.status === "idle" && seen()?.code === undefined, seen());
+  add(started());
+  await reads({ status: "working" });
+  add(`${JSON.stringify({ timestamp: "no time", type: "event_msg", payload: { type: "task_started", turn_id: "turn-without-a-time" } })}\n${ended()}`);
+  await shows("a start with no readable time does not take the running turn's place", { status: "idle" });
+  add(started());
+  await reads({ status: "working" });
+  add(record({ type: "turn_aborted", turn_id: null, reason: "interrupted" }));
+  await shows("an end that names no turn ends the running one", { status: "idle" });
+  add(record({ type: "task_started", turn_id: null }));
+  await reads({ status: "working" });
+  add(ended());
+  await shows("a turn that started without a name ends with the next end", { status: "idle" });
   add(started() + ended({ error: { message: "You've hit your usage limit. made-up-words", codex_error_info: "usage_limit_exceeded" } }));
   await shows("a turn stopped by the quota says so", { status: "idle", code: "billing", source: "usageLimitExceeded" });
   check("Codex's own error text is not in presence", !JSON.stringify(observer.getRoster()).includes("made-up-words"), observer.getRoster());
@@ -88,9 +103,11 @@ try {
   away = false;
   turns({ at: 20, ended: false });
   check("a turn's start clears a failure whose idle never went out", writes.join() === "working,auth,,working", writes);
-  turns({ at: Number.NaN, ended: true });
+  for (const at of [Number.NaN, Number.POSITIVE_INFINITY]) turns({ at, ended: true });
   turns({ at: 15, ended: true });
   check("an edge with no readable time is left out, and an older one after it too", writes.length === 4, writes);
+  turns({ at: 30, ended: true });
+  check("the next edge still counts", writes.length === 5 && writes[4] === "idle", writes);
 } catch (error) {
   check("the connected conversation ran to completion", false, (error as Error).stack ?? String(error));
 } finally {

@@ -21,7 +21,7 @@ export function showConnectedTurns(agent: Pick<MeshAgent, "setStatus" | "setCond
   const write = (change: Promise<void>): void => void change.catch(() => {});
   write(agent.setStatus("working"));
   return ({ at, ended, failure }) => {
-    if (!(at >= latest)) return;
+    if (!Number.isFinite(at) || at < latest) return;
     latest = at;
     // A start clears the failure itself: `setStatus` does so only after an `idle` that went out.
     if (failure || !ended) write(agent.setCondition(failure ?? null));
