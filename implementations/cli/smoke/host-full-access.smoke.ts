@@ -97,7 +97,7 @@ try {
   const quiet = await piped(["reset"]);
   check("leaving Never without a terminal is refused", quiet.code === 1 && choice() === "never", quiet);
   const kept = await terminal(["reset"], "\r");
-  check("in a terminal it says that agents can start again, and Enter keeps Never", kept.asked && /Agents and workflow runs of this computer can then start Claude Code with Full access again/.test(kept.text) && choice() === "never", kept);
+  check("in a terminal it says that agents can start again, and Enter keeps Never", kept.asked && /Agents and workflow runs that Cotal started on this computer can then start Claude Code with Full access again/.test(kept.text) && choice() === "never", kept);
   const left = await terminal(["reset"], "y\r");
   check("a typed yes leaves Never", left.asked && left.code === 0 && choice() === "undecided", left);
   setFullAccess("never", home);

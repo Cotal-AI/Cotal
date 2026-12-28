@@ -34,6 +34,15 @@ function notExecutedUnavailable(e: unknown): boolean {
   return e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed";
 }
 
+/** What the first lookup of a call threw. One that ran out of time says that the command was not sent (SPEC 13.3): no
+ *  attempt has run yet. Any other is as it was, since `unavailable` or `permission-denied` with that outcome would make
+ *  the call try again or reconnect. */
+function outOfTimeUnsent(e: unknown): unknown {
+  if (!(e instanceof EpEnvelopeError) || e.code !== "deadline-exceeded" || e.outcome !== undefined) return e;
+  const Kind = e instanceof RegistryDiscoveryError ? RegistryDiscoveryError : EpEnvelopeError;
+  return Object.assign(new Kind(e.code, e.message, e.details, "not-executed"), { cause: e });
+}
+
 function displayLabelPreflightError(error: unknown): EpEnvelopeError {
   if (error instanceof EpEnvelopeError)
     return error.outcome === "not-executed" ? error : new EpEnvelopeError(error.code, error.message, error.details, "not-executed");
@@ -539,7 +548,7 @@ export class EndpointControlPlane {
       opts = { ...opts, deadlineMs: deadline - Date.now() };
     }
     const nc = this.conn.nc;
-    if (!nc) throw new Error(this.notLiveMsg());
+    if (!nc) throw new EpEnvelopeError("unavailable", this.notLiveMsg(), undefined, "not-executed");
     try {
       return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {
@@ -776,7 +785,7 @@ export class EndpointControlPlane {
     // the caller still returns on the real outcome (UX unchanged); every other command replies directly.
     const release = this.beginServiceInvocation(nc);
     try {
-      if (!opts.follow) return await doInvoke(await resolveFirst());
+      if (!opts.follow) return await doInvoke(await resolveFirst().catch((e: unknown) => { throw e === opts.signal?.reason ? e : outOfTimeUnsent(e); }));
       // Resolve and confirm observation before submission. Hold the barrier continuously across
       // both phases, then release when the command answers so accepted goals can outlive recovery.
       let service: ResolvedService;

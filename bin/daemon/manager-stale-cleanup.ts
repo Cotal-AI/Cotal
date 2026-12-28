@@ -75,7 +75,7 @@ export async function removeStaleManagerRegistration(stale: StaleCleanup, deps: 
 
 /** The old registration is gone, and what comes after it didn't work out. */
 export const afterRemovalUnfinished = (space: string, left: AfterRemoval, detail: string): StaleCleanupOutcome => ({ state: "removed-unfinished", left, detail,
-  message: `The old registration in ${space} was removed, but ${left === "start" ? "the agent host didn't start again. Try again to start it." : "disconnecting the space from this computer didn't finish. Try again to finish it."}` });
+  message: `The old registration in ${space} was removed, but ${left === "start" ? "the space didn't start again. Try again to start it." : "disconnecting the space from this computer didn't finish. Try again to finish it."}` });
 
 export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleCleanupOutcome> {
   // Read the intent before anything else: a disconnected space must not be started again.
@@ -93,7 +93,7 @@ export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleC
     }
     try { await deps.start(); }
     catch (error) { return unfinished("start", error); }
-    return { state: "removed", message: `The old registration in ${stale.space} was removed and the agent host started again.` };
+    return { state: "removed", message: `The old registration in ${stale.space} was removed and the space started again.` };
   }
   return removal;
 }

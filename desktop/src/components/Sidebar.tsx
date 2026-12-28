@@ -5,6 +5,7 @@ import brand from "../brand.svg";
 import { pagesOf, type Page } from "../lib/operations";
 import { useStore } from "../lib/react";
 import { useApp } from "../lib/use-app";
+import { sidebarWord } from "../surface-copy";
 import { Icon, Spinner, type IconSvgElement } from "./Icon";
 import { Mark, toneOf } from "./Mark";
 
@@ -18,8 +19,7 @@ const PAGES: readonly { page: Page; id: string; label: string; icon: IconSvgElem
 export function Sidebar() {
   const app = useApp(), { page } = useStore(app.window), { surface } = useStore(app.home), { computer, version } = useStore(app.facts);
   const running = Object.values(useStore(app.operations).all);
-  // Before the first answer, while a space connects and while the person stops the service, nothing has been lost, so nothing is reconnecting.
-  const word = surface.cause === "checking" ? "Checking" : surface.cause === "starting" ? "Connecting" : surface.cause === "service-stopping" ? "Stopping" : surface.word;
+  const word = sidebarWord(surface);
   const step = (event: KeyboardEvent<HTMLButtonElement>, at: number) => {
     const to = event.key === "Home" ? 0 : event.key === "End" ? PAGES.length - 1 : event.key === "ArrowDown" || event.key === "ArrowRight" ? (at + 1) % PAGES.length : event.key === "ArrowUp" || event.key === "ArrowLeft" ? (at + PAGES.length - 1) % PAGES.length : undefined;
     if (to === undefined || event.altKey || event.ctrlKey || event.metaKey) return;

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readPortrait, servicePortraitLine, serviceQuestion, stoppedNotice, type ServiceAction, type ServiceLine, type ServicePortrait } from "../src/service-manage.ts";
+import { readPortrait, servicePortraitLine, serviceQuestion, serviceRuns, stoppedNotice, type ServiceAction, type ServiceLine, type ServicePortrait } from "../src/service-manage.ts";
 
 const own = (over: Partial<ServicePortrait> = {}): ServicePortrait => ({ availability: "running", version: "0.185.3", kind: "app", own: true, agents: [], ...over });
 
@@ -10,11 +10,14 @@ const said = (what: ServiceAction, portrait: Partial<ServicePortrait> | undefine
 
 test("a question names what it stops, and says that conversation history can be lost", () => {
   assert.deepEqual(said("restart", { lines: [writer] }), [["Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", writer.label]]);
-  assert.deepEqual(said("restart", { lines: [host] }), [["These agent hosts stop, and they start again with the background service:", host.label]]);
-  assert.deepEqual(said("restart", { lines: [writer, host] }), [["Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:", writer.label, host.label]]);
+  assert.deepEqual(said("restart", { lines: [host] }), [["These spaces are still connecting. They start over with the background service:", "Acme"]]);
+  assert.deepEqual(said("restart", { lines: [host, writer] }), [["Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", writer.label], ["These spaces are still connecting. They start over with the background service:", "Acme"]]);
   assert.deepEqual(said("stop", { lines: [writer] }), [["Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", writer.label]]);
-  assert.deepEqual(said("stop", { lines: [host] }), [["These agent hosts will stop:", host.label]]);
-  assert.deepEqual(said("remove", { lines: [writer] }).slice(1), [["Running now:", writer.label]]);
+  assert.deepEqual(said("stop", { lines: [host] }), [["These spaces are still connecting, and that stops:", "Acme"]]);
+  assert.deepEqual(said("remove", { lines: [writer, host] }).slice(1), [["Running now:", writer.label], ["Still connecting:", "Acme"]]);
+  assert.deepEqual(serviceRuns(own({ lines: [host] })), [{ text: "Still connecting:", items: ["Acme"] }], "it doesn't say that no agents run while a space connects");
+  assert.deepEqual(serviceRuns(own({ lines: [{ ...host, label: "'s agent host" }] })), [{ text: "Still connecting:", items: ["'s agent host"] }], "a space without a name still has a line of its own");
+  assert.deepEqual(serviceRuns(own({ lines: [host], heldAgents: { state: "unknown" } })).at(-1), { text: "Cotal couldn\u2019t check whether other agents are running." });
 });
 
 test("agents that could not be read are said for Stop, Restart and Remove alike, and never as none", () => {

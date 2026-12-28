@@ -31,12 +31,14 @@ export type Begun = ReadonlyMap<string, number>;
 export async function ownerUsage(possess: IndexRows, owner?: string): Promise<Map<string, Map<string, number>>> {
   const out = new Map<string, Map<string, number>>();
   for (const e of await possess.scan(owner === undefined ? PRINCIPAL_ROW_FILTER : ownerPrincipalFilter(owner), { anyStore: true })) {
-    if (e.operation !== "PUT") continue;
+    // A possession that a sweep has taken still counts: the file is there until the sweep has decided.
+    const row = (e.operation === "PUT" ? e.json() : e.taken) as { size: number } | undefined;
+    if (row === undefined) continue;
     const k = parsePrincipalKey(e.key);
     if (k === undefined) continue;
     let files = out.get(k.owner);
     if (files === undefined) out.set(k.owner, files = new Map());
-    files.set(k.digest, e.json<{ size: number }>().size);
+    files.set(k.digest, row.size);
   }
   return out;
 }
