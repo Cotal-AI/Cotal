@@ -1,6 +1,6 @@
 // The OpenCode plugin's shared seams, moved verbatim from plugin.ts. plugin.ts re-exports the public
 // names so importers keep their paths.
-import { formatInjection, type MeshAgent } from "@cotal-ai/connector-core";
+import { formatUnheld, heldAmong, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 
 export function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -101,7 +101,7 @@ export { settleWithin };
  * The buffered-inbox + pending-run-turn composition that goes out ahead of a native prompt, read by
  * {@link SurfacedBatch.inject}. Returns `undefined` when there is nothing to prepend.
  */
-function computeInjection(agent: MeshAgent): {
+function computeInjection(agent: MeshAgent, held: ReadonlySet<string>): {
   prefix: string;
   surfacedIds: string[];
   turnIds: string[];
@@ -109,7 +109,7 @@ function computeInjection(agent: MeshAgent): {
   const items = agent.peekInbox("automatic");
   const turnPeek = agent.peekPendingTurns();
   if (items.length === 0 && !turnPeek) return undefined;
-  const inj = items.length > 0 ? formatInjection(items) : undefined;
+  const inj = items.length > 0 ? formatUnheld(items, held) : undefined;
   if (!inj && !turnPeek) return undefined;
   const prefix = [inj, turnPeek?.text].filter(Boolean).join("\n\n");
   return { prefix, surfacedIds: inj ? items.map((i) => i.recvKey) : [], turnIds: turnPeek?.goalIds ?? [] };
@@ -123,12 +123,18 @@ function computeInjection(agent: MeshAgent): {
  * it when the turn failed. It is OPEN from the surface until that end, and a native prompt carries
  * nothing while it is: its deliveries are still in the inbox, so a second batch would carry them
  * again and settle them with a turn that never ran them.
+ *
+ * A failed turn leaves its messages in the inbox, and the session may hold them too. So the next
+ * prompt asks the session first ({@link SurfacedBatch.heldBySession}) and does not repeat those.
  */
 export class SurfacedBatch {
   private carried: string[] = [];
   private inTurn = false;
+  /** The receive keys of batches whose turn did not finish. */
+  private readonly unfinished = new Set<string>();
 
-  constructor(private readonly agent: MeshAgent) {}
+  /** `said` reads the texts of the session's user messages. */
+  constructor(private readonly agent: MeshAgent, private readonly said: () => AsyncIterable<readonly string[]>) {}
 
   /** A surfaced batch's turn has not ended yet. */
   get open(): boolean {
@@ -152,13 +158,33 @@ export class SurfacedBatch {
     return true;
   }
 
+  /** The receive keys of those `items` that the session holds from a turn that did not finish. Reads the
+   *  session only when such a turn carried one of them. `undefined` when it cannot be read: then nothing
+   *  tells whether sending them repeats them, so they wait for the next try. */
+  async heldBySession(items: readonly InboxItem[]): Promise<ReadonlySet<string> | undefined> {
+    const asked = items.filter((item) => this.unfinished.has(item.recvKey));
+    const held = new Set<string>();
+    if (asked.length === 0) return held;
+    try {
+      for await (const texts of this.said()) {
+        for (const key of heldAmong(asked, texts)) held.add(key);
+        if (held.size === asked.length) break;
+      }
+      return held;
+    } catch (e) {
+      log(`cannot read what the session holds of ${asked.length} message(s) from a failed turn: ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+
   /** Carry the buffered inbox and pending run turns into a native prompt, returning the prefix that
    *  goes ahead of its text, or `undefined` when there is nothing to carry or a batch is open. The
    *  inbox keys it carries become the open batch; run turns alone open none, having nothing to ack.
-   *  The prompt running with the prefix in place IS the delivery, so the run turns commit here. */
-  inject(): string | undefined {
+   *  The prompt running with the prefix in place IS the delivery, so the run turns commit here.
+   *  `held` names the messages the session holds already, which the prefix does not repeat. */
+  inject(held: ReadonlySet<string>): string | undefined {
     if (this.inTurn) return undefined;
-    const computed = computeInjection(this.agent);
+    const computed = computeInjection(this.agent, held);
     if (!computed) return undefined;
     if (computed.surfacedIds.length > 0 && !this.surface(computed.surfacedIds)) return undefined;
     if (computed.turnIds.length) this.agent.commitSurfacedTurns(computed.turnIds);
@@ -169,13 +195,22 @@ export class SurfacedBatch {
    *  would be "", unaddressable). Overflow may already have removed some; MeshAgent marks every
    *  confirmed delivery handled while only acking entries still present. */
   ack(): void {
-    if (this.carried.length > 0) this.agent.drainInboxDeliveries(this.carried);
-    this.abandon();
+    if (this.carried.length > 0) {
+      this.agent.drainInboxDeliveries(this.carried);
+      this.unfinished.clear();
+    }
+    this.release();
+  }
+
+  /** Give the batch up unacked, because its turn failed or never ran. */
+  abandon(): void {
+    for (const key of this.carried) this.unfinished.add(key);
+    this.release();
   }
 
   /** Stop holding the batch: its deliveries are no longer renewed, so whatever is still unacked
    *  redelivers once its ack wait runs out. */
-  abandon(): void {
+  private release(): void {
     this.agent.releaseInFlight(this.carried);
     this.carried = [];
     this.inTurn = false;

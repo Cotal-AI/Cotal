@@ -591,6 +591,7 @@
     "smoke:agui-opencode-source": "tsx extensions/connector-opencode/smoke/agui-source.smoke.ts",
     "smoke:agui-opencode2-map": "tsx extensions/connector-opencode/smoke/agui-map2.smoke.ts",
     "smoke:agui-opencode2-source": "tsx extensions/connector-opencode/smoke/agui-source2.smoke.ts",
+    "smoke:opencode-failed-turn-words": "pnpm --filter @cotal-ai/connector-opencode... build && tsx extensions/connector-opencode/smoke/failed-turn-words.smoke.ts",
     "smoke:opencode-result-marker": "tsx extensions/connector-opencode/smoke/agui-result-marker.smoke.ts",
     "smoke:opencode-event-plane-port": "tsx extensions/connector-opencode/smoke/event-plane-port.smoke.ts",
     "smoke:opencode-prompts": "tsx extensions/connector-opencode/smoke/prompts.smoke.ts",
