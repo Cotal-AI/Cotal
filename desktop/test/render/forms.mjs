@@ -80,7 +80,7 @@ async function pressFullAccessAction(page, action, held, choices) {
 }
 
 const { browser, address, close } = await openRenderer(), failed = [];
-let left = 0, kept = 0, asked = 0, safe = 0, reviewed = 0;
+let left = 0, kept = 0, asked = 0, safe = 0, reviewed = 0, removals = 0;
 try {
   for (const [form, { from, act, value, send, op, carries }] of Object.entries(FORMS)) for (const [way, { leave, sent, stays }] of Object.entries(WAYS)) try {
     const scene = scenes.find(item => item.name === from), { page, context } = await openScene(browser, address, { ...scene, native: structuredClone(scene.native) });
@@ -119,6 +119,7 @@ try {
   for (const [way, open] of Object.entries(PRESSES)) try {
     const { native } = scenes.find(item => item.name === "app-sign-out-asks");
     const { page, context } = await openScene(browser, address, { native: structuredClone(native), act: page => page.getByRole("button", { name: /^Agent apps/ }).click() });
+    await page.getByRole("button", { name: "More: Claude Code" }).click();
     const button = page.getByRole("button", { name: "Sign out: Claude Code" });
     const question = page.getByRole("group", { name: /Sign out of Claude Code/ });
     const count = () => page.evaluate(() => window.__asked.filter(({ op, stop }) => op === "agent-app-sign-out" && Array.isArray(stop)).length);
@@ -135,6 +136,30 @@ try {
     reviewed++;
     console.log(`ok   Sign out opened with ${way}: nothing was sent until its own button is pressed`);
   } catch (error) { failed.push(`Sign out, ${way}`); console.log(`BAD  Sign out, ${way}: ${error.message}`); }
+  for (const [way, open] of Object.entries(PRESSES)) try {
+    const { native } = scenes.find(item => item.name === "app-removed");
+    const { page, context } = await openScene(browser, address, { native: structuredClone(native), act: page => page.getByRole("button", { name: /^Agent apps/ }).click() });
+    try {
+      const more = page.getByRole("button", { name: "More: Codex" }), remove = page.getByRole("button", { name: "Remove: Codex" });
+      const question = page.getByRole("group", { name: /Remove Codex from this computer/ });
+      const count = () => page.evaluate(() => window.__asked.filter(({ op }) => op === "agent-app-remove").length);
+      await more.click();
+      await open(page, remove);
+      assert.equal(await count(), 0, "opening Remove does not confirm it");
+      if (!await question.count()) { if (!await remove.count()) await more.click(); await remove.click(); }
+      await question.waitFor();
+      await page.keyboard.press("Enter");
+      assert.equal(await count(), 0, "Enter on the confirmation text does not remove");
+      await question.getByRole("button", { name: "Cancel" }).click();
+      assert.equal(await count(), 0, "Cancel does not remove");
+      await more.click();
+      await remove.click();
+      await question.getByRole("button", { name: "Remove", exact: true }).click();
+      assert.equal(await count(), 1, "the explicit answer removes once");
+      removals++;
+      console.log(`ok   Remove opened with ${way}: only its confirmation sends a request`);
+    } finally { await context.close(); }
+  } catch (error) { failed.push(`Remove, ${way}`); console.log(`BAD  Remove, ${way}: ${error.message}`); }
   for (const [way, open] of Object.entries(OPENINGS)) for (const [answer, { keys, sent }] of Object.entries(ANSWERS)) try {
     const { native, act } = scenes.find(item => item.name === "settings"), { texts } = scenes.find(item => item.name === "full-access-asks").native;
     const { page, context } = await openScene(browser, address, { native: { ...structuredClone(native), texts }, act });
@@ -187,3 +212,4 @@ assert.equal(left, Object.keys(FORMS).length * Object.keys(WAYS).length);
 assert.equal(asked, Object.keys(OPENINGS).length * Object.keys(ANSWERS).length);
 assert.equal(safe, Object.keys(FULL_ACCESS_ACTIONS).length * 2);
 assert.equal(reviewed, Object.keys(PRESSES).length);
+assert.equal(removals, Object.keys(PRESSES).length);

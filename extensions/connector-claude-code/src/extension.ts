@@ -184,8 +184,10 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       win32: { kind: "command", argv: ["claude", "update"] },
     },
     remove: {
-      darwin: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] },
-      linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] },
+      // Only what the installer itself keeps there. The folder around it can be somebody's CLAUDE_CONFIG_DIR.
+      darwin: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
+      linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
+      win32: { kind: "paths", paths: ["%USERPROFILE%\\.local\\bin\\claude.exe", "%USERPROFILE%\\.local\\share\\claude\\versions"] },
     },
   },
   listModels: listClaudeModels,

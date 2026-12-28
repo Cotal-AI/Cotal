@@ -16,7 +16,7 @@ import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexRepla
 import { installedVersion, statusReading } from "./agent-app-status.js";
 import { appSignOutRunning, appSignOutState, readSignOutInventory, stopReviewedAppAgents, type AppSignOutAgents, type AppSignOutRequest, type AppSignOutResult } from "./agent-app-sign-out.js";
 import { providerKeysFor } from "./agent-app-provider-keys.js";
-import { maintainAgentApp, recordAgentAppInstall } from "./agent-app-maintenance.js";
+import { maintainAgentApp, maintenanceOffers, recordAgentAppInstall } from "./agent-app-maintenance.js";
 import { withPathChange } from "./agent-app-admission.js";
 import { cancelled, stopIfCancelled } from "./cancelled.js";
 import type { DaemonPaths } from "./endpoint.js";
@@ -54,6 +54,10 @@ export interface AgentApp {
   readonly install?: { readonly source: string; readonly needs?: readonly string[] };
   /** Whether the app can start the harness's own sign-in. */
   readonly signIn?: true;
+  readonly update?: true;
+  readonly remove?: true;
+  /** Cotal installed this copy, but it has another version now, as when the app updated itself. An update through Cotal brings Remove back. */
+  readonly removeAfterUpdate?: true;
   readonly signOut?: true;
   /** The npm package of a connector that is not Cotal's own, so the person sees who declared the
    *  installer before choosing Install. Absent for an official connector. */
@@ -101,7 +105,7 @@ const installerHere = (app: Declared): HarnessInstaller | undefined => system &&
 
 /** Every installed connector that runs an external harness, with its checked install declaration. The list on disk is renewed when
  *  a space connects. Until then an older version wrote it, so for Cotal's own connectors this version's list says where their agents
- *  can't start, and gives the installer that is missing from the one on disk. */
+ *  can't start and what a removal deletes, and gives the installer that is missing from the one on disk. */
 function declaredApps(): readonly Declared[] {
   if (!existsSync(extensionsManifestPath())) return shippedInstallers()?.apps ?? [];
   const apps = recordedApps();
@@ -110,8 +114,15 @@ function declaredApps(): readonly Declared[] {
   const shipped = shippedInstallers()?.apps ?? [];
   return apps.map(app => {
     const ours = official(app) ? shipped.find(({ name, pkg }) => name === app.name && pkg === app.pkg) : undefined;
-    return ours ? { ...app, install: app.install ?? ours.install, unmanagedOn: ours.unmanagedOn } : app;
+    return ours ? { ...app, install: installOf(app.install, ours.install), unmanagedOn: ours.unmanagedOn } : app;
   });
+}
+
+/** An older list may name more than its app's own files, such as the folder that holds somebody's settings beside them. */
+function installOf(recorded: HarnessInstall | undefined, ours: HarnessInstall | undefined): HarnessInstall | undefined {
+  if (!recorded) return ours;
+  const { remove: _older, ...install } = recorded;
+  return ours?.remove ? { ...install, remove: ours.remove } : install;
 }
 
 function recordedApps(): readonly Declared[] {
@@ -310,7 +321,7 @@ function obstacleOf(app: Declared, signed: boolean | undefined): LaunchObstacle 
 }
 
 /** `copy` is looked for once, so the version and the sign-in are those of one program. A caller that must not count it passes none. */
-async function row(app: Declared, path: string, { verifiedCodexVersion, copy = appCopy(app, path) }: { verifiedCodexVersion?: string; copy?: DesktopAppCopy } = {}): Promise<AgentApp> {
+async function row(app: Declared, path: string, { verifiedCodexVersion, copy = appCopy(app, path), paths }: { verifiedCodexVersion?: string; copy?: DesktopAppCopy; paths?: DaemonPaths } = {}): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
   const selected = codexSelection(app, app.requires[0]!);
   const missing = app.requires.filter(command => !resolveOnPath(programOf(app, command, copy), env));
@@ -337,7 +348,11 @@ async function row(app: Declared, path: string, { verifiedCodexVersion, copy = a
   const command = app.install?.signIn?.status[0];
   const executable = command && resolveOnPath(programOf(app, command, copy), { ...process.env, PATH: path });
   const signOut = !!command && !!executable && !copy.desktop && !desktopAppOf(command, executable) && !!accountLogout(app);
-  return { ...base, ...(signOut ? { signOut: true as const } : {}), ...(copy.executable ? { desktopApp: copy.desktop?.app } : {}), ...(version ? { version } : {}), ...(chats ? { chats } : {}), ...(obstacle ? { obstacle } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
+  const primary = app.requires[0]!;
+  const program = paths && !copy.desktop ? resolveOnPath(programOf(app, primary, copy), env) : undefined;
+  const offers = paths && program && !desktopAppOf(primary, program) ? maintenanceOffers(app, paths, version, program) : {};
+  if (unmanaged) delete offers.update;
+  return { ...base, ...offers, ...(signOut ? { signOut: true as const } : {}), ...(copy.executable ? { desktopApp: copy.desktop?.app } : {}), ...(version ? { version } : {}), ...(chats ? { chats } : {}), ...(obstacle ? { obstacle } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
 }
 
 function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined): installer is HarnessInstaller {
@@ -376,9 +391,9 @@ export async function agentAppVersions(checkTarget: () => void): Promise<import(
 }
 
 /** Every agent application and where it stands on this account. */
-export async function agentApps(): Promise<AgentApp[]> {
+export async function agentApps(paths?: DaemonPaths): Promise<AgentApp[]> {
   const path = await accountPath();
-  return await Promise.all(declaredApps().map(app => row(app, path)));
+  return await Promise.all(declaredApps().map(app => row(app, path, { paths })));
 }
 
 function userHome(home?: string): string {
@@ -808,7 +823,7 @@ async function signOutAgentApp(req: AppSignOutRequest, progress: Emit, mutation?
   const inventory = await readSignOutInventory(agents);
   // Once the maker's command ran, its result is told to the end. A look ends when nobody waits for it any more.
   const signOut = await appSignOutState(req.name, { rows: inventory.rows, home: agents.home, signedOut, envSignIn, ...("check" in req ? { signal } : {}) });
-  const updated = await row(app, path, { copy });
+  const updated = await row(app, path, { copy, paths: mutation?.paths });
   const terminalOut = !signOut.remaining.includes("your terminal sign-in");
   const finalRows = await readSignOutInventory(agents);
   const final = appSignOutRunning(req.name, finalRows.rows);
@@ -909,10 +924,10 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   attempt?: SignInAttempt, approve?: (approval: AgentAppApproval) => void): Promise<ServiceAppResult> {
   if (req.op === "agent-apps") {
     if (management === "local") return { apps: await agentApps(), management };
-    if (!req.refresh) return { apps: await agentApps(), management, serviceAppPickup: true };
+    if (!req.refresh) return { apps: await agentApps(mutation?.paths), management, serviceAppPickup: true };
     const declared = declaredApps();
     const path = await accountPath();
-    const apps = await Promise.all(declared.map(app => row(app, path)));
+    const apps = await Promise.all(declared.map(app => row(app, path, { paths: mutation?.paths })));
     const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" || apps[i]!.unmanaged ? [] : serviceAppDirs(app, path));
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
@@ -929,7 +944,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     if (req.op === "agent-app-update" && unmanagedLimit(app)) throw new CommandFailure("refused", "UNSUPPORTED", `Cotal doesn't update ${app.install?.title ?? app.name} on this operating system`);
     const path = await accountPath();
     for (const command of app.requires) {
-      const program = resolveOnPath(command, { ...process.env, PATH: path }), owner = program === undefined ? undefined : desktopAppOf(command, program), title = app.install?.title ?? app.name;
+      const program = resolveOnPath(desktopAppBinary(app, command), { ...process.env, PATH: path }), owner = program === undefined ? undefined : desktopAppOf(command, program), title = app.install?.title ?? app.name;
       if (owner) throw owner.unread === undefined
         ? new CommandFailure("refused", "UNSUPPORTED", `This copy of ${title} belongs to the ${owner.desktop.app} desktop app, which updates it itself. Cotal doesn't change it.`)
         : new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `Cotal can't tell whether this copy of ${title} belongs to the ${owner.desktop.app} desktop app, because a folder can't be read. Nothing was changed.`);
@@ -937,6 +952,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     let started = false;
     const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
       paths: mutation.paths, path, signal: mutation.signal,
+      program: resolveOnPath(desktopAppBinary(app, app.requires[0]!), { ...process.env, PATH: path }),
       run: (argv, runPath) => { started = true; return runFound(desktopAppBinary(app, argv[0]!), argv.slice(1), runPath, installerTimeoutMs, undefined, undefined, mutation.signal); },
       rerunInstaller: async (target, runPath) => {
         const installer = system ? target.install?.installers[system] : undefined;
@@ -951,7 +967,10 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
       },
       runningAgents: mutation.runningAgents ?? (async () => undefined),
     });
-    return { app: fresh as AgentApp };
+    const current = fresh as AgentApp;
+    const primary = app.requires[0]!;
+    const program = resolveOnPath(desktopAppBinary(app, primary), { ...process.env, PATH: path });
+    return { app: { ...current, ...(current.state !== "missing" && program && !desktopAppOf(primary, program) ? maintenanceOffers(app, mutation.paths, current.version, program) : {}) } };
   }
   try {
     const replace = req.op === "agent-app-install" ? req.replace : undefined;

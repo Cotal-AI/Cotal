@@ -55,11 +55,23 @@ assert.throws(() => cacheConnector({ ...base, install: { ...valid, title: "" } }
 // The six official connectors declare installs the check accepts.
 await Promise.all(["connector-claude-code", "connector-codex", "connector-opencode", "pi", "connector-hermes", "connector-jcode"].map(pkg => import(`../../../extensions/${pkg}/dist/index.js`)));
 const official = registry.all<Connector>("connector").filter(connector => connector.install);
+// The folder around Claude Code's versions can hold somebody's own files, so only the versions are named.
+assert.deepEqual(official.find(connector => connector.name === "claude")?.install?.remove, {
+  darwin: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
+  linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
+  win32: { kind: "paths", paths: ["%USERPROFILE%\\.local\\bin\\claude.exe", "%USERPROFILE%\\.local\\share\\claude\\versions"] },
+}); checks++;
 assert.deepEqual(official.map(connector => connector.name).sort(), ["claude", "codex", "hermes", "jcode", "opencode", "pi"]); checks++;
 for (const connector of official) {
   const cached = cacheConnector(connector).install!;
   assert.ok(cached.installers.darwin && cached.installers.linux, `${connector.name} installs on macOS and Linux`); checks++;
   assert.equal(Boolean(cached.installers.win32), !["opencode", "jcode"].includes(connector.name), `${connector.name}: only OpenCode and Jcode have no Windows installer`); checks++;
+  if (["claude", "codex"].includes(connector.name)) {
+    for (const os of ["darwin", "linux", "win32"] as const) assert.equal(cached.remove?.[os]?.kind, "paths");
+    checks++;
+  } else if (["hermes", "pi", "jcode"].includes(connector.name)) {
+    assert.equal(cached.remove, undefined); checks++;
+  }
 }
 
 // Where no Manager can start an agent of a type, the connector says so, the cache carries it, and the launch refuses by itself.
