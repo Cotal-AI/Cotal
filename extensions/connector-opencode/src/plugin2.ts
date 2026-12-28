@@ -1144,8 +1144,9 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       break;
     case "permission.asked":
     case "form.created": {
-      const p = (ev.type === "form.created" ? data.form : data) as { sessionID?: string; title?: string } | undefined;
-      if (p && (!p.sessionID || !state.sessionID || p.sessionID === state.sessionID)) await seat.safeStatus("waiting", p.title);
+      const p = (ev.type === "form.created" ? data.form : data) as { sessionID?: string } | undefined;
+      if (p && (!p.sessionID || !state.sessionID || p.sessionID === state.sessionID))
+        await seat.safeStatus("waiting", ev.type === "form.created" ? "question" : undefined);
       break;
     }
     case "permission.replied":

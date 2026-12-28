@@ -172,9 +172,10 @@ function bindDriverListeners(
   const onItemStarted = (item: ThreadItem) => {
     agent.noteActivity();
     events.started(item);
+    // The feed is this terminal's. Presence is the whole space's, so it names the kind of work alone.
     if (item.type === "commandExecution" && typeof item.command === "string") {
       surface.feed(`$ ${item.command}`);
-      void presence.safeStatus("working", item.command.slice(0, 120));
+      void presence.safeStatus("working", "shell command");
     } else if (item.type === "mcpToolCall") {
       surface.feed(`⚒ ${item.tool ?? "?"}`);
       void presence.safeStatus("working", String(item.tool ?? ""));
