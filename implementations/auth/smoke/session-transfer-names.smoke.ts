@@ -11,6 +11,7 @@ import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { deriveOwnerToken, ledgerRowFilename, managedActorLedgerDir, newActorToken, NO_AGENT_LINKS } from "../src/index.js";
 import { endedSessionTransfers, findManagedActor, grantActor, grantManagedActor, ledgerAclResolver, ledgerAuthorizeAgentExchange } from "../src/ledger.js";
 import { calloutPermissions } from "../src/permissions.js";
+import { managedRetirementAuthority, type ManagedRetirementDeps } from "../src/service-managed-retirement.js";
 import { sessionTransferReceiver } from "../src/session-transfer-names.js";
 
 let passed = 0, failed = 0;
@@ -81,6 +82,17 @@ try {
     /has ended/.test(text(() => ledgerAuthorizeAgentExchange(dir, owner, target.actor, target.actorToken))) &&
     /no computer of this person waits/.test(text(() => sessionTransferReceiver(dir, owner, sessionTransferActor(id, "out"), parent))) &&
     JSON.stringify(endedSessionTransfers(dir)) === JSON.stringify([{ owner, actor: target.actor, lifecycleUid: target.lifecycleUid }]), endedSessionTransfers(dir));
+
+  // A pass whose authority store does not answer: no registry of this process is one that `openLifecycleRegistry` opened.
+  const released: string[] = [];
+  const cleanup = managedRetirementAuthority({
+    dir, space, dataAccount: { signingSeed: "" }, barrierReg: { space }, retirement: {} as ManagedRetirementDeps["retirement"], retirementFlights: new Map(),
+    observeLegacyManagerGate: async () => null, refuseIfFenced: () => {},
+    deprovisionManagedFootprint: async (_owner, actor) => { released.push(actor); }, serializedForAlias: (_dir, _owner, _actor, run) => run(),
+  });
+  const pass = await cleanup.retireEndedSessionTransfers().then(() => "retired", (e: Error) => e.message);
+  check("a cleanup that can't retire the lifecycle says so and leaves the row, so that the next pass finds the name",
+    pass.includes(target.actor) && released.length === 0 && endedSessionTransfers(dir).length === 1 && findManagedActor(dir, owner, target.actor)?.lifecycleUid === target.lifecycleUid, { pass, released });
 } catch (e) {
   failed++; console.log(`FAIL fixture: ${(e as Error).stack}`);
 } finally { rmSync(dir, { recursive: true, force: true }); }

@@ -54,7 +54,30 @@ export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<Au
         });
       }
     });
-  const authority: ReturnType<typeof managedRetirementAuthority> = {
+  /** Retire one managed lifecycle at its authority head. The caller has made sure that no grant gives it a sign-in. */
+  const retire = async (owner: string, actor: string, lifecycleUid: string): ReturnType<AuthAuthorityPlane["retireManagedLifecycle"]> => {
+    const head = await readLifecycleHeadForOperation(barrierReg, owner, actor);
+    if (head === undefined)
+      return { retired: false, lifecycleUid, notStarted: true };
+    if (head.mapping.lifecycleUid !== lifecycleUid) {
+      if (head.mapping.state === "retired")
+        return { retired: false, lifecycleUid, notStarted: true };
+      throw new EpEnvelopeError("conflict", `managed lifecycle retirement for "${owner}/${actor}" names ${lifecycleUid}, but the authority head is ${head.mapping.state} at ${head.mapping.lifecycleUid}`);
+    }
+    if (head.mapping.state === "retired")
+      return { retired: true, lifecycleUid, alreadyRetired: true };
+    // The rail's opId, not the interactive digest: a host door call and a late participant rail call
+    // create or resume ONE barrier operation and join ONE in-process flight.
+    const opId = managedRetirementOpId(lifecycleUid);
+    const flight = joinOrStartRetirement(retirementFlights, barrierReg, {
+      owner, actor, lifecycleUid, opId, frontierStreams: retirementFrontierStreams(space),
+    }, retirement);
+    if (flight === undefined)
+      throw new EpEnvelopeError("conflict", `managed retirement operation ${opId} is already in flight for different coordinates`);
+    await flight;
+    return { retired: true, lifecycleUid };
+  };
+  return {
     retireManagedLifecycle: async (args) => {
       refuseIfFenced();
       const owner = assertDerivedOwnerToken(args.owner);
@@ -64,26 +87,7 @@ export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<Au
       // grant still live AT THIS uid blocks; a row at another uid is a successor the head decides.
       if (findManagedActorForRetirement(opts.dir, owner, actor)?.lifecycleUid === lifecycleUid)
         throw new EpEnvelopeError("conflict", `managed actor "${owner}/${actor}" is still granted at lifecycle ${lifecycleUid}; revoke the grant before retiring it`);
-      const head = await readLifecycleHeadForOperation(barrierReg, owner, actor);
-      if (head === undefined)
-        return { retired: false, lifecycleUid, notStarted: true };
-      if (head.mapping.lifecycleUid !== lifecycleUid) {
-        if (head.mapping.state === "retired")
-          return { retired: false, lifecycleUid, notStarted: true };
-        throw new EpEnvelopeError("conflict", `managed lifecycle retirement for "${owner}/${actor}" names ${lifecycleUid}, but the authority head is ${head.mapping.state} at ${head.mapping.lifecycleUid}`);
-      }
-      if (head.mapping.state === "retired")
-        return { retired: true, lifecycleUid, alreadyRetired: true };
-      // The rail's opId, not the interactive digest: a host door call and a late participant rail call
-      // create or resume ONE barrier operation and join ONE in-process flight.
-      const opId = managedRetirementOpId(lifecycleUid);
-      const flight = joinOrStartRetirement(retirementFlights, barrierReg, {
-        owner, actor, lifecycleUid, opId, frontierStreams: retirementFrontierStreams(space),
-      }, retirement);
-      if (flight === undefined)
-        throw new EpEnvelopeError("conflict", `managed retirement operation ${opId} is already in flight for different coordinates`);
-      await flight;
-      return { retired: true, lifecycleUid };
+      return retire(owner, actor, lifecycleUid);
     },
     prepareManagedAgentRetirement: async ({ owner, scope, request }) => {
       refuseIfFenced();
@@ -109,12 +113,12 @@ export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<Au
       for (const { owner, actor, lifecycleUid } of endedSessionTransfers(opts.dir)) {
         refuseIfFenced();
         try {
+          // The row goes last: while it stands, the next pass finds the name again. It gives no sign-in, its time is over.
+          await retire(owner, actor, lifecycleUid);
           await release(owner, actor, lifecycleUid);
-          await authority.retireManagedLifecycle({ owner, actor, lifecycleUid });
         } catch (e) { failed.push(`${actor}: ${(e as Error).message}`); }
       }
       if (failed.length > 0) throw new Error(`session transfers that ended are not retired yet: ${failed.join("; ")}`);
     },
   };
-  return authority;
 }

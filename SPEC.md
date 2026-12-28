@@ -9477,7 +9477,7 @@ characters that it resolves as `resolve-cwd` does, `cursor` 24 to 96 base64url c
 {
   modes?: { id: string; label: string }[];  // 1 to 8; id [a-z0-9-]{1,32}; label 1 to 80 characters
   sessions:
-    | { supported: true; items: { handle: string; title: string; updatedAt?: string; state: "saved" | "active" | "archived" | "unknown"; size?: integer }[] }  // at most 32
+    | { supported: true; items: { handle: string; title: string; updatedAt?: string; state: "saved" | "active" | "archived" | "unknown" }[] }  // at most 32
     | { supported: false; reason: string };
   nextCursor?: string;
 }

@@ -7,7 +7,8 @@ import * as auth from "../../auth/dist/index.js";
 //
 //  - the whole way: list, open, send, take, start; the bytes that start are the bytes that were saved;
 //  - a request that differs from the host's record in one of its four values stores nothing;
-//  - the names: what the host gives them, that nobody else gets one, and that they are gone at the end;
+//  - the names: what the host gives them, what it tells a host platform about them, that nobody else gets one, and
+//    that they are gone at the end, also when their Manager is;
 //  - an end, a stopped Manager and a wrong file leave no chat that can start, no copy and no name;
 //  - no log carries a line, a title or a folder of the session.
 //
@@ -22,7 +23,7 @@ const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL
 const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor,
   ARTIFACTS_ENDPOINT, mintConnectionEvictorCreds, mintMembershipObserverCreds, sessionTransferActor } = core;
 const { connect } = await import("@nats-io/transport-node");
-const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject, loadActorLedger } = auth as any;
+const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject, loadActorLedger, loadAuthServiceInfo, ledgerRowFilename, managedActorLedgerDir, VERIFY_ENROLLMENT_PATH } = auth as any;
 const { DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey } = await import("@cotal-ai/workspace");
 const { startDeliveryService } = await import("../../delivery/dist/index.js");
 const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
@@ -148,7 +149,21 @@ try {
   delivery = await startDeliveryService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, endpoints: [ARTIFACTS_ENDPOINT] });
   await bootstrapDaemonEndpoint({ auth: a.auth, servers: fx.servers, space: a.space, store: a.store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
 
-  const humanCall = (idpToken: string) => async (request: any) => { const response = await fetch(`${service!.publicUrl}/manager-service-authority`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, request }) }); const body = await response.json() as any; if (!response.ok) throw new core.EpEnvelopeError(response.status === 403 ? "permission-denied" : "unavailable", `authority refused ${request.kind}: ${body.error}`, undefined, "not-executed"); return body; };
+  // Set: the next enrollment goes to the door that a host platform asks before it writes the grant itself, and no further.
+  let platform: ((answer: { status: number; body: any }) => void) | undefined;
+  const askDoor = async (request: any) => {
+    const { url, cap } = loadAuthServiceInfo(a.stateDir);
+    const response = await fetch(`${url}${VERIFY_ENROLLMENT_PATH}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${cap}` }, body: JSON.stringify({ owner, request }) });
+    return { status: response.status, body: await response.json() as any };
+  };
+  const humanCall = (idpToken: string) => async (request: any) => {
+    if (platform && request.kind === "manager-managed-agent-enrollment") {
+      const answer = platform; platform = undefined;
+      answer(await askDoor(request));
+      throw new core.EpEnvelopeError("permission-denied", "the host platform writes no grant here", undefined, "not-executed");
+    }
+    const response = await fetch(`${service!.publicUrl}/manager-service-authority`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, request }) }); const body = await response.json() as any; if (!response.ok) throw new core.EpEnvelopeError(response.status === 403 ? "permission-denied" : "unavailable", `authority refused ${request.kind}: ${body.error}`, undefined, "not-executed"); return body;
+  };
   const start = async (root: string, idpToken = token): Promise<ManagerRun> => {
     const run = await nativeRemoteManager({ space: a.space, servers: fx.servers, root, exchangeUrl: service!.publicUrl!, execution: "runtime", call: humanCall(idpToken) });
     managers.push(run);
@@ -326,6 +341,37 @@ try {
     assert.ok(begun.ok, JSON.stringify(begun));
     return { id: begun.data.transfer as string, start: async () => call(atSource, "chat-send", { handle: (await list())[0]!.handle, transfer: begun.data.transfer, target: { instanceId: targetId }, receiver: begun.data.receiver }) };
   };
+  // ---- a host platform that writes the grant itself ----
+  const told = async (ask: () => Promise<unknown>) => {
+    const answer = new Promise<{ status: number; body: any }>((r) => { platform = r; });
+    const asked = await ask();
+    platform = undefined;
+    return { asked: asked as Outcome, answer: await Promise.race([answer, wait(1000).then(() => undefined)]) };
+  };
+  const doorIn = await told(() => call(atTarget, "chat-receive", { ...ask, size: small.size }));
+  cell("a host platform: for the target's name the host answers that it may be written, and names no receiver", !doorIn.asked.ok && doorIn.answer?.status === 200 && doorIn.answer.body.authorized === true && /^transfer_[0-9a-f]{32}_in$/.test(doorIn.answer.body.actor) && !("receiver" in doorIn.answer.body), doorIn);
+  await quiet();
+  const waits = await call(atTarget, "chat-receive", { ...ask, size: small.size });
+  assert.ok(waits.ok, JSON.stringify(waits));
+  const doorOut = await told(async () => call(atSource, "chat-send", { handle: (await list())[0]!.handle, transfer: waits.data.transfer, target: { instanceId: targetId }, receiver: waits.data.receiver }));
+  const row2 = names().find((n) => n.actor === waits.data.receiver.actor);
+  cell("a host platform: for the source's name the host answers the receiver that it recorded", doorOut.answer?.status === 200 && doorOut.answer.body.actor === sessionTransferActor(waits.data.transfer, "out") && row2 !== undefined &&
+    JSON.stringify(Object.entries(doorOut.answer.body.receiver).sort()) === JSON.stringify(Object.entries({ transfer: waits.data.transfer, owner, instanceId: targetId, lifecycleUid: row2.lifecycleUid }).sort()), doorOut);
+  await call(atSource, "chat-send", { transfer: waits.data.transfer, end: true });
+  await call(atTarget, "chat-receive", { transfer: waits.data.transfer, end: true });
+  await quiet();
+
+  // ---- a Manager that does not come back ----
+  const alone = await call(atTarget, "chat-receive", { ...ask, size: small.size });
+  assert.ok(alone.ok, JSON.stringify(alone));
+  await target.manager.stop();
+  const file = join(managedActorLedgerDir(a.stateDir), ledgerRowFilename(owner, alone.data.receiver.actor));
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), grantedAt: new Date(Date.now() - core.SESSION_TRANSFER_MAX_MS).toISOString() }), { mode: 0o600 });
+  const swept = await until(() => names().length === 0, 1500);
+  target = await start(roots.target);
+  atTarget = await open("launcher", targetId);
+  cell("a Manager that is gone when the time is over: the host retires the name itself, and the Manager finds nothing left to do when it returns", swept && await quiet(), { swept, names: names(), records: records(roots.target) });
+
   const giveUp = async (id: string) => { await call(atSource, "chat-send", { transfer: id, end: true }); await call(atTarget, "chat-receive", { transfer: id, end: true }); };
 
   const copying = stopAt("copy"), cut = await begin(small.size), before = await stored();
