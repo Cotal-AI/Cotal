@@ -13,8 +13,9 @@ import {
   type TurnResultValue,
 } from "@cotal-ai/lang";
 import type { KV } from "@nats-io/kv";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
-import { whenServed } from "./when-served.js";
+import { whenServed, type ServedStep } from "./when-served.js";
 import { servedDespiteStarvation, type LoopLagObserver } from "./host-starvation.js";
 import {
   CheckpointAnswerMissing, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, parseAgentHandle, seatDownReading,
@@ -97,11 +98,14 @@ export interface TurnAskDeps {
   handoffMemos(): Map<string, { to: string; fromGoalId: string } | "ambiguous">;
   turnGoals(): Map<string, Set<string>>;
   now(): number;
+  nc(): NatsConnection;
   actionCtx(): Promise<ActionContext>;
-  manager(command: string, instanceId?: string): Promise<ResolvedService>;
+  manager(command: string, instanceId?: string, limitMs?: number): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn", label: string, signal: CancelSignal): Promise<ResolvedService>;
   arm(ref: CheckpointRef, deadline: number): Promise<void>;
+  /** `arm`, answering `true` when the deadline had passed before anything was minted for it. */
+  armUnlessDue(ref: CheckpointRef, deadline: number, signal: CancelSignal): Promise<boolean>;
   expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined>;
   cancelTimer(ref: CheckpointRef): Promise<void>;
   settle(ref: CheckpointRef, signal?: CancelSignal, relayed?: boolean): Promise<CheckpointSettleFact>;
@@ -130,7 +134,7 @@ export class TurnAsk {
   private get turnGoals() { return this.deps.turnGoals(); }
   private now(): number { return this.deps.now(); }
   private actionCtx(): Promise<ActionContext> { return this.deps.actionCtx(); }
-  private manager(command: string, instanceId?: string) { return this.deps.manager(command, instanceId); }
+  private manager(command: string, instanceId?: string, limitMs?: number) { return this.deps.manager(command, instanceId, limitMs); }
   private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }) {
     return this.deps.invokeManager(service, command, args, opts);
   }
@@ -206,21 +210,32 @@ export class TurnAsk {
       const taken = this.turnsTaken.get(`${name}#${uid}`) ?? 0;
       if (entry.permits?.turns !== undefined && taken >= entry.permits.turns)
         throw new EffectError("L4001", "permit-turns", `turn(${name}#${uid}) would be that agent's turn ${taken + 1}, past its permit of ${entry.permits.turns}`);
-      if (entry.permits?.wallClockMs !== undefined && entry.spawnedAt !== undefined) {
+      const admit = (): void => {
+        if (entry.permits?.wallClockMs === undefined || entry.spawnedAt === undefined) return;
         const remaining = entry.spawnedAt + entry.permits.wallClockMs - this.now();
         if (remaining <= 0)
           throw new EffectError("L4001", "permit-wall-clock", `turn(${name}#${uid}): the agent's wall-clock permit (${entry.permits.wallClockMs}ms from its spawn) is spent`);
         if (deadlineMs > remaining)
           throw new EffectError("L4001", "permit-wall-clock", `turn(${name}#${uid}): a ${deadlineMs}ms deadline runs past the agent's remaining wall clock (${remaining}ms of its ${entry.permits.wallClockMs}ms permit)`);
-      }
+      };
+      admit();
       const payload = JSON.stringify({ run: this.binding.runId, step, context, noticeIds: notices.map((n) => n.noticeId) });
-      const submit = (service: ResolvedService): Promise<EpAttributedReply> =>
-        whenServed(() => this.invokeManager(service, "turn",
-          { payload, deadlineMs, ...(handoffFrom !== undefined ? { handoffFrom } : {}) }, {
-            id: goalId,
-            deadlineMs: TURN_ACCEPT_DEADLINE_MS,
-            target: { mode: "owner", owner, actor, lifecycleUid: uid },
-          }), { own: this.binding.instanceId, host, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() });
+      // A turn that landed is asked for whether or not its goal is on record.
+      const served = (landed: boolean): ServedStep => ({
+        nc: this.deps.nc(), own: this.binding.instanceId, host, signal: ctx.signal, now: () => this.now(),
+        accepted: async () => landed ? undefined : readGoalStatus(await this.actionCtx(), ref),
+      });
+      const submit = (service: ResolvedService, landed = false): Promise<EpAttributedReply> =>
+        whenServed(async () => {
+          // The wait before a repeat spends the wall clock too. A turn the manager has accepted is past its permit.
+          if (!landed) admit();
+          return await this.invokeManager(service, "turn",
+            { payload, deadlineMs, ...(handoffFrom !== undefined ? { handoffFrom } : {}) }, {
+              id: goalId,
+              deadlineMs: TURN_ACCEPT_DEADLINE_MS,
+              target: { mode: "owner", owner, actor, lifecycleUid: uid },
+            });
+        }, served(landed));
 
       let reply: EpAttributedReply | undefined;
       try {
@@ -248,7 +263,7 @@ export class TurnAsk {
       if (reply === undefined) {
         // The acceptance carries the deadline authority, so a lost reply is asked for again: the
         // same goalId under the same fingerprint is served from the manager's acceptance cache.
-        reply = await submit(await this.manager("turn", host));
+        reply = await submit(await whenServed((limitMs) => this.manager("turn", host, limitMs), served(true)), true);
         if (reply.reply.ok === false) throw refusal(reply, true);
       }
       const floor = reply.reply.data as { deadlineAt?: unknown } | undefined;
@@ -275,8 +290,9 @@ export class TurnAsk {
     const deadlineAt = ext.deadlineAt;
     if (typeof deadlineAt !== "number")
       throw new Error(`turn(${name}#${uid}) resumed with no recorded deadline; a garbled external state never authorizes`);
-    // The client's OWN deadline authority: minted on the first pass, attached to on re-entry.
-    await this.arm(primary, deadlineAt);
+    // The client's OWN deadline authority: minted on the first pass, attached to on re-entry. A deadline that
+    // passed before the mint, as in a long broker outage, has no pause, and is itself the verdict.
+    const due = await this.deps.armUnlessDue(primary, deadlineAt, ctx.signal);
 
     const actx = await this.actionCtx();
     const watch: DeathWatch = {};
@@ -298,8 +314,7 @@ export class TurnAsk {
           await this.cancelTimer(primary);
           return await this.turnOutcome(req, fact, ext, scope, name, uid);
         }
-        const ended = await expired();
-        if (ended !== undefined)
+        if (due || await expired() !== undefined)
           throw new EffectError("L4003", "turn-deadline", `turn(${name}#${uid}) deadline elapsed before a yield`);
         const reason = await poll("presenceDeath", () => this.presenceDeath(name, uid, watch, decided));
         if (reason !== undefined) {

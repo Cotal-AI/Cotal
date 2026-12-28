@@ -432,6 +432,7 @@ export class SeatCustody {
         forkSource: entry.launch.forkSource,
         ...(entry.launch.resumed ? { resumed: entry.launch.resumed } : {}),
         sessionId: entry.launch.sessionId,
+        seatMode: entry.launch.seatMode,
         unresolvedLaunchOptionKeys: entry.launch.unresolvedLaunchOptionKeys,
       },
     };

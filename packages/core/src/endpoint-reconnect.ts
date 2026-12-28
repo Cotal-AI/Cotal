@@ -25,6 +25,8 @@ export class EndpointReconnect {
   private readonly retryMs = 3000;
   /** Consecutive failed rebuilds, driving {@link nextRetryDelayMs}. Reset on every success. */
   private retryAttempt = 0;
+  private hinted = false;
+  private hintBlocked = false;
   /** Interruptible backoff for reestablishLoop — reconnect()/stop() resolves this to retry
    *  now instead of awaiting the full retryMs. */
   private backoffResolve?: () => void;
@@ -167,24 +169,37 @@ export class EndpointReconnect {
   /** Wait out one rebuild backoff of `delay` ms; {@link kickBackoff} ends it early. */
   backoff(delay: number): Promise<void> {
     return new Promise<void>((resolve) => {
-      this.backoffResolve = resolve;
-      this.backoffTimer = setTimeout(resolve, delay);
+      const finish = (): void => {
+        clearTimeout(this.backoffTimer);
+        this.backoffTimer = undefined;
+        this.backoffResolve = undefined;
+        resolve();
+      };
+      this.backoffResolve = finish;
+      this.backoffTimer = setTimeout(finish, delay);
     });
   }
 
   /** A rebuild succeeded: the next drop starts from {@link retryMs} again. */
   resetRetryDelay(): void {
     this.retryAttempt = 0;
+    this.hinted = false;
+    this.hintBlocked = false;
+  }
+
+  blockRetryHint(): void { this.hintBlocked = true; }
+
+  /** A local hint may advance one attempt in a failure streak. Repeated hints cannot flatten the backoff. */
+  claimRetryHint(renewal = false): boolean {
+    if (this.hinted || this.hintBlocked || (!renewal && !this.backoffTimer) || this.lifecycle.stopped || this.lifecycle.rebuildPromise) return false;
+    this.hinted = true;
+    return true;
   }
 
   /** Cut an in-flight reestablish backoff short so the next attempt runs immediately, and
    *  clear its timer so it can't fire later on a stopped/restarted loop. */
   kickBackoff(): void {
     this.backoffResolve?.();
-    if (this.backoffTimer) {
-      clearTimeout(this.backoffTimer);
-      this.backoffTimer = undefined;
-    }
   }
 
   /** Capped exponential pause between membership retries, or `ms` when given. stop() ends it early, as does `signal`, so a loop waiting

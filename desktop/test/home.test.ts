@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ROW_COPY, sidebarWord, surfaceOf } from "../src/surface-copy.ts";
-import { account, CLOUD, connected, host, listed, nothingSetUp, refused, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
+import { account, CLOUD, connected, host, listed, nothingSetUp, programRemoved, refused, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
 
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const row = (space: string, lastRefusal: string, observed = "not-requested") => connected(space, { observed, lastRefusal });
@@ -20,6 +20,7 @@ test("each state of this computer has one word, one sentence and at most one but
     ["nothing set up", nothingSetUp(), ["Needs you", "Connect this computer", "sign-in", "Sign in"]],
     ["stopped by the person", stoppedByYou(), ["Needs you", "The background service is stopped", "start", "Start background service"]],
     ["no answer yet", silent(), ["Reconnecting", "The background service is restarting", undefined, undefined]],
+    ["its package was removed", programRemoved(), ["Needs you", "The background service's program was removed", "take-over", "Use this app"]],
     ["setup runs", refused("SETUP_RUNNING"), ["Working", "Cotal is updating", undefined, undefined]],
     ["setup stopped partway", refused("SETUP_INTERRUPTED"), ["Needs you", "Setup was interrupted", "installer", "Download installer"]],
     ["another copy", refused("CONFLICT", { native: { code: "ANOTHER_INSTALLATION" } }), ["Needs you", "Another copy of Cotal runs the background service", "take-over", "Use this app"]],

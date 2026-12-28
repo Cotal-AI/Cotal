@@ -68,8 +68,8 @@
     {
       "name": "the timeout is never armed, so no deadline exists on the plane",
       "file": "implementations/runtime/src/mesh-handler.ts",
-      "find": "    if (primary !== undefined) await this.arm(primary, this.now() + parseDuration(req.timeout!));\n    const watch: DeathWatch = {};",
-      "replace": "    if (false) await this.arm(primary!, this.now() + parseDuration(req.timeout!));\n    const watch: DeathWatch = {};",
+      "find": "    if (primary !== undefined && await this.armUnlessDue(primary, this.now() + parseDuration(req.timeout!), ctx.signal)) return null;\n    const watch: DeathWatch = {};",
+      "replace": "    if (false) await this.armUnlessDue(primary!, this.now() + parseDuration(req.timeout!), ctx.signal);\n    const watch: DeathWatch = {};",
       "expectRed": "the timeout pause settled expired on the plane",
       "cell": "the timeout pause settled expired on the plane",
       "note": "With no mint there is nothing to expire, attach to, or claim: every timed block hangs to its bounded deadline and every settle read is empty. Measured 2026-09-02: twelve reds across the immediate-down settle, timeout, re-entry and cancellation blocks; 15 passed, 12 failed. Re-anchored 2026-09-02 with waitDown's own loop head when waitReplied gained an identical arm line; re-measured: twelve reds as before, 15 passed, 12 failed. Re-anchored 2026-10-04 on the lapse-window declaration that now follows the arm. Re-anchored on the shared death-watch state that now follows the arm, after waitDown and turn stopped carrying their own copies."

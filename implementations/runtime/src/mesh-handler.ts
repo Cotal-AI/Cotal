@@ -194,7 +194,7 @@ export class MeshHandler {
       throw new EffectError(asleep.code, kind, asleep.message);
     const { host } = seat;
     const accepted = async () => readGoalStatus(await this.actionCtx(), ref);
-    try { return await whenServed((limitMs) => this.manager("turn", host, limitMs), { own: this.binding.instanceId, host, accepted, signal, until: deadlineAt, now: () => this.now() }); }
+    try { return await whenServed((limitMs) => this.manager("turn", host, limitMs), { nc: this.nc, own: this.binding.instanceId, host, accepted, signal, until: deadlineAt, now: () => this.now() }); }
     catch (err) {
       // A silent pinned describe is host reachability evidence, not seat death.
       if (host !== undefined && unansweredRequest(err) && (await readGoalStatus(await this.actionCtx(), ref)) === undefined)
@@ -977,7 +977,7 @@ export class MeshHandler {
       throw new Error(`wait(down(${name}#${uid})) observes a monitored agent, and this run never performed monitor() on that handle; register interest first (cotal-lang 6.5)`);
     const { primary: token } = waitTimers(req, ctx.requestId);
     const primary = token === undefined ? undefined : { endpoint: this.binding.endpoint, token };
-    if (primary !== undefined) await this.arm(primary, this.now() + parseDuration(req.timeout!));
+    if (primary !== undefined && await this.armUnlessDue(primary, this.now() + parseDuration(req.timeout!), ctx.signal)) return null;
     const watch: DeathWatch = {};
     const decided = async (): Promise<boolean> => ctx.signal.cancelled || (await this.expired(primary)) !== undefined;
     for (;;) {
@@ -1029,7 +1029,7 @@ export class MeshHandler {
     }
     const { primary: token } = waitTimers(req, ctx.requestId);
     const primary = token === undefined ? undefined : { endpoint: this.binding.endpoint, token };
-    if (primary !== undefined) await this.arm(primary, this.now() + parseDuration(req.timeout!));
+    if (primary !== undefined && await this.armUnlessDue(primary, this.now() + parseDuration(req.timeout!), ctx.signal)) return null;
     const actx = await this.actionCtx();
     for (;;) {
       if (ctx.signal.cancelled) {
@@ -1198,6 +1198,7 @@ export class MeshHandler {
     roster: () => this.roster,
     managerServices: () => this.managerServices,
     now: () => this.now(),
+    nc: () => this.nc,
     actionCtx: () => this.actionCtx(),
     presenceRegistry: () => this.presenceRegistry(),
     seatAddress: (name, uid) => this.seatAddress(name, uid),
@@ -1228,11 +1229,13 @@ export class MeshHandler {
     handoffMemos: () => this.handoffMemos,
     turnGoals: () => this.turnGoals,
     now: () => this.now(),
+    nc: () => this.nc,
     actionCtx: () => this.actionCtx(),
-    manager: (command, instanceId) => this.manager(command, instanceId),
+    manager: (command, instanceId, limitMs) => this.manager(command, instanceId, limitMs),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
     arm: (ref, deadline) => this.arm(ref, deadline),
+    armUnlessDue: (ref, deadline, signal) => this.armUnlessDue(ref, deadline, signal),
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),

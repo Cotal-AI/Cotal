@@ -353,7 +353,7 @@ A launch whose `fixedOptions` does not allow its own `askPermissions` value is r
   authenticated control server and Pi's active `ctx.shutdown()`.
 - Automatic peer traffic on a managed seat or an identity-bearing host bypasses Pi's human `input` transformations, but provider, tool, permission, and
   sandbox hooks remain on the normal agent path.
-- For a managed seat or an identity-bearing host, `cotal_inbox` pulls quiet ambient while the driver retains ownership of automatic traffic. With `peek: true` it shows the queued automatic messages too, clears nothing, and the driver still delivers them. Normal focus recall stays read-only.
+- For a managed seat or an identity-bearing host, `cotal_inbox` pulls quiet ambient while the driver retains ownership of automatic traffic. With `peek: true` it shows the queued automatic messages too, clears nothing, and the driver still delivers them, except one the agent answers with `cotal_dm` and its `message_id` in `replyTo`. Normal focus recall stays read-only.
 - A personal connection uses `cotal_inbox` and `cotal_wait` to receive traffic. It does not start or steer Pi turns.
 - Pi MCP sharing and raw launch options fail loudly until implemented.
 - A model variant is a Pi thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh` or

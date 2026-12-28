@@ -33,15 +33,21 @@ export function describeOutcome(out: RunHostOutcome): string {
   return `failed - ${out.error.code ? `${out.error.code} ` : ""}${out.error.name}: ${out.error.message.split("\n")[0]}`;
 }
 
+/** How long the activation wait gives one read of the run's record. The drive lets the requests on this connection
+ *  outlast the broker, and this wait has an end of its own. */
+const STATUS_READ_MS = 5_000;
+
 /** Success requires this attempt's status. A recorded activation alone does not confirm restoration. */
 export async function waitForActivationStatus(kv: KV, endpoint: string, runId: string, epoch: number,
   drive: RunHostDrive, journalActivated: () => boolean): Promise<void> {
   const recorded = async (): Promise<boolean> => {
-    try { return (await readRunRecord(kv, endpoint, runId))?.status?.value.epoch === epoch; }
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => { limit = setTimeout(() => reject(new TimeoutError()), STATUS_READ_MS); });
+    try { return (await Promise.race([readRunRecord(kv, endpoint, runId), late]))?.status?.value.epoch === epoch; }
     catch (error) {
       if (!(error instanceof TimeoutError) || !journalActivated()) throw error;
       throw new EpEnvelopeError("unavailable", `run ${runId}: activation was recorded, but reading this attempt's status timed out. Check the run's status before trying again`, undefined, "executed");
-    }
+    } finally { clearTimeout(limit); }
   };
   const settled = drive.done.then((out) => ({ out }));
   const deadline = Date.now() + RUN_ACTIVATION_WAIT_MS;
