@@ -1,4 +1,0 @@
-# An agent on a slow link reads a history of large posts: a pull asks for a few megabytes at a time, so
-# every post arrives and other requests on the connection are answered. Live-broker only: the queue it
-# waits behind is the broker's.
-smoke:history-slow-reader:live

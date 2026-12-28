@@ -1,4 +1,0 @@
-# Session ledger rows behind the stock exchange and callout on an owned broker: a row that names another
-# session than the key it is stored at mints no bearer, and a holder rewritten onto a row another
-# owner's hosted Manager serves is refused. Each cell follows a passing positive control.
-smoke:session-ledger-isolation

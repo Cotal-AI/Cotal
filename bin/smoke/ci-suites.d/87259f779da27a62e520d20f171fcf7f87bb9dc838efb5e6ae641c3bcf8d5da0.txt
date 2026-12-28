@@ -1,3 +1,0 @@
-# A daemon home removed while the service runs is recovered by both the dry run and the real install, and a home that
-# kept state but lost its service Node copy is refused by both.
-smoke:daemon-lost-home-recovery

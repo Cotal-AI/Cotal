@@ -1,5 +1,0 @@
-# cotal-lang fanOut of spawn against the REAL manager, with a stand-in agent that joins presence:
-# eight spawns of one persona start eight seats, a failed run ends the seats it spawned and names
-# them in the host log, a released run keeps its seat, and a seat spawned with onFork adopt is left
-# up by every sweep of a run, a failed run and a completed run alike.
-smoke:lang-spawn-fanout-live

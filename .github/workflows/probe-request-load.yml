@@ -1,0 +1,26 @@
+name: What a window request loads (trial)
+on:
+  push:
+    branches: ['lane/probe-request-load']
+permissions:
+  contents: read
+jobs:
+  load:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Read the released runtime
+        shell: bash
+        env:
+          DO_NOT_TRACK: '1'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o c.deb https://github.com/Cotal-AI/Cotal/releases/download/v0.243.1/Cotal_0.243.1_amd64.deb
+          echo "07da140e713762dfaadf7550153093bf0bd781246ced33940fe2d58c66fc1638  c.deb" | sha256sum -c -
+          mkdir x && dpkg-deb -x c.deb x
+          ls x/usr/lib/Cotal x/usr/bin
+          node_bin=x/usr/bin/cotal-node; file -L "$node_bin" | cut -c1-80
+          "$PWD/$node_bin" "$GITHUB_WORKSPACE/probe/load.mjs" "$PWD/x/usr/lib/Cotal/runtime" "$PWD/$node_bin"

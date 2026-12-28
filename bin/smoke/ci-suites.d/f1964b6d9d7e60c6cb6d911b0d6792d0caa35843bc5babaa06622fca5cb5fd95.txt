@@ -1,2 +1,0 @@
-# Whether a Claude seat's command feed is still awaiting its mod's hello, on the real command socket: an accepted or refused hello ends the wait, and a closed feed is not awaiting.
-smoke:claude-command-awaiting

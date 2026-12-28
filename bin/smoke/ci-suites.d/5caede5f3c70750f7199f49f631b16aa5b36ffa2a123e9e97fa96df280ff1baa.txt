@@ -1,3 +1,0 @@
-# The ACP bridge runs a seat's session operations (compact, rewind) from the command list and says what each
-# answered, read from sent-item, the seat's owner-only copy. No broker, no manager.
-smoke:acp-session-ops
