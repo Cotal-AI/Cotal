@@ -53,7 +53,7 @@ function partText(p: Record<string, unknown>): string {
   if (p.kind === "text") return p.text as string;
   // The digest is verbose and not optional: it is the only handle a reader can act on to fetch the
   // bytes. Name and size come from the publisher, so they are shown as its claims.
-  if (p.kind === "artifact") return `[artifact ${p.name} (${p.mediaType}, ${p.size} bytes) ${p.digest}]`;
+  if (p.kind === "artifact") return `[artifact ${p.name} (${p.mediaType}, ${p.size} bytes) ${p.digest}${p.ref === undefined ? "" : ` ref ${p.ref}`}]`;
   if (p.kind === "data") {
     const encoded = JSON.stringify(p.data) as string | undefined;
     // A `data` part carrying no data vanishes the same way an unknown kind does, so it gets its own

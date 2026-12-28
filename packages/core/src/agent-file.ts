@@ -27,7 +27,7 @@
  */
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { LineCounter, isMap, isNode, isScalar, parseDocument, stringify as stringifyYaml } from "yaml";
 import type { EndpointKind } from "./types.js";
 import { assertValidName } from "./resolve.js";
 import { createPrivateRecord, writePrivateRecord } from "./secret-fs.js";
@@ -151,7 +151,26 @@ function parseSkillRefs(key: "stacks" | "skills", path: string, entries: string[
 function parseFrontmatter(src: string, path: string): Record<string, unknown> {
   let doc: unknown;
   try {
-    doc = parseYaml(src);
+    const lines = new LineCounter();
+    const yaml = parseDocument(src, { lineCounter: lines });
+    for (const warning of yaml.warnings) {
+      if (warning.code !== "TAG_RESOLVE_FAILED") {
+        process.emitWarning(warning);
+        continue;
+      }
+      const [start, end] = warning.pos;
+      const { line, col } = lines.linePos(start);
+      const key = isMap(yaml.contents) ? yaml.contents.items.find(({ key, value }) => {
+        if (!isScalar(key) || !key.range) return false;
+        const keyStart = key.range[0];
+        if (key.tag && end <= keyStart && /^\s*$/.test(src.slice(end, keyStart))) return true;
+        return keyStart <= start && isNode(value) && value.range && start < value.range[2];
+      })?.key : undefined;
+      const field = isScalar(key) && typeof key.value === "string" ? ` in ${JSON.stringify(key.value)}` : "";
+      console.warn(`Warning: agent file ${JSON.stringify(path)}:${line + 1}:${col}: unresolved YAML tag ${JSON.stringify(src.slice(start, end))}${field}. Remove the tag if the value is meant to be a plain string.`);
+    }
+    if (yaml.errors.length > 0) throw yaml.errors[0];
+    doc = yaml.toJS();
   } catch (e) {
     throw new Error(`agent file ${path}: invalid YAML frontmatter; ${(e as Error).message}`);
   }
@@ -430,7 +449,7 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   if (def.skills?.length) fm.skills = def.skills;
   if (def.operatingModel) fm.operatingModel = def.operatingModel;
   if (def.launchOptions && Object.keys(def.launchOptions).length) fm.launchOptions = def.launchOptions;
-  if (def.capabilities?.length) fm.capabilities = def.capabilities;
+  if (def.capabilities) fm.capabilities = def.capabilities;
   if (def.endpoints?.length)
     fm.endpoints = def.endpoints.map((e) => ({ endpoint: e.endpoint, commands: e.commands, ...(e.instanceId !== undefined ? { instanceId: e.instanceId } : {}) }));
   if (def.owner) fm.owner = def.owner;
@@ -454,6 +473,18 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   else writePrivateRecord(path, text);
 }
 
+/** An agent file's text with `capabilities` as its list, for a launch that resolved the list itself and hands the
+ *  text on. The other fields and the body stay, and a text that already names this list comes back unchanged. */
+export function withCapabilities(src: string, path: string, capabilities: readonly string[]): string {
+  const m = AGENT_FILE_FENCE.exec(src.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"));
+  if (!m) throw new Error(`agent file ${path}: missing "---" frontmatter block`);
+  const frontmatter = parseDocument(m[1] ?? "");
+  const named = (frontmatter.toJS() as { capabilities?: unknown } | null)?.capabilities;
+  if (JSON.stringify(named) === JSON.stringify(capabilities)) return src;
+  frontmatter.set("capabilities", [...capabilities]);
+  return `---\n${frontmatter.toString({ lineWidth: 0 }).trimEnd()}\n---\n${m[2]}`;
+}
+
 /** An inline persona (SPEC 13.7): the helper's definition, carried on the spawn instead of read
  *  from the catalog. `prompt` is the persona body, never the first-turn kickoff. A channel field
  *  that is omitted and one that is `[]` stay apart, as in a file. `save` also writes a create-only
@@ -469,6 +500,7 @@ export interface InlinePersona {
   allowPublish?: string[];
   capabilities?: string[];
   endpoints?: PersonaEndpoint[];
+  tags?: string[];
   save?: boolean;
 }
 
@@ -487,6 +519,7 @@ export type WirePersonaArgs = {
   allowPublish?: string[];
   capabilities?: string[];
   endpoints?: PersonaEndpoint[];
+  tags?: string[];
 };
 
 /**
@@ -528,6 +561,7 @@ function dropWireDefaultIfScoped(def: AgentDef): void {
  * persona saved over the wire carries none, from the prompt or from the file it redefines, so
  * only the operator's own files and the spawner's own call name a connector's launch surface.
  * A fresh definition keeps the prompt's `eventPayloads` setting and skill and Operating Model choices.
+ * Explicit tags override prompt tags on create. Redefines keep the stored tags unless given a list.
  * `channelAccess: starter` must be set in the saved file. Explicit wire ACLs replace a stored starter policy.
  * A redefine keeps the stored file's selection.
  * The result is always one frontmatter block once {@link saveAgentFile} writes it. On redefine,
@@ -541,6 +575,7 @@ export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): 
     throw new Error(`${PROMPT_FRONTMATTER}: define-persona cannot set channelAccess: starter; set it in the persona file on the Manager's host or pass explicit channel lists`);
   if (existing) {
     const def: AgentDef = { ...existing };
+    if (args.tags !== undefined) def.tags = args.tags;
     if (args.model !== undefined) def.model = args.model;
     if (args.role !== undefined) def.role = args.role;
     if (args.agent !== undefined) def.agent = args.agent;
@@ -570,7 +605,7 @@ export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): 
     capabilities: args.capabilities,
     endpoints: args.endpoints,
     description: fromPrompt?.description,
-    tags: fromPrompt?.tags,
+    tags: args.tags ?? fromPrompt?.tags,
     variant: fromPrompt?.variant,
     stacks: fromPrompt?.stacks,
     skills: fromPrompt?.skills,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ROW_COPY } from "../src/surface-copy.ts";
+import { ROW_COPY, sidebarWord, surfaceOf } from "../src/surface-copy.ts";
 import { account, CLOUD, connected, host, listed, nothingSetUp, refused, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
 
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
@@ -416,4 +416,13 @@ test("a space that stops with the service asks for nothing while the person rest
   it.last("restart").answer({ state: "restarted" });
   await settle();
   assert.deepEqual([acme(), top(it).slice(0, 2)], [["Needs you", ROW_COPY.stopped, "Try again"], ["Needs you", "Can't connect to your spaces"]], "after the restart it stands for itself");
+});
+
+test("the sidebar says how the computer is where a plain word for it exists", async context => {
+  const plain = { checking: "Checking", starting: "Connecting", "service-stopping": "Stopping", stopped: "Stopped", "not-set-up": "Not connected", "signed-out": "Signed out" } as const;
+  for (const [cause, word] of Object.entries(plain)) assert.equal(sidebarWord(surfaceOf(cause as keyof typeof plain)), word);
+  assert.deepEqual((["connected", "unreachable", "sign-in", "needs-fix"] as const).map(cause => sidebarWord(surfaceOf(cause))), ["Working", "Reconnecting", "Needs you", "Needs you"]);
+  const it = await started(context, nothingSetUp());
+  assert.equal(sidebarWord(it.app.home.get().surface), "Not connected", "a computer that nobody has connected yet");
+  assert.deepEqual(it.called("set_connection_state").at(-1), { connected: false, label: "Needs you" }, "the tray knows only its three words");
 });

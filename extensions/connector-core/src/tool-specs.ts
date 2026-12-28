@@ -26,7 +26,7 @@ import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs, runReadToolSpecs } from "./tool-specs-manager.js";
 import { gatewayReadParent, inboxPeekToolSpec } from "./tool-specs-gateway-reads.js";
 import { anycastStatusToolSpec, anycastToolSpec, getStatusToolSpec, statusToolSpec } from "./tool-specs-status.js";
-import { artifactFetchSpec, artifactSendSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
+import { artifactFetchSpec, artifactSendSpec, artifactUnshareSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
 import { tagsOffered, tagsToolSpec } from "./tool-specs-tags.js";
 import { turnImagesSpec } from "./tool-specs-turn-images.js";
 import { TURN_IMAGES_TOOL } from "./turn-image-store.js";
@@ -690,7 +690,7 @@ export function cotalToolSpecs(
           .array(z.string())
           .optional()
           .describe(
-            'The names of agents who must act on this post, for example `mentions: ["reviewer"]`. Only this field counts. Writing @reviewer in the text is not a mention. A mention wakes the agent even in dnd. A mention does not give the post to an agent who may not read the channel; on an authenticated mesh the delivery daemon then sends you a mention notice naming them, so reach them another way. A mention in thanks or a sign-off can start a wake-up loop.',
+            'The names of agents who must act on this post, for example `mentions: ["reviewer"]`. Only this field counts. Writing @reviewer in the text is not a mention. A delivered mention can wake an agent even in dnd. On a durable channel, a reader who has not joined gets no mention copy. The sender gets no notice for that reader. A mention does not give the post to an agent who may not read the channel; on an authenticated mesh the delivery daemon then sends you a mention notice naming them, so reach them another way. A mention in thanks or a sign-off can start a wake-up loop.',
           ),
       },
       async run(agent, config, { text: msg, channel, mentions }: { text: string; channel?: string; mentions?: string[] }) {
@@ -1023,7 +1023,7 @@ export function cotalToolSpecs(
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
   return [
-    ...specs, artifactFetchSpec(env, folders), artifactSendSpec(env, folders), turnImagesSpec(),
+    ...specs, artifactFetchSpec(env, folders), artifactSendSpec(env, folders), artifactUnshareSpec(), turnImagesSpec(),
     inboxPeekToolSpec, ...runReadToolSpecs, anycastStatusToolSpec, getStatusToolSpec,
   ]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))

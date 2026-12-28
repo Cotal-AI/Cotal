@@ -35,6 +35,7 @@ import {
   newIdentity,
   isReachable,
   mintLifecycleUid,
+  parseAgentFileSource,
   provisionAgentDurables,
   serverConfig,
   setupSpaceStreams,
@@ -1065,7 +1066,7 @@ const fakeSession = {
   })),
 };
 
-const res = await mgr.startAgent({ name: delegatedActor, agent: "smoke-delegated", events: false });
+const res = await mgr.startAgent({ name: delegatedActor, agent: "smoke-delegated", events: false, callerCapabilities: ["artifacts"] });
 
 // Part B: local Manager launch paths (startAgent local spawn at manager.ts:6305, recoverManagedSession at manager.ts:5077, resumePreservedAgent at manager.ts:6974)
 const localSpace = space + "-local";
@@ -1284,6 +1285,8 @@ process.exit(0);
         mgrDelegated.launch?.managerInstanceId === delegatedInstanceId,
       mgrDelegated ?? { status: mgrRes.status, stderr: mgrRes.stderr },
     );
+    check("N1c: the persona text of a delegated seat names the file permission the seat was granted by default",
+      JSON.stringify(parseAgentFileSource(mgrDelegated?.launch?.persona ?? "---\nname: missing\n---\n", "delegated.md").capabilities) === '["artifacts"]', mgrDelegated?.launch?.persona);
     check(
       "R3a: Manager.startAgent local spawn sets COTAL_MANAGER_INSTANCE on spec.env when the connector buildLaunch does not",
       mgrRes.status === 0 &&
@@ -1722,7 +1725,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 82;
+const EXPECTED_CELLS = 83;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

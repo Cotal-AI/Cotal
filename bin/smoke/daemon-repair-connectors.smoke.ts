@@ -31,22 +31,22 @@ await cell("a space stopped on connector setup gets a connectors step before the
   assert.ok(connectors, "the plan has a connectors step");
   assert.equal(connectors.outcome, "fix");
   assert.equal(connectors.consent, undefined, "it stops nothing, so it asks nothing");
-  assert.equal(connectors.found, "Cotal couldn't set up the agent app connectors on this computer.");
-  assert.equal(connectors.change, "Set up the agent app connectors again.");
+  assert.equal(connectors.found, "Cotal couldn't set up the connections to your agent apps on this computer.");
+  assert.equal(connectors.change, "Set up the connections to your agent apps again.");
   assert.ok(names.indexOf("connectors") < names.indexOf("spaces"), "connectors are set up before the space starts");
   assert.deepEqual(plan.steps.find(step => step.step === "spaces")!.spaces, ["team"], "the spaces step starts 1 space, the stopped one");
   assert.equal(plan.steps.filter(step => step.outcome === "fix").length, 2, "2 fix steps: connectors, then spaces");
   for (const step of plan.steps) assert.doesNotMatch(`${step.found} ${step.change ?? ""}`, /`|cotal\s|npm/, "no command line in what the panel shows");
-  // Local output is main's: the plan JSON (`cotal daemon repair --json`, the app's repair-plan) is byte for byte
-  // main's. What the account's narrowing reads is kept beside the plan, never in it.
-  assert.deepEqual(Object.keys(connectors).sort(), ["change", "found", "outcome", "step"], "the connectors step has main's fields only");
+  // The local plan (`cotal daemon repair --json`, the app's repair-plan) has these fields and no others. What the
+  // account's narrowing reads is kept beside the plan, never in it.
+  assert.deepEqual(Object.keys(connectors).sort(), ["change", "found", "outcome", "step"], "the connectors step has no other field");
   assert.doesNotMatch(JSON.stringify(plan), /liveSpaces|soleAccount|ownFailure/, "no account narrowing reaches the local plan");
 });
 
-await cell("the local plan for a connectors fix is byte for byte main's, digest included", () => {
-  // This probe's plan, read with main's planner (origin/main 4911ab868) and with this head's, is the same JSON.
+await cell("the local plan for a connectors fix keeps its digest, which covers what it does and not its sentences", () => {
+  // The planner at 4911ab868 gave this computer the same digest, with other words in `found` and `change`.
   const plan = planFrom(probe([{ ...refused("team", SEED), reason: "x", lastRefusal: "x" }, { space: "other", state: "answering", restarts: 0, connectors: [{ agent: "claude", state: "available" }] }]), VERSION);
-  assert.equal(plan.digest, "02d41805aefd7249c1816d869a7fba749eead39f113aeb17e55f773f2170eb9b", "main's digest for the same computer");
+  assert.equal(plan.digest, "02d41805aefd7249c1816d869a7fba749eead39f113aeb17e55f773f2170eb9b", "the digest of the same computer from before");
 });
 
 await cell("a healthy computer and a replaced installation get no connectors fix", () => {
@@ -83,7 +83,7 @@ await cell("a connector repair that fails stops the run, says so plainly and kee
   const done = await runSteps(plan.steps, async (step: RepairStep) => { if (step.step === "connectors") throw daemonRefusal; starts++; return "started"; });
   const connectors = done.find(step => step.step === "connectors")!;
   assert.equal(starts, 0, "the space is not started on connectors that failed");
-  assert.equal(connectors.failed, "Cotal couldn't set up the agent app connectors.");
+  assert.equal(connectors.failed, "Cotal couldn't set up the connections to your agent apps.");
   assert.match(connectors.detail ?? "", /npm is not on PATH/, "the cause is kept");
 });
 

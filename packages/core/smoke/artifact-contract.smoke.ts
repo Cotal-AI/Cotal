@@ -155,6 +155,8 @@ check("rejects a fractional size", !isArtifactPart({ ...good, size: 1.5 }));
 check("rejects NaN as a size", !isArtifactPart({ ...good, size: Number.NaN }));
 check("rejects a size past the safe-integer range", !isArtifactPart({ ...good, size: 1e30 }));
 check("accepts a 0-byte size", isArtifactPart({ ...good, size: 0 }));
+check("accepts the ref of a share", isArtifactPart({ ...good, ref: "0a".repeat(16) }));
+check("rejects a ref that is not 32 lowercase hexadecimal digits", ["", "0a".repeat(15), "0A".repeat(16), `${"0a".repeat(16)}0`, "../..", 7, null].every((ref) => !isArtifactPart({ ...good, ref })));
 
 // ---- rendering ---------------------------------------------------------------------------
 

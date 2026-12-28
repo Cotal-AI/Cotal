@@ -148,7 +148,7 @@ await cell("finding 9: a failed step returns the partial result and runs nothing
 });
 
 await cell("an old registration that went while the rest of its step did not says what is left, and any other failure says nothing of that", async () => {
-  const removal: RepairStep = { step: "stale-registration", outcome: "fix", found: "f", space: "team", change: "Remove the old registration and start the agent host again." };
+  const removal: RepairStep = { step: "stale-registration", outcome: "fix", found: "f", space: "team", change: "Remove the old registration and start the space again." };
   const ended = async (error: Error) => { const [done] = await runSteps([removal], async () => { throw error; }); return [done!.changed, done!.failureReason, done!.afterRemoval]; };
   assert.deepEqual([
     await ended(new StaleCleanupRefusal("unfinished", "the agent host did not start", "start")),
@@ -199,7 +199,7 @@ await cell("first-start repair rechecks account intent and never starts a withdr
 await cell("W2: an old registration in a disconnected space says the space stays disconnected", () => {
   const stale = (hosted: boolean) => ({ ...refused("team", "Manager cleanup identity differs from its recorded instance", hosted) });
   const step = (hosted: boolean) => planFrom({ status: status({ managers: [stale(hosted)] }), statusUnknown: false, service: { kind: "this" } }, VERSION).steps.find(item => item.step === "stale-registration")!;
-  assert.equal(step(true).change, "Remove the old registration and start the agent host again.");
+  assert.equal(step(true).change, "Remove the old registration and start the space again.");
   assert.equal(step(false).change, "Remove the old registration. This space stays disconnected from this computer.");
   assert.equal(step(false).disconnected, true, "the window's consent reads the same fact");
   const desktop = planFrom({ status: status({ managers: [stale(true), { ...stale(false), space: "demo" }] }), statusUnknown: false, service: { kind: "this" } }, VERSION, true);
