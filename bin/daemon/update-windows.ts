@@ -149,7 +149,7 @@ export function cleanWindowsUpdate(): "absent" | "pending" | "paused" | "failed"
         : attempt.failures > current.failures && typeof attempt.result === "string" && (attempt.result.startsWith("Windows automatic update refused:") || attempt.result === UPDATE_HANDOFF_TIMEOUT)
           ? attempt.result
           : `Windows automatic updater was interrupted${UPDATE_RETRY_SUFFIX}`;
-      writeSecretFileAtomic(path, `${JSON.stringify({ ...handoffAttemptResult(attempt, result, !expired && result !== UPDATE_HANDOFF_TIMEOUT), failures: Math.max(attempt.failures, current.failures + 1), next: Date.now() + UPDATE_HOUR_MS })}\n`);
+      writeSecretFileAtomic(path, `${JSON.stringify({ ...handoffAttemptResult(attempt, result, result.startsWith("Windows automatic update refused:")), failures: Math.max(attempt.failures, current.failures + 1), next: Date.now() + UPDATE_HOUR_MS })}\n`);
     }
     writeSecretFileAtomic(pausePath(), "null\n");
     rmSync(receiptPath()); rmSync(current.source);

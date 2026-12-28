@@ -284,7 +284,7 @@ async function launchdCells(): Promise<void> {
   if (typeof stoppedCheck === "string") notReached(LABELS.launchdCheck, stoppedCheck);
   else {
     const notice = readAutomaticUpdateNotice("0.0.1", "99.0.0", true, checkHome);
-    check(LABELS.launchdCheck, stoppedCheck.settled === "failed" && notice?.state === "check"
+    check(LABELS.launchdCheck, stoppedCheck.settled === "completed" && notice?.state === "check"
       && notice.check === "config folder protection" && notice.code === "PERMISSION_DENIED", facts(stoppedCheck.record, stoppedCheck.before));
   }
 

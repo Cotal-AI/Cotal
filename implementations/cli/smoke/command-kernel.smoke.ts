@@ -12,14 +12,14 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { commandUsage, findCommand, parseCommandArgs, registry, type Command } from "@cotal-ai/core";
+import { commandUsage, findCommand, globalConfigDir, parseCommandArgs, registry, type Command } from "@cotal-ai/core";
 import type { InstalledExtension } from "@cotal-ai/workspace";
 import "../src/index.js"; // self-register the CLI commands (for the completion check)
 import { complete } from "../src/commands/completion.js";
 import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
-import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery } from "@cotal-ai/workspace";
+import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery, waitingRestore } from "@cotal-ai/workspace";
 import { executeUpdate, recoverInterruptedUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
 import { runNpmAsync } from "../src/commands/update-process.js";
 import { supervisorMayServe } from "../src/lib/manager-proc.js";
@@ -2473,16 +2473,24 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
     assert.equal(JSON.parse(await report(true)).result.automaticUpdate.nextAttempt, null);
     assert.match(await report(false), /To update now, run `cotal update --self`\./);
     writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: "waiting for agents to stop", next: Date.now() - 1000, failures: 0 }), { mode: 0o600 });
-    assert.match(await report(false), /It looks again at its next check\./);
+    assert.match(await report(false), /It looks again at its next check, if the background service is running\./, "the check doesn't ask the service, so it says what the next look needs");
     writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: reason, next, failures: 1 }), { mode: 0o600 });
     const recovery = join(home, "update-recovery.json");
-    const paused = { v: 1, previous: "0.13.1", target: "0.13.2", installed: "unknown", phase: "paused", snapshot: join(home, "snapshot"),
+    const snapshot = join(globalConfigDir(), ".update-snapshot-notice");
+    mkdirSync(snapshot, { recursive: true, mode: 0o700 });
+    const interrupted = { v: 1, previous: "0.13.1", target: "0.13.2", installed: "0.13.1", phase: "paused", snapshot,
       owner: { pid: 2147483647, start: "dead-start", nonce: "old-owner" }, reason: "interrupted update", recordedAt: new Date().toISOString() };
-    for (const record of [JSON.stringify(paused), "{"]) {
+    const promised = async (record: string) => {
       writeFileSync(recovery, record, { mode: 0o600 });
-      assert.equal(JSON.parse(await report(true)).result.automaticUpdate.nextAttempt, null, "paused or damaged recovery cannot promise a retry");
-    }
+      return JSON.parse(await report(true)).result.automaticUpdate.nextAttempt !== null;
+    };
+    for (const phase of ["paused", "replacing", "restoring", "verified-ready"])
+      assert.equal(await promised(JSON.stringify({ ...interrupted, phase })), false, `an update interrupted while ${phase} waits for a person`);
+    assert.equal(await promised("{"), false, "a damaged record cannot promise a retry");
+    assert.equal(await promised(JSON.stringify({ ...interrupted, phase: "restoring", reason: waitingRestore })), true, "the background service finishes a restore that waits");
+    assert.equal(await promised(JSON.stringify({ ...interrupted, snapshot: join(home, "snapshot") })), true, "a record that the next update retires holds nothing up");
     rmSync(recovery);
+    rmSync(snapshot, { recursive: true });
     if (process.platform === "win32") {
       const windowsPause = join(home, "update-windows-paused.json");
       writeFileSync(windowsPause, JSON.stringify({ v: 1, nonce: "a".repeat(32), bootId: 1 }), { mode: 0o600 });

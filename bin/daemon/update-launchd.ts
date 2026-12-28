@@ -165,7 +165,7 @@ export function cleanLaunchUpdate(): "pending" | "failed" | "completed" | "absen
     if (!counted) {
       const failures = launchUpdateFailureCount(attempt.failures, recorded.failures);
       const result = expired ? UPDATE_HANDOFF_TIMEOUT : `launchd updater exited without confirming completion${UPDATE_RETRY_SUFFIX}`;
-      writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...handoffAttemptResult(attempt, result, !expired), failures, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
+      writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...handoffAttemptResult(attempt, result, false), failures, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
     }
   }
   assertSystemdSource(recorded.source, recorded.sha256, true);

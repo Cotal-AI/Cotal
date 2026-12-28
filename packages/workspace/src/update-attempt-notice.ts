@@ -68,13 +68,14 @@ export function readAutomaticUpdateNotice(current: string, latest: string | unde
   } catch { return { state: "unreadable" }; }
 }
 
-export function automaticUpdateNoticeLine(notice: AutomaticUpdateNotice, now = Date.now()): string {
+/** `answering`: whether the background service, which makes the next try, is known to run. Otherwise the sentence says that the try needs it. */
+export function automaticUpdateNoticeLine(notice: AutomaticUpdateNotice, answering: boolean, now = Date.now()): string {
   if (notice.state === "unreadable") return "The automatic update attempt record could not be read.";
   const prefix = `The automatic update to ${notice.version}`;
   const manual = "To update now, run `cotal update --self`.";
   if (notice.state === "unknown") return `${prefix} didn't finish, and Cotal has no record of why. ${manual}`;
   const time = notice.nextAttempt && Date.parse(notice.nextAttempt) > now ? `at ${notice.nextAttempt}` : "at its next check";
-  const next = notice.nextAttempt ? `It ${notice.state === "agents" ? "looks" : "tries"} again ${time}.` : manual;
+  const next = notice.nextAttempt ? `It ${notice.state === "agents" ? "looks" : "tries"} again ${time}${answering ? "" : ", if the background service is running"}.` : manual;
   if (notice.state === "network") return `${prefix} couldn't reach the npm registry. ${next}`;
   if (notice.state === "agents") return `${prefix} waits until your running agents have stopped. ${next}`;
   const check = notice.check;
