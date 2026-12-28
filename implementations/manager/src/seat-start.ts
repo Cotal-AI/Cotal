@@ -1,4 +1,4 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildExecutionLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -1208,7 +1208,7 @@ export class SeatStart {
         launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         buildingLaunch = true;
-        spec = await connector.buildLaunch(launchOpts);
+        spec = await buildExecutionLaunch(connector, { ...launchOpts, cwd });
         buildingLaunch = false;
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);

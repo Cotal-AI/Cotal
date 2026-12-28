@@ -43,7 +43,7 @@ import type { PresenceCondition, TurnImage } from "@cotal-ai/core";
 import type { OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import { codexCondition } from "./agui-map.js";
 import { AppServerNotRunningError, CompactRefused } from "./app-server-errors.js";
-import { SEAT_ATTRIBUTION_ENV, writeTokenFile } from "./app-server-launch.js";
+import { codexChildEnv, writeTokenFile } from "./app-server-launch.js";
 import {
   AppServerRpcError,
   type CodexCollaborationMode, type CodexModel, type CodexSkill, type CodexThreadSettings,
@@ -694,9 +694,7 @@ export class AppServerDriver extends EventEmitter {
     // The child inherits the host's (already allow-listed) env, keeping only the non-secret seat
     // attribution variables CLI control commands read (`cotal stop --self`), plus the per-agent
     // CODEX_HOME that keeps the operator's config/hooks/MCP servers out (see host.ts).
-    const env: Record<string, string> = { CODEX_HOME: this.opts.codexHome };
-    for (const [k, v] of Object.entries(process.env))
-      if (v !== undefined && (!k.startsWith("COTAL_") || SEAT_ATTRIBUTION_ENV.has(k)) && k !== "CODEX_HOME") env[k] = v;
+    const env = codexChildEnv(process.env, this.opts.codexHome);
     for (const [k, v] of Object.entries(this.opts.extraEnv ?? {})) env[k] = v;
     const child = spawn(this.opts.bin ?? "codex", args, {
       cwd: this.opts.cwd,

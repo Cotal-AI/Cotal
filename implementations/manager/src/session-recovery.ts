@@ -1,4 +1,4 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildExecutionLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -451,7 +451,7 @@ export class SessionRecovery {
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), opts.role || undefined);
         Object.assign(opts, access);
         Object.assign(consent.opts, access);
-        const spec: ScopedLaunchSpec = await connector.buildLaunch(consent.opts);
+        const spec: ScopedLaunchSpec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: a.launch.cwd });
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {
           discardLaunchArtifacts(spec.artifacts);
           return;

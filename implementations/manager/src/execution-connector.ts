@@ -1,4 +1,4 @@
-import { registry, type Connector, type ConnectorSetupProvider } from "@cotal-ai/core";
+import { discardLaunchArtifacts, registry, type Connector, type ConnectorSetupProvider, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { connectorInstallHint, manifestExtensionNames, materializeFromManifest } from "@cotal-ai/workspace";
 
 type ExecutionHooks = "buildLaunch" | "needsFullAccess" | "launchUnavailable" | "seatModes" | "eventChannel" | "waitsForOperator";
@@ -12,6 +12,17 @@ type AwaitableHooks<T> = {
 /** Local connectors and private executors expose the same launch operations. The Manager still
  * owns admission and waits for each result before it publishes dependent state. */
 export type ExecutionConnector = Omit<Connector, ExecutionHooks> & AwaitableHooks<Pick<Connector, ExecutionHooks>>;
+
+export async function buildExecutionLaunch(connector: ExecutionConnector, opts: LaunchOpts & { cwd: string }): Promise<LaunchSpec> {
+  const spec = await connector.buildLaunch(opts);
+  try {
+    await connector.preflightLaunch?.(opts, opts.cwd, spec);
+    return spec;
+  } catch (error) {
+    discardLaunchArtifacts(spec.artifacts);
+    throw error;
+  }
+}
 
 export interface ConnectorExecution {
   resolveConnector(name: string): Promise<ExecutionConnector>;

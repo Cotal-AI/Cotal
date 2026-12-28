@@ -15,6 +15,8 @@ import {
   mintCreds,
   newIdentity,
   DEV_OWNER,
+  EP_LAUNCH_DEPENDENCY,
+  EpEnvelopeError,
   parseShareSelection,
   assertLifecycleToken,
   mintLifecycleUid,
@@ -969,14 +971,17 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         allowPublish,
         events: launchEvents,
       });
+      artifacts = spec.artifacts;
+      await connector.preflightLaunch?.(launchOpts, launchCwd ?? process.cwd(), spec);
     } catch (error) {
       if (error instanceof CommandFailure) throw error;
+      if (error instanceof EpEnvelopeError && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY))
+        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target: { space, path } });
       throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", rejectionText(error), { target: { space, path } }));
     }
     applyHandoffManagerInstance(spec, handoffManagerInstanceId);
     // A foreground launch has no Manager, so it never carries the consent, whatever this shell holds.
     spec.env = withoutMcpConsent({ ...spec.env, ...modelPolicyEnv(cotalConfig, role) });
-    artifacts = spec.artifacts;
     scrubEnrollmentEnv(spec.env);
 
     // What happens next belongs to the CONNECTOR: naming one harness's first-run gate for all of
