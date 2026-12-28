@@ -305,7 +305,8 @@ export interface SpawnHooks {
    *  On the hosted enrollment arm it fires right after the host enrolls the agent, because the host
    *  picks the uid; a throw there rolls that enrollment back. */
   onAccepted?: (allocated: { name: string; identity: Identity; lifecycleUid: string; agentTriple: { owner: string; actor: string; uid: string } }) => Promise<void> | void;
-  /** Fires once the agent's lifecycle is on record (the "registered" progress edge of a static mesh). */
+  /** Fires once the agent's lifecycle is on record (the "registered" progress edge of a static mesh). A throw here
+   *  aborts the spawn and rolls that record back. */
   onRegistered?: () => void;
   /** Fires once the child process has been launched (the "launched" progress edge). A THROW here
    *  aborts the spawn with the seat already running and the handle held only in a local, so the

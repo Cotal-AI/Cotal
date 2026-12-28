@@ -16,8 +16,9 @@ const UNANSWERED_READ_RETRY_MS = 250;
 
 export interface SubmitAndFollowGoalOptions {
   /** Read through the current authorized transport. Cancellation owns this read, not the goal. A read
-   *  that throws the broker's no-responder refusal (unanswered, `not-executed`) did not run, so it is
-   *  read again until the deadline. Any other failure ends the observation with an unknown outcome. */
+   *  that throws the broker's no-responder refusal (unanswered, `not-executed`) did not run, and one that
+   *  throws `deadline-exceeded` drew no answer in its time. Both are read again until the deadline. Any
+   *  other failure ends the observation with an unknown outcome. */
   reconcile?: (goalId: string, attributed: EpAttributedReply, context: {
     caller: EpCaller; signal: AbortSignal; deadlineMs: number;
   }) => Promise<{ goalId: string; result?: GoalResultFact } | undefined>;
@@ -50,9 +51,12 @@ function goalProgressOrigin(space: string, endpoint: string, caller: EpCaller, s
  *  `parseGoalResultFact`, returned synchronously or as a promise. */
 export type GoalResultFactVerifier = (raw: unknown, subject: string, ref: GoalRef) => GoalResultFact | Promise<GoalResultFact>;
 
-/** How long the outcome of an accepted goal is waited for. The owner counts a readiness window from the launch, which over
- *  a slow line to the broker comes long after the acceptance. So each step that a goal with such a window reports starts
- *  the wait again. */
+/** The steps a start reports on its way to the launch. */
+const LAUNCH_STEPS: ReadonlySet<string> = new Set(["registered", "launched"]);
+
+/** How long the outcome of an accepted goal is waited for. Over a slow line to the broker the setup before a start's
+ *  launch can take longer than that. So for a goal with a readiness window the first report of each of
+ *  {@link LAUNCH_STEPS} starts the wait again. */
 class AcceptedWait {
   readonly ms: number;
   private readonly windowed: boolean;
@@ -68,9 +72,9 @@ class AcceptedWait {
   /** When the goal's record is read once before the wait ends. */
   get readAt(): number { return this.until - Math.min(this.deadlineMs, this.ms / 2); }
 
-  /** Whether a step reported `at` started the wait again. */
-  step(at: number | undefined): boolean {
-    if (!this.windowed || at === undefined || at <= this.from) return false;
+  /** Whether a step reported `at` started the wait again. One that came after its end does not. */
+  step(at: number): boolean {
+    if (!this.windowed || at <= this.from || at >= this.until) return false;
     this.from = at;
     return true;
   }
@@ -100,8 +104,8 @@ export async function submitAndFollowGoalWith(
   const terminals = new Map<string, { state: string; data?: unknown }>();
   const terminalKey = (goalId: string, instanceId: string, epoch: string | number) => `${goalId}\0${instanceId}\0${epoch}`;
   let terminalPromptedRead = false;
-  /** When each publisher last reported a step of a goal that still runs, by the same key. */
-  const stepped = new Map<string, number>();
+  /** When each publisher first reported each of the {@link LAUNCH_STEPS}, by the same key. */
+  const stepped = new Map<string, Map<string, number>>();
   const progressSubject = epGoalProgressGrantRow(space, endpoint, acceptingCaller);
   const work = new AbortController();
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -173,7 +177,10 @@ export async function submitAndFollowGoalWith(
         if (ev.phase === "terminal") {
           terminals.set(key, { state: String(ev.state), data: ev.data });
           if (!terminalPromptedRead) { terminalPromptedRead = true; needsReconcile = true; }
-        } else stepped.set(key, Date.now());
+        } else if (LAUNCH_STEPS.has(ev.phase)) {
+          const steps = stepped.get(key) ?? new Map<string, number>();
+          if (!steps.has(ev.phase)) stepped.set(key, steps.set(ev.phase, Date.now()));
+        }
         wake?.();
       },
     });
@@ -183,7 +190,8 @@ export async function submitAndFollowGoalWith(
     try { subscribe(next); }
     catch (err) { subError = err instanceof Error ? err : new Error(String(err)); wake?.(); return; }
     const mine = generation;
-    void bounded(() => next.flush(), deadline).then(() => {
+    // The wait below ends this too, and its end can still move.
+    void bounded(() => next.flush(), Infinity).then(() => {
       if (completed || stopped || mine !== generation) return;
       progressReady = true;
       needsReconcile = true;
@@ -260,6 +268,11 @@ export async function submitAndFollowGoalWith(
     const wait = new AcceptedWait(deadlineMs, acceptance?.readinessDeadlineMs);
     deadline = wait.until;
     let finalReadRequested = false;
+    /** Whether the wait has ended. A step that came in time counts, also when this loop gets to it late. */
+    const over = (): boolean => {
+      for (const at of stepped.get(acceptedKey)?.values() ?? []) if (wait.step(at)) { deadline = wait.until; finalReadRequested = false; }
+      return Date.now() >= deadline;
+    };
     const reconcile = async () => {
       if (!opts?.reconcile || completed || stopped || reading || !progressReady) return;
       reading = true;
@@ -268,7 +281,7 @@ export async function submitAndFollowGoalWith(
         const result = await opts.reconcile(goalId, attributed, {
           caller: { ...acceptingCaller }, signal: work.signal, deadlineMs: Math.max(1, deadline - Date.now()),
         });
-        if (completed || stopped || Date.now() >= deadline) return;
+        if (completed || stopped || over()) return;
         unansweredRead = undefined;
         if (!result || typeof result !== "object" || result.goalId !== goalId)
           throw new EpEnvelopeError("internal", "goal-result reply is malformed or names a different goal; it cannot authorize this outcome (SPEC 13.6)");
@@ -282,10 +295,10 @@ export async function submitAndFollowGoalWith(
           terminals.set(acceptedKey, { state: fact.state, data: fact.data });
         }
       } catch (err) {
-        if (!completed && !stopped && Date.now() < deadline) {
-          // The broker says no responder received this read, so nothing ran and nothing was learned.
+        if (!completed && !stopped && !over()) {
+          // No responder received this read, or none answered in its time, so nothing was learned.
           // Read again shortly; live progress and the deadline still decide the outcome.
-          if (err instanceof EpEnvelopeError && err.outcome === "not-executed" && unansweredRequest(err)) {
+          if (err instanceof EpEnvelopeError && (err.code === "deadline-exceeded" || (err.outcome === "not-executed" && unansweredRequest(err)))) {
             unansweredRead = err;
             readRetryAt = Date.now() + UNANSWERED_READ_RETRY_MS;
           } else observationError = err instanceof Error ? err : new Error(String(err));
@@ -298,8 +311,7 @@ export async function submitAndFollowGoalWith(
     const current = opts?.currentNc?.();
     if (current && current !== activeNc && !stopped) replaceConnection(current);
     needsReconcile = true; // Also covers a terminal lost before the acceptance arrived.
-    while (!terminals.has(acceptedKey) && !stopped && !observationError && !subError && Date.now() < deadline) {
-      if (wait.step(stepped.get(acceptedKey))) { deadline = wait.until; finalReadRequested = false; }
+    while (!terminals.has(acceptedKey) && !stopped && !observationError && !subError && !over()) {
       if (!finalReadRequested && Date.now() >= wait.readAt) {
         finalReadRequested = true;
         needsReconcile = true;

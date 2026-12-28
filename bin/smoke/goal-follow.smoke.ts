@@ -17,7 +17,7 @@
  *
  * Run: pnpm smoke:goal-follow
  */
-import { submitAndFollowGoal } from "@cotal-ai/core";
+import { EpEnvelopeError, submitAndFollowGoal, type SubmitAndFollowGoalOptions } from "@cotal-ai/core";
 import { PermissionViolationError } from "@nats-io/transport-node";
 
 let pass = 0;
@@ -153,32 +153,60 @@ console.log("E. the accepted readiness budget, not a shorter generic caller wait
   ok("a terminal inside the accepted readiness budget outlives the shorter generic caller wait", r.reply.ok === true, r.reply);
 }
 
-console.log("E2. a goal that still reports steps is waited for anew, because its owner counts the window from the launch");
+console.log("E2. a start that reports its registration or its launch is waited for anew, once for each");
 {
-  /** Delivers each event at its time: `[ms after the subscribe, phase, publisher]`. */
-  const connAt = (events: [number, string, string?][]) => ({
-    flush: async () => {},
+  /** Delivers each event at its time: `[ms after the subscribe, phase, publisher]`. After the first one it keeps the
+   *  process busy until `busyUntil`, and its flush takes `flushMs`. */
+  const connAt = (events: [number, string, string?][], { busyUntil = 0, flushMs = 0 } = {}) => ({
+    flush: () => new Promise<void>((resolve) => setTimeout(resolve, flushMs)),
     subscribe: (_subject: string, opts: { callback: (err: Error | null, m: { subject: string; data: Uint8Array }) => void }) => {
-      const timers = events.map(([ms, phase, by = "i1"]) => setTimeout(() => opts.callback(null, {
-        subject: progressSubject(by, 0, GOAL),
-        data: new TextEncoder().encode(JSON.stringify({ goalId: GOAL, phase, ...(phase === "terminal" ? { state: "succeeded", data: { name: "late" } } : {}) })),
-      }), ms));
+      const from = Date.now();
+      const timers = events.map(([ms, phase, by = "i1"], i) => setTimeout(() => {
+        opts.callback(null, {
+          subject: progressSubject(by, 0, GOAL),
+          data: new TextEncoder().encode(JSON.stringify({ goalId: GOAL, phase, ...(phase === "terminal" ? { state: "succeeded", data: { name: "late" } } : {}) })),
+        });
+        while (i === 0 && Date.now() < from + busyUntil);
+      }, ms));
       return { unsubscribe: () => timers.forEach(clearTimeout) };
     },
   });
-  // A window of zero still has the ten-second margin, so these four run side by side for twelve seconds.
+  // A window of zero still has the ten-second margin, so these run side by side for some seventeen seconds.
   const windowed = () => Promise.resolve({ reply: { ok: true as const, data: { goalId: GOAL, readinessDeadlineMs: 0 } }, responder: RESPONDER });
-  const follow = (conn: unknown, accept: unknown, ms: number) => submitAndFollowGoal(conn as never, "s", "manager", CALLER, ms, accept as never);
-  const [moved, still, foreign, unwindowed] = await Promise.all([
+  const follow = (conn: unknown, accept: unknown, ms: number, opts?: SubmitAndFollowGoalOptions) => submitAndFollowGoal(conn as never, "s", "manager", CALLER, ms, accept as never, opts);
+  /** A read of the goal's record that draws no answer in its time. */
+  let reads = 0;
+  const unread: SubmitAndFollowGoalOptions = { reconcile: (_goalId, _attributed, { deadlineMs }) => new Promise((_, reject) => {
+    reads += 1;
+    setTimeout(() => reject(new EpEnvelopeError("deadline-exceeded", "no reply", undefined, "unknown")), deadlineMs);
+  }) };
+  /** The connection is replaced right after the submission, and confirming the new one takes longer than the first wait. */
+  const replaced: SubmitAndFollowGoalOptions = { onReconnect: (use) => {
+    const timer = setTimeout(() => use(connAt([[5_000, "launched"], [12_000, "terminal"]], { flushMs: 11_000 }) as never), 200);
+    return () => clearTimeout(timer);
+  } };
+  const [moved, still, foreign, unwindowed, twice, repeated, other, late, unanswered, reconnected] = await Promise.all([
     follow(connAt([[6_000, "launched"], [12_000, "terminal"]]), windowed, 100),
     follow(connAt([[12_000, "terminal"]]), windowed, 100),
     follow(connAt([[6_000, "launched", "i2"], [12_000, "terminal"]]), windowed, 100),
     follow(connAt([[300, "launched"], [600, "terminal"]]), acceptance, 400),
+    follow(connAt([[4_000, "registered"], [12_000, "launched"], [17_000, "terminal"]]), windowed, 100),
+    follow(connAt([[4_000, "launched"], [9_000, "launched"], [17_000, "terminal"]]), windowed, 100),
+    follow(connAt([[4_000, ""], [6_000, "working"], [12_000, "terminal"]]), windowed, 100),
+    follow(connAt([[9_000, "launched"], [12_000, "terminal"]], { busyUntil: 10_300 }), windowed, 100),
+    follow(connAt([[5_000, "launched"], [12_000, "terminal"]]), windowed, 100, unread),
+    follow(silentConn, windowed, 100, replaced),
   ]);
   ok("a start whose launch came late is waited for from the launch", moved.reply.ok === true, moved.reply);
   ok("...while one that reports no step ends the wait as before", still.reply.error?.code === "deadline-exceeded", still.reply);
   ok("...a step from an instance that did not accept the goal extends nothing", foreign.reply.error?.code === "deadline-exceeded", foreign.reply);
   ok("...and a goal that names no window keeps the caller's own limit", unwindowed.reply.error?.code === "deadline-exceeded", unwindowed.reply);
+  ok("the registration and the launch each give the start its time", twice.reply.ok === true, twice.reply);
+  ok("...a step reported again gives nothing more, so the wait has an end", repeated.reply.error?.code === "deadline-exceeded", repeated.reply);
+  ok("...nor does an event that names no step on the way to the launch", other.reply.error?.code === "deadline-exceeded", other.reply);
+  ok("a step that came in time counts, also when the caller was too busy to look before the wait's end", late.reply.ok === true, late.reply);
+  ok("a read of the goal's record that draws no answer in its time does not end a wait that goes on", unanswered.reply.ok === true && reads > 1, { reply: unanswered.reply, reads });
+  ok("...nor does a replaced connection that takes long to confirm", reconnected.reply.ok === true, reconnected.reply);
 }
 
 console.log("F. only the instance and epoch that accepted the goal settle it from live progress");

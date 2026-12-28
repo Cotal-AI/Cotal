@@ -296,10 +296,10 @@ parser still rejects failed replies that carry data or omit their error.
 The acceptance carries that exact `readinessDeadlineMs`. A synchronous follower treats its own
 request deadline as a floor and waits through the accepted readiness budget plus delivery margin,
 so a connector-specific slow boot cannot be reported as a caller timeout while the manager is
-still legitimately waiting for its terminal. The manager counts that budget from the launch. Before it,
-a static mesh records the agent's identity and credentials with dozens of requests to the broker, one
-after the other, so over a slow line the launch comes long after the acceptance. The follower therefore
-starts its wait again at every step the goal reports.
+still legitimately waiting for its terminal. A static mesh records the agent's identity and credentials
+before the launch, with dozens of requests to the broker, one after the other. Over a slow line that
+can take longer than the whole wait. The follower therefore starts its wait again once when the goal
+reports `registered` and once when it reports `launched`.
 
 The manager keeps a spawn or launch exception's error code and details when turning it
 into a refusal. Failed `ControlReply` values keep their code and details at the serving
