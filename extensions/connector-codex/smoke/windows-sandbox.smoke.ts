@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
+import { seatCompileCacheDir } from "@cotal-ai/connector-core/seat-cache";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { configOverrides, seatOverrides } from "../src/codex-config.js";
 import { codexConnector } from "../src/extension.js";
+import { codexSeatHome } from "../src/session.js";
 import { checkWindowsSandboxPolicy } from "../src/windows-sandbox-preflight.js";
 import { selectedWindowsSandbox, setWindowsSeatTemp, WINDOWS_CHOICE_REFUSAL, WINDOWS_HOME_REFUSAL, WINDOWS_POLICY_REFUSAL, WINDOWS_SANDBOX, windowsSandboxPolicyRefusal } from "../src/windows-sandbox.js";
 
@@ -65,6 +67,16 @@ try {
     const env: Record<string, string> = { Temp: 'operator-temp', tmp: 'operator-temp', TmpDir: 'operator-temp' };
     setWindowsSeatTemp(env, home);
     assert.deepEqual(env, { TEMP: join(home, "tmp"), TMP: join(home, "tmp") });
+  });
+  // Compiled code in there runs later without a sandbox (bin/compile-cache.ts).
+  cell("no folder that Cotal opens to a sandboxed agent is or holds the folder of compiled code", () => {
+    assert.equal(Object.fromEntries(configOverrides(undefined, undefined, false, undefined, {})).sandbox_workspace_write, "{network_access=true}", "Linux and macOS: none is named");
+    assert.equal(render().sandbox_workspace_write, LIMITS, "Windows: none is named");
+    const cotal = join(home, ".cotal"), env: Record<string, string> = {}, seat = codexSeatHome(home, "s", "seat");
+    mkdirSync(seat, { recursive: true });
+    setWindowsSeatTemp(env, seat);
+    assert.match(relative(env.TEMP!, join(cotal, basename(seatCompileCacheDir()))), /^\.\./, "nor does its temporary folder hold it");
+    assert.match(relative(join(cotal, basename(seatCompileCacheDir())), env.TEMP!), /^\.\./, "nor lie in it");
   });
   cell("a seat gets its own temporary folder only with a sandbox nobody chose", () => {
     const seat = (options: object, asks = false) => {

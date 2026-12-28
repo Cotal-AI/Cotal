@@ -1477,6 +1477,7 @@
     "smoke:connector-bundle-text": "tsx bin/smoke/connector-bundle-text.smoke.ts",
     "smoke:connector-bundle-import": "tsx bin/smoke/connector-bundle-import.smoke.ts",
     "smoke:seat-compile-cache": "tsx bin/smoke/seat-compile-cache.smoke.ts",
+    "smoke:program-compile-cache": "tsx bin/smoke/program-compile-cache.smoke.ts",
     "smoke:capability-census:live": "tsx bin/smoke/capability-census-live.smoke.ts",
     "smoke:launch-matrix:live": "tsx bin/smoke/launch-matrix-live.smoke.ts",
     "smoke:deprecated-daemon-entries": "tsx bin/smoke/deprecated-daemon-entries.smoke.ts",
