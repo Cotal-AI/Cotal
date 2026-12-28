@@ -3,7 +3,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readF
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { globalConfigDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { CommandFailure, directoryWriteRepair, protectedLocalDirectory, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
+import { CommandFailure, directoryWriteRepair, protectedLocalDirectory, readLocalRecordSource, shellPath, windowsFolderPermissions, windowsFolderReviewFile } from "@cotal-ai/workspace";
 import { withPrivateRepairLock } from "./agent-app-admission.js";
 import { checkDir, linuxDaemonRuntimeChoice } from "./endpoint.js";
 
@@ -17,7 +17,9 @@ function directoryIdentity(st: BigIntStats) {
 }
 const mount = (fd: number) => /^mnt_id:\s*(\d+)$/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const stale = () => new CommandFailure("refused", "CONFLICT", "The folder or its permissions changed. Check again. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+const stale = () => new CommandFailure("refused", "CONFLICT", process.platform === "win32"
+  ? "The folder or its permissions changed, or the folder is in use. Check again. Nothing was changed."
+  : "The folder or its permissions changed. Check again. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
 
 function supported(): boolean {
   if (process.platform !== "linux" || !process.geteuid?.() || process.geteuid() !== process.getuid?.()) return false;
@@ -26,6 +28,7 @@ function supported(): boolean {
 }
 
 function reviewFile(): string {
+  if (process.platform === "win32") return windowsFolderReviewFile();
   const runtime = linuxDaemonRuntimeChoice(process.env).dir;
   if (resolve(runtime) !== runtime) throw stale();
   protectedLocalDirectory(runtime);
@@ -82,35 +85,47 @@ type FolderRequest = { op: "repair-plan" | "repair-apply"; digest?: string; cons
 /** Only the local desktop bridge can issue or consume this review. */
 export async function desktopFolderPermissions(req: FolderRequest, signal: AbortSignal) {
   const apply = req.op === "repair-apply";
+  const windows = process.platform === "win32";
   let file: string;
   try {
-    if (!supported()) return;
+    if (!windows && !supported()) return;
     file = reviewFile();
   } catch { return; }
   if (apply && oldReview(file)?.digest !== req.digest) return;
   if (req.space || req.handover) { if (apply) throw stale(); return; }
-  if (!apply && !hasFolderGap()) return;
+  if (!apply && !(windows ? windowsFolderPermissions() : hasFolderGap())) return;
   return withPrivateRepairLock(`${file}.lock`, async () => {
     if (reviewFile() !== file) throw stale();
     const issued = oldReview(file);
     if (apply && (!issued || issued.digest !== req.digest)) throw stale();
     if (apply && (req.consent?.length !== 1 || req.consent[0] !== CONSENT))
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Removing write access needs your approval. Nothing was changed.", { native: { code: "CONSENT_REQUIRED" } });
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${windows ? "Limiting access" : "Removing write access"} needs your approval. Nothing was changed.`, { native: { code: "CONSENT_REQUIRED" } });
+    if (windows) {
+      const checked = windowsFolderPermissions();
+      if (!checked) { if (apply) throw stale(); return; }
+      const { found, change, key } = checked;
+      const step = { step: STEP, outcome: "fix", consent: CONSENT, found, change };
+      if (!apply) return issueReview(file, issued, key, step);
+      if (key !== issued!.key) throw stale();
+      return checked.finish(file, step, stale, signal);
+    }
     const checked = checkedFolder();
     if (!checked) { if (apply) throw stale(); return; }
     try {
       const who = checked.group ? `People in the group ${checked.group}` : "Everybody on this computer";
       const found = `${who} can change files in ${checked.path}. ${checked.path === checked.config ? "This is Cotal's configuration folder." : "That isn't a Cotal folder."} Cotal can't start agent apps while others can change it.`;
       const step = { step: STEP, outcome: "fix", consent: CONSENT, found, change: `${found} Remove their write access?` };
-      if (!apply) {
-        const digest = issued?.key === checked.key ? issued.digest : hash([checked.key, randomBytes(32).toString("hex")]);
-        writeSecretFileAtomic(file, JSON.stringify({ digest, key: checked.key, until: Date.now() + REVIEW_MS }));
-        return { digest, steps: [step] } as const;
-      }
+      if (!apply) return issueReview(file, issued, checked.key, step);
       if (checked.key !== issued!.key) throw stale();
       return finishFolder(checked, file, step);
     } finally { checked.close(); }
   }, signal);
+}
+
+function issueReview<T>(file: string, issued: ReturnType<typeof oldReview>, key: string, step: T) {
+  const digest = issued?.key === key ? issued.digest : hash([key, randomBytes(32).toString("hex")]);
+  writeSecretFileAtomic(file, JSON.stringify({ digest, key, until: Date.now() + REVIEW_MS }));
+  return { digest, steps: [step] } as const;
 }
 
 function hasFolderGap(): boolean {

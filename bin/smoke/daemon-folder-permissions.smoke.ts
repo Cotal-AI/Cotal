@@ -2,15 +2,20 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, chownSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
-import { protectedResolvedDirectory } from "@cotal-ai/workspace";
+import { protectedResolvedDirectory, win32ProcessBinding } from "@cotal-ai/workspace";
 import { lockExclusiveNb } from "@cotal-ai/seat";
+import { hardenPrivate } from "@cotal-ai/core";
 
-if (process.platform !== "linux" || !process.getuid?.()) skipSuite("folder permissions requires a non-root Linux account");
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+if (process.platform === "win32") {
+  windowsBridge();
+  process.exit(0);
+}
+if (process.platform !== "linux" || !process.getuid?.()) skipSuite("folder permissions requires a non-root Linux account");
 const root = mkdtempSync("/tmp/dfp-"), home = join(root, "home"), runtime = join(root, "rt");
 const parent = join(home, ".config"), config = join(parent, "cotal"), child = join(config, "seed");
 const { check, finish } = createSuite();
@@ -27,7 +32,53 @@ const raw = (request: object, extra: NodeJS.ProcessEnv = {}) => {
 };
 const plan = (extra?: NodeJS.ProcessEnv) => raw({ op: "repair-plan" }, extra).result;
 const apply = (digest: string, consent: string[] = ["fix-file-access"]) => raw({ op: "repair-apply", digest, consent });
-const folder = (p: ReturnType<typeof plan>) => p?.steps?.find((step: { step: string }) => step.step === "folder-permissions");
+function folder(p: ReturnType<typeof plan>) {
+  return p?.steps?.find((step: { step: string }) => step.step === "folder-permissions");
+}
+
+function windowsBridge(): void {
+  const root = mkdtempSync(join(tmpdir(), "dfp-win-"));
+  const home = join(root, "Cotal home"), config = join(root, "config", "cotal");
+  const runtime = join(root, "reviews");
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), TEMP: runtime, TMP: runtime, COTAL_HOME: home, XDG_CONFIG_HOME: join(root, "config"), COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1" };
+  const raw = (request: object) => {
+    const reply = spawnSync(process.execPath, [cli, "daemon", "desktop"], { env, input: `${JSON.stringify(request)}\n`, encoding: "utf8", timeout: 45_000, windowsHide: true });
+    assert.equal(reply.status, 0, reply.stderr);
+    return JSON.parse(reply.stdout.trim().split("\n").at(-1)!);
+  };
+  const acl = (...args: string[]) => {
+    const reply = spawnSync(join(process.env.SystemRoot!, "System32", "icacls.exe"), [home, ...args], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+    assert.equal(reply.status, 0, reply.stderr);
+  };
+  try {
+    for (const dir of [root, home, config, runtime]) { mkdirSync(dir, { recursive: true }); hardenPrivate(dir, "dir"); }
+    acl("/grant", "*S-1-5-32-545:(M)");
+    const plan = raw({ op: "repair-plan" }).result;
+    const offered = folder(plan);
+    assert.ok(offered, `expected a Windows folder repair step: ${JSON.stringify(plan)}`);
+    assert.match(offered.change, /Users .*lose read and write access/);
+    assert.notEqual(offered.digest, plan.digest);
+    assert.ok(plan.steps.some((step: { step: string }) => step.step !== "folder-permissions"));
+    assert.ok(!plan.steps.some((step: { step: string }) => step.step === "cotal-home"));
+    const apply = (digest: string, consent: string[] = ["fix-file-access"]) => raw({ op: "repair-apply", digest, consent });
+    assert.equal(apply(offered.digest, []).error?.native?.code, "CONSENT_REQUIRED");
+    acl("/grant", "*S-1-5-11:(M)");
+    assert.equal(apply(offered.digest).error?.native?.code, "PLAN_CHANGED");
+    const fresh = raw({ op: "repair-plan" }).result;
+    const digest = folder(fresh).digest;
+    const applied = apply(digest).result;
+    assert.ok(Array.isArray(applied.remaining), JSON.stringify(applied));
+    assert.match(applied.steps[0].changed, /To restore the saved access list.*\n.*SetSecurityDescriptorSddlForm/);
+    assert.equal(apply(digest).error?.native?.code, "PLAN_CHANGED");
+    assert.ok(!raw({ op: "repair-plan" }).result.steps.some((step: { step: string }) => step.step === "folder-permissions"));
+    acl("/grant", "*S-1-5-32-545:(M)");
+    acl("/deny", "*S-1-3-4:(WDAC)", `*${win32ProcessBinding().userSid()}:(WDAC)`);
+    const manual = raw({ op: "repair-plan" }).result;
+    assert.ok(!folder(manual));
+    assert.match(manual.steps.find((step: { step: string }) => step.step === "cotal-home").found, /SetSecurityDescriptorSddlForm/);
+    console.log("Windows folder permissions bridge: passed");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
 
 try {
   dir(child); dir(runtime);

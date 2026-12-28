@@ -1,4 +1,4 @@
-import { cardOnHome, findings, folderStep, stopsAgents, type PlanButton } from "../fixes-model";
+import { cardOnHome, findings, folderAction, folderStep, stopsAgents, type PlanButton } from "../fixes-model";
 import type { HomeSurface } from "../home-surface";
 import { useStore } from "../lib/react";
 import { useApp } from "../lib/use-app";
@@ -10,7 +10,7 @@ import { Ask } from "./Ask";
 export function FixQuestion({ fix, space }: { fix: Fix; space?: string }) {
   const app = useApp();
   const folder = fix.askingFolder ? folderStep(fix.plan) : undefined;
-  if (folder?.change) return <Ask lead={folder.change} confirm="Remove write access" harmless onConfirm={() => void app.fixes.chooseFolder(fix)} onCancel={() => app.fixes.dismiss()} />;
+  if (folder?.change) return <Ask lead={folder.change} confirm={folderAction(app.facts.get().platform).confirm} harmless onConfirm={() => void app.fixes.chooseFolder(fix)} onCancel={() => app.fixes.dismiss()} />;
   if (!fix.asking || !fix.question || !fix.button) return null;
   return <Ask parts={fix.question} confirm={fix.button.confirm ?? fix.button.label} harmless={!stopsAgents(fix.plan)} onConfirm={() => void app.fixes.choose(space, fix)} onCancel={() => app.fixes.dismiss(space)} />;
 }

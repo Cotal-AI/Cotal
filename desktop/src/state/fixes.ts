@@ -1,4 +1,4 @@
-import { applyRequest, findings, folderStep, planButtons, planOutcome, planQuestion, planRequest, readPlan, waitsFor, type Handover, type Plan, type PlanButton } from "../fixes-model";
+import { applyRequest, findings, folderAction, folderStep, planButtons, planOutcome, planQuestion, planRequest, readPlan, waitsFor, type Handover, type Plan, type PlanButton } from "../fixes-model";
 import { codeOf } from "../lib/bridge";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
@@ -62,7 +62,7 @@ export class Fixes extends Store<FixesState> {
     if (space === HERE) { this.misses = 0; this.set({ unread: undefined }); this.lookLater(wait !== undefined); }
     // A question that is open stays open while what it asks about is still all there is.
     if (before?.asking && JSON.stringify(before.plan) === JSON.stringify(plan)) return before;
-    const found = wait === undefined ? findings(plan.steps, this.label) : [wait, ...findings(plan.steps, this.label)], [button, ...others] = planButtons(plan);
+    const found = wait === undefined ? findings(plan.steps, this.label) : [wait, ...findings(plan.steps, this.label)], [button, ...others] = planButtons(plan, this.app.facts.get().platform);
     const fix: Fix | undefined = found.length ? { plan, found, asking: false, button, others, question: planQuestion(plan, { name: this.label, pressed }), ...(wait === undefined ? {} : { waits: true }) } : undefined;
     this.put(space, fix);
     return fix;
@@ -120,7 +120,7 @@ export class Fixes extends Store<FixesState> {
       this.put(HERE, { ...shown, asking: true, askingFolder: true });
       return Promise.resolve();
     }
-    return this.run(HERE, "Removing write access…", work => this.apply(HERE, shown, work, folder.digest));
+    return this.run(HERE, folderAction(this.app.facts.get().platform).doing, work => this.apply(HERE, shown, work, folder.digest));
   }
 
   /** The button on a space's own row already said what it does. It goes ahead when that is still the one change there is, and asks first
@@ -165,19 +165,24 @@ export class Fixes extends Store<FixesState> {
   private async apply(space: string, fix: Fix, { signal, line }: Work, folderDigest?: string): Promise<void> {
     this.put(space, undefined);
     let more = false;
+    // Windows answers about its folder with the command that restores the old access list, on a line of its own.
+    const windowsFolder = folderDigest !== undefined && this.app.facts.get().platform === "win32";
+    const tell = (lines: readonly string[]) => { const [text = "", command] = windowsFolder ? lines.join(" ").split("\n") : [lines.join(" ")]; this.app.tell(text, false, command); };
     try {
       const request = folderDigest ? { op: "repair-apply", digest: folderDigest, consent: ["fix-file-access"] }
         : applyRequest(fix.plan, space || undefined, this.handover());
       const { done, failed, unchecked, yours, ...left } = planOutcome(await this.app.bridge.request(request, { signal, onEvent: frame => { if (frame.line) line(frame.line); } }), this.label);
-      if (folderDigest && unchecked && done.length) this.app.tell(done.join(" "));
+      if (folderDigest && unchecked && done.length) tell(done);
       if (failed && !(folderDigest && unchecked)) throw new DaemonRefusal("OPERATION_FAILED", [...done, done.length ? "The next step didn't finish." : "", failed].filter(Boolean).join(" "));
       if (unchecked) throw new DaemonRefusal("OPERATION_UNKNOWN", folderDigest ? failed ?? "Cotal couldn't check this computer again. Check again." : [...done, "Cotal couldn't check this computer again, so it can't tell whether that was all."].join(" "));
       // The card says what is left on this computer. A space has none, so what only the person can do about it is said here.
       const said = [...done, ...space ? yours : []];
-      if (said.length) this.app.tell(said.join(" "));
+      if (said.length) tell(said);
       more = left.more;
     } catch (error) {
       if (signal.aborted || codeOf(error) !== "PLAN_CHANGED") throw error;
+      if (windowsFolder)
+        this.app.tell("The folder or its permissions changed, or the folder is in use. Check again. Nothing was changed.", true);
       more = true;
     } finally {
       await this.service.read();

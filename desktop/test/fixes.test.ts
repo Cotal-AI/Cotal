@@ -39,7 +39,39 @@ test("Linux asks about the exact folder before changing write access and refresh
   assert.deepEqual(planButtons(readPlan(plan(step({ step: "account", outcome: "needs-you", space: CLOUD }), repair), "linux")).map(button => button.label), ["Sign in", "Fix folder permissions"]);
   assert.deepEqual(planOutcome({ steps: [{ ...repair, changed: restore }], repaired: false }).done, [restore]);
   assert.equal(planOutcome({ steps: [{ ...repair, changed: restore }], repaired: false }).unchecked, true);
-  for (const platform of ["darwin", "win32"]) assert.throws(() => readPlan(plan(repair), platform), /unsupported folder permissions/);
+  assert.throws(() => readPlan(plan(repair), "darwin"), /unsupported folder permissions/);
+});
+
+for (const refusedPress of [false, true]) test(`Windows folder repair ${refusedPress ? "refused approval" : "consent and restore"}`, async context => {
+  const found = "The Cotal folder C:\\Users\\Ada\\Cotal lets Users write.";
+  const digest = "b".repeat(64), lead = "To restore the saved access list, run in PowerShell:", command = "& { the old list }", restore = `${lead}\n${command}`;
+  const repair = step({ step: "folder-permissions", consent: "fix-file-access", digest, found, change: `${found} Other accounts lose read and write access.` });
+  const manual = step({ step: "cotal-home", outcome: "needs-you", found: `${found}\nicacls ...` });
+  const it = await started(context, working(), it => {
+    it.commands.app_platform = () => "win32";
+    it.replies.about = { ...it.replies.about as object, platform: "win32" };
+    it.replies["repair-plan"] = plan(repair);
+    it.replies["repair-apply"] = () => {
+      it.replies["repair-plan"] = refusedPress ? plan(manual) : plan();
+      return refusedPress ? refused("CONFLICT", { native: { code: "PLAN_CHANGED" } }) : applied({ ...repair, changed: restore });
+    };
+  });
+  assert.equal(it.app.fixes.of()?.button?.confirm, "Limit access");
+  assert.equal(it.app.fixes.of()?.button?.doing, "Limiting access…");
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  assert.equal(it.app.fixes.of()?.askingFolder, true);
+  it.app.fixes.dismiss();
+  assert.equal(it.sent("repair-apply").length, 0);
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  assert.deepEqual(it.sent("repair-apply"), [{ op: "repair-apply", digest, consent: ["fix-file-access"] }]);
+  if (refusedPress) {
+    assert.deepEqual(it.app.fixes.of()?.found, [manual.found]);
+    assert.ok(it.app.window.get().notices.some(notice => notice.text.includes("Nothing was changed")));
+  } else assert.deepEqual(it.app.window.get().notices.map(({ text, command }) => ({ text, command })), [{ text: lead, command }]);
+  const unconfirmed = planOutcome({ steps: [{ ...repair, changed: restore, failed: "Cotal couldn't confirm the folder's permissions. Check again." }], repaired: false });
+  assert.equal(unconfirmed.unchecked, true);
+  assert.deepEqual(unconfirmed.done, [restore]);
 });
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
 const plan = (...steps: PlanStep[]) => ({ digest: DIGEST, steps });
@@ -366,7 +398,7 @@ test("a folder others can write to is named with its command until it is fixed, 
   assert.deepEqual([...said(), cardOnHome(it.app.fixes.of()!, { working: true, connectors: false })], [[folder.found], undefined, undefined, true]);
   it.replies["repair-plan"] = plan(...waiting.steps, folder);
   await it.app.fixes.check();
-  assert.deepEqual(said(), [[BUSY], undefined, true], "a service that is changing is still waited for");
+  assert.deepEqual(said(), [[BUSY, folder.found], undefined, true], "a service that is changing is still waited for");
   it.replies["repair-plan"] = plan(step({ outcome: "ok" }));
   await it.pass(5_000);
   assert.equal(it.app.fixes.of(), undefined);

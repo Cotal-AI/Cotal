@@ -6,6 +6,7 @@
 /** One access-control entry as the binding reports it. `mask` is the raw ACCESS_MASK. */
 export interface WindowsAce {
   readonly sid: string;
+  readonly accountName?: string;
   /** 0 ACCESS_ALLOWED, 1 ACCESS_DENIED. The home check also recognizes the other deny types. */
   readonly type: number;
   readonly mask: number;
@@ -23,6 +24,8 @@ export interface WindowsSecurity {
   readonly reparse: boolean;
   /** Whether the list takes on entries of the folder above, also while it holds none. */
   readonly inherits?: boolean;
+  /** DACL control flags included when checking the authority to change permissions. */
+  readonly daclControl?: number;
   /** Whether this process could open the entry with WRITE_DAC, when requested and known. */
   readonly canChangePermissions?: boolean;
   /** Win32 error from the optional WRITE_DAC probe, when the open failed. */
@@ -178,6 +181,6 @@ export function windowsHomeWriter(security: WindowsSecurity, self: string): stri
   if (!found) return undefined;
   if (found.unknown) return "has an access entry Cotal can't read";
   const sid = security.dacl === null ? "S-1-1-0" : found.sid;
-  const group = GROUPS.get(sid);
+  const group = GROUPS.get(sid) ?? security.dacl?.find(ace => ace.sid === sid)?.accountName;
   return `lets ${group ? `${group} (${sid})` : sid} ${names(found.mask)}`;
 }

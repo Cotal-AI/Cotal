@@ -3,7 +3,7 @@
  *  case; the check itself never runs it. */
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { win32ProcessBinding } from "../src/win32-process.js";
@@ -12,6 +12,7 @@ import { hardenPrivate } from "@cotal-ai/core";
 import { exactlyPrivateDir, exactlyPrivateFile, keepPrivateDir, keepSecretFile, lookBeforeHardening } from "../src/private-dir.js";
 import { assertCotalHomeWriteProtection, prepareCotalHomeForWrite } from "../src/protected-records.js";
 import { CommandFailure } from "../src/output.js";
+import { windowsFolderPermissions, windowsFolderReviewFile } from "../src/folder-permissions-win32.js";
 
 assert.equal(process.platform, "win32", "this suite requires a native Windows runner");
 const USERS = "*S-1-5-32-545";
@@ -100,6 +101,115 @@ try {
       check(`Cotal home: ${executable} repairs the list for ${owner} without changing its group`, exactlyPrivateDir(after, self));
     }
   }
+  function checkFolderButton() {
+    // Its folders get lists of their own, so they stay out of the root that the cells below build on.
+    const root = mkdtempSync(join(tmpdir(), "win32-button-"));
+    const config = join(root, "config", "cotal"), parent = join(root, "button homes"), reviewDir = join(root, "reviews");
+    const keys = ["COTAL_HOME", "XDG_CONFIG_HOME", "TEMP", "TMP"] as const;
+    const prior = keys.map(key => process.env[key]);
+    try {
+      for (const dir of [root, config, parent, reviewDir]) { mkdirSync(dir, { recursive: true }); hardenPrivate(dir, "dir"); }
+      process.env.XDG_CONFIG_HOME = join(root, "config");
+      process.env.TEMP = process.env.TMP = reviewDir;
+      icacls(parent, "/grant", `${USERS}:(OI)(CI)(IO)(M)`);
+      const step = { step: "folder-permissions", outcome: "fix", found: "The home can be written by another account." };
+      const stale = () => new Error("changed, check again");
+      const signal = new AbortController().signal;
+      for (const name of ["explicit", "inherited", "both"]) {
+        const home = join(parent, name);
+        mkdirSync(home);
+        if (name === "explicit") hardenPrivate(home, "dir");
+        if (name !== "inherited") icacls(home, "/grant", `${USERS}:(M)`);
+        process.env.COTAL_HOME = home;
+        const before = binding.securityInfo(home);
+        const offer = windowsFolderPermissions();
+        assert.ok(offer, `Windows folder repair offer for ${name}`);
+        assert.match(offer.change, /Users .*lose read and write access/);
+        const review = windowsFolderReviewFile();
+        writeFileSync(review, "fixture review");
+        icacls(home, "/grant", "*S-1-5-11:(RX)");
+        assert.throws(() => offer.finish(review, step, stale, signal), /changed, check again/);
+        const changed = binding.securityInfo(home);
+        assert.notDeepEqual(changed, before);
+        const fresh = windowsFolderPermissions()!;
+        const result = fresh.finish(review, step, stale, signal);
+        assert.equal(result.repaired, true, JSON.stringify(result));
+        assert.throws(() => fresh.finish(review, step, stale, signal), /changed, check again/);
+        assert.equal(windowsFolderPermissions(), undefined);
+        assert.ok(exactlyPrivateDir(binding.securityInfo(home), self));
+        assert.equal(binding.securityInfo(home).owner, changed.owner, `the owner stays for ${name}`);
+        const applied = result.steps[0] as typeof step & { changed: string };
+        assert.match(applied.changed, /Items with their own access entries keep those entries/);
+        runRemedy(applied.changed.split("\n")[1]!);
+        // .NET puts the entries of a list in its own order; every entry is back.
+        const entries = (dacl: typeof changed.dacl) => dacl?.map(ace => JSON.stringify(ace)).sort();
+        assert.deepEqual(entries(binding.securityInfo(home).dacl), entries(changed.dacl), `restores the access list for ${name}`);
+      }
+      icacls(parent, "/grant", `${USERS}:(M)`);
+      process.env.COTAL_HOME = join(parent, "explicit");
+      assert.equal(windowsFolderPermissions(), undefined, "a writable parent leaves the repair manual");
+      hardenPrivate(parent, "dir");
+      icacls(parent, "/grant", `${USERS}:(OI)(CI)(IO)(M)`);
+      const parentSecurity = binding.securityInfo(parent);
+      const usersGrants = parentSecurity.dacl?.filter(ace => ace.sid === USERS.slice(1) && ace.type === 0);
+      assert.ok(usersGrants?.length && usersGrants.every(ace => (ace.flags & 0x8) !== 0), `expected only inherit-only Users grants: ${JSON.stringify(parentSecurity)}`);
+      assert.equal(localWriterGapWin32(parent, true), undefined, `expected a non-writable parent: ${JSON.stringify(parentSecurity)}`);
+      const swapped = join(parent, "swapped");
+      mkdirSync(swapped);
+      process.env.COTAL_HOME = swapped;
+      const old = windowsFolderPermissions();
+      assert.ok(old, `expected a repair offer for the child: ${JSON.stringify(binding.securityInfo(swapped, true))}`);
+      const unchanged = binding.securityInfo(swapped);
+      for (const list of ["O:BA", "D:NO_ACCESS_CONTROL", "not a list"]) assert.throws(() => binding.replaceAccessList(swapped, list), /failed \(Windows error/, list);
+      assert.deepEqual(binding.securityInfo(swapped), unchanged, "a list that is missing, null or unreadable writes nothing");
+      const inUse = openSync(swapped, "r+"), pending = windowsFolderReviewFile();
+      writeFileSync(pending, "fixture review");
+      try {
+        assert.equal(windowsFolderPermissions(), undefined, "a folder that another program changes gets no offer");
+        assert.throws(() => old.finish(pending, step, stale, signal), /changed, check again/);
+      } finally { closeSync(inUse); }
+      assert.deepEqual(binding.securityInfo(swapped), unchanged, "a folder in use stays as it was");
+      const pin = binding.pinDirectory(swapped);
+      try { assert.throws(() => renameSync(swapped, `${swapped}-old`)); }
+      finally { pin.close(); }
+      renameSync(swapped, `${swapped}-old`);
+      mkdirSync(swapped);
+      assert.throws(() => old.finish(windowsFolderReviewFile(), step, stale, signal), /changed, check again/);
+      process.env.XDG_CONFIG_HOME = join(root, "no backup directory");
+      const noBackup = windowsFolderPermissions();
+      assert.ok(noBackup, "a missing backup directory does not hide the offer");
+      const review = windowsFolderReviewFile();
+      writeFileSync(review, "fixture review");
+      const before = binding.securityInfo(swapped);
+      const failed = noBackup.finish(review, step, stale, signal);
+      assert.equal(failed.repaired, false);
+      assert.match(JSON.stringify(failed.steps), /couldn't save the old folder permissions/);
+      assert.deepEqual(binding.securityInfo(swapped), before);
+      const noWrite = join(parent, "cannot change");
+      mkdirSync(noWrite);
+      icacls(noWrite, "/deny", "*S-1-3-4:(WDAC)", `*${self}:(WDAC)`);
+      process.env.COTAL_HOME = noWrite;
+      assert.equal(windowsFolderPermissions(), undefined);
+      const junction = join(root, "button junction");
+      symlinkSync(noWrite, junction, "junction");
+      process.env.COTAL_HOME = junction;
+      assert.equal(windowsFolderPermissions(), undefined);
+      const foreign = join(parent, "foreign owner");
+      mkdirSync(foreign);
+      try { icacls(foreign, "/setowner", "*S-1-5-18"); }
+      catch { console.log("SKIP Windows folder repair foreign owner: this runner cannot set SYSTEM as owner"); return; }
+      process.env.COTAL_HOME = foreign;
+      assert.equal(windowsFolderPermissions(), undefined);
+      icacls(foreign, "/setowner", `*${self}`);
+      console.log("Windows folder repair: foreign owner stays manual");
+    } finally {
+      for (const [index, key] of keys.entries()) {
+        const value = prior[index];
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
   function checkCotalHome(): void {
     const priorHome = process.env.COTAL_HOME;
     try {
@@ -172,6 +282,7 @@ try {
     }
   }
   checkCotalHome();
+  checkFolderButton();
 
   // N1: an install this account just made in its own profile reads clean, through C:\ and C:\Users.
   const clean = fresh("clean");

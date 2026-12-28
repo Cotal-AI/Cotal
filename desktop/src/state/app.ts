@@ -23,7 +23,7 @@ import { askedRun, instanceOf, listing, notRunning, programRemoved, Service } fr
 import { Spaces } from "./spaces";
 import { Updates } from "./updates";
 
-export interface Notice { readonly id: number; readonly text: string; readonly problem: boolean }
+export interface Notice { readonly id: number; readonly text: string; readonly problem: boolean; /** What the person can run, to copy. */ readonly command?: string }
 export interface WindowState {
   readonly page: Page;
   /** The page was opened by the app and not by a click in the sidebar, so the focus goes to it. */
@@ -137,9 +137,9 @@ export class App implements Context {
     return row !== undefined && sameProvider(row.provider ?? COTAL_CLOUD_IDP, link!.provider) && (row.catalogId ?? row.space) === link!.space;
   }
 
-  tell(text: string, problem = false): void {
+  tell(text: string, problem = false, command?: string): void {
     const others = this.window.get().notices.filter(notice => notice.text !== text).slice(-2);
-    this.window.set({ notices: [...others, { id: ++this.notices, text, problem }] });
+    this.window.set({ notices: [...others, { id: ++this.notices, text, problem, ...(command ? { command } : {}) }] });
   }
   untell(id: number): void { this.window.set({ notices: this.window.get().notices.filter(notice => notice.id !== id) }); }
 

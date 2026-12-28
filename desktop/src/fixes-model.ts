@@ -37,7 +37,7 @@ export function readSteps(value: readonly unknown[], platform?: string): PlanSte
   return value.map(raw => {
     if (!readable(raw)) throw new Error("The background service returned an unsupported check.");
     if (raw.step === "folder-permissions") {
-      if (platform !== "linux" || raw.outcome !== "fix" || raw.consent !== "fix-file-access" || raw.access !== undefined || !raw.change || typeof raw.digest !== "string" || !/^[0-9a-f]{64}$/.test(raw.digest))
+      if ((platform !== "linux" && platform !== "win32") || raw.outcome !== "fix" || raw.consent !== "fix-file-access" || raw.access !== undefined || !raw.change || typeof raw.digest !== "string" || !/^[0-9a-f]{64}$/.test(raw.digest))
         throw new Error("The background service returned an unsupported folder permissions step.");
       return raw;
     }
@@ -94,8 +94,11 @@ export const cardOnHome = (found: { readonly plan: Plan; readonly asking: boolea
 export interface PlanButton { label: string; doing: string; act: "folder" | "apply" | "sign-in" | "update" | "reinstall" | "move"; confirm?: string; provider?: string }
 
 /** What one change is called. */
+export const folderAction = (platform?: string) => platform === "win32"
+  ? { label: "Fix folder permissions", doing: "Limiting access…", confirm: "Limit access" }
+  : { label: "Fix folder permissions", doing: "Removing write access…", confirm: "Remove write access" };
+
 function called(step: PlanStep): { label: string; doing: string; confirm?: string } {
-  if (step.step === "folder-permissions") return { label: "Fix folder permissions", doing: "Removing write access…", confirm: "Remove write access" };
   const say = (label: string, doing: string) => ({ label, doing });
   switch (step.consent) {
     case "takeover": return step.resumesMove ? say("Finish the move", "Finishing the move…") : say("Use this app", "Moving the background service to this app…");
@@ -132,7 +135,7 @@ function accountsToSignIn(plan: Plan): string[] {
 
 /** The buttons for what was found. What Cotal can change itself has one, named after the change, or it opens the list where there are changes of
  *  more than one kind. What only the person can do has one for each account and each way out. */
-export function planButtons(plan: Plan): PlanButton[] {
+export function planButtons(plan: Plan, platform?: string): PlanButton[] {
   const [first, ...others] = fixes(plan).map(called), accounts = accountsToSignIn(plan);
   const folder = folderStep(plan);
   const ways = new Set(plan.steps.flatMap(step => step.outcome === "cannot" && step.action ? [step.action] : []));
@@ -140,7 +143,7 @@ export function planButtons(plan: Plan): PlanButton[] {
     ...first ? [others.every(other => other.label === first.label) ? { act: "apply" as const, ...first } : { act: "apply" as const, label: "Review changes", doing: "Making the changes…", confirm: "Make these changes" }] : [],
     ...accounts.map(provider => ({ act: "sign-in" as const, label: accounts.length > 1 ? `Sign in to ${hostOf(provider)}` : "Sign in", doing: "", provider })),
     ...[...ways].map(act => ({ act, label: OTHERWISE[act], doing: "" })),
-    ...(folder ? [{ act: "folder" as const, ...called(folder) }] : []),
+    ...(folder ? [{ act: "folder" as const, ...folderAction(platform) }] : []),
   ];
 }
 export const planButton = (plan: Plan): PlanButton | undefined => planButtons(plan)[0];
@@ -187,7 +190,7 @@ const REMOVAL_REASONS: Record<string, string> = {
 };
 
 function stepFailure(failed: PlanStep, name: Name): string {
-  if (failed.step === "folder-permissions") return "Cotal couldn't confirm the folder's permissions. Check again.";
+  if (failed.step === "folder-permissions") return failed.failed ?? "Cotal couldn't confirm the folder's permissions. Check again.";
   const reason = failed.failureReason ? REMOVAL_REASONS[failed.failureReason] : undefined, space = name(failed.space ?? ""), said = ownWords(failed.detail ?? "");
   // The old registration is called removed only where the service says that it is.
   if (failed.afterRemoval === "disconnect") return `Cotal removed the old registration in ${space}, but couldn't finish disconnecting the space.`;

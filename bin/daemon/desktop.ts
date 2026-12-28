@@ -1033,7 +1033,9 @@ async function desktopRepair(req: Extract<DesktopRequest, { op: "repair-plan" | 
   if (req.op === "repair-plan") {
     const plan = await planRepair(repair);
     const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
-    return folder && "digest" in folder ? { ...plan, steps: [...plan.steps, { ...folder.steps[0], digest: folder.digest }] } : plan;
+    if (!folder || !("digest" in folder)) return plan;
+    const steps = process.platform === "win32" ? plan.steps.filter(step => step.step !== "cotal-home") : plan.steps;
+    return { ...plan, steps: [...steps, { ...folder.steps[0], digest: folder.digest }] };
   }
   const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
   if (!folder || !("repaired" in folder)) return applyRepair({ ...repair, digest: req.digest, consent: req.consent });

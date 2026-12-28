@@ -40,7 +40,12 @@ export interface Win32ProcessBinding {
   processTree(pid: number, token: string): Win32TreePin[];
   userSid(): string;
   /** One path's owner and access list, read on the entry itself without following a link. */
-  securityInfo(path: string, checkChangePermissions?: boolean): import("./windows-writer-gap.js").WindowsSecurity;
+  securityInfo(path: string, checkChangePermissions?: boolean, lookupAccountNames?: boolean): import("./windows-writer-gap.js").WindowsSecurity;
+  /** Hold a physical directory against replacement until closed. */
+  pinDirectory(path: string): { identity: string; close(): void };
+  systemDirectory(): string;
+  /** Replace a path's whole access list, given as SDDL, in one write. Nothing is inherited afterwards; owner and group stay. */
+  replaceAccessList(path: string, list: string): void;
   /** The PATH Windows keeps for the computer and for this account, read where it is stored. */
   accountPath(): { machine?: string; user?: string };
   /** Windows' system ID for this app's publisher, as hex, and its SystemIdentificationSource:

@@ -46,7 +46,7 @@ export function assertWindowsHomeWriters(path: string, look = readHomeSecurity):
   const foreignOwner = ![self, SYSTEM, ADMINISTRATORS].includes(security.owner);
   const reason = foreignOwner ? `is owned by another account (${security.owner})` : windowsHomeWriter(security, self);
   if (!reason) return;
-  const remedy = windowsHomeAclCommand(path, self, foreignOwner);
+  const remedy = windowsAclCommand(path, windowsAclQuote(windowsHomeAcl(self)), foreignOwner);
   const instruction = foreignOwner || security.canChangePermissions === false
     ? "An administrator must run the command in elevated PowerShell." : "Run the command in PowerShell.";
   throw new CommandFailure("refused", "PERMISSION_DENIED",
@@ -59,14 +59,14 @@ export function windowsHomeAcl(self: string): string {
   return `D:P${[...new Set([self, SYSTEM, ADMINISTRATORS])].map(sid => `(A;OICI;FA;;;${sid})`).join("")}`;
 }
 
-function windowsHomeAclCommand(path: string, self: string, takeOwnership: boolean): string {
-  const quoted = `'${resolve(path).replace(/['‘’‚‛]/g, "$&$&")}'`;
+/** One PowerShell line that replaces a folder's access list in one write. `list` is a PowerShell expression for the new list, so the line needs no administrator, unlike `icacls /restore`. */
+export function windowsAclCommand(path: string, list: string, takeOwnership = false): string {
   const commands = [
     "$ErrorActionPreference = 'Stop'",
-    `$folder = Get-Item -LiteralPath ${quoted} -Force`,
+    `$folder = Get-Item -LiteralPath ${windowsAclQuote(resolve(path))} -Force`,
     "if ($folder -isnot [System.IO.DirectoryInfo] -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'Choose a real Cotal folder' }",
     "$acl = [System.Security.AccessControl.DirectorySecurity]::new()",
-    `$acl.SetSecurityDescriptorSddlForm('${windowsHomeAcl(self)}', [System.Security.AccessControl.AccessControlSections]::Access)`,
+    `$acl.SetSecurityDescriptorSddlForm(${list}, [System.Security.AccessControl.AccessControlSections]::Access)`,
   ];
   if (takeOwnership) commands.push("& ([IO.Path]::Combine([Environment]::SystemDirectory, 'takeown.exe')) /F $folder.FullName /A", "if ($LASTEXITCODE -ne 0) { throw 'Could not give ownership to Administrators' }");
   // Persist just the DACL. Windows PowerShell exposes an instance method; PowerShell 7 uses the .NET extension.
@@ -84,6 +84,11 @@ function refuseHomeKind(path: string, link: boolean): never {
 
 function readHomeSecurity(path: string): { security: WindowsSecurity; self: string } {
   return readWindowsBinding((binding, target) => ({ security: binding.securityInfo(target, true), self: binding.userSid() }), toNamespacedPath(resolve(path)));
+}
+
+/** Quote a literal argument for PowerShell's single-quoted strings. */
+export function windowsAclQuote(value: string): string {
+  return `'${value.replace(/['‘’‚‛]/g, "$&$&")}'`;
 }
 
 /** The current Windows home refusal, if any, without attempting to write or repair the folder. */
