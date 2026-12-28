@@ -45,7 +45,7 @@ test("Linux asks about the exact folder before changing write access and refresh
 for (const refusedPress of [false, true]) test(`Windows folder repair ${refusedPress ? "refused approval" : "consent and restore"}`, async context => {
   const found = "The Cotal folder C:\\Users\\Ada\\Cotal lets Users write.";
   const digest = "b".repeat(64), lead = "To restore the saved access list, run in PowerShell:", command = "& { the old list }", restore = `${lead}\n${command}`;
-  const repair = step({ step: "folder-permissions", consent: "fix-file-access", digest, found, change: `${found} Other accounts lose read and write access there, except where a file has its own entry.` });
+  const repair = step({ step: "folder-permissions", consent: "fix-file-access", digest, found, change: `${found} Other accounts lose read and write access there, except where a file or folder has its own entry.` });
   const manual = step({ step: "cotal-home", outcome: "needs-you", found: `${found}\nicacls ...` });
   const it = await started(context, working(), it => {
     it.commands.app_platform = () => "win32";
@@ -67,7 +67,7 @@ for (const refusedPress of [false, true]) test(`Windows folder repair ${refusedP
   assert.deepEqual(it.sent("repair-apply"), [{ op: "repair-apply", digest, consent: ["fix-file-access"] }]);
   if (refusedPress) {
     assert.deepEqual(it.app.fixes.of()?.found, [manual.found]);
-    assert.ok(it.app.window.get().notices.some(notice => notice.text === "The folder or its permissions changed, the folder is in use, or this question is more than 10 minutes old. Check again. Nothing was changed."));
+    assert.ok(it.app.window.get().notices.some(notice => notice.text === "Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed."));
   } else assert.deepEqual(it.app.window.get().notices.map(({ text, command }) => ({ text, command })), [{ text: lead, command }]);
   const unconfirmed = planOutcome({ steps: [{ ...repair, changed: restore, failed: "Cotal couldn't confirm the folder's permissions. Check again." }], repaired: false });
   assert.equal(unconfirmed.unchecked, true);
@@ -87,7 +87,7 @@ test("a folder question that counts for nothing any more says so on Linux, and a
   assert.equal(it.sent("repair-apply").length, 0);
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
-  assert.ok(it.app.window.get().notices.some(notice => notice.text === "The folder or its permissions changed, or this question is more than 10 minutes old. Check again. Nothing was changed."));
+  assert.ok(it.app.window.get().notices.some(notice => notice.text === "Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed."));
 });
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
 const plan = (...steps: PlanStep[]) => ({ digest: DIGEST, steps });
