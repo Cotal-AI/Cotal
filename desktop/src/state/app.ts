@@ -5,7 +5,7 @@ import type { Native } from "../lib/native";
 import { Operations, type Page } from "../lib/operations";
 import { Store } from "../lib/store";
 import { approvalUrl, canonicalProvider, COTAL_CLOUD_IDP, hasDashboard, holdsSignIn, hostOf, isCotalCloudIdp, machinesUrl, onboardingLink, sameProvider } from "../model";
-import type { ServiceAction } from "../service-manage";
+import type { RemainingComputerSpaces, ServiceAction } from "../service-manage";
 import { accountsOf, refusedConnectors, type Status } from "../space-rows";
 import { releaseUrl, serviceInstall, serviceUpdates } from "../updates";
 import { updateView, type UpdateStep, type UpdateView } from "../updates-view";
@@ -227,6 +227,7 @@ export class App implements Context {
   answer(): void {
     const { ask, expired } = this.window.get(), { answered, askedAbout } = this, agents = this.service.shown(), run = askedRun(askedAbout === "none" ? undefined : askedAbout);
     if (expired) return;
+    const remaining = ask === "remove" ? this.spacesStillListingComputer() : undefined;
     this.ask();
     if (!ask) return;
     answered?.();
@@ -234,7 +235,29 @@ export class App implements Context {
     this.operations.giveWay("service");
     if (ask === "stop") void this.service.stop(agents);
     else if (ask === "restart") void this.service.restart(agents, run);
-    else if (ask === "remove") void this.service.remove(agents, run);
+    else if (ask === "remove") void this.service.remove(agents, run, remaining);
+  }
+
+  /** Use the current service answer's confirmed account lists, never the saved list from an earlier answer. */
+  spacesStillListingComputer(): RemainingComputerSpaces | undefined {
+    const { phase, status } = this.service.get();
+    if (phase !== "ready" || !status || this.service.run() !== status) return;
+    const scope = status.account as { unread?: unknown } | undefined;
+    const accounts = accountsOf(status);
+    if (!accounts.length || scope?.unread) return;
+    if (accounts.some(account => account.mode !== "account" || account.hostSupport !== "supported" || account.message || account.cloud || !Number.isSafeInteger(account.desiredRevision) || !Array.isArray(account.spaces))) return;
+    // The desired rows carry slugs, but no account-bound display names. An older catalog can name a different space.
+    const listed = new Map<string, { slug: string; cloud: boolean }>();
+    for (const account of accounts) for (const row of account.spaces) {
+      if (row.desired !== true) continue;
+      let provider: string;
+      try { provider = canonicalProvider(account.idpUrl ?? ""); } catch { return; }
+      if (row.provider != null && !sameProvider(row.provider, provider)) return;
+      listed.set(JSON.stringify([provider, row.space]), { slug: row.space, cloud: isCotalCloudIdp(provider) });
+    }
+    const spaces = [...listed.values()];
+    const cloud = spaces.some(space => space.cloud) ? spaces.every(space => space.cloud) ? "only" : "some" : undefined;
+    return { names: spaces.map(space => space.slug).sort(), cloud };
   }
   /** Ask the same about the service that runs now. */
   askAgain(): void { this.ask(this.window.get().ask, this.answered); }
