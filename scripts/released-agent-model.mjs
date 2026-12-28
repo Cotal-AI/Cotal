@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { setTimeout as pause } from "node:timers/promises";
 
 const usage = { input_tokens: 5, output_tokens: 5 };
 
@@ -60,7 +61,7 @@ export async function modelServer(protocol, markers, { app, model }) {
       raw += chunk;
       if (raw.length > 4_000_000) req.destroy();
     });
-    req.on("end", () => {
+    req.on("end", async () => {
       const path = req.url?.split("?")[0];
       if (path === "/v1/messages/count_tokens") return json(res, 200, { input_tokens: 5 });
       if (path === "/v1/models") return json(res, 200, { object: "list", data: [{ id: model, object: "model", owned_by: "local" }] });
@@ -116,6 +117,10 @@ export async function modelServer(protocol, markers, { app, model }) {
         searched = true;
       }
       if (protocol === "chat") return chat(res, body, instruction);
+      const slow = tools.length ? Number(process.env.TRIAL_SLOW_MS ?? 0) : 0;
+      if (slow) console.log(`info the model waits ${slow} ms before its answer begins (${dm ? "the message" : "another request"})`);
+      await pause(slow);
+      if (res.destroyed) return console.log("info the request was given up before the answer began");
       const response = protocol === "anthropic" ? anthropic(body.model, instruction) : undefined;
       if (response && !body.stream) return json(res, 200, response.answer);
       res.writeHead(200, { "content-type": "text/event-stream" });

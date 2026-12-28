@@ -26,7 +26,7 @@ const codexHomeCase = app === "codex" && process.env.TRIAL_CODEX_HOME === "true"
 const checks = ["Cotal installs the real agent app", "the agent runs in the space", "the first model request includes the agent file", "one DM reaches the model and one reply returns", "Stop leaves no agent app process"];
 
 function releaseApp() {
-  if (!existsSync(entry) || json(readFileSync(join(released, "package.json"), "utf8"))?.version !== "0.245.0") throw new Error("release");
+  if (!existsSync(entry) || json(readFileSync(join(released, "package.json"), "utf8"))?.version !== process.env.TRIAL_VERSION) throw new Error("release");
   const declarations = json(readFileSync(join(released, "dist", "daemon", "seeded-installers.json"), "utf8"));
   const declared = declarations?.apps?.find(row => row.name === app);
   if (declarations?.v !== 1 || !declared) throw new Error("installer declaration");
@@ -342,7 +342,7 @@ async function overlayOpenCode(run, trialRoot) {
   const manifest = json(readFileSync(join(prefix, "extensions.json"), "utf8"));
   const record = manifest?.extensions?.find(item => item.pkg === pkg);
   const source = resolve(process.cwd(), "extensions", "connector-opencode");
-  if (record?.source !== "seeded" || record.version !== "0.245.0" || json(readFileSync(join(installed, "package.json"), "utf8"))?.version !== record.version
+  if (record?.source !== "seeded" || record.version !== process.env.TRIAL_VERSION || json(readFileSync(join(installed, "package.json"), "utf8"))?.version !== record.version
     || json(readFileSync(join(source, "package.json"), "utf8"))?.version !== record.version) throw new Error("the seeded connector does not match the trial release");
   const built = join(source, "dist"), target = join(installed, "dist");
   if (!existsSync(join(built, "serve.js")) || !existsSync(join(built, "index.js"))) throw new Error("the trial connector was not built");
@@ -475,7 +475,7 @@ async function trial(record, external) {
     }, 60_000);
     record(Boolean(row), row ? "" : launchDiagnostic(launch, lastRow, readPs));
     if (!row && app === "jcode") reportJcodeStart(work);
-    const first = row && await until(() => model.seen[0], 60_000);
+    const first = row && await until(() => model.seen[0], 120_000);
     if (claudeProbe) console.log(`info Claude first structured: onboardingBefore=${onboardingBefore} onboardingAfter=${claudeOnboarding(home)} modelRequest=${first ? "yes" : "no"} running=${row ? "yes" : "no"}`);
     record(first?.persona === true, first ? "the first request lacked the agent-file marker" : "no agent model request answered");
     if (row) await roundTrip({ run, decode, model, markers, record });
@@ -509,7 +509,15 @@ async function roundTrip({ run, decode, model, markers, record }) {
     const history = decode(await run(["history", "--space", space, "--dms", "--from", name, "--grep", markers.reply, "--json"], Math.min(ms, 10_000)));
     return history?.items?.filter(item => item.to === sent?.sender?.principal && item.from?.name === name && item.text === markers.reply).length;
   };
-  const first = sent?.stored && await until(count, 60_000);
+  const states = [], from = Date.now();
+  while (sent?.stored && Date.now() - from < 40_000) {
+    const row = decode(await run(["ps", "--space", space, "--json"], 10_000))?.items?.find(item => item.name === name);
+    if (!states.length) console.log(`info row fields: ${Object.keys(row ?? {}).join(",")}`);
+    states.push(`${Math.round((Date.now() - from) / 1000)}s ${row ? [row.status, row.presence?.status ?? row.presence, row.activity, row.error].filter(value => typeof value === "string").join("/") : "no row"}`);
+    await pause(1_500);
+  }
+  console.log(`info states after the message: ${states.join(" | ").replace(/\s+/g, " ").slice(0, 1500)}`);
+  const first = sent?.stored && await until(count, 180_000);
   if (first) await pause(3_000);
   const replies = first ? await count(10_000) : 0;
   const deliveries = model.seen.filter(item => item.dm).length;

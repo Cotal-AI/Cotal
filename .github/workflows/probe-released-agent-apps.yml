@@ -20,13 +20,15 @@ permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
+  TRIAL_SLOW_MS: '15000'
 jobs:
   live:
-    name: ${{ matrix.app }} (${{ matrix.os }})
+    name: ${{ matrix.app }} ${{ matrix.version }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        app: [opencode, pi]
+        app: [claude]
+        version: ['0.245.0', '0.246.0']
         os: [windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -48,7 +50,7 @@ jobs:
       - name: Install released Cotal
         shell: bash
         run: |
-          npm install -g cotal-ai@0.245.0 > "$RUNNER_TEMP/cotal-install.log" 2>&1 || { echo 'Released Cotal installation failed'; exit 1; }
+          npm install -g cotal-ai@${{ matrix.version }} > "$RUNNER_TEMP/cotal-install.log" 2>&1 || { echo 'Released Cotal installation failed'; exit 1; }
           echo "TRIAL_NPM_ROOT=$(npm root -g)" >> "$GITHUB_ENV"
       - name: Install nats-server (Windows)
         if: runner.os == 'Windows'
@@ -69,6 +71,7 @@ jobs:
       - name: Run the released trial
         if: '!cancelled()'
         env:
+          TRIAL_VERSION: ${{ matrix.version }}
           TRIAL_PATCHED_OPENCODE: ${{ inputs.patched_opencode && matrix.app == 'opencode' && runner.os == 'Windows' }}
           TRIAL_CLAUDE_FIRST_RUN: ${{ inputs.claude_first_run && matrix.app == 'claude' && runner.os == 'Linux' }}
           TRIAL_CODEX_HOME: ${{ inputs.codex_home && matrix.app == 'codex' }}
