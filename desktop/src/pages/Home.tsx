@@ -217,7 +217,7 @@ function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeS
   const turning = running ? operation!.turns : undefined, on = turning ? turning === "on" === (operation!.state === "running") : group === "using", switched = !asks && (turning !== undefined || group === "using" || group === "other" && !fix && !row.unsaid);
   const busy = running && (operation!.state === "stopping" || turning === undefined || turning === "off" && operation!.way === "leave");
   const actions = !asks && fix && !(switched && fix.action === "remove") && !(led === "apps" && fix.action === "apps")
-    && <Button key={fix.action} size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;
+    && <Button key={fix.action === "fix" ? fix.label : fix.action} size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;
   // While the space connects, the service says how far it is, and that says more than that something runs.
   const shownAs = running && turning === "on" && operation!.state === "running" && word === "Reconnecting" ? { ...operation!, label: text, line: undefined } : operation;
   const below = question?.kind === "move" ? <Ask lead={question.lead} confirm="Move to this account" harmless onConfirm={() => void app.spaces.move(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>

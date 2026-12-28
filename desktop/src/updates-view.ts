@@ -89,9 +89,11 @@ function installButton(app: AppUpdate, receipt: AppUpdateReceipt | undefined, li
   if (!["available", "ready", "failed", "download-failed"].includes(app.phase)) return undefined;
   const label = app.phase === "download-failed" ? "Retry download" : updateStillClosing(receipt) || app.phase === "failed" ? "Try again"
     : updateStoppedPartway(receipt) ? "Install again" : app.phase === "ready" ? "Restart to update" : "Download update";
-  const intent = updateNeedsDownload(app, receipt) ? "download" : "restart";
-  return { step: "update", label, intent };
+  return { step: "update", label, intent: updateIntent(app, receipt) };
 }
+
+/** Which of its two actions the update button does now. */
+const updateIntent = (app: AppUpdate, receipt: AppUpdateReceipt | undefined): UpdateButton["intent"] => updateNeedsDownload(app, receipt) ? "download" : "restart";
 
 function policyView({ updates, facts }: UpdateInput, managed: boolean, known: UpdateStatus | undefined): UpdateView["policy"] {
   const { auto, policy, schedule } = updates, label = "Install updates automatically";
@@ -170,7 +172,7 @@ export function updateView(input: UpdateInput): UpdateView {
   // A service of another version has a row of its own, which says when it changes over.
   const activation = status && (status.generation != null || !older) ? activationSummary(status, receipt) : undefined;
   const ended: UpdateView["ended"] = progress || older && !wrong && receipt?.phase === "installed" ? undefined : activation ? { text: activation, problem: false }
-    : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying ? { action: again ? { step: "update", label: "Try again" } as const : INSTALLER } : {}) } : undefined;
+    : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying ? { action: again ? { step: "update", label: "Try again", ...(linux ? {} : { intent: updateIntent(app!, receipt) }) } as const : INSTALLER } : {}) } : undefined;
   const putting = progress ? !progress.failed && receipt?.phase === "installed" && app?.phase !== "installing" && app?.phase !== "downloading" ? progress.text : undefined : activation;
   const failedBefore = facts.platform === "win32" && !progress && !updates.retrying && receipt?.phase === "failed" ? said : undefined, detail = facts.platform === "win32" && !finished ? receipt?.reason : undefined;
   if (!managed) return { ...installerView(input, { policy, ended, progress, older }, putting), ...(failedBefore ? { before: failedBefore } : {}), ...(detail ? { detail } : {}) };

@@ -216,14 +216,14 @@ function BackgroundService() {
   const unsure = unsureOf(service), absent = phase === "not-set-up" && !unsure || portrait?.availability === "absent", stopped = phase === "stopped" || unsure || portrait?.availability === "stopped" && phase !== "ready";
   const line = serviceTitle(service, operation !== undefined && operation.state !== "failed");
   const elsewhere = setUpElsewhere(portrait), runs = portrait && !ask ? serviceRuns(portrait) : [];
-  const button = (what: ServiceAction, label: string, variant: "outline" | "ghost" = "outline") => <Button id={`service-${what}`} size="sm" variant={variant} aria-label={`${label} the background service`} onClick={() => app.ask(what)}>{label}</Button>;
+  const button = (what: ServiceAction, label: string, variant: "outline" | "ghost" = "outline") => <Button key={what} id={`service-${what}`} size="sm" variant={variant} aria-label={`${label} the background service`} onClick={() => app.ask(what)}>{label}</Button>;
   return (
     <>
       <Group title="Background service" note="It connects your spaces to this computer and runs their agents, also while this window is closed.">
         <Row name="Background service" title={<span id="service-portrait">{line}</span>} operation={operation}
           actions={!ask && (absent ? <Button size="sm" onClick={() => void app.service.start()}>Set up</Button> : <>
             {stopped ? !elsewhere && <Button id="service-start" size="sm" aria-label="Start the background service" onClick={() => void app.service.start()}>Start</Button> : <>{!elsewhere && button("restart", "Restart")}{button("stop", "Stop")}</>}
-            {elsewhere ? !fixing && <Button size="sm" onClick={() => app.takeOver()}>Use this app</Button> : button("remove", "Remove", "ghost")}
+            {elsewhere ? !fixing && <Button key="take-over" size="sm" onClick={() => app.takeOver()}>Use this app</Button> : button("remove", "Remove", "ghost")}
           </>)}
           rescue={!ask && !absent && !stopped && operation?.state === "failed" && uncertain(operation.error) && button("stop", "Stop")}
           below={ask && (expired ? <Ask key={ask} lead="The background service changed in the meantime" parts={CHANGED} confirm="Check again" harmless onConfirm={() => app.askAgain()} onCancel={() => app.ask()} />

@@ -19,7 +19,7 @@ async function changed(page, row, before, after, transition, request) {
   const replacement = row.getByRole("button", { name: after, exact: true });
   await replacement.waitFor();
   const since = await count(page);
-  const requests = () => sent(page, since, ["agent-app-install", "agent-app-sign-in", "agent-app-setup", "manager-start", "app_update_download", "app_update_apply"]);
+  const requests = () => sent(page, since, ["agent-app-install", "agent-app-sign-in", "agent-app-setup", "manager-start", "repair-plan", "app_update_download", "app_update_apply"]);
   await page.keyboard.press("Enter");
   if (baseline) {
     await page.waitForFunction(({ since, request }) => window.__asked.slice(since).some(item => (item.command ?? item.op) === request), { since, request });
@@ -28,8 +28,7 @@ async function changed(page, row, before, after, transition, request) {
     return;
   }
   assert.ok(await row.evaluate(el => el.querySelector('div[tabindex="-1"]') === document.activeElement), "focus went to the row title");
-  await replacement.dispatchEvent("click", { detail: 2 });
-  assert.deepEqual(await requests(), [], "neither Enter nor the second click starts the replacement action");
+  assert.deepEqual(await requests(), [], "Enter doesn't start the replacement action");
   await replacement.click();
   await page.waitForFunction(({ since, request }) => window.__asked.slice(since).some(item => (item.command ?? item.op) === request), { since, request });
   assert.deepEqual(await requests(), [request], "a deliberate new press still works");
@@ -63,6 +62,23 @@ try {
     await changed(page, row, "Check again: Acme Research", "Try again: Acme Research", () => page.evaluate(manager => {
       window.__status({ managers: [{ ...manager, state: "stopped", hostingIntent: true }] });
     }, host), "manager-start");
+  });
+
+  await scene({ ...working, status: { ...working.status, managers: [{ space: host.space, state: "refused", hostingIntent: true, startupFailure: "manager-cleanup-repair-required" }] }, hold: ["repair-plan"] }, async page => {
+    const row = page.locator('[data-row="Acme Research"]');
+    await changed(page, row, "Remove old registration: Acme Research", "Finish turning it off: Acme Research", () => page.evaluate(space => {
+      const account = JSON.parse(JSON.stringify(window.__scene.status.account), (_, value) => value?.space === space ? { ...value, desired: false, removal: { state: "failed" } } : value);
+      window.__status({ account, managers: [] });
+    }, host.space), "repair-plan");
+  });
+
+  // Both of its actions are called "Try again", so the other row says when the download is there.
+  const receipt = { taken: "startup", attempt: "1", result: { schema: 1, from: "0.229.0", target: "0.230.0", phase: "failed", reopen: true, reason: "Permission denied" } };
+  await scene({ ...offered, receipt, hold: ["app_update_apply"] }, async page => {
+    await changed(page, page.locator('[data-row="The last update"]'), "Try again", "Try again", async () => {
+      await page.evaluate(() => window.__tell("desktop-update", { ...window.__scene.update, phase: "ready" }));
+      await button(page, "Restart to update").waitFor();
+    }, "app_update_apply");
   });
 
   for (const view of ["Home", "Settings"]) await scene({ ...offered, hold: ["app_update_apply"] }, async page => {

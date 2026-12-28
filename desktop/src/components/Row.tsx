@@ -1,6 +1,6 @@
 import { AlertCircleIcon } from "@hugeicons/core-free-icons";
 import { cn } from "cn";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { refusalDetail } from "../agent-apps-model";
 import { failureOf } from "../failures";
 import type { Operation } from "../lib/operations";
@@ -125,7 +125,7 @@ function WayOut({ name, operation }: { name: string; operation: Operation }) {
   const app = useApp(), seconds = useSeconds(operation.startedAt);
   if (operation.state === "stopping" || operation.way === "leave" && seconds < 3) return null;
   const label = operation.way === "leave" ? "Finish in background" : "Cancel";
-  return <Button size="sm" variant="outline" aria-label={`${label}: ${name}`} onClick={() => app.operations.end(operation.key)}>{label}</Button>;
+  return <Button key={operation.way} size="sm" variant="outline" aria-label={`${label}: ${name}`} onClick={() => app.operations.end(operation.key)}>{label}</Button>;
 }
 
 function Failed({ operation, provider, space, rescue, instead }: { operation: Operation } & Pick<RowProps, "provider" | "space" | "rescue" | "instead">) {
@@ -142,7 +142,7 @@ function Failed({ operation, provider, space, rescue, instead }: { operation: Op
       {detail && <Details>{detail}</Details>}
       <div className="mt-2 flex flex-wrap gap-2 pl-6">
         {rescue}
-        {instead ?? (step && <Button size="sm" variant="outline" onClick={() => { if (!stays) leave(); step(); }}>{label}</Button>)}
+        {instead !== undefined ? <Fragment key="instead">{instead}</Fragment> : (step && <Button key={way} size="sm" variant="outline" onClick={() => { if (!stays) leave(); step(); }}>{label}</Button>)}
         <Button size="sm" variant="ghost" onClick={leave}>Dismiss</Button>
       </div>
     </div>
