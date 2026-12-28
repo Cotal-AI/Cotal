@@ -136,18 +136,25 @@ if (["linux", "darwin", "win32"].includes(process.platform)) {
         };
         syncBuiltinESMExports();
         const { checkInstalledClosure } = await import(${JSON.stringify(new URL("../dist/commands/update-release.js", import.meta.url).href)});
-        await checkInstalledClosure('2.0.0', new Set(), {
-          extensions: () => [{pkg:'@cotal-ai/fixture',version:'1.0.0'}],
-          npmAsync: async () => {
-            process.emit('SIGINT','SIGINT');
-            return {status:null,stopped:true,stdout:'',stderr:''};
-          },
-        }, 'win32');
-        process.exitCode = 77;
+        // On Windows the raised signal and an escaped error both end with 1, so an error gets a code of its own.
+        try {
+          await checkInstalledClosure('2.0.0', new Set(), {
+            extensions: () => [{pkg:'@cotal-ai/fixture',version:'1.0.0'}],
+            npmAsync: async () => {
+              process.emit('SIGINT','SIGINT');
+              return {status:null,stopped:true,stdout:'',stderr:''};
+            },
+          }, 'win32');
+          process.exitCode = 77;
+        } catch (error) {
+          console.error(error);
+          process.exitCode = 3;
+        }
       `;
       const ambient = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
       const result = spawnSync(process.execPath, ["--input-type=module", "-e", source], { env: { ...ambient, TMPDIR: tmp, TMP: tmp, TEMP: tmp }, encoding: "utf8", timeout: 15_000 });
       if (throws) check.match(result.stdout, /discard threw/, "the discard error was reached");
+      check.equal(result.stderr, "", "no error escaped");
       check.ok(process.platform === "win32" ? result.status === 1 || result.status === 130 : result.signal === "SIGINT" || result.status === 130, result.error?.message ?? result.stderr);
     }
   } finally { rmSync(tmp, { recursive: true, force: true }); }
