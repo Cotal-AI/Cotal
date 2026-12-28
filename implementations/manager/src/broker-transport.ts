@@ -105,6 +105,8 @@ export class BrokerTransport {
     if (handle) void handle.stop().catch((e) => console.error(`! remote manager discarded serve candidate cleanup: ${rejectionText(e)}`));
   }
 
+  isDown(nc: NatsConnection): boolean { return nc.isClosed() || this.transportDown.has(nc); }
+
   /** Track a dedicated connection's transport into {@link transportDown} from the first moment:
    *  nats.js reports `disconnect` when the socket drops and `reconnect` only after it has re-sent the
    *  connection's subscriptions. If the status stream itself fails, the transport can no longer be

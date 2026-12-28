@@ -169,8 +169,14 @@ export class EndpointReconnect {
   /** Wait out one rebuild backoff of `delay` ms; {@link kickBackoff} ends it early. */
   backoff(delay: number): Promise<void> {
     return new Promise<void>((resolve) => {
-      this.backoffResolve = resolve;
-      this.backoffTimer = setTimeout(resolve, delay);
+      const finish = (): void => {
+        clearTimeout(this.backoffTimer);
+        this.backoffTimer = undefined;
+        this.backoffResolve = undefined;
+        resolve();
+      };
+      this.backoffResolve = finish;
+      this.backoffTimer = setTimeout(finish, delay);
     });
   }
 
@@ -194,10 +200,6 @@ export class EndpointReconnect {
    *  clear its timer so it can't fire later on a stopped/restarted loop. */
   kickBackoff(): void {
     this.backoffResolve?.();
-    if (this.backoffTimer) {
-      clearTimeout(this.backoffTimer);
-      this.backoffTimer = undefined;
-    }
   }
 
   /** Capped exponential pause between membership retries, or `ms` when given. stop() ends it early, as does `signal`, so a loop waiting

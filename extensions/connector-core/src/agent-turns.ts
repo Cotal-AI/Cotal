@@ -616,7 +616,7 @@ export class AgentTurns {
     // A poll that ran while this yield was in flight saw the turn gone and took it for the run's
     // settlement; the manager's answer says this yield settled it. Remembering the yield tells a
     // later one, such as a worker's own after its session turn ended, that the turn already settled.
-    this.rememberSettled(t.goalId, { yielded: status });
+    this.rememberSettled(t.goalId, { yielded: status, ...(t.once !== undefined ? { once: true as const } : {}) });
     return r;
   }
 

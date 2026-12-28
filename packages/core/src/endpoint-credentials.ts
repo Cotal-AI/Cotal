@@ -71,16 +71,28 @@ export class EndpointCredentials {
 
   /** A managed-seat hint may advance one sleep without overriding a credential refusal. */
   retryAfterManagerRecovery(retryNow: () => void): boolean {
-    const bearer = this.cred.currentBearer, now = Date.now();
-    if (this.identity.userMode) {
-      if (this.cred.bearerRenewalRefusal) return false;
-      if (this.cred.bearerRenewalFailures > 0) return this.retryUnansweredRenewalNow();
-      if (!bearer || bearerExpiryMs(bearer) <= now ||
-          bearerRenewalDeadlineMs(bearer, this.cred.bearerAdoptedAtMs) <= now) return false;
-    } else if (this.identity.credsSource || (this.cred.currentCreds && credsRenewalDelayMs(this.cred.currentCreds) <= 0)) return false;
+    if (!this.canRetryAfterManagerRecovery()) return false;
+    if (this.identity.userMode && this.cred.bearerRenewalFailures > 0) return this.retryUnansweredRenewalNow();
     if (!this.lifecycle.reestablishing || !this.parts.reconnection.claimRetryHint()) return false;
     retryNow();
     return true;
+  }
+
+  private canRetryAfterManagerRecovery(): boolean {
+    const bearer = this.cred.currentBearer, now = Date.now();
+    try {
+      if (this.identity.userMode) {
+        if (this.cred.bearerRenewalRefusal) return false;
+        if (this.cred.bearerRenewalFailures > 0) return true;
+        return !!bearer && bearerExpiryMs(bearer) > now && bearerRenewalDeadlineMs(bearer, this.cred.bearerAdoptedAtMs) > now;
+      }
+      const creds = this.cred.currentCreds;
+      if (creds === undefined) return !this.identity.credsSource;
+      const { exp } = credsClaims(creds);
+      return typeof exp !== "number" || (exp * 1000 > now && credsRenewalDelayMs(creds) > 0);
+    } catch {
+      return false; // A malformed cached credential cannot justify an advisory retry.
+    }
   }
 
   private retryUnansweredRenewalNow(): boolean {

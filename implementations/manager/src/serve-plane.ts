@@ -127,11 +127,19 @@ type RemoteAuthority = Pick<NonNullable<ManagerOptions["remoteAuthority"]>,
 export class ServePlane {
   private retryHintGeneration = 0;
 
+  /** Install one proved replacement. A routine credential rotation is not a recovery edge. */
+  replaceServeConnection(state: ServiceServe, replacement: Pick<ServiceServe, "nc" | "handle">): void {
+    const recovering = this.parts.brokerTransport.isDown(state.nc);
+    state.nc = replacement.nc;
+    state.handle = replacement.handle;
+    if (recovering) this.hintRecoveredSeats(state.nc);
+  }
+
   private hintRecoveredSeats(nc: NatsConnection): void {
     const edge = ++this.retryHintGeneration;
     const seats = this.deps.localSeats?.();
     if (!seats || this.serviceServe?.nc !== nc || this.leaseStopping) return;
-    void hintLocalSeats(seats, () => edge === this.retryHintGeneration && this.serviceServe?.nc === nc && !this.leaseStopping && !nc.isClosed()).catch(() => {});
+    void hintLocalSeats(seats, () => edge === this.retryHintGeneration && this.serviceServe?.nc === nc && !this.leaseStopping && !this.parts.brokerTransport.isDown(nc)).catch(() => {});
   }
   /** Maps credentialId → the nkey that credential was minted for, for the live per-session
    *  SERVING credentials. The §13.1 ledger row records the holder principal, and the row is written
@@ -304,9 +312,7 @@ export class ServePlane {
         try { await handle.stop(); } finally { await nc.close(); }
         return true;
       }
-      s.nc = nc;
-      s.handle = handle;
-      this.hintRecoveredSeats(nc);
+      this.replaceServeConnection(s, { nc, handle });
       this.syncClassSpawn();
       console.error(`manager service endpoint re-dialed: ${MANAGER_ENDPOINT}/${this.managerInstanceId} (epoch ${s.grant.epoch})`);
       return true;

@@ -644,6 +644,7 @@ export class EndpointConnection {
   async connectAndBind(refreshStatic = false): Promise<void> {
     try {
       await this.bindConnection(refreshStatic);
+      if (!this.lifecycle.stopped) this.parts.reconnection.resetRetryDelay();
     } catch (error) {
       if (isAuthRejection(error) || error instanceof PermissionViolationError) this.parts.reconnection.blockRetryHint();
       await this.closeFailedBind();
@@ -691,7 +692,6 @@ export class EndpointConnection {
       while (!this.lifecycle.stopped) {
         try {
           await this.parts.reconnection.rebuild();
-          this.parts.reconnection.resetRetryDelay(); // reconnected — the next drop starts from retryMs again
           return; // success — re-armed; the supervisor re-triggers on the next terminal close
         } catch (e) {
           const delay = this.parts.reconnection.nextRetryDelayMs();
@@ -772,6 +772,7 @@ export class EndpointConnection {
           this.parts.subscriptions.rearmMembershipWatchesAfterReconnect();
           // The library re-subscribed on a connection the broker authorized again: re-run the check.
           this.parts.principalServe.rebindPrincipalServes(true);
+          this.parts.reconnection.resetRetryDelay();
           this.emit("transport", { connected: true, server: s.server } satisfies TransportState);
           for (const follower of this.delivery.activeGoalFollowers) {
             follower.reconnected(nc);
