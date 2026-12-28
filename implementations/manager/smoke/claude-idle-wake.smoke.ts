@@ -116,6 +116,8 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
+  // Its first setup is finished, so each seat gets a terminal.
+  writeFileSync(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 });
   const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel", "idle-command-pending-unproved-no-channel"];
   const onceNames = observe ? [] : ["idle-command-once-no-channel", "idle-no-channel-once", "idle-command-held-once-no-channel", "idle-command-held-no-channel",
     "idle-command-held-self-no-channel", "idle-command-held-self-once-no-channel", "idle-command-held-parent-no-channel", "idle-command-held-parent-once-no-channel", "idle-command-held-unproved-no-channel", "idle-command-held-first-no-channel", "idle-command-old-child-no-channel"];
