@@ -1086,14 +1086,14 @@ try {
     check("a team's agent keeps its file permission while the person's grant is the same one, and gets no more than the file says",
       same.sends.join() === "spawn,artifacts," && same.opens.join() === "spawn,artifacts-read,", same);
     // The grant as another writer of the ledger would leave it: the same lifecycle with less in it.
-    const rowPath = join(actorLedgerDir(ledger), ledgerRowFilename(owner, "cli")), kept = readFileSync(rowPath, "utf8"), narrowed = (scope: string[]) => writeFileSync(rowPath, JSON.stringify({ ...JSON.parse(kept), scope }), { mode: 0o600 });
+    const rowPath = join(actorLedgerDir(ledger), ledgerRowFilename(owner, "cli")), savedRow = readFileSync(rowPath, "utf8"), narrowed = (scope: string[]) => writeFileSync(rowPath, JSON.stringify({ ...JSON.parse(savedRow), scope }), { mode: 0o600 });
     narrowed(["spawn", "artifacts-read"]); const opensNow = await teamed(began, report);
     narrowed(["spawn", "admin"]); const adminOnly = await teamed(began, report), listsReading = await teamed(began, ["artifacts-read", "artifacts"]), listed = await teamed(undefined, report);
     check("it only opens files when the person can only open them now, and has none when they hold none, `admin` alone included",
       opensNow[0] === "spawn,artifacts-read" && /not send any/.test(opensNow[1]) && adminOnly[0] === "spawn" && /they hold none now/.test(adminOnly[1]), { opensNow, adminOnly });
     check("what the manifest or the persona lists stays, beside a permission that is taken back and without one", listsReading[0] === "artifacts-read" && listed.join() === "spawn,artifacts,", { listsReading, listed });
     writeFileSync(rowPath, "{ not a row", { mode: 0o600 }); const unreadable = await teamed(began, report);
-    writeFileSync(rowPath, kept, { mode: 0o600 });
+    writeFileSync(rowPath, savedRow, { mode: 0o600 });
     check("a grant that cannot be read gives none and says that a later restart helps (control: the same grant, readable again)",
       unreadable[0] === "spawn" && /could not be read/.test(unreadable[1]) && /later restart/.test(unreadable[1]) && !/they hold none now/.test(unreadable[1]) && (await teamed(began, report))[0] === "spawn,artifacts", unreadable);
     revokeActor(ledger, owner, "cli"); const left = await teamed(began, report);
