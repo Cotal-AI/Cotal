@@ -89,9 +89,10 @@ export interface RemainingComputerSpaces {
 }
 
 /** Nothing when Cotal knows that no space lists this computer. */
-export function remainingComputers({ names, cloud }: RemainingComputerSpaces = {}): string | undefined {
+export function remainingComputers({ names, cloud }: RemainingComputerSpaces = {}, removed = false): string | undefined {
   if (names?.length === 0) return undefined;
   const listing = !names ? "Your spaces may still list this computer."
+    : removed ? `When you removed it, ${names.length === 1 ? "1 space" : `${names.length} spaces`} still listed this computer: ${new Intl.ListFormat("en").format(names)}.`
     : names.length === 1 ? `${names[0]} still lists this computer.` : `These spaces still list this computer: ${new Intl.ListFormat("en").format(names)}.`;
   return cloud === "only" ? `${listing} ${COMPUTERS}` : cloud === "some" ? `${listing} For the spaces on Cotal Cloud, go to Computers there.` : listing;
 }

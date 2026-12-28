@@ -363,7 +363,7 @@ export class Service extends Store<ServiceState> {
       await this.done(await removed, ["removed", "absent"]);
       await this.read();
       await this.look();
-      if (live()) this.app.tell(["The background service was removed.", remainingComputers(remaining)].filter(Boolean).join(" "));
+      if (live()) this.app.tell(["The background service was removed.", remainingComputers(remaining, true)].filter(Boolean).join(" "));
     });
   }
 

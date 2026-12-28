@@ -413,19 +413,22 @@ test("only the answer that belongs to it ends a Stop, a Restart or a Remove", as
   }
 });
 
-for (const mode of ["current", "self-hosted", "mixed", "none", "missing", "stale", "failed"] as const) test(`Remove describes the spaces that still list the computer: ${mode}`, async context => {
+for (const mode of ["current", "self-hosted", "mixed", "cloud-with-empty-host", "duplicate-names", "foreign-cache", "none", "missing", "stale", "failed"] as const) test(`Remove describes the spaces that still list the computer: ${mode}`, async context => {
   const cloud = account([connected("acme"), connected("team"), connected("off", { desired: false })], { desiredRevision: 4 });
   const self = account([connected("lab")], { idpUrl: "https://self.example/api/auth", desiredRevision: 3 });
   const none = account([connected("off", { desired: false })], { desiredRevision: 5 });
-  const known = working({ account: mode === "self-hosted" ? self : mode === "none" ? none : mode === "mixed" ? { ...cloud, accounts: [cloud, self] } : cloud });
+  const known = working({ account: mode === "self-hosted" || mode === "foreign-cache" ? self : mode === "none" ? none
+    : mode === "mixed" ? { ...cloud, accounts: [cloud, self] }
+    : mode === "cloud-with-empty-host" ? { ...cloud, accounts: [cloud, { ...self, spaces: [] }] } : cloud });
   const it = stage(context, mode === "missing" ? working({ account: undefined }) : known), { app } = it;
-  app.spaces.set({ names: { acme: "Acme Research", team: "Team space" } });
+  app.spaces.set({ names: mode === "duplicate-names" ? { acme: "Work", team: "Work" }
+    : mode === "foreign-cache" ? { lab: "Another person's space" } : { acme: "Acme Research", team: "Team space" } });
   await app.service.read();
   if (mode === "stale") { it.status = silent(); await app.service.read(); }
-  const expected = mode === "current" || mode === "failed" ? { names: ["Acme Research", "Team space"], cloud: "only" as const }
-    : mode === "self-hosted" ? { names: ["lab"], cloud: undefined }
-    : mode === "none" ? { names: [], cloud: "only" as const }
-    : mode === "mixed" ? { names: ["Acme Research", "Team space", "lab"], cloud: "some" as const } : undefined;
+  const expected = mode === "current" || mode === "failed" || mode === "cloud-with-empty-host" || mode === "duplicate-names" ? { names: ["acme", "team"], cloud: "only" as const }
+    : mode === "self-hosted" || mode === "foreign-cache" ? { names: ["lab"], cloud: undefined }
+    : mode === "none" ? { names: [], cloud: undefined }
+    : mode === "mixed" ? { names: ["acme", "lab", "team"], cloud: "some" as const } : undefined;
   assert.deepEqual(app.spacesStillListingComputer(), expected);
   const phrase = remainingComputers(expected);
   if (mode === "self-hosted" || mode === "missing" || mode === "stale") assert(!phrase?.includes("Cotal Cloud"));
@@ -440,6 +443,11 @@ for (const mode of ["current", "self-hosted", "mixed", "none", "missing", "stale
   it.replies["remove-service"] = undefined;
   app.answer();
   await settle();
+  if (mode === "current") {
+    it.status = working({ account: none });
+    await app.service.read();
+    assert.deepEqual(app.spacesStillListingComputer(), { names: [], cloud: undefined }, "the list changed after the click");
+  }
   if (mode === "failed") it.last("remove-service").answer(refused("DEPENDENCY_UNAVAILABLE"));
   else {
     it.status = nothingSetUp();
@@ -448,7 +456,8 @@ for (const mode of ["current", "self-hosted", "mixed", "none", "missing", "stale
   await settle();
   const notices = app.window.get().notices.map(notice => notice.text);
   if (mode === "failed") assert(!notices.some(text => text.includes("Computers in Cotal Cloud")));
-  else assert(notices.includes(mode === "none" ? "The background service was removed." : `The background service was removed. ${phrase}`));
+  else assert(notices.includes(mode === "none" ? "The background service was removed." : `The background service was removed. ${remainingComputers(expected, true)}`));
+  if (mode === "current") assert(notices.some(text => text.includes("When you removed it, 2 spaces still listed this computer: acme and team.")));
 });
 
 test("Restart can't be taken back once it is asked for, so the way out only stops waiting", async context => {

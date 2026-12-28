@@ -241,11 +241,19 @@ export class App implements Context {
     const scope = status.account as { unread?: unknown } | undefined;
     const accounts = accountsOf(status);
     if (!accounts.length || scope?.unread) return;
-    const cloudAccounts = accounts.filter(account => isCotalCloudIdp(account.idpUrl) && holdsSignIn(account));
-    const cloud = cloudAccounts.length === accounts.length ? "only" : cloudAccounts.some(account => account.spaces?.some(space => space.desired === true)) ? "some" : undefined;
-    if (accounts.some(account => account.mode !== "account" || account.hostSupport !== "supported" || account.message || account.cloud || !Number.isSafeInteger(account.desiredRevision) || !Array.isArray(account.spaces))) return { cloud };
-    const names = [...new Set(accounts.flatMap(account => account.spaces.filter(space => space.desired === true).map(space => this.spaces.label(space.space))))].sort();
-    return { names, cloud };
+    if (accounts.some(account => account.mode !== "account" || account.hostSupport !== "supported" || account.message || account.cloud || !Number.isSafeInteger(account.desiredRevision) || !Array.isArray(account.spaces))) return;
+    // The desired rows carry slugs, but no account-bound display names. An older catalog can name a different space.
+    const listed = new Map<string, { slug: string; cloud: boolean }>();
+    for (const account of accounts) for (const row of account.spaces) {
+      if (row.desired !== true) continue;
+      let provider: string;
+      try { provider = canonicalProvider(account.idpUrl ?? ""); } catch { return; }
+      if (row.provider != null && !sameProvider(row.provider, provider)) return;
+      listed.set(JSON.stringify([provider, row.space]), { slug: row.space, cloud: isCotalCloudIdp(provider) });
+    }
+    const spaces = [...listed.values()];
+    const cloud = spaces.some(space => space.cloud) ? spaces.every(space => space.cloud) ? "only" : "some" : undefined;
+    return { names: spaces.map(space => space.slug).sort(), cloud };
   }
   /** Ask the same about the service that runs now. */
   askAgain(): void { this.ask(this.window.get().ask, this.answered); }
