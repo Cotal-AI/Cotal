@@ -65,6 +65,9 @@ export function mcpOverrides(mcp: CotalMcpEndpoint): [string, string][] {
     // hang the turn forever. These are the agent's own mesh voice — the same surface every other
     // connector exposes ungated — so standing approval is the honest setting, not a loosening.
     [`${p}.default_tools_approval_mode`, '"approve"'],
+    // Codex runs a server's tool alone unless it is told that the server takes calls side by side. A
+    // message sent in the same response as a shell command would wait until that command returns.
+    [`${p}.supports_parallel_tool_calls`, "true"],
   ];
 }
 

@@ -1,5 +1,21 @@
 # @cotal-ai/cli
 
+## 0.242.0
+
+### Patch Changes
+
+- b55b8f5: Cotal finds Claude conversations by ID on Windows when you carry them to another computer. A managed resume on this computer can use the conversation directly without asking you to choose where to run it.
+- 9df56b3: On Windows, `cotal update` checks the agent app packages without unpacking them into a temporary folder. When that quick check can't give a clear yes, the full check runs as before.
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+- Updated dependencies [a10c1f3]
+- Updated dependencies [1e5db50]
+- Updated dependencies [d9c6652]
+  - @cotal-ai/core@0.242.0
+  - @cotal-ai/workspace@0.242.0
+  - @cotal-ai/owner-session@0.242.0
+  - @cotal-ai/seat@0.242.0
+
 ## 0.241.0
 
 ### Minor Changes

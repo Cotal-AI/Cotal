@@ -38,10 +38,8 @@ export function useHeadingFocus(id: string, heading = `#${id} h2`): void {
   });
 }
 
-const FOCUSABLE = "button:not(:disabled), input:not(:disabled), a[href], summary";
-
-/** A button that starts something gives way to its progress. The keyboard focus it had stays in the same row, on what is there now. */
-export function useKeptFocus(ref: RefObject<HTMLElement | null>): void {
+/** When a row's focused control disappears, keep focus on its title so another key press cannot activate a different control. */
+export function useKeptFocus(ref: RefObject<HTMLElement | null>, title: RefObject<HTMLElement | null>): void {
   const inside = useRef(false);
   useEffect(() => {
     const row = ref.current!;
@@ -54,7 +52,7 @@ export function useKeptFocus(ref: RefObject<HTMLElement | null>): void {
     return () => { row.removeEventListener("focusin", enter); row.removeEventListener("focusout", leave); document.removeEventListener("pointerdown", press); };
   }, [ref]);
   useLayoutEffect(() => {
-    const row = ref.current, now = document.activeElement;
-    if (row && inside.current && (!now || now === document.body)) row.querySelector<HTMLElement>(FOCUSABLE)?.focus();
+    const now = document.activeElement;
+    if (inside.current && (!now || now === document.body)) title.current?.focus();
   });
 }

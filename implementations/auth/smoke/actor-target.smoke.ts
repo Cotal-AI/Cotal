@@ -27,7 +27,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSpaceAuth, mintLifecycleUid, registry, type Command, type ManagedGrantCustody, type ParsedArgs } from "@cotal-ai/core";
+import { createSpaceAuth, eventChannel, mintLifecycleUid, registry, type Command, type ManagedGrantCustody, type ParsedArgs } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { authDir, exitCode, findCotalRoot, hasUserAuthState, isCommandFailure, recordMesh, recordPreparedSpace, saveSpaceAuth, userAuthStateDir, workspaceSecretStore, type CommandFailure } from "@cotal-ai/workspace";
 import { deriveOwnerForIdpSubject, ensureOwnerSecret, ensurePinnedIdp, findInteractiveActor, findManagedActor, grantActor, grantManagedActor, newActorToken } from "../src/index.js";
@@ -249,6 +249,22 @@ try {
     assert.ok(nobody.includes(`Rows for nobody-human (owner ${deriveOwnerForIdpSubject(secret, issuer, "nobody-human")})`) && nobody.includes("No rows for this owner"), `a subject with no rows lists none: ${nobody}`);
     const empty = await run(actorCommand, root, { space, sub: "" }, ["list"]);
     assert.deepEqual([empty.failure?.code, empty.failure?.selfContained, empty.out], ["USAGE_INVALID", true, ""], "an empty --sub is a value refusal that lists nothing");
+
+    const channel = eventChannel({ owner: otherOwner, actor: "speaker" });
+    grantActor(dir, { owner, actor: "exact_starter", scope: ["spawn"], allowSubscribe: [channel], allowPublish: [] });
+    for (const [actor, starter] of [["details", "exact_starter"], ["activity", "cli"]]) {
+      grantManagedActor(dir, { owner, actor, parent: `${owner}.${starter}`, scope: [], allowSubscribe: [channel], allowPublish: [],
+        lifecycleUid: mintLifecycleUid(), tokenHash: newActorToken().tokenHash, custody: { kind: "foreground" } });
+    }
+    const listed = flat((await run(actorCommand, root, { space }, ["list"])).out);
+    assert.ok(listed.includes(`activity managed-agent none ${channel} (activity only)`) && listed.includes(`details managed-agent none ${channel} none`));
+    const annotated = JSON.parse((await run(actorCommand, root, { space, json: true }, ["list"])).out) as {
+      result: { items: { actor: string; allowSubscribe: string[]; activityOnlySubscribe?: string[] }[] };
+    };
+    const activity = annotated.result.items.find(item => item.actor === "activity");
+    const details = annotated.result.items.find(item => item.actor === "details");
+    assert.deepEqual([activity?.allowSubscribe, activity?.activityOnlySubscribe, details?.allowSubscribe, details?.activityOnlySubscribe],
+      [[channel], [channel], [channel], undefined]);
 
     // `actor label` changes only the label. The lifecycle, the grant time and every grant field stay,
     // so a bearer issued under the row keeps working.

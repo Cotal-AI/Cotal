@@ -22,7 +22,7 @@ import {
   retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
-import { canonicalSleepSessionFile, inspectSleepSessionFile } from "./sleep-session-file.js";
+import { canonicalSleepSessionFile, claudeSleepFolderRefusal, inspectSleepSessionFile } from "./sleep-session-file.js";
 import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal } from "./runtime/stopped-processes.js";
 import { trackHeadlessGroup, UnverifiedHeadlessGroup } from "./runtime/headless-group-stop.js";
 import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
@@ -597,6 +597,10 @@ export class ManagerSleep {
         await callControlUnquiesce(a.control);
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
       }
+      if (!now && a.agent === "claude" && !q.sessionFile) {
+        await callControlUnquiesce(a.control);
+        return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} has no saved Claude conversation to reopen; try sleep after its first turn`, outcome: "not-executed" };
+      }
       return now ? this.stopAndKeep(a, wakeBy) : this.commitQuiescedSleep(a, q, wakeBy);
     } catch (error) {
       if (now) return this.stopAndKeep(a, wakeBy);
@@ -614,6 +618,9 @@ export class ManagerSleep {
       connector = await this.m["resolveConnector"](a.agent);
     } catch (error) {
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: rejectionText(error), outcome: "not-executed" };
+    }
+    if (!connector.supportsSleep && connector.name === "claude" && process.platform === "win32") {
+      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
     }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.
@@ -730,6 +737,13 @@ export class ManagerSleep {
       if (!quiesced.sessionFile && a.agent === "pi") throw new Error("Pi did not report its conversation file");
       if (quiesced.sessionFile) {
         const path = canonicalSleepSessionFile(quiesced.sessionFile);
+        if (a.agent === "claude") {
+          const reason = claudeSleepFolderRefusal(path);
+          if (reason) {
+            await callControlUnquiesce(a.control!);
+            return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: ${reason}`, outcome: "not-executed" };
+          }
+        }
         const file = path === undefined ? undefined : inspectSleepSessionFile(path, true);
         if (!file || file.state === "unknown") throw new Error("its conversation file could not be verified");
         if (file.state === "present") sessionDigest = file.digest;
@@ -1169,7 +1183,8 @@ export class ManagerSleep {
 /** What the caller reads when the agent did not agree to sleep. */
 export function quiesceRefusedText(name: string, reason: string): string {
   if (reason.startsWith("holds workflow turn")) return `${name} ${reason}; it can sleep after it yields the turn`;
-  if (reason.startsWith("an owner's change")) return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  if (reason.startsWith("an owner's change") || reason === "owner command is in flight") return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  if (reason.startsWith("Claude ") && reason !== "Claude turn is active") return `${name} cannot sleep now: ${reason}`;
   return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
 }
 

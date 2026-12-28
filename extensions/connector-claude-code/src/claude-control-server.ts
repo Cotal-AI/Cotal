@@ -10,6 +10,7 @@ import {
 import type { HookEvent, QuiesceReply, UnquiesceReply } from "@cotal-ai/connector-core";
 import type { ClaudeSupervisorGuards } from "./seat-guards.js";
 import type { ClaudeWorkerHandle } from "./seat-surface.js";
+import { unquiesceClaudeSession } from "./session-gate.js";
 
 const HANDOFF_DEADLINE_MS = 5_000;
 const LEGACY_WRITE_DEADLINE_MS = 2_000;
@@ -137,12 +138,16 @@ export function startClaudeControlServer(endpoint: ControlEndpoint, deps: Claude
     const op = frame.op;
     if (op === "shutdown") { sendSealed(sock, seal, { ok: true }); deps.onShutdown(); return; }
     const worker = deps.getWorker();
+    if (op === "retry-after-manager-recovery") {
+      sendSealed(sock, seal, { ok: Object.keys(frame).length === 1 && (worker.agent.retryAfterManagerRecovery?.() ?? false) });
+      return;
+    }
     if (op === "session") {
       const sessionId = worker.session();
       sendSealed(sock, seal, sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" });
       return;
     }
-    if (op === "version") { sendSealed(sock, seal, { ok: true, version: worker.version }); return; }
+    if (op === "version") { sendSealed(sock, seal, { ok: true, version: worker.version, retryAfterManagerRecovery: typeof worker.agent.retryAfterManagerRecovery === "function" }); return; }
     if (op === "wake-status") { sendSealed(sock, seal, { ok: true, ...worker.wakeStatus() }); return; }
     if (op === "wake-channel" && typeof frame.active === "boolean") {
       const active = worker.setChannelActive(frame.active);
@@ -155,7 +160,7 @@ export function startClaudeControlServer(endpoint: ControlEndpoint, deps: Claude
       return;
     }
     if (op === "unquiesce") {
-      await worker.agent.unquiesce();
+      await unquiesceClaudeSession(worker.agent);
       const reply: UnquiesceReply = { ok: true };
       sendSealed(sock, seal, reply);
       deps.onHookSettled();

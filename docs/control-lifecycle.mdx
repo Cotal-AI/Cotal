@@ -210,8 +210,11 @@ be removed.
 
 An unanswered `define-persona` or `remove-persona` command does not prove the write did not land.
 The caller must read the catalog again on the same manager before acting. The write may still land
-after the wait ends, so a missing readback alone does not make another write safe. A failed describe,
-broker no-responders answer or explicit pre-effect refusal remains a failure, not an unknown write.
+after the wait ends, so a missing readback alone does not make a different write safe. The identical
+`define-persona` may be sent again to that manager. If the first one lands late, the second writes
+the same file, or is refused `permission-denied` when the manager recorded no owner for the caller and
+the file is there. A failed describe, broker no-responders answer or explicit pre-effect refusal
+remains a failure, not an unknown write.
 
 ## Spawn is a goal [#spawn-is-a-goal]
 
@@ -259,8 +262,8 @@ name it has already issued in that manager process, even after the agent holding
 a collision takes the next number. Only numbering consults that history: a hard-pinned `--name`,
 or a persona whose own name is a numbered string, takes that name whenever it is free, and
 numbering does not skip a string such a spawn held before. The triple plus `goalId` let the
-caller follow progress (connector handoff, process launched, presence join) and reconcile
-later against the exact instance that accepted. Presence within the manager's default
+caller follow progress (connector handoff, lifecycle registered on a static mesh, process launched,
+presence join) and reconcile later against the exact instance that accepted. Presence within the manager's default
 30-second readiness window, or a connector's declared bounded window, settles the goal
 `succeeded`; an early process exit is `failed`; the window passing with neither is `uncertain`,
 a bounded, durable outcome that a later `ps` or status read settles against the live roster.
@@ -296,7 +299,10 @@ parser still rejects failed replies that carry data or omit their error.
 The acceptance carries that exact `readinessDeadlineMs`. A synchronous follower treats its own
 request deadline as a floor and waits through the accepted readiness budget plus delivery margin,
 so a connector-specific slow boot cannot be reported as a caller timeout while the manager is
-still legitimately waiting for its terminal.
+still legitimately waiting for its terminal. A static mesh records the agent's identity and credentials
+before the launch, with dozens of requests to the broker, one after the other. Over a slow line that
+can take longer than the whole wait. The follower therefore starts its wait again once when the goal
+reports `registered` and once when it reports `launched`.
 
 The manager keeps a spawn or launch exception's error code and details when turning it
 into a refusal. Failed `ControlReply` values keep their code and details at the serving

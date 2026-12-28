@@ -35,6 +35,37 @@ import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 const args = process.argv.slice(2);
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
 const log = (entry) => appendFileSync(join(process.cwd(), "claude-log.jsonl"), `${JSON.stringify({ seat: process.env.COTAL_NAME, pid: process.pid, at: Date.now(), ...entry })}\n`);
+if (args.includes("--version")) {
+  console.log("2.1.358 (Claude Code)");
+  process.exit(0);
+}
+if (flag("--input-format") === "stream-json") {
+  const resumed = flag("--resume");
+  const sessionId = resumed ? basename(resumed, ".jsonl") : flag("--session-id");
+  const transcript = join(process.env.CLAUDE_CONFIG_DIR, "projects", process.cwd().replace(/[^A-Za-z0-9]/g, "-"), `${sessionId}.jsonl`);
+  const send = (frame) => console.log(JSON.stringify(frame));
+  log({ seat: "structured-dozer", argv: args });
+  for await (const line of createInterface({ input: process.stdin })) {
+    const frame = JSON.parse(line);
+    if (frame.type === "control_request") {
+      const reply = frame.request.subtype === "initialize" ? { claude_code_version: "2.1.358", current_permission_mode: flag("--permission-mode"), commands: [], models: [] }
+        : frame.request.subtype === "mcp_status" ? { mcpServers: [{ name: "cotal", status: "connected" }] } : {};
+      send({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: reply } });
+    }
+    if (frame.type !== "user") continue;
+    const text = frame.message.content.map((part) => part.text ?? "").join("\n");
+    mkdirSync(dirname(transcript), { recursive: true, mode: 0o700 });
+    appendFileSync(transcript, `${JSON.stringify({ type: "user", sessionId, cwd: process.cwd(), uuid: frame.uuid, message: { role: "user", content: text } })}\n`, { mode: 0o600 });
+    send({ type: "user", isReplay: true, uuid: frame.uuid, session_id: sessionId });
+    log({ seat: "structured-dozer", reply: text });
+    if (text.includes("HOLD_STRUCTURED_TURN")) {
+      const end = Date.now() + 15_000;
+      while (!existsSync(join(process.cwd(), "release-structured-turn")) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    send({ type: "result", subtype: "success", uuid: randomUUID(), session_id: sessionId });
+  }
+  process.exit(0);
+}
 log({ argv: args });
 
 const config = flag("--mcp-config");

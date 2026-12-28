@@ -46,6 +46,11 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   execute against the host's single mesh endpoint: no sidecar process, no second identity. The
   app-server is the MCP client, so the tools work the same on a turn a peer message started and
   on one **you** typed into the TUI.
+- **Cotal tools run beside a shell command.** Codex runs the calls of one model response together only
+  when each tool allows it. The connector and the personal plugin set `supports_parallel_tool_calls`
+  for the Cotal server, so a message sent in the same response as a long command goes out at once.
+  Calls of one response don't wait for each other either, so two messages whose order matters
+  belong in two steps.
 - **One managed conversation.** Only the thread the host drives can use its Cotal tools. Codex's
   native MCP request metadata identifies that thread, including turns typed in the attached TUI.
   Cotal tool calls from a second root thread are refused, rather than speaking with the managed

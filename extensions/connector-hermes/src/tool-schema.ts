@@ -23,7 +23,8 @@ interface HermesToolDescriptor {
 const PULL_INBOX_DESCRIPTION =
   "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
   "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows " +
-  "the queued automatic messages without clearing anything; they are still delivered to you.";
+  "the queued automatic messages without clearing anything; they are still delivered to you, " +
+  "except one you answer with cotal_dm and its message_id as replyTo.";
 
 /** Build the Hermes tool descriptors for a given agent config (rendered from the shared specs). */
 export function hermesToolDescriptors(config: AgentConfig): HermesToolDescriptor[] {
