@@ -328,7 +328,7 @@ try {
     const listed = holds(await spawnAs(sender, "listed", own));
     check("a list that names something else is not added to", listed !== undefined && JSON.stringify(listed) === JSON.stringify({ seat: ["spawn"], commands: [] }), listed);
     const off = holds(await spawnAs(sender, "inside", { ...own, files: false })), offListed = holds(await spawnAs(sender, "sender", { ...own, files: false }));
-    check("files: false starts a helper without a file permission, also where its persona lists one (controls: both had it above)", nothing(off)
+    check("files: false starts a helper without a file permission, also where its persona lists one (controls: both had it above)", JSON.stringify(off) === JSON.stringify({ seat: [], commands: [] })
       && JSON.stringify(offListed) === JSON.stringify({ seat: ["spawn"], commands: [] }), { off, offListed });
     const root = holds(await spawnAs(undefined, "inside"));
     check("the composition root reports nothing, so its seats get nothing", nothing(root), root);
