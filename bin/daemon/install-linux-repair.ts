@@ -11,6 +11,7 @@ import { openVerified, recoverServiceLifetime } from "./client.js";
 import { processBirth } from "./lifetime.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
+import { programsState } from "./program-state.js";
 import { matchingLinuxServiceNode } from "./service-node.js";
 import { nativeRun } from "./install-native-run.js";
 import { readReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
@@ -63,23 +64,21 @@ export function unitValue(value: string, exec = false): string {
   return `"${exec ? escaped.replaceAll("$", "$$") : escaped}"`;
 }
 
-/** Only a missing runtime or CLI entry makes the recorded program a repair candidate. */
-export function missingSystemdProgram(source: string): boolean {
+/** The runtime and the CLI entry a recorded unit starts. */
+export function systemdProgramFiles(source: string): readonly [string, string] {
   const argv = recordedSystemdArgv(source);
   const daemon = argv.length - (argv.at(-2) === "--daemon-home" ? 4 : 2);
   if (daemon < 2 || argv[daemon] !== "daemon" || argv[daemon + 1] !== "serve" || !isAbsolute(argv[0]!) || !isAbsolute(argv[daemon - 1]!)) {
     throw new CommandFailure("refused", "CONFLICT", "the recorded daemon unit has no readable executable and entry");
   }
-  let missing = false;
-  for (const path of [argv[0]!, argv[daemon - 1]!]) {
-    try {
-      if (!statSync(path).isFile()) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon program is not a file; nothing was changed");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      missing = true;
-    }
-  }
-  return missing;
+  return [argv[0]!, argv[daemon - 1]!];
+}
+
+/** Only a missing runtime or CLI entry makes the recorded program a repair candidate. */
+export function missingSystemdProgram(source: string): boolean {
+  const state = programsState(systemdProgramFiles(source));
+  if (state === "unread") throw new CommandFailure("refused", "CONFLICT", "the recorded daemon program is not a file, or can't be read; nothing was changed");
+  return state === "gone";
 }
 
 /** Verify the loaded effective command separately from the fragment's on-disk digest. */

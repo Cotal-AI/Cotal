@@ -217,4 +217,6 @@ export const nothingSetUp = (): Refused => refused("NOT_RUNNING", { message: "No
 /** The service was removed, and the sign-in it had is still on this computer. */
 export const serviceRemoved = (): Refused => refused("NOT_RUNNING", { message: "No service.", detail: { installed: false, account: ADA } });
 export const stoppedByYou = (): Refused => refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true, stopped: "by-you", account: ADA } });
+/** Nothing runs, nobody stopped it, and the package it is registered with was removed from a folder that is still there. */
+export const programRemoved = (): Refused => refused("NOT_RUNNING", { message: "Not running.", detail: { installed: true, programRemoved: true, account: ADA } });
 export const silent = (): Refused => refused("NOT_ANSWERING", { message: "It did not answer." });

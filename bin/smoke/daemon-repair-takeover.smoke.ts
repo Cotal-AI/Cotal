@@ -378,6 +378,13 @@ process.exit(0)
       // The disk image that held the other copy was ejected: its program is gone and nothing answers.
       await stopOther(daemon);
       rmSync(dirname(dirname(otherEntry)), { recursive: true, force: true });
+      // What the person switched off on this computer account, written before the move and read after it.
+      const choices: [string, string][] = [
+        [join(paths.state, "mcp-from-cloud.json"), '{"v":1,"allow":false}\n'],
+        [join(paths.state, "skills-from-cloud.json"), '{"v":1,"allow":false}\n'],
+        [join(home, "update-settings.json"), '{\n  "v": 1,\n  "auto": false,\n  "notify": false\n}\n'],
+      ];
+      for (const [file, text] of choices) writeFileSync(file, text, { mode: 0o600 });
       if (realUnitFixtureAvailable()) await offlineTakeoverCells(paths, home, root, run);
       else console.log("SKIP real offline takeover cells: no user systemd");
       if (process.argv.includes("--observe-offline-takeover")) continue;
@@ -394,6 +401,10 @@ process.exit(0)
       assert.ok(readFileSync(unitPath, "utf8").includes(`"${entry}"`), "the unit now names this installation");
       const after = files(home);
       assert.equal(records.filter(path => after.get(path) === before.get(path)).length, 7, "every record kept byte for byte");
+      assert.equal(readFileSync(choices[0]![0], "utf8"), choices[0]![1], "a deny for MCP servers from Cloud reads the same after the move");
+      assert.equal(readFileSync(choices[1]![0], "utf8"), choices[1]![1], "a deny for skills from Cloud reads the same after the move");
+      assert.equal(readFileSync(choices[2]![0], "utf8"), choices[2]![1], "the automatic update choice reads the same after the move");
+      console.log("PASS the choices about MCP servers, skills and updates are byte for byte the same after a move");
       console.log("PASS a service whose copy was ejected moves to this app, answers at this version, and keeps 7/7 records");
       continue;
     }
