@@ -18,6 +18,7 @@ import { controlSession, controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
 import { launchPinOf, pinsSession } from "./launch-pin.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
+import { otherPerson } from "./other-person.js";
 import type { RetainedAccess } from "./retained-access.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import type { Manager } from "./manager.js";
@@ -443,7 +444,7 @@ export class SessionRecovery {
           ...(continueSession !== undefined && { continueSession }),
         };
         // One consent decision, read now, feeds both the launch copy and the seat's env pin.
-        const consent = decideLaunchConsent(opts);
+        const consent = decideLaunchConsent(opts, otherPerson(this.config.remoteAuthority));
         consent.opts.fullAccess = await this.deps.fullAccess(connector, consent.opts);
         const authority = await this.refreshRestartAccess(a, stoppedSessionId);
         const access = authority?.access;

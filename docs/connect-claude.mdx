@@ -388,7 +388,9 @@ install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the
 does not offer those changes to a plugin.
 
 From Cotal Cloud the owner can add an MCP server to a Claude Code seat that Cotal launched, and
-remove one Cotal added there, once the computer's user has run `cotal host mcp allow`.
+remove one Cotal added there. On a computer you registered for yourself this works from the start for
+your own agents. [`cotal host mcp`](cli-agents-reference.mdx#host-mcp) says when it does not, and
+switches it off.
 
 - A saved server goes into a file in the seat's private folder. Claude Code never reads that file: at
   the next start of this seat, Cotal checks each saved server again and passes Claude Code a private

@@ -44,6 +44,7 @@ import type { RetainedAccess } from "./retained-access.js";
 import { authorizeNamedControl } from "./authorize.js";
 import { controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
+import { otherPerson } from "./other-person.js";
 import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
@@ -539,7 +540,7 @@ async function resolveWakeLaunchSpec(
     ...deps.m["hostLaunchFields"](config, wakeEntry.launch.connector, wakeEntry.launch.shareTools, harness),
   };
   // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
-  const consent = decideLaunchConsent(launchOpts);
+  const consent = decideLaunchConsent(launchOpts, otherPerson(deps.config.remoteAuthority));
   consent.opts.fullAccess = await decideFullAccess(deps.m, connector, consent.opts, { caller: deps.caller });
   const spec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: wakeEntry.launch.cwd });
   return { ok: true as const, connector, runtime, launchOpts: { ...consent.opts, ...authority.access }, consentEnv: consent.env, spec, retainedSession, config };
