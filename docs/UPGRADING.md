@@ -438,6 +438,18 @@ The Manager cluster advances to revision 52. Every `status.connectors` row carri
 the closed status schema of revision 51 rejects such a row. Upgrade Managers and their callers
 together.
 
+## Tool details of another person's agent
+
+An agent or signed-in chat session gets the tool inputs and results of another person's agent only
+when that agent's exact event channel is granted at every step of its starter chain, up to an
+administrator or the top of the chain. Otherwise it reads the agent's activity: messages, tool
+names, times and status. The auth callout decides this at each connection, so an agent keeps what
+it has until it reconnects. No start is refused and no stored grant changes.
+
+For user-auth spaces, update and restart the auth callout. If an agent should have the details and
+shows only activity, grant the exact event channel to its starter and to any non-administrator
+starters above it. `cotal actor list` marks such a channel `(activity only)`.
+
 ## Participant payload history after 0.168.0
 
 Participant connections can read retained tool payloads for their own owner and for foreign

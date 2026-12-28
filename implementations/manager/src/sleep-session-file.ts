@@ -2,6 +2,21 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { realDirNoSymlink } from "@cotal-ai/core";
+import { openFolderWriterGap } from "@cotal-ai/workspace";
+
+const CLAUDE_FOLDER_UNREADABLE = "its Claude project folder could not be checked for other writers";
+
+/** Check the canonical checkpoint folder itself, without following a replacement link. */
+export function claudeSleepFolderRefusal(path: string | undefined): string | undefined {
+  if (path === undefined) return CLAUDE_FOLDER_UNREADABLE;
+  try {
+    const fd = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const gap = openFolderWriterGap(fd);
+      return gap === undefined ? undefined : `its Claude project folder ${gap}`;
+    } finally { closeSync(fd); }
+  } catch { return CLAUDE_FOLDER_UNREADABLE; }
+}
 
 /** Resolve the existing directory prefix at sleep, leaving the file itself for the no-link check. */
 export function canonicalSleepSessionFile(path: string): string | undefined {

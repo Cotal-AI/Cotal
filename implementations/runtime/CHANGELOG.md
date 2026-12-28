@@ -1,5 +1,49 @@
 # @cotal-ai/runtime
 
+## 0.244.0
+
+### Patch Changes
+
+- Updated dependencies [a497b36]
+- Updated dependencies [7e9e256]
+  - @cotal-ai/core@0.244.0
+  - @cotal-ai/workspace@0.244.0
+  - @cotal-ai/lang@0.244.0
+
+## 0.243.1
+
+### Patch Changes
+
+- Updated dependencies [f317653]
+  - @cotal-ai/core@0.243.1
+  - @cotal-ai/workspace@0.243.1
+  - @cotal-ai/lang@0.243.1
+
+## 0.243.0
+
+### Patch Changes
+
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+- Updated dependencies [e255f4c]
+  - @cotal-ai/core@0.243.0
+  - @cotal-ai/workspace@0.243.0
+  - @cotal-ai/lang@0.243.0
+
+## 0.242.0
+
+### Patch Changes
+
+- 95582e0: A step of a hosted workflow run outlasts a broker that goes away under it. A `turn`, an `ask`, a `spawn`, a `wait` or a `sleep` whose request or read was under way when the broker stopped failed the whole run with "server shutdown", "timeout" or L4026. The request now waits until the broker answers and is made again, and the step goes on where it was. A turn or a spawn without an answer is submitted again under the same goal id with the same content, so the agent gets it once. A deadline that passes in that time still ends its step.
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+- Updated dependencies [a10c1f3]
+- Updated dependencies [1e5db50]
+- Updated dependencies [d9c6652]
+  - @cotal-ai/core@0.242.0
+  - @cotal-ai/workspace@0.242.0
+  - @cotal-ai/lang@0.242.0
+
 ## 0.241.0
 
 ### Patch Changes

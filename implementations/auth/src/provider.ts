@@ -33,6 +33,7 @@ import { checkRetainedExpiryRefusal, validateLocalRetainedAgent } from "./retain
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, idpTimeoutMs, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
+import { unsupportedEventReads } from "./managed-event-reads.js";
 import { userAuthTrustFingerprint } from "./continuity.js";
 import { serviceEndpointRenewal } from "./service-endpoint-renewal.js";
 import {
@@ -825,11 +826,11 @@ export const cotalAuthProvider: AuthProvider = {
     // ONE synchronous transaction: the `fresh` occupancy read, the token mint and the write are
     // decided under the same lock, so no other writer can land between the read and the upsert.
     // An earlier occupancy read by the caller authorizes nothing here; this one is authoritative.
-    const actorToken = withManagedGrantTransaction(dir, (tx) => {
+    return withManagedGrantTransaction(dir, (tx) => {
       if (fresh && tx.read(owner, actor) !== undefined)
         throw new AgentGrantConflictError(actor);
       const minted = newActorToken();
-      tx.grantManaged({
+      const row = tx.grantManaged({
         owner,
         actor,
         scope,
@@ -843,9 +844,13 @@ export const cotalAuthProvider: AuthProvider = {
         lifecycleUid,
         custody,
       }, enabled);
-      return minted.actorToken;
+      const activityOnlySubscribe = unsupportedEventReads(tx.read, row);
+      return {
+        actorToken: minted.actorToken,
+        sentinelCreds: callout.sentinelCreds,
+        ...(activityOnlySubscribe.length ? { activityOnlySubscribe } : {}),
+      };
     });
-    return { actorToken, sentinelCreds: callout.sentinelCreds };
   },
 
   async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody, heldBy }) {

@@ -2,9 +2,11 @@
  * A Claude Code seat sleeps and wakes in the same conversation, and a message sent while it slept
  * reaches it after the wake.
  *
- * Live: a JWT-auth scratch broker, the delivery daemon, the real Manager on its pty runtime and the
- * real Claude Code connector, whose launch runs a scripted `claude`
- * (claude-session-proof-seat.mjs) under a private HOME. That script answers the channels gate,
+ * The same Manager also puts a seat without a terminal to sleep after it refuses an active turn,
+ * rolls back an unconfirmed stop, and delivers mail to the resumed session once.
+ *
+ * Live: a JWT-auth scratch broker, the delivery daemon, the real Manager and the real Claude Code
+ * connector, which runs a scripted `claude` under a private HOME. It answers the channels gate,
  * starts the launch's real `cotal` MCP server, drives the plugin's real hook relay, and logs its
  * argv and every hook reply to `claude-log.jsonl` in the workspace.
  *
@@ -19,11 +21,13 @@
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type ControlReply } from "@cotal-ai/core";
+import { connect, credsAuthenticator } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { CotalEndpoint, createSpaceAuth, DEV_OWNER, dmDurable, dmStream, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, setupSpaceStreams, type ControlReply } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -37,15 +41,15 @@ const here = dirname(fileURLToPath(import.meta.url));
 /** The scratch workspace, set inside the `try` below with the rest of the setup so a failing setup step ends as one failing check. */
 let root = "";
 
-let passed = 0, failed = 0;
+let passed = 0, failed = 0, skipped = 0;
 const check = (label: string, condition: boolean, detail?: unknown): void => {
   console.log(`${condition ? "PASS" : "FAIL"} ${label}${detail === undefined ? "" : ` ${JSON.stringify(detail)}`}`);
   if (condition) passed++; else failed++;
 };
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-async function until<T>(probe: () => T | undefined | false, ms: number): Promise<T | undefined> {
+async function until<T>(probe: () => T | undefined | false | Promise<T | undefined | false>, ms: number): Promise<T | undefined> {
   for (const end = Date.now() + ms; Date.now() < end; await wait(100)) {
-    const value = probe();
+    const value = await probe();
     if (value) return value;
   }
   return undefined;
@@ -97,7 +101,7 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  for (const seat of ["dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat"])
+  for (const seat of ["dozer", "structured-dozer", "structured-guarded", "slow-resume-seat", "stuck-resume-seat", "late-join-seat"])
     writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -119,12 +123,151 @@ try {
   peer.on("error", () => {});
   await peer.start();
 
+  const structuredName = "structured-dozer";
+  const structuredRow = () => peer!.getRoster().find((p) => p.card.name === structuredName);
+  const structuredLog = () => logEntries().filter((e) => e.seat === structuredName);
+  const structured = await manager.startAgent({ name: structuredName, agent: "claude", events: false, launchOptions: { "seat-mode": "structured" } });
+  assert.ok(structured.ok, structured.error);
+  assert.ok(await until(() => structuredRow()?.status === "idle", 15_000));
+  const structuredSession = flagOf(structuredLog().find((e) => e.argv)?.argv, "--session-id");
+  assert.ok(structuredSession);
+  const noTranscript = await manager.sleep(structuredName);
+  check("a fresh structured seat stays live until it has a saved conversation", !noTranscript.ok && /no saved Claude conversation to reopen/.test(noTranscript.error ?? ""), noTranscript);
+
+  await peer.unicastAttributed(structuredRow()!.card.id, "HOLD_STRUCTURED_TURN");
+  assert.ok(await until(() => structuredRow()?.status === "working", 10_000));
+  const structuredBusy = await manager.sleep(structuredName);
+  check("structured sleep names the active Claude turn", !structuredBusy.ok && /Claude turn is active/.test(structuredBusy.error ?? ""), structuredBusy);
+  writeFileSync(join(root, "release-structured-turn"), "");
+  assert.ok(await until(() => structuredRow()?.status === "idle", 10_000), "structured seat did not settle its active turn");
+
+  // Intercept only the runtime stop. Reaching it proves the real connector accepted quiesce.
+  const managed = manager["agents"].get(structuredName)!;
+  const handle = managed.handle;
+  const project = join(profile, "projects", root.replace(/[^A-Za-z0-9]/g, "-"));
+  const setProjectMode = (mode: number) => chmodSync(project, mode);
+  setProjectMode(0o777);
+  try {
+    const refused = await manager.sleep(structuredName);
+    const words = refused.error ?? "";
+    check("a world-writable Claude project refuses sleep without showing its path or session", !refused.ok && words.startsWith(`${structuredName} cannot sleep now: Claude`) && !words.includes(project) && !words.includes(structuredSession) && handle.status() === "running", refused);
+  } finally { setProjectMode(0o700); }
+  setProjectMode(0o300);
+  let canOpen = false;
+  try {
+    const fd = openSync(project, "r");
+    closeSync(fd);
+    canOpen = true;
+  } catch { /* The folder is searchable but cannot be opened for the writer check. */ }
+  if (!canOpen) {
+    try {
+      const refused = await manager.sleep(structuredName);
+      check("an unreadable Claude project refuses sleep and keeps the original process", !refused.ok && refused.error === `${structuredName} cannot sleep: its Claude project folder could not be checked for other writers` && handle.status() === "running", refused);
+    } finally { setProjectMode(0o700); }
+  } else {
+    setProjectMode(0o700);
+    skipped++;
+    console.log("NOT RUN unreadable Claude project: this account can open folders without read permission");
+  }
+  const durable = dmDurable(DEV_OWNER, managed.id, managed.lifecycleUid);
+  const observer = newIdentity();
+  const observerCreds = await mintCreds(auth, observer, "provisioner");
+  const stop = handle.stop;
+  const waitForExit = handle.waitForExit!;
+  const entriesWith = (marker: string) => structuredLog().filter((e) => e.reply?.includes(marker));
+  const sleepWithMailBeforeExit = async (marker: string, abort = false) => {
+    let stopping = false;
+    let finishStop!: () => void;
+    const paused = new Promise<void>((resolve) => { finishStop = resolve; });
+    handle.stop = () => { stopping = true; };
+    handle.waitForExit = async () => {
+      await paused;
+      if (abort) throw new Error("fixture withheld stop");
+      await waitForExit.call(handle);
+    };
+    const sleep = manager.sleep(structuredName);
+    try {
+      if (!await until(() => stopping, 5_000)) assert.fail(`sleep did not reach stop after quiesce: ${(await sleep).error}`);
+      assert.equal(handle.status(), "running");
+      const nc = await connect({ servers: broker.servers, authenticator: credsAuthenticator(new TextEncoder().encode(observerCreds)), inboxPrefix: `_INBOX_${observer.id}`, maxReconnectAttempts: 0 });
+      try {
+        const jsm = await jetstreamManager(nc, { timeout: 2_000 });
+        const read = () => jsm.consumers.info(dmStream(space), durable);
+        const before = await until(async () => {
+          const info = await read();
+          return info.num_ack_pending === 0 && info;
+        }, 3_000);
+        assert.ok(before, "earlier mail was not acknowledged before the probe");
+        await peer!.unicastAttributed(structuredRow()!.card.id, marker);
+        assert.ok(await until(async () => {
+          const info = await read();
+          return info.delivered.consumer_seq > before.delivered.consumer_seq && info.num_ack_pending > before.num_ack_pending;
+        }, 5_000), "the broker did not dispatch and hold the new mail before the stop");
+      } finally { await nc.close(); }
+      assert.equal(entriesWith(marker).length, 0, "Claude received mail while quiesced");
+    } finally {
+      handle.stop = stop;
+      handle.waitForExit = waitForExit;
+      if (!abort && stopping) stop.call(handle, { graceful: true });
+      finishStop();
+      await sleep;
+    }
+    return sleep;
+  };
+  const rollbackMail = "DM_HELD_UNTIL_STRUCTURED_ROLLBACK";
+  const oldProcess = structuredLog().find((e) => e.argv)?.pid;
+  const rollback = await sleepWithMailBeforeExit(rollbackMail, true);
+  assert.ok(await until(() => entriesWith(rollbackMail).length, 10_000));
+  check("when sleep is rolled back, held mail reaches the original structured process once",
+    !rollback.ok && /sleep did not complete/.test(rollback.error ?? "") && entriesWith(rollbackMail).length === 1 &&
+    entriesWith(rollbackMail)[0]?.pid === oldProcess, rollback);
+  assert.ok(await until(() => structuredRow()?.status === "idle", 10_000), `structured seat did not return to idle after rollback: ${structuredRow()?.status}`);
+
+  const beforeExitMail = "DM_BETWEEN_STRUCTURED_QUIESCE_AND_EXIT";
+  setProjectMode(0o775);
+  const structuredSleep = await sleepWithMailBeforeExit(beforeExitMail);
+  const structuredSlept = structuredSleep.data as { sessionId?: string; lifecycleUid?: string } | undefined;
+  check("idle structured sleep with a private group records the pinned session", structuredSleep.ok && structuredSlept?.sessionId === structuredSession, structuredSleep);
+  assert.ok(await until(() => structuredRow()?.status === "asleep", 10_000));
+  await peer.unicastAttributed(structuredRow()!.card.id, "DM_WHILE_STRUCTURED_SLEPT");
+  const structuredWake = await manager.wake(structuredName);
+  const structuredWoken = structuredWake.data as { sessionId?: string; lifecycleUid?: string; conversation?: string } | undefined;
+  const resumedLaunch = structuredLog().find((e) => e.argv?.includes("--resume"));
+  const structuredTranscript = join(profile, "projects", root.replace(/[^A-Za-z0-9]/g, "-"), `${structuredSession}.jsonl`);
+  check("structured wake reopens the exact transcript in the same lifecycle without forking",
+    structuredWake.ok && structuredWoken?.conversation === "same" && structuredWoken.sessionId === structuredSession &&
+    structuredWoken.lifecycleUid === structuredSlept?.lifecycleUid && flagOf(resumedLaunch?.argv, "--resume") === structuredTranscript &&
+    !resumedLaunch?.argv?.includes("--fork-session"), structuredWake);
+  const asleepMail = () => structuredLog().filter((e) => e.reply?.includes("DM_WHILE_STRUCTURED_SLEPT"));
+  // An unacked copy held by the old process can wait out the durable's 60 s ACK timer.
+  assert.ok(await until(() => asleepMail().length > 0 && entriesWith(beforeExitMail).length > 0, 75_000));
+  await peer.unicastAttributed(structuredRow()!.card.id, "DM_AFTER_STRUCTURED_WAKE");
+  assert.ok(await until(() => structuredLog().some((e) => e.reply?.includes("DM_AFTER_STRUCTURED_WAKE")), 10_000));
+  const mailCounts = [entriesWith("HOLD_STRUCTURED_TURN").length, entriesWith(rollbackMail).length, entriesWith(beforeExitMail).length,
+    asleepMail().length, entriesWith("DM_AFTER_STRUCTURED_WAKE").length];
+  check("mail during quiesce and during sleep reaches the woken process exactly once",
+    mailCounts.every((count) => count === 1) && entriesWith(beforeExitMail)[0]?.pid === resumedLaunch?.pid &&
+    asleepMail()[0]?.pid === resumedLaunch?.pid, { mailCounts });
+
+  const guardedName = "structured-guarded";
+  const guarded = await manager.startAgent({ name: guardedName, agent: "claude", events: false,
+    launchOptions: { "seat-mode": "structured", "permission-mode": "default" } });
+  assert.ok(guarded.ok, guarded.error);
+  const guardedSeat = manager["agents"].get(guardedName)!;
+  const guardedEntry = manager["resumeEntryOf"](guardedSeat);
+  const refusedOption = manager["inventoryReferenceError"](guardedEntry);
+  check("retaining the structured selector leaves other imperative options under the existing guard",
+    guardedEntry.launch.seatMode === "structured" && refusedOption === "imperative launch options have no non-secret durable source (permission-mode)", refusedOption);
+
   const spawned = await manager.startAgent({ name: "dozer", agent: "claude", events: false });
   check("the Claude Code seat spawns", spawned.ok === true, { ok: spawned.ok === true });
   const seatRow = () => peer!.getRoster().find((p) => p.card.name === "dozer");
   await until(() => seatRow()?.status === "idle", 30_000);
   const firstArgv = logEntries().find((e) => e.seat === "dozer" && e.argv)?.argv;
   const pinned = flagOf(firstArgv, "--session-id");
+  const terminalNoTranscript = await manager.sleep("dozer");
+  check("a fresh terminal seat also stays live until it has a saved conversation",
+    !terminalNoTranscript.ok && /no saved Claude conversation to reopen/.test(terminalNoTranscript.error ?? ""), terminalNoTranscript);
 
   await peer.unicastAttributed(seatRow()!.card.id, "WARMUP_BEFORE_SLEEP");
   await until(() => logEntries().some((e) => e.hook === "UserPromptSubmit" && e.reply?.includes("WARMUP_BEFORE_SLEEP")), 20_000);
@@ -144,6 +287,14 @@ try {
       !text.includes(otherSession) && manager["agents"].get("dozer")?.handle.status() === "running", refused);
   } finally { writeFileSync(statePath, savedState); }
 
+  setProjectMode(0o777);
+  try {
+    const refused = await manager.sleep("dozer");
+    const words = refused.error ?? "";
+    check("terminal sleep checks the Claude project before stopping the process",
+      !refused.ok && words.startsWith("dozer cannot sleep: its Claude project folder") && !words.includes(project) && !words.includes(pinned)
+      && manager["agents"].get("dozer")?.handle.status() === "running", refused);
+  } finally { setProjectMode(0o775); }
   const slept = await manager.sleep("dozer");
   const sleptData = slept.data as { sessionId?: string; lifecycleUid?: string } | undefined;
   check("sleep succeeds with the session the launch pinned", slept.ok === true && pinned !== undefined && sleptData?.sessionId === pinned,
@@ -260,7 +411,7 @@ try {
   const stopped = await (manager as unknown as { opStop: Stop }).opStop({ name: "dozer", graceful: true }, "operator", true);
   check("the woken seat stops cleanly", stopped.ok === true, { ok: stopped.ok === true });
 } catch (error) {
-  check("scenario threw", false, { errorCategory: errorCategory(error) });
+  check("scenario threw", false, { errorCategory: errorCategory(error), assertion: error instanceof assert.AssertionError ? error.message : undefined });
 } finally {
   await peer?.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});
@@ -270,7 +421,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 13;
+const EXPECTED_CHECKS = 24 - skipped;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

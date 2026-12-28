@@ -1,5 +1,5 @@
 /**
- * An agent start that fails after its process was launched (`src/seat-start.ts`). No broker and no process: the
+ * An agent start that fails after its registration or after its launch (`src/seat-start.ts`). No broker and no process: the
  * Manager is a real object, and the lifecycle records, the credential and the terminal runtime are stand-ins.
  *
  * Run: pnpm smoke:failed-start
@@ -107,15 +107,16 @@ class TestManager extends Manager {
       waitForExit: async () => { if (running) await new Promise(() => {}); this.did.push("ended"); } };
   }
 
-  /** `fails`: the start fails right after the launch. An open mesh has no authority. */
-  async run(mesh: "static" | "open", fails = false): Promise<{ ok: boolean; error?: string; said: string[]; reserved: boolean; listed: boolean; phase?: string }> {
+  /** `fails`: the start fails right after this step. An open mesh has no authority. */
+  async run(mesh: "static" | "open", fails?: "registration" | "launch"): Promise<{ ok: boolean; error?: string; said: string[]; reserved: boolean; listed: boolean; phase?: string }> {
     const said: string[] = [], log = console.error;
     console.error = (...parts: unknown[]) => { said.push(parts.join(" ")); };
     try {
       const reply = await this.startAgent({ name: "worker", agent: "failed-start", events: false }, undefined, {
         // The broker is asked for the channel mode of a static mesh before this point.
         onEffect: () => { if (mesh === "static") this.auth = auth; },
-        onLaunched: () => { if (fails) throw new Error("the start failed after the launch"); },
+        onRegistered: () => { if (fails === "registration") throw new Error("the start failed after the registration"); },
+        onLaunched: () => { if (fails === "launch") throw new Error("the start failed after the launch"); },
       });
       this.did.push("answered");
       for (let turn = 0; turn < 50; turn++) await new Promise((done) => setImmediate(done));
@@ -159,6 +160,11 @@ try {
       && manager.did.slice(0, slots.length + 3).join() === ["launched", ...slots, "stopped at once", "ended"].join(), { ...result, did: manager.did });
   }
   {
+    const manager = new TestManager(["answered"]), result = await manager.run("static", "registration");
+    check("a start that fails right after its registration leaves no lifecycle and no process", !result.ok && result.phase === "retired" && !result.reserved && !result.listed
+      && !manager.did.includes("launched"), { ...result, did: manager.did });
+  }
+  {
     const { store } = new TestManager([]), runtime = { kind: "pty", id: "seat" }, lifecycleUid = "c".repeat(26);
     await activateStaticLifecycle(store, { owner: DEV_OWNER, alias: "worker", actor: "a".repeat(26), lifecycleUid, managerInstance: "b".repeat(26), ownerInstanceId: "manager", runtime });
     let attempts = 0;
@@ -166,11 +172,11 @@ try {
     check("a write that kept the reference already in the slot is known again", taken === "taken" && attempts === 2, { taken, attempts });
   }
   {
-    const manager = new TestManager([]), result = await manager.run("open", true);
+    const manager = new TestManager([]), result = await manager.run("open", "launch");
     check("on an open mesh the process of a failed start ends too", !result.ok && manager.did.join() === "launched,stopped at once,ended,answered" && !result.reserved && reason(result.said, "the start failed after the launch"), { ...result, did: manager.did });
   }
   {
-    const manager = new TestManager([], false), result = await manager.run("open", true);
+    const manager = new TestManager([], false), result = await manager.run("open", "launch");
     check("a process that does not end is named in the log, and the start still answers", !result.ok && manager.did.join() === "launched,stopped at once,answered" && !result.reserved
       && result.said.some((line) => line.includes("not proved to have ended")), { ...result, did: manager.did });
   }

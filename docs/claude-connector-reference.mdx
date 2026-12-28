@@ -70,7 +70,10 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   markers (`CLAUDE_CODE_CHILD_SESSION`, `CLAUDECODE`) stay out so a nested seat still saves a
   transcript. See [Deploy](operate-and-upgrade.mdx).
 - **Persona privacy.** The persona body is written to a private file and Claude receives only
-  `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. The
+  `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. After it
+  the file holds the second part of the [agent briefing](agent-briefing.mdx#claude-code) and the rules of
+  the agent's Operating Model, so every terminal launch writes it, also one without an agent file. A
+  session without a terminal has no such file, because Cotal hands it the whole text when it starts. The
   carrier is a 0600 file inside a 0700 directory on POSIX, with equivalent owner-only ACL hardening
   on Windows. That is OS-user isolation: any process running as your user can read it while it
   exists. The manager or the foreground `cotal spawn` removes it, and the shared-server MCP config
@@ -1270,6 +1273,8 @@ reports `RUN_FINISHED`. Each later event of that conversation, the next prompt i
 that turn end. If the next prompt's record is already behind the answer, that prompt closes the run.
 If no entry matches in time, the run closes with the records already available. The text does not
 leave the hook process, and the digest is not kept in the session's state file, logged or published.
+The connector closes any open streamed reply parts before it finishes a run, including when a new
+prompt or an interruption ends a reply before its final text is saved.
 
 A transcript line that is not a record does not stop the plane. Claude writes the transcript, and a
 write cut short by a full disk leaves part of one record glued to the next on a single line, which

@@ -234,7 +234,7 @@ A stored sequence proves broker acceptance, without confirming receipt or comple
 `cotal_dm` names the recipient, says other agents can't read the DM, and points what others could use at the task's channel.
 It reads the recipient's roster status immediately before publication.
 It uses that observation for offline and unrostered warnings; the success text does not include the stored sequence or a full roster-status report.
-When that status is `offline`, `cotal_dm`, `cotal send -t`, `cotal chat`, `cotal join`, and the console report that the DM was stored but delivery is not confirmed.
+When that status is `offline`, `cotal_dm`, `cotal_artifact_send` to one agent, `cotal send -t`, `cotal chat`, `cotal join`, and the console report that the DM was stored but delivery is not confirmed.
 Only the original lifecycle can receive the DM, and only if its inbox still exists and the message is still retained.
 A new session with the same name does not inherit that inbox.
 
@@ -258,6 +258,7 @@ Peer-controlled content remains message data within the frame.
 The shared formatter indents body continuations and neutralizes attribution fields so that a peer cannot write connector-authored framing.
 A redelivered item includes the broker's delivery count and warns that an earlier delivery may already have run.
 The count comes from the broker, not a sender field.
+A peek does not count as such a delivery. The shared formatter says of a message that a `cotal_inbox` peek has shown that the agent has seen it. For a channel post, that holds while the connector keeps the copy the peek showed.
 
 The shared connector marks a newly received durable channel copy historical when its envelope's sender timestamp is more than five minutes old. It keeps that copy pull-only, including mentions, without changing DM or role-request delivery. Live subscription copies and recent durable copies keep their normal wake behavior across short reconnects. An item already buffered in this process keeps its classification across redelivery. A process restart has no earlier classification to retain. Sender clock skew beyond five minutes can affect the comparison.
 
