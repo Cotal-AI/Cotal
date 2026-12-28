@@ -1,5 +1,66 @@
 # @cotal-ai/workspace
 
+## 0.244.0
+
+### Patch Changes
+
+- Updated dependencies [a497b36]
+- Updated dependencies [7e9e256]
+  - @cotal-ai/core@0.244.0
+  - @cotal-ai/owner-session@0.244.0
+
+## 0.243.1
+
+### Patch Changes
+
+- Updated dependencies [f317653]
+  - @cotal-ai/core@0.243.1
+  - @cotal-ai/owner-session@0.243.1
+
+## 0.243.0
+
+### Patch Changes
+
+- e255f4c: Idle Claude Code agents running without a terminal can sleep on Linux and wake in the same conversation. On Windows, the Manager explains that sleep is unavailable and offers Stop instead.
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+  - @cotal-ai/core@0.243.0
+  - @cotal-ai/owner-session@0.243.0
+
+## 0.242.0
+
+### Patch Changes
+
+- a10c1f3: In Lead-run lanes, leads and orchestrators ask the same question again only at the agreed time or after an important change, also inside a report. Until then a report only says what waits. The lead also no longer names the lane's channel as a place for an outside review. Lead-run lanes has version 1.0.8.
+- 1e5db50: On Windows, reading one of Cotal's scheduled tasks doesn't fail any more when a run of it ends during the read. Stopping or restarting a space or the background service could fail on that.
+- d9c6652: An agent that started from the shipped default persona starts again after an update replaced that file. Since 0.239.1, `cotal up` and `cotal setup` replace an untouched older copy, and the Manager then refused to resume or wake the agents that had started from it with "launch config changed since it became effective", and `cotal up` refused their checkpoints after `cotal down --preserve-state`. They keep the permissions they had. A persona file that a person edited is still refused.
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+  - @cotal-ai/core@0.242.0
+  - @cotal-ai/owner-session@0.242.0
+
+## 0.241.0
+
+### Patch Changes
+
+- 23d118a: In Lead-run lanes, each lane now has one channel for its briefs, questions, results and decisions. Direct messages are only for something that one agent alone needs. After a restart, a lead reads the lane record again and checks that its reminder still exists. Lead-run lanes has version 1.0.6.
+- 21eff9d: Lead-run lanes now tells a lead how to be woken for the next check: set the reminder before the turn ends, count from the request, and read the clock that the reminder uses. A worker who hands over a part sends the handover to the lead, who puts it into the lane record. Lead-run lanes has version 1.0.4.
+- b02cfd2: The app says some things in plainer words. Before you sign in, the sidebar says Not connected. The button beside a change that can't be stopped is called Finish in background. The app and `cotal host full-access` now describe the choice about Full access in the same words, and `cotal daemon repair` names what it changes in plainer words too.
+- 638843b: Choose skills for your own agents from a signed-in client on another computer. The client needs the explicit skills scope, and `cotal host skills deny` blocks adding and changing on the computer that runs the agents.
+- e8f7224: Stopping an agent on Windows works again when Windows gave the agent's program a number that an older process of the system still names as the one that started it. Cotal couldn't open that process, so it ended nothing and said that it didn't know the outcome, each time.
+- fbff164: On Windows, Stop, Start and Restart of the background service are faster, and so is starting the agent host of a space. Each of them checks Cotal's scheduled tasks several times, and every check used to start PowerShell.
+- 142ef0e: The desktop app answers sooner, most of all on Windows, because its programs come in far fewer files. In a test on Windows, a request of the window took 0.9 seconds instead of 1.9.
+- e5103d0: General skills and Lead-run lanes now say what to do with a question that nobody answered: keep it in the record as its own point, with who was asked and when, and ask again at a set time. General skills has version 1.0.3, and Lead-run lanes has version 1.0.5.
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+  - @cotal-ai/core@0.241.0
+  - @cotal-ai/owner-session@0.241.0
+
 ## 0.240.0
 
 ### Patch Changes

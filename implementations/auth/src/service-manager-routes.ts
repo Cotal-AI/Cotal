@@ -6,7 +6,8 @@ import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { findInteractiveActor, ledgerAuthorizeGrant } from "./ledger.js";
 import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
-import { retainedRootExpiry, settleRetainedAgentValidation } from "./retained-agent-settlement.js";
+import { checkRetainedRootExpiry, retainedRootExpiry, settleRetainedAgentValidation } from "./retained-agent-settlement.js";
+import { LOCAL_RETAINED_STATUS_PATH } from "./retained-manager-validation.js";
 import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, RequestBodyError, send, sendRequestError } from "./service-http.js";
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 import type { HandlerCtx, ManagedLifecycleActivationRequest, ManagedLifecycleActivationResult } from "./service.js";
@@ -179,14 +180,21 @@ export async function handleLocalRetainedExpiry(req: IncomingMessage, res: Serve
   let instanceId: string;
   try { instanceId = assertLifecycleToken(rawInstance, "Manager instance id"); }
   catch { return malformed(); }
-  if (!ctx.readRetainedRootExpiresAt) return send(res, 501, { error: "local retained expiry is unavailable", code: "unimplemented", ...before });
+  const statusOnly = req.url === LOCAL_RETAINED_STATUS_PATH;
+  if (!statusOnly && !ctx.readRetainedRootExpiresAt)
+    return send(res, 501, { error: "local retained expiry is unavailable", code: "unimplemented", ...before });
   try {
     const { lifecycleUid } = await validateRetainedManagedAgent({ store: ctx.secrets, dir: ctx.dir, space, owner, actor, actorToken, sentinelCreds });
-    const rootExpiresAt = await retainedRootExpiry(ctx.dir, { target: { owner, actor, lifecycleUid }, actorToken, instanceId }, "local-manager", ctx.readRetainedRootExpiresAt);
+    const target = { owner, actor, lifecycleUid };
+    if (statusOnly) {
+      await checkRetainedRootExpiry(target, ctx.readRetainedRootExpiresAt);
+      return send(res, 200, { lifecycleUid });
+    }
+    const rootExpiresAt = await retainedRootExpiry(ctx.dir, { target, actorToken, instanceId }, "local-manager", ctx.readRetainedRootExpiresAt);
     return send(res, 200, { lifecycleUid, rootExpiresAt });
   } catch (e) {
     if (e instanceof EpEnvelopeError && e.outcome === "not-executed")
-      return send(res, REFUSAL_STATUS[e.code] ?? 500, { error: e.message, code: e.code, ...before });
+      return send(res, e.code === "expired" ? 403 : (REFUSAL_STATUS[e.code] ?? 500), { error: e.message, code: e.code, ...before });
     throw e;
   }
 }
@@ -480,10 +488,24 @@ export async function handleManagerServiceAuthority(req: IncomingMessage, res: S
     return send(res, 200, await dispatchManagerAuthorityRequest(ctx, owner, { request: body.request }));
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
-    if ((body.request as { kind?: unknown } | null)?.kind === "manager-run-attempt" && e instanceof EpEnvelopeError && e.code === "unavailable")
-      return send(res, 503, { error: reason });
+    const request = body.request as { kind?: unknown; operation?: unknown } | null;
+    const kind = request?.kind;
+    if (request?.kind === "manager-service-authority" && request.operation === "transferReader" && e instanceof EpEnvelopeError) {
+      if (e.code === "unavailable") return send(res, 503, { error: reason, code: e.code, outcome: "not-executed" });
+      if (e.code === "failed-precondition" && e.outcome === "not-executed")
+        return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, 409,
+          { error: reason, code: e.code, outcome: e.outcome });
+    }
+    if (e instanceof EpEnvelopeError && e.code === "unavailable") {
+      if (kind === "manager-run-attempt") return send(res, 503, { error: reason });
+      if (kind === "manager-retained-agent-validation")
+        return send(res, 503, { error: reason, code: e.code, outcome: "not-executed" });
+    }
+    const expired = kind === "manager-retained-agent-validation" &&
+      e instanceof EpEnvelopeError && e.code === "expired" && e.outcome === "not-executed";
     // A conflict, such as a name another lifecycle holds or a stale serve epoch, answers 409.
     return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, e instanceof EpEnvelopeError && e.code === "conflict" ? 409 : 403,
-      { error: reason, ...(e instanceof ManagerAuthorityDenied ? { refusal: e.refusal } : {}) });
+      { error: reason, ...(expired ? { code: "expired", outcome: "not-executed" } : {}),
+        ...(e instanceof ManagerAuthorityDenied ? { refusal: e.refusal } : {}) });
   }
 }

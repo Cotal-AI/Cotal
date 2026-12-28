@@ -4,6 +4,7 @@
  */
 
 import { AGENT_COMMAND_INPUT_SCHEMA } from "./agent-endpoint.js";
+import { PERSONA_TAGS_SCHEMA } from "./display-label-contract.js";
 
 /** Optional spawn strings must be nonblank when present. Omission can inherit a value;
  *  a blank string must not silently select that value. A fresh object per field is needed because
@@ -213,6 +214,7 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         allowPublish: { type: "array", items: { type: "string" } },
         capabilities: { type: "array", items: { type: "string" } },
         endpoints: PERSONA_ENDPOINTS_SCHEMA,
+        tags: PERSONA_TAGS_SCHEMA,
         save: { type: "boolean" },
       },
     },
@@ -235,6 +237,11 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         allowPublish: { type: "array", items: { type: "string" } },
       },
     },
+    // `false` starts the agent without a file permission, whatever its persona or its starter would give it.
+    files: { type: "boolean" },
+    // The caller's own capabilities. Used only when the persona names no `capabilities`, to give its
+    // helper the caller's file permission; what the caller really holds still bounds the helper.
+    callerCapabilities: { type: "array", items: { type: "string" } },
     shareTools: { type: "array", items: { type: "string" } },
     runtime: nonBlank(),
     supervise: {

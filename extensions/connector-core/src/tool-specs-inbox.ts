@@ -265,7 +265,7 @@ async function takeForReply(
       const picked = [...candidates.filter((i) => shown.has(i.recvKey)), ...(part ? [part] : [])];
       chosen = new Set(picked.map((i) => i.recvKey));
       return picked;
-    });
+    }, undefined, render.peek);
     taken = new Set(got.map((i) => i.recvKey));
     // A refused take leaves room another message can use, so the reply is chosen again without it. A
     // take still undecided would only repeat its wait if chosen again, so the reply is chosen once
@@ -280,8 +280,14 @@ async function takeForReply(
   // chosen again from what needs no take offers only that, so a request never asked is not named.
   const live = new Set(agent.inboxKeys(scope));
   const offered = preview.filter((i) => live.has(i.recvKey) && !undecided.has(i.recvKey) && (!chosen.has(i.recvKey) || taken.has(i.recvKey)) && (!showable || showable.has(i.recvKey)));
+  const reply = renderInbox({ ...render, warning: warning(), items: [...offered, ...extra], only: shown });
+  // What it shows only in part is not in `shown`. An answer can name a direct message or a role request.
+  if (render.peek && !signal?.aborted) {
+    agent.notePeeked(reply.shown.filter((i) => i.kind !== "channel").map((i) => i.id));
+    for (const item of reply.shown) item.peeked = true;
+  }
   return {
-    reply: renderInbox({ ...render, warning: warning(), items: [...offered, ...extra], only: shown }),
+    reply,
     offered,
     buffered: agent.peekInbox(scope),
     part: part && taken.has(part.recvKey) ? part : undefined,
@@ -509,8 +515,8 @@ function droppedNote(channels: readonly string[]): string {
 
 /** Said once after this session's stored copies reached their limit (#5404). NATS reports no discard,
  *  so it says "may". */
-const storedCopiesNote = (limit: number): string => `⚠ Your stored copies reached their limit of ${limit}, so earlier channel posts may have been dropped before they reached you. Channel history may still hold them: \`cotal history <channel>\` reads it, within the space's history limit.`;
-const localOverflowNote = (count: number): string => `⚠ ${count} unread channel ${count === 1 ? "post was" : "posts were"} omitted because the local inbox was full. To recover retained posts from channel history, use \`cotal history <channel> --limit <n>\`.`;
+const storedCopiesNote = (limit: number): string => `⚠ Your stored copies reached their limit of ${limit}, so earlier channel posts may have been dropped before they reached you. Channel history may still hold them, within the space's history limit. No cotal_* tool reads it, so if you need those posts, ask the user.`;
+const localOverflowNote = (count: number): string => `⚠ ${count} unread channel ${count === 1 ? "post was" : "posts were"} omitted because the local inbox was full. Channel history may still hold them, but no cotal_* tool reads it, so if you need those posts, ask the user.`;
 
 /** How many channels the recall warning names before it starts counting them instead. */
 const NAMED_DROPPED = 5;
@@ -588,7 +594,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
       description:
         "Read messages other agents have sent you since you last checked: channel broadcasts, direct messages, and role requests. It clears ONLY what it actually returns to you (nothing at all when peek is true), and one call carries at most a receivable window: direct messages and role requests first, then a current mention of you, then other channel traffic, with replayed history last. A peek shows a current mention of you before older direct messages too, and still clears nothing. A peek shows a newer direct message or role request before an older one that fills that window, and still clears nothing. When the window holds a mention back, the reply says so. Anything that does not fit stays buffered and is named in the reply, so call again for the next batch. A single message larger than one whole response is delivered in parts: once no smaller mail is waiting, each call carries the next part of it, a peek shows the current part without moving on, and the message is cleared only after its last part goes out. In focus mode it also pulls back the channel chatter held since you entered focus. If exclusion tracking makes a channel's focus recall unsafe, new non-historical mentions on that unmuted channel wake to pull their buffered bodies, never automatic injection, including on quiet channels. Ambient handling is unchanged, and the incomplete-recall warning still names unsafe channels. " +
         "When the connection is not ready, the reply says so and still returns locally buffered messages; an empty local buffer does not prove no new mesh messages exist. Exhausted channel drop tracking is reported even with an empty inbox; non-historical mentions on unmuted channels wake to pull their buffered bodies while ambient traffic stays suppressed. " +
-        "If your stored copies reached their limit, 1000 unless an operator set another, the reply says earlier channel posts may have been dropped and that channel history may still hold them. If the local inbox fills and drops unread channel posts, the reply tells you how many it omitted and how to recover retained posts from channel history. A peek keeps these notices for the next read.",
+        "If your stored copies reached their limit, 1000 unless an operator set another, the reply says earlier channel posts may have been dropped and that channel history may still hold them. If the local inbox fills and drops unread channel posts, the reply tells you how many it omitted and that channel history may still hold them. A peek keeps these notices for the next read.",
       schema: {
         peek: z.boolean().optional().describe("If true, show messages without clearing them."),
       },
@@ -599,7 +605,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         const inboxScope = pulls ? scope : "all";
         const focused = agent.attention === "focus";
         const readTakes = scope ? `pull-only messages${focused ? " and the channel posts held since you entered focus" : ""}` : undefined;
-        const stillDelivered = readTakes ? "; connector-managed messages are still delivered to you" : "";
+        const stillDelivered = readTakes ? "; connector-managed messages are still delivered to you, except one you answer with cotal_dm and its message_id as replyTo" : "";
         // Asked at each clear, not once: the caller can go while this read waits for the one before
         // it or for focus recall, and what it never receives must stay for the next read.
         const keeps = () => peek === true || call?.signal?.aborted === true;

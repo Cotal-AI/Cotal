@@ -40,7 +40,7 @@ saveAgentFile(join(agentsDir, "mine.md"), {
 });
 writeFileSync(join(agentsDir, "broken-foreign.md"), "not a persona file\nforeign raw marker\n");
 saveAgentFile(join(agentsDir, "theirs.md"), {
-  name: "theirs", owner: `${DEV_OWNER}.bob`, role: "worker", subscribe: [], persona: "Foreign fixture prompt.",
+  name: "theirs", owner: `${DEV_OWNER}.bob`, role: "worker", subscribe: [], persona: "Foreign fixture prompt.", tags: ["Private Label", "area:billing"],
 });
 symlinkSync("theirs.md", join(agentsDir, "foreign-link.md"));
 mkdirSync(join(agentsDir, "folder.md"));
@@ -110,6 +110,19 @@ check(
   foreign?.name === "foreign-link" && Object.keys(foreign).length === 1,
   foreign,
 );
+const bobContext = (ctx: EpServeContext): EpServeContext => ({
+  ...ctx, subject: { ...ctx.subject, caller: { ...ctx.subject.caller, actor: "bob" } },
+});
+const authorized = await show.handler(bobContext(context("theirs")));
+const bobList = await list.handler(bobContext(listContext)) as { personas: { name: string; tags?: string[] }[] };
+const hidden = await Promise.resolve().then(() => show.handler(context("theirs"))).catch((error: unknown) => error);
+const wantedTags = JSON.stringify(["Private Label", "area:billing"]);
+check("the owner reads persona tags as written; a foreign caller sees only the name and gets not-found from show",
+  JSON.stringify((authorized as { tags?: string[] }).tags) === wantedTags &&
+  JSON.stringify(bobList.personas.find(row => row.name === "theirs")?.tags) === wantedTags &&
+  JSON.stringify(listed.personas.find(row => row.name === "theirs")) === '{"name":"theirs"}' &&
+  !JSON.stringify(listed).includes("Private Label") && !JSON.stringify(listed).includes("area:billing") &&
+  hidden instanceof EpEnvelopeError && hidden.code === "not-found" && hidden.message === 'no persona "theirs"', hidden);
 check(
   "the real list handler omits malformed and non-regular cards for a non-admin caller",
   listed.personas.some((row) => row.name === "mine")

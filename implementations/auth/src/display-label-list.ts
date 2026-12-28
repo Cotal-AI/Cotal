@@ -1,12 +1,9 @@
-import { channelBucket, channelInAllow, chatStream, chatSubject, decodeChannelEntry, displayLabelChannel, DISPLAY_LABEL_BATCH_LIMIT,
+import { channelBucket, chatStream, chatSubject, decodeChannelEntry, displayLabelChannel, DISPLAY_LABEL_BATCH_LIMIT,
   DISPLAY_LABEL_BATCH_LIMIT_DETAIL, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError, isJetStreamMissing, isPrincipalOwnerToken, isStreamNotFound,
-  parseSubject, subjectMatches, TAGS_CAPABILITY, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
+  parseSubject, subjectMatches, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
 import { JetStreamApiCodes, type JetStreamManager } from "@nats-io/jetstream";
-import { assertLabelsOn, labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
+import { assertLabelsOn, currentDisplayLabelGrant, labelPermissionDenied, labelRequestCaller, readDisplayLabelGrant, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import type { openDisplayLabels } from "./display-labels.js";
-import { findActorUnified } from "./ledger.js";
-import { captureGrantOccurrence } from "./managed-parent-admission.js";
-import { isIndependentDelegationRoot } from "./managed-parent-edge.js";
 
 type Store = Awaited<ReturnType<typeof openDisplayLabels>>;
 type LabelRow = { channel: string; labelVersion: number; labels: string[] };
@@ -51,29 +48,34 @@ function denied(): EpEnvelopeError {
   return new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, "not-executed");
 }
 
-async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller, channel: string, seen?: { pluginChannelsEnabled?: boolean }): Promise<boolean> {
-  const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel }).catch(error => {
-    if (error instanceof EpEnvelopeError && error.code === "permission-denied") throw denied();
-    throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
-  });
-  if (!access.authenticated || !access.tags) throw denied();
-  if (access.read !== null) assertLabelsOn(deps);
-  if (seen && access.read !== null) seen.pluginChannelsEnabled = access.read.pluginChannelsEnabled;
-  return access.read !== null && access.read.lifecycleUid === caller.uid &&
-    channelInAllow(access.read.current, channel, access.read.pluginChannelsEnabled) &&
-    channelInAllow(access.read.issued, channel, access.read.pluginChannelsEnabled);
+function readAuthorityError(error: unknown): EpEnvelopeError {
+  if (error instanceof EpEnvelopeError && error.code === "permission-denied") return denied();
+  return new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
 }
 
-function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[], pluginChannelsEnabled: boolean | undefined) {
+async function listGrant(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller) {
+  const grant = await readDisplayLabelGrant(deps, caller, ctx.requestSubject).catch(error => { throw readAuthorityError(error); });
+  if (!grant) throw denied();
+  return grant;
+}
+
+type ListGrant = Awaited<ReturnType<typeof listGrant>>;
+
+function mayRead(deps: DisplayLabelAuthorityDeps, grant: ListGrant, channel: string): boolean {
+  try { if (!grant.canRead(channel)) return false; }
+  catch (error) { throw readAuthorityError(error); }
+  assertLabelsOn(deps);
+  return true;
+}
+
+function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[],
+  pluginChannelsEnabled = false) {
   try {
     deps.refuse();
-    const current = findActorUnified(deps.dir, caller.owner, caller.actor);
-    if (current?.lifecycleUid !== caller.uid || !current.scope.includes(TAGS_CAPABILITY) ||
-      !isIndependentDelegationRoot(current) || !captureGrantOccurrence(deps.dir, caller) ||
-      !channels.every(name => channelInAllow(current.allowSubscribe, name, pluginChannelsEnabled))) throw denied();
+    const current = currentDisplayLabelGrant(deps.space, deps.dir, caller, pluginChannelsEnabled);
+    if (!current || !channels.every(current.canRead)) throw denied();
   } catch (error) {
-    if (error instanceof EpEnvelopeError && error.code === "permission-denied") throw denied();
-    throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
+    throw readAuthorityError(error);
   }
 }
 
@@ -101,9 +103,10 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
     let restore;
     let inspection: ReturnType<Store["inspect"]> | undefined;
     const inspect = () => inspection ??= store.inspect();
-    // The first authority lookup also proves the global caller and tags before any discovery.
-    for (const name of names) {
-      if (await mayRead(deps, ctx, caller, name)) readable.push(name);
+    const firstGrant = await listGrant(deps, ctx, caller);
+    for (const [index, name] of names.entries()) {
+      const grant = index === 0 || firstGrant.principalKind === "agent" ? firstGrant : await listGrant(deps, ctx, caller);
+      if (mayRead(deps, grant, name)) readable.push(name);
       else if (!many) throw denied();
     }
     const { beforeReply, replyFits } = ctx;
@@ -125,13 +128,20 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
     beforeReply(async () => {
       const releaseNames = many ? rows.map(row => row.channel) : [channel];
       if (many && failed) releaseNames.push(failed.channel);
-      const seen: { pluginChannelsEnabled?: boolean } = {};
-      const checked = await Promise.all((releaseNames.length ? releaseNames : [names[0]!]).map(name => mayRead(deps, ctx, caller, name, seen)));
+      const checkNames = releaseNames.length ? releaseNames : names.slice(0, 1);
+      // Keep the person's per-name live checks; a started agent uses one chain snapshot for the round.
+      const agentGrant = firstGrant.principalKind === "agent" ? await listGrant(deps, ctx, caller) : undefined;
+      let pluginChannelsEnabled = agentGrant?.pluginChannelsEnabled;
+      const checked = await Promise.all(checkNames.map(async name => {
+        const grant = agentGrant ?? await listGrant(deps, ctx, caller);
+        if (!mayRead(deps, grant, name)) return false;
+        pluginChannelsEnabled = grant.pluginChannelsEnabled;
+        return true;
+      }));
       if (releaseNames.length && checked.includes(false)) throw denied();
       return () => {
-        // An earlier native check can finish while a later check is still pending. Prove the
-        // whole live ledger again in the publish turn, including for a size or read refusal.
-        assertReadAtRelease(deps, caller, releaseNames, seen.pluginChannelsEnabled);
+        // Prove the whole live ledger again in the publish turn, including for a size or read refusal.
+        assertReadAtRelease(deps, caller, releaseNames, pluginChannelsEnabled);
         if (storeFailure) throw storeFailure;
         if (failed) throw failed.error;
         if (!data) throw labelChannelNotFound();

@@ -445,7 +445,7 @@ export interface AuthProvider extends Extension {
     idpUrl: string;
     method: "POST" | "DELETE";
     signal?: AbortSignal;
-    body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection; suggested?: ConversationSuggested };
+    body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection; suggested?: ConversationSuggested; selectionVersions?: readonly [1, 2] };
   }): Promise<{ status: number; body: unknown }>;
   /**
    * CLIENT side of a REMOTE mesh's one-time enrollment redeem: GET the secret-bearing enrollment
@@ -512,7 +512,12 @@ export interface AuthProvider extends Extension {
      *  logical instance id; a foreground spawn passes `foreground`. A remote-manager row is written
      *  only by the auth service's enrollment, never through this method. */
     custody: Exclude<ManagedGrantCustody, { kind: "remote-manager" }>;
-  }): Promise<{ actorToken: string; sentinelCreds: string }>;
+  }): Promise<{
+    actorToken: string;
+    sentinelCreds: string;
+    /** Requested event channels from other owners that grant activity without tool details. */
+    activityOnlySubscribe?: string[];
+  }>;
   /** Revoke an agent grant. False when there was nothing to revoke. New exchanges and new
    *  connects die immediately (both boundaries read the ledger fresh); an already-live
    *  connection dies at its bearer-bound JWT expiry (live eviction is a separate lever).
@@ -622,11 +627,13 @@ export interface ManagerInstanceListing {
  *  Empty stderr means the child never reached its handler, and Node's `Command failed` message
  *  would repeat the whole argv, with its exchange URL, principal and file paths, while hiding
  *  whether the child timed out, was killed or exited. A `retry-after <seconds>` line on stdout rides
- *  the error as `retryAfterSeconds`. */
+ *  the error as `retryAfterSeconds`; an `exchange-unanswered` line on exit 1 marks that no
+ *  HTTP response was observed. */
 export function bearerCommandFailure(err: ExecFileException, stderr: string, timeoutMs: number, stdout = ""): Error {
   const said = stderr.trim();
   const retryAfter = /^retry-after (\d+)$/.exec(stdout.trim());
-  if (said) return Object.assign(new Error(said), retryAfter ? { retryAfterSeconds: Number(retryAfter[1]) } : {});
+  if (said) return Object.assign(new Error(said), retryAfter ? { retryAfterSeconds: Number(retryAfter[1]) }
+    : err.code === 1 && stdout.trim() === "exchange-unanswered" ? { exchangeUnanswered: true } : {});
   // execFile marks an exit error `killed` only when its own timeout killed the child.
   if (err.killed) return new Error(`the bearer command timed out after ${timeoutMs}ms`);
   if (err.signal) return new Error(`the bearer command was killed by ${err.signal}`);

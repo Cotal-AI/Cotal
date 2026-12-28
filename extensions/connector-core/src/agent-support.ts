@@ -9,6 +9,13 @@ import type { CommandDispatcher } from "./agent-commands.js";
 import type { AgentNaming } from "./agent-naming.js";
 import type { PromptAnswerers } from "./prompt-desk.js";
 
+/** A settled once turn or a local shutdown cannot be woken by a Manager hint. */
+export function wakesAfterManagerRecovery(agent: { config: AgentConfig; stopping: boolean; quiesced: boolean }, settledTurns: Iterable<{ once?: true }>): boolean {
+  if (!agent.config.managerInstanceId || agent.stopping || agent.quiesced) return false;
+  for (const turn of settledTurns) if (turn.once) return false;
+  return true;
+}
+
 /** Grace for a mesh op issued while the link is still coming up. `start()` deliberately returns
  *  immediately so the connector's MCP surface boots while the broker is absent — which means a
  *  host that auto-submits a prompt (`cotal spawn --prompt`) can call a mesh tool a second or two

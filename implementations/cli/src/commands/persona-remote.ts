@@ -3,7 +3,7 @@ import { existsSync, readSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import {
   BASELINE_LIFECYCLE_ENDPOINT, EpEnvelopeError, agentFilePath, assertValidChannel, assertValidName, assertValidRole,
-  invokeCommand, isConcreteChannel, isPublishPermissionDenied, parseLeadingPromptFrontmatter, resolveService,
+  invokeCommand, isConcreteChannel, isPublishPermissionDenied, parseLeadingPromptFrontmatter, parsePersonaTags, rejectionText, resolveService,
   type EpAttributedReply, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
@@ -65,7 +65,7 @@ export function validateRemotePersonaArguments(args: ParsedArgs): void {
   }
 }
 
-function definitionInput(values: PersonaValues, name: string): string {
+function definitionInput(values: PersonaValues, name: string): { persona: string; tags?: string[] } {
   let bytes: Buffer;
   if (values.prompt !== undefined) bytes = Buffer.from(values.prompt, "utf8");
   else if (values.file === "-" || values.from === "-") {
@@ -96,18 +96,21 @@ function definitionInput(values: PersonaValues, name: string): string {
     if (parsed.def) {
       const frontmatter = source.match(/^---\n([\s\S]*?)\n---\n?/)!;
       const fields = parseYaml(frontmatter[1]!) as Record<string, unknown>;
-      const allowed = new Set(["name", "role", "model", "agent", "subscribe", "allowSubscribe", "allowPublish", "stacks", "skills", "operatingModel"]);
+      const allowed = new Set(["name", "role", "model", "agent", "subscribe", "allowSubscribe", "allowPublish", "stacks", "skills", "operatingModel", "tags"]);
       const unsupported = Object.keys(fields ?? {}).filter((field) => !allowed.has(field));
       if (unsupported.length) {
-        const known = ["kind", "tags", "description", "quiet", "muted", "variant", "launchOptions", "capabilities", "channelAccess", "owner", "meta"].filter((field) => unsupported.includes(field));
+        const known = ["kind", "description", "quiet", "muted", "variant", "launchOptions", "capabilities", "channelAccess", "fileAccess", "owner", "meta"].filter((field) => unsupported.includes(field));
         throw new CommandFailure("refused", "UNSUPPORTED", `the remote persona wire has no slot for ${known.length ? known.join(", ") : "additional frontmatter fields"}; no supplied metadata or authority was dropped`);
       }
     }
+    let tags: string[] | undefined;
+    try { tags = parsePersonaTags(parsed.def?.tags); }
+    catch (error) { throw new CommandFailure("refused", "SCHEMA_INVALID", rejectionText(error)); }
+    return { persona: source, ...(tags !== undefined ? { tags } : {}) };
   } catch (error) {
     if (isCommandFailure(error)) throw error;
     throw new CommandFailure("refused", "SCHEMA_INVALID", "the persona is empty, invalid UTF-8 or has malformed leading frontmatter; its contents were not printed");
   }
-  return source;
 }
 
 /** The failure a persona reply carries. `notFoundRemedy` is the refusal's remedy when the manager
@@ -153,7 +156,7 @@ export async function remotePersona(args: ParsedArgs): Promise<void> {
       const sameRoot = connection.root !== undefined && sender.connection.root !== undefined && canonicalRoot(sender.connection.root) === canonicalRoot(connection.root);
       if (sender.space !== connection.space || sender.connection.server !== connection.server || !sameRoot || sender.connection.mode !== connection.mode || connection.account !== undefined && sender.connection.auth?.account.pub !== connection.account) throw new CommandFailure("refused", "CONFLICT", "the announcement's resolved space, root or account differs from the selected manager target; no persona was saved", { target });
     }
-    const body = mode === "create" ? { name, persona: input, model: values.model, role: values.role, agent: values.harness, subscribe: parseCommaList(values.subscribe), allowSubscribe: parseCommaList(values["allow-subscribe"]), allowPublish: parseCommaList(values["allow-publish"]) } : mode === "show" ? { name } : undefined;
+    const body = input ? { name, ...input, model: values.model, role: values.role, agent: values.harness, subscribe: parseCommaList(values.subscribe), allowSubscribe: parseCommaList(values["allow-subscribe"]), allowPublish: parseCommaList(values["allow-publish"]) } : mode === "show" ? { name } : undefined;
     if (!service.commands.has(command)) throw new CommandFailure("refused", "UNSUPPORTED", "the selected manager does not declare this native persona operation; no legacy or local path was substituted", { target });
     submitted = mode === "create";
     const response = await invokeCommand(connection.nc, connection.space, service, command, body, { deadlineMs: 10_000, id: requestId });
@@ -166,7 +169,10 @@ export async function remotePersona(args: ParsedArgs): Promise<void> {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("persona reply shape");
     if (mode === "create" && (raw.name !== name || typeof raw.path !== "string")) throw new Error("persona write reply identity");
     if (mode === "show" && raw.name !== name) throw new Error("persona read reply identity");
-    const data = mode === "create" ? { name: raw.name, path: raw.path } : mode === "show" ? Object.fromEntries(["name", "role", "model", "description", "owner", "persona"].filter((key) => typeof raw[key] === "string").map((key) => [key, raw[key]])) : { personas: raw.personas };
+    const data = mode === "create" ? { name: raw.name, path: raw.path } : mode === "show" ? {
+      ...Object.fromEntries(["name", "role", "model", "description", "owner", "persona"].filter((key) => typeof raw[key] === "string").map((key) => [key, raw[key]])),
+      ...(Array.isArray(raw.tags) && raw.tags.length ? { tags: raw.tags } : {}),
+    } : { personas: raw.personas };
     if (mode === "list" && (!Array.isArray(raw.personas) || raw.personas.some((row) => !row || typeof row !== "object" || typeof row.name !== "string"))) throw new Error("persona list reply");
     const localFilesChanged = mode === "create" && localFile !== undefined && raw.path === localFile && existsSync(localFile);
     // Without a bearer the caller is minted for this call alone, so a later call is another caller.
@@ -203,6 +209,7 @@ function remotePersonaView(result: Record<string, unknown>): Report {
   const instructions = typeof data.persona === "string" ? data.persona.split(/\r?\n/) : [];
   const pin = String(result.requestedInstanceId);
   const name = typeof data.name === "string" && /^[A-Za-z0-9_-]+$/.test(data.name) ? data.name : null;
+  const authorTags = (tags: unknown) => Array.isArray(tags) && tags.length ? tags.join(", ") : "";
   const next = name ? [
     ...(!result.saved || !result.perCallCaller ? [{ command: `cotal p show ${name} --on ${pin}`, description: "Read this manager's authorized definition" }]
       : result.localFilesChanged ? [{ command: `cotal p show ${name}`, description: "Read the definition in this root's catalog" }] : []),
@@ -213,7 +220,10 @@ function remotePersonaView(result: Record<string, unknown>): Report {
   return { sections: [
     { title: result.saved ? "Persona saved on manager" : "Manager persona catalog", blocks: [
       { kind: "fields", rows: [["Space", String(result.space)], ["Requested manager", pin], ["Answering manager", responder.instanceId], ["Epoch", String(responder.epoch)], ["Original request", String(result.requestId)], ["Local files", result.localFilesChanged ? `${String(data.path)}, written by the manager in this root's catalog` : "unchanged"], ["Agent launch", "not requested"]] },
-      ...(result.operation === "list" ? [{ kind: "table" as const, columns: [{ key: "name", label: "Persona" }, { key: "role", label: "Disclosed role" }, { key: "model", label: "Disclosed model" }, { key: "details", label: "Visibility" }], rows: rows.slice(0, 100).map((row) => ({ name: String(row.name), role: typeof row.role === "string" ? row.role : "not disclosed", model: typeof row.model === "string" ? row.model : "not disclosed", details: row.owner === undefined ? "name may be all this caller can read" : "caller-visible metadata" })) }, ...(rows.length > 100 ? [{ kind: "lines" as const, lines: [`${rows.length - 100} persona rows are not shown; JSON retains the full authorized catalog.`] }] : [])] : [{ kind: "fields" as const, rows: Object.entries(data).filter(([key, value]) => key !== "persona" && typeof value === "string").map(([key, value]) => [key, String(value)] as [string, string]) }]),
+      ...(result.operation === "list" ? [{ kind: "table" as const, columns: [{ key: "name", label: "Persona" }, { key: "role", label: "Disclosed role" }, { key: "model", label: "Disclosed model" }, { key: "tags", label: "Author's tags" }, { key: "details", label: "Visibility" }], rows: rows.slice(0, 100).map((row) => ({ name: String(row.name), role: typeof row.role === "string" ? row.role : "not disclosed", model: typeof row.model === "string" ? row.model : "not disclosed", tags: authorTags(row.tags), details: row.owner === undefined ? "name may be all this caller can read" : "caller-visible metadata" })) }, ...(rows.length > 100 ? [{ kind: "lines" as const, lines: [`${rows.length - 100} persona rows are not shown; JSON retains the full authorized catalog.`] }] : [])] : [{ kind: "fields" as const, rows: [
+        ...Object.entries(data).filter(([key, value]) => key !== "persona" && typeof value === "string").map(([key, value]) => [key, String(value)] as [string, string]),
+        ...(Array.isArray(data.tags) && data.tags.length ? [["Author's tags", authorTags(data.tags)] as [string, string]] : []),
+      ] }]),
       { kind: "lines", lines: [{ text: "The native manager enforces caller ownership. Listing a name confers no read, write or launch authority. No local catalog, wider manager or legacy control route was substituted.", tone: "hint" }, ...(result.saved && result.perCallCaller ? [{ text: "Each call here has its own caller, so the manager records no owner for this definition and does not show it over --on; the file is operator-owned, as a local persona create writes it.", tone: "hint" as const }] : [])] },
     ] },
     ...(instructions.length ? [{ title: "Authorized instructions", blocks: [{ kind: "lines" as const, lines: instructions.slice(0, 60) }, ...(instructions.length > 60 ? [{ kind: "lines" as const, lines: [`${instructions.length - 60} body lines are not shown; JSON retains the authorized result.`] }] : [])] }] : []),

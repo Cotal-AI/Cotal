@@ -17,7 +17,7 @@ import { claimAuthInstanceIdentity } from "./store.js";
 
 type Wiring = Omit<DisplayLabelAuthorityDeps, "records"> & Pick<AuthorityClientOpts, "server" | "dataAccount" | "log" | "onConnection">;
 
-function grants(space: string, connId: string) {
+export function displayLabelStoreGrants(space: string, connId: string) {
   const bucket = displayLabelBucket(space), stream = displayLabelStream(space);
   return { publish: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.${stream}`, `$JS.API.STREAM.INFO.${stream}`,
     `$JS.API.STREAM.MSG.GET.${stream}`, `$KV.${bucket}.${DISPLAY_LABEL_KEY_PREFIX}>`,
@@ -34,7 +34,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
     let disposition: "executed" | "not-executed" | "unknown" = "not-executed";
     const authority: DisplayLabelAuthority = async (request, use) => {
       disposition = request.outcome ?? "not-executed";
-      const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel: request.channel }, true)
+      const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel: request.channel })
         .catch(error => { throw namedAuthorityError(error, disposition); });
       if (request.phase !== "release" && access.tags && access.read !== null) assertLabelsOn(deps);
       return use(access);
@@ -76,7 +76,7 @@ function labelRefusal(reason: string, outcome: "executed" | "not-executed" | "un
 }
 
 export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsConnection) => void) {
-  const client = await openAuthorityClient({ ...wiring, label: `cotal:display-labels:${wiring.space}`, grants: (id) => grants(wiring.space, id) });
+  const client = await openAuthorityClient({ ...wiring, label: `cotal:display-labels:${wiring.space}`, grants: (id) => displayLabelStoreGrants(wiring.space, id) });
   try {
     const records = await jetstreamManager(client.nc);
     const labels = await openDisplayLabels(client.nc, wiring.space);

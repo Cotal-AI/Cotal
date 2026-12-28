@@ -175,7 +175,7 @@ export const seatFrameFiles = {
     'identity.js', 'inbox-reader.js', 'index.js', 'issued-accepted.js', 'issued-authority.js', 'issued-store-recreate.js', 'issuer-session.js',
     'jetstream-missing.js', 'kv-read-view.js', 'kv-scan.js', 'launch-artifacts.js', 'launch-choice.js', 'launch-material.js',
     'launch.js', 'lease.js', 'lifecycle-saga.js', 'lifecycle-state.js', 'link.js', 'liveness.js', 'local-consumer-custody.js',
-    'loopback.js', 'managed-handoff.js', 'manager-caller.js', 'manager-contract.js', 'members.js', 'membership-feed.js',
+    'loopback.js', 'managed-handoff.js', 'manager-caller.js', 'manager-contract.js', 'manager-skill-commands.js', 'members.js', 'membership-feed.js',
     'native-connection.js', 'native-uid-custody.js', 'nkey-signer.js', 'one-line.js', 'parts.js', 'peer-label.js',
     'permission-denied.js', 'persona-endpoints.js', 'plugin-channel-projection.js', 'plugin-channel-route.js',
     'plugin-channel-space-state.js', 'presence-ages.js', 'presence-heartbeat.js', 'presence-text.js', 'private-tool-results.js',

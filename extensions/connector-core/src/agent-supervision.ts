@@ -8,6 +8,10 @@ import {
   assertLifecycleToken,
   isPublishPermissionDenied,
   EP_UNANSWERED,
+  ARTIFACTS_CAPABILITY,
+  ARTIFACTS_READ_CAPABILITY,
+  mayFetchArtifacts,
+  refusesFilePermission,
   type EpAttributedReply,
   type RegistryEndpointsInput,
   type RegistryEndpointsOutput,
@@ -18,7 +22,7 @@ import {
   type PersonaEndpoint,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
-import type { LogicPort } from "./agent-port.js";
+import type { LogicPort, ManagerReply } from "./agent-port.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
 import { channelAccessNotice, outsideChannelAccess, PostRefused } from "./channel-access.js";
 
@@ -58,7 +62,7 @@ export class AgentSupervision {
 
   // ---- supervision ---------------------------------------------------------
 
-  private readonly pendingSpawns = new Map<string, Promise<ControlReply & { instanceId?: string }>>();
+  private readonly pendingSpawns = new Map<string, Promise<ManagerReply>>();
 
   /** Ask the manager to spawn a new teammate into this space (its `spawn` action).
    *  The request uses {@link SPAWN_TIMEOUT_MS} as its floor; after acceptance, core follows through
@@ -78,10 +82,11 @@ export class AgentSupervision {
    *  widens). The request also carries this agent's own read/post ACL as `callerAcl`; the manager
    *  consults it only for a persona that names no channel field, so such a helper is scoped to its
    *  spawner. The joined set is never copied: without `join`, a channel-less persona starts on none.
+   *  An agent with a file permission also sends its capabilities, for a persona that names none.
    *
    *  `opts.persona` defines the helper inline, with `name` as its name: the manager validates and
    *  bounds it as it does a catalog file. Its `model` is audited like the `opts.model` override. */
-  async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ControlReply & { instanceId?: string }> {
+  async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ManagerReply> {
     const access = await this.deps.settledChannelAccess();
     const raw = opts?.model;
     if (raw !== undefined && !raw.trim())
@@ -133,7 +138,7 @@ export class AgentSupervision {
         } else return pending;
       } else return pending;
     }
-    const invoking = this.managerInvoke("spawn", args, { deadlineMs: SPAWN_TIMEOUT_MS, follow: true, ...(instance !== undefined ? { instanceId: instance } : {}) });
+    const invoking = this.invokeSpawn(args, { deadlineMs: SPAWN_TIMEOUT_MS, follow: true, ...(instance !== undefined ? { instanceId: instance } : {}) });
     this.pendingSpawns.set(key, invoking);
     const reply = await invoking;
     if (reply.ok || reply.code !== "uncertain" && reply.outcome !== "unknown") {
@@ -188,6 +193,27 @@ export class AgentSupervision {
       ...reply,
       data: { ...(reply.data as Record<string, unknown> | undefined), model: recorded.model },
     };
+  }
+
+  /** Send the spawn, with this agent's own capabilities when it has a file permission. They date from its launch.
+   *  A host refuses a helper more than its spawner holds now, before anything starts. When that refusal names the
+   *  file permission, the same spawn goes again with only opening files, and then without a report. A manager of an earlier release
+   *  does not take the report, which is refused here with nothing sent. No other refusal is asked again. A helper
+   *  that started, or may still be starting, with less than this agent's permission carries a notice that says so. */
+  private async invokeSpawn(args: Record<string, unknown>, opts: Parameters<MeshAgent["managerInvoke"]>[2]): ReturnType<MeshAgent["managerInvoke"]> {
+    const own = this.config.capabilities;
+    const reports = !mayFetchArtifacts(own) ? [] : own!.includes(ARTIFACTS_CAPABILITY) ? [own, [ARTIFACTS_READ_CAPABILITY]] : [own];
+    let why: string | undefined;
+    const noticed = (reply: ManagerReply, lost: string, left: string): ManagerReply =>
+      why === undefined || !(reply.ok || reply.code === "uncertain" || reply.outcome === "unknown") ? reply : { ...reply, fileNotice: `${lost} was not handed on: ${why}. ${left}` };
+    for (const callerCapabilities of reports) {
+      const reply = await this.managerInvoke("spawn", { ...args, callerCapabilities }, opts);
+      if (reply.unsentArg === "callerCapabilities") { why = "this manager runs an older Cotal that does not hand it on"; break; }
+      if (reply.ok || reply.code !== "permission-denied" || reply.outcome !== "not-executed" || !refusesFilePermission(reply.error))
+        return noticed(reply, "Your permission to send files", "Unless its persona lists capabilities, it can only open files.");
+      why = `the mesh refused it (${reply.error})`;
+    }
+    return noticed(await this.managerInvoke("spawn", args, opts), "Your file permission", "It can send or open files only if its persona lists that.");
   }
 
   /** The manager's recorded model pin for a managed seat (`inspect.model`). Absence is a real
@@ -352,6 +378,7 @@ export class AgentSupervision {
     allowPublish?: string[];
     capabilities?: string[];
     endpoints?: PersonaEndpoint[];
+    tags?: string[];
     announce?: string;
   }): Promise<ControlReply & { definitionOutcome?: "unknown"; announceError?: string; announceOutcome?: "denied" | "unknown" }> {
     await this.requireConnected();
@@ -395,6 +422,7 @@ export class AgentSupervision {
       allowPublish: def.allowPublish,
       capabilities: def.capabilities,
       endpoints: def.endpoints,
+      ...(def.tags !== undefined ? { tags: def.tags } : {}),
     };
     const reply = await this.managerInvoke("define-persona", args, pin);
     // A command deadline observes no reply, not a refused write. A paused manager can still

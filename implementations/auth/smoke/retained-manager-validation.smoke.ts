@@ -1,5 +1,6 @@
 /** Closed remote retained-agent validation policy cells (broker-free). */
 import assert from "node:assert/strict";
+import { generateKeyPair, SignJWT } from "jose";
 import { AGENT_LIFECYCLE_HELD, createSpaceAuth, EpEnvelopeError, mintLifecycleUid, newIdentity, parseOptionalRootExpiresAt, parseRemoteManagedAgentEnrollmentResult, parseRemoteRetainedAgentValidationResult, remoteManagerActors, resolveAuthProvider, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import { recordMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -7,12 +8,13 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cotalAuthProvider, ensurePinnedIdp, grantActor, grantManagedActor, loadCalloutAuth, newActorToken, saveAuthServiceInfo, saveIdpSession } from "../src/index.js";
+import { cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, grantActor, grantManagedActor, loadCalloutAuth, newActorToken, saveAuthServiceInfo, saveIdpSession } from "../src/index.js";
 import { validateRetainedManagedAgent } from "../src/continuity.js";
 import { dispatchManagerAuthorityRequest } from "../src/service.js";
-import { handleLocalRetainedExpiry } from "../src/service-manager-routes.js";
+import { handleLocalRetainedExpiry, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx } from "../src/service-manager-routes.js";
+import { LOOPBACK_POLICY } from "../src/service-exchange-routes.js";
 import { send, sendRequestError } from "../src/service-http.js";
-import { authorizeRemoteRetainedAgentValidation, completeRemoteRetainedAgentValidation, LOCAL_RETAINED_EXPIRY_PATH, parseRemoteRetainedAgentValidationRequest, remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
+import { authorizeRemoteRetainedAgentValidation, completeRemoteRetainedAgentValidation, LOCAL_RETAINED_EXPIRY_PATH, LOCAL_RETAINED_STATUS_PATH, parseRemoteRetainedAgentValidationRequest, remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 
 let pass = 0;
 let fail = 0;
@@ -160,7 +162,8 @@ await cell("the host dispatcher keeps the v1 retained authority shape and return
     const actualRequest = { ...request, actorToken, sentinelCreds: callout.sentinelCreds };
     grantManagedActor(dir, { ...authority, tokenHash, custody: { kind: "remote-manager", instanceId } });
     const reads: unknown[] = [];
-    const expiresAt = 1_800_000_000_000;
+    let expiresAt = Date.now() + 86_400_000;
+    let expiryUnreadable = true;
     const dispatch = (incoming: RemoteRetainedAgentValidationRequest) => dispatchManagerAuthorityRequest({
       space, dir, secrets: store,
       managerServiceAuthority: async () => { throw new Error("wrong dispatcher arm"); },
@@ -172,7 +175,11 @@ await cell("the host dispatcher keeps the v1 retained authority shape and return
       authorizeManagerSkills: async () => { throw new Error("wrong dispatcher arm"); },
       admitManagerRun: async () => { throw new Error("wrong dispatcher arm"); },
       issueManagerRunAttempt: async () => { throw new Error("wrong dispatcher arm"); },
-      readRetainedRootExpiresAt: async (target) => { reads.push(target); return expiresAt; },
+      readRetainedRootExpiresAt: async (target) => {
+        reads.push(target);
+        if (expiryUnreadable) throw new Error("expiry unavailable");
+        return expiresAt;
+      },
       validateRetainedAgent: ({ owner: requestOwner, scope, request: candidate }) =>
         authorizeRemoteRetainedAgentValidation({
           owner: requestOwner, scope, request: candidate, space, proofSecret,
@@ -184,10 +191,11 @@ await cell("the host dispatcher keeps the v1 retained authority shape and return
       const result = await dispatch(incoming) as { authority: typeof authority };
       assert.deepEqual(result.authority, authority);
     }
-    assert.deepEqual(reads, []);
+    assert.deepEqual(reads, [target, target]);
+    expiryUnreadable = false;
     const withExpiry = await dispatch({ ...actualRequest, includeRootExpiresAt: true }) as { authority: typeof authority };
     assert.deepEqual(withExpiry.authority, { ...authority, rootExpiresAt: expiresAt });
-    assert.deepEqual(reads, [target]);
+    assert.deepEqual(reads, [target, target, target]);
     await assert.rejects(dispatch({ ...actualRequest, includeRootExpiresAt: true, actorToken: "different" }), /wrong secret/);
     const otherInstance = mintLifecycleUid();
     const mismatched = {
@@ -195,7 +203,7 @@ await cell("the host dispatcher keeps the v1 retained authority shape and return
       registrationProof: remoteManagerCurrentRegistrationProof(proofSecret, owner, { ...request, instanceId: otherInstance }, current),
     };
     await assert.rejects(dispatch(mismatched), /does not hold this retained agent/);
-    assert.deepEqual(reads, [target]);
+    assert.deepEqual(reads, [target, target, target]);
     const local = { store, dir, space, owner, actor: target.actor, actorToken, sentinelCreds: callout.sentinelCreds };
     assert.equal((await validateRetainedManagedAgent(local)).rootExpiresAt, undefined);
     assert.equal((await validateRetainedManagedAgent({ ...local, rootExpiresAt: 1_700_000_000_000 })).rootExpiresAt, 1_700_000_000_000);
@@ -227,24 +235,94 @@ await cell("the host dispatcher keeps the v1 retained authority shape and return
     const encoded = JSON.stringify(withExpiry);
     assert.equal(encoded.includes(actorToken), false);
     assert.equal(encoded.includes(callout.sentinelCreds), false);
+    expiresAt = Date.now() - 1;
+    await assert.rejects(dispatch(actualRequest), { code: "expired", outcome: "not-executed", message: "the retained agent grant expired" });
+    await assert.rejects(dispatch({ ...actualRequest, includeRootExpiresAt: true }), /retained agent grant expired/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
+await cell("retained validation reports unavailable without charging the refusal budget", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cotal-retained-http-"));
+  const dir = userAuthStateDir(root, space);
+  const store = workspaceSecretStore(root);
+  const issuer = "http://127.0.0.1:49154";
+  const ownerSecret = "fixture-only-owner-derivation-key";
+  const subject = "fixture-owner";
+  const keys = await generateKeyPair("EdDSA");
+  const verifiedOwner = deriveOwnerForIdpSubject(ownerSecret, issuer, subject);
+  const retained = { ...target, owner: verifiedOwner };
+  const unused = () => { throw new Error("wrong dispatcher arm"); };
+  let code: "unavailable" | "permission-denied" = "unavailable";
+  const ctx: ManagerServiceAuthorityCtx = {
+    space, dir, secrets: store, cap: "fixture-cap", badCaps: [], failures: [Date.now()], ownerSecret,
+    bridgeIdp: { issuer, audience: issuer, key: async () => keys.publicKey },
+    managerServiceAuthority: unused, maintainRemoteManager: unused, enrollManagedAgent: unused,
+    prepareManagedAgentRetirement: unused, scanManagerGoalIndex: unused, authorizeManagerAdmin: unused,
+    authorizeManagerSkills: unused, admitManagerRun: unused, issueManagerRunAttempt: unused,
+    validateRetainedAgent: ({ owner, scope, request: candidate }) => authorizeRemoteRetainedAgentValidation({
+      space, owner, scope, request: candidate, proofSecret, observeManagerGate: async () => ({ ...gate, principal: `${verifiedOwner}.${remoteManagerActors(instanceId).serve}` }),
+    }),
+    readRetainedRootExpiresAt: async (resolved) => {
+      assert.deepEqual(resolved, retained);
+      throw new EpEnvelopeError(code, code === "unavailable" ? "the authority plane is fenced" : "the retained root is revoked");
+    },
+  };
+  const http = createServer((req, res) => void handleManagerServiceAuthority(req, res, ctx, LOOPBACK_POLICY));
+  try {
+    ensurePinnedIdp(dir, `${issuer}/api/auth`);
+    const auth = await createSpaceAuth(space);
+    await cotalAuthProvider.prepareServer({ store, dir, space, operatorSeed: auth.operator.seed,
+      account: { pub: auth.account.pub, signingSeed: auth.account.signingSeed } });
+    grantActor(dir, { owner: verifiedOwner, actor: "cli", scope: ["spawn", "supervise", "role:worker"], allowSubscribe: [">"], allowPublish: [">"] });
+    const callout = await loadCalloutAuth(store, space);
+    assert.ok(callout);
+    const { actorToken, tokenHash } = newActorToken();
+    grantManagedActor(dir, { ...authority, ...retained, parent: `${verifiedOwner}.cli`, tokenHash, custody: { kind: "remote-manager", instanceId } });
+    const actualRequest = { ...request, target: retained, actorToken, sentinelCreds: callout.sentinelCreds,
+      registrationProof: remoteManagerCurrentRegistrationProof(proofSecret, verifiedOwner, request, current) };
+    const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA" }).setSubject(subject)
+      .setIssuer(issuer).setAudience(issuer).setIssuedAt().setExpirationTime("5m").sign(keys.privateKey);
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/manager-service-authority`;
+    const post = (includeRootExpiresAt?: true) => fetch(url, { method: "POST", headers: { authorization: `Bearer ${ctx.cap}`, "content-type": "application/json" },
+      body: JSON.stringify({ idpToken, request: { ...actualRequest, includeRootExpiresAt } }) });
+    const before = [...ctx.failures];
+    const unavailable = await post();
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(await unavailable.json(), { error: "the authority plane is fenced", code: "unavailable", outcome: "not-executed" });
+    assert.deepEqual(ctx.failures, before);
+    const unreadable = await post(true);
+    assert.equal(unreadable.status, 503);
+    assert.deepEqual(await unreadable.json(), { error: "the retained agent's credential expiry could not be read", code: "unavailable", outcome: "not-executed" });
+    assert.deepEqual(ctx.failures, before);
+    code = "permission-denied";
+    for (const [index, includeRootExpiresAt] of ([undefined, true] as const).entries()) {
+      const revoked = await post(includeRootExpiresAt);
+      assert.equal(revoked.status, 403);
+      assert.deepEqual(await revoked.json(), { error: "the retained root is revoked" });
+      assert.equal(ctx.failures.length, before.length + index + 1);
+    }
+  } finally {
+    if (http.listening) await new Promise<void>((resolve) => http.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 await cell("local retained expiry requires custody of the lifecycle before and after the read", async () => {
   const root = mkdtempSync(join(tmpdir(), "cotal-local-expiry-"));
   const dir = userAuthStateDir(root, space);
   const store = workspaceSecretStore(root);
   const cap = "local-expiry-fixture";
-  const expiresAt = 1_800_000_000_000;
+  let expiresAt = Date.now() + 86_400_000;
   let reads = 0;
   let afterRead: (() => void) | undefined;
-  const ctx = { space, dir, secrets: store, cap, badCaps: [], readRetainedRootExpiresAt: async (resolved: typeof target) => {
+  let ctx: Parameters<typeof handleLocalRetainedExpiry>[2] = { space, dir, secrets: store, cap, badCaps: [], readRetainedRootExpiresAt: async (resolved: typeof target) => {
     assert.deepEqual(resolved, target);
     reads++;
     afterRead?.();
     return expiresAt;
-  } } satisfies Parameters<typeof handleLocalRetainedExpiry>[2];
+  } };
   const server = createServer((req, res) => void handleLocalRetainedExpiry(req, res, ctx).catch((e) => sendRequestError(res, e)));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
@@ -284,6 +362,46 @@ await cell("local retained expiry requires custody of the lifecycle before and a
     afterRead = () => writeFileSync(path, JSON.stringify({ ...original, custody: undefined }));
     await assert.rejects(read, refused);
     assert.equal(reads, 2);
+    afterRead = undefined;
+    const ordinary = () => cotalAuthProvider.validateRetainedAgent({ ...proof, store, dir, lifecycleUid: target.lifecycleUid, managerInstanceId: instanceId });
+    assert.equal((await ordinary()).rootExpiresAt, undefined, "ordinary validation succeeds without custody and does not disclose expiry");
+    const post = (route: string) => fetch(new URL(route, url), { method: "POST",
+      headers: { authorization: `Bearer ${cap}`, "content-type": "application/json" }, body: JSON.stringify({ ...proof, instanceId }) });
+    const reply = async (route: string) => {
+      const response = await post(route);
+      return { status: response.status, body: await response.json() };
+    };
+    afterRead = () => { throw new EpEnvelopeError("permission-denied", "the retained root is revoked"); };
+    assert.deepEqual(await reply(LOCAL_RETAINED_STATUS_PATH), { status: 403, body: {
+      error: "the retained root is revoked", code: "permission-denied", outcome: "not-executed",
+    } });
+    await assert.rejects(ordinary, { code: "permission-denied", outcome: "not-executed", message: "the retained root is revoked" });
+    writeFileSync(path, JSON.stringify(original));
+    assert.deepEqual(await reply(LOCAL_RETAINED_EXPIRY_PATH), { status: 403, body: {
+      error: "the retained root is revoked", code: "permission-denied", outcome: "not-executed",
+    } });
+    writeFileSync(path, JSON.stringify({ ...original, custody: undefined }));
+    const reader = ctx.readRetainedRootExpiresAt;
+    ctx = { ...ctx, readRetainedRootExpiresAt: () => { throw new EpEnvelopeError("unavailable", "the authority plane is fenced"); } };
+    assert.deepEqual(await reply(LOCAL_RETAINED_STATUS_PATH), { status: 503, body: {
+      error: "the authority plane is fenced", code: "unavailable", outcome: "not-executed",
+    } });
+    await assert.rejects(ordinary, /the authority plane is fenced/);
+    ctx = { ...ctx, readRetainedRootExpiresAt: reader };
+    afterRead = undefined;
+    expiresAt = Date.now() - 1;
+    await assert.rejects(ordinary, { code: "expired", outcome: "not-executed", message: "the retained agent grant expired" });
+    writeFileSync(path, JSON.stringify(original));
+    for (const route of [LOCAL_RETAINED_STATUS_PATH, LOCAL_RETAINED_EXPIRY_PATH])
+      assert.deepEqual(await reply(route), { status: 403, body: {
+        error: "the retained agent grant expired", code: "expired", outcome: "not-executed",
+      } });
+    ctx = { ...ctx, readRetainedRootExpiresAt: undefined };
+    assert.deepEqual(await reply(LOCAL_RETAINED_STATUS_PATH), { status: 200, body: { lifecycleUid: target.lifecycleUid } });
+    assert.equal((await reply(LOCAL_RETAINED_EXPIRY_PATH)).status, 501);
+    const badProof = await fetch(new URL(LOCAL_RETAINED_STATUS_PATH, url), { method: "POST",
+      headers: { authorization: `Bearer ${cap}`, "content-type": "application/json" }, body: JSON.stringify({ ...proof, instanceId, actorToken: "different" }) });
+    assert.equal(badProof.ok, false, "ordinary validation with no expiry reader still checks the retained proof");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(root, { recursive: true, force: true });
@@ -460,7 +578,7 @@ await cell("every shared provider method decodes manager-authority answers from 
   }
 });
 
-const expected = 25;
+const expected = 26;
 if (pass !== expected || fail !== 0) {
   console.error(`manager retained validation smoke failed: ${pass}/${expected} passed, ${fail} failed`);
   process.exit(1);

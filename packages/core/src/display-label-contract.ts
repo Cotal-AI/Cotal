@@ -10,6 +10,9 @@ const channel = {
 const bare = { type: "string", maxLength: 64, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" };
 const valued = { type: "string", maxLength: 129, pattern: "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$" };
 const tag = { anyOf: [bare, valued] };
+const displayLabelPatterns = tag.anyOf.map(({ pattern }) => new RegExp(pattern));
+const PERSONA_TAG_LIMIT = 32;
+export const PERSONA_TAGS_SCHEMA = { type: "array", maxItems: PERSONA_TAG_LIMIT, uniqueItems: true, items: tag } as const;
 const labelVersion = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 export const DISPLAY_LABEL_BATCH_LIMIT = 50;
 export const DISPLAY_LABEL_BATCH_LIMIT_DETAIL = "ai.cotal.tags.channel-label-batch-limit";
@@ -67,5 +70,15 @@ export type DisplayLabelCommand = typeof displayLabelRows[number]["name"];
 export const DISPLAY_LABEL_CONTRACTS = serviceContractTable(displayLabelRows).contracts;
 
 export function validDisplayLabel(label: unknown): label is string {
-  return typeof label === "string" && /^[a-z0-9][a-z0-9_-]{0,63}(?::[a-z0-9][a-z0-9_-]{0,63})?$/.test(label);
+  return typeof label === "string" && displayLabelPatterns.some(pattern => pattern.test(label));
+}
+
+/** Validate an explicit wire argument. Persona files keep their own, more permissive format. */
+export function parsePersonaTags(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (Array.isArray(value) && value.length <= PERSONA_TAG_LIMIT) {
+    const tags: unknown[] = [...value];
+    if (tags.every(validDisplayLabel) && new Set(tags).size === tags.length) return tags;
+  }
+  throw new Error(`tags: expected at most ${PERSONA_TAG_LIMIT} distinct tags, each a channel label such as code or area:billing`);
 }

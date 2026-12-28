@@ -99,7 +99,7 @@ const ANNOTATIONS = {
   cotal_tags: {
     effect: "reads or changes channel tags",
     availability: "requires the `tags` capability and a user-auth mesh that serves channel tags",
-    notes: "Started agents can edit tags when the auth service approves their current grants. For now, only a person's own signed-in session can list tags. If a change is unconfirmed, have an authorized reader check the tags before attempting another change.",
+    notes: "A Manager-started agent can list and edit tags when its chain of issued spawns ends at a signed-in session of the same owner and the agent and each link hold `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats and agents started by a workflow run cannot use it. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.",
   },
   cotal_channel_mode: {
     effect: "sets your own per-channel receive preference (quiet / muted / normal)",
@@ -147,14 +147,14 @@ const ANNOTATIONS = {
     effect: "writes a persona file via the manager (becomes spawnable); posts one message ONLY if you pass `announce`",
     availability: "capability-gated like cotal_spawn",
     notes:
-      "Writes content (`prompt`, `model`, role, agent and channel lists) and `capabilities`, which the manager checks against what you hold before it writes; ownership has no slot. A definition that would not load back is refused before anything is written, with `Couldn't define <name>: it would not load: <reason>`. " +
+      "Writes content (`prompt`, `model`, role, agent, channel lists and the author's tags) and `capabilities`, which the manager checks against what you hold before it writes; ownership has no slot. A definition that would not load back is refused before anything is written, with `Couldn't define <name>: it would not load: <reason>`. " +
       "Defining is silent by default. `announce` is the only way it emits, and then only to the channel you name.",
   },
   cotal_personas: {
     effect: "read-only",
     availability: "capability-gated like cotal_spawn",
     notes:
-      "Omit `name` to list spawnable names; pass `name` to show one card you own. Role, model, and description ride only on files you own; show of a name you do not own is not-found.",
+      "Omit `name` to list spawnable names; pass `name` to show one card you own. Role, model, description and the author's tags ride only on files you own; show of a name you do not own is not-found.",
   },
   cotal_endpoints: {
     effect: "none; asks the space's registry which endpoints and commands your recorded grants cover",
@@ -181,7 +181,7 @@ const ANNOTATIONS = {
   cotal_artifact_fetch: {
     effect: "saves a file in your workspace",
     availability:
-      "capability-gated: only for personas declaring `artifacts` or `artifacts-read` in `capabilities`, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts` or `artifacts-read`",
+      "capability-gated: only for an agent that holds `artifacts` or `artifacts-read`, from its persona's `capabilities` or, when the persona names none, from the agent or person that started it, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts` or `artifacts-read`",
     notes:
       "The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. For a chat it is the Cotal home, `~/.cotal`. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 2 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.",
   },

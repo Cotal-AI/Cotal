@@ -317,6 +317,7 @@ there it runs the enrollment consumer above without redeeming anything. See
 | `--resume <id>` | none | Fork an existing session id into the mesh; only connectors that declare resume support accept it (see [the matrix](connect-apps.mdx)). The manager records the source session id, and `ps --wide` shows it. On a managed launch with `--on <instance>`, a Claude session held on this host is carried to that instance first ([Resume a session](connect-claude.mdx#resume-a-session)); carrying one needs `--on` |
 | `--no-events` | event plane on where supported | Opt out of the session's structured event plane (`--events` only restates the default) |
 | `--no-event-payloads` | payload publication on where mapped | Withhold tool inputs and results while retaining the event plane; the persona equivalent is `eventPayloads: false` |
+| `--no-files` | the starter's [file permission](agent-files.mdx#files-by-default) by default | Start the agent without permission to send or open files, also where the persona lists one. Refused for a start in this terminal on a mesh that runs elsewhere, which decides that itself; add `--detach` there |
 | `--share-tools <sel>` | none | Share named operator MCP servers with the agent |
 | `--subscribe <a,b>` | persona's | Channel read-set override; `""` clears it. Each entry is validated with `USAGE_INVALID` before preview or launch, and must be within `--allow-subscribe` when both flags are given. A foreground launch and its preview also refuse `USAGE_INVALID` if the override conflicts with the persona's read policy |
 | `--allow-subscribe <a,b>` | = subscribe | Read-ACL override; `""` sets it to the read set. Each entry is validated with `USAGE_INVALID` before preview or launch |
@@ -893,10 +894,11 @@ If the manager instance ID is invalid, use the suggested roster lookup. It keeps
 space, broker and output format. If the broker address contains private details, use the original
 broker options yourself. Replace only the `--on` value and pipe any standard input again.
 
-The remote wire accepts name, body, model, role, application, initial read channels and read/post
-ACLs. `--harness`, `--subscribe`, `--allow-subscribe` and `--allow-publish` name those fields.
-Other frontmatter, including kind, tags, description, attention settings, variant, launch options,
-capabilities and owner, refuses as unsupported instead of being silently discarded. Remote edit
+The remote wire accepts name, body, model, role, application, tags, initial read channels and
+read/post ACLs. `--harness`, `--subscribe`, `--allow-subscribe` and `--allow-publish` name those
+fields; tags come from the file's frontmatter. Other frontmatter, including kind, description,
+attention settings, variant, launch options, capabilities and owner, refuses as unsupported instead
+of being silently discarded. Remote edit
 and removal are not native wire operations and refuse; no local file is changed instead.
 
 Creation is silent unless `--announce <concrete-channel>` is supplied. Announcement preparation

@@ -39,7 +39,6 @@ type Site = { readonly kind: Class; readonly uses: readonly string[]; readonly i
 const SITES: Readonly<Record<string, Site>> = {
   "implementations/auth/src/auth-admin.ts": { kind: "serve", uses: ["epServeGrantRows"] },
   "implementations/auth/src/authority-client.ts": { kind: "outside", uses: ["epCallerGrantRows"] },
-  "implementations/auth/src/display-label-authority.ts": { kind: "evidence", uses: ["epRequestGrantRows"] },
   "implementations/cli/src/lib/endpoint-scatter.ts": { kind: "evidence", uses: ["epRequestSubject"] },
   "implementations/delivery/src/endpoint-bind.ts": { kind: "serve", uses: ["epServeGrantRows"] },
   "implementations/manager/src/managed-static-lifecycle.ts": { kind: "evidence", uses: ["epPrincipalServeGrantRows", "epRequestGrantRows"] },
@@ -96,6 +95,7 @@ const SIGNING_SITES: Readonly<Record<string, string>> = {
   "implementations/auth/src/display-label-service.ts": "names no request row builder",
   "implementations/auth/src/drain-repair.ts": "names no request row builder",
   "implementations/auth/src/ledger-scanner.ts": "names no request row builder",
+  "implementations/auth/src/manager-transfer-store.ts": "native stream create and info only, no endpoint request row",
   "implementations/auth/src/records-scanner.ts": "names no request row builder",
   "implementations/auth/src/registry-host.ts": "names no request row builder",
   "implementations/auth/src/retirement-cleaner.ts": "names no request row builder",

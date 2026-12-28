@@ -24,6 +24,7 @@ import {
   type CleanupFailure,
   isDelegableCapability,
   type AuthProvider,
+  heldFileCapability,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -252,8 +253,8 @@ export async function provisionUserForeground(
   target: MeshTarget,
   name: string,
   label: string,
-  opts: { eventPayloads?: boolean; subscribe?: string[]; allowSubscribe?: string[]; allowPublish?: string[]; starterAccess?: boolean; role?: string; capabilities?: string[]; lifecycleUid: string; liveOnly?: boolean; requireEvents?: boolean; eventChannel?: (p: { owner: string; actor: string }) => string },
-): Promise<{ userAuth: NonNullable<LaunchOpts["userAuth"]>; cleanup: () => Promise<void>; allowSubscribe: string[]; allowPublish: string[]; events: boolean }> {
+  opts: { eventPayloads?: boolean; subscribe?: string[]; allowSubscribe?: string[]; allowPublish?: string[]; starterAccess?: boolean; starterFiles?: boolean; role?: string; capabilities?: string[]; lifecycleUid: string; liveOnly?: boolean; requireEvents?: boolean; eventChannel?: (p: { owner: string; actor: string }) => string },
+): Promise<{ userAuth: NonNullable<LaunchOpts["userAuth"]>; cleanup: () => Promise<void>; allowSubscribe: string[]; allowPublish: string[]; capabilities?: string[]; events: boolean }> {
   const { space, server } = target;
   const dir = userAuthStateDir(target.root, space);
   const store = workspaceSecretStore(target.root);
@@ -314,6 +315,7 @@ export async function provisionUserForeground(
     return failed;
   };
   try {
+    const capabilities = await foregroundUserCapabilities(provider, dir, owner, opts);
     // The GRANT first — it is the envelope-rule enforcement point (a delegation must sit within
     // the spawner's own grant), so a refused delegation exits here with zero broker footprint —
     // the same ordering as Manager.provisionUserAgent, for the same reason.
@@ -324,7 +326,7 @@ export async function provisionUserForeground(
       broker: { server, ...(target.tlsRequired ? { tlsRequired: true } : {}) },
       owner,
       actor: name,
-      scope: (opts.capabilities ?? []).filter(isDelegableCapability),
+      scope: (capabilities ?? []).filter(isDelegableCapability),
       allowSubscribe: read,
       allowPublish: publish,
       ...(opts.eventPayloads === false ? { eventPayloads: false as const } : {}),
@@ -370,10 +372,13 @@ export async function provisionUserForeground(
       "--health-file", healthPath,
     ];
     await runBearerPreflight(bearerCmd);
+    if (grant.activityOnlySubscribe?.length)
+      stderrLine("! ", `${name} reads the activity of ${grant.activityOnlySubscribe.join(", ")}, not the tool details: everyone who started it needs that exact channel in their own grant.`, c.yellow);
     return {
       userAuth: { owner, actor: name, sentinelCredsPath: sentinelPath, bearerCmd },
       allowSubscribe: read,
       allowPublish: publish,
+      capabilities,
       events,
       // The foreground departure's half of the runtime-grant invariant: the caller runs this when
       // the agent process exits, the same teardown the rollback below runs on a failed preflight.
@@ -392,6 +397,13 @@ export async function provisionUserForeground(
     const leftover = failed.length ? `; cleanup failed: ${describeCleanupFailures(failed)}` : "";
     return fail(`agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}`);
   }
+}
+
+/** What the agent of a person's foreground start holds: its own capabilities and, with `starterFiles`, the file permission
+ *  in that person's current grant. A person without the right, or whose grant cannot be read here, starts it without files. */
+async function foregroundUserCapabilities(provider: AuthProvider, dir: string, owner: string, opts: { starterFiles?: boolean; capabilities?: string[] }): Promise<string[] | undefined> {
+  const files = opts.starterFiles ? heldFileCapability((await provider.actorGrant({ dir, owner, actor: "cli" }).catch(() => undefined))?.scope ?? []) : undefined;
+  return files === undefined ? opts.capabilities : [...new Set([...(opts.capabilities ?? []), files])];
 }
 
 async function foregroundUserChannels(provider: AuthProvider, dir: string, owner: string, name: string, opts: {

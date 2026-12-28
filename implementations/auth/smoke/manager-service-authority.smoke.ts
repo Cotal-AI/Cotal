@@ -483,14 +483,19 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
       session: { ...operationRequests.session.session!, exp: Math.floor(Date.now() / 1000) + 60 } },
   };
   for (const [operation, candidate] of Object.entries(calls)) {
+    if (operation === "transferReader") continue; // Its successful issuance is exercised on a broker.
     await cell(`${operation} issues only the expected credentials to the registered holder`, async () => {
       assert.deepEqual(Object.keys((await call(candidate)).credentials), expectedRequiredByOperation[candidate.operation]);
     });
   }
 
   // Only the stored binding changes. The broker-free fixture disables signing for all refusal cells.
-  putGate(remoteManagerServePrincipal("u_bbbbbbbbbbbbbbbbbbbbbbbbbb", instanceId));
   canSign = false;
+  await cell("transfer reader checks the registration proof before preparing the store", async () => {
+    await assert.rejects(() => call({ ...calls.transferReader, registrationProof: `sha256:${"0".repeat(64)}` }), (error) =>
+      error instanceof EpEnvelopeError && error.code === "permission-denied" && /proof does not match/.test(error.message));
+  });
+  putGate(remoteManagerServePrincipal("u_bbbbbbbbbbbbbbbbbbbbbbbbbb", instanceId));
   for (const [operation, candidate] of Object.entries(calls)) {
     await cell(`${operation} refuses a caller who does not hold the gate with permission-denied`, async () => {
       await assert.rejects(() => call(candidate), (error) =>

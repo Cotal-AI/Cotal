@@ -274,14 +274,14 @@ function failureCondition(ev: HookEvent): PresenceCondition | undefined {
   };
 }
 
-/** The condition a Notification raises: approval for a permission prompt, input when Claude needs an answer. */
-function notificationCondition(ev: HookEvent, message: string | undefined): PresenceCondition | undefined {
+/** The condition a Notification raises: approval for a permission prompt, input when Claude needs an
+ *  answer. Everyone in the space reads it, so the notification's own text stays out. */
+function notificationCondition(ev: HookEvent): PresenceCondition | undefined {
   const notificationType = typeof ev.notification_type === "string" ? ev.notification_type : undefined;
   if (notificationType !== "permission_prompt" && notificationType !== "agent_needs_input") return undefined;
   return {
     code: notificationType === "permission_prompt" ? "approval" : "input",
     source: notificationType,
-    ...(message ? { message } : {}),
     since: Date.now(),
   };
 }
@@ -828,16 +828,14 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           if (!turnOpen || deps.delivery === false || !stalledInboxNotice(agent)) return {};
           return withContextFor(agent, ev, event, await surfaceAutomatic(agent, ev));
         case "Notification": {
-          // Claude Code's Notification carries the human-readable reason the session is
-          // blocked in `message`. Name a pending tool without exposing any tool arguments.
-          // Otherwise (idle-input / elicitation, no tool) the message itself is the content.
-          const msg = typeof ev.message === "string" ? ev.message : undefined;
-          const activity = pendingTool ?? msg;
+          // Everyone in the space reads the activity, so it names the pending tool or what the
+          // session waits for, never a tool argument or the text of the notification.
+          const activity = pendingTool ?? (ev.notification_type === "permission_prompt" ? "permission" : "input");
           promptOpen = turnOpen;
           // Both writes are queued before either settles, so a batch relayed meanwhile queues its
           // `working` behind the condition; queued between them, the condition would outlive the turn.
           const writes = [safeStatus(agent, "waiting", activity)];
-          const condition = notificationCondition(ev, msg);
+          const condition = notificationCondition(ev);
           if (condition) writes.push(safeCondition(agent, condition));
           await Promise.all(writes);
           return {};

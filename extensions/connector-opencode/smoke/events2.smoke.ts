@@ -191,11 +191,11 @@ try {
   lists.set(SESSIONS[1]!, [...stopped, held]);
   const fed = (type: string, data: Record<string, unknown>) => second.feed({ type, durable: { aggregateID: SESSIONS[1]!, seq: seq++ }, data });
   fed("session.execution.started", { sessionID: SESSIONS[1]! });
-  second.feed({ type: "form.created", data: { form: { id: "frm_1", sessionID: SESSIONS[1]!, title: "Questions", metadata: { kind: "question" }, fields: [] } } });
+  second.feed({ type: "form.created", data: { form: { id: "frm_1", sessionID: SESSIONS[1]!, title: "private-canary", metadata: { kind: "question" }, fields: [] } } });
   let asking = otto();
   for (let i = 0; i < 25 && asking?.status !== "waiting"; i++, await sleep(200)) asking = otto();
-  check("waiting:an open question form reads waiting, with the form's title as the activity",
-    asking?.status === "waiting" && asking.activity === "Questions", { status: asking?.status, activity: asking?.activity });
+  check("waiting:an open question form reads waiting, and its activity carries nothing of the form",
+    asking?.status === "waiting" && asking.activity === "question", { status: asking?.status, activity: asking?.activity });
   const heldEvents = () => seen.filter((e) => typeof e.timestamp === "number" && e.timestamp >= held.time.created);
   for (let i = 0; i < 25 && heldEvents().length === 0; i++, await sleep(200)) {}
   check("start:an execution waiting on a question before any assistant output publishes just its run start",

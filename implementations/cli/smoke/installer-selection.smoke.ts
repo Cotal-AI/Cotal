@@ -26,7 +26,7 @@ function checkWindowsNpmInstall(): void {
 
     const docs = readFileSync(resolve(import.meta.dirname, "../../../docs/installation.mdx"), "utf8");
     const windows = docs.split("### Install on Windows")[1]?.split("### ")[0];
-    const install = windows?.match(/```text\n(npm\.cmd install -g --prefix \. )cotal-ai\n```/)?.[1];
+    const install = windows?.match(/```text\n(npm\.cmd install -g --prefix \. )cotal-ai@latest\n```/)?.[1];
     assert(install, "the Windows install guide selects the current folder as the short npm prefix");
 
     const env = { ...process.env };
@@ -186,7 +186,7 @@ try {
   writeFileSync(join(npmPackage, "dist/cotal.js"), '#!/usr/bin/env node\nconst output = { "--entry": process.argv[1], "--cwd": JSON.stringify([process.cwd(), process.env.PWD]) };\nconsole.log(output[process.argv[2]] ?? "cotal-ai 0.0.0");\n', { mode: 0o755 });
   const installation = readFileSync(resolve(import.meta.dirname, "../../../docs/installation.mdx"), "utf8");
   assert(installation.includes("`wget` instead of `curl`") && installation.includes("wget -qO- https://get.cotal.ai | sh -s -- --no-setup"), "the install guide offers the wget bootstrap");
-  for (const command of ["npm.cmd install -g cotal-ai", "cotal.cmd version", "npm.cmd uninstall -g cotal-ai"])
+  for (const command of ["npm.cmd install -g cotal-ai@latest", "cotal.cmd version", "npm.cmd uninstall -g cotal-ai"])
     assert(installation.includes(`\`\`\`powershell\n${command}\n\`\`\``), `the Windows install guide includes ${command}`);
   const shellLauncher = join(npmHome, ".local", "bin", "cotal");
   mkdirSync(dirname(shellLauncher), { recursive: true });
@@ -195,9 +195,11 @@ try {
   const npmSection = installation.split("## Install with npm")[1]?.split("## ")[0];
   const npmSteps = npmSection?.match(/```bash\n([^`]+)```/)?.[1];
   assert(npmSteps, "npm instructions include a shell command block");
+  const installLatest = "npm install -g cotal-ai@latest";
   assert(npmSteps.includes('npm config set prefix "$HOME/.npm-global"'), "npm instructions select a prefix separate from the shell launcher");
   assert(npmSteps.includes('export PATH="$HOME/.npm-global/bin:$PATH"'), "npm instructions put the prefix's bin directory first on PATH");
-  assert(npmSteps.includes("npm install -g cotal-ai"), "npm instructions retain the global install command");
+  assert.deepEqual(npmSection?.match(/^npm install -g cotal-ai.*$/gm), [installLatest, installLatest],
+    "both npm install routes select the latest tag explicitly so npm cannot silently pick a legacy release");
   const npmEnv = {
     HOME: npmHome, PATH: `${dirname(shellLauncher)}:${toolPath}`, CI: "1", NO_COLOR: "1",
     npm_config_userconfig: join(npmHome, ".npmrc"),
@@ -206,7 +208,7 @@ try {
     npm_config_registry: "http://127.0.0.1:9",
     FIXTURE_PACKAGE: npmPackage,
   };
-  const npmInstall = spawnSync("/bin/sh", ["-c", `set -eu\n${npmSteps.replace("npm install -g cotal-ai", 'archive=$(npm pack "$FIXTURE_PACKAGE" --offline --pack-destination "$HOME" --silent)\nnpm install -g "$HOME/$archive" --offline --no-audit --no-fund')}\ncotal --version`], { env: npmEnv, encoding: "utf8", timeout: 30_000 });
+  const npmInstall = spawnSync("/bin/sh", ["-c", `set -eu\n${npmSteps.replace(installLatest, 'archive=$(npm pack "$FIXTURE_PACKAGE" --offline --pack-destination "$HOME" --silent)\nnpm install -g "$HOME/$archive" --offline --no-audit --no-fund')}\ncotal --version`], { env: npmEnv, encoding: "utf8", timeout: 30_000 });
   assert.equal(npmInstall.status, 0, output(npmInstall));
   assert(output(npmInstall).includes("cotal-ai 0.0.0"), "the documented PATH selects npm's installed executable, including with spaces and quotes in HOME");
   const npmPrefix = spawnSync("npm", ["prefix", "-g"], { env: npmEnv, encoding: "utf8", timeout: 10_000 });
