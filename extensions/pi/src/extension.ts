@@ -345,7 +345,7 @@ function bindSessionHooks(
       _event.reason === "new" || _event.reason === "fork" ||
       (_event.reason === "startup" && (freshManagedSession || !startupSessionId && !expectedSessionId)));
     runtime.skills?.started();
-    runtime.driver.onSessionStart(asContext(context));
+    runtime.driver.onSessionStart(asContext(context), _event.reason !== "startup" && _event.reason !== "reload");
   });
   pi.on("agent_start", async (_event, context) => {
     runtime.mesh.noteActivity();

@@ -165,7 +165,7 @@ console.log("\n2. an unclean turn end holds the batch: the task is sealed, repor
   await poll();
   const host = new FakeHost();
   const ctx = context();
-  const driver = new PiDriver(mesh, 200);
+  const driver = new PiDriver(mesh, 200, undefined, undefined, 40);
   driver.bind(host);
   driver.onSessionStart(ctx);
   driver.onAgentStart(ctx);
@@ -177,6 +177,26 @@ console.log("\n2. an unclean turn end holds the batch: the task is sealed, repor
   await sleep(200);
   check("the automatic continuation does not send the batch again", host.sent.length === 1, host.sent.length);
   check("the driver stays held", driver.state === "held", driver.state);
+}
+
+console.log("\n2b. a task the model took keeps its permit when a later request fails: the session goes on with it");
+{
+  const { mesh, uid, state, poll } = rig();
+  state.pending = [onceRow("p2b", "fails after some work")];
+  await poll();
+  const host = new FakeHost();
+  const ctx = context();
+  const driver = new PiDriver(mesh, 200, undefined, undefined, 40);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  driver.onAgentStart(ctx);
+  start(driver, host.sent[0]!.details);
+  answer(driver, host.sent[0]!.details, 200);
+  driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], ctx);
+  await sleep(200);
+  check("the task stays confirmed and nothing is reported", stateOf(uid, "p2b") === "confirmed" && state.reports.length === 0, [stateOf(uid, "p2b"), state.reports]);
+  check("the session is told to go on, without the task again", host.sent.length === 2 && host.sent[1]!.content.includes("Go on where it stopped") && !host.sent[1]!.content.includes("fails after some work"), host.sent.map((m) => m.content));
+  driver.requestShutdown();
 }
 
 console.log("\n3. a batch Pi never starts is held by its watchdog: the task is sealed and reported");

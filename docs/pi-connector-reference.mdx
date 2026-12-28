@@ -87,9 +87,14 @@ runs a tool from the answer or reaches the clean terminal boundary. The seat can
 turn unshown, and a later batch carries it again.
 
 Pi emits `agent_end` to extensions without exposing whether it will retry. Error and unknown
-reasons, and zero/missing-output `length`, therefore retain the delivery association in `waiting`
-while the driver itself attempts the continuation: it re-dispatches the retained batch through the
-same send path, with a fixed 50 ms backoff and at most two attempts, and each attempt's `agent_start`
+reasons, and zero/missing-output `length`, therefore retain the delivery association in `waiting`.
+Pi repeats most failed requests itself, by default after 2, 4 and 8 seconds. The driver leaves that to
+Pi. Once Pi has started no turn for 10 seconds, or for two minutes after it began to compact for the
+failed turn, the driver starts the continuation itself, at most twice. It does so also when the
+provider had taken the batch and a later request of the same turn failed. Pi's session keeps a message
+it took, so the continuation tells the agent to go on where it stopped and does not repeat the
+message. A message that Pi had not taken yet is sent in full with it, and so is every message when `new`,
+`resume` or `fork` has replaced the session meanwhile. Each attempt's `agent_start`
 proves continuation the same way an externally-triggered one does. A clean terminal boundary on any
 attempt commits the retained work as usual. Once the attempts are spent, the driver holds with a
 presence that names the state as needing intervention, states the attempt count, and says what the

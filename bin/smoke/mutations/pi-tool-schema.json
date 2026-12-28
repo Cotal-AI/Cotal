@@ -50,12 +50,12 @@
     {
       "name": "P3 the bounded continuation retry never fires (#726 defect verbatim)",
       "file": "extensions/pi/src/driver.ts",
-      "find": "      if (this.continuationAttempts < CONTINUATION_ATTEMPT_LIMIT) {\n        this.continuationAttempts++;\n        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`);\n        this.scheduleContinuation();\n        return;\n      }\n      this.hold(\n        `${reasonLabel} after ${CONTINUATION_ATTEMPT_LIMIT} automatic continuation attempts; Cotal delivery ` +\n          \"needs intervention: start a new turn in this session, or replace the seat.\",\n      );\n      return;",
+      "find": "      if (this.continuationAttempts < CONTINUATION_ATTEMPT_LIMIT) {\n        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`);\n        this.scheduleContinuation();\n        return;\n      }\n      this.hold(\n        `${reasonLabel} after ${CONTINUATION_ATTEMPT_LIMIT} automatic continuation attempts; Cotal delivery ` +\n          \"needs intervention: start a new turn in this session, or replace the seat.\",\n      );\n      return;",
       "replace": "      this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`);\n      return;",
-      "expectRed": "the bounded continuation re-dispatches the exact retained batch content within the backoff window",
-      "cell": "the bounded continuation re-dispatches the exact retained batch content within the backoff window",
+      "expectRed": "the bounded continuation goes on with the retained batch once the wait is over",
+      "cell": "the bounded continuation goes on with the retained batch once the wait is over",
       "command": "pnpm --filter @cotal-ai/pi... build && pnpm smoke:pi",
-      "note": "Restores the pre-#726 shape verbatim: a non-terminal error with a batch pending holds forever with no timer and no retry path, exactly the defect the issue reports (a turn nothing in the process can start). The acceptance cell's second host.sent assertion, which waits past the 50ms backoff for a second send, reddens because that send never happens.",
+      "note": "Restores the pre-#726 shape verbatim: a non-terminal error with a batch pending holds forever with no timer and no retry path, exactly the defect the issue reports (a turn nothing in the process can start). The acceptance cell's second host.sent assertion, which waits past the continuation wait for a second send, reddens because that send never happens.",
       "afterRestore": "pnpm --filter @cotal-ai/pi build"
     },
     {
