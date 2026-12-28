@@ -402,8 +402,8 @@ being unavailable. If provisioning fails after a commit, retire the agent throug
 retirement door.
 
 An agent that records a parent edge, whether it was enrolled with `commit` or by an earlier release,
-loses the rights that depend on the link once the original parent grant is replaced. Today that is agent
-label writes: its exchange no longer issues the `tags` capability, and granting authority to a
+loses the rights that depend on the link once the original parent grant is replaced. Label edits and
+lists depend on that link: its exchange no longer issues the `tags` capability, and granting authority to a
 replacement occurrence of the same parent does not restore it. The agent keeps its read and post
 access and its role. An agent with no recorded edge keeps its rights.
 

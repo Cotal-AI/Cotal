@@ -9874,17 +9874,12 @@ The ordinary user-auth callout grants the five request subjects of `label-add`, 
 listing generation (§13.15) when the principal has a ledger row and its signed scope includes `tags`.
 It grants the sixth, `label-purge`,
 when the credential belongs to an interactive grant whose signed scope includes `admin`; the
-`channel-purger` view holds only that one. The handler checks that the
-broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
-A person may use these commands from their own signed-in web or terminal session. A Manager-started
-agent may also use `label-add`, `label-remove` and `label-set`, when every start in its chain is an issued
-spawn, the chain reaches a live interactive root of the same owner, and the agent and each link above
-it hold `tags` and channel read on that channel in their current grant. A started agent cannot call
-`label-list`, `label-list-many` or `label-purge`, and `label-purge` still needs `admin`. An agent started
-by a workflow run and a connected chat cannot call any label command, even if granted `tags`.
-It checks channel read against
-both the current grant and issued subscribe permissions. It checks all three before an admission
-and again before the reply. Revocation blocks new admissions; an edit already admitted may still commit afterward.
+`channel-purger` view holds only that one.
+A person may use these commands from their own signed-in web or terminal session.
+A Manager-started agent may also use `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, when every start in its chain is an issued spawn, the chain reaches a live interactive root of the same owner, and the agent and each link above it hold `tags` and channel read on that channel in their current grant. For `label-list-many`, a chain that does not verify or a link without `tags` refuses the whole call, and a name that the agent or a link above it cannot read is omitted like any unreadable name. A started agent cannot call `label-purge`, which still needs `admin`.
+An agent started by a workflow run and a connected chat cannot call any label command, even if granted `tags`.
+For `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, the handler checks the broker-authenticated caller, its live grant with `tags`, and channel read against both the current grant and the issued subscribe permissions. A person's grant must be a proved interactive delegation root, and a started agent's chain must verify as above. The handler checks all of this before an admission and again before the reply.
+Revocation blocks new admissions; an edit already admitted may still commit afterward.
 If the final check refuses, a committed label and its audit entry remain.
 
 Each edit and its audit entry commit together. The audit identifies the acting person or started
@@ -12477,6 +12472,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-27 | **A Manager-started agent can list channel display labels (§13.24), additive.** The same issued-spawn chain that authorizes edits authorizes `label-list` and `label-list-many`. A batch omits names outside any link's channel read grant and refuses the whole call if the chain fails or a link lacks `tags`. No subject, schema, digest or service revision changes. |
 | 2026-12-27 | **The owner reads and changes the skills of their own agents through a Manager (§13.22), additive.** Manager revision 69 adds `skill-packages`, `add-skill-package`, `agent-skills` and `change-agent-skills`, minted only from an explicit `agent-skills` scope on an interactive row's `manager-caller` view. A row that holds nothing else reaches nothing else. |
 | 2026-12-25 | **A managed agent can sleep and wake (§9, §13.21, Appendix B), additive.** Manager revision 68 adds `sleep` and `wake` with the same authority as `despawn`. Sleep keeps the lifecycle so its owner can start it again. Despawn ends it for good. A forced sleep fails the interrupted turn without replaying it or undoing its effects. The `ps` and `inspect` rows carry `stopped` when the Manager keeps the agent after a forced sleep or unexpected exit. Retained-agent validation can opt in to a checked root-expiry read. |
 | 2026-12-23 | **A file for one agent (§5, §13.23), additive, draft names.** The `artifacts` cluster advances to revision 5. `share` gives a file the caller possesses to one agent's exact lifecycle, under a `ref` the caller makes; `fetch-begin` and `fetch-chunk` take that `ref` in place of `channel`, for the recipient's lifecycle and the sharing one only; `unshare` ends the share, for either of the two. The same request again answers the same share. A share lapses after 14 days and outlives the lifecycle that made it. The `artifact` part gains the optional `ref`. The capability token `artifacts` covers both commands and `artifacts-read` neither; a credential minted before needs a new mint to use them. |

@@ -1,7 +1,7 @@
 /** Hosted Auth/Manager and real broker, with the launched connector on an in-memory MCP transport. Pins what display labels do for started agents today. */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -12,9 +12,9 @@ import { JetStreamApiError, jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  channelBucket, chatStream, contractDigest, dialerFor, displayLabelBucket, displayLabelStream, discardLaunchArtifacts, DISPLAY_LABEL_CONTRACTS, EpEnvelopeError, epRequestSubject, invokeCommand, isStreamNotFound, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity,
+  channelBucket, chatStream, contractDigest, dialerFor, displayLabelBucket, displayLabelStream, discardLaunchArtifacts, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, EpEnvelopeError, epReplySubject, epRequestSubject, invokeCommand, isStreamNotFound, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity,
   parseEpSubject, registry, registryListingCaller, resolveDisplayLabelCall, resolveService, runAgentBearer, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
-  type AgentHandle, type Connector, type EpCaller, type IssuedCaller, type LaunchOpts, type RemoteManagedAgentEnrollmentResult, type RemoteManagerAuthorityMaterial,
+  type AgentHandle, type Connector, type EpCaller, type EndpointReply, type IssuedCaller, type LaunchOpts, type RemoteManagedAgentEnrollmentResult, type RemoteManagerAuthorityMaterial,
   type RemoteManagerAuthorityRequest, type RuntimeProvider,
 } from "@cotal-ai/core";
 import { aclEnv, configFromEnv, materialEnv, MeshAgent, registerCotalTools, type AgentConfig } from "@cotal-ai/connector-core";
@@ -22,7 +22,8 @@ import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import {
   actorLedgerDir, cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, findActorUnified, findInteractiveActor, findManagedActor,
-  grantActor, ledgerRowFilename, loadOwnerSecret, managedActorLedgerDir, newActorToken, revokeActor, revokeManagedActor, startAuthService, type ActorRow, type AuthServiceHandle,
+  grantActor, ledgerRowFilename, loadOwnerSecret, managedActorLedgerDir, narrowAttestedManagedChild, newActorToken,
+  restoreAttestedManagedChannels, revokeActor, revokeManagedActor, startAuthService, type ActorRow, type AuthServiceHandle,
 } from "../../../implementations/auth/src/index.js";
 import { runAgentBearerEntry } from "../../../implementations/auth/src/agent-bearer.js";
 import { chatHolderHash } from "../../../implementations/auth/src/chat-session-authority.js";
@@ -42,9 +43,13 @@ if (process.argv[2] === "agent-bearer") {
 
 const channels = ["labels.person", "labels.control", "labels.started", "labels.legacy", "labels.scope", "labels.read", "labels.invoke",
   "labels.withdrawn", "labels.ancestor", "labels.successor", "labels.lists", "labels.unreadchild", "labels.unreadparent", "labels.runedge", "labels.spawnedge",
-  "labels.foreground", "labels.supplied", "labels.chat", "labels.ownrevoke", "labels.adminstarter", "labels.listperson", "labels.listown", "labels.listsecond",
+  "labels.foreground", "labels.supplied", "labels.chat", "labels.ownrevoke", "labels.adminstarter", "labels.listperson", "labels.listown",
   "labels.malentry", "labels.malgrammar", "labels.malrole", "labels.malchild", "labels.malpair",
-  "labels.midtags", "labels.midread", "labels.revokedroot", "labels.foreignroot", "labels.tool", "labels.toolwithdrawn", "labels.toolclosed"];
+  "labels.midtags", "labels.midread", "labels.revokedroot", "labels.foreignroot", "labels.tool", "labels.toolwithdrawn", "labels.toolclosed",
+  "labels.readtags", "labels.readheld", "labels.unreadlistchild", "labels.unreadlistparent", "labels.batchfirst", "labels.batchsecond",
+  "labels.hiddenvisible", "labels.hiddenexisting", "labels.adminsecond", "labels.midtagsecond", "labels.midreadsecond",
+  "labels.cutownx", "labels.cutowny", "labels.cutchainx", "labels.cutchainy", "labels.restorex", "labels.restorey",
+  "labels.cutscopex", "labels.cutscopey", "labels.cutfilex", "labels.cutfiley"];
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
 const unreadableGrant = { code: "unavailable", outcome: "not-executed", message: "Display label authority could not be checked." };
 const tag = "status:ready";
@@ -60,6 +65,7 @@ let owner: string;
 let idpToken: string;
 let manager: Manager;
 let recording: string[] | undefined;
+let afterLabelRead: ((subject: string, data: Uint8Array | string | undefined) => Promise<void>) | undefined;
 
 class HttpRefusal extends Error {
   constructor(readonly status: number, readonly body: unknown) {
@@ -118,6 +124,7 @@ async function openConnector(config: AgentConfig) {
       endpoint: "auth", command: "label-add", args: { channel, tag }, timeoutMs: 4000,
     } }),
     listTools: () => client.listTools(),
+    listTags: (channels: string[]) => client.callTool({ name: "cotal_tags", arguments: { action: "list", channels } }),
     editTag: (action: EditAction, channel: string, value: string) => client.callTool({
       name: "cotal_tags", arguments: { action, channel, tag: value },
     }),
@@ -167,7 +174,8 @@ async function startManager() {
   assert.equal(active.owner, owner);
   const proof = remote.currentRegistrationProof(active);
   const supervisorCreds = remote.materialCredential(prepared, "supervisor", state.identities.supervisor);
-  manager = new Manager({ space, servers, workspaceRoot: root, runtime: harness, remoteAuthority: {
+  // Every agent this suite starts stays until the suite ends.
+  manager = new Manager({ space, servers, workspaceRoot: root, runtime: harness, maxAgents: 100, remoteAuthority: {
     ...remote.remoteStandingBundleRenewal({ state, owner, registrationProof: proof, supervisorCreds, call }),
     owner, actors: prepared.actors, instanceId: state.instanceId, lifecycleUid: state.lifecycleUid, identities: state.identities,
     supervisorCreds, executorCreds, serveGrant,
@@ -254,7 +262,7 @@ async function startChild(starter: Starter, name: string, read: string[], scope 
   assert.match(grantOccurrence, /^[0-9a-f]{32}$/);
   assert.deepEqual(parent, { owner, actor: starter.caller.actor, lifecycleUid: starter.caller.uid, generation: starter.caller.generation });
   assert.deepEqual(edge.ceiling, { scope, allowSubscribe: read, allowPublish: [] });
-  return { seat, row };
+  return { seat, row: { ...row, lifecycleUid: row.lifecycleUid } };
 }
 
 // A started agent's own credential: the bearer command its launch wrote into its configuration.
@@ -283,17 +291,19 @@ async function addLabel(who: Principal, channel: string, action: EditAction = "a
   return (await (await prepareLabelCall(who, action))({ channel, tag: value })).reply;
 }
 
-// A label command the client library does not offer a helper for, sent by the principal's own credential.
-async function commandReply({ caller, token }: Principal, command: string, args: Record<string, unknown>, capability: string) {
+async function labelCommandContext({ caller, token }: Principal, commands: readonly string[]) {
   const { nc, connId } = await labelConnection(token);
   const issued = await registryListingCaller(nc, space, caller, { connId, exp: decodeJwt(token).exp });
-  assert.ok(issued, `${command}: the credential's accepted row must be listed`);
-  const service = await resolveService(nc, space, "auth", caller, { commands: ["label-add"], deadlineMs: 4000 });
-  const commands = new Map(service.commands);
-  commands.set(command, { command, contract: DISPLAY_LABEL_CONTRACTS[command as keyof typeof DISPLAY_LABEL_CONTRACTS],
-    class: "ephemeral", capability, targeted: false, modes: [] });
-  return invokeCommand(nc, space, { ...service, commands }, command, args, { caller: issued, noInstanceRepair: true, deadlineMs: 4000 })
-    .then(result => ({ reply: result.reply }), (thrown: unknown) => ({ thrown }));
+  assert.ok(issued, "the credential's accepted row must be listed");
+  const service = await resolveService(nc, space, "auth", caller, { commands, deadlineMs: 4000 });
+  return { nc, issued, service };
+}
+
+async function prepareCommands(who: Principal, commands: readonly string[]) {
+  const { nc, issued, service } = await labelCommandContext(who, commands);
+  return (command: string, args: Record<string, unknown>) =>
+    invokeCommand(nc, space, service, command, args, { caller: issued, noInstanceRepair: true, deadlineMs: 4000 })
+      .then(result => ({ reply: result.reply }), (thrown: unknown) => ({ thrown }));
 }
 
 const brokerRefused = (thrown: unknown) => thrown instanceof EpEnvelopeError && thrown.code === "permission-denied" &&
@@ -326,7 +336,7 @@ async function openAudit() {
 let audit: Awaited<ReturnType<typeof openAudit>>;
 let checked = 0;
 
-type Send = (value: string) => ReturnType<typeof addLabel>;
+type Send = (value: string) => Promise<EndpointReply>;
 
 // A call prepared while the credential is current: it keeps the connection the child already holds.
 async function heldSend(who: Principal, channel: string): Promise<Send> {
@@ -381,14 +391,17 @@ async function firstEdit(who: Principal, channel: string, send: Send = value => 
   await assertStored(who, channel, 1, "add", tag, [tag]);
 }
 
-// STAND-IN: the recorder is the test's wrapper on the label service's own broker connection (handed over by the existing
-// `probeDisplayLabelWriter` option). It forwards every request and publish unchanged and only notes the subject while a cell records.
+// STAND-IN: wrap the label service's own broker connection to record subjects and, when armed, hold a completed row read.
 function recordLabelConnection(nc: NatsConnection) {
   const request = nc.request.bind(nc), publish = nc.publish.bind(nc);
-  nc.request = ((subject: string, ...rest: unknown[]) => {
+  nc.request = async (subject, data, opts) => {
     recording?.push(subject);
-    return (request as (...args: unknown[]) => unknown)(subject, ...rest);
-  }) as typeof nc.request;
+    const hold = afterLabelRead;
+    if (!hold) return request(subject, data, opts);
+    const reply = await request(subject, data, opts);
+    await hold(subject, data);
+    return reply;
+  };
   nc.publish = ((subject: string, ...rest: unknown[]) => {
     recording?.push(subject);
     return (publish as (...args: unknown[]) => unknown)(subject, ...rest);
@@ -425,19 +438,177 @@ async function launcherPrincipal(): Promise<Principal> {
     token: (await post<{ token: string }>("/exchange", { idpToken, actor: launcher })).token };
 }
 
-const listArgs = (own: string, second: string) => [["label-list", { channel: own }], ["label-list-many", { channels: [own, second] }]] as const;
+const listCommands = [DISPLAY_LABEL_COMMANDS.list, DISPLAY_LABEL_LIST_MANY] as const;
+const listArgs = (own: string, second?: string) => [[DISPLAY_LABEL_COMMANDS.list, { channel: own }],
+  [DISPLAY_LABEL_LIST_MANY, { channels: second === undefined ? [own] : [own, second] }]] as const;
+type Ask = Awaited<ReturnType<typeof prepareCommands>>;
 
 // The label service in Auth answers with the uniform denial and, on its own connection, sends no discovery, store-state or row-read request.
-async function listRefusedAtEntry(who: Principal, own: string, second: string, index: 0 | 1) {
-  const [command, args] = listArgs(own, second)[index];
-  const before = await audit(own) as Parameters<typeof assertUnchanged>[1];
-  const { result: answered, counted, text } = await observed(() => commandReply(who, command, args, "tags"));
-  assert.ok("reply" in answered && !answered.reply.ok, `${command}: ${JSON.stringify(answered)}; OBSERVED ${command}: ${text}`);
-  assert.deepEqual(answered.reply.error, denial);
-  await assertUnchanged(own, before);
-  assert.deepEqual({ discovery: counted.discovery, "store state": counted["store state"], "row read": counted["row read"], write: counted.write },
-    { discovery: 0, "store state": 0, "row read": 0, write: 0 }, `${command} was answered by Auth with ${JSON.stringify(answered.reply.error)} but the label service had already sent requests on its own connection. OBSERVED ${command}: ${text}`);
-  return `answered by Auth with ${JSON.stringify(answered.reply.error)}; OBSERVED ${command}: ${text}`;
+async function listsRefusedAtEntry(ask: Ask, own: string, second?: string, expected = denial) {
+  for (const [command, args] of listArgs(own, second)) {
+    const { result: answered, counted, text } = await observed(() => ask(command, args));
+    assert.ok("reply" in answered && !answered.reply.ok, `${command}: ${JSON.stringify(answered)}; ${text}`);
+    assert.deepEqual(answered.reply.error, expected);
+    assert.equal(answered.reply.data, undefined);
+    assert.deepEqual({ discovery: counted.discovery, "store state": counted["store state"], "row read": counted["row read"], write: counted.write },
+      { discovery: 0, "store state": 0, "row read": 0, write: 0 }, `${command}: ${text}`);
+    console.log(`  ${command}: ${answered.reply.error.code}; ${text}`);
+  }
+  return `both lists answered ${expected.code} before channel and label reads`;
+}
+
+async function listed(ask: Ask, command: typeof listCommands[number], args: Record<string, unknown>): Promise<unknown> {
+  const answer = await ask(command, args);
+  assert.ok("reply" in answer && answer.reply.ok, `${command}: ${JSON.stringify(answer)}`);
+  return answer.reply.data;
+}
+
+async function bothLists(ask: Ask, channel: string, value: string) {
+  const expected = { channel, labelVersion: 1, labels: [value] };
+  for (const [command, args] of listArgs(channel)) {
+    const { result, counted, text } = await observed(() => listed(ask, command, args));
+    assert.deepEqual(result, command === "label-list" ? expected : { channels: [expected] });
+    assert.ok(counted.discovery > 0 && counted["row read"] > 0, text);
+  }
+}
+
+async function startedLists(seat: Seat, row: { actor: string; lifecycleUid: string }) {
+  return prepareCommands(await startedPrincipal(seat, row.actor, row.lifecycleUid), listCommands);
+}
+
+async function comparePersonList(channel: string) {
+  await seed(channel);
+  const person = await prepareCommands(await launcherPrincipal(), listCommands);
+  const expected = { channel, labelVersion: 1, labels: [personTag] };
+  const personData = await listed(person, "label-list", { channel });
+  assert.deepEqual(personData, expected);
+  const { seat, row } = await hostedPair("tag_list_parent", "tag_list_child", channel);
+  assert.deepEqual(await listed(await startedLists(seat, row), "label-list", { channel }), personData);
+  const reply = await seat.listTags([`#${channel}`]);
+  assert.deepEqual(reply, { content: [{ type: "text", text: `#${channel}: ${personTag}` }] });
+  return "the MCP tool and direct list show the person's label; the direct reply also matches its version";
+}
+
+async function orderedBatch(first: string, second: string) {
+  await seed(first);
+  await seed(second);
+  const person = await prepareCommands(await launcherPrincipal(), listCommands);
+  const names = [second, first];
+  const rows: unknown[] = [];
+  for (const channel of names) {
+    const data = await listed(person, "label-list", { channel });
+    assert.deepEqual(data, { channel, labelVersion: 1, labels: [personTag] });
+    rows.push(data);
+  }
+  const { seat, row } = await hostedPair("tag_batch_parent", "tag_batch_child", names);
+  assert.deepEqual(await listed(await startedLists(seat, row), "label-list-many", { channels: names }), { channels: rows });
+  assert.deepEqual(await seat.listTags(names), { content: [{ type: "text", text: names.map(channel => `#${channel}: ${personTag}`).join("\n") }] });
+  return "both visible rows came back in request order";
+}
+
+// Match the person batch fixture: pin the same envelope id and compare the broker's reply bytes before parsing.
+async function listWire({ nc, issued, service }: Awaited<ReturnType<typeof labelCommandContext>>,
+  command: typeof listCommands[number], args: Record<string, unknown>) {
+  const { endpoint, responder } = service;
+  const contract = service.commands.get(command)?.contract;
+  assert.ok(contract);
+  const nonce = randomBytes(18).toString("base64url");
+  const request = epRequestSubject(space, { endpoint, command, caller: issued, nonce, route: { mode: "one" } });
+  const reply = epReplySubject(space, { endpoint, ...responder, caller: issued, nonce });
+  const body = JSON.stringify({ v: 1, id: "label-hidden-names", class: "ephemeral", replyExpected: true,
+    op: { endpoint, command, inputDigest: contract.input.closureDigest, outputDigest: contract.output.closureDigest },
+    from: { id: `${issued.owner}.${issued.actor}`, name: issued.actor }, bind: responder, args, deadlineMs: 4000 });
+  const replies = nc.subscribe(reply, { max: 1, timeout: 4000 });
+  try {
+    nc.publish(request, new TextEncoder().encode(body));
+    for await (const response of replies) return response.data;
+    return assert.fail("the list did not answer");
+  } finally { replies.unsubscribe(); }
+}
+
+async function hiddenNames(visible: string, hidden: string) {
+  const absent = "labels.absent", alsoAbsent = "labels.absent-two";
+  await seed(visible);
+  await seed(hidden);
+  const person = await prepareCommands(await launcherPrincipal(), listCommands);
+  await bothLists(person, hidden, personTag);
+  const { seat, row } = await hostedPair("tag_hidden_parent", "tag_hidden_child", visible);
+  const context = await labelCommandContext(await startedPrincipal(seat, row.actor, row.lifecycleUid), listCommands);
+  const ask = (command: typeof listCommands[number], args: Record<string, unknown>) => listWire(context, command, args);
+  const json = (bytes: Uint8Array): unknown => JSON.parse(new TextDecoder().decode(bytes));
+  assert.deepEqual(json(await ask("label-list", { channel: visible })), {
+    v: 1, id: "label-hidden-names", ok: true, data: { channel: visible, labelVersion: 1, labels: [personTag] },
+  });
+  assert.deepEqual(json(await ask("label-list-many", { channels: [visible, hidden, absent] })), {
+    v: 1, id: "label-hidden-names", ok: true, data: { channels: [{ channel: visible, labelVersion: 1, labels: [personTag] }] },
+  });
+  const { result, counted } = await observed(async () => ({
+    existing: await ask("label-list", { channel: hidden }),
+    missing: await ask("label-list", { channel: absent }),
+    mixed: await ask("label-list-many", { channels: [hidden, absent] }),
+    missingOnly: await ask("label-list-many", { channels: [absent, alsoAbsent] }),
+  }));
+  assert.deepEqual(json(result.existing), { v: 1, id: "label-hidden-names", ok: false, error: denial });
+  assert.deepEqual(result.missing, result.existing);
+  assert.deepEqual(json(result.mixed), { v: 1, id: "label-hidden-names", ok: true, data: { channels: [] } });
+  assert.deepEqual(result.missingOnly, result.mixed);
+  assert.deepEqual([counted.discovery, counted["row read"]], [0, 0]);
+  return "unreadable names give the same answer whether present or absent";
+}
+
+async function afterStoredRead<T>(channel: string, run: () => Promise<T>, during: () => void | Promise<void>): Promise<T> {
+  let pause: (() => void) | undefined, resume: (() => void) | undefined;
+  const paused = new Promise<void>(resolve => { pause = resolve; });
+  const resumed = new Promise<void>(resolve => { resume = resolve; });
+  const key = `$KV.${displayLabelBucket(space)}.channel.${channel}`;
+  afterLabelRead = async (subject, data) => {
+    if (subject !== `$JS.API.STREAM.MSG.GET.${displayLabelStream(space)}`) return;
+    const body = typeof data === "string" ? data : new TextDecoder().decode(data);
+    if (!body.includes(key)) return;
+    pause?.();
+    await resumed;
+  };
+  try {
+    const pending = run();
+    await Promise.race([paused, pending.then(reply => assert.fail(`the list answered before its row read was held: ${JSON.stringify(reply)}`))]);
+    try { await during(); }
+    finally { resume?.(); }
+    return await pending;
+  } finally {
+    afterLabelRead = undefined;
+    resume?.();
+  }
+}
+
+async function revokeDuringList(channel: string, remove: "tags" | "read") {
+  const discarded = `${channel}-discarded`, remaining = `${channel}-remaining`;
+  const { first, second: { seat, row } } = await narrowingChain(`held_${remove}`, [channel, discarded, remaining], ["admin", ...parentScope]);
+  await seed(channel);
+  const ask = await startedLists(seat, row);
+  await bothLists(ask, channel, personTag);
+  const before = await audit(channel);
+  assert.ok(seat.agent.transportConnected);
+  const [command, args] = listArgs(channel)[remove === "tags" ? 0 : 1];
+  const identity = { owner, actor: first.row.actor, uid: first.row.lifecycleUid };
+  const occurrence = captureGrantOccurrence(stateDir, identity)?.grantOccurrence;
+  assert.ok(occurrence);
+  const control = await afterStoredRead(channel, () => ask(command, args), () => changeAttestedReads(first.row, [channel, remaining]));
+  assert.ok("reply" in control && control.reply.ok, JSON.stringify(control));
+  const label = labelView(channel, [personTag]);
+  assert.deepEqual(control.reply.data, remove === "tags" ? label : { channels: [label] });
+
+  const reply = await afterStoredRead(channel, () => ask(command, args), () => remove === "tags"
+    ? changeAttestedReads(first.row, [channel, remaining], "remove-tags")
+    : changeAttestedReads(first.row, [remaining]));
+  assert.ok("reply" in reply && !reply.reply.ok, JSON.stringify(reply));
+  assert.deepEqual(reply.reply.error, denial);
+  assert.equal(reply.reply.data, undefined);
+  assert.equal(findManagedActor(stateDir, owner, first.row.actor)?.lifecycleUid, identity.uid);
+  assert.equal(captureGrantOccurrence(stateDir, identity)?.grantOccurrence, occurrence);
+  assert.ok(seat.agent.transportConnected);
+  assert.deepEqual(await audit(channel), before);
+  checked++;
+  return `Auth withheld the row after the starter lost ${remove} during the read`;
 }
 
 // A person lists a channel: the recorder must see the discovery and the row read that the cells below require to be absent.
@@ -447,7 +618,8 @@ async function personListControl(channel: string) {
   const added = await addLabel(who, channel);
   assert.ok(added.ok, JSON.stringify(added));
   const before = await audit(channel) as Parameters<typeof assertUnchanged>[1];
-  const { result: answered, counted, text, byClass } = await observed(() => commandReply(who, "label-list", { channel }, "tags"));
+  const ask = await prepareCommands(who, listCommands);
+  const { result: answered, counted, text, byClass } = await observed(() => ask("label-list", { channel }));
   assert.ok("reply" in answered && answered.reply.ok, `${JSON.stringify(answered)}; OBSERVED list: ${text}`);
   assert.deepEqual(answered.reply.data, { channel, labelVersion: 1, labels: [tag] });
   await assertUnchanged(channel, before);
@@ -455,18 +627,6 @@ async function personListControl(channel: string) {
   assert.equal(byClass.write.length, 0, `a list wrote: ${text}`);
   return `the reply carries ${JSON.stringify(answered.reply.data)}; OBSERVED list: ${text}`;
 }
-
-// The started child and its starter both hold tags and read on both channels, so its refusals below are those of a child that may edit.
-async function listPair(own: string, second: string) {
-  const uid = grant("listpair_parent", parentScope, [own, second]);
-  const started = await startChild(await managerCaller("listpair_parent", uid), "listpair_child", [own, second]);
-  const who = await startedPrincipal(started.seat, "listpair_child", started.row.lifecycleUid!);
-  await firstEdit(who, own);
-  return who;
-}
-
-let listChild: Principal | undefined;
-const mayEditChild = () => listChild ?? assert.fail("the child of the control cell that edits was not made");
 
 const counts = { PASS: 0, FAIL: 0, NOT_REACHED: 0 };
 
@@ -490,10 +650,11 @@ async function cell(name: string, run: () => Promise<string>) {
   console.log(`${kind.replace("_", " ")} ${name}: ${detail}`);
 }
 
-async function hostedPair(actor: string, child: string, channel: string) {
-  const uid = grant(actor, parentScope, [channel]);
+async function hostedPair(actor: string, child: string, channel: string | string[]) {
+  const read = typeof channel === "string" ? [channel] : channel;
+  const uid = grant(actor, parentScope, read);
   const starter = await managerCaller(actor, uid);
-  return { uid, starter, ...(await startChild(starter, child, [channel])) };
+  return { uid, starter, ...(await startChild(starter, child, read)) };
 }
 
 async function person(channel: string) {
@@ -515,13 +676,11 @@ async function person(channel: string) {
   return `${JSON.stringify(reply)}; stored record ${JSON.stringify(record)}`;
 }
 
-// A label written by the person before an agent is refused, so the refusal starts from a non-empty record that no agent wrote.
+const personTag = "seed:person";
+
+// Store a label through the person's own credential.
 async function seed(channel: string) {
-  const row = findInteractiveActor(stateDir, owner, launcher);
-  assert.ok(row?.lifecycleUid);
-  const who = { caller: { owner, actor: launcher, uid: row.lifecycleUid },
-    token: (await post<{ token: string }>("/exchange", { idpToken, actor: launcher })).token };
-  const reply = await addLabel(who, channel, "add", "seed:person");
+  const reply = await addLabel(await launcherPrincipal(), channel, "add", personTag);
   assert.ok(reply.ok, JSON.stringify(reply));
   assert.deepEqual(reply.data, { channel, labelVersion: 1, status: "stored" });
 }
@@ -548,7 +707,10 @@ async function legacy(channel: string) {
   assert.equal(row.originalDelegation, undefined);
   assert.deepEqual(row.scope, ["tags"]);
   assert.deepEqual(row.allowSubscribe, [channel]);
-  return checkDenied(await startedPrincipal(seat, actor, row.lifecycleUid), channel);
+  const who = await startedPrincipal(seat, actor, row.lifecycleUid);
+  await checkDenied(who, channel);
+  await seed(channel);
+  return listsRefusedWithControl(who, channel, "legacy");
 }
 
 async function missingTags(channel: string) {
@@ -616,11 +778,18 @@ async function startedSender(seat: Seat, actor: string, uid: string, channel: st
 async function withdrawn(channel: string) {
   const actor = "withdrawn_parent";
   const { seat, row, uid } = await hostedPair(actor, "withdrawn_child", channel);
-  const { who, send } = await startedSender(seat, "withdrawn_child", row.lifecycleUid!, channel);
+  const { who, send } = await startedSender(seat, "withdrawn_child", row.lifecycleUid, channel);
   await firstEdit(who, channel, send);
-  const detail = await narrowAndRestore(send, channel, actor, uid);
+  const ask = await prepareCommands(who, listCommands);
+  await bothLists(ask, channel, tag);
+  assert.equal(grant(actor, ["spawn", "run"], [channel], uid), uid);
+  const removed = await checkRefused(send, channel, { value: "status:removed", nonEmpty: true });
+  await listsRefusedAtEntry(ask, channel);
+  assert.equal(grant(actor, parentScope, [channel], uid), uid);
+  const restored = await checkRefused(send, channel, { value: "status:regranted", nonEmpty: true });
+  await listsRefusedAtEntry(ask, channel);
   assert.ok(seat.agent.transportConnected, "the child stays connected");
-  return detail;
+  return `edits and both lists are refused after withdrawal and re-grant: ${removed}; ${restored}`;
 }
 
 async function toolOffered(channel: string) {
@@ -718,18 +887,171 @@ async function ancestor(channel: string) {
   return detail;
 }
 
+async function changeAttestedReads(row: { actor: string; lifecycleUid: string }, allowSubscribe: string[],
+  change: "narrow" | "restore" | "remove-tags" = "narrow") {
+  const { actor, lifecycleUid } = row;
+  const expected = findManagedActor(stateDir, owner, actor);
+  assert.ok(expected?.originalDelegation && expected.lifecycleUid === lifecycleUid);
+  const target = { owner, actor, lifecycleUid };
+  const scope = change === "remove-tags" ? expected.scope.filter(capability => capability !== "tags") : expected.scope;
+  const updated = change === "restore"
+    ? restoreAttestedManagedChannels(stateDir, target, expected, { allowSubscribe }, (await service.resolvePluginChannelState(space)).enabled)
+    : narrowAttestedManagedChild(stateDir, target, expected, { allowSubscribe, scope });
+  assert.equal(updated.lifecycleUid, lifecycleUid);
+  assert.deepEqual(updated.originalDelegation, expected.originalDelegation);
+  assert.deepEqual(updated.allowSubscribe, allowSubscribe);
+  assert.deepEqual(updated.scope, scope);
+}
+
+type Started = Awaited<ReturnType<typeof startChild>>;
+const labelView = (channel: string, labels = [tag], labelVersion = 1) => ({ channel, labelVersion, labels });
+
+async function heldTagger({ seat, row }: Started, names: string[], secondTag?: string) {
+  const who = await startedPrincipal(seat, row.actor, row.lifecycleUid);
+  const ask = await prepareCommands(who, [DISPLAY_LABEL_COMMANDS.add, ...listCommands]);
+  const send = (channel: string): Send => async value => {
+    const answer = await ask(DISPLAY_LABEL_COMMANDS.add, { channel, tag: value });
+    if ("reply" in answer) return answer.reply;
+    throw answer.thrown;
+  };
+  const rows: ReturnType<typeof labelView>[] = [];
+  for (const channel of names) {
+    let expected = labelView(channel);
+    if (secondTag === undefined) await firstEdit(who, channel, send(channel));
+    else expected = await nextLabel({ who, send }, channel, secondTag);
+    rows.push(expected);
+    assert.deepEqual(await listed(ask, "label-list", { channel }), expected);
+  }
+  assert.deepEqual(await listed(ask, "label-list-many", { channels: names }), { channels: rows });
+  return { who, send, ask };
+}
+
+type HeldTagger = Awaited<ReturnType<typeof heldTagger>>;
+
+async function nextLabel(agent: { who: Principal; send: (channel: string) => Send }, channel: string, value: string) {
+  const reply = await agent.send(channel)(value);
+  assert.ok(reply.ok, JSON.stringify(reply));
+  assert.deepEqual(reply.data, { channel, labelVersion: 2, status: "stored" });
+  const labels = [tag, value].sort();
+  await assertStored(agent.who, channel, 2, "add", value, labels);
+  return labelView(channel, labels, 2);
+}
+
+async function refuseHeldTags({ send, ask }: HeldTagger, channel: string, mode: "single" | "both" = "both", expected = denial) {
+  await checkRefused(send(channel), channel, { value: "status:refused", nonEmpty: true, expected });
+  const before = await audit(channel) as Parameters<typeof assertUnchanged>[1];
+  if (mode === "both") await listsRefusedAtEntry(ask, channel, undefined, expected);
+  else {
+    const answer = await ask("label-list", { channel });
+    assert.ok("reply" in answer && !answer.reply.ok, JSON.stringify(answer));
+    assert.deepEqual(answer.reply.error, expected);
+    assert.equal(answer.reply.data, undefined);
+  }
+  await assertUnchanged(channel, before);
+}
+
+async function narrowingChain(prefix: string, names: string[], scope = parentScope) {
+  const root = `${prefix}_root`;
+  const first = await startChild(await managerCaller(root, grant(root, scope, names)), `${prefix}_first`, names, scope);
+  const bearerCmd = first.seat.agent.config.userAuth?.bearerCmd;
+  assert.ok(bearerCmd);
+  const second = await startChild(await managerCaller(first.row.actor, first.row.lifecycleUid, bearerCmd), `${prefix}_second`, names);
+  return { first, second };
+}
+
+async function narrowOwn(x: string, y: string) {
+  const child = await hostedPair("cut_own_parent", "cut_own_child", [x, y]);
+  const agent = await heldTagger(child, [x, y]);
+  await changeAttestedReads(child.row, [x]);
+  const kept = await nextLabel(agent, x, "status:kept");
+  assert.deepEqual(await listed(agent.ask, "label-list", { channel: x }), kept);
+  await refuseHeldTags(agent, y, "single");
+  assert.deepEqual(await listed(agent.ask, "label-list-many", { channels: [x, y] }), { channels: [kept] });
+  await changeAttestedReads(child.row, [x, y], "restore");
+  const restored = await nextLabel(agent, y, "status:restored");
+  assert.deepEqual(await listed(agent.ask, "label-list-many", { channels: [x, y] }), { channels: [kept, restored] });
+  return "the held session kept X, lost Y, and recovered Y after restoration";
+}
+
+async function narrowChain(x: string, y: string) {
+  const { first, second } = await narrowingChain("cut_chain", [x, y]);
+  const agent = await heldTagger(second, [x, y]);
+  await changeAttestedReads(first.row, [x]);
+  await refuseHeldTags(agent, x);
+  await changeAttestedReads(second.row, [x]);
+  const kept = await nextLabel(agent, x, "status:kept");
+  assert.deepEqual(await listed(agent.ask, "label-list", { channel: x }), kept);
+  await refuseHeldTags(agent, y, "single");
+  assert.deepEqual(await listed(agent.ask, "label-list-many", { channels: [x, y] }), { channels: [kept] });
+  return "both grants had to fit before the descendant could tag X again";
+}
+
+async function restoreStarter(x: string, y: string) {
+  const { first, second } = await narrowingChain("restore_cut", [x, y]);
+  const agent = await heldTagger(second, [x, y]);
+  await changeAttestedReads(first.row, [x]);
+  await refuseHeldTags(agent, y);
+  await changeAttestedReads(first.row, [x, y], "restore");
+  assert.deepEqual(findManagedActor(stateDir, owner, second.row.actor), second.row);
+  const restored = await nextLabel(agent, y, "status:restored");
+  assert.deepEqual(await listed(agent.ask, "label-list", { channel: y }), restored);
+  assert.deepEqual(await listed(agent.ask, "label-list-many", { channels: [x, y] }), { channels: [labelView(x), restored] });
+  return "restoring the starter's channel restored the descendant's tag access";
+}
+
+async function restoreWithoutTags(x: string, y: string) {
+  const { first, second } = await narrowingChain("cut_scope", [x, y]);
+  const starter = await heldTagger(first, [x, y]);
+  const child = await heldTagger(second, [x, y], "status:second");
+  await changeAttestedReads(first.row, [x], "remove-tags");
+  for (const agent of [starter, child]) await refuseHeldTags(agent, x);
+  await changeAttestedReads(first.row, [x, y], "restore");
+  for (const agent of [starter, child]) {
+    await refuseHeldTags(agent, x);
+    await refuseHeldTags(agent, y);
+  }
+  return "both agents stay refused after both channels are restored to the starter";
+}
+
+async function replacedRestriction(x: string, y: string) {
+  const { first, second } = await narrowingChain("cut_file", [x, y]);
+  const agent = await heldTagger(second, [x, y]);
+  await changeAttestedReads(first.row, [x]);
+  await changeAttestedReads(second.row, [x]);
+  await nextLabel(agent, x, "status:kept");
+  const path = join(managedActorLedgerDir(stateDir), ledgerRowFilename(owner, first.row.actor));
+  const original = readFileSync(path), copy = `${path}.copy`;
+  writeFileSync(copy, original, { flag: "wx", mode: 0o600 });
+  renameSync(copy, path);
+  assert.deepEqual(readFileSync(path), original);
+  assert.throws(() => findManagedActor(stateDir, owner, first.row.actor), /unconfirmed original occurrence/);
+  await refuseHeldTags(agent, x, "both", unreadableGrant);
+  return "the byte-identical replacement made the starter's restricted grant unavailable";
+}
+
 // The comparison of grants lets an admin starter through without listing `tags` or the channel, so the label service must still
 // ask each link for them. The starter's row holds `admin` and `spawn` and never `tags`; the real Manager starts the child with
 // `tags` and the channel, because the spawn bound exempts an admin starter. No grant is written again, so the recorded edge still
 // names the starter's current grant and only the missing `tags` can refuse. The reply is the label service's own.
-async function adminWithoutTags(channel: string) {
+async function adminWithoutTags(channel: string, second: string) {
   const actor = "admin_parent";
-  const uid = grant(actor, ["admin", "spawn"], [channel]);
+  const names = [channel, second];
+  const uid = grant(actor, ["admin", "spawn"], names);
   const current = findInteractiveActor(stateDir, owner, actor);
-  assert.ok(current?.lifecycleUid === uid && current.scope.includes("admin") && !current.scope.includes("tags") && current.allowSubscribe.includes(channel));
-  const { seat, row } = await startChild(await managerCaller(actor, uid), "admin_child", [channel]);
-  assert.ok(row.scope.includes("tags") && row.allowSubscribe.includes(channel));
-  return checkDenied(await startedPrincipal(seat, "admin_child", row.lifecycleUid!), channel);
+  assert.ok(current?.lifecycleUid === uid && current.scope.includes("admin") && !current.scope.includes("tags") && names.every(name => current.allowSubscribe.includes(name)));
+  const { seat, row } = await startChild(await managerCaller(actor, uid), "admin_child", names);
+  assert.ok(row.scope.includes("tags") && names.every(name => row.allowSubscribe.includes(name)));
+  const who = await startedPrincipal(seat, row.actor, row.lifecycleUid);
+  await checkDenied(who, channel);
+  await seed(channel);
+  await seed(second);
+  const control = await hostedPair("admin_control_parent", "admin_control_child", names);
+  const controlAsk = await startedLists(control.seat, control.row);
+  await bothLists(controlAsk, channel, personTag);
+  assert.deepEqual(await listed(controlAsk, "label-list-many", { channels: names }), {
+    channels: names.map(channel => ({ channel, labelVersion: 1, labels: [personTag] })),
+  });
+  return listsRefusedAtEntry(await prepareCommands(who, listCommands), channel, second);
 }
 
 async function successor(channel: string) {
@@ -737,8 +1059,12 @@ async function successor(channel: string) {
   const { seat, row, uid } = await hostedPair(actor, "successor_child", channel);
   const { who, send } = await startedSender(seat, "successor_child", row.lifecycleUid!, channel);
   await firstEdit(who, channel, send);
+  const ask = await prepareCommands(who, listCommands);
+  await bothLists(ask, channel, tag);
   assert.equal(revokeActor(stateDir, owner, actor), true);
   assert.notEqual(grant(actor, parentScope, [channel]), uid);
+  await listsRefusedAtEntry(ask, channel);
+  assert.ok(seat.agent.transportConnected, "the child stays connected across the starter's replacement");
   return checkRefused(send, channel, { value: "status:successor", nonEmpty: true });
 }
 
@@ -747,10 +1073,11 @@ async function successor(channel: string) {
 // without holding them. No grant is written again and no row is edited: only the middle link's own row can refuse. The middle link
 // holds `run`, and so does its starter, because the Manager's issued caller (the accepted-row read its own spawn call needs) is minted only
 // to a managed seat with `run` whose parent holds `run`. Each step that must hold before the refusal is asked is a `setup` step.
-async function middleLink(channel: string, missing: "tags" | "read") {
+async function middleLink(channel: string, visible: string, missing: "tags" | "read") {
   const actor = `mid${missing}_root`, middle = `mid${missing}_mid`, leaf = `mid${missing}_leaf`;
-  const uid = grant(actor, ["admin", ...parentScope], [channel]);
-  const second = await setup("start the middle link", async () => startChild(await managerCaller(actor, uid), middle, missing === "read" ? [] : [channel],
+  const names = [channel, visible];
+  const uid = grant(actor, ["admin", ...parentScope], names);
+  const second = await setup("start the middle link", async () => startChild(await managerCaller(actor, uid), middle, missing === "read" ? [visible] : names,
     missing === "tags" ? ["admin", "spawn", "run"] : ["admin", "spawn", "run", "tags"]));
   await setup("the middle link holds exactly one of the two rights", async () => {
     const holdsTags = second.row.scope.includes("tags"), holdsRead = second.row.allowSubscribe.includes(channel);
@@ -759,12 +1086,40 @@ async function middleLink(channel: string, missing: "tags" | "read") {
   const child = await setup("start the child under the middle link", async () => {
     const bearerCmd = second.seat.agent.config.userAuth?.bearerCmd;
     assert.ok(bearerCmd, `${middle}: the launched configuration carries its own bearer command`);
-    const started = await startChild(await managerCaller(middle, second.row.lifecycleUid!, bearerCmd), leaf, [channel]);
-    assert.ok(started.row.scope.includes("tags") && started.row.allowSubscribe.includes(channel), `${leaf}: the child holds both rights`);
+    const started = await startChild(await managerCaller(middle, second.row.lifecycleUid, bearerCmd), leaf, names);
+    assert.ok(started.row.scope.includes("tags") && names.every(name => started.row.allowSubscribe.includes(name)), `${leaf}: the child holds both rights`);
     return started;
   });
   await setup("a person stores a label first", () => seed(channel));
-  return checkDenied(await setup("the child's own credential", () => startedPrincipal(child.seat, leaf, child.row.lifecycleUid!)), channel, { nonEmpty: true });
+  await setup("a person stores a label on the second channel", () => seed(visible));
+  const who = await setup("the child's own credential", () => startedPrincipal(child.seat, leaf, child.row.lifecycleUid));
+  const edit = await checkDenied(who, channel, { nonEmpty: true });
+  const ask = await prepareCommands(who, listCommands);
+  if (missing === "tags") {
+    const control = await hostedPair("midtags_control_parent", "midtags_control_child", names);
+    const controlAsk = await startedLists(control.seat, control.row);
+    await bothLists(controlAsk, channel, personTag);
+    assert.deepEqual(await listed(controlAsk, "label-list-many", { channels: names }), {
+      channels: names.map(channel => ({ channel, labelVersion: 1, labels: [personTag] })),
+    });
+    return listsRefusedAtEntry(ask, channel, visible);
+  }
+  const control = await prepareCommands(await launcherPrincipal(), listCommands);
+  await bothLists(control, channel, personTag);
+  const expected = { channel: visible, labelVersion: 1, labels: [personTag] };
+  const visibleOnly = await observed(() => listed(ask, "label-list-many", { channels: [visible] }));
+  assert.deepEqual(visibleOnly.result, { channels: [expected] });
+  assert.ok(visibleOnly.counted.discovery > 0 && visibleOnly.counted["row read"] > 0, visibleOnly.text);
+  const { result, counted } = await observed(() => listed(ask, "label-list-many", { channels: names }));
+  assert.deepEqual(result, { channels: [expected] });
+  assert.deepEqual([counted.discovery, counted["row read"]], [visibleOnly.counted.discovery, visibleOnly.counted["row read"]],
+    "the unreadable name adds no discovery or row reads");
+  const single = await observed(() => ask("label-list", { channel }));
+  assert.ok("reply" in single.result && !single.result.reply.ok);
+  assert.deepEqual(single.result.reply.error, denial);
+  assert.equal(single.counted.discovery, 0);
+  assert.equal(single.counted["row read"], 0);
+  return `edit refused: ${edit}; list refused, batch returned only ${visible}`;
 }
 
 // The root of a three-link chain is revoked while the child stays connected with a call it prepared earlier. The edit that worked
@@ -780,31 +1135,32 @@ async function revokedRoot(channel: string) {
   });
   const { who, send } = await setup("the child's own credential and call", () => startedSender(child.seat, leaf, child.row.lifecycleUid!, channel));
   await setup("the child's first edit stores a label", () => firstEdit(who, channel, send));
+  const ask = await prepareCommands(who, listCommands);
+  await bothLists(ask, channel, tag);
   assert.equal(revokeActor(stateDir, owner, actor), true);
   const revoked = await checkRefused(send, channel, { value: "status:revoked", nonEmpty: true });
+  await listsRefusedAtEntry(ask, channel);
   assert.notEqual(grant(actor, parentScope, [channel]), uid);
+  await listsRefusedAtEntry(ask, channel);
   assert.ok(child.seat.agent.transportConnected, "the grandchild stays connected");
   return `revoked: ${revoked}; root granted again under a new lifecycle: ${await checkRefused(send, channel, { value: "status:regranted", nonEmpty: true })}`;
 }
 
-async function listsAndPurge(channel: string) {
+async function purgeRefused(channel: string) {
   const { seat, row } = await hostedPair("lists_parent", "lists_child", channel);
-  const who = await startedPrincipal(seat, "lists_child", row.lifecycleUid!);
+  const who = await startedPrincipal(seat, "lists_child", row.lifecycleUid);
   await firstEdit(who, channel);
+  const ask = await prepareCommands(who, [...listCommands, DISPLAY_LABEL_PURGE]);
+  await bothLists(ask, channel, tag);
   const before = await audit(channel) as Parameters<typeof assertUnchanged>[1];
-  const out: string[] = [];
-  for (const [command, args] of [["label-list", { channel }], ["label-list-many", { channels: [channel] }]] as const) {
-    const answered = await commandReply(who, command, args, "tags");
-    assert.ok("reply" in answered && !answered.reply.ok, `${command}: ${JSON.stringify(answered)}`);
-    assert.deepEqual(answered.reply.error, denial);
-    await assertUnchanged(channel, before);
-    out.push(`${command}: answered by Auth with ${JSON.stringify(answered.reply.error)}`);
-  }
-  const purge = await commandReply(who, "label-purge", { channel }, "admin");
+  const purge = await ask(DISPLAY_LABEL_PURGE, { channel });
   assert.ok("thrown" in purge && brokerRefused(purge.thrown), `label-purge: ${JSON.stringify(purge)}`);
   await assertUnchanged(channel, before);
-  out.push(`label-purge: refused by the broker, which holds no purge request right for this credential`);
-  return out.join("; ");
+  const person = await prepareCommands(await launcherPrincipal(), [DISPLAY_LABEL_PURGE]);
+  const control = await person(DISPLAY_LABEL_PURGE, { channel });
+  assert.ok("reply" in control && control.reply.ok, JSON.stringify(control));
+  assert.deepEqual(control.reply.data, { channel, result: "cleared" });
+  return "both lists succeed; the broker refuses the child's purge, and the person's purge succeeds";
 }
 
 // The row file is overwritten and put back. Its identity changes, so neither its agent nor its starter is used again.
@@ -826,6 +1182,21 @@ async function unreadable() {
   await firstEdit(other.who, starter, other.send);
   const second = await unreadableAndRestored(join(actorLedgerDir(stateDir), ledgerRowFilename(owner, "unreadp_parent")), other.send, starter);
   return `the child's own row file: ${first}; the starter's row file: ${second}`;
+}
+
+async function unreadableLists(channel: string, target: "child" | "starter") {
+  const parent = `broken_${target}_parent`, child = `broken_${target}_child`;
+  const { seat, row } = await hostedPair(parent, child, channel);
+  await seed(channel);
+  const ask = await startedLists(seat, row);
+  await bothLists(ask, channel, personTag);
+  const path = join(target === "child" ? managedActorLedgerDir(stateDir) : actorLedgerDir(stateDir), ledgerRowFilename(owner, target === "child" ? child : parent));
+  const original = readFileSync(path);
+  // Restore fixture bytes on exit; rewriting the file does not restore its grant occurrence.
+  writeFileSync(path, "{");
+  try { await listsRefusedAtEntry(ask, channel, undefined, unreadableGrant); }
+  finally { writeFileSync(path, original); }
+  return `both lists report unavailable for an unreadable ${target} row after passing with the original grant`;
 }
 
 // HANDLER CELL (what the label service in Auth answers to the child's own label call). STAND-IN: the test rewrites one field of a
@@ -930,7 +1301,8 @@ async function runEdge(channel: string) {
   const occurrence = { kind: "run-admission" as const, runId: "stand-in-run", admissionDigest: contractDigest({ standIn: "run-admission" }) };
   const { who, kind } = await suppliedPrincipal("run_parent", "run_edge_child", channel, occurrence);
   assert.equal(kind, "run-admission");
-  return checkDenied(who, channel, { nonEmpty: true });
+  await checkDenied(who, channel, { nonEmpty: true });
+  return listsRefusedWithControl(who, channel, "run_edge");
 }
 
 // STAND-IN: the root of the chain belongs to another owner and holds `admin`, `tags` and the channel, so the ledger's cross-owner rule exempts it and
@@ -943,7 +1315,14 @@ async function foreignRoot(channel: string) {
     assert.equal(findManagedActor(stateDir, owner, "foreign_child")?.parent, `u_${"b".repeat(26)}.foreign_parent`);
     return supplied;
   });
-  return checkDenied(who, channel, { nonEmpty: true });
+  await checkDenied(who, channel, { nonEmpty: true });
+  return listsRefusedWithControl(who, channel, "foreign_root");
+}
+
+async function listsRefusedWithControl(who: Principal, channel: string, name: string) {
+  const { seat, row } = await hostedPair(`${name}_control_parent`, `${name}_control_child`, channel);
+  await bothLists(await startedLists(seat, row), channel, personTag);
+  return listsRefusedAtEntry(await prepareCommands(who, listCommands), channel);
 }
 
 // STAND-IN control: the same supplied row with an issued-spawn occurrence reaches the walk and is admitted.
@@ -967,7 +1346,9 @@ async function foreground(channel: string) {
   const row = findManagedActor(stateDir, owner, actor);
   assert.ok(row?.custody?.kind === "foreground" && row.scope.includes("tags") && row.allowSubscribe.includes(channel) && row.originalDelegation === undefined);
   const token = (await post<{ token: string }>("/exchange", { owner, actor, actorToken })).token;
-  return checkDenied({ caller: { owner, actor, uid }, token }, channel, { nonEmpty: true });
+  const who = { caller: { owner, actor, uid }, token };
+  await checkDenied(who, channel, { nonEmpty: true });
+  return listsRefusedWithControl(who, channel, "foreground");
 }
 
 // STAND-IN: the edge is supplied by the test. The ledger writer refuses a recorded edge on a row that is not hosted.
@@ -991,17 +1372,21 @@ async function chatSession(channel: string) {
   assert.equal(findActorUnified(stateDir, owner, opened.actor), undefined, "a chat session has no grant row");
   const { token } = await post<{ token: string }>("/chat-session/bearer", { idpToken, actor: opened.actor, holderProof });
   const before = await audit(channel) as Parameters<typeof assertUnchanged>[1];
-  const outcome = await addLabel({ caller: { owner, actor: opened.actor, uid: opened.lifecycleUid }, token }, channel)
-    .then(reply => ({ reply }), (thrown: unknown) => ({ thrown }));
-  await assertUnchanged(channel, before);
-  if ("reply" in outcome) {
-    assert.ok(!outcome.reply.ok);
-    assert.deepEqual(outcome.reply.error, denial);
-    return `answered by Auth: ${JSON.stringify(outcome.reply.error)}`;
+  const commands = [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE];
+  const ask = await prepareCommands({ caller: { owner, actor: opened.actor, uid: opened.lifecycleUid }, token }, commands);
+  const person = await prepareCommands(await launcherPrincipal(), commands);
+  const argsFor = (command: typeof commands[number]) => command === DISPLAY_LABEL_LIST_MANY ? { channels: [channel] }
+    : command === DISPLAY_LABEL_PURGE || command === DISPLAY_LABEL_COMMANDS.list ? { channel } : { channel, tag };
+  for (const command of commands) {
+    const outcome = await ask(command, argsFor(command));
+    assert.ok("thrown" in outcome && brokerRefused(outcome.thrown), `${command}: ${JSON.stringify(outcome)}`);
   }
-  assert.ok(outcome.thrown instanceof EpEnvelopeError, String(outcome.thrown));
-  assert.deepEqual({ code: outcome.thrown.code, outcome: outcome.thrown.outcome }, { code: "permission-denied", outcome: "not-executed" });
-  return `refused before Auth, ${brokerRefused(outcome.thrown) ? "by the broker" : "by the client library"}: ${outcome.thrown.message}`;
+  await assertUnchanged(channel, before);
+  for (const command of commands) {
+    const control = await person(command, argsFor(command));
+    assert.ok("reply" in control && control.reply.ok, `${command}: ${JSON.stringify(control)}`);
+  }
+  return "the broker refused all six chat label commands and the person's own connection ran all six";
 }
 
 async function ownRevoke(channel: string) {
@@ -1044,32 +1429,27 @@ try {
     }
     return stored.join("; ");
   });
-  await cell("REFUSAL the starter's tags are removed and granted again; the child stays connected and refused", () => withdrawn("labels.withdrawn"));
+  await cell("REFUSAL edits and both lists stay refused after the starter's tags are removed and granted again", () => withdrawn("labels.withdrawn"));
   await cell("REFUSAL a grandparent's tags are removed and granted again; the grandchild is refused", () => ancestor("labels.ancestor"));
-  await cell("REFUSAL a started child of an admin starter that does not hold tags is refused by the label service", () => adminWithoutTags("labels.adminstarter"));
-  await cell("REFUSAL a middle link without tags, between a root and a child that hold them, is refused by the label service", () => middleLink("labels.midtags", "tags"));
-  await cell("REFUSAL a middle link without the channel read, between a root and a child that hold it, is refused by the label service", () => middleLink("labels.midread", "read"));
-  await cell("REFUSAL the root of a three-link chain is revoked and granted again; the grandchild stays connected and refused", () => revokedRoot("labels.revokedroot"));
-  await cell("REFUSAL a successor takes the starter's name; the child is refused", () => successor("labels.successor"));
-  await cell("REFUSAL a verified started agent cannot list, list many or purge", () => listsAndPurge("labels.lists"));
   await cell("CONTROL a person's list reads the label row and the recorder sees it", () => personListControl("labels.listperson"));
-  await cell("CONTROL the same started child edits", async () => {
-    listChild = await listPair("labels.listown", "labels.listsecond");
-    return `the child's add was stored with the child named as an agent: ${JSON.stringify(await audit("labels.listown"))}`;
-  });
-  // Both refusals are the label service's own reply in Auth, with the recorder on its own connection.
-  await cell("REFUSAL a started child that may edit is refused at the first check of list, before any discovery or label read",
-    () => listRefusedAtEntry(mayEditChild(), "labels.listown", "labels.listsecond", 0));
-  await cell("REFUSAL a started child that may edit is refused at the first check of list-many, before any discovery or label read",
-    () => listRefusedAtEntry(mayEditChild(), "labels.listown", "labels.listsecond", 1));
-  await cell("CONTROL the same child still sets after the two refusals", async () => {
-    const who = mayEditChild(), channel = "labels.listown";
-    const reply = await addLabel(who, channel, "set", "status:done");
-    assert.ok(reply.ok, JSON.stringify(reply));
-    assert.deepEqual(reply.data, { channel, labelVersion: 2, status: "stored" });
-    await assertStored(who, channel, 2, "set", "status:done", ["status:done"]);
-    return `set ${JSON.stringify(reply.data)} read back ${JSON.stringify(await audit(channel))}`;
-  });
+  await cell("REFUSAL a started child of an admin starter without tags cannot edit or list", () => adminWithoutTags("labels.adminstarter", "labels.adminsecond"));
+  await cell("REFUSAL a middle link without tags refuses the whole list and batch", () => middleLink("labels.midtags", "labels.midtagsecond", "tags"));
+  await cell("A middle link without channel read omits the name from a batch and refuses the single list", () => middleLink("labels.midread", "labels.midreadsecond", "read"));
+  await cell("REFUSAL the grandchild cannot edit or list after its root is revoked and granted again", () => revokedRoot("labels.revokedroot"));
+  await cell("REFUSAL the child cannot edit or list after a successor takes the starter's name", () => successor("labels.successor"));
+  await cell("A verified started agent can list, and the broker refuses purge", () => purgeRefused("labels.lists"));
+  await cell("A started agent lists the person's tag in MCP and the same version by direct call", () => comparePersonList("labels.listown"));
+  await cell("A started agent's batch returns both rows in request order", () => orderedBatch("labels.batchfirst", "labels.batchsecond"));
+  await cell("A started agent that loses one channel keeps tagging the other, and gets the first back", () => narrowOwn("labels.cutownx", "labels.cutowny"));
+  await cell("An agent started by a narrowed one is refused until its own grant fits", () => narrowChain("labels.cutchainx", "labels.cutchainy"));
+  await cell("A starter that gets its channel back gives it back to the agent it started", () => restoreStarter("labels.restorex", "labels.restorey"));
+  await cell("Channels given back do not give tags back", () => restoreWithoutTags("labels.cutscopex", "labels.cutscopey"));
+  await cell("A narrowed grant whose file was replaced by an identical copy answers unavailable, not a refusal of the right", () => replacedRestriction("labels.cutfilex", "labels.cutfiley"));
+  await cell("Unreadable names give the same answer whether present or absent", () => hiddenNames("labels.hiddenvisible", "labels.hiddenexisting"));
+  await cell("Losing the starter's tags during a list withholds the reply data", () => revokeDuringList("labels.readtags", "tags"));
+  await cell("Losing the starter's channel read during a batch withholds the reply data", () => revokeDuringList("labels.readheld", "read"));
+  await cell("An unreadable child grant makes both lists unavailable", () => unreadableLists("labels.unreadlistchild", "child"));
+  await cell("An unreadable starter grant makes both lists unavailable", () => unreadableLists("labels.unreadlistparent", "starter"));
   await cell("UNAVAILABLE a started child's grant record that cannot be read is not a refusal", unreadable);
   const mal = (name: string) => `UNAVAILABLE ${name}`;
   await cell(mal("a starter's grant row with a list entry that is not a string is not a denial"), () =>
@@ -1093,17 +1473,15 @@ try {
   await cell("FOCUSED the comparison's deliberate overreach refusal carries the spawner-refusal type and its message", focusedRefusal);
   await cell("FOCUSED a list entry that is not a string makes the comparison fail with something that is not that refusal", focusedMalformedEntry);
   // The row of this cell is supplied by the test: no run was launched. The label service answers the refusal.
-  await cell("REFUSAL a supplied row whose edge records a start by a run (no real run launched) is refused by the label service", () => runEdge("labels.runedge"));
+  await cell("REFUSAL a supplied row recording a start by a run (no real run launched) cannot edit or list", () => runEdge("labels.runedge"));
   await cell("CONTROL a supplied edge that records an issued spawn is admitted", () => spawnEdge("labels.spawnedge"));
-  await cell("REFUSAL a supplied edge whose root belongs to another owner and holds admin, tags and the channel is refused by the label service", () => foreignRoot("labels.foreignroot"));
-  await cell("REFUSAL a connected personal conversation is refused by direct call", () => foreground("labels.foreground"));
+  await cell("REFUSAL a supplied edge whose root belongs to another owner cannot edit or list", () => foreignRoot("labels.foreignroot"));
+  await cell("REFUSAL a connected personal conversation cannot edit or list", () => foreground("labels.foreground"));
   // The edge is supplied by the test. The ledger writer refuses it, so no row exists and the label service is not reached.
   await cell("REFUSAL a supplied edge on a foreground row is refused by the ledger writer", () => foregroundWithEdge("labels.supplied"));
-  // The broker refuses the direct call, so the label service is not reached. The cell body would also accept an answer from the
-  // label service; the runs recorded the broker's refusal.
-  await cell("REFUSAL a chat session's direct label call is refused by the broker, not by the label service", () => chatSession("labels.chat"));
+  await cell("REFUSAL the broker refuses a chat session on all six label commands", () => chatSession("labels.chat"));
   await cell("REFUSAL the child's own grant is revoked and granted again; the new credential is refused at exchange", () => ownRevoke("labels.ownrevoke"));
-  await cell("REFUSAL an alias-only child from an agent file is not a root", () => legacy("labels.legacy"));
+  await cell("REFUSAL an alias-only child from an agent file cannot edit or list", () => legacy("labels.legacy"));
   // The broker answers this one: the child holds no label publish right, and the client throws its refusal. The label service is not reached.
   await cell("REFUSAL a child whose own grant lacks tags is refused by the broker, not by the label service", () => missingTags("labels.scope"));
   await cell("REFUSAL a parent that holds tags but not the channel read cannot hand it on", () => missingRead("labels.read"));
@@ -1120,5 +1498,5 @@ try {
 console.log(`STARTED AGENT DISPLAY LABELS: ${JSON.stringify(counts)}; ${checked} stored-record comparisons`);
 emitSentinel({ passed: counts.PASS, failed: counts.FAIL + counts.NOT_REACHED });
 if (counts.FAIL || counts.NOT_REACHED) process.exitCode = 1;
-assert.deepEqual(counts, { PASS: 39, FAIL: 0, NOT_REACHED: 0 });
-assert.equal(checked, 64);
+assert.deepEqual(counts, { PASS: 47, FAIL: 0, NOT_REACHED: 0 });
+assert.equal(checked, 99);
