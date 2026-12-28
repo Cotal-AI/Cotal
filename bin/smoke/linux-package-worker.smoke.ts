@@ -92,8 +92,8 @@
  *  W66 RED: a pointer that is a symlink to a valid pointer is not followed: with 40 ended runs it reads as unreadable, so the
  *      check prunes nothing, the run it names included;
  *  W67 RED: a downloaded package whose file name starts with a dash reaches dpkg-deb and dpkg as ./<name>, never as an option;
- *  W51 RED: `dnf` resolving to dnf-3 from a package older than 4.20 ends `failed unsupported` at check, changed no, before any dnf
- *      call: no version read, no lookup, no decision, nothing fetched;
+ *  W51 RED: `dnf` resolving to dnf-3 from a package older than 4.20 ends `failed unsupported` at check, changed no, after exactly
+ *      one version read: no lookup, no decision, nothing fetched;
  *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way after exactly one version read;
  * The unresolved pause. "U" is a genuine unresolved attempt: after P, an install the worker itself was stopped in during the install
  * command (the W9 stop), so last-install.json names U, U's run file is at running/install/maybe, and last-installed.json still
