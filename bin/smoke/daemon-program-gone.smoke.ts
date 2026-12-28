@@ -231,7 +231,11 @@ await cell("a receipt for a different native mechanism does not prove removal", 
   } else {
     const paths = record("foreign-mechanism", node, program);
     const unitPath = join(paths.state, "cotal-daemon.service");
-    const bytes = task([node, program, "daemon", "serve"]);
+    // The script the task really runs. The renderer turns a CLI entry into a Windows path, which no other system can look up.
+    const script = join(packageDir, "dist", "daemon-native.js");
+    const bytes = task([node, script, "daemon", "serve"]);
+    assert.deepEqual(recordedTaskFiles(bytes), [node, script]);
+    assert.equal(packageRemoved(script), "gone", "read as a task's, these files would say removed");
     writeFileSync(unitPath, bytes);
     writeReceipt(paths, { v: 1, mechanism: "scheduled-task", unit: "cotal-daemon", unitPath, unitSha256: createHash("sha256").update(bytes).digest("hex"), installedAt: "2026-12-28T00:00:00Z" });
     assert.equal(recordedPackageRemoved(paths), false);
