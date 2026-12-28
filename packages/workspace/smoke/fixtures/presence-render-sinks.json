@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1304,
+    "total": 1333,
     "honest-text": 77,
     "presence-only-glyph/count": 146,
     "command-ack": 26,
-    "non-render/control": 1055
+    "non-render/control": 1084
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -3812,9 +3812,51 @@
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "yielded: status });\n    return r;\n  }\n\n  /** Drop an acti",
+      "anchor": "this.askEnding(id, status, opts)",
       "class": "non-render/control",
-      "rationale": "The run turn's yield status (done, blocked or handoff) the manager accepted, kept so a later yield is refused with it; it is not presence status."
+      "rationale": "Turn-yield request: passes the caller's yield status to the manager; it is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "this.sendYield(t.goalId, status, opts)",
+      "class": "non-render/control",
+      "rationale": "Turn-yield request: passes the caller's yield status to the manager; it is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": ", opts);\n    if (!r.ok) return r;\n    this.yieldedSincePu",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "nded.\n    const state = endingOf(r);\n    if (state !== \"suc",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: reads the ending the manager named for a turn, to word a refusal; it is not presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "s const } : {}) });\n    return r;\n  }\n\n  private sendYiel",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "this.sendYield(goalId, status, opts)",
+      "class": "non-render/control",
+      "rationale": "Turn-yield request: passes the caller's yield status to the manager; it is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "   const state = r.ok ? endingOf(r) : undefined;\n    // An ",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: reads the ending the manager named for a turn, to word a refusal; it is not presence status."
     },
     {
       "path": "extensions/connector-core/src/feedback.ts",
@@ -4427,13 +4469,6 @@
       "kind": "status-token",
       "anchor": "{l.subject} --full`)}`, \"waiting\")]);\n      else if (l.ac",
       "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/agent-turns.ts",
-      "kind": "derived-output",
-      "anchor": "f\" } });\n    if (!r.ok) return r;\n    this.yieldedSincePu",
-      "class": "non-render/control",
-      "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
     },
     {
       "path": "extensions/connector-core/src/agent-presence.ts",
@@ -6969,6 +7004,174 @@
       "anchor": "hasNoSeatOwner(census, roster, peer)",
       "class": "non-render/control",
       "rationale": "The ownership predicate determines whether foreground recovery advice applies without printing presence status."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "    const probe = await resolveControlTarget(flags, \"control-caller-privileged\", on, { onRefusal: \"throw\" });\n    const pin = on ?? ",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin, pinAdvice)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "managerSelection(values, pin, probe)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "askLaunchFolder(selection, flags, pin)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "resolveLaunchingSeat(flags, on)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "  let t = seat ?? await resolveControlTarget(flags, \"control-caller-privileged\", on, { onRefusal: \"throw\" });\n  recordOperationSpace",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "refreshRegistrationPolicy(t)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`space \"${t.space}\" requires the event plane by registration policy; no launch was submitted`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "refuseUnregisteredManager(t.space, t.server, t.auth, on, pinAdvice)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "refuseRuntimeHere(values.runtime.trim(), t, on ?? t.auth.managerInstanceId, live)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "length > 1)\n      throw ambiguousResume(live);\n    // Without a flag ",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "launchAgentOrExit(t, on, { name: ref, config: managerConfigRef, defaultAgent })",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "prepareManagedResume({ ...flags, space: t.space, server: t.server }, t, on, live, values.resume, agent, seat !== undefined)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "resumeLaunchFolder(values, flags, t, on)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`${managerConfigRef} · manager execution host`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "settleHeldName(flags, start, (o) => \"value\" in o && !o.value.ok && o.value.nativeOutcome === \"not-executed\"\n      ? heldAnswer({ code: o.value.code, details: o.value.details, message: o.value.error ?? \"\" }, values.name) : undefined, meshRelease(mesh))",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "unservedClassLaunch(seat ? undefined : flags, t, values.agent ?? defaultAgent, { target, native })",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`manager instance ${on} did not answer, so the launch was not sent and nothing was launched`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "unansweredClassLaunch(t, { target, native: { code: reply.code, ...(reply.error ? { detail: oneLine(reply.error) } : {}) } })",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`no persona \"${ref}\"`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "managersWithPersona(flags, reply.managerInstanceId ?? on, ref)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`persona \"${ref}\"`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`nothing was launched; in the project shown above on the manager's host, run ${codeSpan(`cotal persona create default --space ${shellWord(t.space)} --prompt 'You are an agent on the Cotal mesh.' --subscribe ''`)}, then run the spawn again`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`cotal persona create default --space ${shellWord(t.space)} --prompt 'You are an agent on the Cotal mesh.' --subscribe ''`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
     },
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",

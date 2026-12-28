@@ -482,6 +482,9 @@ messages remain queued. A notification-only reader or an oversized message uses
 `Cotal: a new message for connection_id <id>. Read it with cotal_inbox.` and a bounded preview.
 A preview is incomplete; Claude reads its contents through the inbox. An inline batch also names
 how many other messages remain pending.
+In a personal conversation, ordinary channel posts do not enter a new inline offer in `dnd` or
+`focus`, even when a direct message or mention wakes the conversation. Buffered posts stay readable
+in the inbox. An inline offer already in progress keeps its delivery path if attention changes.
 
 The transcript shows a compact Cotal indicator. Expand it to inspect the delivery or preview.
 This changes only the display. Presentation observes only prompt rows; in-turn appends use their
