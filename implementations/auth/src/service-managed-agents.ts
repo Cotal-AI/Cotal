@@ -1,6 +1,6 @@
 /** The authority plane's managed-agent family: retained-agent validation, managed-agent enrollment and
  *  its verification, prepare-retirement, and the managed runtime check. */
-import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession } from "@cotal-ai/core";
+import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession, sessionTransferOf } from "@cotal-ai/core";
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
@@ -172,6 +172,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           assertWithinSpawnerGrant(opts.dir, { ...grant, parent: spawner.parent }, "spawn", enabled);
         }
         const receiver = sessionTransferReceiver(opts.dir, owner, t.actor, spawner?.parent ?? existing?.parent ?? "");
+        const transfer = sessionTransferOf(t.actor);
         const handoffChild = { grant, instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid,
           enrollmentDigest: t.tokenHash, runId: r.spawn?.runId ?? null };
         const heldRetry = existing?.tokenHash === t.tokenHash ? existing : undefined;
@@ -235,6 +236,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
             lifecycleUid,
             tokenHash: t.tokenHash,
             custody,
+            ...(transfer !== undefined ? { sessionTransfer: transfer } : {}),
           };
           const row = tx.grantManaged(child, enabled, proof && captureManagedParent(tx.read, space, child, proof, enabled, assertWithinRunDelegation, opts.dir));
           return { lifecycleUid, row, wrote: true };

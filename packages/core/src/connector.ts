@@ -463,6 +463,9 @@ export interface SavedSessionInfo {
    *  is unchanged, a different one after any write to it. It stays on the Manager's host. A Manager
    *  binds a handle to it and refuses the fork when the record's revision changed since the listing. */
   revision: string;
+  /** The bytes that {@link ConnectorSessions.exportFile} writes for the session at this revision. A row without it
+   *  can't move to another computer. No listing shows it: a Manager answers it to a person who asks to send it. */
+  size?: number;
   state: "saved" | "active" | "archived" | "unknown";
 }
 

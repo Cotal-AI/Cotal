@@ -481,8 +481,7 @@ export class CommandDispatch {
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
       harnessSessions: (ctx) => this.serveGated(ctx, () => this.serveHarnessSessions(ctx)),
-      chatReceive: (ctx) => this.serveGated(ctx, () => this.sessionTransfers().receive(args(ctx) as unknown as ChatReceiveInput, ctx.subject.caller, servedRequestSubject(this.config.space, ctx))),
-      chatSend: (ctx) => this.serveGated(ctx, () => this.sessionTransfers().send(args(ctx) as unknown as ChatSendInput, ctx.subject.caller, servedRequestSubject(this.config.space, ctx))),
+      ...this.sessionTransferHandlers(),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);
@@ -684,10 +683,17 @@ export class CommandDispatch {
     catch { throw new EpEnvelopeError("unavailable", "The computer service could not confirm application versions."); }
   }
 
-  /** The transfers of saved sessions. NONE serves no host. */
-  private sessionTransfers(): ManagerParts["seatLaunch"]["sessionTransfers"] {
-    if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
-    return this.parts.seatLaunch.sessionTransfers;
+  /** `chat-receive` and `chat-send`. NONE serves no host. */
+  private sessionTransferHandlers() {
+    const transfers = (): ManagerParts["seatLaunch"]["sessionTransfers"] => {
+      if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+      return this.parts.seatLaunch.sessionTransfers;
+    };
+    const asked = <T>(ctx: EpServeContext) => [(ctx.request.args ?? {}) as unknown as T, ctx.subject.caller, servedRequestSubject(this.config.space, ctx)] as const;
+    return {
+      chatReceive: (ctx: EpServeContext) => this.serveGated(ctx, () => transfers().receive(...asked<ChatReceiveInput>(ctx))),
+      chatSend: (ctx: EpServeContext) => this.serveGated(ctx, () => transfers().send(...asked<ChatSendInput>(ctx))),
+    };
   }
 
   /** `harness-sessions`, for the caller the broker authenticated. NONE serves no host. */

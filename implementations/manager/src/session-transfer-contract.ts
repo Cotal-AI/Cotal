@@ -1,5 +1,6 @@
-/** `chat-receive` and `chat-send` (SPEC 13.22, a saved session from another computer). A person asks the target for a
- *  receiver, the source for the file, and the target again to take it. Minted where `harness-sessions` is. */
+/** `chat-receive` and `chat-send` (SPEC 13.22, a saved session from another computer). A person asks the source for the
+ *  size, the target for a receiver, the source for the file, and the target again to take it. Minted where
+ *  `harness-sessions` is. */
 const uid = () => ({ type: "string", pattern: "^[a-z0-9]{26,32}$" }) as const;
 const transfer = () => ({ type: "string", pattern: "^[0-9a-f]{32}$" }) as const;
 const handle = () => ({ type: "string", pattern: "^ncs1_[A-Za-z0-9_-]{24,96}$" }) as const;
@@ -27,19 +28,23 @@ export const CHAT_RECEIVE_OUTPUT_SCHEMA = closed(
 );
 export const CHAT_SEND_INPUT_SCHEMA = {
   oneOf: [
+    closed({ handle: handle(), measure: { const: true } }),
     closed({ handle: handle(), transfer: transfer(), target: closed({ instanceId: uid() }), receiver: receiver() }),
     closed({ transfer: transfer() }),
     closed({ transfer: transfer(), end: { const: true } }),
   ],
 } as const;
-export const CHAT_SEND_OUTPUT_SCHEMA = closed(
-  { transfer: transfer(), state: { enum: ["sending", "sent", "ended"] } },
-  { size: bytes(), sent: bytes(), file: file(), reason: reason() },
-);
+export const CHAT_SEND_OUTPUT_SCHEMA = {
+  oneOf: [
+    closed({ size: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }),
+    closed({ transfer: transfer(), state: { enum: ["sending", "sent", "ended"] } }, { size: bytes(), sent: bytes(), file: file(), reason: reason() }),
+  ],
+} as const;
 
 type FileRef = { digest: string; ref: string };
 type Receiver = { actor: string; lifecycleUid: string };
 export type ChatReceiveInput = { agent: string; cwd: string; size: number; source: { instanceId: string } } | { transfer: string; file?: FileRef; end?: true };
 export type ChatReceiveOutput = { transfer: string; state: "open" | "receiving" | "ready" | "ended"; expiresAt: string; receiver?: Receiver; received?: number; handle?: string; reason?: string };
-export type ChatSendInput = { handle: string; transfer: string; target: { instanceId: string }; receiver: Receiver } | { transfer: string; end?: true };
-export type ChatSendOutput = { transfer: string; state: "sending" | "sent" | "ended"; size?: number; sent?: number; file?: FileRef; reason?: string };
+export type ChatSendInput = { handle: string; measure: true } | { handle: string; transfer: string; target: { instanceId: string }; receiver: Receiver } | { transfer: string; end?: true };
+export type ChatSendOutput = { size: number } | ChatSendState;
+export type ChatSendState = { transfer: string; state: "sending" | "sent" | "ended"; size?: number; sent?: number; file?: FileRef; reason?: string };

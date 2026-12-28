@@ -10,7 +10,7 @@ import {
 } from "@cotal-ai/core";
 import type { ExecutionConnector } from "./execution-connector.js";
 import { sameCaller, type HarnessSessions, type SessionForTransfer } from "./harness-sessions.js";
-import type { ChatReceiveInput, ChatReceiveOutput, ChatSendInput, ChatSendOutput } from "./session-transfer-contract.js";
+import type { ChatReceiveInput, ChatReceiveOutput, ChatSendInput, ChatSendOutput, ChatSendState } from "./session-transfer-contract.js";
 import { openSessionCopy, roomForSession, type SessionCopy } from "./session-transfer-file.js";
 import { TransferName, type TransferNameHost } from "./session-transfer-name.js";
 
@@ -68,7 +68,7 @@ interface Receive extends Transfer {
   handle?: string;
 }
 interface Send extends Transfer {
-  state: ChatSendOutput["state"];
+  state: ChatSendState["state"];
   readonly asked: string;
   readonly target: string;
   size?: number;
@@ -118,6 +118,7 @@ export class SessionTransfers {
   /** `chat-send`: this Manager is the source. */
   async send(input: ChatSendInput, caller: EpCaller, served: string): Promise<ChatSendOutput> {
     const names = this.names(caller);
+    if ("measure" in input) return { size: await this.host.sessions.sizeForTransfer(input.handle, caller) };
     let transfer: Send;
     if ("handle" in input) transfer = await this.start(names, input, caller, served);
     else {
@@ -212,7 +213,7 @@ export class SessionTransfers {
     return file;
   }
 
-  private async start(names: TransferNameHost, input: Extract<ChatSendInput, { handle: string }>, caller: EpCaller, served: string): Promise<Send> {
+  private async start(names: TransferNameHost, input: Extract<ChatSendInput, { receiver: unknown }>, caller: EpCaller, served: string): Promise<Send> {
     const asked = JSON.stringify([input.handle, input.target.instanceId, input.receiver.actor, input.receiver.lifecycleUid]);
     const known = this.sends.get(input.transfer);
     if (known) {

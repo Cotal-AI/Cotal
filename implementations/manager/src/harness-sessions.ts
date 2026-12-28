@@ -88,6 +88,8 @@ interface Page {
 
 export const sameCaller = (a: EpCaller, b: EpCaller): boolean => a.owner === b.owner && a.actor === b.actor && a.uid === b.uid;
 const tableFull = (): EpEnvelopeError => new EpEnvelopeError("resource-exhausted", `this Manager holds the ${HANDLE_TABLE_MAX} saved-session handles and cursors it keeps at once; each expires 120 seconds after its listing, so list again then (harness-sessions)`, undefined, "not-executed");
+const cannotSend = (message: string): never => { throw new EpEnvelopeError("failed-precondition", message.replace(/^resume: /, ""), undefined, "not-executed"); };
+const exportless = (connector: ExecutionConnector): string => `${connector.name} can't send a saved chat to another computer on this host`;
 const token = (bytes: number): string => randomBytes(bytes).toString("base64url");
 const nativeKey = (value: unknown): value is string => typeof value === "string" && value.length >= 1 && value.length <= NATIVE_KEY_MAX;
 /** A connector's own words (a rejection or a `supported: false` reason) stay on this host: they can
@@ -371,31 +373,31 @@ export class HarnessSessions {
     return this.page({ ...kept, limit }, cursor);
   }
 
-  /** Why the session a claimed handle stands for can't be used now, or undefined: it is read again from the native
+  /** The row of the session that a handle stands for, or why it can't be used now: it is read again from the native
    *  record, so one removed or written since it was listed, or a listing from another store, is refused rather than
-   *  taken as it is today. */
-  private async unlisted(handle: string, bound: HandleBinding, requestId: string, claimedNow: boolean, connector: ExecutionConnector, options: SavedSessionListOpts): Promise<string | undefined> {
+   *  taken as it is today. `requestId` is the request that claimed the handle, or undefined for one that only looks. */
+  private async listedStill(handle: string, bound: HandleBinding, requestId: string | undefined, claimedNow: boolean, connector: ExecutionConnector, options: SavedSessionListOpts): Promise<{ row: SavedSessionInfo } | { refusal: string }> {
     let current;
     try {
       current = await connector.sessions!.list(options);
     } catch (e) {
       logLocal(connector.name, "listing to check a handle failed", e);
       if (claimedNow && this.handles.get(handle) === bound && bound.boundTo === requestId) bound.boundTo = undefined;
-      return `resume: ${connector.name} did not list its saved sessions to check the handle; the reason is in this Manager's log (harness-sessions)`;
+      return { refusal: `resume: ${connector.name} did not list its saved sessions to check the handle; the reason is in this Manager's log (harness-sessions)` };
     }
     if (this.handles.get(handle) !== bound || bound.expiresAt <= this.now()) {
       this.handles.delete(handle);
-      return stale;
+      return { refusal: stale };
     }
-    if (bound.boundTo !== requestId) return taken;
+    if (bound.boundTo !== requestId) return { refusal: taken };
     const rows = current.supported && nativeKey(current.store) && current.store === bound.store && Array.isArray(current.sessions) ? current.sessions : undefined;
     if (!rows) logLocal(connector.name, "listing to check a handle", current.supported ? "it names another store, or none" : current.reason);
     const row = rows?.find((s) => s?.id === bound.sessionId);
-    if (row && row.revision === bound.revision && ((typeof row.updatedAt === "string" && RFC3339_UTC_MS.test(row.updatedAt)) ? row.updatedAt : "") === bound.snapshot) return undefined;
+    if (row && row.revision === bound.revision && ((typeof row.updatedAt === "string" && RFC3339_UTC_MS.test(row.updatedAt)) ? row.updatedAt : "") === bound.snapshot) return { row };
     this.handles.delete(handle);
-    return rows
+    return { refusal: rows
       ? "resume: the saved session changed or is gone since it was listed; list the saved sessions again (harness-sessions)"
-      : "resume: the saved session can no longer be read from the store it was listed from; list the saved sessions again (harness-sessions)";
+      : "resume: the saved session can no longer be read from the store it was listed from; list the saved sessions again (harness-sessions)" };
   }
 
   /** Resolve a spawn's handle to the session id it stands for, before anything is provisioned. The
@@ -448,9 +450,9 @@ export class HarnessSessions {
     }
     if (!opts.connector.sessions) return { refusal: "resume: this connector no longer lists saved sessions" };
     const { cwd, resolvedBinaries, resolvedPath, envAllow } = opts;
-    const gone = await this.unlisted(handle, bound, requestId, claimedNow, opts.connector, { cwd, folderWriterGap: openFolderWriterGap,
+    const still = await this.listedStill(handle, bound, requestId, claimedNow, opts.connector, { cwd, folderWriterGap: openFolderWriterGap,
       ...(resolvedBinaries && { resolvedBinaries }), ...(resolvedPath !== undefined && { resolvedPath }), ...(envAllow && { envAllow }) });
-    if (gone !== undefined) return { refusal: gone };
+    if ("refusal" in still) return still;
     const capture = opts.connector.sessions.capture;
     if (!capture) return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision: bound.revision }) };
     // A launch that cannot read its store itself gets the listed row's exact bytes, read now, so the
@@ -487,15 +489,37 @@ export class HarnessSessions {
 
   forget(handle: string): void { this.handles.delete(handle); }
 
+  /** The binding of a handle whose session its caller may send to another computer. */
+  private sendable(handle: string, caller: EpCaller): HandleBinding {
+    this.sweep();
+    const bound = this.handles.get(handle);
+    if (!bound || !sameCaller(bound.caller, caller)) return cannotSend(stale);
+    if (bound.boundTo !== undefined) return cannotSend(taken);
+    if (bound.received) return cannotSend("this chat came from another computer; start it here before it moves on");
+    return bound;
+  }
+
+  /** The size of a session that {@link forTransfer} would take, by the same checks. The handle stays as it is. */
+  async sizeForTransfer(handle: string, caller: EpCaller): Promise<number> {
+    const bound = this.sendable(handle, caller);
+    const { connector, harness } = await this.launchTarget(bound.connector, bound.cwd);
+    if (bound.live) {
+      if (bound.fileBytes !== undefined) return bound.fileBytes;
+      const source = await this.liveSource(bound.live, bound.caller.owner, bound.connector, bound.cwd, bound.revision);
+      if (!source || "refusal" in source || !source.snapshot) return cannotSend(source && "refusal" in source ? source.refusal : "the live source changed or is no longer available");
+      return source.snapshot.byteLength;
+    }
+    if (!connector.sessions?.exportFile) return cannotSend(exportless(connector));
+    const still = await this.listedStill(handle, bound, undefined, false, connector, this.storeOptions(bound.cwd, harness));
+    if ("refusal" in still) return cannotSend(still.refusal);
+    const { size } = still.row;
+    return Number.isSafeInteger(size) && size! > 0 ? size! : cannotSend(`${connector.name} does not say how large that chat is`);
+  }
+
   /** Redeem a handle for a move of its session to another computer (SPEC 13.22), by the rules a `spawn` redeems it by.
    *  The handle is taken from here on. */
   async forTransfer(handle: string, opts: { caller: EpCaller; requestId: string }): Promise<SessionForTransfer> {
-    const refuse = (message: string): never => { throw new EpEnvelopeError("failed-precondition", message.replace(/^resume: /, ""), undefined, "not-executed"); };
-    this.sweep();
-    const bound = this.handles.get(handle);
-    if (!bound || !sameCaller(bound.caller, opts.caller)) return refuse(stale);
-    if (bound.boundTo !== undefined) return refuse(taken);
-    if (bound.received) return refuse("this chat came from another computer; start it here before it moves on");
+    const bound = this.sendable(handle, opts.caller);
     bound.boundTo = opts.requestId;
     const { connector, harness } = await this.launchTarget(bound.connector, bound.cwd);
     const { live, cwd, sessionId: id, store, revision } = bound;
@@ -513,10 +537,10 @@ export class HarnessSessions {
       } };
     }
     const exportFile = connector.sessions?.exportFile;
-    if (!exportFile) return refuse(`${connector.name} can't send a saved chat to another computer on this host`);
+    if (!exportFile) return cannotSend(exportless(connector));
     const options = this.storeOptions(cwd, harness);
-    const gone = await this.unlisted(handle, bound, opts.requestId, true, connector, options);
-    if (gone !== undefined) return refuse(gone);
+    const still = await this.listedStill(handle, bound, opts.requestId, true, connector, options);
+    if ("refusal" in still) return cannotSend(still.refusal);
     this.handles.delete(handle);
     return { copyTo: (copy, { signal, begin }) => exportFile({ ...options, id, store, revision, fd: copy.fd, begin, signal }) };
   }

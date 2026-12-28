@@ -324,6 +324,45 @@ provisioned. It also refuses any value but the default on a runtime that does no
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved
 Manager's resume checks each seat's mode at preflight and again just before that seat launches.
 
+## A saved session from another computer [#session-transfer]
+
+`chat-receive` and `chat-send` start a fork of a saved session on another of your computers. Both
+Managers are registered for you in one signed-in space, and the session travels through the space's
+file service. The source session is only read. This works between Linux hosts, for the saved sessions
+that Claude Code keeps there.
+
+1. List the sessions on the source with [`harness-sessions`](#harness-sessions) and pick one.
+2. Ask the source how large it is, with `measure`. The answer is `{ size }`. A session that can't be
+   sent is refused here with the reason. The handle stays good.
+3. Ask the target to receive that many bytes. The answer carries `transfer` and `receiver`.
+4. Ask the source to send it, with that handle, `transfer` and `receiver`. Ask again with `transfer`
+   alone until the state is `sent`. The answer then carries `file`.
+5. Give `file` to the target. Ask again until the state is `ready`. The answer then carries a handle.
+6. Pass that handle as `spawn`'s `resume` on the target, with the same `agent` and `cwd`.
+
+```sh
+cotal invoke manager chat-send --on <source> --args '{"handle":"<handle>","measure":true}'
+cotal invoke manager chat-receive --on <target> --args '{"agent":"claude","cwd":"/abs/project","size":<bytes>,"source":{"instanceId":"<source>"}}'
+cotal invoke manager chat-send --on <source> --args '{"handle":"<handle>","transfer":"<transfer>","target":{"instanceId":"<target>"},"receiver":<receiver>}'
+cotal invoke manager chat-send --on <source> --args '{"transfer":"<transfer>"}'
+cotal invoke manager chat-receive --on <target> --args '{"transfer":"<transfer>","file":<file>}'
+```
+
+The whole session goes along, every line, and nothing else. The new agent takes its permissions, mode,
+tools and folder from the `spawn` on the target. The target checks size and SHA-256 and that the file is
+a whole session before it offers the handle. A file that differs in any of these ends the transfer.
+
+Only a person's own view holds the two commands, where it holds `harness-sessions`. Your grant in the
+space also needs the file permission: `artifacts` to send and `artifacts-read` to receive. A target
+receives one session at a time, and a source sends at most four. A second request is refused
+`resource-exhausted`. When the running transfer is your own, the refusal's details name it. End either
+side with `{"transfer":"<transfer>","end":true}`.
+
+A transfer lasts at most two hours. When it ends, the target removes its copy, and the file service
+removes the stored file when no share holds it. If the source stops between storing and sharing, the
+file can stay in the store for up to 24 hours. A Manager that restarts ends its transfers. Start again
+from the list then.
+
 ## Spawn input resolution [#agent-selection-and-spawn-inputs]
 
 The manager's `resolve-agent` command is minted beside `spawn` in the spawn capability and the
@@ -388,8 +427,9 @@ included. A `run`-only or no-scope agent view gets none of them. A
 person's own view, minted from their sign-in, calls `inspect` and `ps` there whatever its scope,
 with owner-mode `despawn`, `sleep`, `wake`, `attach`, `input` and `interrupt`
 ([your own agents](identity-user-auth.mdx#delegation)). When that person's grant holds `spawn`, their
-own view also calls [`harness-sessions`](#harness-sessions) there. No managed agent, static or
-operator view holds it. A user
+own view also calls [`harness-sessions`](#harness-sessions), `chat-receive` and `chat-send`
+([a saved session from another computer](#session-transfer)) there. No managed agent, static or
+operator view holds them. A user
 mesh's co-located manager answers every owner's view, so its `status` counts and its `ps` lists only
 the caller's own seats, unless the caller holds `admin`. An absent,
 ambiguous or unauthorized selection refuses before the command is sent. An ambiguous one lists the

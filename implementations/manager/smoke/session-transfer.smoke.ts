@@ -16,7 +16,7 @@ const assert: typeof import("node:assert/strict") = (await import("node:assert/s
 const { createServer } = await import("node:http");
 const { createRequire } = await import("node:module");
 const { createHash, randomBytes, randomUUID } = await import("node:crypto");
-const { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, writeFileSync, writeSync } = await import("node:fs");
+const { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } = await import("node:fs");
 const { join, resolve } = await import("node:path");
 const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
 const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor,
@@ -91,8 +91,16 @@ const claude = registry.resolve<import("@cotal-ai/core").Connector>("connector",
 type Launched = { resume?: string; cwd?: string; recordedCwd?: string; store?: string; sha256?: string; size?: number; mode: unknown };
 const launches: Launched[] = [];
 const ready = join(dir, "ready"), sink = join(dir, "sink"); writeFileSync(sink, "");
+/** Holds the connector where a cell wants to interrupt a transfer: before the source copies, or before the target has
+ *  checked the file it received. */
+const holds: { copy?: () => Promise<void>; check?: () => Promise<void> } = {};
+const sessions: NonNullable<import("@cotal-ai/core").Connector["sessions"]> = {
+  ...claude.sessions!,
+  exportFile: async (o) => { await holds.copy?.(); return claude.sessions!.exportFile!(o); },
+  readReceived: async (f) => { await holds.check?.(); return claude.sessions!.readReceived!(f); },
+};
 const probe: import("@cotal-ai/core").Connector = {
-  kind: "connector", name: "claude-files", requires: ["node", "claude"], supportsSnapshotFork: true, supportsFileSnapshotFork: true, sessions: claude.sessions,
+  kind: "connector", name: "claude-files", requires: ["node", "claude"], supportsSnapshotFork: true, supportsFileSnapshotFork: true, sessions,
   seatModes: () => [{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }],
   buildLaunch: (o) => {
     const file = o.resumeSource?.snapshotFile;
@@ -190,6 +198,11 @@ try {
   const records = (root: string) => { const folder = join(root, ".cotal", "seat-records", a.space); return existsSync(folder) ? readdirSync(folder).filter((f) => f.endsWith(".retirement")) : []; };
   const files = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "delivery"), tls: false }) }); callers.push(files);
   const stored = async (): Promise<number> => (await (await import("@nats-io/jetstream")).jetstreamManager(files)).streams.info(core.objectStoreStream(core.artifactBucket(a.space))).then((i) => i.state.bytes, () => 0);
+  const listed = await list();
+  cell("list: no line, id or folder of the chat, and no size that an older reader would refuse", listed.length === 1 && Object.keys(listed[0]!).sort().join() === "handle,state,title,updatedAt" && ![PHRASE, TITLE, large.id, there].some((s) => JSON.stringify(listed).includes(s)), listed);
+  const measure = (handle: string, c = atSource) => call(c, "chat-send", { handle, measure: true });
+  const measured = await measure(listed[0]!.handle), again2 = await measure(listed[0]!.handle), otherSize = await measure(listed[0]!.handle, await open("nofiles", sourceId));
+  cell("measure: the source says how large the chat is, twice for one handle, and to nobody else", measured.ok && again2.ok && JSON.stringify(measured.data) === JSON.stringify({ size: large.size }) && again2.data.size === large.size && refused(otherSize, "failed-precondition"), { measured, again2, otherSize });
   const ask = { agent: "claude-files", cwd: here, size: large.size, source: { instanceId: sourceId } };
   const state = async (c: typeof atTarget, command: string, transfer: string) => { const r = await call(c, command, { transfer }); return r.ok ? r.data : r; };
 
@@ -300,13 +313,82 @@ try {
   const forgotten = await call(atTarget, "chat-receive", { transfer: left.data.transfer });
   cell("a restarted Manager: it retires the name, knows the transfer no more and takes a new one", refused(forgotten, "not-found") && await until(() => !names().some((n) => n.lifecycleUid === left.data.receiver.lifecycleUid) && records(roots.target).length === 0, 600), { forgotten, names: names(), records: records(roots.target) });
 
+  /** A place to stop at: `reached` resolves when the connector comes there, and it waits for `go`. */
+  const stopAt = (where: "copy" | "check") => {
+    let reach = (): void => {}, go = (): void => {};
+    const reached = new Promise<void>((r) => { reach = r; }), gone = new Promise<void>((r) => { go = r; });
+    holds[where] = async () => { holds[where] = undefined; reach(); await gone; };
+    return { reached, go };
+  };
+  const quiet = () => until(() => names().length === 0 && records(roots.target).length === 0 && records(roots.source).length === 0, 600);
+  const begin = async (size: number) => {
+    const begun = await call(atTarget, "chat-receive", { ...ask, size });
+    assert.ok(begun.ok, JSON.stringify(begun));
+    return { id: begun.data.transfer as string, start: async () => call(atSource, "chat-send", { handle: (await list())[0]!.handle, transfer: begun.data.transfer, target: { instanceId: targetId }, receiver: begun.data.receiver }) };
+  };
+  const giveUp = async (id: string) => { await call(atSource, "chat-send", { transfer: id, end: true }); await call(atTarget, "chat-receive", { transfer: id, end: true }); };
+
+  const copying = stopAt("copy"), cut = await begin(small.size), before = await stored();
+  assert.ok((await cut.start()).ok);
+  await copying.reached;
+  const over1 = await call(atSource, "chat-send", { transfer: cut.id, end: true });
+  copying.go();
+  await giveUp(cut.id);
+  cell("interrupted at the source: a transfer that is ended while the chat is copied stores nothing and leaves no name", over1.ok && over1.data.state === "ended" && await quiet() && await stored() === before && stage().length === 0, { over1, names: names() });
+
+  const checking = stopAt("check"), torn = await begin(small.size);
+  assert.ok((await torn.start()).ok);
+  let tornFile: any;
+  await until(async () => (tornFile = await state(atSource, "chat-send", torn.id)).state !== "sending");
+  assert.ok((await call(atTarget, "chat-receive", { transfer: torn.id, file: tornFile.file })).ok);
+  await checking.reached;
+  const stopping = target.manager.stop();
+  checking.go();
+  await stopping;
+  target = await start(roots.target);
+  atTarget = await open("launcher", targetId);
+  const unknown = await call(atTarget, "chat-receive", { transfer: torn.id });
+  cell("interrupted at the target: a Manager that stops with a received chat it has not checked offers it to nobody afterwards and leaves no copy", refused(unknown, "not-found") && stage().length === 0 && launches.length === 1, unknown);
+  await call(atSource, "chat-send", { transfer: torn.id, end: true });
+  cell("interrupted at the target: both names are retired after the restart", await quiet(), { names: names(), t: records(roots.target), s: records(roots.source) });
+
+  if (LARGE >= 64 * 1024 * 1024) {
+    // Bytes on their way: only a chat of this size is long enough under way to be cut in the middle.
+    const again = saveSession(LARGE), midway = async (c: typeof atTarget, command: string, id: string, at: "sent" | "received") => {
+      let seen: any;
+      await until(async () => (seen = await state(c, command, id))[at] > again.size / 10 || !["sending", "receiving"].includes(seen.state), 3000);
+      return seen;
+    };
+    const up = await begin(again.size);
+    assert.ok((await up.start()).ok);
+    const half = await midway(atSource, "chat-send", up.id, "sent");
+    const ended = await call(atSource, "chat-send", { transfer: up.id, end: true });
+    await giveUp(up.id);
+    cell("cut while the bytes go up: the source stops and no file is there to take", half.state === "sending" && half.sent < again.size && ended.ok && ended.data.state === "ended" && ended.data.file === undefined && await quiet(), { half, ended });
+    const down = await begin(again.size);
+    assert.ok((await down.start()).ok);
+    let whole: any;
+    await until(async () => (whole = await state(atSource, "chat-send", down.id)).state !== "sending", 3000);
+    assert.ok((await call(atTarget, "chat-receive", { transfer: down.id, file: whole.file })).ok);
+    const part = await midway(atTarget, "chat-receive", down.id, "received");
+    await target.manager.stop();
+    target = await start(roots.target);
+    atTarget = await open("launcher", targetId);
+    const lost = await call(atTarget, "chat-receive", { transfer: down.id });
+    await call(atSource, "chat-send", { transfer: down.id, end: true });
+    cell("cut while the bytes come down: the restarted target offers nothing, keeps no copy, and both names go", part.state === "receiving" && part.received < again.size && refused(lost, "not-found") && stage().length === 0 && launches.length === 1 && await quiet() && shaOf(again.path) === again.sha256, { part, lost });
+    rmSync(again.path);
+  }
+
   // ---- the person leaves while a transfer runs ----
   const last = await call(atTarget, "chat-receive", { ...ask, size: small.size });
   assert.ok(last.ok, JSON.stringify(last));
   const { revokeActor } = auth as any;
+  const leaving = (target.manager as any).seatLaunch.sessionTransfers.receives.get(last.data.transfer).name;
+  const { iat, exp } = decodeJwt(await leaving.signIn.bearer()) as { iat: number; exp: number };
   revokeActor(a.stateDir, owner, "launcher");
-  const renewed = await (target.manager as any).seatLaunch.sessionTransfers.receives.get(last.data.transfer).name.use(async () => "signed in").catch((e: Error) => e.message);
-  cell("a person who left: the host gives their transfer no new sign-in", renewed !== "signed in" && /no longer granted|refused/.test(renewed), renewed);
+  const renewed = await leaving.use(async () => "signed in").catch((e: Error) => e.message);
+  cell("a person who left: the host gives their transfer no new sign-in, and the last one ends within 10 minutes", renewed !== "signed in" && /no longer granted|refused/.test(renewed) && exp - iat > 0 && exp - iat <= 600, { renewed, seconds: exp - iat });
 
   const spoken = logged.filter((l) => l.includes("session transfer"));
   cell("logs: both Managers say who, where and how much, and nothing of the session", spoken.length > 10 && spoken.some((l) => l.includes(String(large.size)) && l.includes(sourceId)) &&

@@ -1451,7 +1451,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 72. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 73. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1521,6 +1521,8 @@ file permission of a helper whose persona takes its starter's (§13.23). From a 
 run asks for, and it only narrows what the run's admission covers. It grants nothing by itself.
 Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
 it. `false` starts the agent without a file permission, also when its persona lists one.
+Revision 73 adds `chat-receive` and `chat-send`, defined with the agent's commands (§13.22, a saved
+session from another computer). It changes no other command or grant.
 
 Revision 68 adds `sleep` and `wake`. Both are targeted ephemeral commands with capability
 `manager.lifecycle` in `owner` and `any` modes. They use the same authorization as `despawn`.
@@ -3091,7 +3093,9 @@ into that subject. Each observed subject enrolls one helper: the first enrollmen
 the observation window takes it for that enrollment's helper (`target.actor`) and token digest, and a
 later request naming the same helper under the same digest is that enrollment retried and is answered
 again. A subject the host did not observe, or one taken for another helper or digest, MUST be refused
-with `permission-denied`, as MUST one whose caller belongs to another owner. Without `runId` the
+with `permission-denied`, as MUST one whose caller belongs to another owner. An observed
+`chat-receive` or `chat-send` request admits one name of a saved session's transfer by the same rules
+(§13.22). Without `runId` the
 observed caller is the parent. With it, the run MUST be admitted on the requesting instance and not
 revoked, and the caller MUST be that run's driver
 (§14.8); the parent is then the run's starter, and the admission's `delegation` bounds the helper as
@@ -9443,7 +9447,7 @@ characters that it resolves as `resolve-cwd` does, `cursor` 24 to 96 base64url c
 {
   modes?: { id: string; label: string }[];  // 1 to 8; id [a-z0-9-]{1,32}; label 1 to 80 characters
   sessions:
-    | { supported: true; items: { handle: string; title: string; updatedAt?: string; state: "saved" | "active" | "archived" | "unknown" }[] }  // at most 32
+    | { supported: true; items: { handle: string; title: string; updatedAt?: string; state: "saved" | "active" | "archived" | "unknown"; size?: integer }[] }  // at most 32
     | { supported: false; reason: string };
   nextCursor?: string;
 }
@@ -9508,6 +9512,129 @@ default and the runtime does not run the seat as the local `pty` child. A preser
 checks the same at preflight and again just before each seat launches, against the connector and
 runtime as they are then. A spawn that names no seat mode keeps the connector's default. The connector
 consumes the value and never passes it to the harness as an argument.
+
+**A saved session from another computer.** A person takes a saved session of one computer, the source,
+and starts a fork of it on another, the target. Both Managers are registered for that person, in one
+space. The session travels as a file of the `artifacts` endpoint (§13.23), shared with a receiver that
+exists only for this transfer.
+
+`chat-receive` and `chat-send` are untargeted ephemeral commands with capability
+`manager.sessions.transfer`. That capability MUST be minted only where `manager.sessions.read` may be,
+under the same conditions, and each Manager MUST answer the two commands only to a person, never to an
+agent, of the owner it is registered for. A Manager registered for no single owner, one whose space's
+file service does not answer it, and one whose host gives out no name for a transfer answer
+`unimplemented`, `not-executed`. A connector that cannot export a saved session, or cannot read a
+received one, is refused with `failed-precondition`, `not-executed`.
+
+`chat-receive` is asked of the target. Its closed input is one of:
+
+```ts
+{ agent: string; cwd: string; size: integer; source: { instanceId: string } }  // opens a transfer
+{ transfer: string; file: { digest: string; ref: string } }                     // names the file that arrived
+{ transfer: string }                                                             // asks how it stands
+{ transfer: string; end: true }                                                  // gives it up
+```
+
+`agent` and `cwd` are those of `harness-sessions`, and `size` is the size that the source answers for
+the session. Before it opens a transfer, the Manager checks that this caller may start an agent of that harness in that folder,
+that its own disk has room for `size` and that it runs no other transfer. Its closed output is:
+
+```ts
+{
+  transfer: string;                                       // 32 lowercase hexadecimal digits
+  state: "open" | "receiving" | "ready" | "ended";
+  expiresAt: string;
+  receiver?: { actor: string; lifecycleUid: string };     // while `open`
+  received?: integer;                                     // while `receiving`
+  handle?: string;                                        // when `ready`
+  reason?: string;                                        // when `ended`: a fixed sentence
+}
+```
+
+A target that runs a transfer already refuses to open another one. When that transfer is the caller's
+own, the refusal carries its id, so that the caller can end it.
+
+`chat-send` is asked of the source. Its closed input is `{ handle, measure: true }`,
+`{ handle, transfer, target: { instanceId }, receiver: { actor, lifecycleUid } }`, `{ transfer }` or
+`{ transfer, end: true }`. `handle` is an `ncs1_` handle that this Manager's `harness-sessions` issued to
+this caller. No command takes a path. `measure` answers `{ size }`, the session's size in bytes, and
+nothing else. It checks the caller, the handle and the session as a send does and refuses what a send
+would refuse for them. It opens no transfer, and the handle stays good for a send or a `spawn`. Every
+other form answers
+`{ transfer, state: "sending" | "sent" | "ended", size?, sent?, file?: { digest, ref }, reason? }`, with
+`file` once the state is `sent`. A Manager MAY bound how many sessions it sends at once.
+
+**What the source does.** It redeems the handle by the rules of a `spawn`, so a session that changed
+since the list is refused. It copies the session to a private file as a fork on the same computer does,
+computes the SHA-256, and puts the bytes, under a file name that is the transfer id, into the space's
+file store. Then it shares the file with the receiver, naming its `lifecycleUid`. The session itself is
+only read. Before it stores a byte, the source MUST compare the owner, the transfer id, the target's
+instance and the receiver's `lifecycleUid` of the request with the record of the receiver that the host
+sent with the source's own name. One difference refuses the request. It MUST NOT look the receiver up in
+the roster.
+
+**What the target does.** It fetches the file named in the request into a private file, MUST NOT write
+more than `size` bytes, and compares size and SHA-256 with the opened transfer and that request. Then
+it gives the share up. A difference ends the transfer. `ready` carries a handle of the kind `harness-sessions` issues, for the received copy, the
+same caller, harness and folder. A `spawn` with that handle forks the copy by the rules for a store
+handle. It checks again that the caller may start an agent there. A handle that lapsed is issued anew
+for as long as the transfer stands. One transfer gives one start: the first handle that a `spawn`
+redeems voids every other one, and a start whose outcome is unknown ends the transfer too.
+
+**The two names.** Each Manager gets one name for its side of one transfer from the space's host:
+`transfer_<transfer id>_in` at the target, `transfer_<transfer id>_out` at the source. The name holds one
+capability and nothing else: `artifacts` at the source, `artifacts-read` at the target. Its credential
+carries only the file requests its side makes. It has no channel, no role, no tag and no right to send
+messages or to start agents, and it runs no agent. It MUST NOT appear in the roster or count as an agent.
+The Manager keeps its secret and its credential in memory and MUST NOT write either to disk or hand it to
+a seat. The host issues the name only for a `chat-receive` or `chat-send` request that it observed from a
+person of that owner, and only while that person's own grant holds the capability. For it the target of
+the enrollment MUST carry that one capability, no channel, no role and no other field. The host MUST
+refuse a name of either form for every other enrollment and for a person's own grant. For each transfer
+it keeps the transfer id, the owner, the side, the Manager's instance, the `lifecycleUid` and its own
+opening time. Its answer to the source carries that record of the receiver, and it issues the source's
+name only while the receiver's stands. Access and cleanup MUST follow that record and the lifecycle in
+it, never the form of a name alone.
+
+A credential of either name lives at most 10 minutes. The host MUST refuse to renew it when the person
+left the space or lost the capability, so that is the longest time it works afterwards.
+
+**The end.** A transfer ends when the caller ends it, when a check fails, when the caller starts the
+received copy, and at `expiresAt` in any case. `expiresAt` is set when it opens, from its size, at most
+2 hours later, and it never moves. The host ends both names 2 hours after its own opening time at the
+latest, and no renewal moves that. At the end the target removes its copy, each side gives up the share
+it knows of unless that is done already, and each Manager has its name retired. A Manager writes the name and its lifecycle to its
+own state as soon as the host has answered, and never the secret. So after a restart it retires what it
+finds there and starts nothing again. The host retires a name whose answer never reached its Manager at
+its own end, 2 hours after it opened the name, at the latest.
+
+**What stays in the store.** The bytes have no other holder than the share, so the service removes them
+after the share ended (§13.23, Lifetime). A source that stops after `put-commit` and before `share`
+leaves them until their reservation lapses, 24 hours later. Backups and older versions that the store's
+operator keeps are outside this rule.
+
+**What goes along.** The whole session, every line, and nothing else: no permission mode, no extra
+folder, no tool list, no hook and no setting of the source computer. The new agent starts with what the
+`spawn` names on the target. A line of the received session that names a permission mode, a folder, a
+tool or a setting is part of the conversation only and MUST NOT take effect there. A session that is not
+of the harness, or that the harness's connector cannot read whole, is refused, never shortened.
+
+**Records.** Both Managers record who asked, source, target, size and result. No log, reply or record
+carries a line, a title or a folder of the session.
+
+| Case | Result |
+| --- | --- |
+| The caller is another owner, or an agent | `permission-denied`, `not-executed` |
+| The person has no file permission in the space | `permission-denied`, `not-executed`: no name is issued |
+| The handle is unknown, taken, lapsed, or its session changed | `failed-precondition`, `not-executed` |
+| The receiver is of another owner, or was not opened for this transfer | `permission-denied`, `not-executed` |
+| The target runs a transfer already, or has no room, or the source sends as many as it takes at once | `resource-exhausted`, `not-executed`, with the transfer id when it is the caller's own |
+| An earlier request for the same transfer is still being ended | `unavailable`, `not-executed` |
+| The space's file store has no room | the transfer ends, with the size and the store's own reason |
+| The file differs in size or SHA-256 | the transfer ends, and no handle is issued |
+| A command names no transfer of this caller | `not-found`, `not-executed` |
+
+A Manager at an earlier revision answers `unimplemented`, `not-executed`.
 
 **Reader rules.**
 
@@ -13305,6 +13432,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-28 | **A saved session moves to another computer of the same person (§13.6, §13.22), additive.** The Manager cluster advances to revision 73 with `chat-receive` and `chat-send`, capability `manager.sessions.transfer`, minted where `manager.sessions.read` is. The session travels as one shared file of the `artifacts` endpoint, between two names that the space's host gives out for this transfer only and ends after 2 hours at the latest. The host refuses such a name for every other enrollment. The other commands and their digests are unchanged. |
 | 2026-12-28 | **A credential for a service that gives files to agents (§9, §13.23, Appendix B), additive, draft name.** The profile `file-sharer` holds the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and no other. Its access ends when the read-ACL row of its lifecycle is removed, and that lifecycle is never opened again. No capability token gives it, no existing credential changes, and no command, schema or service revision changes. |
 | 2026-12-28 | **A run starts helpers only while its starter may start agents (§14.8), a narrowing.** On a user-auth mesh the issuing host refuses to enroll a further helper of a run once the starter's current row holds none of `spawn`, `run` and `admin`. The run's step fails with that refusal. The host does not end a helper enrolled before that; a run that fails on the refusal ends its own as §14.8 says. Before, only the rights handed to the helper were compared with that row. |
 | 2026-12-27 | **Cutting an agent and reading access (§10, §13.9, §13.15, §13.24, §15, §15.1, §15.2, §15.3, §15.5, §15.7, §15.8, §15.9, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `cut-agent`, which writes a cut on one agent and runs the §15.5 boundary, with a receipt, replay and a fixed refusal table; it answers `unimplemented` for `see`, `call` and `manage`. A cut's ordinary writers are a space owner and T's owner, each acting as a person. T's owner reads every cut on T. An agent's chain is kept in a create-only chain record. The policy boundary gains a durable issuance intent, enforcement records that recovery resumes, and an in-force rule over every record open at the commit. Fenced exchanges and chat session routes answer 503 with `Retry-After`. Ending a membership runs the boundary, revokes the person's, its agents' and its chat sessions' credentials, and admits none of them until readmission; step 1 of enablement does the same for owners without an active membership. `ai.cotal.auth` Revision 6 also adds `access-outgoing` and `access-incoming`. They report effective access (§15.3) at one committed policy revision and write nothing. In this revision, only an active member acting as a person from their own signed-in session may call these commands. A space owner acting as a person may read any recorded person or agent, any channel name and any endpoint whose ID owner is a person key. Any other member may read only themselves, an agent whose identity record names them as owner, and a bound endpoint whose ID names them as owner, and never a channel. A reply MUST NOT carry the ID, selectors, author, effect or count of any rule or grant the caller may not read, any token that identifies one across rows or pages, or any count of withheld rows. If the committed revision or store at release differs from the one the page read or the cursor names, the read is refused. |

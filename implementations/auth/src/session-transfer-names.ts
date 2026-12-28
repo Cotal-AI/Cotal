@@ -1,7 +1,7 @@
 /** Host rules for the two names of a saved session's way to another computer (SPEC 13.22 and 13.6). The host gives
  *  a name out for one request of a person that it observed itself, and the name holds one file capability. The
- *  name's managed row is the whole record: owner, transfer and side by its name, the Manager by its custody,
- *  the lifecycle, and the time the host wrote it. */
+ *  name's managed row is the whole record: the owner, the transfer and its side, the Manager by its custody, the
+ *  lifecycle, and the time the host wrote it. */
 import { EpEnvelopeError, isSessionTransferGrant, parsePrincipalKey, sessionTransferActor, sessionTransferOf, SESSION_TRANSFER_SIDES, type RemoteManagedAgentEnrollmentRequest, type SessionTransferReceiver } from "@cotal-ai/core";
 import { findActorUnified, findManagedActor, sessionTransferStands } from "./ledger.js";
 
@@ -29,7 +29,7 @@ export function sessionTransferReceiver(dir: string, owner: string, actor: strin
     refuse("only a person can move a saved session to another computer (SPEC 13.22)");
   if (transfer.side === "in") return undefined;
   const row = findManagedActor(dir, owner, sessionTransferActor(transfer.transfer, "in"));
-  if (row?.lifecycleUid === undefined || row.custody?.kind !== "remote-manager" || !sessionTransferStands(row, now))
+  if (row?.lifecycleUid === undefined || row.sessionTransfer?.side !== "in" || row.custody?.kind !== "remote-manager" || !sessionTransferStands(row, now))
     return refuse("no computer of this person waits for this session transfer (SPEC 13.22)");
   return { transfer: transfer.transfer, owner, instanceId: row.custody.instanceId, lifecycleUid: row.lifecycleUid };
 }
