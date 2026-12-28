@@ -719,6 +719,8 @@ export async function runJcodeHost(): Promise<void> {
     reserveForHandover,
     stopPrivateJcode,
     launchPrivateJcode,
+    stopTui,
+    launchTui,
     shutdown,
     ERROR_RETRY_INITIAL_MS,
     ERROR_RETRY_GIVE_UP,

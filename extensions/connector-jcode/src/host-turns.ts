@@ -130,6 +130,8 @@ export interface HostTurnDeps {
   reserveForHandover: (keys: string[]) => (() => void) | undefined;
   stopPrivateJcode: (opts?: { skipClientClose?: boolean }) => Promise<void>;
   launchPrivateJcode: (deadline?: number) => Promise<JcodeClient>;
+  stopTui: () => Promise<void>;
+  launchTui: () => void;
   shutdown: (code?: number, signal?: "SIGINT" | "SIGTERM" | "SIGHUP") => Promise<void>;
   ERROR_RETRY_INITIAL_MS: number;
   ERROR_RETRY_GIVE_UP: number;

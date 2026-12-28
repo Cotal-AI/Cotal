@@ -187,7 +187,8 @@ connector leaves that turn's inbox batch unacknowledged and opens one bounded re
 private replacement connection to the same session. The window lasts 60 seconds from the close, and
 stopping the broken private tree counts against it. A transient launch or attach failure retries
 inside that window, so a loaded host gets the same result as a fast one without creating an
-unbounded connector relaunch loop. The seat reports `waiting` while it reconnects, then redrives
+unbounded connector relaunch loop. A seat with a terminal stops it first and starts it again once the
+session is attached. The seat reports `waiting` while it reconnects, then redrives
 that unacknowledged batch only after the session attaches. Each failed replacement must be proven
 stopped before another launch. A permanent Harness refusal, including an invalid request, missing
 session, protocol mismatch, missing binary, or socket permission denial, ends the seat immediately;

@@ -11,7 +11,7 @@ import { BRIDGE_RECOVERY_WINDOW_MS, TURN_FAILED, permanentBridgeRecoveryFailure 
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
 /** What bridge recovery reads from createHostTurns: host deps plus three of its sibling closures. */
-export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
+export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "launchTui" | "publishInboundHealth" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode" | "stopTui"> & {
   drive: () => Promise<void>;
   unservedAutomatic: () => InboxItem[];
   watchClient: (connected: JcodeClient) => void;
@@ -37,7 +37,7 @@ async function attachWithin(replacement: JcodeClient, sessionId: string, deadlin
 
 /** Create the bridge recovery of one host session over its shared state. */
 export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecoveryDeps) {
-  const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, releaseUnansweredSteers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
+  const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, launchTui, publishInboundHealth, releaseUnansweredSteers, shutdown, sleep, stopPrivateJcode, stopTui, drive, unservedAutomatic, watchClient } = deps;
 
   /** A connector line that ends the seat, naming the last turn error while no turn has succeeded
    *  since it. Put that error before the recovery error so it remains visible if the manager cuts
@@ -115,7 +115,12 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
         // connection's ambiguous replies, while the TUI keeps the native turn alive.
         await lost.close();
         hostState.client = undefined;
-      } else await stopPrivateJcode();
+      } else {
+        // Left running, the terminal finds the new server and takes the session over, and Jcode then
+        // closes the connector's own connection to it.
+        if (hostState.tui) await stopTui();
+        await stopPrivateJcode();
+      }
       if (!hostState.sessionId) throw new Error("jcode connector: Harness connection closed before a session was established");
       for (;;) {
         let replacement: JcodeClient | undefined;
@@ -144,6 +149,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           if (preserveInstance) hostState.turnActive = attached.status !== "idle";
           writeJcodeDiagnostic(`[cotal-jcode] recovered private Harness connection for session ${hostState.sessionId}\n`);
           void agent.setStatus(hostState.turnActive ? "working" : "idle").catch(() => {});
+          if (!preserveInstance && hostState.tui && !hostState.stopping) launchTui();
           break;
         } catch (error) {
           lastError = error;
