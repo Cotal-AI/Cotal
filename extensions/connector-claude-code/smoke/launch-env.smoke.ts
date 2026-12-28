@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
+import { readRules } from "../src/skill-plugins.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -306,6 +307,15 @@ if (process.platform !== "win32") {
   check("the model may read that folder without asking", rules.includes(`Read(/${dir}/**)`), rules);
   discardLaunchArtifacts(spec.artifacts ?? []);
   check("discarding the launch's artifacts removes the folder", !existsSync(dir));
+}
+
+// The rule that lets Claude Code read a chosen skill's folder names that folder and no other.
+{
+  const said = (folder: string, platform: NodeJS.Platform = "linux") => readRules([folder], platform);
+  check("a folder is named by its absolute path, spaces and parentheses included", said("/home/a b/Finance (2024)")[0] === "Read(//home/a b/Finance (2024)/**)", said("/home/a b/Finance (2024)"));
+  check("a bracket in a folder's name is a bracket and not a pattern", said("/home/x[1]")[0] === "Read(//home/x\\[1\\]/**)", said("/home/x[1]"));
+  check("a folder whose name can only be written as a pattern gets no rule", ["/home/a*", "/home/a?", "/home/a\\b"].every((folder) => said(folder).length === 0));
+  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\alice\\.cotal", "win32")[0] === "Read(//c/Users/alice/.cotal/**)", said("C:\\Users\\alice\\.cotal", "win32"));
 }
 
 // A step after the mint that throws (here the carried transcript is gone when it is placed) leaves

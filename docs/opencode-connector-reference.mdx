@@ -405,7 +405,8 @@ The generic tool surface and the inbound-message model are shared across connect
 A seat launches with OpenCode's `permission` set to `allow`, so it asks nothing. A launch with
 [`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules
 instead: every tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
-agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. Such a
+agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. A file
+outside the project asks too, except in the folder of the agent's chosen skills. Such a
 launch refuses a `permission` launch option, which would override those rules. A persona whose
 `launchOptions` set an asking permission, such as `{permission: {bash: ask}}`, also makes OpenCode
 ask. An ask then opens a prompt on the agent's `agent` endpoint, on 1.x and 2.x, while

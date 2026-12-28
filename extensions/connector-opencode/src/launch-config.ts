@@ -3,7 +3,7 @@
  * model, the variant, and the mode agents. Kept beside `buildLaunch` so that function stays a
  * sequence of refusals and assignments rather than the config's own assembly.
  */
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { LaunchOpts } from "@cotal-ai/core";
 import { connectorLaunchOptions, launchSkillLinks } from "@cotal-ai/connector-core";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
@@ -25,20 +25,23 @@ export const ASKING_PERMISSION = {
   "cotal_*": "allow",
 };
 
-/** The permission rules a launch runs under. An `askPermissions` launch may not also set `permission`. */
-export function launchPermission(opts: LaunchOpts): unknown {
+/** The permission rules a launch runs under. An `askPermissions` launch may not also set `permission`.
+ *  OpenCode asks before a tool uses a file outside the project, and an agent's chosen skills lie outside
+ *  it. Their folder of links holds nothing else, so an asking launch opens that one folder. */
+function launchPermission(opts: LaunchOpts, skills: string | undefined): unknown {
   if (!opts.askPermissions) return "allow";
   if (connectorLaunchOptions("opencode", opts.launchOptions).some(([k]) => k === "permission"))
     throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
-  return ASKING_PERMISSION;
+  return skills === undefined ? ASKING_PERMISSION : { ...ASKING_PERMISSION, external_directory: { "*": "ask", [join(skills, "*")]: "allow" } };
 }
 
 /** Write the inline OpenCode config and the model env onto `env`. Returns nothing. The plugin
  *  reads the config from the env, and the attached TUI inherits the same model. */
 export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpts, pluginDir: string): void {
+  const skills = launchSkillLinks("opencode", opts.skills);
   const config: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
-    permission: launchPermission(opts),
+    permission: launchPermission(opts, skills),
     plugin: [pluginDir],
     command: { [RECONNECT_COMMAND.name]: { description: RECONNECT_COMMAND.description, template: RECONNECT_COMMAND.template } },
   };
@@ -48,7 +51,6 @@ export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpt
   // converts this to the 1.x shape when the binary it resolves is on that line
   // (`seatSkillsForLine`), because the line is not known until `opencode --version` runs. The one
   // folder is the agent's own and is named even when it is empty, so skills can be added later.
-  const skills = launchSkillLinks("opencode", opts.skills);
   if (skills !== undefined) config.skills = [skills];
   const { model, variant } = opts;
   const cotalAgent: Record<string, unknown> = { mode: "primary" };

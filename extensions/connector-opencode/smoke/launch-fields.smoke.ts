@@ -12,6 +12,9 @@
  *
  * Run: pnpm smoke:opencode-launch-fields
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { LAUNCH_MATERIAL_ENV, discardLaunchMaterial, readLaunchMaterial } from "@cotal-ai/core";
 import { opencodeConnector } from "../src/extension.js";
 
@@ -61,6 +64,16 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     JSON.stringify(Object.entries(read)) === JSON.stringify([["*", "allow"], ["*.env", "ask"], ["*.env.*", "ask"], ["*.env.example", "allow"]]), read);
 }
 {
+  const dir = mkdtempSync(join(tmpdir(), "cotal-opencode-launch-fields-"));
+  const skills = { dir, view: { revision: 1, store: join(dir, "store"), skills: [] } };
+  try {
+    const asking = config({ askPermissions: true, skills }).permission as Record<string, unknown>;
+    check("ask:an asking launch opens the folder of the agent's chosen skills and still asks for every other folder outside the project",
+      JSON.stringify(Object.entries(asking.external_directory ?? {})) === JSON.stringify([["*", "ask"], [join(dir, "links", "*"), "allow"]]) && Object.keys(asking)[0] === "*", asking);
+    check("control:chosen skills change nothing for a launch that allows every tool", config({ skills }).permission === "allow");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+{
   const c = config({ askPermissions: true, launchOptions: { temperature: "0.2" } });
   check("options:other launch options still reach the cotal agent beside the asking rules",
     c.agent?.cotal?.temperature === "0.2" && typeof c.permission === "object" && c.agent?.cotal?.permission === undefined, c);
@@ -104,7 +117,7 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     { config: bare.config, model: bare.env.COTAL_MODEL });
 }
 
-const EXPECTED = 18;
+const EXPECTED = 20;
 check(`meta:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`opencode-launch-fields smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

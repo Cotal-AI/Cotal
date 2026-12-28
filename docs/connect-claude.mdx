@@ -681,6 +681,11 @@ If the list asks you to restart the agent,
 the running session has not confirmed the change. Your own skills stay in place, even if they share
 a name with a skill you switched off. See [Skill stacks](agent-files.mdx#skill-stacks).
 
+An agent can read every file of its chosen skills without asking, in every permission mode. Cotal adds a
+read rule for each skill's own folder when the agent starts. For a skill you add or change while the
+agent runs, the rule comes with its next start. Until then the skill itself works, and its other files
+follow the agent's permission mode. Your own `deny` and `ask` rules still apply.
+
 ## Good to know
 
 - Keep one Cotal connection per conversation. Claude Code launched by Cotal already has an identity. Its plugin blocks the hosted Cotal tools to prevent that same session from joining twice under different names.
