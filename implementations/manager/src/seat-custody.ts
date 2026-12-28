@@ -40,6 +40,13 @@ function inProcessSeat(runtime: ExecutionRuntime, spec: LaunchSpec, once: boolea
   return once && !spec.headless ? "once" : undefined;
 }
 
+/** Use the copied environment's spelling so Windows receives only one PATH entry. */
+function withLaunchPath(spec: LaunchSpec, path: string | undefined): LaunchSpec {
+  if (path === undefined || !spec.env) return spec;
+  const key = Object.keys(spec.env).find(name => name.toLowerCase() === "path" && spec.env?.[name] !== undefined);
+  return key === undefined ? spec : { ...spec, env: { ...spec.env, [key]: path } };
+}
+
 /** Keep launch provenance independent of status and runtime wire contracts. */
 export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeat>>): void {
   if (!holder.active) return;
@@ -190,8 +197,7 @@ export class SeatCustody {
     }
     if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
     // A program runs with the PATH it was found on, so what it starts by name from its own folder is there too.
-    const path = this.deps.launchPath();
-    if (path !== undefined && spec.env?.PATH !== undefined) spec = { ...spec, env: { ...spec.env, PATH: path } };
+    spec = withLaunchPath(spec, this.deps.launchPath());
     let handle: AgentHandle;
     // A hosted runtime starts a seat it cannot hold in this process, as the built-in pty runtime does;
     // that handle has no custody reference, and the reservation names nothing.

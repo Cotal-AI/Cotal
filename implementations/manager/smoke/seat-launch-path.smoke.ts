@@ -95,6 +95,16 @@ try {
       JSON.stringify(pathOf(spawned[0])) === JSON.stringify([service, account]), { path: pathOf(spawned[0]) });
   }
 
+  for (const key of ["Path", "PATH"]) {
+    const { manager, runtime, spawned, read } = await managerReading([{ path: account }]);
+    await read();
+    await routes[0]![1](manager, runtime)(manager, { ...spec({ [key]: service }), ...(key === "Path" ? { headless: true as const } : {}) });
+    const env = spawned[0]?.env ?? {};
+    check(`the ${key} seat gets the refreshed path under its existing key`,
+      env[key] === [service, account].join(delimiter) && Object.keys(env).filter(name => name.toLowerCase() === "path").join() === key,
+      { env });
+  }
+
   {
     const { manager, runtime, spawned } = await managerReading(undefined);
     await routes[0]![1](manager, runtime)(manager, spec({ PATH: service }));
@@ -175,7 +185,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 10;
+const EXPECTED_CHECKS = 12;
 if (passed() + failed() !== EXPECTED_CHECKS) check(`ran ${passed() + failed()} of ${EXPECTED_CHECKS} checks`, false);
 console.log(`seat-launch-path.smoke: ${passed()} passed, ${failed()} failed`);
 finish();
