@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import {
   admissionMediatorGrants, chatStream, DEV_OWNER, epgateKey, eventChannel, eventPayloadStream, eventPayloadSubject, GOVERN_HEAD,
   historyReaderConsumer, permissionsFor, recordAtomicKey, RECORD_KINDS, recordSpecKey, REGISTRY_ENDPOINT, retirementCleanerGrants,
   subjectPatternCovers, subjectsOverlap, type MintOpts, type Profile,
 } from "@cotal-ai/core";
-import { binScripts, binSources, listDiff, shippedSources, usesOf } from "../../../bin/smoke/_mint-source-census.js";
+import { bare, binScripts, binSources, listDiff, shippedSources, usesOf, type Parsed } from "../../../bin/smoke/_mint-source-census.js";
 import { PROFILE_MINTS, SWEEP_ENDPOINT, SWEEP_EPOCH, SWEEP_IID, SWEEP_PRINCIPAL, SWEEP_SPACE, SWEEP_UID } from "../../../packages/core/smoke/_profile-permissions.js";
 import { authAdminListenerGrants } from "../src/auth-admin.js";
 import { AUTH_SERVICE_ENDPOINT } from "../src/auth-service-contract.js";
@@ -174,34 +175,94 @@ const CALLERS: readonly string[] = [
 ];
 
 const AUTHORITY_CALLERS: readonly string[] = [
-  "openAuthorityClient @ implementations/auth/src/auth-admin.ts in function openAuthAdminListener",
-  "openAuthorityClientInternal @ implementations/auth/src/authority-client.ts in function openAuthorityClient",
-  "openAuthorityClient @ implementations/auth/src/authority-client.ts in function openSupervisedConnectReader",
-  "openAuthorityClient @ implementations/auth/src/callout-lane.ts in function admitsServiceEndpoints",
-  "openAuthorityClientInternal @ implementations/auth/src/callout-lane.ts in function openCalloutLaneInternal",
-  "openAuthorityClient @ implementations/auth/src/display-label-service.ts in function openDisplayLabelService",
-  "openAuthorityClient @ implementations/auth/src/display-label-service.ts in function registerAuthSurface",
-  "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers",
-  "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers",
-  "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers",
-  "openAuthorityClient @ implementations/auth/src/ledger-scanner.ts in function openAuthLedgerScannerCandidate",
-  "openAuthorityClient @ implementations/auth/src/manager-transfer-store.ts in function provisionManagerTransferStore",
-  "openAuthorityClient @ implementations/auth/src/records-scanner.ts in function openRecordsScannerCandidate",
-  "openAuthorityClient @ implementations/auth/src/registry-host.ts in function startRegistryLane",
-  "openAuthorityClient @ implementations/auth/src/retirement-cleaner.ts in function makeRetirementCleaners",
-  "openAuthorityClient @ implementations/auth/src/service-caller-payload-bootstrap.ts in function bootstrapServiceCallerPayload",
-  "openAuthorityClient @ implementations/auth/src/service-host-ops.ts in function openServiceHostEffect",
-  "openAuthorityClient @ implementations/auth/src/service-host.ts in function startAuthContext",
-  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane",
-  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane",
-  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane",
-  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane",
-  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane",
-  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane",
-  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane",
-  "openAuthorityClient @ implementations/auth/src/spawn-routing-observation.ts in function readLocalSpawnRouting",
-  "openAuthorityClient @ implementations/auth/src/tool-result-prerequisites.ts in function createToolResultRevocationCustody",
+  "openAuthorityClient @ implementations/auth/src/auth-admin.ts in function openAuthAdminListener: authAdminListenerGrants",
+  "openAuthorityClientInternal @ implementations/auth/src/authority-client.ts in function openAuthorityClient: opts.grants",
+  "openAuthorityClient @ implementations/auth/src/authority-client.ts in function openSupervisedConnectReader: authConnectReaderGrants",
+  "openAuthorityClient @ implementations/auth/src/callout-lane.ts in function admitsServiceEndpoints: calloutReplicaGrants",
+  "openAuthorityClientInternal @ implementations/auth/src/callout-lane.ts in function openCalloutLaneInternal: authConnectReaderGrants, calloutReplicaGrants",
+  "openAuthorityClient @ implementations/auth/src/display-label-service.ts in function openDisplayLabelService: displayLabelStoreGrants",
+  "openAuthorityClient @ implementations/auth/src/display-label-service.ts in function registerAuthSurface: registrationExecutorGrants",
+  "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers: drainApplierGrants",
+  "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers: drainReconcilerGrants",
+  "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers: drainCancellerGrants",
+  "openAuthorityClient @ implementations/auth/src/ledger-scanner.ts in function openAuthLedgerScannerCandidate: authorityScannerGrants",
+  "openAuthorityClient @ implementations/auth/src/manager-transfer-store.ts in function provisionManagerTransferStore: Boolean, managerTransferStoreGrants",
+  "openAuthorityClient @ implementations/auth/src/records-scanner.ts in function openRecordsScannerCandidate: recordsScannerGrants",
+  "openAuthorityClient @ implementations/auth/src/registry-host.ts in function startRegistryLane: registrationExecutorGrants",
+  "openAuthorityClient @ implementations/auth/src/retirement-cleaner.ts in function makeRetirementCleaners: retirementCleanerGrants, retirementExecutorClientGrants",
+  "openAuthorityClient @ implementations/auth/src/service-caller-payload-bootstrap.ts in function bootstrapServiceCallerPayload: serviceCallerPayloadBootstrapGrants",
+  "openAuthorityClient @ implementations/auth/src/service-host-ops.ts in function openServiceHostEffect: serviceHostEffectGrants",
+  "openAuthorityClient @ implementations/auth/src/service-host.ts in function startAuthContext: platformReadinessGrants",
+  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane: authorityWriterGrants",
+  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane: remoteManagerIssuerGrants",
+  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane: authorityBarrierGrants",
+  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane: admissionMediatorGrants",
+  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane: serviceHostDiscoveryGrants",
+  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane: serviceCalloutWriterGrants",
+  "openAuthorityClient @ implementations/auth/src/service.ts in function buildAuthAuthorityPlane: registrationExecutorGrants",
+  "openAuthorityClient @ implementations/auth/src/spawn-routing-observation.ts in function readLocalSpawnRouting: spawnRoutingObservationGrants",
+  "openAuthorityClient @ implementations/auth/src/tool-result-prerequisites.ts in function createToolResultRevocationCustody: toolResultRevocationWriterGrants, toolResultSnapshotReaderGrants, toolResultStoreCreationGrants",
 ];
+const AUTHORITY_DOORS = ["openAuthorityClient", "openAuthorityClientInternal"];
+
+function callsUnder(root: ts.Node): ts.CallExpression[] {
+  const calls: ts.CallExpression[] = [];
+  function visit(node: ts.Node): void {
+    if (ts.isCallExpression(node)) calls.push(node);
+    ts.forEachChild(node, visit);
+  }
+  visit(root);
+  return calls;
+}
+
+const grantNames = (value: ts.Expression): string[] => {
+  const expression = bare(value);
+  if (ts.isIdentifier(expression)) return [expression.text];
+  return callsUnder(expression).flatMap(call => ts.isIdentifier(call.expression) ? [call.expression.text] : []);
+};
+
+/** For a forwarded callback parameter, name the grants at the local wrapper's call sites. */
+function resolveGrantNames(value: ts.Expression, call: ts.CallExpression, scope: ts.Node): string {
+  const names = grantNames(value);
+  for (let node: ts.Node | undefined = call.parent; node && node !== scope; node = node.parent) {
+    if (!ts.isArrowFunction(node) || !ts.isVariableDeclaration(node.parent) || !ts.isIdentifier(node.parent.name)) continue;
+    const index = node.parameters.findIndex(parameter => ts.isIdentifier(parameter.name) && names.includes(parameter.name.text));
+    if (index === -1) continue;
+    const wrapper = node.parent.name.text;
+    const forwarded = callsUnder(scope).filter(site => ts.isIdentifier(site.expression) && site.expression.text === wrapper);
+    assert.ok(forwarded.length, `No calls pass grants to ${wrapper}`);
+    return forwarded.flatMap(site => {
+      const callback = site.arguments[index];
+      assert.ok(callback, `No grant callback passed to ${wrapper}`);
+      const concrete = grantNames(callback);
+      assert.ok(concrete.length, `No named grants passed to ${wrapper}`);
+      return concrete;
+    }).sort().join(", ");
+  }
+  assert.ok(names.length, `No named grants in ${value.getText()}`);
+  return names.sort().join(", ");
+}
+
+function authorityCallers(sources: readonly Parsed[]): string[] {
+  return sources.flatMap(({ file, sf }) => callsUnder(sf).flatMap(call => {
+    const callee = call.expression;
+    const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.getText() : undefined;
+    if (!name || !AUTHORITY_DOORS.includes(name)) return [];
+    let scope: ts.Node = call.parent;
+    while (scope.parent && !ts.isFunctionDeclaration(scope)) scope = scope.parent;
+    const inside = ts.isFunctionDeclaration(scope) && scope.name ? `function ${scope.name.text}` : "<module>";
+    const options = call.arguments[0];
+    assert.ok(options, `${file} in ${inside} must pass authority options`);
+    const value = bare(options);
+    const site = `${name} @ ${file} in ${inside}`;
+    if (ts.isIdentifier(value)) return [`${site}: ${value.text}.grants`];
+    assert.ok(ts.isObjectLiteralExpression(value), `${site} must name grants`);
+    const field = value.properties.findLast(property => property.name?.getText() === "grants");
+    assert.ok(field && (ts.isShorthandPropertyAssignment(field) || ts.isPropertyAssignment(field)), `${site} must pass grants`);
+    const grants = ts.isShorthandPropertyAssignment(field) ? field.name : field.initializer;
+    return [`${site}: ${resolveGrantNames(grants, call, scope)}`];
+  }));
+}
 
 /** Verify the readers and the shipped call sites, then return the check's receipt. */
 export function assertEventReadMintCensus(): string {
@@ -214,9 +275,9 @@ export function assertEventReadMintCensus(): string {
   const callers = usesOf(sources, ["channelPolicy", "eventPayloadReadSubjects", "eventReadAcl", "ledgerAclResolver", "chatAwareAclResolver"])
     .filter((use) => use.kind !== "import" && use.kind !== "declaration").map(site);
   assert.deepEqual(listDiff(callers, CALLERS), { added: [], removed: [] });
-  const authority = usesOf(sources, ["openAuthorityClient", "openAuthorityClientInternal"])
-    .filter((use) => use.kind !== "import" && use.kind !== "declaration").map(site);
-  assert.deepEqual(listDiff(authority, AUTHORITY_CALLERS), { added: [], removed: [] });
+  const indirect = usesOf(sources, AUTHORITY_DOORS).filter(use => use.kind !== "import" && use.kind !== "declaration" && use.kind !== "call").map(site);
+  assert.deepEqual(indirect, []);
+  assert.deepEqual(listDiff(authorityCallers(sources), AUTHORITY_CALLERS), { added: [], removed: [] });
   const groups = Object.entries(READER_GROUPS).map(([heading, readers]) => `${heading}: ${Object.keys(readers).join(", ").replaceAll("-", " ") || "none"}`);
   return `${all.size} logins checked for foreign tool details. ${groups.join("; ")}`;
 }

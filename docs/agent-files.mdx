@@ -41,6 +41,7 @@ Run the test suite before reporting a task done.
 | `allowSubscribe` | `string[]` | no | same as `subscribe` | Read ACL. Every channel in `subscribe`, `quiet`, and `muted` must fall within `allowSubscribe`. |
 | `allowPublish` | `string[]` | no | `[]` | Publish ACL. Default-deny. Omit to disallow channel posts. |
 | `channelAccess` | `starter` | no | unset | An imperative launch takes read and post access from the starter. Leave both `allowSubscribe` and `allowPublish` out. `subscribe` still controls what the agent joins at startup. |
+| `fileAccess` | `starter` | no | unset | A launch adds the starter's own [file permission](#files-by-default) to the `capabilities` in the file. An empty list stays empty. |
 | `quiet` | `string[]` | no | `[]` | Concrete channels within `allowSubscribe` delivered silently unless mentioned. |
 | `muted` | `string[]` | no | `[]` | Concrete channels within `allowSubscribe` whose messages are not delivered. Cannot overlap `quiet`. |
 | `agent` | `string` | no | resolved by preference | Connector pin (`claude`, `opencode`, `codex`, `hermes`, `jcode`, `pi`, or a custom extension). |
@@ -50,7 +51,7 @@ Run the test suite before reporting a task done.
 | `skills` | `string[]` | no | `[]` | Skill packages or individual skills for a new agent. See [Skills and Operating Models](skills-and-operating-models.mdx). |
 | `operatingModel` | object | no | none | A package and role for a new agent, with any required answers. |
 | `launchOptions` | `object` | no | none | Key-value mapping passed directly to the connector launcher. |
-| `capabilities` | `string[]` | no | `[]` | Permissions such as `spawn` and `tags`. The shipped user-auth default includes `spawn` and `run`. A helper whose persona leaves it out gets the file permission of the agent that starts it, see [below](#files-by-default). |
+| `capabilities` | `string[]` | no | `[]` | Permissions such as `spawn` and `tags`. The shipped user-auth default includes `spawn` and `run`. An agent whose persona leaves it out gets the file permission of whoever starts it, see [below](#files-by-default). |
 | `endpoints` | list | no | none | Endpoint commands handed to the agent, as `{ endpoint, commands }` entries such as `{ endpoint: com.example.orders, commands: [list, create] }`. Add `instanceId` to hand on the commands on that one instance only; the agent then passes it as `instance` to `cotal_describe` and `cotal_invoke`. Entries for the same endpoint and instance merge and each command is listed once. On a static mesh a spawn refuses any command the spawner's own credential does not carry; the operator's own spawn is not checked. An open mesh grants every endpoint, so there the list only tells the agent what it was handed. A per-user auth mesh refuses the field, an empty list included: the operator grants endpoint access there with `cotal service-endpoint grant`. A single-label endpoint such as `manager`, the `describe` and `cancel` commands, and any other key are refused. A manifest launch refuses a persona that names the field. See [Spawn authority](security-boundaries.mdx#spawn-authority). |
 | `eventPayloads` | `boolean` | no | `true` | Set to `false` to omit event payloads where supported by the connector. |
 | `owner` | `string` | no | none | Optional owner identifier. |
@@ -171,13 +172,17 @@ A new definition records a signed-in creator or one of the manager's own seats a
 
 ### Files by default
 
-A helper that an agent spawns with `cotal_spawn` gets that agent's file permission when its persona has no `capabilities`.
-That is `artifacts` to send and open [files](artifacts.mdx), or `artifacts-read` where the spawner can only open them.
-The helper sends files to the channels it can post to and opens those in the channels it reads.
-A helper without a channel gets the permission too. The file service still checks every request.
-The manager checks what the spawner holds, as for every other part of the grant.
-A persona with a list gets what the list names and nothing more, and `capabilities: []` gets nothing.
-`cotal spawn`, a manifest and a workflow add nothing, and an agent that runs already keeps what it has.
+An agent gets the file permission of whoever starts it when its persona has no `capabilities`, or has `fileAccess: starter` beside its list. That is the permission of the agent that calls `cotal_spawn`, or of the person who runs `cotal spawn` or starts a [team file](manifest.mdx).
+That is `artifacts` to send and open [files](artifacts.mdx), or `artifacts-read` where the starter can only open them.
+The new agent sends files to the channels it can post to and opens those in the channels it reads.
+An agent without a channel gets the permission too. The file service still checks every request.
+The launcher checks what the starter holds: `artifacts` or `artifacts-read` in its own grant. `admin` alone is neither. Where the starter has no file permission, or a person's grant cannot be read, the agent starts without one.
+A persona with a list gets what the list names. `capabilities: []` gets nothing, also beside `fileAccess: starter`.
+With `fileAccess: starter` a persona keeps its list and takes the starter's file permission as well. The shipped default persona does that. A `define-persona` prompt cannot set it, and redefining the persona with `capabilities` removes it.
+`cotal spawn --no-files` starts an agent without a file permission, whatever the file says.
+A start in your terminal on a mesh that runs elsewhere is the exception: that mesh alone decides what the agent may do, so `--no-files` is refused there. Use it with `--detach`.
+A helper that a [workflow](workflows.mdx) starts normally takes the file permission of the run's starter. If the starter loses it during the run, the next helper normally starts with what is left. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh.
+An agent that runs already keeps what it has.
 
 ### The manager role
 

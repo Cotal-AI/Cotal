@@ -15,6 +15,8 @@ const TEMPORARY = "This copy is running from a disk image or a temporary App Tra
 
 const KNOWN: Record<string, () => Failure> = {
   SIGN_IN_UNREACHABLE: () => again("The sign-in service isn't answering", "Check your connection, then try again."),
+  ADDRESS_UNREACHABLE: () => again("This address isn't answering", "Check the address and your connection, then try again."),
+  NOT_COTAL: () => again("This address didn't answer as Cotal", "Check the address. If it opens another sign-in page first, this app can't get past that page."),
   AUTHORIZATION_REFUSED: () => again("The sign-in service refused the request", "Check the sign-in address or ask your account administrator for help."),
   DENIED: () => again("Sign-in was declined", "This computer was not approved in your browser."),
   EXPIRED: () => say("Your code has expired", "It can no longer approve your sign-in.", "retry", "Get a new code"),

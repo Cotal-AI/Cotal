@@ -1405,6 +1405,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
 | `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
+| `file-sharer` | the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` of the `artifacts` endpoint (§13.23) | own `_INBOX_<connId>.>`, its own reply read, and an endpoint contract by its digest | static mint only, with a lifecycle UID; one-hour default; no message, presence, channel, delivery or serve row |
 | `transfer-reader` | the stock delete marker on its own transfer bucket's meta subjects | its own `OBJ_cotal_xfer_<space>_<instanceId>` stream: info, message get, its push consumer, purge | one-shot per `transcript-receive` or sweep; no other instance's bucket |
 | `presence-keeper` | `$KV.cotal_presence_<space>.<owner>.<actor>` for one target alias and `$JS.API.INFO` | own `_INBOX_<connId>.>` only | one-shot, one-hour default; the broker checks the subject, not the KV operation, payload, or target lifecycle (§13.6, Appendix B) |
 | scoped host profiles | least-privilege per function | least-privilege per function | The former allow-all `manager` is **deleted**; its host duties split into scoped, single-function creds (`supervisor`, `provisioner`, `delivery`, `membership-rw`, `operator`, `purger`, `teardown`, `channel-writer`, …). No allow-all credential exists. Appendix B summarizes them; the concrete grant lists are **generated from the §13.9 ownership matrix** into `provision.ts` (the matrix is the single oracle; `provision.ts` is its artifact, Appendix B its summary). |
@@ -1450,7 +1451,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 71. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 72. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1516,7 +1517,10 @@ what the run already records, so a step recorded before its handler bound an age
 changes no other command or grant, and no one who may read a run.
 Revision 71 adds the optional `callerCapabilities`, an array of capability tokens, to the closed
 `spawn` input, and an earlier revision rejects it. It is what the calling agent says it holds, for the
-file permission of a helper whose persona omits `capabilities` (§13.23). It grants nothing by itself.
+file permission of a helper whose persona takes its starter's (§13.23). From a workflow run it is the most the
+run asks for, and it only narrows what the run's admission covers. It grants nothing by itself.
+Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
+it. `false` starts the agent without a file permission, also when its persona lists one.
 
 Revision 68 adds `sleep` and `wake`. Both are targeted ephemeral commands with capability
 `manager.lifecycle` in `owner` and `any` modes. They use the same authorization as `despawn`.
@@ -9089,21 +9093,51 @@ UTF-8 or that repeats a key is refused, and so is a cast. Every refusal of `mcp-
 and also when the body never parses, has the message `refused (<reason>)` and one detail
 `{ kind: "ai.cotal.agent.mcp-change", reason }`, and nothing else.
 
-**Consent.** A create or an enable runs only where the computer's user allows MCP servers from Cloud.
-The setting is off until they run `cotal host mcp allow` on that computer, and `cotal host mcp deny`
-turns it off. The Manager reads it when it launches an agent and gives it to the agent's launch in a
-`COTAL_` variable that a persona's `spawn.env` cannot set, so a change applies to agents launched after
-it. A launch with no Manager sets that variable off. Only an agent Cotal launched reads it, from its
-own launch, which the connector proves by the launch's own material; a person's own, linked or
-hand-configured connection is always off, whatever its environment holds. `consent` in `mcp-templates`
-is `allowed` or `off`. While it is off, a create and an enable are refused `failed-precondition`,
-reason `consent`, before anything reaches the harness, and the locked reason names `cotal host mcp
-allow`. The agent reads the consent again immediately before the native write. The consent says that
-the computer's user lets Cloud run MCP servers there: a server runs as that computer account, with what
-the account can reach, like the agent's own tools. Cotal gives no isolation within the account, and any
-process of the account can change the setting. The existing `native-action` MCP actions act only on
-servers the computer's user configured, and do not need the consent. No action, old or new, changes a
-server named `cotal` or `cotal-…`.
+**Consent.** Registering a computer for oneself is what lets a person add and enable MCP servers from
+Cloud on their own agents there. No second step on the computer is asked. This holds for an agent that
+a Manager registered for one owner launches for that owner. For every other agent a create and an enable
+are off until the computer's user runs `cotal host mcp allow` on that computer. Cotal says so in one
+sentence when it registers a computer and in the output of the update that brings this rule, and names
+the way to switch it off. `cotal host mcp` shows the setting at any time.
+
+`cotal host mcp deny` switches both off for every agent of that computer account. `cotal host mcp
+reset` takes a saved choice back, so that one's own agents have both on again and every other agent
+off. No request from a distance changes the setting. A `deny` survives a restart, an update and a new
+registration of the same computer. A Manager with a Cotal home of its own also follows a `deny` in the
+user's own home. A setting that is there and cannot be read counts as `deny`.
+
+Where another person's account is signed in on the same computer account, both are off, whatever the
+setting says. At each launch the Manager reads the sign-ins Cotal keeps for the computer account: those
+of its own Cotal home, of the user's own home and of the account's Manager services. A Manager
+registered for one owner compares them with the account it was registered with. For any other Manager,
+two different accounts are enough. Two sign-ins are the same account only when the sign-in server's
+address and the subject are equal; the two addresses of Cotal Cloud count as one. A sign-in that does
+not name its account counts as another account than any at a different server. When one at the server
+the Manager was registered with does not name its account, or the sign-ins of a Manager service cannot
+be found, both are off unless the computer's user ran `cotal host mcp allow`. While one of these sign-in
+files is there and cannot be read, both are off, whatever the setting says. Cotal does not see a person
+who uses the same login, a person whose sign-in was replaced or signed out, a credential copied into the
+account, or another Cotal home that no Manager service uses.
+
+The Manager decides this once when it launches an agent, and gives the answer to the agent's launch in
+a `COTAL_` variable that a persona's `spawn.env` cannot set. An agent that was launched with both on
+looks again before each create and each enable, at the setting and at the sign-in files the Manager
+looked for at that launch. It refuses both as long as the setting says `deny`, as long as an account is
+signed in that was not signed in at its launch and is not the one the Manager was registered with, and
+as long as one of these files cannot be read. After that it accepts them again. This look never turns
+them on for an agent that was launched with both off. It touches no server that is already there, and a
+remove stays possible. Any other change of the setting applies to agents launched after it. `cotal
+login` says what another account changes. A launch with no Manager sets that variable off. Only an
+agent Cotal launched reads it, from its own launch, which the connector proves by the launch's own
+material; a person's own, linked or hand-configured connection is always off, whatever its environment
+holds. `consent` in `mcp-templates` is `allowed` or `off`. While it is off, a create and an enable are
+refused `failed-precondition`, reason `consent`, before anything reaches the harness, and the locked
+reason names `cotal host mcp`, which says what keeps them off. The agent looks again immediately before
+the native write. A server runs as that computer account, with what the account can reach, like the
+agent's own tools. Cotal gives no isolation within the account, and any process of the account can
+change the setting. The existing `native-action` MCP actions act only on servers the computer's user
+configured, and do not need the consent. No action, old or new, changes a server named `cotal` or
+`cotal-…`.
 
 **Claude Code saved servers.** A Claude Code seat Cotal launches keeps its saved servers in a file in
 its own store, which goes when the seat is retired; removing it is best effort, and a new spawn of the
@@ -9574,8 +9608,8 @@ consumes the value and never passes it to the harness as an argument.
 ### 13.23 The `artifacts` endpoint
 
 **Contract note.** The names in this section are drafts: the endpoint `artifacts`, its ten
-commands, the capability tokens `artifacts` and `artifacts-read`, the credential profiles `artifact-data` and
-`artifact-sweeper`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
+commands, the capability tokens `artifacts` and `artifacts-read`, the credential profiles `artifact-data`,
+`artifact-sweeper` and `file-sharer`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
 revision 3, the input `accept`, the value `link`, the reply fields `upload`, `link` and `length`, and
 the refusal messages of the direct path. They may change before they are declared stable.
 
@@ -9624,17 +9658,48 @@ space has reached within 60 seconds.
 **Callers.** An agent holds request rows for these commands only when minted with a capability token
 for them. `artifacts` adds the rows of all ten commands. `artifacts-read` adds the rows of
 `fetch-begin` and `fetch-chunk`, and no other row of this endpoint. No agent's baseline credential
-carries any of them. On an agent's direct `spawn` request, a manager adds the caller's own token,
-`artifacts` or `artifacts-read`, when the persona omits `capabilities`, the caller reports that token,
-and the authority that bounds the spawn permits that delegation independently of the report (§13.15).
+carries any of them. A persona takes its starter's file permission when it omits `capabilities`, or when it
+asks for that permission beside a list that is not empty. On an agent's direct `spawn` request for such a
+persona, a manager adds the caller's own token, `artifacts` or `artifacts-read`, when the caller reports that
+token and the authority that bounds the spawn permits that delegation independently of the report (§13.15).
 Where a remote host is that authority, it decides the whole spawn: one that asks for a token the caller no
 longer holds is refused (`permission-denied`, `not-executed`), and the caller may ask again with less.
 One name is the exception: where an earlier enrollment under it went unanswered, the manager MAY keep that
 request as it was sent, and it then refuses a request for the same name that asks for anything else.
-An explicit list, an empty one included, stands unchanged. No other grant is made implicitly. A request
+When a person starts an agent with such a persona directly or in a team file, the launcher adds the token that
+the person's own current grant names; `admin` names neither. Where the launcher cannot read that grant, it adds none. A team file that
+rejects its personas' permissions counts only the list a persona names, which can switch the default off and
+grants nothing. For a workflow run's spawn with such a persona, the run's admission (§14.8) sets the most that
+it adds. On a static mesh that is the token whose rows the admission's ceiling carries, or `artifacts` for a
+run that the operator's own credential started, although its ceiling carries no such rows. On a user-auth mesh
+it is the token in the scope of the admission's delegation. Where the manager itself reads the current grant
+under the starter's name, it adds no more than that grant holds. On a
+hosted space the manager reads only the grant of the person's command-line login. Only the host can read the
+grant of any other starter, an agent or another login of the person, so the manager asks it for the admission's
+token. The host does not narrow a starter whose current grant holds `admin`. When the host refuses that token,
+the run asks again with less in `callerCapabilities`, as a direct caller may. Any other list stands unchanged, and an empty one always does.
+No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
 Neither token decides which files its holder can open: the server checks each fetch against what the
 caller can read at that moment.
+
+**Service callers.** The space's issuance authority MAY issue the credential profile `file-sharer` to a
+service that stores files and gives each to one agent. It MUST bind the credential to an actor of the
+service's own under the reserved owner `local`, which no sign-in gives, and to one lifecycle. The
+credential holds request rows for `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and for
+this endpoint's `describe`, their reply read, the read of an endpoint contract by its digest (§13.7) and
+its own inbox. It MUST grant no other request row and carry no capability token. In that space its
+principal MUST NOT be authorized to spawn agents, start workflow runs, serve as an agent's authority
+parent, or grant another principal capabilities, channel permissions or endpoint commands. These
+restrictions do not prevent a `share` from giving its recipient access to that file. The lifecycle's
+read-ACL row names no channel and is marked as a file sharer's, because the row of an agent that reads
+no channel names none either. Issuing the credential and ending its lifecycle MUST refuse a row without
+that mark and leave it as it is. Issuing the credential, a renewal included, MUST also refuse a
+lifecycle whose row was removed. The credential's lifetime MUST be bounded. Removing the row ends the
+credential's access: the caller fence below refuses every command that starts after it, and one that
+passed the fence before may still complete. The authority MUST be able to end a lifecycle that was never
+opened, so that it cannot be opened later. A share that the service made stays with its recipient. Every
+caller check in this section still applies.
 
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
@@ -10394,7 +10459,11 @@ a run for a participant manager it writes `delegation: { scope, allowSubscribe, 
 starter's ledger row as it stands at admission, and omits it when the starter has no row. Each
 helper the run spawns is enrolled with the starter as its parent (§13.6) and MUST fall within both
 the starter's current row, through the ledger walk, and `delegation`, by the same per-link rule, so a
-grant the starter gained after the run began is never handed on. A `delegation` whose scope holds
+grant the starter gained after the run began is never handed on. The host MUST refuse to enroll a further
+helper once the starter's current row no longer lets it start an agent, which takes `spawn`, `run` or `admin`; the
+run's step then fails with that refusal, which names the starter and the scope it holds now. The host does not
+end a helper enrolled before that. A run that does not catch the refusal fails, and a failed run ends the helpers it
+still holds, except those spawned with `onFork: "adopt"`. A `delegation` whose scope holds
 `admin` bounds nothing, as an admin spawner bounds nothing in the walk. An admission without the
 field hands on no channel and no capability.
 
@@ -13186,6 +13255,11 @@ single-function profiles, each granting only the verbs its function needs and no
   five minutes; its own transfer bucket's stream and nothing of any other instance. A remote manager
   receives it from the host's `transferReader` authority operation, which binds it to the
   authenticated manager's own instance.
+- `file-sharer`: a service that stores files and gives each to one agent (§13.23), with a one-hour default
+  lifetime. Its publish rows are the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`,
+  `share` and `unshare` of the `artifacts` endpoint under its own caller triple, and the direct get of a
+  contract by its digest. Its subscriptions are its own reply read and its own `_INBOX_<connId>.>`. The
+  auth callout never mints it.
 - `presence-keeper`: one-shot, with a one-hour default lifetime. A holding Manager with local signing
   authority mints it locally, or a remote Manager obtains it through `keepPresence` (§13.6). Its
   only publish rows are `$KV.cotal_presence_<space>.<owner>.<actor>` for the target alias and
@@ -13262,8 +13336,12 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-28 | **A credential for a service that gives files to agents (§9, §13.23, Appendix B), additive, draft name.** The profile `file-sharer` holds the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and no other. Its access ends when the read-ACL row of its lifecycle is removed, and that lifecycle is never opened again. No capability token gives it, no existing credential changes, and no command, schema or service revision changes. |
+| 2026-12-28 | **A run starts helpers only while its starter may start agents (§14.8), a narrowing.** On a user-auth mesh the issuing host refuses to enroll a further helper of a run once the starter's current row holds none of `spawn`, `run` and `admin`. The run's step fails with that refusal. The host does not end a helper enrolled before that; a run that fails on the refusal ends its own as §14.8 says. Before, only the rights handed to the helper were compared with that row. |
 | 2026-12-27 | **Agents started by admitted workflow runs can use channel display labels (§13.24, §14.8), additive.** The same chain check authorizes `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many` when a start by a run records the run's starter as its parent. No subject, schema, digest or service revision changes. |
+| 2026-12-27 | **MCP servers from Cloud are on from the start for one's own agents (§13.22).** An agent that a Manager registered for one owner launches for that owner accepts `mcp-change` without `cotal host mcp allow`. `cotal host mcp deny` stays the way to switch it off. Where another person's account is signed in on the same computer account it is off, also after `allow` and also for an agent that already runs. No schema or digest changes. |
 | 2026-12-27 | **Cutting an agent and reading access (§10, §13.9, §13.15, §13.24, §15, §15.1, §15.2, §15.3, §15.5, §15.7, §15.8, §15.9, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `cut-agent`, which writes a cut on one agent and runs the §15.5 boundary, with a receipt, replay and a fixed refusal table; it answers `unimplemented` for `see`, `call` and `manage`. A cut's ordinary writers are a space owner and T's owner, each acting as a person. T's owner reads every cut on T. An agent's chain is kept in a create-only chain record. The policy boundary gains a durable issuance intent, enforcement records that recovery resumes, and an in-force rule over every record open at the commit. Fenced exchanges and chat session routes answer 503 with `Retry-After`. Ending a membership runs the boundary, revokes the person's, its agents' and its chat sessions' credentials, and admits none of them until readmission; step 1 of enablement does the same for owners without an active membership. `ai.cotal.auth` Revision 6 also adds `access-outgoing` and `access-incoming`. They report effective access (§15.3) at one committed policy revision and write nothing. In this revision, only an active member acting as a person from their own signed-in session may call these commands. A space owner acting as a person may read any recorded person or agent, any channel name and any endpoint whose ID owner is a person key. Any other member may read only themselves, an agent whose identity record names them as owner, and a bound endpoint whose ID names them as owner, and never a channel. A reply MUST NOT carry the ID, selectors, author, effect or count of any rule or grant the caller may not read, any token that identifies one across rows or pages, or any count of withheld rows. If the committed revision or store at release differs from the one the page read or the cursor names, the read is refused. |
+| 2026-12-27 | **An agent that a person starts takes that person's file permission by default (§13.23), additive.** The launcher adds `artifacts` or `artifacts-read`, whichever the person's own current grant names, when the persona omits `capabilities` or asks for its starter's file permission beside a list that is not empty. An agent's spawn follows the same condition. The launcher adds none where it cannot read that grant. Any other list stands unchanged. |
 | 2026-12-27 | **A helper gets its spawner's file permission by default (§13.23), additive.** On an agent's direct `spawn`, a manager adds `artifacts` or `artifacts-read`, whichever the caller reports, to a helper whose persona omits `capabilities`, when the authority that bounds the spawn permits the delegation. Manager revision 71 adds `callerCapabilities`, the report, to the closed `spawn` input. An explicit list stands unchanged, and no other grant is made implicitly. |
 | 2026-12-27 | **Persona tags can be set and read over the mesh (§6, §13.7), additive.** Manager revision 70 adds `tags` to `define-persona`, the inline `spawn` persona, and the authorized persona catalog replies. Persona tags are a claim by their author and give no access. |
 | 2026-12-27 | **A Manager-started agent can list channel display labels (§13.24), additive.** The same issued-spawn chain that authorizes edits authorizes `label-list` and `label-list-many`. A batch omits names outside any link's channel read grant and refuses the whole call if the chain fails or a link lacks `tags`. No subject, schema, digest or service revision changes. |

@@ -256,7 +256,7 @@ export const MANAGER_VITALS_COMMAND = "vitals" as const;
 /** Dedicated scope and command for a single computer's application inventory. */
 export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
 export const MANAGER_AGENT_SKILLS_SCOPE = "agent-skills" as const;
-export const MANAGER_SKILL_COMMANDS = Object.freeze(["skill-packages", "add-skill-package", "agent-skills", "change-agent-skills"] as const);
+export { MANAGER_SKILL_COMMANDS } from "./manager-skill-commands.js";
 /** A row whose whole scope is {@link MANAGER_AGENT_SKILLS_SCOPE} serves the skill commands of one Manager and
  *  nothing else: its only view is `manager-caller`, with `describe` and {@link MANAGER_SKILL_COMMANDS} (SPEC 13.22). */
 export function isSkillsOnlyScope(scope: readonly string[] | undefined): boolean {
@@ -434,6 +434,12 @@ export function mayFetchArtifacts(capabilities: readonly string[] | undefined): 
   return capabilities?.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY) ?? false;
 }
 
+/** The file permission that a grant with `scope` names: sending and opening, only opening, or none. It is what the
+ *  holder can use, so it is what a start hands on when nobody names one. `admin` alone names none. */
+export function heldFileCapability(scope: readonly string[]): typeof ARTIFACTS_CAPABILITY | typeof ARTIFACTS_READ_CAPABILITY | undefined {
+  return scope.includes(ARTIFACTS_CAPABILITY) ? ARTIFACTS_CAPABILITY : scope.includes(ARTIFACTS_READ_CAPABILITY) ? ARTIFACTS_READ_CAPABILITY : undefined;
+}
+
 export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE } from "./display-label-commands.js";
 
 /** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The
@@ -446,6 +452,12 @@ export function artifactsCallerCapabilities(): EpCapability[] {
 /** The {@link ARTIFACTS_READ_CAPABILITY} rows. */
 export function artifactsReadCallerCapabilities(): EpCapability[] {
   return ["fetch-begin", "fetch-chunk"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
+}
+
+/** The rows of a `file-sharer` credential: store a file, share it with one agent, end that share, and the
+ *  endpoint's own `describe`, whose contract every call is checked against. No capability token gives this set. */
+export function artifactsSharerCallerCapabilities(): EpCapability[] {
+  return ["describe", "put-begin", "put-chunk", "put-commit", "share", "unshare"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
 }
 
 /** The `spawn` capability's addition (Appendix B): the manager endpoint's lifecycle commands.

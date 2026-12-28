@@ -4,9 +4,11 @@
  *  composes it; every handler input is read through the handler at its use. */
 import { isAbsolute } from "node:path";
 import {
+  ARTIFACTS_READ_CAPABILITY,
   IncompleteKvScan,
   invokeCommand,
   readGoalStatus,
+  refusesFilePermission,
   unansweredRequest,
   EpEnvelopeError,
   type EpAttributedReply,
@@ -26,7 +28,7 @@ import {
   journalEntryKeyString,
 } from "@cotal-ai/lang";
 import { delay } from "./delay.js";
-import { whenServed } from "./when-served.js";
+import { type ServedStep, whenServed } from "./when-served.js";
 import {
   type CwdResolution,
   parseAgentHandle,
@@ -49,6 +51,17 @@ const WORKTREE_SCAN_ATTEMPTS = 5;
 function cwdResolutionRefusal(persona: string, instanceId: string, cwd: string, cause: string): EffectError {
   return new EffectError("L4000", "spawn",
     `spawn(${persona}) cwd ${JSON.stringify(cwd)} was not resolved by manager instance ${instanceId}: ${cause}; refusing rather than dispatching a path this host never canonicalized`);
+}
+
+/** What this run asks for a helper's file permission after its host refused more, and why, for the run's record. */
+interface LessFiles { callerCapabilities: string[]; notice: string }
+
+/** The recorded {@link LessFiles}, read back on resume. A garbled entry is treated as absent: the first request goes
+ *  again, and a host that refused it before starts nothing now either. */
+function readLessFiles(value: unknown): LessFiles | undefined {
+  const less = value as Partial<LessFiles> | undefined;
+  return Array.isArray(less?.callerCapabilities) && less.callerCapabilities.every((token) => typeof token === "string") && typeof less.notice === "string"
+    ? { callerCapabilities: less.callerCapabilities, notice: less.notice } : undefined;
 }
 
 /** A journalled phase-A resolution, read back on resume. A garbled entry is treated as absent and
@@ -410,6 +423,7 @@ export class MeshSpawn {
         // resolve recorded and cannot drift under a re-resolve. A spawn naming no cwd has nothing
         // to resolve and skips both the invoke and the bind, so its behaviour is unchanged.
         let resolution = readCwdResolution(recorded?.resolution);
+        let less = readLessFiles(recorded?.files);
         const served = { nc: this.nc, own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() };
         // PERSIST BEFORE SUBMITTING, as the resolution below is: the definition a resume submits is
         // the one this bind recorded.
@@ -428,13 +442,13 @@ export class MeshSpawn {
           const spawnService = service.commands.has("spawn") ? service : await whenServed((limitMs) => this.manager("spawn", req.placement?.instanceId, limitMs), served);
           if (command === "resolve-cwd" && ctx.signal.cancelled)
             throw new Cancelled(ctx.signal.reason ?? "cancelled");
-          reply = await whenServed(() => this.invokeManager(spawnService, "spawn",
-            // The run id lets a static manager that does not host this run, placed or reached through
-            // the class queue, read the run's admission and bound the helper by it (SPEC 14.8).
-            { ...spawnArgs({ ...req, ...(inline !== undefined ? { inline: inline.definition } : {}), ...(resolution !== undefined ? { cwd: resolution.cwd } : {}) }), runId: this.binding.runId }, {
-              id: goalId,
-              deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
-            }), served);
+          // The run id lets a static manager that does not host this run, placed or reached through
+          // the class queue, read the run's admission and bound the helper by it (SPEC 14.8).
+          const args = { ...spawnArgs({ ...req, ...(inline !== undefined ? { inline: inline.definition } : {}), ...(resolution !== undefined ? { cwd: resolution.cwd } : {}) }), runId: this.binding.runId };
+          reply = await this.submitSpawn(spawnService, args, goalId, served, less, async (next) => {
+            less = next;
+            await ctx.bind({ ...(inline !== undefined ? { inline } : {}), ...(resolution !== undefined ? { resolution } : {}), files: next });
+          });
         } catch (err) {
           // A refusal this handler RAISED is never a lost reply: it was decided here, before
           // anything was submitted, so it is re-thrown rather than weighed against a goal record.
@@ -470,6 +484,7 @@ export class MeshSpawn {
           // acceptance bind would erase it and a resume would re-resolve against a moved target.
           ...(resolution !== undefined ? { resolution } : {}),
           ...(inline !== undefined ? { inline } : {}),
+          ...(less !== undefined ? { files: less } : {}),
           ...(req.worktree !== undefined ? { worktree: req.worktree } : {}),
           ...(req.onFork !== undefined ? { onFork: req.onFork } : {}),
           ...(req.permits !== undefined ? { permits: req.permits } : {}),
@@ -502,6 +517,25 @@ export class MeshSpawn {
       const tree = typeof ext?.worktree === "string" ? ext.worktree : req.worktree;
       if (tree !== undefined) this.releaseWorktree(tree, ref.goalId, ext, e instanceof Cancelled);
       throw e;
+    }
+  }
+
+  /** Submit the spawn. The manager asks the host for the file permission that the run's admission records, and the
+   *  starter may hold less by now. The host then refuses the helper before anything starts, and the same spawn goes
+   *  again with only opening files, and then with none, as an agent's own spawn does. No other refusal is asked again.
+   *  `record` runs before each repeat, so a resume submits the request that may have landed. */
+  private async submitSpawn(service: ResolvedService, args: Record<string, unknown>, goalId: string, served: ServedStep, recorded: LessFiles | undefined,
+    record: (less: LessFiles) => Promise<void>): Promise<EpAttributedReply> {
+    for (let less = recorded; ;) {
+      const reply = await whenServed(() => this.invokeManager(service, "spawn",
+        { ...args, ...(less !== undefined ? { callerCapabilities: less.callerCapabilities } : {}) },
+        { id: goalId, deadlineMs: SPAWN_ACCEPT_DEADLINE_MS }), served);
+      const refused = reply.reply.ok === false ? reply.reply.error : undefined;
+      if (refused?.code !== "permission-denied" || refused.outcome !== "not-executed" || !refusesFilePermission(refused.message) || less?.callerCapabilities.length === 0) return reply;
+      less = less === undefined
+        ? { callerCapabilities: [ARTIFACTS_READ_CAPABILITY], notice: `The starter's permission to send files was not handed on: ${refused.message}. Unless its persona lists capabilities, the helper can only open files.` }
+        : { callerCapabilities: [], notice: `The starter's file permission was not handed on: ${refused.message}. The helper can send or open files only if its persona lists that.` };
+      await record(less);
     }
   }
 

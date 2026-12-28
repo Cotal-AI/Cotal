@@ -10,7 +10,7 @@ export function installLaunchWitness(home: string): string {
   writeFileSync(join(bin, "claude"), `#!/bin/sh
 if [ "$1" = "--version" ]; then echo 2.1.0; exit 0; fi
 case "$COTAL_NAME" in
-  foreground_default|managed_default|full_default|default_agent|launch_parent|empty_default|local_default|legacy_full_fg|legacy_full_managed) exec node '${fixture}' '${home}' ;;
+  foreground_default|managed_default|full_default|default_agent|launch_parent|empty_default|local_default|legacy_full_fg|legacy_full_managed|files_*) exec node '${fixture}' '${home}' ;;
   *) echo COTAL_PLACEMENT_NATIVE_REACHED ;;
 esac
 `, { mode: 0o700 });
@@ -24,16 +24,39 @@ type Context = {
   root: string;
   space: string;
   grantFull: () => Promise<void>;
-  readGrant: (actor: string) => Pick<AgentDef, "allowSubscribe" | "allowPublish"> | undefined;
+  /** The member's grant, narrow in its channels, with this scope. */
+  grantScope: (scope: string) => Promise<void>;
+  readGrant: (actor: string) => (Pick<AgentDef, "allowSubscribe" | "allowPublish"> & { scope: string[] }) | undefined;
 };
 
-export async function checkDefaultPersonaLaunches({ cotal, check, home, root, space, grantFull, readGrant }: Context): Promise<void> {
+/** `cotal up -f` on the member's stopped mesh, with one agent that names no capabilities and one that opts out. */
+export async function checkTeamFilePermission({ cotal, check, home, root, space, grantScope, readGrant, broker }: Omit<Context, "grantFull"> & { broker: string }): Promise<void> {
+  const file = join(root, "files-team.yaml"), names = ["files_team_default", "files_team_none"];
+  writeFileSync(file, `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nagent: claude\nbroker: ${broker}\nchannels:\n  general: { description: Open coordination. }\nagents:\n  ${names[0]}: { instructions: Witness. }\n  ${names[1]}: { instructions: Witness., capabilities: [] }\n`);
+  for (const [held, files] of [["artifacts", "artifacts"], ["artifacts-read", "artifacts-read"], ["role:default", ""]] as const) {
+    await grantScope(`spawn,run,${held}`);
+    const down = await cotal(["down", "--yes"]);
+    for (const name of names) rmSync(join(home, `${name}.channels.json`), { force: true });
+    const up = await cotal(["up", "-f", file]);
+    const seen = async (name: string): Promise<string> => {
+      const path = join(home, `${name}.channels.json`);
+      for (const end = Date.now() + 90_000; !existsSync(path) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 200));
+      const session = existsSync(path) ? ((JSON.parse(readFileSync(path, "utf8")) as AgentDef).capabilities ?? []).join() : "no session", row = readGrant(name)?.scope.join();
+      return session === row ? session : `session ${session}, grant ${row}`;
+    };
+    const got = { default: await seen(names[0]!), none: await seen(names[1]!) };
+    check(`the agents of a team file start with what the member holds, here ${files || "nothing"}, and one with an empty list without it`,
+      up.status === 0 && got.default === files && got.none === "", { got, down: down.status, up: up.out });
+  }
+}
+
+export async function checkDefaultPersonaLaunches({ cotal, check, home, root, space, grantFull, grantScope, readGrant }: Context): Promise<void> {
   const cli = (...args: string[]) => cotal([...args, "--space", space]);
   const writePersona = (name: string, frontmatter: string) =>
     writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\n${frontmatter}\n---\nLaunch witness.\n`);
   const witness = (name: string) => {
     const path = join(home, `${name}.channels.json`);
-    return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as Pick<AgentDef, "subscribe" | "allowSubscribe" | "allowPublish"> : undefined;
+    return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as Pick<AgentDef, "subscribe" | "allowSubscribe" | "allowPublish" | "capabilities"> : undefined;
   };
   const inherited = (name: string) => {
     const got = witness(name);
@@ -48,6 +71,32 @@ export async function checkDefaultPersonaLaunches({ cotal, check, home, root, sp
   check("a narrow member launches the standard persona through the Manager with only their channels", managed.status === 0 && inherited("managed_default"), { out: managed.out, acl: witness("managed_default") });
   const narrowRow = readGrant("managed_default");
   check("the managed row carries the same narrow grant as the launched connector", JSON.stringify([narrowRow?.allowSubscribe, narrowRow?.allowPublish]) === '[["general"],["general"]]', narrowRow);
+  // The shipped persona asks for its starter's files. This member holds none, then only opening, then both.
+  let started = 0;
+  const files = async (route: "fg" | "managed", persona: string | undefined, ...more: string[]): Promise<string> => {
+    const name = `files_${route}_${++started}`;
+    const run = await cli("spawn", ...(route === "managed" ? ["-d"] : []), ...(persona === undefined ? [] : [persona]), "--name", name, "--no-events", ...more);
+    const seen = witness(name)?.capabilities, row = route === "managed" ? readGrant(name)?.scope : seen;
+    if (route === "managed" && run.status === 0) await cli("stop", "--name", name);
+    return run.status === 0 && JSON.stringify([...(row ?? [])].sort()) === JSON.stringify([...(seen ?? [])].sort()) ? [...(seen ?? [])].sort().join() : `status ${run.status}, session ${seen}, grant ${row}: ${run.out}`;
+  };
+  if (managed.status === 0) await cli("stop", "--name", "managed_default");
+  writePersona("own_list", "capabilities: [spawn]"); writePersona("no_list", ""); writePersona("none_at_all", "capabilities: []"); writePersona("lists_files", "capabilities: [artifacts]");
+  for (const route of ["fg", "managed"] as const) {
+    await grantScope("spawn,run,role:default");
+    const without = await files(route, undefined);
+    await grantScope("spawn,run,role:default,artifacts-read");
+    const opening = await files(route, undefined);
+    await grantScope("spawn,run,role:default,artifacts");
+    const sending = await files(route, undefined);
+    check(`the standard persona starts with the member's own file permission, and without one where the member has none (${route})`,
+      without === "run,spawn" && opening === "artifacts-read,run,spawn" && sending === "artifacts,run,spawn", { without, opening, sending });
+    const own = { list: await files(route, "own_list"), unnamed: await files(route, "no_list"), none: await files(route, "none_at_all") };
+    check(`a file with a list of its own keeps it, an empty one too, and one without a list takes the permission (${route})`, own.list === "spawn" && own.none === "" && own.unnamed === "artifacts", own);
+    const optedOut = { standard: await files(route, undefined, "--no-files"), listed: await files(route, "lists_files", "--no-files"), control: await files(route, "lists_files") };
+    check(`--no-files starts the standard persona and one that lists the permission without it (${route})`, optedOut.standard === "run,spawn" && optedOut.listed === "" && optedOut.control === "artifacts", optedOut);
+  }
+  await grantScope("spawn,run,tags,role:default");
   writePersona("explicit_wide", 'allowSubscribe: [">"]\nallowPublish: [">"]');
   const wide = await cli("spawn", "explicit_wide", "--no-events");
   check("a written wildcard remains a delegation refusal for a narrow member", wide.status !== 0 && wide.out.includes("delegation only narrows") && wide.out.includes("read [>]"), wide.out);
@@ -58,7 +107,6 @@ export async function checkDefaultPersonaLaunches({ cotal, check, home, root, sp
   const emptyChannels = witness("empty_default");
   check("a custom file with no channel fields still grants nothing through the CLI", empty.status === 0 && JSON.stringify([emptyChannels?.subscribe, emptyChannels?.allowSubscribe, emptyChannels?.allowPublish]) === '[[],[],[]]', { out: empty.out, emptyChannels });
   if (empty.status === 0) await cli("stop", "--name", "empty_default");
-  if (managed.status === 0) await cli("stop", "--name", "managed_default");
   const starterFile = readFileSync(defaultPath, "utf8");
   const catalog = join(root, ".cotal", "agents");
   writeFileSync(defaultPath, LEGACY_WILDCARD_DEFAULT_AGENT);

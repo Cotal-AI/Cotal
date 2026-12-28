@@ -21,7 +21,7 @@ export interface RetainedSource {
 export function readRetainedSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent): RetainedSource | { refusal: string } {
   const { source } = entry.launch;
   const withSeatMode = (options: RetainedSource["launchOptions"]): RetainedSource["launchOptions"] =>
-    entry.launch.connector === "claude" && entry.launch.seatMode === "structured" ? { ...options, "seat-mode": "structured" } : options;
+    entry.launch.connector === "claude" && (entry.launch.seatMode === "structured" || entry.launch.seatMode === "first-run-structured") ? { ...options, "seat-mode": "structured" } : options;
   if (source.kind !== "manifest") {
     try {
       const checked = loadTrustCheckedPersona(source.configPath, "agent");
